@@ -76,7 +76,7 @@ impl WorkerModelAdapter for RetrievalModel {
         "fixture"
     }
     fn model_settings(&self) -> Option<(String, String)> {
-        Some(("typed-model".into(), "high".into()))
+        Some(("typed-model-1".into(), "high".into()))
     }
     fn invoke(
         &self,
@@ -273,7 +273,9 @@ fn private_notes_query_is_admitted_and_routed_to_current_notes_after_unrelated_s
 
 fn run_knowledge_task(model: bool, private_notes: bool) {
     let directory = tempfile::tempdir().unwrap();
-    let cas = Cas::open(directory.path().join("cas")).unwrap();
+    let cas = Cas::open(directory.path().join("cas"))
+        .unwrap()
+        .with_provider_catalog(&crate::fixture_provider_catalog());
     let mut store = EventStore::open(directory.path().join("events.sqlite")).unwrap();
     let root = std::env::var_os("AF_WORKSPACE_ROOT")
         .map(std::path::PathBuf::from)
@@ -425,13 +427,14 @@ fn run_knowledge_task(model: bool, private_notes: bool) {
         .unwrap()
         .0;
     let mut compiler = TaskPlanCompiler::new(
-        policy.clone(),
+        crate::fixture_task_engine(&cas, &policy),
         policy.clone(),
         BTreeMap::new(),
         BTreeMap::from([("checked".into(), "document".into())]),
         IndependencePolicyV1::default(),
     )
-    .unwrap();
+    .unwrap()
+    .with_provider_catalog(&crate::fixture_provider_catalog());
     let example = root.join("fixtures/worker-knowledge");
     let mut files = BTreeMap::new();
     for path in [
@@ -460,7 +463,7 @@ fn run_knowledge_task(model: bool, private_notes: bool) {
     if model {
         worker.runner = TaskWorkerRunner::Model {
             provider_kind: "fixture".into(),
-            model: "typed-model".into(),
+            model: "typed-model-1".into(),
             effort: "high".into(),
         };
         worker.signature.attempt.as_mut().unwrap().tokens = 2000;
@@ -497,16 +500,17 @@ fn run_knowledge_task(model: bool, private_notes: bool) {
             "example/knowledge",
             AdmittedWorkerSettings {
                 execution: if model {
-                    WorkerExecutionV3::Model {
+                    WorkerExecutionV4::Model {
                         provider: "personal".into(),
                         provider_kind: "fixture".into(),
-                        principal_id: Some(policy.clone()),
-                        model: "typed-model".into(),
+                        authority: af_contracts::task::plan::ModelAuthorityV1::principal(Some(
+                            policy.clone(),
+                        )),
+                        model: "typed-model-1".into(),
                         effort: "high".into(),
-                        pi: None,
                     }
                 } else {
-                    WorkerExecutionV3::Command {}
+                    WorkerExecutionV4::Command {}
                 },
                 invocation_policy_id: policy,
             },
@@ -515,7 +519,7 @@ fn run_knowledge_task(model: bool, private_notes: bool) {
     let (plan, graph) = compiler.compile(&cas, &revision, &pipeline.name).unwrap();
     let plan_id = cas
         .put_artifact(
-            EXECUTION_PLAN_V5,
+            EXECUTION_PLAN_V6,
             producer(),
             vec![revision.clone()],
             None,
@@ -654,7 +658,7 @@ impl WorkerModelAdapter for NotesRetrievalModel {
         "fixture"
     }
     fn model_settings(&self) -> Option<(String, String)> {
-        Some(("typed-model".into(), "high".into()))
+        Some(("typed-model-1".into(), "high".into()))
     }
     fn invoke(
         &self,

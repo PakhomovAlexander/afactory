@@ -1,4 +1,5 @@
 //! Public Task-file path: captured authority survives CLI process boundaries and edits.
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -581,7 +582,7 @@ print(json.dumps({'type':'turn.failed','error':{'message':'fixture failed after 
     .unwrap();
     std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
     let registry = home.join("providers.toml");
-    std::fs::write(&registry,toml::to_string(&serde_json::json!({"version":5,"providers":[{"id":provider,"kind":kind,"auth_dir":home}]})).unwrap()).unwrap();
+    std::fs::write(&registry,toml::to_string(&serde_json::json!({"version":PROVIDER_REGISTRY_VERSION,"providers":[{"id":provider,"kind":kind,"auth_dir":home}]})).unwrap()).unwrap();
     let catalog_path = repo.join(".af/task-catalog.toml");
     let mut catalog: toml::Value =
         toml::from_str(&std::fs::read_to_string(&catalog_path).unwrap()).unwrap();
@@ -785,7 +786,7 @@ print(json.dumps({'type':'turn.failed','error':{'message':'fixture failed after 
         assert_eq!(shown["chargeable_tokens"], result["chargeable_tokens"]);
         assert_eq!(shown["attempts"], result["attempts"]);
         assert_eq!(std::fs::read_to_string(&calls).unwrap(), sent);
-        let cas = af_store::Cas::open(state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
         let store = af_store::EventStore::open_read_only(state.join("events.sqlite")).unwrap();
         let projection = store.task_projection(&cas, "review-cli").unwrap().unwrap();
         assert_eq!(projection.revision.limits.tokens, 10000);
@@ -812,7 +813,10 @@ print(json.dumps({'type':'turn.failed','error':{'message':'fixture failed after 
             String::from_utf8_lossy(&output.stderr)
         );
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(result["schema"], "af/task-inspection@23");
+        assert_eq!(
+            result["schema"],
+            af_contracts::schema_versions::TASK_INSPECTION
+        );
         assert_eq!(result["chargeable_tokens"], exact.to_string());
         assert_eq!(result["result"]["domain_conclusion"], "incomplete");
         assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
@@ -842,7 +846,7 @@ print(json.dumps({'type':'turn.failed','error':{'message':'fixture failed after 
             row.split_whitespace().any(|cell| cell == exact.to_string()),
             "{text}"
         );
-        let cas = af_store::Cas::open(state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
         let store = af_store::EventStore::open_read_only(state.join("events.sqlite")).unwrap();
         let projection = store.task_projection(&cas, "review-cli").unwrap().unwrap();
         let execution = projection.execution.unwrap();
@@ -1241,8 +1245,8 @@ fn implementation_embeds_the_same_locked_review_and_one_task_budget() {
     let alone = &standalone["review_rounds"][0];
     assert_eq!(review["outcome"], alone["outcome"]);
     assert_eq!(review["conclusion"], alone["conclusion"]);
-    let captured = af_store::Cas::open_existing(state.join("cas")).unwrap();
-    let separate = af_store::Cas::open_existing(standalone_state.join("cas")).unwrap();
+    let captured = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
+    let separate = crate::common::open_existing_task_cas(standalone_state.join("cas")).unwrap();
     for reviewer in ["bugs", "correctness"] {
         let embedded_result = captured
             .get_json(review["selected_results"][reviewer].as_str().unwrap())
@@ -1360,7 +1364,10 @@ fn plan_then_run_uses_captured_inputs_and_does_not_repeat_finished_attempts() {
     let temp = tempfile::tempdir().unwrap();
     let (repo, state) = fixture(temp.path());
     let planned = af(&repo, &state, &["plan", "--file", "ticket.json"]);
-    assert_eq!(planned["schema"], "af/task-inspection@23");
+    assert_eq!(
+        planned["schema"],
+        af_contracts::schema_versions::TASK_INSPECTION
+    );
     assert_eq!(planned["attempts"], 0);
     assert!(planned["plan"].is_object());
     assert!(planned["graph"].is_object());
@@ -1628,7 +1635,7 @@ print(json.dumps({{'schema':'af.worker-reply/1','outputs':{{'proposal':[p]}}}}))
                 "changes_requested"
             }
         );
-        let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
         let store = af_store::EventStore::open_read_only(state.join("events.sqlite")).unwrap();
         let task = store.task_projection(&cas, "review-cli").unwrap().unwrap();
         let execution = task.execution.unwrap();
@@ -1746,9 +1753,15 @@ print(json.dumps({{'schema':'af.worker-reply/1','outputs':{{'proposal':[p]}}}}))
                 ]);
                 assert!(shown.status.success(), "{shown:?}");
                 let archived: Value = serde_json::from_slice(&shown.stdout).unwrap();
-                assert_eq!(archived["schema"], "af/task-plan-inspection@7");
+                assert_eq!(
+                    archived["schema"],
+                    af_contracts::schema_versions::TASK_PLAN_INSPECTION
+                );
                 assert_eq!(archived["current_plan"], false);
-                assert_eq!(archived["graph"]["schema"], "af.compiled-task/6");
+                assert_eq!(
+                    archived["graph"]["schema"],
+                    af_contracts::schema_versions::COMPILED_TASK_SCHEMA_V7
+                );
                 let exported = cli(&[
                     "review",
                     "export",
@@ -1822,7 +1835,7 @@ fn native_review_preflight_commands_inspect_real_task_documents_and_refuse_empty
                 && error.contains("--uncommitted"),
             "actionable selector fix: {error}"
         );
-        let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
         let store = af_store::EventStore::open_read_only(state.join("events.sqlite")).unwrap();
         assert!(
             store.task_projection(&cas, "review-cli").unwrap().is_none(),
@@ -1834,7 +1847,10 @@ fn native_review_preflight_commands_inspect_real_task_documents_and_refuse_empty
     let explained = cli(&["task", "explain", "review-cli", "--json"]);
     assert!(explained.status.success(), "{explained:?}");
     let value: Value = serde_json::from_slice(&explained.stdout).unwrap();
-    assert_eq!(value["schema"], "af/task-inspection@23");
+    assert_eq!(
+        value["schema"],
+        af_contracts::schema_versions::TASK_INSPECTION
+    );
     assert!(value["plan"].is_object() && value["graph"].is_object());
     assert_eq!(value["attempts"], 0);
     let source = value["plan"]["inputs"]["source"]["snapshot_id"]
@@ -1987,7 +2003,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'cached_inp
     std::fs::write(
         &registry,
         format!(
-            "version=5\n[[providers]]\nid='proposal-author'\nkind='codex'\nauth_dir={}\n",
+            "version={PROVIDER_REGISTRY_VERSION}\n[[providers]]\nid='proposal-author'\nkind='codex'\nauth_dir={}\n",
             toml::Value::String(auth.display().to_string())
         ),
     )
@@ -2095,7 +2111,7 @@ fn native_review_facade_pins_independent_authority_candidate_and_base() {
         .unwrap();
     assert!(planned.status.success(), "{planned:?}");
     let plan: Value = serde_json::from_slice(&planned.stdout).unwrap();
-    let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let snapshot = |port: &str| {
         let id = plan["plan"]["inputs"][port]["snapshot_id"]
             .as_str()

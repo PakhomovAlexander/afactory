@@ -353,7 +353,7 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
         (mut telemetry, load): (crate::telemetry::RunTelemetry, tracing::Span),
     ) -> Result<Self, String> {
         let value = envelope(cas, &plan.compiled_graph_id)?;
-        if value.artifact_type != "af/CompiledTask@4" {
+        if value.artifact_type != af_graph::task::COMPILED_TASK_V5 {
             return Err("Task plan has no compiled Task graph".into());
         }
         let graph: CompiledTask =

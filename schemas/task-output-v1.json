@@ -10,15 +10,15 @@
   ],
   "properties": {
     "invocation_id": {
-      "$ref": "urn:af:schema:task-contracts:5#/$defs/digest"
+      "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
     },
     "outputs": {
       "type": "object",
       "propertyNames": {
-        "$ref": "urn:af:schema:task-contracts:5#/$defs/name"
+        "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
       },
       "additionalProperties": {
-        "$ref": "urn:af:schema:task-contracts:5#/$defs/artifactInput"
+        "$ref": "urn:af:schema:task-revision-contracts:1#/$defs/artifactInput"
       }
     }
   }

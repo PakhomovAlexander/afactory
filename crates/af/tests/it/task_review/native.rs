@@ -1,5 +1,6 @@
 //! Native entrypoints: these fixtures build no Campaign, RoundStarted event or translation host.
 use super::*;
+use af_contracts::schema_versions::COMPILED_TASK_FILE;
 #[path = "../../../../af-runtime/tests/it/support/schema_registry.rs"]
 mod schema_registry;
 use af_contracts::task::native_review::*;
@@ -2068,7 +2069,7 @@ pub(super) fn assert_current_plan_schemas(
             "af.pipeline/5",
         ),
         (
-            "compiled-task-v6.json",
+            COMPILED_TASK_FILE,
             serde_json::to_value(graph).unwrap(),
             "af.compiled-task/4",
         ),
@@ -2084,8 +2085,8 @@ pub(super) fn assert_current_plan_schemas(
         assert!(!validator.is_valid(&old));
         if file.starts_with("compiled") {
             for reference in [
-                "urn:af:schema:task-inspection:23#/properties/graph",
-                "urn:af:schema:task-plan-inspection:7#/properties/graph",
+                "urn:af:schema:task-inspection:24#/properties/graph",
+                "urn:af:schema:task-plan-inspection:8#/properties/graph",
             ] {
                 let enclosing = schema_registry::validator(reference);
                 assert!(enclosing.is_valid(&value), "{reference}");

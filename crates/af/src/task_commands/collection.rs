@@ -7,11 +7,11 @@
 use std::path::Path;
 
 use af_contracts::task::collection::collected_time;
+use af_store::EventStore;
 use af_store::store::task::collection::{
     CollectedTask, CollectionCandidate, CollectionDisposition, CollectionOutcome, CollectionPlan,
     StoreTotals, TaskFootprint,
 };
-use af_store::{Cas, EventStore};
 use serde_json::{Value, json};
 
 use super::{state_path, store_present};
@@ -38,7 +38,8 @@ pub(crate) fn gc(
     let older_than_ms = older_than_days
         .checked_mul(DAY_MS)
         .ok_or("--older-than is too large")?;
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let (plan, outcome) = if apply {
         // The gate leftovers of every Task this plan collects go first, and a Task whose cleanup
         // does not end done stays for a later `af task gc --apply` or sweep (ADR-0144); the

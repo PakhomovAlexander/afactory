@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:provider-models:5",
-  "title": "Provider models@5",
-  "$comment": "The machine-readable result of `af provider models` (ADR-0148): each Provider's model catalog as its harness's own local protocol answered it, token-free and without reading a credential \u2014 Claude Code's `list_models` control request on a stream-json session closed before any turn, Codex's `model/list` on a bare app-server. A catalog is what the harness offers, never every ID its API accepts (Claude Code's picker leaves out exact IDs the API still accepts), and never proof that this account can run a model: only the charged `af provider doctor` proves that. `state` is `listed` when the harness answered, `cli_refused` when the Provider CLI cannot start or does not accept af's invocation (exit 4), `unavailable` when the harness did not answer (exit 7); a Provider that is not listed has no models and only its `static_rules`, and nothing is invented. Every model ID, alias and effort level is in af's printable grammar; display names are bounded and pass af's credential filter. `resolution` is present only with `--resolve`: af never substitutes a model or an effort level, so `configuration` is null unless the catalog lists the exact ID and the effort level. Deliberately absent: account email or identity, credentials, the reasons on stderr, and any other Provider-authored text. Version 5 adds Antigravity (`agy acp session/new`); version 4 is neither printed nor read.",
+  "$id": "urn:af:schema:provider-models:6",
+  "title": "Provider models@6",
+  "$comment": "The machine-readable result of `af provider models` (ADR-0148): each Provider's model catalog as its harness's own local protocol answered it, token-free and without reading a credential \u2014 Claude Code's `list_models` control request on a stream-json session closed before any turn, Codex's `model/list` on a bare app-server. A catalog is what the harness offers, never every ID its API accepts (Claude Code's picker leaves out exact IDs the API still accepts), and never proof that this account can run a model: only the charged `af provider doctor` proves that. `state` is `listed` when the harness answered, `cli_refused` when the Provider CLI cannot start or does not accept af's invocation (exit 4), `unavailable` when the harness did not answer (exit 7); a Provider that is not listed has no models and only its `static_rules`, and nothing is invented. Every model ID, alias and effort level is in af's printable grammar; display names are bounded and pass af's credential filter. `resolution` is present only with `--resolve`: af never substitutes a model or an effort level, so `configuration` is null unless the catalog lists the exact ID and the effort level. Deliberately absent: account email or identity, credentials, the reasons on stderr, and any other Provider-authored text. Version 5 adds Antigravity (`agy acp session/new`); version 4 is neither printed nor read. Version 6 takes catalog source labels from compiled Provider descriptors.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -14,7 +14,7 @@
   ],
   "properties": {
     "schema": {
-      "const": "af/provider-models@5"
+      "const": "af/provider-models@6"
     },
     "exit_code": {
       "$comment": "0 every catalog listed; 4 some Provider's CLI cannot start or is incompatible, which outranks 7; 7 some catalog is unavailable.",
@@ -72,12 +72,7 @@
           "minLength": 1
         },
         "kind": {
-          "enum": [
-            "claude",
-            "codex",
-            "antigravity",
-            "pi"
-          ]
+          "$ref": "urn:af:schema:task-provider-contracts:1#/$defs/providerKind"
         },
         "state": {
           "enum": [
@@ -87,12 +82,8 @@
           ]
         },
         "source": {
-          "enum": [
-            "claude list_models",
-            "codex app-server model/list",
-            "agy acp session/new",
-            "AF Pi SDK host catalog"
-          ]
+          "type": "string",
+          "pattern": "^[ -~]{1,128}$(?![\\s\\S])"
         },
         "harness_version": {
           "oneOf": [
@@ -240,16 +231,11 @@
         },
         {
           "if": {
-            "properties": {
-              "kind": {
-                "const": "pi"
-              }
-            }
-          },
-          "then": {
             "required": [
               "catalog_page"
-            ],
+            ]
+          },
+          "then": {
             "properties": {
               "models": {
                 "items": {
@@ -291,11 +277,6 @@
             ]
           },
           "else": {
-            "not": {
-              "required": [
-                "catalog_page"
-              ]
-            },
             "properties": {
               "models": {
                 "items": {

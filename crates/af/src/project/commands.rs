@@ -8,7 +8,7 @@
 use super::{Checkout, Log, ProjectStore, Registered, WorkspacePaths, adopt, require_checkout};
 use crate::cli::{ProjectCommand, WorkspaceCommand};
 use af_contracts::project::SurveyRecordedPayloadV1;
-use af_store::{Cas, EventStore};
+use af_store::EventStore;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -480,7 +480,8 @@ fn uncollected(state: &Path) -> Result<Vec<String>, String> {
     if !state.join("events.sqlite").is_file() {
         return Ok(Vec::new());
     }
-    let cas = Cas::open_existing(state.join("cas")).map_err(|error| error.to_string())?;
+    let cas = crate::providers::open_existing_task_cas(state.join("cas"))
+        .map_err(|error| error.to_string())?;
     let events = EventStore::open_read_only(state.join("events.sqlite"))
         .map_err(|error| error.to_string())?;
     events.task_ids(&cas).map_err(|error| error.to_string())

@@ -7,7 +7,9 @@
 //! task cancel` stops, after which a foreground run resumes it and prints its progress lines and
 //! last line.
 
-use af_store::{Cas, EventStore};
+#[cfg(target_os = "linux")]
+use af_store::Cas;
+use af_store::EventStore;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -2890,7 +2892,7 @@ fn wake_cli_pi_next_rotates_registrations_and_recovers_earlier_unclaimed_backoff
     let grant = f.owner.join("grant.json");
     let granted = document(&f.grant(&f.state, &grant).output().unwrap(), 0, None);
     let store = EventStore::open(f.state.join("events.sqlite")).unwrap();
-    let cas = Cas::open_existing(f.state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
     let clock = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -3060,7 +3062,7 @@ fn wake_cli_pi_traversal_isolates_routes_and_foreground_drain_across_restart() {
     ];
     let sessions = ["original-one", "original-two"];
     let mut store = EventStore::open(f.state.join("events.sqlite")).unwrap();
-    let cas = Cas::open_existing(f.state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
     let clock = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -4072,7 +4074,7 @@ fn a_candidate_is_materialized_diffed_and_delivered_through_its_verification() {
         std::fs::read_to_string(delivered.join("added.txt")).unwrap(),
         "added\n"
     );
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let store = EventStore::open_read_only(state.join("events.sqlite")).unwrap();
     let task = store
         .task_projection(&cas, "chain-verify")
@@ -5155,7 +5157,7 @@ fn an_unchanged_wait_rechecks_artifact_bytes_before_its_next_observation() {
         &af(&repo, &state, &["task", "plan", "--file", "ticket.json"]),
         0,
     );
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let mut store = EventStore::open(state.join("events.sqlite")).unwrap();
     let lease = store
         .take_task_lease(&cas, task, "wait-integrity", 60_000)
@@ -5228,7 +5230,7 @@ fn completion_inside_wait_observation(point: &str, refreshed: bool, initially_ru
         0,
     );
     let task = "gc-newer";
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let mut store = EventStore::open(state.join("events.sqlite")).unwrap();
     let plan_id = store
         .task_projection(&cas, task)
@@ -5457,7 +5459,7 @@ fn winning_history_inside_wait_discovery(previously_matching: bool) {
         ),
         0,
     );
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let mut store = EventStore::open(state.join("events.sqlite")).unwrap();
     let history_plan = store
         .task_projection(&cas, "history-race")
@@ -5811,7 +5813,7 @@ impl WakeFairFixture {
     fn fill_inbox(&self) {
         // Public journal/receiver paths isolate native traversal from extraction scheduling.
         let store = EventStore::open(self.state.join("events.sqlite")).unwrap();
-        let cas = Cas::open_existing(self.state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(self.state.join("cas")).unwrap();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

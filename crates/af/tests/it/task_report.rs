@@ -5,6 +5,8 @@
 //! credential, Provider or model is involved. Every case edits the starter the way a developer
 //! would, re-pins its packages and commits, so the kernel captures the edit as authority.
 
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
+use af_contracts::schema_versions::TASK_INSPECTION_FILE;
 use af_contracts::task::report_domain::*;
 use af_store::Cas;
 use serde_json::{Value, json};
@@ -157,7 +159,7 @@ pub(crate) fn start(repo: &Path, state: &Path, code: i32) -> Value {
         &["task", "start", "--execute", "--file", "report.json"],
         code,
     );
-    schemas::valid(&schemas::validator("task-inspection-v23.json"), &done);
+    schemas::valid(&schemas::validator(TASK_INSPECTION_FILE), &done);
     done
 }
 
@@ -297,7 +299,7 @@ fn the_report_starter_runs_to_verified_with_three_command_attempts_and_writes_it
     assert!(done["result"]["outputs"]["snapshot"].is_null());
 
     // Every receipt names the one source Snapshot the report was written and checked against.
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let snapshot = revision_input(&cas, &done, "source")["snapshot_id"]
         .as_str()
         .unwrap()
@@ -479,7 +481,7 @@ fn a_citation_that_does_not_name_a_text_line_fails_report_check_before_the_verif
             done["attempts"], 2,
             "{case}: author and checks, never the verifier"
         );
-        let cas = Cas::open_existing(state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
         let (verification, checks) = receipts(&cas, &done);
         assert!(verification.evaluation_id.is_none(), "{case}");
         assert_eq!(
@@ -513,7 +515,7 @@ fn a_report_task_without_report_sources_reads_the_empty_set() {
     git(&repo, &["commit", "-qam", "no sources"]);
     let done = start(&repo, &state, 0);
     assert_eq!(done["result"]["acceptance"], "satisfied");
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let sources = revision_input(&cas, &done, "sources");
     let id = sources["artifact_ids"][0].as_str().unwrap();
     let sources = payload(&cas, id, REPORT_SOURCES_V1);
@@ -580,7 +582,7 @@ fn a_negative_verdict_stays_unsatisfied() {
     assert_eq!(done["attempts"], 3);
     assert_eq!(done["result"]["acceptance"], "unsatisfied");
     assert_eq!(done["result"]["domain_conclusion"], "changes_requested");
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let (verification, _) = receipts(&cas, &done);
     assert_eq!(
         verification.outcome,
@@ -648,7 +650,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':tokens,'cached
     let providers = home.join("providers.toml");
     std::fs::write(
         &providers,
-        toml::to_string(&json!({"version":5,"providers":[{
+        toml::to_string(&json!({"version":PROVIDER_REGISTRY_VERSION,"providers":[{
             "id":"codex-fixture","kind":"codex","auth_dir":home
         }]}))
         .unwrap(),
@@ -701,7 +703,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':tokens,'cached
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
     let done = cli(&["task", "start", "--execute", "--file", "report.json"]);
-    schemas::valid(&schemas::validator("task-inspection-v23.json"), &done);
+    schemas::valid(&schemas::validator(TASK_INSPECTION_FILE), &done);
     assert_eq!(done["state"]["phase"], "finished", "{done}");
     assert_eq!(done["state"]["outcome"], "exhausted");
     assert_eq!(done["state"]["cause"], "budget");
@@ -716,7 +718,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':tokens,'cached
             "completed"
         );
     }
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let (verification, _) = receipts(&cas, &done);
     assert_eq!(
         verification.outcome,
@@ -804,7 +806,7 @@ fn a_verifier_evaluation_that_names_another_snapshot_is_refused_at_output_admiss
     );
     let done = start(&repo, &state, 6);
     assert_ne!(done["result"]["acceptance"], "satisfied");
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let message = diagnostic(&cas, &done, "root.nodes.verify").unwrap();
     assert!(
         message.contains("names source Snapshot sha256:000"),
@@ -839,7 +841,7 @@ fn an_author_may_add_scratch_but_an_author_that_edits_its_source_fails_its_attem
     let done = start(&repo, &state, 6);
     assert_eq!(done["attempts"], 1);
     assert_ne!(done["result"]["acceptance"], "satisfied");
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let message = diagnostic(&cas, &done, "root.nodes.author").unwrap();
     assert!(
         message.contains("Execute-checks reviewer changed its declared source: README.md"),
@@ -1192,7 +1194,7 @@ fn a_task_kind_package_maps_another_business_kind_to_the_report_profile() {
     let done = start(&repo, &state, 0);
     assert_eq!(done["attempts"], 3);
     assert_eq!(done["result"]["acceptance"], "satisfied");
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let revision = cas.get_json(done["revision_id"].as_str().unwrap()).unwrap();
     assert_eq!(revision["payload"]["kind"], "research");
     assert_eq!(
@@ -1345,7 +1347,7 @@ fn customer_report_dependencies_follow_typed_contracts_and_graph_producers() {
         let done = start(&repo, &state, 0);
         assert_eq!(done["result"]["acceptance"], "satisfied");
         assert_eq!(done["attempts"], 3 + count);
-        let cas = Cas::open_existing(state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
         let (verification, _) = receipts(&cas, &done);
         let evaluation_id = verification.evaluation_id.as_deref().unwrap();
         let accepted = cas

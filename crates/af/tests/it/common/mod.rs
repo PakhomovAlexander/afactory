@@ -811,6 +811,20 @@ pub fn account_resolver(directory: &Path) -> PathBuf {
     library
 }
 
+/// Reopen the Store for a Task captured by the CLI, with the same linked Provider authority.
+pub fn open_existing_task_cas(
+    path: impl AsRef<std::path::Path>,
+) -> Result<af_store::Cas, af_store::CasError> {
+    let catalog = af_runner::provider::ProviderCatalogView::new([
+        af_runner_claude::PROVIDER.authority,
+        af_runner_codex::PROVIDER.authority,
+        af_runner_antigravity::PROVIDER.authority,
+        af_runner_pi::PROVIDER.authority,
+    ])
+    .unwrap();
+    Ok(af_store::Cas::open_existing(path)?.with_provider_catalog(&catalog))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

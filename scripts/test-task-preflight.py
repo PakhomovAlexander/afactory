@@ -45,7 +45,7 @@ class Preflight(unittest.TestCase):
         retired = copy.deepcopy(self.inspection)
         for version in (18, 21):
             retired["schema"] = f"af/task-inspection@{version}"
-            with self.assertRaisesRegex(ValueError, r"expected af task explain --json \(@22\)"):
+            with self.assertRaisesRegex(ValueError, r"unsupported task inspection schema"):
                 MODULE.report(retired, self.checklist, self.now)
 
     def test_retired_campaign_plan_is_refused_without_a_reader(self):

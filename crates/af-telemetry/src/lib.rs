@@ -2,8 +2,9 @@
 //! state root's `telemetry/`, never in a Task or Campaign Store, and never read by the kernel's
 //! execution authority.
 //!
-//! A leaf crate: it links nothing in the workspace, and `af-process` never links it
-//! (ADR-0026). The write side — [`record`], [`segment::writer`], [`blob`], [`redact`],
+//! Its only workspace dependency is the `af-provider-api` leaf, which supplies the stream
+//! decoding interface. `af-process` never links Telemetry (ADR-0026). The write side —
+//! [`record`], [`segment::writer`], [`blob`], [`redact`],
 //! [`level`], [`subscriber`], [`trace`], [`dirs`], [`process`], [`stream`], [`content`] — is
 //! for every crate that records. The read side — [`segment::reader`], [`index`], [`status`],
 //! [`view`], [`ledger`], [`accounting`], [`turns`], [`content_view`], [`budget`],

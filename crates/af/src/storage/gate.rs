@@ -250,7 +250,8 @@ pub(crate) fn retry_in_store(state: &Path) -> Vec<Attempted> {
     }
     let opened = (|| -> Result<(Cas, EventStore), String> {
         Ok((
-            Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?,
+            crate::providers::open_existing_task_cas(state.join("cas"))
+                .map_err(|e| e.to_string())?,
             EventStore::open(state.join("events.sqlite")).map_err(|e| e.to_string())?,
         ))
     })();
@@ -282,7 +283,8 @@ fn pending_in_store(state: &Path) -> Vec<String> {
 fn pending_leftovers(state: &Path) -> Vec<(String, Leftovers)> {
     let opened = (|| -> Result<(Cas, EventStore), String> {
         Ok((
-            Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?,
+            crate::providers::open_existing_task_cas(state.join("cas"))
+                .map_err(|e| e.to_string())?,
             EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?,
         ))
     })();
@@ -317,7 +319,8 @@ pub(crate) fn before_collection(state: &Path, task_id: &str, keep: bool) -> Resu
     if !is_pending(state, task_id).map_err(unknown)? {
         return Ok(());
     }
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| unknown(e.to_string()))?;
+    let cas = crate::providers::open_existing_task_cas(state.join("cas"))
+        .map_err(|e| unknown(e.to_string()))?;
     let mut store =
         EventStore::open(state.join("events.sqlite")).map_err(|e| unknown(e.to_string()))?;
     match retry_one(&cas, &mut store, task_id, true) {
@@ -341,7 +344,8 @@ pub(crate) fn before_collection(state: &Path, task_id: &str, keep: bool) -> Resu
 /// Whether the finished Task `task_id` of the Store at `state` still has gate leftovers no done
 /// cleanup removed, read-only.
 fn is_pending(state: &Path, task_id: &str) -> Result<bool, String> {
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     match store

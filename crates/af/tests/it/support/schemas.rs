@@ -9,10 +9,21 @@ use serde_json::Value;
 
 /// A validator for one published schema file, resolved against the whole shipped closure.
 pub fn validator(name: &str) -> jsonschema::Validator {
-    let directory = std::env::var_os("AF_WORKSPACE_ROOT")
+    let root: Value =
+        serde_json::from_slice(&std::fs::read(directory().join(name)).unwrap()).unwrap();
+    validator_for(&root)
+}
+
+fn directory() -> std::path::PathBuf {
+    std::env::var_os("AF_WORKSPACE_ROOT")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .join("schemas");
+        .join("schemas")
+}
+
+/// Validate a schema that is embedded in an output document.
+pub fn validator_for(root: &Value) -> jsonschema::Validator {
+    let directory = directory();
     let mut registry = jsonschema::Registry::new();
     for entry in std::fs::read_dir(&directory).unwrap() {
         let path = entry.unwrap().path();
@@ -27,12 +38,10 @@ pub fn validator(name: &str) -> jsonschema::Validator {
             .add(id, jsonschema::Resource::from_contents(value))
             .unwrap();
     }
-    let root: Value =
-        serde_json::from_slice(&std::fs::read(directory.join(name)).unwrap()).unwrap();
     let registry = registry.prepare().unwrap();
     jsonschema::options()
         .with_registry(&registry)
-        .build(&root)
+        .build(root)
         .unwrap()
 }
 

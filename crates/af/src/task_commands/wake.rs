@@ -243,7 +243,7 @@ fn open(inspect: &crate::cli::TaskInspectArgs) -> Result<(PathBuf, Cas, EventSto
     }
     let (_, state) = state_path(&inspect.repo, inspect.state.as_deref())?;
     require_store(&state)?;
-    let cas = Cas::open_existing(state.join("cas")).map_err(err)?;
+    let cas = crate::providers::open_existing_task_cas(state.join("cas")).map_err(err)?;
     let store = EventStore::open(state.join("events.sqlite")).map_err(err)?;
     Ok((state, cas, store))
 }

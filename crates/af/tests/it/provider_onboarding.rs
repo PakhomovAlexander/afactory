@@ -7,6 +7,9 @@
 //! tests therefore assert absence as much as presence: no login child, no Provider-authored text
 //! in the documents, no account identity anywhere.
 
+use af_contracts::schema_versions::{
+    PI_PROVIDER_SETUP_FILE, PROVIDER_MODELS_FILE, PROVIDER_SETUP_FILE, PROVIDER_STATUS_FILE,
+};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -191,7 +194,7 @@ fn setup_requires_an_explicit_opt_in_before_any_login() {
     assert_eq!(code(&output), 3, "{}", err(&output));
     assert!(!auth.join("login-log").exists());
     let value = document(&output);
-    valid("provider-setup-v3.json", &value);
+    valid(PROVIDER_SETUP_FILE, &value);
     assert_eq!(value["result"], "human_action_required");
     assert_eq!(value["login_launched"], false);
     assert_eq!(value["next_action"]["kind"], "interactive_login");
@@ -242,7 +245,7 @@ fn an_authenticated_context_registers_without_a_login() {
     );
     assert!(err(&output).is_empty(), "{}", err(&output));
     let value = document(&output);
-    valid("provider-setup-v3.json", &value);
+    valid(PROVIDER_SETUP_FILE, &value);
     assert_eq!(value["result"], "registered");
     assert_eq!(value["provider"]["registered"], true);
     assert_eq!(value["provider"]["auth"], "authenticated");
@@ -277,7 +280,7 @@ fn documents_redact_identity_and_provider_output() {
         &["provider", "status", "--json", "--usage"],
     );
     let reported = document(&status);
-    valid("provider-status-v7.json", &reported);
+    valid(PROVIDER_STATUS_FILE, &reported);
 
     for rendered in [out(&setup), out(&status)] {
         for leaked in [
@@ -501,7 +504,7 @@ exit 64
     let fast = run(&["provider", "status", "--json"]);
     assert_eq!(code(&fast), 0, "{}", err(&fast));
     let reported = document(&fast);
-    valid("provider-status-v7.json", &reported);
+    valid(PROVIDER_STATUS_FILE, &reported);
     assert_eq!(reported["usage_requested"], false);
     let provider = reported["providers"][0].clone();
     assert_eq!(provider["id"], "codex-main");
@@ -516,7 +519,7 @@ exit 64
     let probed = run(&["provider", "status", "--json", "--usage"]);
     assert_eq!(code(&probed), 7, "{}", err(&probed));
     let reported = document(&probed);
-    valid("provider-status-v7.json", &reported);
+    valid(PROVIDER_STATUS_FILE, &reported);
     assert_eq!(reported["usage_requested"], true);
     assert_eq!(reported["exit_code"], 7);
     let provider = reported["providers"][0].clone();
@@ -617,15 +620,12 @@ fn pi_setup_status_and_exact_model_catalog_are_token_free_and_secret_free() {
             String::from_utf8_lossy(&setup.stderr)
         );
         let value: Value = serde_json::from_slice(&setup.stdout).unwrap();
-        valid("pi-provider-setup-v4.json", &value);
+        valid(PI_PROVIDER_SETUP_FILE, &value);
         for (args, schema) in [
-            (
-                vec!["provider", "status", "--json"],
-                "provider-status-v7.json",
-            ),
+            (vec!["provider", "status", "--json"], PROVIDER_STATUS_FILE),
             (
                 vec!["provider", "models", "pi-personal", "--json"],
-                "provider-models-v5.json",
+                PROVIDER_MODELS_FILE,
             ),
             (
                 vec![
@@ -644,7 +644,7 @@ fn pi_setup_status_and_exact_model_catalog_are_token_free_and_secret_free() {
                     },
                     "--json",
                 ],
-                "provider-models-v5.json",
+                PROVIDER_MODELS_FILE,
             ),
         ] {
             let out = invoke(&args);
@@ -656,8 +656,11 @@ fn pi_setup_status_and_exact_model_catalog_are_token_free_and_secret_free() {
             );
             let value: Value = serde_json::from_slice(&out.stdout).unwrap();
             valid(schema, &value);
-            if schema == "provider-status-v7.json" {
-                assert_eq!(value["schema"], "af/provider-status@7");
+            if schema == PROVIDER_STATUS_FILE {
+                assert_eq!(
+                    value["schema"],
+                    af_contracts::schema_versions::PROVIDER_STATUS
+                );
                 assert_eq!(value["providers"][0]["kind"], "pi");
                 assert_eq!(value["providers"][0]["auth"], "authenticated");
             }
@@ -688,7 +691,7 @@ fn pi_setup_status_and_exact_model_catalog_are_token_free_and_secret_free() {
             ]);
             assert!(page.status.success(), "{}", err(&page));
             let value = document(&page);
-            valid("provider-models-v5.json", &value);
+            valid(PROVIDER_MODELS_FILE, &value);
             assert_eq!(value["providers"][0]["models"].as_array().unwrap().len(), 6);
             assert_eq!(value["providers"][0]["catalog_page"]["total"], 70);
             assert_eq!(
@@ -731,14 +734,14 @@ fn pi_setup_status_and_exact_model_catalog_are_token_free_and_secret_free() {
             "--json",
         ]);
         assert!(!refused.status.success());
-        valid("pi-provider-setup-v4.json", &document(&refused));
+        valid(PI_PROVIDER_SETUP_FILE, &document(&refused));
         assert!(err(&refused).starts_with("af provider setup: "));
 
         // Losing one optional SDK installation leaves the registry readable and removable.
         std::fs::remove_file(&sdk).unwrap();
         let status = invoke(&["provider", "status", "--json"]);
         let value: Value = serde_json::from_slice(&status.stdout).unwrap();
-        valid("provider-status-v7.json", &value);
+        valid(PROVIDER_STATUS_FILE, &value);
         assert!(value["registry"]["warning"].is_null());
         assert_ne!(value["providers"][0]["auth"], "authenticated");
         assert!(!String::from_utf8_lossy(&status.stderr).contains("registry"));
@@ -796,7 +799,7 @@ fn pi_home_installation_is_authenticated_from_non_repository_home() {
         let status = invoke(cwd, &["provider", "status", "--json"]);
         assert_eq!(code(&status), 0, "{} {}", out(&status), err(&status));
         let value = document(&status);
-        valid("provider-status-v7.json", &value);
+        valid(PROVIDER_STATUS_FILE, &value);
         assert_eq!(value["providers"][0]["auth"], "authenticated");
     }
     let setup = invoke(&home, &setup_args);
@@ -847,7 +850,7 @@ fn pi_node_resolution_and_setup_refuse_repository_owned_path_before_spawn() {
         .unwrap();
     assert!(registered.status.success(), "{}", err(&registered));
     let registered_document = document(&registered);
-    valid("pi-provider-setup-v4.json", &registered_document);
+    valid(PI_PROVIDER_SETUP_FILE, &registered_document);
     assert_eq!(registered_document["outcome"], "registered");
     let registration = std::fs::read(fixture.path().join("providers.toml")).unwrap();
 
@@ -937,10 +940,10 @@ fn pi_node_resolution_and_setup_refuse_repository_owned_path_before_spawn() {
             );
             let value = document(&output);
             if args[1] == "setup" {
-                valid("pi-provider-setup-v4.json", &value);
+                valid(PI_PROVIDER_SETUP_FILE, &value);
                 assert_eq!(value["outcome"], "already_registered");
             } else {
-                valid("provider-status-v7.json", &value);
+                valid(PROVIDER_STATUS_FILE, &value);
                 assert_eq!(value["providers"][0]["auth"], "authenticated");
             }
         }
@@ -967,7 +970,7 @@ fn pi_node_resolution_and_setup_refuse_repository_owned_path_before_spawn() {
                 let value = document(&output);
                 if args[1] == "setup" {
                     assert_eq!(code(&output), 3, "{}", err(&output));
-                    valid("pi-provider-setup-v4.json", &value);
+                    valid(PI_PROVIDER_SETUP_FILE, &value);
                     assert_eq!(
                         value["detail"],
                         "Pi must use an installed SDK/Node outside repository-owned paths"
@@ -975,7 +978,7 @@ fn pi_node_resolution_and_setup_refuse_repository_owned_path_before_spawn() {
                     assert!(err(&output).starts_with("af provider setup: "));
                 } else {
                     assert_eq!(code(&output), 0, "{}", err(&output));
-                    valid("provider-status-v7.json", &value);
+                    valid(PROVIDER_STATUS_FILE, &value);
                     assert_eq!(value["providers"][0]["auth"], "unavailable");
                     let human = invoke(absolute_path.as_os_str(), &["provider", "status"]);
                     assert!(
@@ -1044,7 +1047,7 @@ fn pi_setup_discovers_managed_launcher_without_executing_it_and_refuses_unsafe_v
     let refused = |output: Output| {
         assert_eq!(code(&output), 3, "{} {}", out(&output), err(&output));
         let value = document(&output);
-        valid("pi-provider-setup-v4.json", &value);
+        valid(PI_PROVIDER_SETUP_FILE, &value);
         assert_eq!(value["outcome"], "human_action_required");
         assert!(err(&output).starts_with("af provider setup: "));
         assert!(err(&output).contains(value["detail"].as_str().unwrap()));
@@ -1072,7 +1075,7 @@ fn pi_setup_discovers_managed_launcher_without_executing_it_and_refuses_unsafe_v
     std::fs::rename(&saved, &sdk).unwrap();
     let output = setup();
     assert_eq!(code(&output), 0, "{} {}", out(&output), err(&output));
-    valid("pi-provider-setup-v4.json", &document(&output));
+    valid(PI_PROVIDER_SETUP_FILE, &document(&output));
     assert_eq!(document(&output)["outcome"], "registered");
     assert!(err(&output).is_empty());
     let registry = std::fs::read_to_string(root.path().join("providers.toml")).unwrap();
@@ -1134,7 +1137,7 @@ fn pi_failed_setup_emits_safe_json_and_human_stderr_for_probe_and_registration_c
         );
         if json {
             let value = document(output);
-            valid("pi-provider-setup-v4.json", &value);
+            valid(PI_PROVIDER_SETUP_FILE, &value);
             assert_eq!(value["outcome"], outcome);
             assert!(err(output).contains(value["detail"].as_str().unwrap()));
         } else {
@@ -1162,7 +1165,7 @@ fn pi_failed_setup_emits_safe_json_and_human_stderr_for_probe_and_registration_c
     assert_eq!(code(&setup("pi-one", true)), 0);
     let repeated = setup("pi-one", true);
     assert_eq!(code(&repeated), 0);
-    valid("pi-provider-setup-v4.json", &document(&repeated));
+    valid(PI_PROVIDER_SETUP_FILE, &document(&repeated));
     assert_eq!(document(&repeated)["outcome"], "already_registered");
     assert!(err(&repeated).is_empty());
     for json in [true, false] {
@@ -1252,7 +1255,7 @@ fn pi_early_setup_refusals_have_schema_valid_json_and_safe_stderr_without_invent
             .unwrap();
         assert_eq!(code(&output), 3, "{} {}", out(&output), err(&output));
         let value = document(&output);
-        valid("pi-provider-setup-v4.json", &value);
+        valid(PI_PROVIDER_SETUP_FILE, &value);
         assert_eq!(!value["id"].is_null(), valid_id);
         assert_eq!(!value["backend"].is_null(), valid_backend);
         assert_eq!(value["outcome"], "human_action_required");

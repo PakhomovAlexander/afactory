@@ -1,4 +1,5 @@
 //! Execute the actual emitted starter packages and their public contracts through the CLI.
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -748,7 +749,7 @@ fn fixture_pi_family_compiles_current_receipts_exact_roles_and_local_checks() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(bin.join("npx"), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    std::fs::write(home.join("providers.toml"), toml::to_string(&json!({"version":5,"providers":[
+    std::fs::write(home.join("providers.toml"), toml::to_string(&json!({"version":PROVIDER_REGISTRY_VERSION,"providers":[
         {"id":"pi-kimi","kind":"pi","backend":"kimi-coding","auth_dir":home,"sdk_entrypoint":sdk},
         {"id":"codex-main","kind":"codex","auth_dir":codex_auth}
     ]})).unwrap()).unwrap();
@@ -860,7 +861,7 @@ fn fixture_pi_family_compiles_current_receipts_exact_roles_and_local_checks() {
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
         let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
         let envelope = cas.get_json(result["plan_id"].as_str().unwrap()).unwrap();
-        assert_eq!(envelope["type"], "af/ExecutionPlan@5");
+        assert_eq!(envelope["type"], af_contracts::task::EXECUTION_PLAN_V6);
         let plan: af_contracts::task::plan::ExecutionPlan =
             serde_json::from_value(envelope["payload"].clone()).unwrap();
         plan.validate().unwrap();
@@ -880,9 +881,9 @@ fn fixture_pi_family_compiles_current_receipts_exact_roles_and_local_checks() {
             let execution = &bindings["root.slots.implementer"]["execution"];
             assert_eq!(execution["model"], "k3");
             assert_eq!(execution["effort"], "high");
-            assert_eq!(execution["pi"]["backend"], "kimi-coding");
-            assert_eq!(execution["pi"]["identity_mode"], "unavailable");
-            assert!(execution["principal_id"].is_null());
+            assert_eq!(execution["authority"]["pi"]["backend"], "kimi-coding");
+            assert_eq!(execution["authority"]["pi"]["identity_mode"], "unavailable");
+            assert!(execution["authority"]["principal_id"].is_null());
         }
         let graph = cas.get_json(&plan.compiled_graph_id).unwrap();
         let graph_text = graph.to_string();

@@ -15,6 +15,8 @@
 
 use std::collections::BTreeSet;
 
+pub use af_telemetry::stream::Harness;
+
 // The credential rules moved to the telemetry leaf crate, the one redaction implementation
 // (ADR-0153); af-runner keeps its names.
 pub use af_telemetry::redact::{
@@ -38,11 +40,8 @@ const FIX_MARKERS: [&str; 8] = [
     "brew upgrade",
 ];
 
-/// What an argument parser prints when it refuses an option or argument it does not know:
-/// commander (`error: unknown option '--safe-mode'`), clap (`error: unexpected argument '--stdio'
-/// found`), Go flag (`flags provided but not defined: -foo`, `flag provided but not defined`,
-/// `flag needs an argument`), argparse and getopt (`unrecognized arguments`, `unrecognised option`).
-const INVOCATION_ERROR_MARKERS: [&str; 12] = [
+/// Common argument-parser diagnostics. Adapters can recognize additional native spellings.
+const INVOCATION_ERROR_MARKERS: [&str; 9] = [
     "unknown option",
     "unexpected argument",
     "unrecognized option",
@@ -52,10 +51,18 @@ const INVOCATION_ERROR_MARKERS: [&str; 12] = [
     "unrecognised argument",
     "unrecognised subcommand",
     "unknown argument",
-    "flags provided but not defined",
-    "flag provided but not defined",
-    "flag needs an argument",
 ];
+
+/// Native framing and invocation diagnostics for a CLI protocol. Adapters construct and
+/// confine the command and own interpretation of the complete capture and its cleanup.
+pub trait CliProtocol: af_provider_api::HarnessStreamParser {
+    const HARNESS: Harness;
+
+    /// Receives lowercased, unframed native diagnostics only.
+    fn invocation_error(&self, _native_text: &str) -> bool {
+        false
+    }
+}
 
 /// One option af passes: the spelling it emits, and the long name a help page lists it under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,7 +226,7 @@ fn is_option_name(name: &str) -> bool {
 
 /// Whether a process's own words say it refused af's arguments: an unknown, unexpected or
 /// unrecognized option, argument or subcommand, or a usage block printed in place of any work.
-pub fn is_invocation_error(text: &str) -> bool {
+fn is_invocation_error(text: &str, adapter: impl FnOnce(&str) -> bool) -> bool {
     let lower = text.to_ascii_lowercase();
     INVOCATION_ERROR_MARKERS
         .iter()
@@ -227,6 +234,7 @@ pub fn is_invocation_error(text: &str) -> bool {
         || lower
             .lines()
             .any(|line| line.trim_start().starts_with("usage:"))
+        || adapter(&lower)
 }
 
 /// The one classification of a Worker process that left no parsable result, whatever its exit
@@ -237,13 +245,17 @@ pub fn is_invocation_error(text: &str) -> bool {
 /// other recognized one; then [`NativeFailureKind::Unknown`].
 ///
 /// [`NativeFailureKind::Unknown`]: crate::native_failure::NativeFailureKind::Unknown
-pub fn classify_without_result(
+pub(crate) fn classify_without_result(
+    adapter: impl Fn(&str) -> bool,
     stderr: &[u8],
     native_stdout: &str,
     native: &[crate::native_failure::NativeFailureKind],
 ) -> crate::native_failure::NativeFailureKind {
     use crate::native_failure::NativeFailureKind;
-    if is_invocation_error(&String::from_utf8_lossy(stderr)) || is_invocation_error(native_stdout) {
+    if is_invocation_error(&String::from_utf8_lossy(stderr), &adapter)
+        || is_invocation_error(native_stdout, &adapter)
+        || native.contains(&NativeFailureKind::UnsupportedInvocation)
+    {
         return NativeFailureKind::UnsupportedInvocation;
     }
     strongest_native_failure(native)
@@ -654,14 +666,14 @@ Options:
             "error: unrecognized subcommand 'app-server'",
             "Usage: claude [options] [command] [prompt]",
         ] {
-            assert!(is_invocation_error(text), "{text}");
+            assert!(is_invocation_error(text, |_| false), "{text}");
         }
         for text in [
             "Provider model at capacity",
             "error: request failed",
             "the usage limit was reached",
         ] {
-            assert!(!is_invocation_error(text), "{text}");
+            assert!(!is_invocation_error(text, |_| false), "{text}");
         }
     }
 
@@ -672,20 +684,36 @@ Options:
         use NativeFailureKind::*;
         let refused = b"error: unexpected argument '--ephemeral' found\nAuthentication required\n";
         assert_eq!(
-            classify_without_result(refused, "", &[AuthMissing, Network]),
+            classify_without_result(|_| false, refused, "", &[AuthMissing, Network]),
             UnsupportedInvocation
         );
         assert_eq!(
-            classify_without_result(b"", "error: unknown option '--safe-mode'", &[Capacity]),
+            classify_without_result(
+                |_| false,
+                b"",
+                "error: unknown option '--safe-mode'",
+                &[Capacity]
+            ),
             UnsupportedInvocation
         );
         assert_eq!(
-            classify_without_result(b"warning: slow disk", "", &[Network, AuthExpired]),
+            classify_without_result(
+                |_| false,
+                b"warning: slow disk",
+                "",
+                &[Network, AuthExpired]
+            ),
             AuthExpired
         );
-        assert_eq!(classify_without_result(b"", "", &[Unknown, Quota]), Quota);
-        assert_eq!(classify_without_result(b"", "", &[Unknown]), Unknown);
-        assert_eq!(classify_without_result(b"", "", &[]), Unknown);
+        assert_eq!(
+            classify_without_result(|_| false, b"", "", &[Unknown, Quota]),
+            Quota
+        );
+        assert_eq!(
+            classify_without_result(|_| false, b"", "", &[Unknown]),
+            Unknown
+        );
+        assert_eq!(classify_without_result(|_| false, b"", "", &[]), Unknown);
     }
 
     #[test]

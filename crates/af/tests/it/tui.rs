@@ -3,6 +3,7 @@
 //! line with what `af task plan` and `af task explain --tree` print for the same Task file, and
 //! its Tasks and Workers panes with what `af task show --json` records.
 
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -481,7 +482,7 @@ fn registered_machine(home: &Path) -> String {
     std::fs::write(
         &registry,
         format!(
-            "version = 5\n[[providers]]\nid = \"codex-fixture\"\nkind = \"codex\"\nauth_dir = {:?}\n",
+            "version = {PROVIDER_REGISTRY_VERSION}\n[[providers]]\nid = \"codex-fixture\"\nkind = \"codex\"\nauth_dir = {:?}\n",
             auth.canonicalize().unwrap().to_str().unwrap()
         ),
     )
@@ -1519,7 +1520,7 @@ fn d_removes_a_registered_provider_through_af_provider_remove() {
     let config = home.join("config/af");
     std::fs::create_dir_all(&config).unwrap();
     // Two registered Codex contexts, and a `codex` that answers its login status at once.
-    let mut registry = "version = 5\n".to_owned();
+    let mut registry = format!("version = {PROVIDER_REGISTRY_VERSION}\n");
     for id in ["codex-main", "codex-work"] {
         let auth = home.join(id);
         std::fs::create_dir(&auth).unwrap();

@@ -1,15 +1,6 @@
 //! Fixed Provider readiness context. No business inputs, package prompt or credentials.
 
-/// The whole stdin of a Provider admission Attempt, and the only text every probe, context digest
-/// and test reads: one line, one trailing newline, whose expected reply is exactly `OK`.
-///
-/// It says what it is for because a content-free instruction is scored on the CLI's static
-/// preamble alone: run from the empty attempt directory, Fable 5.1's safety classifier refused
-/// the bare instruction 14 times out of 14 and passed this text 6 times out of 6 (ADR-0147, "The
-/// admission probe states its purpose").
-pub const PROBE_INPUT: &[u8] = b"This is a Provider admission check by the af review tool: \
-it only verifies that this account can run the bound model. No file needs to be read and no \
-tool needs to be used. Reply with exactly: OK\n";
+pub use af_contracts::task::provider::PROBE_INPUT;
 
 /// The admission probe sent once more, in other words, when the bound model's safety
 /// classifier refused [`PROBE_INPUT`] itself (ADR-0208): a refusal of a 196-byte probe says

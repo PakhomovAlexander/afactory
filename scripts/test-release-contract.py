@@ -10,6 +10,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -251,6 +252,40 @@ class ReleaseContract(unittest.TestCase):
             self.assertEqual(PREFLIGHT.check(self.root), version)
             declaration = json.loads((self.root / 'scripts/release-contract.json').read_text())
             self.assertEqual(declaration['source'], 'a' * 40)
+
+    def test_current_graph_artifact_version_is_checked_independently_of_payload_schema(self):
+        path = self.root / 'schemas' / PREFLIGHT.af_wire.current_schema_filename('compiled-task')
+        document = json.loads(path.read_bytes())
+        payload_schema = PREFLIGHT.af_wire.current_const('compiled-task')
+        document['title'] = f'CompiledTask@4 ({payload_schema})'
+        path.write_text(json.dumps(document))
+        with self.assertRaisesRegex(ValueError, 'differs from the Python wire identity'):
+            PREFLIGHT.check(self.root)
+
+    def test_current_graph_filename_follows_the_payload_inventory(self):
+        family = 'compiled-task'
+        old = self.root / 'schemas' / PREFLIGHT.af_wire.current_schema_filename(family)
+        document = json.loads(old.read_bytes())
+        next_version = int(old.stem.rsplit('-v', 1)[1]) + 1
+        next_schema = f'af.{family}/{next_version}'
+        document['$id'] = f'urn:af:schema:{family}:{next_version}'
+        document['properties']['schema']['const'] = next_schema
+        new = old.with_name(f'{family}-v{next_version}.json')
+        new.write_text(json.dumps(document))
+
+        with self.assertRaisesRegex(ValueError, 'differs from the latest published schema'):
+            PREFLIGHT.check(self.root)
+        declaration = self.root / 'scripts/release-contract.json'
+        bound = json.loads(declaration.read_bytes())
+        old.write_text('{}')
+        bound['capabilities'] = PREFLIGHT.capabilities(self.root)
+        declaration.write_text(json.dumps(bound))
+        with patch.dict(PREFLIGHT.af_wire.CONSTANTS, {(family, 'schema'): next_schema}):
+            self.assertEqual(PREFLIGHT.af_wire.current_schema_filename(family), new.name)
+            self.assertEqual(PREFLIGHT.check(self.root), '0.15.1-rc.3')
+            new.unlink()
+            with self.assertRaisesRegex(ValueError, 'differs from the latest published schema'):
+                PREFLIGHT.check(self.root)
 
     def test_current_scenario_contracts_are_declared_and_drift_is_refused(self):
         policy = json.loads((ROOT / 'scripts/release-policy.json').read_text())

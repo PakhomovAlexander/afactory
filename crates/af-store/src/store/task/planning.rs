@@ -181,8 +181,11 @@ impl TaskProjection {
                 "Execution plan does not retain its exact generated proposal closure",
             ));
         }
-        let graph: af_graph::task::CompiledTask =
-            payload(cas, &plan.compiled_graph_id, "af/CompiledTask@4")?;
+        let graph: af_graph::task::CompiledTask = payload(
+            cas,
+            &plan.compiled_graph_id,
+            af_graph::task::COMPILED_TASK_V5,
+        )?;
         if graph.inputs != next.inputs
             || graph.validate_schema().is_err()
             || graph.scheduler_plan().map_err(conflict)?.order != graph.order

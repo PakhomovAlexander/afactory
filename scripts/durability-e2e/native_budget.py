@@ -15,6 +15,10 @@ from mock_provider import Ledger
 from native_recovery import process, until
 from native_smoke import literal, new_trial, write_json
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "performance"))
+from perflab import af_wire
+
+PROVIDER_REGISTRY_VERSION = af_wire.current_const("provider-registry", "version")
 ADMISSION = 4096
 AUTHOR = 16384
 TOTAL = ADMISSION + AUTHOR
@@ -73,7 +77,7 @@ def configure(root, name, binary, common_env, url, token):
     registry = home / "providers.toml"
     env["AF_PROVIDERS_FILE"] = str(registry)
     registry.write_text(
-        'version = 5\n[[providers]]\nid = "codex-personal"\nkind = "codex"\n'
+        f'version = {PROVIDER_REGISTRY_VERSION}\n[[providers]]\nid = "codex-personal"\nkind = "codex"\n'
         f"auth_dir = {json.dumps(str(home))}\n"
     )
     write_json(home / "fixture.json", {"task": name, "url": url})

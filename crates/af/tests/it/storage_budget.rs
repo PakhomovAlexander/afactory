@@ -5,6 +5,8 @@
 //! `af/TaskStorageSweep@2` receipt it leaves on the Task, an unknown total included; and the
 //! Claude history a Worker Attempt and an admission probe leave, removed by the adapter.
 
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
+use af_contracts::schema_versions::TASK_INSPECTION_FILE;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -847,8 +849,10 @@ fn claude_review(machine: &Machine) -> (PathBuf, PathBuf, PathBuf) {
     std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
     std::fs::write(
         &registry,
-        toml::to_string(&serde_json::json!({"version": 5, "providers": [
-            {"id": "claude-personal", "kind": "claude", "auth_dir": config}]}))
+        toml::to_string(
+            &serde_json::json!({"version": PROVIDER_REGISTRY_VERSION, "providers": [
+            {"id": "claude-personal", "kind": "claude", "auth_dir": config}]}),
+        )
         .unwrap(),
     )
     .unwrap();
@@ -1030,7 +1034,7 @@ fn the_sweep_that_ends_a_run_is_an_observation_of_its_task() {
     let (stdout, stderr) = text(&newer);
     assert!(newer.status.success(), "{stdout}\n{stderr}");
     let shown = json(&show("gc-newer", true));
-    schemas::valid(&schemas::validator("task-inspection-v23.json"), &shown);
+    schemas::valid(&schemas::validator(TASK_INSPECTION_FILE), &shown);
     let [sweep] = shown["storage_sweeps"].as_array().unwrap().as_slice() else {
         panic!("one storage sweep: {shown}");
     };
@@ -1396,7 +1400,7 @@ fn a_sweep_whose_remainder_cannot_be_measured_leaves_a_replayable_receipt_on_its
         machine.af(&repo, &[], &args)
     };
     let shown = json(&show(true));
-    schemas::valid(&schemas::validator("task-inspection-v23.json"), &shown);
+    schemas::valid(&schemas::validator(TASK_INSPECTION_FILE), &shown);
     let [sweep] = shown["storage_sweeps"].as_array().unwrap().as_slice() else {
         panic!("one storage sweep: {shown}");
     };

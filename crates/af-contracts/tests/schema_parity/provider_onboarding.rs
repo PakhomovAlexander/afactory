@@ -6,11 +6,12 @@
 //! credential, OAuth and raw-Provider fields that must stay unrepresentable.
 
 use super::{assert_invalid, assert_valid};
+use af_contracts::schema_versions::{PROVIDER_SETUP_FILE, PROVIDER_STATUS_FILE};
 use serde_json::{Value, json};
 
 fn status() -> Value {
     json!({
-        "schema": "af/provider-status@7",
+        "schema": af_contracts::schema_versions::PROVIDER_STATUS,
         "exit_code": 0,
         "usage_requested": false,
         "registry": {"path": "/home/o/.config/af/providers.toml", "warning": null},
@@ -38,18 +39,14 @@ fn a_host_denied_status_is_closed_and_cannot_claim_a_login() {
     denied["providers"][0]["auth"] = json!("probe_denied");
     denied["providers"][0]["credential"] = json!("none");
     denied["providers"][0]["usability"] = json!("unusable");
-    assert_valid("provider-status-v7.json", &denied);
+    assert_valid(PROVIDER_STATUS_FILE, &denied);
     let mut wrong = denied.clone();
     wrong["exit_code"] = json!(0);
-    assert_invalid(
-        "provider-status-v7.json",
-        &wrong,
-        "a denial cannot exit zero",
-    );
+    assert_invalid(PROVIDER_STATUS_FILE, &wrong, "a denial cannot exit zero");
     wrong = denied.clone();
     wrong["schema"] = json!("af/provider-status@3");
     assert_invalid(
-        "provider-status-v7.json",
+        PROVIDER_STATUS_FILE,
         &wrong,
         "the retired shape fails closed",
     );
@@ -57,7 +54,7 @@ fn a_host_denied_status_is_closed_and_cannot_claim_a_login() {
 
 fn setup() -> Value {
     json!({
-        "schema": "af/provider-setup@3",
+        "schema": af_contracts::schema_versions::PROVIDER_SETUP,
         "result": "registered",
         "exit_code": 0,
         "login_launched": false,
@@ -83,26 +80,18 @@ fn setup_denial_keeps_login_unknown_and_uses_its_own_exit_code() {
     denied["provider"]["auth"] = json!("unknown");
     denied["provider"]["usability"] = json!("unknown");
     denied["diagnostic"] = json!("host denied the Provider capability probe");
-    assert_valid("provider-setup-v3.json", &denied);
+    assert_valid(PROVIDER_SETUP_FILE, &denied);
     let mut wrong = denied.clone();
     wrong["schema"] = json!("af/provider-setup@1");
-    assert_invalid(
-        "provider-setup-v3.json",
-        &wrong,
-        "the retired setup version",
-    );
+    assert_invalid(PROVIDER_SETUP_FILE, &wrong, "the retired setup version");
     wrong = denied;
     wrong["provider"]["auth"] = json!("authenticated");
-    assert_invalid(
-        "provider-setup-v3.json",
-        &wrong,
-        "denial cannot prove login",
-    );
+    assert_invalid(PROVIDER_SETUP_FILE, &wrong, "denial cannot prove login");
 }
 
 #[test]
 fn status_states_are_stable_and_independent() {
-    assert_valid("provider-status-v7.json", &status());
+    assert_valid(PROVIDER_STATUS_FILE, &status());
 
     let window = json!({
         "window_minutes": 300,
@@ -113,14 +102,14 @@ fn status_states_are_stable_and_independent() {
     let mut probed = status();
     probed["usage_requested"] = json!(true);
     probed["providers"][0]["usage"] = json!({"state": "available", "windows": [window]});
-    assert_valid("provider-status-v7.json", &probed);
+    assert_valid(PROVIDER_STATUS_FILE, &probed);
 
     // The whole point of the usage axis: a probe that did not answer leaves authentication and
     // usability exactly where they were.
     let mut unavailable = probed.clone();
     unavailable["exit_code"] = json!(7);
     unavailable["providers"][0]["usage"] = json!({"state": "unavailable", "windows": []});
-    assert_valid("provider-status-v7.json", &unavailable);
+    assert_valid(PROVIDER_STATUS_FILE, &unavailable);
     assert_eq!(
         unavailable["providers"][0]["auth"],
         json!("authenticated"),
@@ -130,7 +119,7 @@ fn status_states_are_stable_and_independent() {
     let mut unsupported = probed.clone();
     unsupported["providers"][0]["credential"] = json!("api_key");
     unsupported["providers"][0]["usage"] = json!({"state": "unsupported", "windows": []});
-    assert_valid("provider-status-v7.json", &unsupported);
+    assert_valid(PROVIDER_STATUS_FILE, &unsupported);
 
     let mut ambient = status();
     ambient["providers"][0] = json!({
@@ -145,7 +134,9 @@ fn status_states_are_stable_and_independent() {
         "usability": "unusable",
         "usage": {"state": "not_applicable", "windows": []},
     });
-    assert_valid("provider-status-v7.json", &ambient);
+    assert_valid(PROVIDER_STATUS_FILE, &ambient);
+    ambient["providers"][0]["kind"] = json!("future-cli9");
+    assert_valid(PROVIDER_STATUS_FILE, &ambient);
 
     for (path, replacement, why) in [
         ("/exit_code", json!(1), "undocumented status exit code"),
@@ -155,7 +146,7 @@ fn status_states_are_stable_and_independent() {
             "status cannot prove usability",
         ),
         ("/providers/0/auth", json!("logged in"), "open auth state"),
-        ("/providers/0/kind", json!("gemini"), "unknown kind"),
+        ("/providers/0/kind", json!("Codex"), "malformed kind"),
         (
             "/providers/0/credential",
             json!("oauth-token"),
@@ -174,14 +165,14 @@ fn status_states_are_stable_and_independent() {
     ] {
         let mut invalid = status();
         *invalid.pointer_mut(path).unwrap() = replacement;
-        assert_invalid("provider-status-v7.json", &invalid, why);
+        assert_invalid(PROVIDER_STATUS_FILE, &invalid, why);
     }
 
     // Exit 7 is a claim about a requested probe, never about a skipped one.
     let mut unrequested = status();
     unrequested["exit_code"] = json!(7);
     assert_invalid(
-        "provider-status-v7.json",
+        PROVIDER_STATUS_FILE,
         &unrequested,
         "exit 7 without a usage request",
     );
@@ -191,7 +182,7 @@ fn status_states_are_stable_and_independent() {
     smuggled["providers"][0]["usage"]["windows"] = json!([{"window_minutes": 300, "used_percent": 42, "resets_at_unix": null,
             "reset_reported": false}]);
     assert_invalid(
-        "provider-status-v7.json",
+        PROVIDER_STATUS_FILE,
         &smuggled,
         "windows without an answered probe",
     );
@@ -199,11 +190,7 @@ fn status_states_are_stable_and_independent() {
     // An authenticated Provider may never be reported as unusable by a free status check.
     let mut demoted = status();
     demoted["providers"][0]["usability"] = json!("unusable");
-    assert_invalid(
-        "provider-status-v7.json",
-        &demoted,
-        "authenticated but unusable",
-    );
+    assert_invalid(PROVIDER_STATUS_FILE, &demoted, "authenticated but unusable");
 }
 
 /// Version 3: the directories the table names as found but not registered, with their next
@@ -213,18 +200,14 @@ fn status_names_what_it_found_unregistered_and_unreported_resets() {
     let mut found = status();
     found["found_unregistered"] = json!(["/home/o/.config/claude-work", "/home/o/.codex-acme"]);
     found["next_action"] = json!("af provider detect");
-    assert_valid("provider-status-v7.json", &found);
+    assert_valid(PROVIDER_STATUS_FILE, &found);
     let mut silent = found.clone();
     silent["next_action"] = json!(null);
-    assert_invalid(
-        "provider-status-v7.json",
-        &silent,
-        "found without a next action",
-    );
+    assert_invalid(PROVIDER_STATUS_FILE, &silent, "found without a next action");
     let mut idle = status();
     idle["next_action"] = json!("af provider detect");
     assert_invalid(
-        "provider-status-v7.json",
+        PROVIDER_STATUS_FILE,
         &idle,
         "a next action with nothing found",
     );
@@ -235,7 +218,7 @@ fn status_names_what_it_found_unregistered_and_unreported_resets() {
         "window_minutes": 10080, "used_percent": 88, "resets_at_unix": null,
         "reset_reported": false,
     }]});
-    assert_valid("provider-status-v7.json", &unreported);
+    assert_valid(PROVIDER_STATUS_FILE, &unreported);
     for (resets_at, reported, why) in [
         (json!(null), true, "a reported reset without its time"),
         (
@@ -247,7 +230,7 @@ fn status_names_what_it_found_unregistered_and_unreported_resets() {
         let mut invalid = unreported.clone();
         invalid["providers"][0]["usage"]["windows"][0]["resets_at_unix"] = resets_at;
         invalid["providers"][0]["usage"]["windows"][0]["reset_reported"] = json!(reported);
-        assert_invalid("provider-status-v7.json", &invalid, why);
+        assert_invalid(PROVIDER_STATUS_FILE, &invalid, why);
     }
 }
 
@@ -261,7 +244,7 @@ fn status_reports_a_cli_that_cannot_start_under_exit_4() {
     broken["providers"][0]["credential"] = json!("none");
     broken["providers"][0]["usability"] = json!("unusable");
     broken["providers"][0]["usage"] = json!({"state": "not_applicable", "windows": []});
-    assert_valid("provider-status-v7.json", &broken);
+    assert_valid(PROVIDER_STATUS_FILE, &broken);
 
     let mut with_usage = broken.clone();
     with_usage["usage_requested"] = json!(true);
@@ -272,7 +255,7 @@ fn status_reports_a_cli_that_cannot_start_under_exit_4() {
         .as_array_mut()
         .unwrap()
         .push(healthy);
-    assert_valid("provider-status-v7.json", &with_usage);
+    assert_valid(PROVIDER_STATUS_FILE, &with_usage);
 
     for (path, replacement, why) in [
         (
@@ -293,23 +276,19 @@ fn status_reports_a_cli_that_cannot_start_under_exit_4() {
     ] {
         let mut invalid = broken.clone();
         *invalid.pointer_mut(path).unwrap() = replacement;
-        assert_invalid("provider-status-v7.json", &invalid, why);
+        assert_invalid(PROVIDER_STATUS_FILE, &invalid, why);
     }
     let mut unexplained = status();
     unexplained["exit_code"] = json!(4);
     assert_invalid(
-        "provider-status-v7.json",
+        PROVIDER_STATUS_FILE,
         &unexplained,
         "exit 4 without a Provider whose CLI cannot start",
     );
     // The CLI's own words are Provider-authored text and never reach the document.
     let mut leaked = broken.clone();
     leaked["providers"][0]["cli_error"] = json!("Error: Missing optional dependency");
-    assert_invalid(
-        "provider-status-v7.json",
-        &leaked,
-        "Provider-authored CLI error",
-    );
+    assert_invalid(PROVIDER_STATUS_FILE, &leaked, "Provider-authored CLI error");
 }
 
 /// A Provider whose CLI starts but does not accept af's invocation is the second exit-4 kind
@@ -325,7 +304,7 @@ fn status_reports_an_incompatible_cli_under_exit_4() {
     incompatible["providers"][0]["credential"] = json!("none");
     incompatible["providers"][0]["usability"] = json!("unusable");
     incompatible["providers"][0]["usage"] = json!({"state": "not_applicable", "windows": []});
-    assert_valid("provider-status-v7.json", &incompatible);
+    assert_valid(PROVIDER_STATUS_FILE, &incompatible);
 
     for (path, replacement, why) in [
         (
@@ -346,7 +325,7 @@ fn status_reports_an_incompatible_cli_under_exit_4() {
     ] {
         let mut invalid = incompatible.clone();
         *invalid.pointer_mut(path).unwrap() = replacement;
-        assert_invalid("provider-status-v7.json", &invalid, why);
+        assert_invalid(PROVIDER_STATUS_FILE, &invalid, why);
     }
     for (key, value) in [
         ("cli_version", json!("2.1.101 (Claude Code)")),
@@ -355,7 +334,7 @@ fn status_reports_an_incompatible_cli_under_exit_4() {
     ] {
         let mut leaked = incompatible.clone();
         leaked["providers"][0][key] = value;
-        assert_invalid("provider-status-v7.json", &leaked, key);
+        assert_invalid(PROVIDER_STATUS_FILE, &leaked, key);
     }
 }
 
@@ -374,10 +353,10 @@ fn status_never_carries_personal_credential_or_provider_text() {
     ] {
         let mut leaked = status();
         leaked["providers"][0][key] = json!("leaked");
-        assert_invalid("provider-status-v7.json", &leaked, key);
+        assert_invalid(PROVIDER_STATUS_FILE, &leaked, key);
         let mut leaked_root = status();
         leaked_root[key] = json!("leaked");
-        assert_invalid("provider-status-v7.json", &leaked_root, key);
+        assert_invalid(PROVIDER_STATUS_FILE, &leaked_root, key);
     }
     let mut labelled = status();
     labelled["usage_requested"] = json!(true);
@@ -392,7 +371,7 @@ fn status_never_carries_personal_credential_or_provider_text() {
         }],
     });
     assert_invalid(
-        "provider-status-v7.json",
+        PROVIDER_STATUS_FILE,
         &labelled,
         "Provider-authored window label",
     );
@@ -400,11 +379,11 @@ fn status_never_carries_personal_credential_or_provider_text() {
 
 #[test]
 fn setup_outcomes_bind_result_exit_code_and_next_action() {
-    assert_valid("provider-setup-v3.json", &setup());
+    assert_valid(PROVIDER_SETUP_FILE, &setup());
 
     let mut already = setup();
     already["result"] = json!("already_registered");
-    assert_valid("provider-setup-v3.json", &already);
+    assert_valid(PROVIDER_SETUP_FILE, &already);
 
     // The safe non-interactive outcome: no login was started, and a human is given the exact
     // command instead of an OAuth exchange.
@@ -419,10 +398,10 @@ fn setup_outcomes_bind_result_exit_code_and_next_action() {
         "command": "af provider setup codex-main --kind codex --auth-dir /home/o/.codex --login",
     });
     human["diagnostic"] = json!("af refuses to start the codex CLI login outside a terminal");
-    assert_valid("provider-setup-v3.json", &human);
+    assert_valid(PROVIDER_SETUP_FILE, &human);
     let mut opt_in = human.clone();
     opt_in["next_action"]["kind"] = json!("interactive_login");
-    assert_valid("provider-setup-v3.json", &opt_in);
+    assert_valid(PROVIDER_SETUP_FILE, &opt_in);
 
     for (result, code, auth) in [
         ("provider_cli_missing", 4, "unknown"),
@@ -441,11 +420,11 @@ fn setup_outcomes_bind_result_exit_code_and_next_action() {
         };
         failed["provider"]["usability"] = json!(usability);
         failed["diagnostic"] = json!("af-authored reason");
-        assert_valid("provider-setup-v3.json", &failed);
+        assert_valid(PROVIDER_SETUP_FILE, &failed);
 
         let mut mismatched = failed.clone();
         mismatched["exit_code"] = json!(0);
-        assert_invalid("provider-setup-v3.json", &mismatched, "exit code drift");
+        assert_invalid(PROVIDER_SETUP_FILE, &mismatched, "exit code drift");
     }
 
     for (path, replacement, why) in [
@@ -462,7 +441,7 @@ fn setup_outcomes_bind_result_exit_code_and_next_action() {
     ] {
         let mut invalid = setup();
         *invalid.pointer_mut(path).unwrap() = replacement;
-        assert_invalid("provider-setup-v3.json", &invalid, why);
+        assert_invalid(PROVIDER_SETUP_FILE, &invalid, why);
     }
 
     // Success may not carry a next action, and a refusal may not claim registration.
@@ -472,7 +451,7 @@ fn setup_outcomes_bind_result_exit_code_and_next_action() {
         "command": "af provider setup codex-main --kind codex --login",
     });
     assert_invalid(
-        "provider-setup-v3.json",
+        PROVIDER_SETUP_FILE,
         &succeeded_with_action,
         "success with a pending human action",
     );
@@ -481,7 +460,7 @@ fn setup_outcomes_bind_result_exit_code_and_next_action() {
     refusal_claiming_success["exit_code"] = json!(5);
     refusal_claiming_success["diagnostic"] = json!("provider `codex-main` already exists");
     assert_invalid(
-        "provider-setup-v3.json",
+        PROVIDER_SETUP_FILE,
         &refusal_claiming_success,
         "refusal that still claims an authenticated registration",
     );
@@ -504,10 +483,10 @@ fn setup_never_carries_oauth_credential_or_provider_output() {
     ] {
         let mut leaked = setup();
         leaked[key] = json!("leaked");
-        assert_invalid("provider-setup-v3.json", &leaked, key);
+        assert_invalid(PROVIDER_SETUP_FILE, &leaked, key);
         let mut leaked_provider = setup();
         leaked_provider["provider"][key] = json!("leaked");
-        assert_invalid("provider-setup-v3.json", &leaked_provider, key);
+        assert_invalid(PROVIDER_SETUP_FILE, &leaked_provider, key);
     }
     let mut leaked_action = setup();
     leaked_action["result"] = json!("human_action_required");
@@ -522,7 +501,7 @@ fn setup_never_carries_oauth_credential_or_provider_output() {
         "oauth_url": "https://auth.example.test/device?code=ABCD-EFGH",
     });
     assert_invalid(
-        "provider-setup-v3.json",
+        PROVIDER_SETUP_FILE,
         &leaked_action,
         "OAuth material beside the next action",
     );
@@ -538,7 +517,7 @@ fn disabled_status_has_exact_expiry_and_enable_action_without_auth_or_usage_clai
     disabled["providers"][0]["disabled_until"] =
         json!({"unix_seconds": 1800000000, "nanoseconds": 123456789});
     disabled["providers"][0]["enable_command"] = json!("af provider enable codex-main");
-    assert_valid("provider-status-v7.json", &disabled);
+    assert_valid(PROVIDER_STATUS_FILE, &disabled);
     for (path, value) in [
         ("/schema", json!("af/provider-status@2")),
         ("/providers/0/auth", json!("authenticated")),
@@ -548,6 +527,6 @@ fn disabled_status_has_exact_expiry_and_enable_action_without_auth_or_usage_clai
     ] {
         let mut invalid = disabled.clone();
         *invalid.pointer_mut(path).unwrap() = value;
-        assert_invalid("provider-status-v7.json", &invalid, path);
+        assert_invalid(PROVIDER_STATUS_FILE, &invalid, path);
     }
 }

@@ -1,0 +1,6 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:execution-plan:6",
+  "title": "ExecutionPlan@6",
+  "$ref": "urn:af:schema:task-plan-contracts:1#/$defs/executionPlan"
+}

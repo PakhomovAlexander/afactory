@@ -134,8 +134,12 @@ fn an_entry_outside_g_is_left_out_and_counted() {
 fn the_table_prints_the_header_the_rows_and_what_the_list_proves() {
     let lines = table(
         &[
-            listed("claude-work", Kind::Claude, claude()),
-            listed("codex-main", Kind::Codex, codex()),
+            listed(
+                "claude-work",
+                af_runner_claude::PROVIDER.authority,
+                claude(),
+            ),
+            listed("codex-main", af_runner_codex::PROVIDER.authority, codex()),
         ],
         None,
         0,
@@ -163,7 +167,7 @@ fn the_table_prints_the_header_the_rows_and_what_the_list_proves() {
 fn an_unavailable_catalog_prints_the_static_rules_and_invents_nothing() {
     let catalogs = [ProviderCatalog {
         id: "claude-work".into(),
-        kind: Kind::Claude,
+        kind: af_runner_claude::PROVIDER.authority,
         outcome: CatalogOutcome::Unavailable("claude exited 1".into()),
     }];
     assert_eq!(exit_code(&catalogs), EXIT_USAGE_UNAVAILABLE);
@@ -184,7 +188,11 @@ fn an_unavailable_catalog_prints_the_static_rules_and_invents_nothing() {
 
 #[test]
 fn resolve_names_the_exact_id_and_prints_both_configurations() {
-    let claude = listed("claude-work", Kind::Claude, claude());
+    let claude = listed(
+        "claude-work",
+        af_runner_claude::PROVIDER.authority,
+        claude(),
+    );
     let lines = resolve(&claude, "Fable 5.1/xhigh").join("\n");
     for part in [
         "resolve  `Fable 5.1/xhigh` on claude-work (claude)",
@@ -213,7 +221,7 @@ fn resolve_names_the_exact_id_and_prints_both_configurations() {
         ),
         "{lines}"
     );
-    let codex = listed("codex-main", Kind::Codex, codex());
+    let codex = listed("codex-main", af_runner_codex::PROVIDER.authority, codex());
     let lines = resolve(&codex, "GPT-6 Sol/ultra").join("\n");
     assert!(lines.contains("names the exact ID gpt-6-sol"), "{lines}");
     assert!(lines.contains("ultra: confirmed"), "{lines}");
@@ -240,8 +248,12 @@ fn resolve_names_the_exact_id_and_prints_both_configurations() {
 #[test]
 fn the_configurations_parse_as_afs_own_schemas() {
     for (kind, model, effort) in [
-        (Kind::Claude, "claude-fable-5-1", "xhigh"),
-        (Kind::Codex, "gpt-6-sol", "ultra"),
+        (
+            af_runner_claude::PROVIDER.authority,
+            "claude-fable-5-1",
+            "xhigh",
+        ),
+        (af_runner_codex::PROVIDER.authority, "gpt-6-sol", "ultra"),
     ] {
         let configuration = configuration("p-1", kind, model, effort);
         let runner: toml::Value = toml::from_str(&configuration.worker.join("\n")).unwrap();
@@ -337,7 +349,7 @@ fn pi_catalog_pages_keep_sixty_four_rows_and_resolve_exact_routed_ids_across_pag
                 .collect(),
         },
     };
-    let catalog = listed("pi-explicit", Kind::Pi, report);
+    let catalog = listed("pi-explicit", af_runner_pi::PROVIDER.authority, report);
     let request = parse_pi_resolve("~vendor/model-69/high").unwrap();
     let first = document(std::slice::from_ref(&catalog), Some(&request), 0, 0);
     let second = document(std::slice::from_ref(&catalog), Some(&request), 0, 1);
