@@ -161,15 +161,7 @@ class Driver:
         copy_fixture_tree(FIXTURE / "repo", self.repo)
         auth = self.home / "codex-home"
         auth.mkdir(mode=0o700)
-        registry = {
-            "version": 5,
-            "providers": [{"id": "codex-main", "kind": "codex", "auth_dir": str(auth)}],
-        }
-        toml = 'version = 5\n[[providers]]\nid = "codex-main"\nkind = "codex"\nauth_dir = %s\n' % (
-            json.dumps(str(auth)))
         registry_path = self.home / "config" / "af" / "providers.toml"
-        registry_path.write_text(toml, encoding="utf-8")
-        os.chmod(registry_path, 0o600)
         self.env.update({
             "HOME": str(self.home),
             "XDG_CONFIG_HOME": str(self.home / "config"),
@@ -178,6 +170,7 @@ class Driver:
             "XDG_DATA_HOME": str(self.home / "data"),
             "TMPDIR": str(self.work / "tmp"),
             "CODEX_HOME": str(auth),
+            "AF_PROVIDERS_FILE": str(registry_path),
             "PATH": str(FIXTURE / "mock" / "bin") + os.pathsep + self.cargo_bin + os.pathsep + self.env["PATH"],
             "PYTHONDONTWRITEBYTECODE": "1",
             "CARGO_NET_OFFLINE": "true",
@@ -186,6 +179,13 @@ class Driver:
             "AF_STORAGE__MIN_FREE_BYTES": "268435456",
             "AF_TELEMETRY__LEVEL": self.telemetry,
         })
+        # The contained fixture uses the measured binary's own current registry writer.
+        subprocess.run(
+            [self.af, "provider", "add", "codex-main", "--kind", "codex",
+             "--auth-dir", str(auth), "--unverified"],
+            cwd=self.repo, env=self.env, check=True, capture_output=True, text=True,
+            timeout=30,
+        )
         git_env = self.env.copy()
         git_env.update({
             "GIT_CONFIG_NOSYSTEM": "1",

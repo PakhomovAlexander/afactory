@@ -1494,7 +1494,7 @@ fn child_task_cancellation_between_result_read_and_settlement_wins() {
     let publish = wait_at("cancel-published-1");
     std::fs::write(release_task, []).unwrap();
     let tasks = af_store::EventStore::open_read_only(task_state.join("events.sqlite")).unwrap();
-    let cas = af_store::Cas::open_existing(task_state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(task_state.join("cas")).unwrap();
     let start = Instant::now();
     while tasks
         .task_projection(&cas, "pagination-cli")
@@ -2825,7 +2825,7 @@ fn fresh_read_only_review_template_uses_native_acceptance_without_an_implementat
     assert_eq!(done["status"], "succeeded", "{done}");
     let receipt = &done["frames"]["root"]["steps"][1]["outputs"]["result"]["value"];
     assert_eq!(receipt["result"]["acceptance"], "satisfied");
-    let cas = af_store::Cas::open_existing(task_state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(task_state.join("cas")).unwrap();
     let revision = cas
         .get_artifact(receipt["revision_id"].as_str().unwrap())
         .unwrap();
@@ -2953,7 +2953,7 @@ fn replay_fresh_task_across_opening_handoff(writer_executes: bool) {
     let intent_id = intent["id"].as_str().unwrap();
     let id = format!("scenario-{}", intent_id.trim_start_matches("sha256:"));
     let run_id = task_run_id(&id).unwrap();
-    let cas = af_store::Cas::open_existing(task_state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(task_state.join("cas")).unwrap();
     let store = af_store::EventStore::open_read_only(task_state.join("events.sqlite")).unwrap();
     let opened = store.task_projection(&cas, &id).unwrap().unwrap();
     let plan_id = opened.prepared_plan_id.as_ref().unwrap();
@@ -3142,7 +3142,7 @@ fn fresh_task_recovers_interrupted_opening_with_the_captured_plan() {
         "scenario-{}",
         intent["id"].as_str().unwrap().trim_start_matches("sha256:")
     );
-    let cas = af_store::Cas::open_existing(task_state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(task_state.join("cas")).unwrap();
     let store = af_store::EventStore::open_read_only(task_state.join("events.sqlite")).unwrap();
     let opened = store.task_projection(&cas, &id).unwrap().unwrap();
     assert!(opened.plan_id.is_none());
@@ -3751,7 +3751,7 @@ fn generated_impl_lifecycle(
             let snapshot = outcome["candidate_snapshot_id"]
                 .as_str()
                 .expect("native partial candidate retained");
-            let cas = af_store::Cas::open_existing(task_state.join("cas")).unwrap();
+            let cas = crate::common::open_existing_task_cas(task_state.join("cas")).unwrap();
             let (_, manifest) = af_source_git::task::read_snapshot(&cas, snapshot).unwrap();
             assert!(manifest.get("repair-stage").is_some());
             assert!(
@@ -3937,7 +3937,7 @@ fn generated_impl_lifecycle(
         );
     }
     // Every repair has native captured completed-CI evidence and the predecessor source.
-    let cas = af_store::Cas::open_existing(task_state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(task_state.join("cas")).unwrap();
     let mut evidence_count = 0;
     for task in done["fresh_tasks"].as_object().unwrap().values() {
         let revision = cas
@@ -4735,7 +4735,7 @@ fn template_local_workers_are_captured_once_retained_and_restored_after_deletion
             &task_state,
             &["task", "gc", "--older-than", "0", "--keep", "0", "--apply"],
         );
-        let cas = af_store::Cas::open_existing(task_state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(task_state.join("cas")).unwrap();
         let authority = cas
             .get_json(pinned["template"]["authority_id"].as_str().unwrap())
             .unwrap();
@@ -4986,7 +4986,7 @@ fn template_local_workers_are_captured_once_retained_and_restored_after_deletion
     assert_eq!(done["fresh_tasks"].as_object().unwrap().len(), 2);
     for (index, pin) in pins.iter().enumerate() {
         let receipt = &done["frames"]["root"]["steps"][index]["outputs"]["result"]["value"];
-        let cas = af_store::Cas::open_existing(task_state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(task_state.join("cas")).unwrap();
         let revision = cas
             .get_artifact(receipt["revision_id"].as_str().unwrap())
             .unwrap();
@@ -5308,7 +5308,7 @@ fn template_repin_refuses_conflicting_corrupt_and_duplicate_durable_records() {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    let cas = af_store::Cas::open_existing(task_state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(task_state.join("cas")).unwrap();
     let mut policy: Value = serde_json::from_slice(&std::fs::read(&f.policy).unwrap()).unwrap();
     policy["task_templates"] = json!([pinned["template_id"]]);
     write(&f.policy, &policy);

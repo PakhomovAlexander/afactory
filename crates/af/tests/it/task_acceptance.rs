@@ -196,7 +196,7 @@ fn requirements_retention_and_final_snapshot_are_proved_before_attempts() {
             },
             "{result:#}"
         );
-        let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
         let store = af_store::EventStore::open_read_only(state.join("events.sqlite")).unwrap();
         for id in store.task_ids(&cas).unwrap() {
             let task = store.task_projection(&cas, &id).unwrap().unwrap();
@@ -389,7 +389,7 @@ assert change['before']!=change['after']
         );
         let findings = run(&repo, &state, &["task", "findings", "pagination-cli"], 0);
         assert_eq!(findings["evaluation"]["outcome"], "passed", "{findings:#}");
-        let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
         let evaluation_receipt = cas
             .get_artifact(
                 result["result"]["outputs"]["verification"]["artifact_ids"][0]
@@ -470,7 +470,7 @@ assert change['before']!=change['after']
 fn verification_replay_refuses_hidden_or_overridden_review(state: &Path, inspection: &Value) {
     use af_contracts::task::{TaskAcceptanceV1, TaskResultV1};
     use af_runtime::task::{host::TaskDomain, review::ReviewTaskDomain};
-    let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let store = af_store::EventStore::open_read_only(state.join("events.sqlite")).unwrap();
     let projection = store
         .task_projection(&cas, "pagination-cli")

@@ -7,8 +7,12 @@ use af_graph::task::CompiledTask;
 #[test]
 fn compiled_scope_survives_store_reopen_and_blocks_retry_without_another_event() {
     let mut f = Fixture::new(false).with_execution_graph();
-    let mut graph: CompiledTask =
-        payload(&f.cas, &f.plan.compiled_graph_id, "af/CompiledTask@4").unwrap();
+    let mut graph: CompiledTask = payload(
+        &f.cas,
+        &f.plan.compiled_graph_id,
+        af_graph::task::COMPILED_TASK_V5,
+    )
+    .unwrap();
     graph.token_scopes.insert(
         "review.round1.author".into(),
         TaskTokenScope {
@@ -32,7 +36,7 @@ fn compiled_scope_survives_store_reopen_and_blocks_retry_without_another_event()
     f.plan.compiled_graph_id = f
         .cas
         .put_artifact(
-            "af/CompiledTask@4",
+            af_graph::task::COMPILED_TASK_V5,
             producer(),
             vec![],
             None,
@@ -43,7 +47,7 @@ fn compiled_scope_survives_store_reopen_and_blocks_retry_without_another_event()
     f.plan_id = f
         .cas
         .put_artifact(
-            task::EXECUTION_PLAN_V5,
+            task::EXECUTION_PLAN_V6,
             producer(),
             vec![f.revision_id.clone()],
             None,
@@ -138,8 +142,12 @@ fn compiled_scope_survives_store_reopen_and_blocks_retry_without_another_event()
 #[test]
 fn a_recovered_attempt_without_usage_leaves_its_reserve_room_for_the_next_attempt() {
     let mut f = Fixture::new(false).with_execution_graph();
-    let mut graph: CompiledTask =
-        payload(&f.cas, &f.plan.compiled_graph_id, "af/CompiledTask@4").unwrap();
+    let mut graph: CompiledTask = payload(
+        &f.cas,
+        &f.plan.compiled_graph_id,
+        af_graph::task::COMPILED_TASK_V5,
+    )
+    .unwrap();
     graph.token_scopes.insert(
         "review.round1.verify".into(),
         TaskTokenScope {
@@ -150,7 +158,7 @@ fn a_recovered_attempt_without_usage_leaves_its_reserve_room_for_the_next_attemp
     f.plan.compiled_graph_id = f
         .cas
         .put_artifact(
-            "af/CompiledTask@4",
+            af_graph::task::COMPILED_TASK_V5,
             producer(),
             vec![],
             None,
@@ -161,7 +169,7 @@ fn a_recovered_attempt_without_usage_leaves_its_reserve_room_for_the_next_attemp
     f.plan_id = f
         .cas
         .put_artifact(
-            task::EXECUTION_PLAN_V5,
+            task::EXECUTION_PLAN_V6,
             producer(),
             vec![f.revision_id.clone()],
             None,

@@ -8,6 +8,7 @@
 //!   any model turn.
 
 use super::compatibility::{CliRefusal, DeniedProbe, protocol_incompatibility};
+use super::login_probe::LoginProbe;
 use super::*;
 use af_runner::models::{self as rules, Catalog, CatalogModel, diagnostic as hint};
 
@@ -72,6 +73,40 @@ pub(super) fn check_acp_server(
             program.display()
         ))),
     }
+}
+
+pub(super) fn probe_login(probe: &LoginProbe<'_>) -> Result<LoginAnswer, AuthenticationProbe> {
+    let mut observed = AppServerProbe::default();
+    probe_acp_session(
+        probe.program,
+        probe.spec,
+        probe.probe_path,
+        probe.cancelled,
+        None,
+        probe.cap,
+        &mut observed,
+    )
+    .map(|session| LoginAnswer::Session {
+        authenticated: session.authenticated,
+        subscription: session.tier.unwrap_or_else(|| "Google AI".to_string()),
+    })
+    .map_err(|error| {
+        if observed.lacks_protocol {
+            protocol_incompatibility(
+                probe.program,
+                probe.spec,
+                probe.probe_path,
+                probe.cancelled,
+                None,
+                &error,
+            )
+            .into()
+        } else if observed.answered {
+            AuthenticationProbe::Failed(error)
+        } else {
+            probe.classify_silence(error)
+        }
+    })
 }
 
 /// Probe authentication, subscription tier, and model catalog via `agy acp --stdio` (`initialize`

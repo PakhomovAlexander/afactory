@@ -363,6 +363,7 @@ impl OpenedCasObject {
 }
 
 pub struct Cas {
+    provider_catalog: Option<af_contracts::task::plan::ProviderCatalogView>,
     verify_only: bool,
     root: PathBuf,
     /// Objects renamed into place but not yet synced. Drained by [`Cas::flush`].
@@ -430,10 +431,25 @@ impl Cas {
         Ok(Self::at_root(root))
     }
 
+    pub fn with_provider_catalog(
+        mut self,
+        catalog: &af_contracts::task::plan::ProviderCatalogView,
+    ) -> Self {
+        self.provider_catalog = Some(catalog.clone());
+        self
+    }
+
+    pub(crate) fn provider_catalog(
+        &self,
+    ) -> Option<&af_contracts::task::plan::ProviderCatalogView> {
+        self.provider_catalog.as_ref()
+    }
+
     fn at_root(root: PathBuf) -> Self {
         Self {
             root,
             verify_only: false,
+            provider_catalog: None,
             pending: Mutex::new(BTreeSet::new()),
             durable: Mutex::new(BTreeSet::new()),
             validated: Mutex::new(ValidatedArtifacts::default()),
@@ -445,6 +461,7 @@ impl Cas {
     pub fn verifying_existing(&self) -> Self {
         let mut view = Self::at_root(self.root.clone());
         view.verify_only = true;
+        view.provider_catalog.clone_from(&self.provider_catalog);
         view
     }
 

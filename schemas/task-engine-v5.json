@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:task-engine:4",
+  "$id": "urn:af:schema:task-engine:5",
   "title": "Captured Task engine identity",
   "type": "object",
   "additionalProperties": false,
@@ -12,7 +12,7 @@
   ],
   "properties": {
     "schema": {
-      "const": "af.task-engine/4"
+      "const": "af.task-engine/5"
     },
     "binary_digest": {
       "type": "string",
@@ -23,7 +23,7 @@
       "minLength": 1
     },
     "graph": {
-      "const": "af.compiled-task/6"
+      "const": "af.compiled-task/7"
     }
   }
 }

@@ -11,6 +11,9 @@ from pathlib import Path
 import re
 import sys
 import time
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent / "performance"))
+from perflab import af_wire
 
 
 def require(condition, message):
@@ -57,14 +60,14 @@ def operator(node):
 
 
 def report(inspection, checklist, now, diff=None):
-    require(inspection["schema"] == "af/task-inspection@23", "expected af task explain --json (@22)")
+    require(inspection["schema"] == af_wire.current_const("task-inspection"), "unsupported task inspection schema")
     require(checklist["schema"] == "af-preflight-checklist/1", "unsupported checklist schema")
     require(set(checklist) <= {"schema", "plan_id", "original_source_snapshot_id",
                              "retained_candidate_snapshot_id", "criteria"},
             "unknown checklist field")
     plan, graph = inspection["plan"], inspection["graph"]
     nonempty_name(inspection["task_id"])
-    require(graph["schema"] == "af.compiled-task/6", "unsupported compiled graph")
+    require(graph["schema"] == af_wire.current_const("compiled-task"), "unsupported compiled graph")
     require(plan["task_revision_id"] == inspection["revision_id"], "plan/revision mismatch")
     digest(inspection["plan_id"])
     digest(checklist["plan_id"])

@@ -11,20 +11,20 @@ identities. Telemetry observes committed Task publication and never decides acce
 | Concept | Current representation | Owner and proof |
 | --- | --- | --- |
 | Task Pipeline | `af.pipeline/6` | `af-contracts/src/task/pipeline.rs`, `af-pipeline-config/src/task/`; compiler and catalog tests retain typed ports, Brief authority, recovery and structural acceptance. |
-| Compiled graph | `af.compiled-task/6`, `af/CompiledTask@4` | `af-graph/src/task.rs`, `af-pipeline-config/src/task/catalog.rs`; exact recompilation and closed-graph tests retain every port, condition and resource bound. |
+| Compiled graph | `af.compiled-task/7`, `af/CompiledTask@5` | `af-graph/src/task.rs`, `af-pipeline-config/src/task/catalog.rs`; exact recompilation and closed-graph tests retain every port, condition and resource bound. |
 | Task kind | `af.task-kind/3` | `af-pipeline-config/src/task/kind.rs`; one format with explicit optional capabilities, with retired-version refusal. |
 | Draft | `af.document-draft/3`, `af/DocumentDraft@3` | `af-contracts/src/task/document.rs` and the common renderer. One typed citation set distinguishes captured data from repository locations; Document Tasks refuse repository citations. No ReportDraft conversion remains. |
 | Review Subject | `af.task-review-subject/3`, `af/TaskReviewSubject@3` | `af-contracts/src/task/review_context.rs`, runtime Review context validators; exact Base/head, complete Change Set, rename linkage, scope and prior history remain checked. |
 | Source origin | `af.task-source-origin/3` | `af-source-git/src/task.rs`; `captured` retains commit or dirty-tree provenance, while `bound` requires admitted artifact/Snapshot and optional producing Task/output. No older DTO is constructed. |
 | Review history and Round | `af/ReviewHistory@1`, `af/TaskReviewRound@1` | `af-runtime/src/task/review/`, checked original plans and native publication; complete required siblings and exact cumulative accounting precede authoritative Ledger publication. |
-| Store events and inspection | `review.kernel/RunEvent@5`, `af/TaskTransition@7`, `af/task-inspection@23` | Closed current Store and Task contracts, their writers/readers and schema parity. Retired Campaign bootstrap and execution unions fail closed. |
+| Store events and inspection | `review.kernel/RunEvent@5`, `af/TaskTransition@7`, `af/task-inspection@24` | Closed current Store and Task contracts, their writers/readers and schema parity. Retired Campaign bootstrap and execution unions fail closed. |
 | Project authority and model display | `.af/af.toml` version 2, `af/provider-models@4` | Native Task defaults, onboarding and doctor; model output exposes current Worker and binding templates. Release pins remain separate. |
 | Benchmark output and registry | `af/telemetry-overhead@3`, `af/telemetry-invocation-cost@3`, `af.perf-telemetry-lab/4` | Python bench writers/readers, current schemas and `test_telemetry_bench_contracts`, `test_contracts.TelemetryLabVersion`; earlier output and registry shapes are refused. |
 
 Crate paths in tables are below `crates/`. The schema directory is the language-neutral boundary;
 Rust names do not themselves authorize another representation. Changed typed shapes have new
 identities, coherent writers/readers, fixtures and parity. There is no migration or reader fallback
-for retired execution state. The compiled schema's title names its actual `CompiledTask@4` envelope.
+for retired execution state. The compiled schema's title names its actual `CompiledTask@5` envelope.
 
 Store opens check the SQLite layout version and required schema objects before use. An initialized
 WAL Store can be opened while a writer holds a transaction. The writer provenance table may be
@@ -144,7 +144,7 @@ descriptive annotations do not establish capability. Equal Cargo.lock release
 strings cannot establish capability. The authority already captures the schemas directory.
 
 Before timing, each binary must reproduce every committed package pin with `af catalog digest` and
-plan the exact workload as `af/task-inspection@23` with zero Attempts. Invocation planning uses the
+plan the exact workload as `af/task-inspection@24` with zero Attempts. Invocation planning uses the
 same private scripted Provider as its measured runs. Smoke provenance names the canonically
 re-pinned package actually planned and executed, not the pristine full-scale digest. A missing/malformed contract, incompatible
 binary, changed schema or mismatched package pin refuses with its original diagnostic; no alternate

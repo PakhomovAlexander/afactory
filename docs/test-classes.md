@@ -539,3 +539,42 @@ JUnit and step timings remain separate from base/build and companion costs. A sk
 failed or missing selected result is not a proof pass. Compare fast/full observations only
 for matching SHA/version/catalog and equivalent runner conditions. Omitted perf work is
 NOT RUN; this workflow provides no release publication timing or verified savings claim.
+
+## Live Provider smoke
+
+The compiled capability matrix is functional. The hermetic Provider command, planning and
+settlement fixtures are e2e. The live Provider tests also have e2e ownership and carry the
+explicit `live-provider` ignore policy. Ordinary validation omits both live tests.
+
+Use an isolated test account and an absolute, dedicated, already authenticated native profile.
+Put the official CLI on `PATH`. For Pi, also set `AF_LIVE_PROVIDER_BACKEND` and
+`AF_LIVE_PROVIDER_SDK_ENTRYPOINT` to the backend and absolute installed SDK entrypoint. The smoke
+uses a temporary home, registry and Store and inherits no credential environment variables.
+The debug build used in these commands also redirects Linux wake Store inventory to the
+temporary account home.
+
+Run token-free detection, status and model discovery first. Pi explicitly refuses ambient
+discovery and uses its SDK profile for status and models.
+
+```sh
+export AF_LIVE_PROVIDER_SMOKE=codex
+export AF_LIVE_PROVIDER_PROFILE=/absolute/path/to/dedicated-test-profile
+cargo nextest run --workspace --locked --profile ci --run-ignored only --no-tests fail \
+  -E 'binary_id(af::it) & test(=provider_live_smoke::token_free_preflight)'
+```
+
+For a paid smoke, select an exact model ID and effort from the account's catalog. Setting
+`AF_LIVE_PROVIDER_SMOKE_PAID` to the same kind authorizes the fixture's Provider Admission and
+one Worker Attempt. The harness commits its bundled synthetic source to a temporary repository,
+captures a fresh plan and supplies that exact plan ID to `af task run --confirm-plan`. The
+fixture caps the whole Task at two Attempts and 32,768 tokens. It checks the accepted typed
+output, the Store's recorded charge and explicitly unknown usage, and checks that the dedicated
+profile retains no new transcripts with `keep_worker_transcripts = false`.
+
+```sh
+export AF_LIVE_PROVIDER_MODEL=gpt-6.2-sol
+export AF_LIVE_PROVIDER_EFFORT=medium
+AF_LIVE_PROVIDER_SMOKE_PAID="$AF_LIVE_PROVIDER_SMOKE" \
+  cargo nextest run --workspace --locked --profile ci --run-ignored only --no-tests fail \
+  -E 'binary_id(af::it) & test(=provider_live_smoke::plan_confirmed_paid_smoke)'
+```

@@ -850,7 +850,7 @@ the kind prefix (~/.config/claude-work is claude-work, ~/.codex-gridgain is code
 the env directory follows the sibling rule when its name is a sibling name, else claude-env or \
 codex-env; --dir follows the sibling rule, and needs one --id per --dir when \
 more than one names the same kind; a taken ID gets -2, -3; *-ambient is never generated.\n\n\
---json prints one af/provider-detect@5 document; its `install` names the install command and \
+--json prints one af/provider-detect@6 document; its `install` names the install command and \
 documentation of each kind whose CLI was not found, and `next_action` the scan to run again once \
 one is installed (null when a CLI was found). Exit codes: 0 the scan completed, 1 \
 unclassified failure, 2 usage error, 4 a found CLI cannot start or is incompatible, or a login \
@@ -867,15 +867,15 @@ could be established.",
         #[arg(long = "id", value_name = "ID", action = ArgAction::Append, requires = "dirs")]
         ids: Vec<String>,
         /// Scan one Provider kind only; names the kind of a --dir without a clear marker
-        #[arg(long, value_enum)]
-        kind: Option<ProviderKindArg>,
+        #[arg(long, value_parser = crate::providers::kind_parser())]
+        kind: Option<crate::providers::ProviderKind>,
         /// Also probe directories that hold no login marker (the CLI may create files there)
         #[arg(long)]
         all: bool,
         /// Register every authenticated, unregistered directory found
         #[arg(long)]
         apply: bool,
-        /// Emit the versioned `af/provider-detect@5` document instead of the table
+        /// Emit the versioned `af/provider-detect@6` document instead of the table
         #[arg(long)]
         json: bool,
         /// Add the account label each CLI reported (terminal only, never with --json)
@@ -925,7 +925,7 @@ unavailable, 8 a host-denied probe.",
         after_long_help = "Examples:\n  af provider status\n  af provider status --json\n  af provider status --usage\n  af provider status --verbose"
     )]
     Status {
-        /// Emit the versioned `af/provider-status@7` document instead of the table
+        /// Emit the versioned `af/provider-status@8` document instead of the table
         #[arg(long)]
         json: bool,
         /// Also probe subscription and quota windows (slower, and may be unavailable)
@@ -971,7 +971,7 @@ catalog is unavailable (the static rules are printed and nothing is invented).",
         /// Pi catalog page (zero-based, at most 64 models per page)
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..64))]
         page: u16,
-        /// Emit the versioned `af/provider-models@5` document instead of the table
+        /// Emit the versioned `af/provider-models@6` document instead of the table
         #[arg(long)]
         json: bool,
         /// Resolve a human model spelling, with an optional /EFFORT, to an exact ID
@@ -1012,8 +1012,8 @@ af provider setup claude-work --kind claude --auth-dir /secure/claude-work \\\n 
         /// Stable ID used by --provider NODE=ID
         id: String,
         /// Provider CLI family
-        #[arg(long, value_enum)]
-        kind: ProviderKindArg,
+        #[arg(long, value_parser = crate::providers::kind_parser())]
+        kind: crate::providers::ProviderKind,
         /// Exact Pi SDK/profile provider ID; required for --kind pi
         #[arg(long)]
         backend: Option<String>,
@@ -1026,7 +1026,7 @@ af provider setup claude-work --kind claude --auth-dir /secure/claude-work \\\n 
         /// Opt in to starting the official Provider CLI login in this private terminal
         #[arg(long)]
         login: bool,
-        /// Emit `af/provider-setup@3` (Pi: `af/pi-provider-setup@4`)
+        /// Emit `af/provider-setup@4` (Pi: `af/pi-provider-setup@4`)
         #[arg(long, conflicts_with = "login")]
         json: bool,
     },
@@ -1052,8 +1052,8 @@ af provider add claude-ci --kind claude --auth-dir /secure/ci --unverified"
         /// Stable ID used by --provider NODE=ID
         id: String,
         /// Provider CLI family
-        #[arg(long, value_enum)]
-        kind: ProviderKindArg,
+        #[arg(long, value_parser = crate::providers::kind_parser())]
+        kind: crate::providers::ProviderKind,
         /// Auth directory (defaults to the active CLI directory)
         #[arg(long, value_name = "DIR")]
         auth_dir: Option<PathBuf>,
@@ -1117,8 +1117,8 @@ pub(crate) enum ProviderAuthCommand {
         /// Provider ID to log in and register
         id: String,
         /// The Provider's CLI kind
-        #[arg(long, value_enum)]
-        kind: ProviderKindArg,
+        #[arg(long, value_parser = crate::providers::kind_parser())]
+        kind: crate::providers::ProviderKind,
         /// Exact existing or new native auth directory; ambient credentials are never selected
         #[arg(long, value_name = "DIR")]
         auth_dir: PathBuf,
@@ -1137,8 +1137,8 @@ pub(crate) enum ProviderAuthCommand {
         /// Provider ID the login session belongs to
         id: String,
         /// The Provider's CLI kind
-        #[arg(long, value_enum)]
-        kind: ProviderKindArg,
+        #[arg(long, value_parser = crate::providers::kind_parser())]
+        kind: crate::providers::ProviderKind,
         /// The session's native auth directory
         #[arg(long, value_name = "DIR")]
         auth_dir: PathBuf,
@@ -1148,8 +1148,8 @@ pub(crate) enum ProviderAuthCommand {
         /// Provider ID the login session belongs to
         id: String,
         /// The Provider's CLI kind
-        #[arg(long, value_enum)]
-        kind: ProviderKindArg,
+        #[arg(long, value_parser = crate::providers::kind_parser())]
+        kind: crate::providers::ProviderKind,
         /// The session's native auth directory
         #[arg(long, value_name = "DIR")]
         auth_dir: PathBuf,
@@ -1157,14 +1157,6 @@ pub(crate) enum ProviderAuthCommand {
         #[arg(long)]
         recovery_id: String,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum ProviderKindArg {
-    Pi,
-    Claude,
-    Codex,
-    Antigravity,
 }
 
 #[derive(Debug, Args, Clone)]
@@ -3284,6 +3276,49 @@ mod tests {
         assert!(help.contains("native Task lifecycle"));
         assert!(help.contains("Campaign selectors and Review Pipeline configuration are retired"));
         assert!(!help.contains("--campaign"));
+    }
+
+    #[test]
+    fn provider_kind_parser_drives_help_completion_and_refusal() {
+        let kinds: std::collections::BTreeSet<_> =
+            crate::providers::registered_kind_names().collect();
+        assert!(kinds.contains("fixture-cli"));
+        for command in [
+            &["detect"][..],
+            &["setup", "example"],
+            &["add", "example"],
+            &["auth", "begin", "example"],
+            &["auth", "status", "example"],
+            &["auth", "cancel", "example"],
+        ] {
+            let mut args = vec!["af", "provider"];
+            args.extend(command);
+            let help = Af::try_parse_from(args.iter().copied().chain(["--help"]))
+                .expect_err("help response");
+            assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+            for &kind in &kinds {
+                assert!(help.to_string().contains(kind), "{command:?}: {help}");
+            }
+
+            args.push("--kind");
+            let invalid = Af::try_parse_from(args.iter().copied().chain(["unregistered"]))
+                .expect_err("unknown kind must fail parsing");
+            assert_eq!(invalid.kind(), clap::error::ErrorKind::InvalidValue);
+
+            args.push("");
+            let completions = clap_complete::engine::complete(
+                &mut Af::command(),
+                args.iter().map(std::ffi::OsString::from).collect(),
+                args.len() - 1,
+                None,
+            )
+            .unwrap();
+            let completed: std::collections::BTreeSet<_> = completions
+                .iter()
+                .map(|candidate| candidate.get_value().to_str().unwrap())
+                .collect();
+            assert_eq!(completed, kinds, "{command:?}");
+        }
     }
 
     /// `af provider doctor` takes the selectors admission reads and nothing a Task file,

@@ -2,13 +2,18 @@
 //! `af provider detect`, `setup`, `add`, `status`, `models`, compatibility checks, and
 //! a real `af task plan` -> `af task run` execution against a deterministic fake `agy` binary.
 
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
+use af_contracts::schema_versions::{
+    PROVIDER_DETECT_FILE, PROVIDER_MODELS_FILE, PROVIDER_SETUP_FILE, PROVIDER_STATUS_FILE,
+    TASK_INSPECTION_FILE,
+};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use serde_json::{Value, json};
 
-const AGY_HELP: &str = "\
+pub(super) const AGY_HELP: &str = "\
 Usage: agy [options]
 
 Options:
@@ -24,7 +29,7 @@ Options:
   --help                       Show help
 ";
 
-fn fake_agy_script(authenticated: bool, help_page: &str, acp_ok: bool) -> String {
+pub(super) fn fake_agy_script(authenticated: bool, help_page: &str, acp_ok: bool) -> String {
     let auth_py = if authenticated { "True" } else { "False" };
     let acp_py = if acp_ok { "True" } else { "False" };
     let help_json = serde_json::to_string(help_page).unwrap();
@@ -247,8 +252,11 @@ fn antigravity_detect_setup_status_and_models_conform_to_schemas() {
         ],
     );
     assert_eq!(detect.status.code(), Some(0));
-    let doc = json_doc(&detect, "provider-detect-v5.json");
-    assert_eq!(doc["schema"], "af/provider-detect@5");
+    let doc = json_doc(&detect, PROVIDER_DETECT_FILE);
+    assert_eq!(
+        doc["schema"],
+        af_contracts::schema_versions::PROVIDER_DETECT
+    );
     assert_eq!(doc["binaries"][0]["kind"], "antigravity");
     assert_eq!(doc["binaries"][0]["compatible"], true);
     assert_eq!(doc["candidates"][0]["kind"], "antigravity");
@@ -264,8 +272,11 @@ fn antigravity_detect_setup_status_and_models_conform_to_schemas() {
         &["provider", "status", "--usage", "--json"],
     );
     assert_eq!(status.status.code(), Some(0));
-    let status_doc = json_doc(&status, "provider-status-v7.json");
-    assert_eq!(status_doc["schema"], "af/provider-status@7");
+    let status_doc = json_doc(&status, PROVIDER_STATUS_FILE);
+    assert_eq!(
+        status_doc["schema"],
+        af_contracts::schema_versions::PROVIDER_STATUS
+    );
     let row = status_doc["providers"]
         .as_array()
         .unwrap()
@@ -297,8 +308,11 @@ fn antigravity_detect_setup_status_and_models_conform_to_schemas() {
         "stderr: {}",
         String::from_utf8_lossy(&models.stderr)
     );
-    let models_doc = json_doc(&models, "provider-models-v5.json");
-    assert_eq!(models_doc["schema"], "af/provider-models@5");
+    let models_doc = json_doc(&models, PROVIDER_MODELS_FILE);
+    assert_eq!(
+        models_doc["schema"],
+        af_contracts::schema_versions::PROVIDER_MODELS
+    );
     let provider = &models_doc["providers"][0];
     assert_eq!(provider["kind"], "antigravity");
     assert_eq!(provider["source"], "agy acp session/new");
@@ -327,8 +341,11 @@ fn antigravity_detect_setup_status_and_models_conform_to_schemas() {
         ],
     );
     assert_eq!(setup.status.code(), Some(3));
-    let setup_doc = json_doc(&setup, "provider-setup-v3.json");
-    assert_eq!(setup_doc["schema"], "af/provider-setup@3");
+    let setup_doc = json_doc(&setup, PROVIDER_SETUP_FILE);
+    assert_eq!(
+        setup_doc["schema"],
+        af_contracts::schema_versions::PROVIDER_SETUP
+    );
     assert_eq!(setup_doc["result"], "human_action_required");
     assert_eq!(setup_doc["provider"]["kind"], "antigravity");
 }
@@ -345,7 +362,7 @@ fn antigravity_incompatible_cli_or_broken_acp_is_refused_with_exit_4() {
     crate::common::provider_fixture_fs::write(
         &registry,
         toml::to_string(&json!({
-            "version": 5,
+            "version": PROVIDER_REGISTRY_VERSION,
             "providers": [{"id": "agy-main", "kind": "antigravity", "auth_dir": auth_dir}]
         }))
         .unwrap(),
@@ -366,7 +383,7 @@ fn antigravity_incompatible_cli_or_broken_acp_is_refused_with_exit_4() {
         &["provider", "status", "--json"],
     );
     assert_eq!(status.status.code(), Some(4));
-    let doc = json_doc(&status, "provider-status-v7.json");
+    let doc = json_doc(&status, PROVIDER_STATUS_FILE);
     assert_eq!(doc["providers"][0]["auth"], "incompatible");
     let stderr = String::from_utf8_lossy(&status.stderr);
     assert!(stderr.contains("--sandbox"), "{stderr}");
@@ -381,7 +398,7 @@ fn antigravity_incompatible_cli_or_broken_acp_is_refused_with_exit_4() {
         &["provider", "status", "--json"],
     );
     assert_eq!(status.status.code(), Some(4));
-    let doc = json_doc(&status, "provider-status-v7.json");
+    let doc = json_doc(&status, PROVIDER_STATUS_FILE);
     assert_eq!(doc["providers"][0]["auth"], "incompatible");
     let stderr = String::from_utf8_lossy(&status.stderr);
     assert!(stderr.contains("agy acp --stdio"), "{stderr}");
@@ -417,7 +434,7 @@ fn antigravity_task_plan_and_run_succeeds_and_refuses_distinct_principals() {
     crate::common::provider_fixture_fs::write(
         &registry,
         toml::to_string(&json!({
-            "version": 5,
+            "version": PROVIDER_REGISTRY_VERSION,
             "providers": [{"id": "agy-personal", "kind": "antigravity", "auth_dir": home}]
         }))
         .unwrap(),
@@ -514,7 +531,7 @@ fn antigravity_task_plan_and_run_succeeds_and_refuses_distinct_principals() {
         String::from_utf8_lossy(&plan.stdout),
         String::from_utf8_lossy(&plan.stderr)
     );
-    let plan_doc = json_doc(&plan, "task-inspection-v23.json");
+    let plan_doc = json_doc(&plan, TASK_INSPECTION_FILE);
     let plan_id = plan_doc["plan_id"].as_str().unwrap().to_string();
 
     let run = crate::common::af()
@@ -543,7 +560,7 @@ fn antigravity_task_plan_and_run_succeeds_and_refuses_distinct_principals() {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
-    let run_doc = json_doc(&run, "task-inspection-v23.json");
+    let run_doc = json_doc(&run, TASK_INSPECTION_FILE);
     assert_eq!(run_doc["state"]["phase"], "finished");
     assert_eq!(run_doc["state"]["outcome"], "verified");
 

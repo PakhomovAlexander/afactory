@@ -40,8 +40,11 @@ impl Fixture {
         let registry = home.join("providers.toml");
         std::fs::write(
             &registry,
-            toml::to_string(&serde_json::json!({"version":5,"providers":[{"id":provider,"kind":kind,"auth_dir":auth}]}))
-                .unwrap(),
+            toml::to_string(&serde_json::json!({
+                "version": af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION,
+                "providers":[{"id":provider,"kind":kind,"auth_dir":auth}]
+            }))
+            .unwrap(),
         )
         .unwrap();
         let catalog_path = repo.join(".af/task-catalog.toml");
@@ -147,6 +150,29 @@ impl Fixture {
 
 fn err(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn a_registration_of_the_wrong_kind_is_refused_before_catalog_or_account_probes() {
+    let fixture = Fixture::new("claude", "claude-fable-5-1", "xhigh");
+    fake_models::install(
+        "codex",
+        &fixture._directory.path().join("bin"),
+        &fixture.auth,
+    );
+    let mut registry: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&fixture.registry).unwrap()).unwrap();
+    registry["providers"][0]["kind"] = "codex".into();
+    std::fs::write(&fixture.registry, toml::to_string(&registry).unwrap()).unwrap();
+
+    let planned = fixture.plan("review");
+    assert!(!planned.status.success(), "{}", err(&planned));
+    let stderr = err(&planned);
+    assert!(
+        stderr.contains("differs from its configured implementation"),
+        "{stderr}"
+    );
+    assert_eq!(fake_models::started(&fixture.auth), "");
 }
 
 #[test]

@@ -8,7 +8,7 @@
 //! app-server that exits before answering it is refused as the missing protocol capability.
 use super::compatibility::protocol_incompatibility;
 use super::*;
-use af_contracts::task::plan::WorkerExecutionV3;
+use af_contracts::task::plan::{ModelAuthorityV1, WorkerExecutionV4};
 use af_contracts::task::provider_event::{ProbeSilenceV1, ProviderEventV1};
 use af_runner::models as rules;
 use af_runner::native_failure::NativeFailureKind;
@@ -103,11 +103,11 @@ impl TaskProviderIdentity {
         model: &str,
         effort: &str,
     ) -> Result<(), String> {
-        if kind == "pi" {
+        let descriptor = super::provider_catalog()?.resolve(kind)?;
+        if descriptor.policy == af_runner::provider::AuthorityPolicy::PiSdk {
             return af_runner_pi::static_rules(model, effort);
         }
-        let kind = rules::Kind::parse(kind)
-            .ok_or("Task Model binding names an unsupported Provider kind")?;
+        let kind = *descriptor;
         rules::check_static(kind, model, Some(effort)).map_err(|refusal| {
             refusal.hint(
                 rules::ProviderRef {
@@ -120,11 +120,12 @@ impl TaskProviderIdentity {
         })
     }
     pub fn probe(provider: &str, expected_kind: &str) -> Result<Self, String> {
+        let expected_kind = ProviderKind::parse(expected_kind)?;
         let spec = configured_spec(provider)?;
-        if spec.kind.name() != expected_kind || spec.auth_dir.is_none() {
+        if spec.kind != expected_kind || spec.auth_dir.is_none() {
             return Err("Task Provider binding differs from its configured implementation".into());
         }
-        if spec.kind == ProviderKind::Pi {
+        if spec.kind.is_sdk() {
             let (program, ready) = super::pi::probe(&spec, &AtomicBool::new(false), PROBE_TIMEOUT)?;
             return Ok(Self {
                 spec,
@@ -180,7 +181,7 @@ impl TaskProviderIdentity {
             user: std::env::var_os("USER"),
         })
     }
-    pub fn execution(&self, model: &str, effort: &str) -> Result<WorkerExecutionV3, String> {
+    pub fn execution(&self, model: &str, effort: &str) -> Result<WorkerExecutionV4, String> {
         Self::check_static_rules(&self.spec.id, self.spec.kind.name(), model, effort)?;
         let pi = self
             .pi_ready
@@ -199,22 +200,28 @@ impl TaskProviderIdentity {
                 )
             })
             .transpose()?;
-        let execution = WorkerExecutionV3::Model {
+        let execution = WorkerExecutionV4::Model {
             provider: self.spec.id.clone(),
             provider_kind: self.spec.kind.name().into(),
-            principal_id: self.principal_id.clone(),
             model: model.into(),
-            pi: pi.map(Box::new),
+            authority: match pi {
+                Some(pi) => ModelAuthorityV1::PiSdk {
+                    principal_id: self.principal_id.clone(),
+                    pi: Box::new(pi),
+                },
+                None => ModelAuthorityV1::principal(self.principal_id.clone()),
+            },
             effort: effort.into(),
         };
-        execution.validate()?;
+        execution.validate_provider(super::provider_catalog()?)?;
         Ok(execution)
     }
     pub fn adapter(
         &self,
-        execution: &WorkerExecutionV3,
+        execution: &WorkerExecutionV4,
     ) -> Result<Box<dyn WorkerModelAdapter>, String> {
-        let WorkerExecutionV3::Model { model, effort, .. } = execution else {
+        execution.validate_provider(super::provider_catalog()?)?;
+        let WorkerExecutionV4::Model { model, effort, .. } = execution else {
             return Err("A Command binding has no Model adapter".into());
         };
         if &self.execution(model, effort)? != execution {
@@ -234,9 +241,10 @@ impl TaskProviderIdentity {
         model: &str,
         effort: &str,
     ) -> Result<Box<dyn WorkerModelAdapter>, String> {
-        if self.spec.kind == ProviderKind::Pi {
-            let WorkerExecutionV3::Model {
-                pi: Some(captured), ..
+        if self.spec.kind.is_sdk() {
+            let WorkerExecutionV4::Model {
+                authority: ModelAuthorityV1::PiSdk { pi: captured, .. },
+                ..
             } = self.execution(model, effort)?
             else {
                 return Err("Pi authority missing".into());
@@ -265,15 +273,15 @@ impl TaskProviderIdentity {
             .as_ref()
             .and_then(|p| p.to_str())
             .ok_or("Provider auth directory is not absolute UTF-8")?;
-        let flags = match self.spec.kind {
-            ProviderKind::Pi => unreachable!("Pi uses the SDK host"),
-            ProviderKind::Claude | ProviderKind::Antigravity => vec![
+        let flags = match self.spec.kind.protocol() {
+            NativeProtocol::Pi => unreachable!("Pi uses the SDK host"),
+            NativeProtocol::Claude | NativeProtocol::Antigravity => vec![
                 "--model".into(),
                 model.into(),
                 "--effort".into(),
                 effort.into(),
             ],
-            ProviderKind::Codex => vec![
+            NativeProtocol::Codex => vec![
                 "--model".into(),
                 model.into(),
                 "-c".into(),
@@ -287,9 +295,9 @@ impl TaskProviderIdentity {
             program,
             flags.into_iter().map(af_contracts::Arg::literal).collect(),
         );
-        Ok(match self.spec.kind {
-            ProviderKind::Pi => unreachable!("Pi uses the SDK host"),
-            ProviderKind::Claude => Box::new(
+        Ok(match self.spec.kind.protocol() {
+            NativeProtocol::Pi => unreachable!("Pi uses the SDK host"),
+            NativeProtocol::Claude => Box::new(
                 af_runner_claude::task::ClaudeTaskAdapter::new(&command)?
                     .for_provider(self.spec.id.clone())
                     .with_auth(
@@ -311,11 +319,11 @@ impl TaskProviderIdentity {
                         crate::storage::policy().is_ok_and(|policy| policy.keep_worker_transcripts),
                     ),
             ),
-            ProviderKind::Codex => Box::new(
+            NativeProtocol::Codex => Box::new(
                 af_runner_codex::task::CodexTaskAdapter::new(&command)?
                     .with_codex_home(auth.into()),
             ),
-            ProviderKind::Antigravity => Box::new(
+            NativeProtocol::Antigravity => Box::new(
                 af_runner_antigravity::task::AntigravityTaskAdapter::new(&command)?
                     .for_provider(self.spec.id.clone())
                     .with_auth(
@@ -361,7 +369,7 @@ impl TaskProviderIdentity {
         {
             return Err(Recheck::NotCurrent);
         }
-        if self.spec.kind == ProviderKind::Pi {
+        if self.spec.kind.is_sdk() {
             let (_, ready) = super::pi::probe(
                 &self.spec,
                 cancelled,
@@ -521,11 +529,10 @@ impl Recheck {
     /// The Attempt diagnostic of a refused recheck, naming its cause and what to do. `probe_wall`
     /// is the identity's own bound on one probe, when it has one.
     fn diagnostic(&self, kind: ProviderKind, probe_wall: Option<Duration>) -> String {
-        let client = match kind {
-            ProviderKind::Pi => "Pi SDK",
-            ProviderKind::Claude => "Claude",
-            ProviderKind::Codex => "Codex",
-            ProviderKind::Antigravity => "Antigravity",
+        let client = if kind.is_sdk() {
+            "Pi SDK"
+        } else {
+            kind.descriptor().display_name
         };
         match self {
             Recheck::Unavailable(reason) => reason.clone(),
@@ -546,10 +553,10 @@ impl Recheck {
                 let causes: BTreeSet<&str> = silences.iter().map(|cause| cause.as_str()).collect();
                 let cause = causes.into_iter().collect::<Vec<_>>().join(" or ");
                 let each = probe_wall.unwrap_or_else(|| {
-                    probe_timeout(match kind {
-                        ProviderKind::Pi => PROBE_TIMEOUT,
-                        ProviderKind::Claude => CLAUDE_STRUCTURAL_TIMEOUT,
-                        ProviderKind::Codex | ProviderKind::Antigravity => PROBE_TIMEOUT,
+                    probe_timeout(match kind.protocol() {
+                        NativeProtocol::Pi => PROBE_TIMEOUT,
+                        NativeProtocol::Claude => CLAUDE_STRUCTURAL_TIMEOUT,
+                        NativeProtocol::Codex | NativeProtocol::Antigravity => PROBE_TIMEOUT,
                     })
                 });
                 let each = if silences.contains(&ProbeSilenceV1::TimedOut) {
@@ -697,8 +704,8 @@ fn observe_identity(
     cancelled: &AtomicBool,
     deadline: Option<Instant>,
 ) -> Result<Observation, IdentityFailure> {
-    match spec.kind {
-        ProviderKind::Pi => {
+    match spec.kind.protocol() {
+        NativeProtocol::Pi => {
             let (_, ready) = super::pi::probe(
                 spec,
                 cancelled,
@@ -713,17 +720,17 @@ fn observe_identity(
                 org: None,
             })
         }
-        ProviderKind::Claude => {
-            let output = run_probe_before(program, spec, probe_path, cancelled, deadline).map_err(
-                |message| IdentityFailure {
-                    cli_silent: !probe_gave_up(&message),
-                    silence: probe_timed_out(&message).then_some(ProbeSilenceV1::TimedOut),
-                    message,
-                    protocol_unanswered: false,
-                },
-            )?;
+        NativeProtocol::Claude => {
+            let output =
+                claude::probe_status_before(program, spec, probe_path, cancelled, deadline)
+                    .map_err(|message| IdentityFailure {
+                        cli_silent: !probe_gave_up(&message),
+                        silence: probe_timed_out(&message).then_some(ProbeSilenceV1::TimedOut),
+                        message,
+                        protocol_unanswered: false,
+                    })?;
             if !output.status.success() {
-                let answered = status_answered(spec.kind, &output.stdout);
+                let answered = claude::status_answered(&output.stdout);
                 return Err(IdentityFailure {
                     message: "Claude account identity probe failed".into(),
                     cli_silent: !answered,
@@ -741,7 +748,7 @@ fn observe_identity(
                 org: org_digest("claude", status["orgId"].as_str()),
             })
         }
-        ProviderKind::Codex => {
+        NativeProtocol::Codex => {
             let mut observed = AppServerProbe::default();
             let response = probe_codex_request_observed(
                 program,
@@ -772,7 +779,7 @@ fn observe_identity(
                 org: None,
             })
         }
-        ProviderKind::Antigravity => {
+        NativeProtocol::Antigravity => {
             let mut observed = AppServerProbe::default();
             let session = super::antigravity::probe_acp_session(
                 program,
@@ -833,11 +840,12 @@ impl CurrentTaskProviderAdapter {
         let mut current = self.current.lock().expect("Task Provider adapter");
         availability::check(&current.0.spec)?;
         if !is_executable(&current.0.program) {
-            if current.0.spec.kind == ProviderKind::Pi {
+            if current.0.spec.kind.is_sdk() {
                 return Err("Captured Pi Node executable is missing; restore the installed executable or replan with the intended installation".into());
             }
             let mut identity = current.0.clone();
-            identity.program = (self.resolve)(identity.spec.kind.command()).ok_or(concat!(
+            let cli = identity.spec.kind.cli().expect("native CLI identity");
+            identity.program = (self.resolve)(cli.invocation.program).ok_or(concat!(
                 "Captured Task Provider executable was removed and no installed client ",
                 "replaces it"
             ))?;
@@ -887,7 +895,7 @@ impl WorkerModelAdapter for CurrentTaskProviderAdapter {
         self.native().credential_mode()
     }
     fn provider_kind(&self) -> &'static str {
-        self.native().provider_kind()
+        self.native_kind().name()
     }
     fn model_settings(&self) -> Option<(String, String)> {
         self.native().model_settings()

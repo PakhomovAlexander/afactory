@@ -1,13 +1,16 @@
 //! Antigravity framing for generic typed Task Workers, preserving failed and malformed usage.
 
+use af_provider_api::{DecodedStreamEvent, HarnessStreamParser};
+use af_runner::cli::CliProtocol;
+use af_runner::model::CliStreamWorker;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use af_contracts::Command;
 use af_contracts::task::usage::{DecimalU128, TaskTokenUsageV3, TaskUsageObservationV1};
 use af_runner::cli::{
-    WorkerStderr, classify_without_result, ended_without_result, startup_failure,
-    strongest_native_failure, transient_ending, transport_outcome,
+    WorkerStderr, ended_without_result, startup_failure, strongest_native_failure,
+    transient_ending, transport_outcome,
 };
 use af_runner::models::diagnostic;
 use af_runner::native_failure::{NativeFailureKind, classify_native_failure, native_auth_seen};
@@ -58,6 +61,35 @@ pub fn task_settings(access: WorkerAccess) -> Value {
             "deny": deny,
         },
     })
+}
+
+#[derive(Debug)]
+pub struct AntigravityProtocol;
+
+impl HarnessStreamParser for AntigravityProtocol {
+    fn parse(&self, line: &[u8]) -> Option<DecodedStreamEvent> {
+        let event = DecodedStreamEvent::decode(line, "event")?;
+        Some(match event.kind() {
+            "init" => event.with_body("init"),
+            "step_update" => event.with_body("step_update"),
+            "result" => event.with_body("result"),
+            _ => event,
+        })
+    }
+}
+
+impl CliProtocol for AntigravityProtocol {
+    const HARNESS: af_runner::cli::Harness = af_runner::cli::Harness::Antigravity;
+
+    fn invocation_error(&self, native_text: &str) -> bool {
+        [
+            "flags provided but not defined",
+            "flag provided but not defined",
+            "flag needs an argument",
+        ]
+        .iter()
+        .any(|marker| native_text.contains(marker))
+    }
 }
 
 pub struct AntigravityTaskAdapter {
@@ -414,12 +446,28 @@ impl AntigravityTaskAdapter {
         let mut stdout_blank = false;
         let mut ending_text = String::new();
 
-        let capture = runner.capture_observed(
+        let worker = CliStreamWorker::new(
+            runner,
+            &AntigravityProtocol,
+            [
+                "view_file",
+                "find_by_name",
+                "grep_search",
+                "list_dir",
+                "write_to_file",
+                "replace_file_content",
+                "multi_replace_file_content",
+                "run_command",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        );
+        let capture = worker.capture_observed(
             cas,
             &command,
             stdin_bytes,
             cancellation,
-            &af_runner::stream::HarnessStream::antigravity(),
             |failed, stdout, stderr| {
                 stdout_blank = stdout.iter().all(u8::is_ascii_whitespace);
                 events = StreamEvents::parse(stdout);
@@ -453,7 +501,7 @@ impl AntigravityTaskAdapter {
                     let kind = if events.schema_rejected {
                         NativeFailureKind::UnsupportedInvocation
                     } else {
-                        classify_without_result(stderr, &native_stdout, &candidates)
+                        worker.classify_without_result(stderr, &native_stdout, &candidates)
                     };
                     failure = (kind != NativeFailureKind::Unknown).then_some(kind);
                     let auth_seen = strongest_native_failure(&candidates).is_auth()
@@ -470,11 +518,8 @@ impl AntigravityTaskAdapter {
 
         self.remove_transcripts(events.conversation_id.as_deref());
 
-        let model_switched = events
-            .init_model
-            .as_deref()
-            .is_some_and(|reported| reported != self.model);
-        if model_switched {
+        let substituted = worker.substituted_model(&self.model, events.init_model.as_deref());
+        if substituted.is_some() {
             failure = Some(NativeFailureKind::ModelUnavailable);
         }
 
@@ -482,7 +527,7 @@ impl AntigravityTaskAdapter {
         let usage_observation = events.observation();
         let status_ok = capture.status.as_ref().is_ok_and(|status| status.success());
         let envelope_ok = status_ok
-            && !model_switched
+            && substituted.is_none()
             && !events.malformed_usage
             && events.result_status.as_deref() == Some("SUCCESS")
             && events.error.is_none()
@@ -497,8 +542,7 @@ impl AntigravityTaskAdapter {
                 Some(_) => Err("Antigravity Worker final message exceeds its byte bound".into()),
                 None => Err("Antigravity Worker returned no final message".into()),
             }
-        } else if model_switched {
-            let reported = events.init_model.as_deref().unwrap_or("unknown");
+        } else if let Some(reported) = substituted {
             Err(format!(
                 "Antigravity Worker switched from bound model `{}` to `{}` (provider: {})",
                 self.model,
@@ -607,39 +651,28 @@ impl StreamEvents {
     fn parse(stdout: &[u8]) -> Self {
         let mut parsed = Self::default();
         for line in stdout.split(|byte| *byte == b'\n') {
-            let trimmed = line.trim_ascii();
-            if !trimmed.starts_with(b"{") {
-                continue;
-            }
-            let Ok(value) = serde_json::from_slice::<Value>(trimmed) else {
+            let Some(event) = AntigravityProtocol.parse(line.trim_ascii()) else {
                 continue;
             };
-            let Some(event) = value.get("event").and_then(Value::as_str) else {
-                continue;
-            };
+            let value = event.frame();
             parsed.framed = true;
             if let Some(id) = value.get("conversation_id").and_then(Value::as_str)
                 && !id.is_empty()
             {
                 parsed.conversation_id = Some(id.to_owned());
             }
-            match event {
+            match event.kind() {
                 "init" => {
-                    if let Some(model) = value
-                        .get("init")
-                        .and_then(|init| init.get("model"))
+                    if let Some(model) = event
+                        .body()
+                        .get("model")
                         .and_then(Value::as_str)
                         .filter(|m| !m.is_empty())
                     {
                         parsed.init_model = Some(model.to_owned());
                     }
                 }
-                "step_update" => {}
-                "result" => {
-                    if let Some(result) = value.get("result").filter(|v| v.is_object()) {
-                        parsed.apply_result(result);
-                    }
-                }
+                "result" if event.body().is_object() => parsed.apply_result(event.body()),
                 _ => {}
             }
         }
@@ -763,12 +796,7 @@ fn unframed_stdout(stdout: &[u8]) -> String {
         if trimmed.is_empty() {
             continue;
         }
-        let is_frame = trimmed.starts_with(b"{")
-            && serde_json::from_slice::<Value>(trimmed)
-                .ok()
-                .and_then(|v| v.get("event").and_then(Value::as_str).map(|_| ()))
-                .is_some();
-        if !is_frame {
+        if AntigravityProtocol.parse(trimmed).is_none() {
             if !out.is_empty() {
                 out.push('\n');
             }
@@ -783,19 +811,16 @@ fn kept_output(stdout: &[u8]) -> Vec<u8> {
     let mut init_line: Option<Vec<u8>> = None;
     for line in stdout.split_inclusive(|byte| *byte == b'\n') {
         let trimmed = line.trim_ascii();
-        if !trimmed.starts_with(b"{") {
-            continue;
-        }
-        let Ok(value) = serde_json::from_slice::<Value>(trimmed) else {
+        let Some(event) = AntigravityProtocol.parse(trimmed) else {
             continue;
         };
-        match value.get("event").and_then(Value::as_str) {
-            Some("init") => {
+        match event.kind() {
+            "init" => {
                 let mut kept = trimmed.to_vec();
                 kept.push(b'\n');
                 init_line = Some(kept);
             }
-            Some("result") => {
+            "result" => {
                 let mut kept = trimmed.to_vec();
                 kept.push(b'\n');
                 last_result = Some(kept);

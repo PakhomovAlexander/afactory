@@ -924,7 +924,7 @@ fn telemetry_ledger_orders_reordered_native_post_commit_callbacks() {
         release: std::sync::Mutex::new(released),
     }));
     let first_sequence = fixture.store.replay(&run_id).unwrap().len() as u64;
-    let cas = af_store::Cas::open(fixture.directory.path().join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(fixture.directory.path().join("cas")).unwrap();
     let lease = fixture.lease.clone();
     std::thread::scope(|scope| {
         let first = scope.spawn(|| recording.within(|| fixture.renew()));

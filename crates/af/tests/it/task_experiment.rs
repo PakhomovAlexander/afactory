@@ -6,6 +6,7 @@
 //! candidate; `mode.txt` makes the measured command misbehave in the ways the kernel must
 //! record. No credential, Provider or model is involved.
 
+use af_contracts::schema_versions::TASK_INSPECTION_FILE;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -163,7 +164,7 @@ fn start(fixture: &Fixture, task_id: &str, files: Value, expected: i32) -> Value
     );
     assert_eq!(code, expected, "{stderr}\n{stdout}");
     let outcome: Value = serde_json::from_str(stdout.trim()).unwrap();
-    schemas::valid(&schemas::validator("task-inspection-v23.json"), &outcome);
+    schemas::valid(&schemas::validator(TASK_INSPECTION_FILE), &outcome);
     if expected == 4 {
         // Completed domain evidence retains its disposition, distinct from a failed
         // native invocation. Main's generic kernel-failure expectation does not apply.

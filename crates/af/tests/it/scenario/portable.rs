@@ -3,6 +3,7 @@ use crate::{
     task_cli::copy_tree,
     task_report::{git, text, workspace},
 };
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
 use af_store::Cas;
 use serde_json::{Value, json};
 use std::{
@@ -394,7 +395,7 @@ distinct_models = true
         fs::set_permissions(codex, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(
             root.join("providers.toml"),
-            toml::to_string(&json!({"version":5,"providers":[
+            toml::to_string(&json!({"version":PROVIDER_REGISTRY_VERSION,"providers":[
                 {"id":format!("portable-{issue}"),"kind":"codex","auth_dir":provider_home}
             ]}))
             .unwrap(),

@@ -16,17 +16,7 @@ use std::io::IsTerminal as _;
 
 use super::installation::{BoundedRun, VersionCheck, run_bounded, version_check};
 use super::*;
-
-/// The marker names that make a directory a Claude auth directory.
-const CLAUDE_MARKERS: &[&str] = &[".claude.json", ".credentials.json", "settings.json"];
-/// The marker names that make a directory a Codex auth directory.
-const CODEX_MARKERS: &[&str] = &["auth.json", "config.toml"];
-/// The marker names that make a directory an Antigravity auth directory.
-const ANTIGRAVITY_MARKERS: &[&str] = &[
-    "installation_id",
-    "jetski_state.pbtxt",
-    "conversation_summaries.db",
-];
+use af_runner::provider::{Discovery, TransportSpec};
 
 /// Harness CLIs af does not drive yet: listed by name and version when found on `PATH`, never
 /// probed, and none of their directories is scanned.
@@ -58,7 +48,7 @@ const WIDTH: usize = 99;
 pub struct DetectOptions {
     pub dirs: Vec<PathBuf>,
     pub ids: Vec<String>,
-    pub kind: Option<String>,
+    pub kind: Option<ProviderKind>,
     pub all: bool,
     pub apply: bool,
     pub json: bool,
@@ -235,6 +225,7 @@ impl Applied {
 struct Row {
     candidate: Candidate,
     auth: Auth,
+    registration_context: Option<RegistrationContext>,
     /// The plan or method label: never an email or an organization.
     login: String,
     auth_method: &'static str,
@@ -288,21 +279,16 @@ fn usage(json: bool, message: &str) -> Result<i32, String> {
 /// `af provider detect`. Returns the documented exit code: 0 the scan completed, 4 a found CLI
 /// cannot start or is incompatible, 5 a registry conflict stopped `--apply`.
 pub fn run(options: DetectOptions) -> Result<i32, String> {
-    let only = match options.kind.as_deref() {
-        Some(kind) => Some(ProviderKind::parse(kind)?),
-        None => None,
-    };
-    if only == Some(ProviderKind::Pi) {
-        return Err("Pi uses explicit `af provider setup --kind pi --backend openai-codex --auth-dir DIR --sdk-entrypoint FILE`; it has no ambient discovery".into());
+    super::provider_catalog()?;
+    let only = options.kind;
+    if let Some(kind) = only
+        && let Discovery::ExplicitConfigOnly { guidance } = kind.descriptor().discovery
+    {
+        return Err(guidance.into());
     }
-    let kinds: Vec<ProviderKind> = [
-        ProviderKind::Claude,
-        ProviderKind::Codex,
-        ProviderKind::Antigravity,
-    ]
-    .into_iter()
-    .filter(|kind| only.is_none_or(|only| only == *kind))
-    .collect();
+    let kinds: Vec<ProviderKind> = ambient_kinds()
+        .filter(|kind| only.is_none_or(|only| only == *kind))
+        .collect();
     if !options.ids.is_empty() && options.ids.len() != options.dirs.len() {
         return usage(
             options.json,
@@ -385,34 +371,31 @@ pub fn run(options: DetectOptions) -> Result<i32, String> {
             }
             None => {
                 let probe = canonical.as_deref().unwrap_or(&named);
-                let mut claude = markers_in(probe, CLAUDE_MARKERS).unwrap_or_default();
-                if claude.is_empty()
-                    && default_claude_context(ProviderKind::Claude, probe, home.as_deref())
-                {
-                    claude.push(DEFAULT_CLAUDE_MARKER);
-                }
-                let codex = markers_in(probe, CODEX_MARKERS).unwrap_or_default();
-                let antigravity = markers_in(probe, ANTIGRAVITY_MARKERS).unwrap_or_default();
-                match (claude.is_empty(), codex.is_empty(), antigravity.is_empty()) {
-                    (false, true, true) => ProviderKind::Claude,
-                    (true, false, true) => ProviderKind::Codex,
-                    (true, true, false) => ProviderKind::Antigravity,
-                    (true, true, true) => {
+                let mut matching = kinds.iter().copied().filter(|kind| {
+                    !markers_found(probe, marker_names(*kind)).0.is_empty()
+                        || default_home_marker(*kind, probe, home.as_deref()).is_some()
+                });
+                match (matching.next(), matching.next()) {
+                    (Some(kind), None) => kind,
+                    (first, _) => {
+                        let choices: Vec<_> = kinds
+                            .iter()
+                            .map(|kind| format!("--kind {}", kind.name()))
+                            .collect();
+                        let choices = match choices.as_slice() {
+                            [single] => single.clone(),
+                            [first, second] => format!("{first} or {second}"),
+                            [rest @ .., last] => format!("{}, or {last}", rest.join(", ")),
+                            [] => unreachable!("at least one ambient CLI is registered"),
+                        };
+                        let reason = if first.is_none() {
+                            "holds no login marker of any supported kind"
+                        } else {
+                            "holds login markers of multiple kinds"
+                        };
                         return usage(
                             options.json,
-                            &format!(
-                                "--dir {} holds no login marker of any supported kind; pass --kind claude, --kind codex, or --kind antigravity",
-                                dir.display()
-                            ),
-                        );
-                    }
-                    _ => {
-                        return usage(
-                            options.json,
-                            &format!(
-                                "--dir {} holds login markers of multiple kinds; pass --kind claude, --kind codex, or --kind antigravity",
-                                dir.display()
-                            ),
+                            &format!("--dir {} {reason}; pass {choices}", dir.display()),
                         );
                     }
                 }
@@ -459,10 +442,6 @@ pub fn run(options: DetectOptions) -> Result<i32, String> {
             })
             .map(|spec| spec.id.clone());
     }
-    candidates.sort_by(|left, right| {
-        (left.kind, left.source, left.path()).cmp(&(right.kind, right.source, right.path()))
-    });
-
     let binaries: Vec<Binary> = kinds
         .iter()
         .filter_map(|kind| find_binary(*kind, home.as_deref()))
@@ -480,7 +459,7 @@ pub fn run(options: DetectOptions) -> Result<i32, String> {
                 missing: kinds.clone(),
                 next_action: Some(rerun_command(&options)),
             };
-            println!("{}", document(shape, &binaries, &unsupported, &[], &all));
+            println!("{}", document(shape, &binaries, &unsupported, &[], &all)?);
         } else {
             for line in install_guidance_for(&kinds, home.as_deref()) {
                 println!("{line}");
@@ -496,8 +475,34 @@ pub fn run(options: DetectOptions) -> Result<i32, String> {
     }
 
     let cancelled = AtomicBool::new(false);
-    let (binaries, rows) = probe_all(binaries, candidates, options.all, &cancelled);
-    let mut rows = rows;
+    let registry_ids: BTreeSet<String> =
+        registry_specs.iter().map(|spec| spec.id.clone()).collect();
+    let mut taken = registry_ids.clone();
+    let mut progress = ApplyProgress::default();
+    let mut apply_result = Ok(None);
+    let apply_path = registry.as_deref().filter(|_| options.apply);
+    let (binaries, mut rows) = probe_all(
+        binaries,
+        candidates,
+        options.all,
+        options.apply,
+        &cancelled,
+        |binaries, offset, batch| {
+            suggest(
+                batch,
+                binaries,
+                &mut taken,
+                registry_unknown.is_some(),
+                home.as_deref(),
+            );
+            if let Some(path) = apply_path
+                && matches!(apply_result, Ok(None))
+            {
+                apply_result =
+                    progress.apply(batch, offset, binaries, path, options.json, home.as_deref());
+            }
+        },
+    );
     for binary in &binaries {
         if let Some((_, report)) = &binary.refusal {
             eprintln!("af provider detect: {report}");
@@ -510,16 +515,6 @@ pub fn run(options: DetectOptions) -> Result<i32, String> {
              and --json is absent; none is printed here"
         );
     }
-    let registry_ids: BTreeSet<String> =
-        registry_specs.iter().map(|spec| spec.id.clone()).collect();
-    suggest(
-        &mut rows,
-        &binaries,
-        &registry_ids,
-        registry_unknown.is_some(),
-        home.as_deref(),
-    );
-
     // What the scan itself could not use is said under the table too; the rest of the notes
     // repeat lines the human report already prints.
     let scan_notes = notes.clone();
@@ -579,17 +574,27 @@ pub fn run(options: DetectOptions) -> Result<i32, String> {
         print_unsupported(&unsupported, home.as_deref());
     }
     if options.apply {
-        let path = registry.ok_or("no provider registry path is available")?;
-        let end = apply(
-            &mut rows,
-            &path,
-            options.json,
-            home.as_deref(),
-            &registry_ids,
-        )?;
-        if end.conflict {
+        let path = apply_path.ok_or("no provider registry path is available")?;
+        for index in progress.removed {
+            rows[index].candidate.registered_as = None;
+        }
+        if !options.json {
+            println!();
+            for line in progress.messages {
+                println!("{line}");
+            }
+        }
+        if let Some(conflict) = apply_result? {
+            conflicted(
+                &mut rows,
+                conflict,
+                path,
+                options.json,
+                home.as_deref(),
+                &registry_ids,
+            );
             code = EXIT_REGISTRY_CONFLICT;
-        } else if end.off_path && code == EXIT_OK {
+        } else if progress.off_path && code == EXIT_OK {
             code = EXIT_PROVIDER_CLI_MISSING;
         }
     }
@@ -608,7 +613,7 @@ pub fn run(options: DetectOptions) -> Result<i32, String> {
         };
         println!(
             "{}",
-            document(shape, &binaries, &unsupported, &rows, &notes)
+            document(shape, &binaries, &unsupported, &rows, &notes)?
         );
     } else {
         print_closing(&rows, options.apply, code, &binaries, home.as_deref());
@@ -623,22 +628,8 @@ fn home_dir() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-fn selector(kind: ProviderKind) -> &'static str {
-    match kind {
-        ProviderKind::Pi => "AF_PI_AUTH_DIR_NOT_AMBIENT",
-        ProviderKind::Claude => "CLAUDE_CONFIG_DIR",
-        ProviderKind::Codex => "CODEX_HOME",
-        ProviderKind::Antigravity => "AF_ANTIGRAVITY_AUTH_DIR_NOT_AMBIENT",
-    }
-}
-
 fn marker_names(kind: ProviderKind) -> &'static [&'static str] {
-    match kind {
-        ProviderKind::Pi => &["auth.json"],
-        ProviderKind::Claude => CLAUDE_MARKERS,
-        ProviderKind::Codex => CODEX_MARKERS,
-        ProviderKind::Antigravity => ANTIGRAVITY_MARKERS,
-    }
+    kind.ambient().expect("ambient CLI").markers
 }
 
 /// The marker names present directly in `dir`: the directory is opened `O_NOFOLLOW` and each
@@ -656,7 +647,7 @@ fn markers_in(dir: &Path, names: &[&'static str]) -> std::io::Result<Vec<&'stati
         match statat(&directory, *name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => {
                 let kind = FileType::from_raw_mode(stat.st_mode);
-                if kind == FileType::RegularFile || kind == FileType::Symlink {
+                if kind == FileType::RegularFile {
                     found.push(*name);
                 }
             }
@@ -688,8 +679,10 @@ pub(super) fn unmarked_context(spec: &ProviderSpec) -> Option<String> {
             ));
         }
     };
-    if markers.is_empty() && default_claude_context(spec.kind, auth_dir, home_dir().as_deref()) {
-        markers.push(DEFAULT_CLAUDE_MARKER);
+    if markers.is_empty()
+        && let Some(marker) = default_home_marker(spec.kind, auth_dir, home_dir().as_deref())
+    {
+        markers.push(marker);
     }
     if markers.is_empty() {
         return Some(format!(
@@ -701,25 +694,21 @@ pub(super) fn unmarked_context(spec: &ProviderSpec) -> Option<String> {
     None
 }
 
-/// The marker a default Claude context holds beside itself rather than inside: the file the CLI
-/// keeps `~/.claude`'s state in.
-const DEFAULT_CLAUDE_MARKER: &str = "~/.claude.json";
-
-/// Whether `auth_dir` is the Claude CLI's default context — `~/.claude`, by its canonical path —
-/// with a regular file `~/.claude.json` beside it, where the CLI keeps that context's state. Such
-/// a directory needs no marker inside it. The one predicate `af provider status` and `detect`
-/// both ask, so the two agree on what a default context is.
-fn default_claude_context(kind: ProviderKind, auth_dir: &Path, home: Option<&Path>) -> bool {
-    let Some(home) = home else {
-        return false;
-    };
-    if kind != ProviderKind::Claude {
-        return false;
-    }
-    let default = home.join(".claude");
+/// Check a marker alongside the canonical default context, as used by Claude. Status and
+/// detection share this predicate so they agree about which contexts they can probe.
+fn default_home_marker(
+    kind: ProviderKind,
+    auth_dir: &Path,
+    home: Option<&Path>,
+) -> Option<&'static str> {
+    let home = home?;
+    let ambient = kind.ambient()?;
+    let marker = ambient.default_home_marker?;
+    let default = home.join(ambient.default_home_dir);
     let canonical = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    canonical(auth_dir) == canonical(&default)
-        && fs::symlink_metadata(home.join(".claude.json")).is_ok_and(|meta| meta.is_file())
+    (canonical(auth_dir) == canonical(&default)
+        && fs::symlink_metadata(home.join(marker)).is_ok_and(|meta| meta.is_file()))
+    .then_some(marker)
 }
 
 /// `a`, `a or b`, `a, b or c`.
@@ -744,9 +733,9 @@ fn candidate(
     };
     if markers.is_empty()
         && let Some(path) = canonical.as_deref()
-        && default_claude_context(kind, path, home_dir().as_deref())
+        && let Some(marker) = default_home_marker(kind, path, home_dir().as_deref())
     {
-        markers.push(DEFAULT_CLAUDE_MARKER);
+        markers.push(marker);
     }
     let safety = match (fs::symlink_metadata(&named), canonical.as_deref()) {
         (Err(error), _) if error.kind() == ErrorKind::NotFound => {
@@ -786,9 +775,7 @@ fn markers_found(dir: &Path, names: &[&'static str]) -> (Vec<&'static str>, Opti
                 .iter()
                 .copied()
                 .filter(|name| {
-                    fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| {
-                        meta.file_type().is_file() || meta.file_type().is_symlink()
-                    })
+                    fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.is_file())
                 })
                 .collect();
             (
@@ -828,8 +815,9 @@ fn scanned_dirs(
     notes: &mut Vec<String>,
 ) -> Vec<(PathBuf, Source)> {
     let mut found = Vec::new();
-    let variable = selector(kind);
-    if let Some(value) = std::env::var_os(variable).filter(|value| !value.is_empty()) {
+    if let Some(variable) = kind.ambient().and_then(|ambient| ambient.selector)
+        && let Some(value) = std::env::var_os(variable).filter(|value| !value.is_empty())
+    {
         let path = PathBuf::from(value);
         if !path.is_absolute() {
             notes.push(format!(
@@ -851,10 +839,7 @@ fn scanned_dirs(
 }
 
 fn default_home_dir(kind: ProviderKind, home: &Path) -> PathBuf {
-    match kind {
-        ProviderKind::Antigravity => home.join(".gemini").join("antigravity-cli"),
-        _ => home.join(format!(".{}", kind.name())),
-    }
+    home.join(kind.ambient().expect("ambient CLI").default_home_dir)
 }
 
 /// `~/.claude`, `~/.codex`, or `~/.gemini/antigravity-cli`, then the literal one-level sibling
@@ -912,11 +897,7 @@ pub(super) fn names_only_scan() -> Vec<PathBuf> {
     let home = home_dir();
     let mut ignored = Vec::new();
     let mut found = Vec::new();
-    for kind in [
-        ProviderKind::Claude,
-        ProviderKind::Codex,
-        ProviderKind::Antigravity,
-    ] {
+    for kind in ambient_kinds() {
         for (path, _) in scanned_dirs(kind, home.as_deref(), &mut ignored) {
             let path = fs::canonicalize(&path).unwrap_or(path);
             if !found.contains(&path) {
@@ -948,14 +929,10 @@ pub(super) fn registrable_logins() -> Vec<(PathBuf, ProviderKind)> {
         Ok(None) | Err(_) => Vec::new(),
     };
     let home = home_dir();
-    let kinds = [
-        ProviderKind::Claude,
-        ProviderKind::Codex,
-        ProviderKind::Antigravity,
-    ];
+    let kinds: Vec<_> = ambient_kinds().collect();
     let mut ignored = Vec::new();
     let mut candidates = Vec::new();
-    for kind in kinds {
+    for &kind in &kinds {
         for (path, source) in scanned_dirs(kind, home.as_deref(), &mut ignored) {
             candidates.push(candidate(kind, path, source, None));
         }
@@ -977,9 +954,15 @@ pub(super) fn registrable_logins() -> Vec<(PathBuf, ProviderKind)> {
     if binaries.is_empty() || candidates.is_empty() {
         return Vec::new();
     }
-    let (binaries, mut rows) = probe_all(binaries, candidates, false, &AtomicBool::new(false));
-    let ids: BTreeSet<String> = specs.iter().map(|spec| spec.id.clone()).collect();
-    suggest(&mut rows, &binaries, &ids, false, home.as_deref());
+    let mut taken = specs.iter().map(|spec| spec.id.clone()).collect();
+    let (_, rows) = probe_all(
+        binaries,
+        candidates,
+        false,
+        false,
+        &AtomicBool::new(false),
+        |binaries, _, batch| suggest(batch, binaries, &mut taken, false, home.as_deref()),
+    );
     rows.into_iter()
         .filter(|row| {
             row.auth == Auth::Authenticated
@@ -1022,12 +1005,13 @@ fn system_bin_dirs() -> Vec<PathBuf> {
 /// The kind's CLI: on the sanitized `PATH` first, as every probe resolves it, then the first
 /// executable entry of the fixed install directories. Metadata only; nothing is run here.
 fn locate_binary(kind: ProviderKind, home: Option<&Path>) -> Option<(PathBuf, bool)> {
-    if let Some(program) = resolve_program(kind.command()) {
+    let command = kind.cli()?.invocation.program;
+    if let Some(program) = resolve_program(command) {
         return Some((program, true));
     }
     install_dirs(kind, home)
         .into_iter()
-        .map(|dir| dir.join(kind.command()))
+        .map(|dir| dir.join(command))
         .find(|candidate| is_executable(candidate))
         .map(|candidate| (candidate, false))
 }
@@ -1160,13 +1144,18 @@ fn version_token(text: &str) -> Option<String> {
 
 /// The version check and the capability check once per binary, then each candidate's probe, at
 /// most four at a time. A candidate without a marker is probed only under `--all`; an unsafe or
-/// absent one never is.
+/// absent one never is. Finish each batch in table order before binding any more directories.
 fn probe_all(
     mut binaries: Vec<Binary>,
-    candidates: Vec<Candidate>,
+    mut candidates: Vec<Candidate>,
     all: bool,
+    apply: bool,
     cancelled: &AtomicBool,
+    mut finish_batch: impl FnMut(&[Binary], usize, &mut [Row]),
 ) -> (Vec<Binary>, Vec<Row>) {
+    candidates.sort_by(|left, right| {
+        (left.kind, left.source, left.path()).cmp(&(right.kind, right.source, right.path()))
+    });
     let probe_path = sanitized_path();
     let probed = |candidate: &Candidate| {
         candidate.safety.is_ok()
@@ -1198,107 +1187,132 @@ fn probe_all(
         }
     });
     let mut rows = Vec::with_capacity(candidates.len());
-    let mut pending = Vec::new();
-    for candidate in candidates {
-        let binary = binaries.iter().find(|binary| binary.kind == candidate.kind);
-        match unprobed_row(&candidate, binary, probed(&candidate)) {
-            Some((auth, login, note)) => rows.push((candidate, auth, login, note, None)),
-            None => pending.push(candidate),
-        }
-    }
-    for chunk in pending.chunks(MAX_CONCURRENT_PROBES) {
-        thread::scope(|scope| {
-            let handles: Vec<_> = chunk
-                .iter()
+    let mut candidates = candidates.into_iter().peekable();
+    while candidates.peek().is_some() {
+        let mut batch: Vec<Row> = thread::scope(|scope| {
+            let handles: Vec<_> = candidates
+                .by_ref()
+                .take(MAX_CONCURRENT_PROBES)
                 .map(|candidate| {
-                    let binary = binaries
-                        .iter()
-                        .find(|binary| binary.kind == candidate.kind)
-                        .expect("only a candidate whose CLI was found is probed");
-                    let spec = probe_spec(candidate.kind, candidate.path());
-                    let program = binary.path.clone();
-                    let probe_path = &probe_path;
-                    scope.spawn(move || {
-                        probe_checked(
-                            &program,
-                            spec,
-                            "",
-                            probe_path,
-                            cancelled,
-                            UsageProbe::Skip,
-                            Some(probe_timeout(DETECT_PROBE_TIMEOUT)),
-                        )
-                    })
+                    let binary = binaries.iter().find(|binary| binary.kind == candidate.kind);
+                    let unprobed = unprobed_row(&candidate, binary, probed(&candidate));
+                    let probe = unprobed.is_none().then(|| {
+                        let binary =
+                            binary.expect("only a candidate whose CLI was found is probed");
+                        let bind = apply && binary.on_path;
+                        let spec = probe_spec(candidate.kind, candidate.path());
+                        let probe_path = &probe_path;
+                        scope.spawn(move || {
+                            probe_candidate(binary, spec, probe_path, cancelled, bind)
+                        })
+                    });
+                    (candidate, unprobed, probe)
                 })
                 .collect();
-            for (candidate, handle) in chunk.iter().zip(handles) {
-                let (status, answer) = handle.join().unwrap_or_else(|_| {
-                    let spec = probe_spec(candidate.kind, candidate.path());
-                    (
-                        unavailable_status(&spec, "provider status probe panicked"),
-                        String::new(),
-                    )
-                });
-                let auth = Auth::of(&status.status);
-                let login = login_label(candidate.kind, auth, &status);
-                let note = match auth {
-                    Auth::Authenticated | Auth::NotAuthenticated => None,
-                    _ if status.detail.is_empty() => None,
-                    _ => Some(format!("{}: {}", auth.name(), status.detail)),
-                };
-                let extras = Some((status, answer));
-                rows.push((clone_candidate(candidate), auth, login, note, extras));
-            }
+            handles
+                .into_iter()
+                .map(|(candidate, unprobed, probe)| {
+                    let (auth, login, note, auth_method, plan, account, cause, detail, context) =
+                        if let Some(probe) = probe {
+                            let (status, answer, context) = probe.join().unwrap_or_else(|_| {
+                                let spec = probe_spec(candidate.kind, candidate.path());
+                                (
+                                    unavailable_status(&spec, "provider status probe panicked"),
+                                    String::new(),
+                                    None,
+                                )
+                            });
+                            let auth = Auth::of(&status.status);
+                            let note = match auth {
+                                Auth::Authenticated | Auth::NotAuthenticated => None,
+                                _ if status.detail.is_empty() => None,
+                                _ => Some(format!("{}: {}", auth.name(), status.detail)),
+                            };
+                            let (cause, detail) = probe_cause(auth, &status.detail);
+                            (
+                                auth,
+                                login_label(candidate.kind, auth, &status),
+                                note,
+                                auth_method(candidate.kind, auth, &status.auth_type),
+                                plan_name(candidate.kind, auth, &status.subscription),
+                                account_label(candidate.kind, auth, &answer),
+                                cause,
+                                detail,
+                                context,
+                            )
+                        } else {
+                            let (auth, login, note) = unprobed.expect("row without a probe");
+                            let (cause, detail) = unprobed_cause(auth, candidate.kind, &binaries);
+                            (
+                                auth, login, note, "unknown", "unknown", None, cause, detail, None,
+                            )
+                        };
+                    // A directory that could not be listed says so beside whatever its probe said.
+                    let note = match (&candidate.listing, note) {
+                        (Some(listing), Some(note)) => Some(format!("{listing}; {note}")),
+                        (Some(listing), None) => Some(listing.clone()),
+                        (None, note) => note,
+                    };
+                    Row {
+                        candidate,
+                        auth,
+                        registration_context: context,
+                        login,
+                        auth_method,
+                        plan,
+                        account,
+                        note,
+                        cause,
+                        detail,
+                        suggested: Suggested::none(),
+                        applied: None,
+                    }
+                })
+                .collect()
         });
+        finish_batch(&binaries, rows.len(), &mut batch);
+        // Release every remaining binding, including rows after a conflict, before probing again.
+        for row in &mut batch {
+            row.registration_context = None;
+        }
+        rows.extend(batch);
     }
-    let rows = rows
-        .into_iter()
-        .map(|(candidate, auth, login, note, extras)| {
-            let (auth_method, plan, account) = match &extras {
-                Some((status, answer)) => (
-                    auth_method(candidate.kind, auth, &status.auth_type),
-                    plan_name(candidate.kind, auth, &status.subscription),
-                    account_label(candidate.kind, auth, answer),
-                ),
-                None => ("unknown", "unknown", None),
-            };
-            let (cause, detail) = match &extras {
-                Some((status, _)) => probe_cause(auth, &status.detail),
-                None => unprobed_cause(auth, candidate.kind, &binaries),
-            };
-            // A directory that could not be listed says so beside whatever its probe said.
-            let note = match (&candidate.listing, note) {
-                (Some(listing), Some(note)) => Some(format!("{listing}; {note}")),
-                (Some(listing), None) => Some(listing.clone()),
-                (None, note) => note,
-            };
-            Row {
-                candidate,
-                auth,
-                login,
-                auth_method,
-                plan,
-                account,
-                note,
-                cause,
-                detail,
-                suggested: Suggested::none(),
-                applied: None,
-            }
-        })
-        .collect::<Vec<_>>();
-    let mut rows = rows;
-    rows.sort_by(|left, right| {
-        let key = |row: &Row| {
-            (
-                row.candidate.kind,
-                row.candidate.source,
-                row.candidate.path().to_path_buf(),
-            )
-        };
-        key(left).cmp(&key(right))
-    });
     (binaries, rows)
+}
+
+/// Bind the directory before the auth probe and retain that identity for locked publication.
+fn probe_candidate(
+    binary: &Binary,
+    spec: ProviderSpec,
+    probe_path: &std::ffi::OsStr,
+    cancelled: &AtomicBool,
+    bind: bool,
+) -> (ProviderStatus, String, Option<RegistrationContext>) {
+    let context = if bind {
+        match RegistrationContext::bind(spec.kind, spec.auth_dir.as_deref()) {
+            Ok(context) if Some(context.path.as_path()) == spec.auth_dir.as_deref() => {
+                Some(context)
+            }
+            Ok(_) => {
+                let error = "auth directory changed before authentication";
+                return (unavailable_status(&spec, error), String::new(), None);
+            }
+            Err(error) => return (unavailable_status(&spec, &error), String::new(), None),
+        }
+    } else {
+        None
+    };
+    let (status, answer) = probe_checked(
+        &binary.path,
+        spec,
+        "",
+        probe_path,
+        cancelled,
+        UsageProbe::Skip,
+        Some(probe_timeout(DETECT_PROBE_TIMEOUT)),
+    );
+    let context = context.filter(|_| status.status == "authenticated");
+    (status, answer, context)
 }
 
 /// Why a probed row's login is not known, in af's closed vocabulary, and af's own words for it
@@ -1345,20 +1359,6 @@ fn unprobed_cause(
                 .map(|(_, reason)| reason.clone()),
         ),
         _ => (None, None),
-    }
-}
-
-fn clone_candidate(candidate: &Candidate) -> Candidate {
-    Candidate {
-        kind: candidate.kind,
-        named: candidate.named.clone(),
-        canonical: candidate.canonical.clone(),
-        source: candidate.source,
-        explicit_id: candidate.explicit_id.clone(),
-        markers: candidate.markers.clone(),
-        safety: candidate.safety.clone(),
-        registered_as: candidate.registered_as.clone(),
-        listing: candidate.listing.clone(),
     }
 }
 
@@ -1482,11 +1482,13 @@ fn login_label(kind: ProviderKind, auth: Auth, status: &ProviderStatus) -> Strin
         .next()
         .unwrap_or_default()
         .trim();
-    match (kind, method) {
-        (ProviderKind::Pi, _) => "OAuth".into(),
-        (ProviderKind::Claude, "api_key") | (ProviderKind::Codex, "API key") => "API key".into(),
-        (ProviderKind::Codex, "ChatGPT") => "ChatGPT".into(),
-        (ProviderKind::Claude, "claude.ai" | "oauth") => {
+    match (kind.protocol(), method) {
+        (NativeProtocol::Pi, _) => "OAuth".into(),
+        (NativeProtocol::Claude, "api_key") | (NativeProtocol::Codex, "API key") => {
+            "API key".into()
+        }
+        (NativeProtocol::Codex, "ChatGPT") => "ChatGPT".into(),
+        (NativeProtocol::Claude, "claude.ai" | "oauth") => {
             let plan = status
                 .subscription
                 .strip_prefix("Claude ")
@@ -1495,20 +1497,20 @@ fn login_label(kind: ProviderKind, auth: Auth, status: &ProviderStatus) -> Strin
                 .unwrap_or_else(|| "Claude".to_string());
             format!("{plan} ({method})")
         }
-        (ProviderKind::Claude, _) => match status.subscription.as_str() {
+        (NativeProtocol::Claude, _) => match status.subscription.as_str() {
             "AWS Bedrock billing" => "AWS Bedrock".into(),
             "Google Vertex billing" => "Google Vertex".into(),
             _ => "Claude (other method)".into(),
         },
-        (ProviderKind::Codex, _) => "Codex (other method)".into(),
-        (ProviderKind::Antigravity, "OAuth" | "oauth") => {
+        (NativeProtocol::Codex, _) => "Codex (other method)".into(),
+        (NativeProtocol::Antigravity, "OAuth" | "oauth") => {
             if status.subscription.is_empty() || status.subscription == "-" {
                 "Antigravity (OAuth)".into()
             } else {
                 format!("{} (OAuth)", status.subscription)
             }
         }
-        (ProviderKind::Antigravity, _) => "Antigravity (other method)".into(),
+        (NativeProtocol::Antigravity, _) => "Antigravity (other method)".into(),
     }
 }
 
@@ -1637,7 +1639,9 @@ fn sibling_id(kind: ProviderKind, path: &Path, home: Option<&Path>) -> String {
 /// `base`, or `base-2`, `base-3`, … the first that no registered or suggested ID holds; an
 /// ambient label is never generated.
 fn unique_id(base: &str, taken: &BTreeSet<String>) -> String {
-    let free = |id: &str| !taken.contains(id) && !id.ends_with("-ambient");
+    let free = |id: &str| {
+        !taken.contains(id) && !id.ends_with("-ambient") && reserved_ambient_kind(id).is_none()
+    };
     if free(base) {
         return base.to_string();
     }
@@ -1714,46 +1718,42 @@ fn path_fix_for(dir: &Path, home: Option<&Path>, fish: bool) -> String {
 
 /// The official install commands of a kind, the first being the one a note names.
 fn install_commands(kind: ProviderKind) -> [&'static str; 2] {
-    match kind {
-        ProviderKind::Pi => [
-            "install Node >=22.19 and Pi SDK 1.4.0",
-            "pass --sdk-entrypoint to af provider setup --kind pi",
-        ],
-        ProviderKind::Claude => [
-            "npm install -g @anthropic-ai/claude-code",
-            "curl -fsSL https://claude.ai/install.sh | bash",
-        ],
-        ProviderKind::Codex => ["npm install -g @openai/codex", "brew install codex"],
-        ProviderKind::Antigravity => [
-            "curl -fsSL https://antigravity.google/install.sh | sh",
-            "see https://antigravity.google/docs/getting-started",
-        ],
-    }
+    kind.descriptor().install_commands
 }
 
 /// The upgrade command for a CLI that cannot start or does not accept af's invocation.
 fn upgrade_command(kind: ProviderKind) -> &'static str {
-    match kind {
-        ProviderKind::Pi => "install official @earendil-works/pi-coding-agent@1.4.0",
-        ProviderKind::Claude => "npm install -g @anthropic-ai/claude-code@latest",
-        ProviderKind::Codex => "npm install -g @openai/codex@latest",
-        ProviderKind::Antigravity => "agy update",
+    match &kind.descriptor().transport {
+        TransportSpec::Cli(cli) => cli.invocation.upgrade,
+        TransportSpec::Sdk(sdk) => sdk.upgrade,
     }
 }
 
 /// Each row's suggestion, the IDs assigned in table order so none collides with a registered
 /// or an earlier suggested one.
+fn off_path_binary(binaries: &[Binary], kind: ProviderKind) -> Option<&Binary> {
+    binaries
+        .iter()
+        .find(|binary| binary.kind == kind && !binary.on_path)
+}
+
+fn suggest_path_fix(binary: &Binary, id: String, home: Option<&Path>) -> Suggested {
+    let fix = path_fix(&binary.path, home);
+    Suggested {
+        action: "fix_path",
+        id: Some(id),
+        command: Some(fix.clone()),
+        display: Some(fix),
+    }
+}
+
 fn suggest(
     rows: &mut [Row],
     binaries: &[Binary],
-    registry_ids: &BTreeSet<String>,
+    taken: &mut BTreeSet<String>,
     registry_unknown: bool,
     home: Option<&Path>,
 ) {
-    let mut taken = registry_ids.clone();
-    taken.insert("claude-ambient".to_string());
-    taken.insert("codex-ambient".to_string());
-    taken.insert("antigravity-ambient".to_string());
     for row in rows.iter_mut() {
         let candidate = &row.candidate;
         let kind = candidate.kind;
@@ -1761,7 +1761,7 @@ fn suggest(
         let id = || -> String {
             match &candidate.explicit_id {
                 Some(id) => id.clone(),
-                None => unique_id(&derived_id(candidate, home), &taken),
+                None => unique_id(&derived_id(candidate, home), taken),
             }
         };
         let command = |id: &str, login: bool, spell: &dyn Fn(&Path) -> String| {
@@ -1795,33 +1795,18 @@ fn suggest(
                 display: Some("af provider status".to_string()),
             },
             // A login whose CLI is off `PATH` cannot be used once registered: the PATH first.
-            (Auth::Authenticated, None, _)
-                if binaries
-                    .iter()
-                    .any(|binary| binary.kind == kind && !binary.on_path) =>
-            {
-                let binary = binaries
-                    .iter()
-                    .find(|binary| binary.kind == kind)
-                    .expect("the CLI of this kind was found");
-                let fix = path_fix(&binary.path, home);
-                let id = id();
-                taken.insert(id.clone());
-                Suggested {
-                    action: "fix_path",
-                    id: Some(id),
-                    command: Some(fix.clone()),
-                    display: Some(fix),
-                }
-            }
             (Auth::Authenticated, None, _) => {
                 let id = id();
                 taken.insert(id.clone());
-                Suggested {
-                    action: "register",
-                    command: Some(command(&id, false, &quoted)),
-                    display: Some(command(&id, false, &tilde_spell)),
-                    id: Some(id),
+                if let Some(binary) = off_path_binary(binaries, kind) {
+                    suggest_path_fix(binary, id, home)
+                } else {
+                    Suggested {
+                        action: "register",
+                        command: Some(command(&id, false, &quoted)),
+                        display: Some(command(&id, false, &tilde_spell)),
+                        id: Some(id),
+                    }
                 }
             }
             (Auth::NotAuthenticated, registered, _) => {
@@ -1869,152 +1854,158 @@ fn suggest(
     }
 }
 
-/// How `--apply` ended, beyond the rows it registered.
+/// Apply state shared across batches in table order.
 #[derive(Default)]
-struct ApplyEnd {
-    /// A registry conflict stopped it at a row; the rows before that one stay published.
-    conflict: bool,
-    /// A logged-in row was left unregistered because its CLI is off `PATH`.
+struct ApplyProgress {
     off_path: bool,
+    registered: Vec<String>,
+    /// Keep the scan-time registration in the human table, then reflect removals in JSON.
+    removed: Vec<usize>,
+    messages: Vec<String>,
 }
 
-/// `--apply`: register every authenticated, unregistered row in table order through `add`'s
-/// locked, atomic publication and safety checks, printing each line it ran. A row the scan read
-/// as registered is checked again under the registry lock: an entry removed since is registered
-/// again (a logged-in row) or said to be gone, never reported as still there. A logged-out row is
-/// never touched; its `setup … --login` line is printed instead. A logged-in row whose CLI is
-/// off `PATH` is not registered: neither `af provider status` nor a Task could run it.
-fn apply(
-    rows: &mut [Row],
-    registry: &Path,
-    json: bool,
-    home: Option<&Path>,
-    registry_ids: &BTreeSet<String>,
-) -> Result<ApplyEnd, String> {
-    let say = |line: String| {
-        if !json {
-            for line in wrap(&line, "") {
-                println!("{line}");
-            }
-        }
-    };
-    if !json {
-        println!();
-    }
-    let mut end = ApplyEnd::default();
-    let mut registered = Vec::new();
-    for index in 0..rows.len() {
-        let row = &mut rows[index];
-        let kind = row.candidate.kind;
-        let path = row.candidate.path().to_path_buf();
-        let was_registered = row.candidate.registered_as.clone();
-        if row.auth == Auth::Authenticated && row.suggested.action == "fix_path" {
-            let id = row
-                .suggested
-                .id
-                .clone()
-                .unwrap_or_else(|| kind.name().to_string());
-            row.applied = Some(Apply::new(id, Applied::SkippedCliOffPath));
-            end.off_path = true;
-            say(format!(
-                "not registered: {}: its {} CLI is off PATH, so neither af provider status nor a \
-                 Task could run it; fix: {}, then run af provider detect --apply",
-                tilde(&path, home),
-                kind.name(),
-                row.suggested.display.clone().unwrap_or_default()
-            ));
-            continue;
-        }
-        let id = match (&was_registered, &row.suggested.id) {
-            (Some(id), _) => Some(id.clone()),
-            (None, Some(id)) if row.auth == Auth::Authenticated => Some(id.clone()),
-            _ => None,
-        };
-        if row.auth == Auth::Authenticated
-            && row.candidate.safety.is_ok()
-            && let Some(id) = id
-        {
-            let line = match &was_registered {
-                Some(_) => format!(
-                    "af provider add {} --kind {} --auth-dir {}",
-                    shell_words::quote(&id),
-                    kind.name(),
-                    tilde(&path, home)
-                ),
-                None => row.suggested.display.clone().unwrap_or_default(),
+struct ApplyConflict {
+    index: usize,
+    id: String,
+    conflict: String,
+    taken: Option<String>,
+}
+
+impl ApplyProgress {
+    /// `--apply`: register every authenticated, unregistered row in table order through `add`'s
+    /// locked, atomic publication and safety checks, printing each line it ran. A row the scan read
+    /// as registered is checked again under the registry lock. A removed entry can be restored
+    /// only for a logged-in row with its CLI on `PATH`. A logged-out row gets its
+    /// `setup … --login` line instead.
+    fn apply(
+        &mut self,
+        rows: &mut [Row],
+        offset: usize,
+        binaries: &[Binary],
+        registry: &Path,
+        json: bool,
+        home: Option<&Path>,
+    ) -> Result<Option<ApplyConflict>, String> {
+        for (index, row) in rows.iter_mut().enumerate() {
+            let mut say = |line: String| {
+                if !json {
+                    self.messages.extend(wrap(&line, ""));
+                }
             };
-            let outcome = validate_explicit_id(&id)
-                .and_then(|()| resolve_auth_dir(kind, Some(&path), MissingAuthDir::Inspect))
-                .and_then(|auth_dir| add_to_registry_inner(registry, &id, kind, &auth_dir, true));
-            match outcome {
-                Ok(RegistryAdd::Added(_)) => {
-                    row.applied = Some(Apply::new(id.clone(), Applied::Registered));
-                    registered.push(id);
-                    say(match was_registered {
-                        Some(_) => format!("registered again, its entry was gone: {line}"),
-                        None => format!("registered: {line}"),
-                    });
-                }
-                Ok(RegistryAdd::AlreadyPresent) => {
-                    row.applied = Some(Apply::new(id.clone(), Applied::AlreadyRegistered));
-                    say(format!("already registered: {id} ({})", tilde(&path, home)));
-                }
-                Ok(RegistryAdd::Conflict(conflict)) => {
-                    let taken = registry_holding(registry, kind, &path, &id);
-                    conflicted(
-                        rows,
-                        index,
-                        (id, conflict, taken),
-                        registry,
-                        json,
-                        home,
-                        registry_ids,
-                    );
-                    end.conflict = true;
-                    return Ok(end);
-                }
-                Err(error) => {
-                    let before = if registered.is_empty() {
-                        "nothing was registered before it".to_string()
-                    } else {
-                        format!("registered before it: {}", registered.join(", "))
-                    };
-                    return Err(format!("{line} failed: {error}; {before}"));
-                }
-            }
-            continue;
-        }
-        if let Some(id) = &was_registered {
-            match registered_now(registry, kind, &path)? {
-                Some(now) => {
-                    row.applied = Some(Apply::new(now.clone(), Applied::AlreadyRegistered));
-                    say(format!(
-                        "already registered: {now} ({})",
+            let kind = row.candidate.kind;
+            let path = row.candidate.path().to_path_buf();
+            let was_registered = row.candidate.registered_as.clone();
+            let off_path = off_path_binary(binaries, kind);
+            let id = match (&was_registered, &row.suggested.id) {
+                (Some(id), _) => Some(id.clone()),
+                (None, Some(id)) if row.auth == Auth::Authenticated => Some(id.clone()),
+                _ => None,
+            };
+            if row.auth == Auth::Authenticated
+                && row.candidate.safety.is_ok()
+                && off_path.is_none()
+                && let Some(id) = id.as_ref()
+            {
+                let line = match &was_registered {
+                    Some(_) => format!(
+                        "af provider add {} --kind {} --auth-dir {}",
+                        shell_words::quote(id),
+                        kind.name(),
                         tilde(&path, home)
-                    ));
-                    continue;
+                    ),
+                    None => row.suggested.display.clone().unwrap_or_default(),
+                };
+                let context = row
+                    .registration_context
+                    .take()
+                    .ok_or("authenticated row is missing its registration context")?;
+                let outcome = add_to_registry_inner(registry, id, kind, &context, true);
+                match outcome {
+                    Ok(RegistryAdd::Added(_)) => {
+                        row.applied = Some(Apply::new(id.clone(), Applied::Registered));
+                        self.registered.push(id.clone());
+                        say(match was_registered {
+                            Some(_) => format!("registered again, its entry was gone: {line}"),
+                            None => format!("registered: {line}"),
+                        });
+                    }
+                    Ok(RegistryAdd::AlreadyPresent) => {
+                        row.applied = Some(Apply::new(id.clone(), Applied::AlreadyRegistered));
+                        say(format!("already registered: {id} ({})", tilde(&path, home)));
+                    }
+                    Ok(RegistryAdd::Conflict(conflict)) => {
+                        let taken = registry_holding(registry, kind, &path, id);
+                        return Ok(Some(ApplyConflict {
+                            index: offset + index,
+                            id: id.clone(),
+                            conflict,
+                            taken,
+                        }));
+                    }
+                    Err(error) => {
+                        let before = if self.registered.is_empty() {
+                            "nothing was registered before it".to_string()
+                        } else {
+                            format!("registered before it: {}", self.registered.join(", "))
+                        };
+                        return Err(format!("{line} failed: {error}; {before}"));
+                    }
                 }
-                None => {
-                    row.candidate.registered_as = None;
-                    say(format!(
-                        "no longer registered: {id} ({}) was removed since the scan",
-                        tilde(&path, home)
+                continue;
+            }
+            if let Some(id) = &was_registered {
+                match registered_now(registry, kind, &path)? {
+                    Some(now) => {
+                        row.applied = Some(Apply::new(now.clone(), Applied::AlreadyRegistered));
+                        say(format!(
+                            "already registered: {now} ({})",
+                            tilde(&path, home)
+                        ));
+                        continue;
+                    }
+                    None => {
+                        self.removed.push(offset + index);
+                        say(format!(
+                            "no longer registered: {id} ({}) was removed since the scan",
+                            tilde(&path, home)
+                        ));
+                    }
+                }
+            }
+            if row.auth == Auth::Authenticated
+                && row.candidate.safety.is_ok()
+                && let (Some(binary), Some(id)) = (off_path, id)
+            {
+                if was_registered.is_some() {
+                    row.suggested = suggest_path_fix(binary, id.clone(), home);
+                }
+                row.applied = Some(Apply::new(id, Applied::SkippedCliOffPath));
+                self.off_path = true;
+                say(format!(
+                    "not registered: {}: its {} CLI is off PATH, so neither af provider status nor a \
+                 Task could run it; fix: {}, then run af provider detect --apply",
+                    tilde(&path, home),
+                    kind.name(),
+                    row.suggested.display.as_deref().unwrap_or_default()
+                ));
+                continue;
+            }
+            if let (Auth::NotAuthenticated, Some(id)) = (row.auth, row.suggested.id.clone()) {
+                row.applied = Some(Apply::new(id, Applied::SkippedNotAuthenticated));
+                say(format!(
+                    "not logged in, so not registered: {}; run this yourself at a private terminal:",
+                    tilde(&path, home)
+                ));
+                if !json {
+                    self.messages.push(format!(
+                        "  {}",
+                        row.suggested.display.as_deref().unwrap_or_default()
                     ));
                 }
             }
         }
-        if let (Auth::NotAuthenticated, Some(id)) = (row.auth, row.suggested.id.clone()) {
-            row.applied = Some(Apply::new(id, Applied::SkippedNotAuthenticated));
-            say(format!(
-                "not logged in, so not registered: {}; run this yourself at a private terminal:",
-                tilde(&path, home)
-            ));
-            if !json {
-                println!("  {}", row.suggested.display.clone().unwrap_or_default());
-            }
-        }
+        Ok(None)
     }
-    Ok(end)
 }
 
 /// The registry entry of `kind` whose auth directory is `path`, read under the registry lock:
@@ -2056,8 +2047,12 @@ fn registry_holding(registry: &Path, kind: ProviderKind, path: &Path, id: &str) 
 /// the message says how many later logins it left.
 fn conflicted(
     rows: &mut [Row],
-    index: usize,
-    (id, conflict, taken): (String, String, Option<String>),
+    ApplyConflict {
+        index,
+        id,
+        conflict,
+        taken,
+    }: ApplyConflict,
     registry: &Path,
     json: bool,
     home: Option<&Path>,
@@ -2141,7 +2136,7 @@ fn conflicted(
     eprintln!("af provider detect: {message}");
 }
 
-/// What a whole `af/provider-detect@5` document says beside its rows.
+/// What a whole `af/provider-detect@6` document says beside its rows.
 struct Shape {
     code: i32,
     /// Whether `--apply` was given, whatever it found to do.
@@ -2159,7 +2154,7 @@ struct Shape {
 fn rerun_command(options: &DetectOptions) -> String {
     let mut line = "af provider detect".to_string();
     if let Some(kind) = &options.kind {
-        line.push_str(&format!(" --kind {}", shell_words::quote(kind)));
+        line.push_str(&format!(" --kind {}", shell_words::quote(kind.name())));
     }
     for (index, dir) in options.dirs.iter().enumerate() {
         line.push_str(&format!(" --dir {}", quoted(dir)));
@@ -2175,15 +2170,10 @@ fn rerun_command(options: &DetectOptions) -> String {
 
 /// The official install documentation of a kind, beside its install command.
 fn install_docs(kind: ProviderKind) -> &'static str {
-    match kind {
-        ProviderKind::Pi => "https://github.com/earendil-works/pi/tree/v1.4.0",
-        ProviderKind::Claude => "https://code.claude.com/docs/en/setup",
-        ProviderKind::Codex => "https://developers.openai.com/codex/cli",
-        ProviderKind::Antigravity => "https://antigravity.google/docs/getting-started",
-    }
+    kind.descriptor().install_docs
 }
 
-/// One `af/provider-detect@5` document: closed states, af's own labels and paths, never an
+/// One `af/provider-detect@6` document: closed states, af's own labels and paths, never an
 /// email, an organization, a credential or the CLI's words. Next actions are typed fields
 /// (`install`, `next_action`, each row's `suggested`); `notes` repeat them for a person.
 fn document(
@@ -2192,7 +2182,31 @@ fn document(
     unsupported: &[Unsupported],
     rows: &[Row],
     notes: &[String],
-) -> serde_json::Value {
+) -> Result<serde_json::Value, String> {
+    let mut kinds = BTreeSet::new();
+    for kind in binaries
+        .iter()
+        .map(|binary| binary.kind)
+        .chain(shape.missing.iter().copied())
+    {
+        if kind.ambient().is_none() || !kinds.insert(kind) || kinds.len() > 32 {
+            return Err("Invalid or duplicate Provider discovery kind".into());
+        }
+    }
+    for row in rows {
+        let candidate = &row.candidate;
+        let ambient = candidate
+            .kind
+            .ambient()
+            .ok_or("Discovered Provider lacks CLI markers")?;
+        let mut markers = BTreeSet::new();
+        if candidate.markers.iter().any(|marker| {
+            (!ambient.markers.contains(marker) && ambient.default_home_marker != Some(*marker))
+                || !markers.insert(*marker)
+        }) {
+            return Err("Provider discovery reported an undeclared or duplicate marker".into());
+        }
+    }
     let binaries: Vec<_> = binaries
         .iter()
         .map(|binary| {
@@ -2267,8 +2281,8 @@ fn document(
             })
         })
         .collect();
-    serde_json::json!({
-        "schema": "af/provider-detect@5",
+    Ok(serde_json::json!({
+        "schema": af_contracts::schema_versions::PROVIDER_DETECT,
         "exit_code": shape.code,
         "applied": shape.applied,
         "binaries": binaries,
@@ -2277,7 +2291,7 @@ fn document(
         "install": install,
         "next_action": shape.next_action,
         "notes": notes,
-    })
+    }))
 }
 
 /// Word-wrap prose at [`WIDTH`], continuation lines indented by `indent` plus two spaces.
@@ -2586,14 +2600,7 @@ fn guidance_notes(kinds: &[ProviderKind]) -> Vec<String> {
 /// What a machine with no supported CLI is told: the official install commands, where af
 /// looked, and the command to run next. `af provider status` prints the same lines.
 pub(super) fn install_guidance() -> Vec<String> {
-    install_guidance_for(
-        &[
-            ProviderKind::Claude,
-            ProviderKind::Codex,
-            ProviderKind::Antigravity,
-        ],
-        home_dir().as_deref(),
-    )
+    install_guidance_for(&ambient_kinds().collect::<Vec<_>>(), home_dir().as_deref())
 }
 
 fn install_guidance_for(kinds: &[ProviderKind], home: Option<&Path>) -> Vec<String> {
@@ -2675,9 +2682,12 @@ mod tests {
     }
 
     fn row(candidate: Candidate, auth: Auth) -> Row {
+        let registration_context = (auth == Auth::Authenticated)
+            .then(|| RegistrationContext::bind(candidate.kind, Some(candidate.path())).unwrap());
         Row {
             candidate,
             auth,
+            registration_context,
             login: String::new(),
             auth_method: "unknown",
             plan: "unknown",
@@ -2687,6 +2697,26 @@ mod tests {
             detail: None,
             suggested: Suggested::none(),
             applied: None,
+        }
+    }
+
+    #[test]
+    fn discovery_document_refuses_markers_outside_the_compiled_kind() {
+        let root = crate::providers::fixture_fs::tempdir().unwrap();
+        for markers in [vec!["auth.json"], vec![".claude.json", ".claude.json"]] {
+            let mut candidate = found(ProviderKind::Claude, root.path(), Source::Explicit);
+            candidate.markers = markers;
+            let shape = Shape {
+                code: 0,
+                applied: false,
+                registry_unknown: false,
+                missing: vec![ProviderKind::Claude],
+                next_action: Some("af provider detect".into()),
+            };
+            assert_eq!(
+                document(shape, &[], &[], &[row(candidate, Auth::NotProbed)], &[]).unwrap_err(),
+                "Provider discovery reported an undeclared or duplicate marker"
+            );
         }
     }
 
@@ -2700,6 +2730,7 @@ mod tests {
         let dir = home.join("claude-work");
         private(&dir);
         crate::providers::fixture_fs::write(dir.join(".claude.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(".claude.json", dir.join(".credentials.json")).unwrap();
         let config = home.join("config");
         private(&config);
         let registry = config.join("providers.toml");
@@ -2710,30 +2741,40 @@ mod tests {
         };
         // The entry the scan read is gone: the logged-in row is registered again.
         let mut rows = vec![row(scanned(), Auth::Authenticated)];
-        let end = apply(&mut rows, &registry, true, Some(&home), &BTreeSet::new()).unwrap();
-        assert!(!end.conflict && !end.off_path);
+        let mut progress = ApplyProgress::default();
+        let conflict = progress
+            .apply(&mut rows, 0, &[], &registry, true, Some(&home))
+            .unwrap();
+        assert!(conflict.is_none() && !progress.off_path);
         let applied = rows[0].applied.as_ref().unwrap();
         assert_eq!(applied.id, "claude-work");
         assert_eq!(applied.result, Applied::Registered);
         // It is there now: already registered, as the locked read found it.
         let mut rows = vec![row(scanned(), Auth::Authenticated)];
-        apply(&mut rows, &registry, true, Some(&home), &BTreeSet::new()).unwrap();
+        progress
+            .apply(&mut rows, 0, &[], &registry, true, Some(&home))
+            .unwrap();
         assert_eq!(
             rows[0].applied.as_ref().unwrap().result,
             Applied::AlreadyRegistered
         );
         let mut rows = vec![row(scanned(), Auth::NotAuthenticated)];
-        apply(&mut rows, &registry, true, Some(&home), &BTreeSet::new()).unwrap();
+        progress
+            .apply(&mut rows, 0, &[], &registry, true, Some(&home))
+            .unwrap();
         assert_eq!(
             rows[0].applied.as_ref().unwrap().result,
             Applied::AlreadyRegistered
         );
         // Removed again: a logged-out row is no longer called registered.
-        crate::providers::fixture_fs::write(&registry, "version = 5\n").unwrap();
+        crate::providers::fixture_fs::write(&registry, format!("version = {REGISTRY_VERSION}\n"))
+            .unwrap();
         let mut rows = vec![row(scanned(), Auth::NotAuthenticated)];
-        apply(&mut rows, &registry, true, Some(&home), &BTreeSet::new()).unwrap();
+        progress
+            .apply(&mut rows, 0, &[], &registry, true, Some(&home))
+            .unwrap();
         assert!(rows[0].applied.is_none());
-        assert_eq!(rows[0].candidate.registered_as, None);
+        assert_eq!(progress.removed, [0]);
     }
 
     /// C3 item 17: with no scratch directory, each CLI is checked with its own kind's spec.
@@ -2763,11 +2804,11 @@ mod tests {
         private(&dir);
         crate::providers::fixture_fs::write(dir.join(".claude.json"), "{}").unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o100)).unwrap();
-        let (markers, listing) = markers_found(&dir, CLAUDE_MARKERS);
+        let (markers, listing) = markers_found(&dir, marker_names(ProviderKind::Claude));
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(markers, [".claude.json"]);
         assert!(listing.unwrap().starts_with("listing unreadable"));
-        let (markers, listing) = markers_found(&dir, CLAUDE_MARKERS);
+        let (markers, listing) = markers_found(&dir, marker_names(ProviderKind::Claude));
         assert_eq!((markers, listing), (vec![".claude.json"], None));
     }
 
@@ -2776,7 +2817,11 @@ mod tests {
         let root = crate::providers::fixture_fs::tempdir().unwrap();
         let dir = root.path().join("claude-work");
         private(&dir);
-        assert!(markers_in(&dir, CLAUDE_MARKERS).unwrap().is_empty());
+        assert!(
+            markers_in(&dir, marker_names(ProviderKind::Claude))
+                .unwrap()
+                .is_empty()
+        );
         crate::providers::fixture_fs::write(dir.join("settings.json"), "{}").unwrap();
         // A marker af may not read is still a marker: only its name is examined.
         crate::providers::fixture_fs::write(dir.join(".credentials.json"), "").unwrap();
@@ -2785,19 +2830,23 @@ mod tests {
             fs::Permissions::from_mode(0o000),
         )
         .unwrap();
-        std::os::unix::fs::symlink("/nonexistent", dir.join(".claude.json")).unwrap();
+        std::os::unix::fs::symlink("settings.json", dir.join(".claude.json")).unwrap();
         assert_eq!(
-            markers_in(&dir, CLAUDE_MARKERS).unwrap(),
-            [".claude.json", ".credentials.json", "settings.json"]
+            markers_in(&dir, marker_names(ProviderKind::Claude)).unwrap(),
+            [".credentials.json", "settings.json"]
         );
         // A directory named like a marker is not one.
         let codex = root.path().join("codex");
         private(&codex.join("auth.json"));
-        assert!(markers_in(&codex, CODEX_MARKERS).unwrap().is_empty());
+        assert!(
+            markers_in(&codex, marker_names(ProviderKind::Codex))
+                .unwrap()
+                .is_empty()
+        );
         // The candidate itself is never followed through a link.
         let link = root.path().join("link");
         std::os::unix::fs::symlink(&dir, &link).unwrap();
-        assert!(markers_in(&link, CLAUDE_MARKERS).is_err());
+        assert!(markers_in(&link, marker_names(ProviderKind::Claude)).is_err());
     }
 
     #[test]
@@ -3074,37 +3123,21 @@ mod tests {
         private(&default);
         let other = home.join(".claude-work");
         private(&other);
-        assert!(!default_claude_context(
-            ProviderKind::Claude,
-            &default,
-            Some(&home)
-        ));
+        assert!(default_home_marker(ProviderKind::Claude, &default, Some(&home)).is_none());
         crate::providers::fixture_fs::create_dir(home.join(".claude.json")).unwrap();
         assert!(
-            !default_claude_context(ProviderKind::Claude, &default, Some(&home)),
+            default_home_marker(ProviderKind::Claude, &default, Some(&home)).is_none(),
             "a directory named .claude.json is no marker"
         );
         fs::remove_dir(home.join(".claude.json")).unwrap();
+        crate::providers::fixture_fs::write(home.join("other.json"), "{}").unwrap();
+        std::os::unix::fs::symlink("other.json", home.join(".claude.json")).unwrap();
+        assert!(default_home_marker(ProviderKind::Claude, &default, Some(&home)).is_none());
+        fs::remove_file(home.join(".claude.json")).unwrap();
         crate::providers::fixture_fs::write(home.join(".claude.json"), "{}").unwrap();
-        assert!(default_claude_context(
-            ProviderKind::Claude,
-            &default,
-            Some(&home)
-        ));
-        assert!(!default_claude_context(
-            ProviderKind::Claude,
-            &other,
-            Some(&home)
-        ));
-        assert!(!default_claude_context(
-            ProviderKind::Codex,
-            &default,
-            Some(&home)
-        ));
-        assert!(!default_claude_context(
-            ProviderKind::Claude,
-            &default,
-            None
-        ));
+        assert!(default_home_marker(ProviderKind::Claude, &default, Some(&home)).is_some());
+        assert!(default_home_marker(ProviderKind::Claude, &other, Some(&home)).is_none());
+        assert!(default_home_marker(ProviderKind::Codex, &default, Some(&home)).is_none());
+        assert!(default_home_marker(ProviderKind::Claude, &default, None).is_none());
     }
 }

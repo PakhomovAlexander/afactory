@@ -5,14 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use af_contracts::task::pipeline::{PipelineDefinition, TaskOperatorV1};
 use af_contracts::task::plan::{
-    EffectiveWorkerBindingV3, ExecutionPlan, GeneratedOriginV1, IndependencePolicyV1,
-    PlanDependencyV1, WorkerExecutionV3, validate_independent_bindings,
+    EffectiveWorkerBindingV4, ExecutionPlan, GeneratedOriginV1, IndependencePolicyV1,
+    PlanDependencyV1, WorkerExecutionV4, validate_independent_bindings,
 };
 use af_contracts::task::{TaskRevisionV1, is_package_name};
 use af_contracts::{ArtifactEnvelope, Producer};
 use af_graph::task::{
     CompileContext, CompiledOperator, CompiledTask, OperatorSignature, compile_task,
 };
+use af_provider_api::{ProviderCatalogView, valid_kind_id};
 use af_store::Cas;
 use serde::{Deserialize, Serialize};
 
@@ -20,7 +21,7 @@ use super::kind::TaskKindManifest;
 use crate::{CommandSpec, lock::package_digest_from_files};
 
 pub const TASK_PACKAGE_V1: &str = "af/TaskPackage@1";
-pub const COMPILED_TASK_V4: &str = "af/CompiledTask@4";
+pub use af_graph::task::COMPILED_TASK_V5;
 
 pub mod export;
 mod local;
@@ -165,7 +166,7 @@ pub trait ProjectBriefResolver: std::fmt::Debug + Send + Sync {
 /// plan declaration. The principal in Model execution must come from Provider identity proof.
 #[derive(Debug, Clone)]
 pub struct AdmittedWorkerSettings {
-    pub execution: WorkerExecutionV3,
+    pub execution: WorkerExecutionV4,
     pub invocation_policy_id: String,
 }
 
@@ -174,6 +175,7 @@ pub struct AdmittedWorkerSettings {
 /// authority and calls validate_plan again instead of trusting a serialized compiled graph.
 #[derive(Debug, Clone)]
 pub struct TaskPlanCompiler {
+    provider_catalog: ProviderCatalogView,
     engine_id: String,
     policy_id: String,
     packages: BTreeMap<String, Package>,
@@ -374,6 +376,19 @@ impl TaskPlanCompiler {
     }
     /// A production host enables this when a fresh paid capability probe is required.
     /// Identity-only probes occur before planning; these model calls belong to Task execution.
+    pub fn with_provider_catalog(mut self, catalog: &ProviderCatalogView) -> Self {
+        self.provider_catalog = catalog.clone();
+        self
+    }
+
+    fn requires_strict_schema_preflight(&self, runner: &TaskWorkerRunner) -> Result<bool, String> {
+        let TaskWorkerRunner::Model { provider_kind, .. } = runner else {
+            return Ok(false);
+        };
+        let descriptor = self.provider_catalog.resolve(provider_kind)?;
+        Ok(descriptor.capabilities.requires_strict_schema_preflight)
+    }
+
     pub fn with_provider_admission(mut self, cost: af_graph::task::OperatorAttemptCost) -> Self {
         self.provider_admission = Some(cost);
         self
@@ -513,6 +528,7 @@ impl TaskPlanCompiler {
             acceptance_outputs,
             independence,
             provider_admission: None,
+            provider_catalog: ProviderCatalogView::default(),
             preparation_roots: BTreeSet::new(),
             experimental_slots: BTreeMap::new(),
             authored_artifacts: BTreeSet::new(),
@@ -786,7 +802,7 @@ impl TaskPlanCompiler {
                 }
                 match &worker.runner {
                     TaskWorkerRunner::Command {command} if command.program.trim().is_empty() || cost.tokens != 0 => return Err("Command Worker requires a program and zero model-token reservation".into()),
-                    TaskWorkerRunner::Model {provider_kind, model, effort} if !af_contracts::task::is_name(provider_kind) || model.trim().is_empty() || !af_contracts::task::is_name(effort) || cost.tokens == 0 => return Err("Model Worker needs explicit Provider/model/effort and token reservation".into()),
+                    TaskWorkerRunner::Model {provider_kind, model, effort} if !valid_kind_id(provider_kind) || model.trim().is_empty() || !af_contracts::task::is_name(effort) || cost.tokens == 0 => return Err("Model Worker needs explicit Provider/model/effort and token reservation".into()),
                     _ => (),
                 }
                 Ok(ParsedPackage::Worker(worker))
@@ -825,14 +841,14 @@ impl TaskPlanCompiler {
             .get(name)
             .ok_or("Worker package is not captured")?;
         match (&worker.runner, &settings.execution) {
-            (TaskWorkerRunner::Command { .. }, WorkerExecutionV3::Command {}) => (),
+            (TaskWorkerRunner::Command { .. }, WorkerExecutionV4::Command {}) => (),
             (
                 TaskWorkerRunner::Model {
                     provider_kind: wanted_kind,
                     model: wanted_model,
                     effort: wanted_effort,
                 },
-                WorkerExecutionV3::Model {
+                WorkerExecutionV4::Model {
                     provider_kind,
                     model,
                     effort,
@@ -847,13 +863,36 @@ impl TaskPlanCompiler {
         if let Some(request) = super::development::parse_development(&package.bytes.files)? {
             super::development::resolve_binding(&request)?;
         }
-        EffectiveWorkerBindingV3 {
+        EffectiveWorkerBindingV4 {
             package_digest: package.bytes.digest.clone(),
             package_artifact_id: package.dependency.artifact_id.clone(),
             execution: settings.execution.clone(),
             invocation_policy_id: settings.invocation_policy_id.clone(),
         }
         .validate()?;
+        settings
+            .execution
+            .validate_provider(&self.provider_catalog)?;
+        if let WorkerExecutionV4::Model {
+            provider,
+            provider_kind,
+            model,
+            effort,
+            ..
+        } = &settings.execution
+        {
+            let kind = *self.provider_catalog.resolve(provider_kind)?;
+            af_runner::models::check_static(kind, model, Some(effort)).map_err(|refusal| {
+                refusal.hint(
+                    af_runner::models::ProviderRef {
+                        id: Some(provider),
+                        kind,
+                    },
+                    model,
+                    Some(effort),
+                )
+            })?;
+        }
         self.settings.insert(name.into(), settings);
         Ok(())
     }
@@ -1062,11 +1101,7 @@ impl TaskPlanCompiler {
                 Ok((port.clone(), schema))
             })
             .collect::<Result<BTreeMap<_, _>, String>>()?;
-        if matches!(
-            &worker.runner,
-            TaskWorkerRunner::Model { provider_kind, .. }
-                if matches!(provider_kind.as_str(), "codex" | "antigravity")
-        ) {
+        if self.requires_strict_schema_preflight(&worker.runner)? {
             af_runner::task::reply_schema::strict_outputs(&outputs)
                 .map_err(|error| format!("Worker {name}: {error}"))?;
         }
@@ -1138,7 +1173,7 @@ impl TaskPlanCompiler {
         &self,
         cas: &Cas,
         graph: &CompiledTask,
-    ) -> Result<BTreeMap<String, EffectiveWorkerBindingV3>, String> {
+    ) -> Result<BTreeMap<String, EffectiveWorkerBindingV4>, String> {
         let mut bindings = BTreeMap::new();
         for (slot, declaration) in &graph.slots {
             let package = self
@@ -1153,7 +1188,7 @@ impl TaskPlanCompiler {
                 .map_err(|e| e.to_string())?;
             bindings.insert(
                 slot.clone(),
-                EffectiveWorkerBindingV3 {
+                EffectiveWorkerBindingV4 {
                     package_digest: package.bytes.digest.clone(),
                     package_artifact_id: package.dependency.artifact_id.clone(),
                     execution: settings.execution.clone(),
@@ -1178,10 +1213,7 @@ impl TaskPlanCompiler {
             && bindings.values().any(|binding| {
                 matches!(
                     &binding.execution,
-                    WorkerExecutionV3::Model {
-                        principal_id: None,
-                        ..
-                    }
+                    WorkerExecutionV4::Model { authority, .. } if authority.principal_id().is_none()
                 )
             })
         {
@@ -1257,11 +1289,7 @@ impl TaskPlanCompiler {
         for slot in graph.slots.values() {
             let name = &slot.worker;
             let worker = self.worker(name).ok_or("Missing captured Worker")?;
-            if matches!(
-                &worker.runner,
-                TaskWorkerRunner::Model { provider_kind, .. }
-                    if matches!(provider_kind.as_str(), "codex" | "antigravity")
-            ) {
+            if self.requires_strict_schema_preflight(&worker.runner)? {
                 let kernel = worker
                     .signature
                     .contract
@@ -1346,10 +1374,7 @@ impl TaskPlanCompiler {
             && bindings.values().any(|binding| {
                 matches!(
                     &binding.execution,
-                    WorkerExecutionV3::Model {
-                        principal_id: None,
-                        ..
-                    }
+                    WorkerExecutionV4::Model { authority, .. } if authority.principal_id().is_none()
                 )
             })
         {
@@ -1460,7 +1485,7 @@ impl TaskPlanCompiler {
         let graph_value = serde_json::to_value(&graph).map_err(|e| e.to_string())?;
         let compiled_graph_id = if let Some(recorded) = recorded_graph {
             if recorded.payload != graph_value
-                || recorded.producer != capture_producer()
+                || recorded.producer != af_graph::task::compiled_task_producer()
                 || recorded.input_artifacts != [task_revision_id.to_owned(), self.engine_id.clone()]
                 || recorded.subject_snapshot_id.is_some()
             {
@@ -1469,8 +1494,8 @@ impl TaskPlanCompiler {
             recorded.artifact_id.clone()
         } else {
             cas.put_artifact(
-                COMPILED_TASK_V4,
-                capture_producer(),
+                COMPILED_TASK_V5,
+                af_graph::task::compiled_task_producer(),
                 vec![task_revision_id.into(), self.engine_id.clone()],
                 None,
                 graph_value,
@@ -1527,7 +1552,7 @@ impl TaskPlanCompiler {
             .find(|(_, package)| package.dependency.artifact_id == plan.pipeline_id)
             .map(|(name, _)| name)
             .ok_or("Root is absent from trusted catalog")?;
-        let recorded = read_envelope(cas, &plan.compiled_graph_id, COMPILED_TASK_V4)?;
+        let recorded = read_envelope(cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
         let (expected, _) =
             self.compile_inner(cas, &plan.task_revision_id, root, Some(&recorded))?;
         if &expected != plan {

@@ -765,6 +765,9 @@ def emit(v):
 r=json.loads(sys.stdin.readline())
 assert 'NODE_OPTIONS' not in os.environ and 'OPENAI_API_KEY' not in os.environ
 if mode=='readonly': assert not r['writable']
+if mode=='read-grants':
+ assert r['readable']==[r['cwd'],os.path.join(os.path.dirname(r['cwd']),'granted')]
+ assert not r['writable']
 if mode=='writable': assert r['writable']==[r['cwd']]
 if mode=='identity': ready['principal']='sha256:'+'b'*64
 if mode=='backend': ready['backend']='anthropic'
@@ -1102,6 +1105,35 @@ if mode=='after': emit({'type':'error','code':'inference_failed'})
             );
             assert!(returned.message.is_ok(), "{access:?}");
         }
+    }
+
+    #[test]
+    fn sdk_host_receives_only_the_workdir_and_kernel_granted_readable_root() {
+        let root = tempfile::tempdir().unwrap();
+        let adapter = fixture("read-grants", root.path(), None);
+        let cas = Cas::open(root.path().join("cas")).unwrap();
+        let work = root.path().join("work");
+        let granted = root.path().join("granted");
+        for dir in [&work, &granted] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let returned = invoke_test(
+            &adapter,
+            &cas,
+            &work,
+            b"private request".to_vec(),
+            Duration::from_secs(30),
+            WorkerAccess::ReadOnly,
+            None,
+            &[
+                ("AF_PI_READ_ROOT".into(), granted.to_str().unwrap().into()),
+                (
+                    "UNDECLARED_ROOT".into(),
+                    root.path().to_str().unwrap().into(),
+                ),
+            ],
+        );
+        assert!(returned.message.is_ok(), "{:?}", returned.message);
     }
 
     #[test]

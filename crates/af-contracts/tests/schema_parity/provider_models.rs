@@ -1,4 +1,4 @@
-//! The agent-facing `af/provider-models@5` document (ADR-0148).
+//! The agent-facing `af/provider-models@6` document (ADR-0148).
 //!
 //! Like the onboarding documents it carries no Rust type: `af provider models` builds it from
 //! what each harness's own protocol answered. The schema is the contract, and these cases pin
@@ -7,9 +7,10 @@
 //! would have to substitute, and any spelling outside af's printable grammar.
 
 use super::{assert_invalid, assert_valid};
+use af_contracts::schema_versions::PROVIDER_MODELS_FILE;
 use serde_json::{Value, json};
 
-const SCHEMA: &str = "provider-models-v5.json";
+const SCHEMA: &str = PROVIDER_MODELS_FILE;
 
 fn fable() -> Value {
     json!({
@@ -24,7 +25,7 @@ fn fable() -> Value {
 
 fn listed() -> Value {
     json!({
-        "schema": "af/provider-models@5",
+        "schema": af_contracts::schema_versions::PROVIDER_MODELS,
         "exit_code": 0,
         "token_free": true,
         "proves": "af recognises these spellings for this Provider",

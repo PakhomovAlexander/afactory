@@ -1794,8 +1794,8 @@ impl OptimizationCandidateTaskDomain {
                 .ok_or("Optimization experiment Worker has no effective binding")?
                 .execution
             {
-                af_contracts::task::plan::WorkerExecutionV3::Command {} => "command".into(),
-                af_contracts::task::plan::WorkerExecutionV3::Model { effort, .. } => effort.clone(),
+                af_contracts::task::plan::WorkerExecutionV4::Command {} => "command".into(),
+                af_contracts::task::plan::WorkerExecutionV4::Model { effort, .. } => effort.clone(),
             };
             Ok((
                 af_graph::task::CompiledNode {

@@ -34,13 +34,13 @@
         ],
         "properties": {
           "definition": {
-            "$ref": "urn:af:schema:compiled-task:6#/$defs/node"
+            "$ref": "urn:af:schema:compiled-task:7#/$defs/node"
           },
           "invocation": {
             "$ref": "urn:af:schema:task-invocation:1"
           },
           "allowance": {
-            "$ref": "urn:af:schema:compiled-task:6#/$defs/allowance"
+            "$ref": "urn:af:schema:compiled-task:7#/$defs/allowance"
           }
         }
       }

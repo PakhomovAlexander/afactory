@@ -1,0 +1,308 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:task-provider-contracts:1",
+  "$defs": {
+    "piAuthority": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "auth_method",
+        "sdk_version",
+        "sdk_entrypoint",
+        "node_program",
+        "auth_context_id",
+        "model_config_id",
+        "adapter_policy_id",
+        "identity_mode"
+      ],
+      "properties": {
+        "backend": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^(?!/)(?!arn:[^:]*:[^:]*:[^:]*:[^:]+(?::|$))(?!.*[.][.])[A-Za-z0-9._/:@+~-]+$"
+        },
+        "auth_method": {
+          "enum": [
+            "oauth",
+            "api_key",
+            "context"
+          ]
+        },
+        "sdk_version": {
+          "const": "1.4.0"
+        },
+        "sdk_entrypoint": {
+          "type": "string",
+          "pattern": "^/"
+        },
+        "node_program": {
+          "type": "string",
+          "pattern": "^/"
+        },
+        "auth_context_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "model_config_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "adapter_policy_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "identity_mode": {
+          "enum": [
+            "account",
+            "unavailable"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "backend": {
+                "const": "openai-codex"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "identity_mode": {
+                "const": "account"
+              },
+              "auth_method": {
+                "const": "oauth"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "identity_mode": {
+                "const": "unavailable"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "workerExecution": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "command"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "provider",
+            "provider_kind",
+            "model",
+            "effort",
+            "authority"
+          ],
+          "properties": {
+            "kind": {
+              "const": "model"
+            },
+            "provider": {
+              "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
+            },
+            "provider_kind": {
+              "$ref": "urn:af:schema:task-provider-contracts:1#/$defs/providerKind"
+            },
+            "model": {
+              "$ref": "urn:af:schema:task-primitives:1#/$defs/text"
+            },
+            "effort": {
+              "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
+            },
+            "authority": {
+              "$ref": "urn:af:schema:task-provider-contracts:1#/$defs/modelAuthority"
+            }
+          },
+          "if": {
+            "properties": {
+              "authority": {
+                "properties": {
+                  "kind": {
+                    "const": "pi_sdk"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "model": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^(?!/)(?!arn:[^:]*:[^:]*:[^:]*:[^:]+(?::|$))(?!.*[.][.])[A-Za-z0-9._/:@+~-]+$"
+              },
+              "effort": {
+                "enum": [
+                  "off",
+                  "minimal",
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "package_digest",
+        "package_artifact_id",
+        "execution",
+        "invocation_policy_id"
+      ],
+      "properties": {
+        "package_digest": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "package_artifact_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "execution": {
+          "$ref": "urn:af:schema:task-provider-contracts:1#/$defs/workerExecution"
+        },
+        "invocation_policy_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        }
+      }
+    },
+    "independence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "distinct_principals",
+        "distinct_providers",
+        "distinct_models",
+        "command_workers_by_package"
+      ],
+      "properties": {
+        "distinct_principals": {
+          "type": "boolean"
+        },
+        "distinct_providers": {
+          "type": "boolean"
+        },
+        "distinct_models": {
+          "type": "boolean"
+        },
+        "command_workers_by_package": {
+          "type": "boolean"
+        }
+      }
+    },
+    "providerKind": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{1,31}$(?![\\s\\S])"
+    },
+    "modelAuthority": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "principal_id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "principal_present"
+            },
+            "principal_id": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "principal_id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "principal_unavailable"
+            },
+            "principal_id": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "principal_id",
+            "pi"
+          ],
+          "properties": {
+            "kind": {
+              "const": "pi_sdk"
+            },
+            "principal_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pi": {
+              "$ref": "urn:af:schema:task-provider-contracts:1#/$defs/piAuthority"
+            }
+          },
+          "if": {
+            "properties": {
+              "pi": {
+                "properties": {
+                  "identity_mode": {
+                    "const": "unavailable"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "principal_id": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "principal_id": {
+                "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

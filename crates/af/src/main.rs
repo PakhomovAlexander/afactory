@@ -199,15 +199,16 @@ fn help_refusal(error: &str) -> i32 {
 }
 
 fn main() {
+    cli_main(std::env::args_os());
+}
+
+fn cli_main(args: impl Iterator<Item = std::ffi::OsString>) {
     use af_contracts::perf_trace::{self, Phase};
     use clap::{CommandFactory as _, Parser as _};
     // Inert outside a `perf-trace` diagnostic build (ADR-0174): startup composition, then the
     // dispatched command, exported when the command returns through here.
     let startup = perf_trace::span(Phase::CliStartup);
-    let argv: Vec<String> = match std::env::args_os()
-        .map(|argument| argument.into_string())
-        .collect()
-    {
+    let argv: Vec<String> = match args.map(|argument| argument.into_string()).collect() {
         Ok(argv) => argv,
         Err(argument) => {
             eprintln!(
@@ -1362,7 +1363,7 @@ fn login_status(argv: &[String]) -> Option<String> {
     let command = format!(
         "af provider auth status {} --kind {} --auth-dir {}",
         shell_words::quote(&id),
-        provider_kind(kind),
+        kind.name(),
         shell_words::quote(auth_dir)
     );
     error_document::pasteable(&command).then_some(command)
@@ -1390,7 +1391,7 @@ fn provider_command(command: cli::ProviderCommand) -> Result<i32, String> {
         } => providers::detect::run(providers::detect::DetectOptions {
             dirs,
             ids,
-            kind: kind.map(|kind| provider_kind(kind).to_string()),
+            kind,
             all,
             apply,
             json,
@@ -1416,24 +1417,15 @@ fn provider_command(command: cli::ProviderCommand) -> Result<i32, String> {
             auth_dir,
             login,
             json,
-        } => {
-            let kind = provider_kind(kind);
-            if kind == "pi" {
-                providers::setup_pi(
-                    &id,
-                    backend.as_deref(),
-                    auth_dir.as_deref(),
-                    sdk_entrypoint.as_deref(),
-                    login,
-                    json,
-                )
-            } else {
-                if backend.is_some() || sdk_entrypoint.is_some() {
-                    return Err("--backend and --sdk-entrypoint apply only to Pi".into());
-                }
-                providers::setup(&id, kind, auth_dir.as_deref(), login, json)
-            }
-        }
+        } => providers::setup(
+            &id,
+            kind,
+            auth_dir.as_deref(),
+            backend.as_deref(),
+            sdk_entrypoint.as_deref(),
+            login,
+            json,
+        ),
         cli::ProviderCommand::Models {
             ids,
             json,
@@ -1445,10 +1437,7 @@ fn provider_command(command: cli::ProviderCommand) -> Result<i32, String> {
             kind,
             auth_dir,
             unverified,
-        } => {
-            let kind = provider_kind(kind);
-            providers::add(&id, kind, auth_dir.as_deref(), unverified)
-        }
+        } => providers::add(&id, kind, auth_dir.as_deref(), unverified),
         cli::ProviderCommand::Remove { ids } => providers::remove(&ids),
         cli::ProviderCommand::Disable { id, duration } => {
             providers::availability::disable(&id, &duration)
@@ -1464,33 +1453,24 @@ fn provider_command(command: cli::ProviderCommand) -> Result<i32, String> {
                 timeout_secs,
             } => providers::auth_handoff::begin(
                 &id,
-                provider_kind(kind),
+                kind,
                 &auth_dir,
                 host_read_fd,
                 host_write_fd,
                 timeout_secs,
             ),
             cli::ProviderAuthCommand::Status { id, kind, auth_dir } => {
-                providers::auth_handoff::status(&id, provider_kind(kind), &auth_dir)
+                providers::auth_handoff::status(&id, kind, &auth_dir)
             }
             cli::ProviderAuthCommand::Cancel {
                 id,
                 kind,
                 auth_dir,
                 recovery_id,
-            } => providers::auth_handoff::cancel(&id, provider_kind(kind), &auth_dir, &recovery_id),
+            } => providers::auth_handoff::cancel(&id, kind, &auth_dir, &recovery_id),
         },
         cli::ProviderCommand::Recover => providers::recover().map(|()| 0),
         cli::ProviderCommand::Doctor(args) => task_commands::provider_doctor(args),
-    }
-}
-
-fn provider_kind(kind: cli::ProviderKindArg) -> &'static str {
-    match kind {
-        cli::ProviderKindArg::Pi => "pi",
-        cli::ProviderKindArg::Claude => "claude",
-        cli::ProviderKindArg::Codex => "codex",
-        cli::ProviderKindArg::Antigravity => "antigravity",
     }
 }
 

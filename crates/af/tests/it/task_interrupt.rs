@@ -3,7 +3,7 @@
 use crate::task_cli;
 use af_contracts::task::TaskPhaseV1;
 use af_contracts::task::execution::TaskAttemptResultV1;
-use af_store::{Cas, EventStore};
+use af_store::EventStore;
 use nix::sys::signal::Signal;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -286,7 +286,7 @@ fn sigint_stops_the_worker_group_records_a_cancelled_attempt_and_the_task_resume
         "{document}"
     );
 
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     {
         let store = EventStore::open_read_only(state.join("events.sqlite")).unwrap();
         let task = store.task_projection(&cas, TASK).unwrap().unwrap();
@@ -375,7 +375,7 @@ fn sigterm_stops_the_worker_group_and_exits_143() {
         "{stderr}"
     );
     assert!(stderr.contains("interrupted by SIGTERM"), "{stderr}");
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let store = EventStore::open_read_only(state.join("events.sqlite")).unwrap();
     let task = store.task_projection(&cas, TASK).unwrap().unwrap();
     assert!(!matches!(task.phase, TaskPhaseV1::Finished { .. }));
@@ -450,7 +450,7 @@ fn sigint_to_af_task_run_stops_its_worker_and_the_task_resumes() {
         "{stderr}"
     );
     assert!(stderr.contains("interrupted by SIGINT"), "{stderr}");
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     {
         let store = EventStore::open_read_only(state.join("events.sqlite")).unwrap();
         let task = store.task_projection(&cas, TASK).unwrap().unwrap();

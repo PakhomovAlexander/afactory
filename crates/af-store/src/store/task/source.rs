@@ -293,7 +293,11 @@ impl TaskProjection {
         self.resume_phase = None;
         if let Some(id) = plan_id {
             let plan = plan(cas, id, self)?;
-            let graph: CompiledTask = payload(cas, &plan.compiled_graph_id, "af/CompiledTask@4")?;
+            let graph: CompiledTask = payload(
+                cas,
+                &plan.compiled_graph_id,
+                af_graph::task::COMPILED_TASK_V5,
+            )?;
             if graph.inputs != self.revision.inputs
                 || graph.order != graph.scheduler_plan().map_err(conflict)?.order
             {
@@ -380,7 +384,11 @@ impl EventStore {
             candidate.revision = next;
             candidate.revision_id = revision_id.into();
             let plan = self.authorized_plan(cas, &candidate, id, authority)?;
-            let graph: CompiledTask = payload(cas, &plan.compiled_graph_id, "af/CompiledTask@4")?;
+            let graph: CompiledTask = payload(
+                cas,
+                &plan.compiled_graph_id,
+                af_graph::task::COMPILED_TASK_V5,
+            )?;
             let capacity = budget.as_ref().map_or_else(
                 || candidate.revision.limits.clone(),
                 |b| b.remaining_limits(),

@@ -4,18 +4,22 @@ import errno
 from collections import Counter
 import json
 from pathlib import Path
+import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 import unittest
 from unittest.mock import Mock, patch
 
 from control import Control, HTTPError, save
-from load_cases import CASES, MARKER, load_profiles
+from load_cases import CASES, MARKER, PERFLAB_FILES, SUITE_FILES, load_profiles, suite_identity
 from load_suite import (BINDINGS_SCHEMA, SUITE, compare_runs, max_overlap, normalized, run,
                         schedule)
 from load_worker import execute, judge, run_case, witness
+import native_budget
 
 RUN = "af-load-" + "a" * 20
 WORKERS = ["r-101", "r-102"]
@@ -76,10 +80,49 @@ class FakeControl(Control):
 
 
 class LoadSuite(unittest.TestCase):
+    def test_native_budget_writes_the_inventory_registry_version(self):
+        # Stop at the first CLI call, after configure has written the registry.
+        stop = subprocess.CalledProcessError(1, "af catalog init")
+        with (tempfile.TemporaryDirectory() as temp,
+              patch.object(native_budget, "PROVIDER_REGISTRY_VERSION",
+                           native_budget.PROVIDER_REGISTRY_VERSION + 1) as version,
+              patch.object(native_budget.subprocess, "check_output", side_effect=stop) as command):
+            with self.assertRaises(subprocess.CalledProcessError):
+                native_budget.configure(Path(temp), "fixture", "af", {}, "unused", "fixture-token")
+            path = Path(command.call_args.kwargs["env"]["AF_PROVIDERS_FILE"])
+            registry = tomllib.loads(path.read_text())
+            self.assertEqual(registry["version"], version)
+            self.assertEqual(registry["providers"][0]["kind"], "codex")
+
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         self.root = Path(work.name)
+
+    def test_suite_identity_uses_logical_paths_and_includes_adjacent_perflab(self):
+        # Canonicalize the temp path before exercising the symlink-refusing fingerprint.
+        root = self.root.resolve()
+        staged = root / "worker-suite"
+        for source, destination, names in (
+            (SUITE, staged, SUITE_FILES),
+            (SUITE.parent, root, PERFLAB_FILES),
+        ):
+            for name in names:
+                target = destination / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source / name, target)
+                target.chmod((source / name).stat().st_mode & 0o777)
+
+        expected = suite_identity(SUITE)
+        self.assertEqual(suite_identity(staged), expected)
+        inventory = root / "performance/perflab/af_wire_versions.tsv"
+        original = inventory.read_bytes()
+        inventory.write_bytes(original + b"\n")
+        self.assertNotEqual(suite_identity(staged), expected)
+        inventory.write_bytes(original)
+        inventory.rename(inventory.with_suffix(".moved"))
+        with self.assertRaises(FileNotFoundError):
+            suite_identity(staged)
 
     def case_json(self, name, data):
         path = self.root / name

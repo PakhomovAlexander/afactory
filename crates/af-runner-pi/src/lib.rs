@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 use af_contracts::task::plan::{PiAuthorityV3, PiIdentityModeV1};
 use af_contracts::task::usage::{TaskTokenUsageV3, TaskUsageObservationV1};
 use af_process::{ExitPolicy, SupervisedError};
+use af_runner::provider::{
+    Discovery, PrivateHandoff, ProviderDescriptor, SdkTransport, TerminalLogin, TransportSpec,
+};
 use af_runner::task::{
     ModelWorkerReturn, RemainingTokenAllowance, WorkerAccess, WorkerModelAdapter,
 };
@@ -31,6 +34,29 @@ pub const PROTOCOL: &str = "af.pi-host/7";
 pub const SDK_VERSION: &str = "1.4.0";
 const MAX_RECORD: usize = 4 * 1024 * 1024;
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
+
+pub static PROVIDER: ProviderDescriptor = ProviderDescriptor {
+    authority: af_runner::provider::PI_AUTHORITY,
+    catalog_source: "AF Pi SDK host catalog",
+    id: "pi",
+    display_name: "Pi SDK",
+    transport: TransportSpec::Sdk(SdkTransport {
+        host_program: "node",
+        upgrade: "install official @earendil-works/pi-coding-agent@1.4.0",
+    }),
+    discovery: Discovery::ExplicitConfigOnly {
+        guidance: "Pi uses explicit `af provider setup --kind pi --backend openai-codex --auth-dir DIR --sdk-entrypoint FILE`; it has no ambient discovery",
+    },
+    terminal_login: TerminalLogin::Unsupported {
+        guidance: "Configure Pi credentials at a private terminal, then run af provider setup --kind pi with explicit --backend and --auth-dir",
+    },
+    private_handoff: PrivateHandoff::Unsupported,
+    install_commands: [
+        "install Node >=22.19 and Pi SDK 1.4.0",
+        "pass --sdk-entrypoint to af provider setup --kind pi",
+    ],
+    install_docs: "https://github.com/earendil-works/pi/tree/v1.4.0",
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -41,6 +41,10 @@ use std::path::Path;
 use af_contracts::{Arg, Command};
 use af_runner::cli::{CliFlag, CliInvocation};
 use af_runner::models;
+use af_runner::provider::{
+    AmbientCli, CliTransport, Discovery, PrivateHandoff, ProviderDescriptor, TerminalContext,
+    TerminalLogin, TransportSpec,
+};
 
 pub(crate) fn antigravity_model_flags(runner: &Command) -> Result<Vec<String>, String> {
     let values = runner.resolve().map_err(|error| error.to_string())?;
@@ -67,17 +71,15 @@ pub(crate) fn antigravity_model_flags(runner: &Command) -> Result<Vec<String>, S
         index += 2;
     }
     let checked = match (&model, &effort) {
-        (Some(model), _) => {
-            models::check_static(models::Kind::Antigravity, model, effort.as_deref())
-        }
-        (None, Some(effort)) => models::check_effort(models::Kind::Antigravity, effort),
+        (Some(model), _) => models::check_static(PROVIDER.authority, model, effort.as_deref()),
+        (None, Some(effort)) => models::check_effort(PROVIDER.authority, effort),
         (None, None) => Ok(()),
     };
     checked.map_err(|refusal| {
         refusal.hint(
             models::ProviderRef {
                 id: None,
-                kind: models::Kind::Antigravity,
+                kind: PROVIDER.authority,
             },
             model.as_deref().unwrap_or(""),
             effort.as_deref(),
@@ -112,6 +114,41 @@ pub const ANTIGRAVITY_INVOCATION: CliInvocation = CliInvocation {
         CliFlag::long("--settings"),
     ],
     upgrade: "agy update",
+};
+
+pub static PROVIDER: ProviderDescriptor = ProviderDescriptor {
+    authority: af_runner::provider::ANTIGRAVITY_AUTHORITY,
+    catalog_source: "agy acp session/new",
+    id: "antigravity",
+    display_name: "Antigravity",
+    transport: TransportSpec::Cli(CliTransport {
+        invocation: &ANTIGRAVITY_INVOCATION,
+    }),
+    discovery: Discovery::AmbientCli(AmbientCli {
+        reserved_id: "antigravity-ambient",
+        selector: None,
+        default_home_dir: ".gemini/antigravity-cli",
+        markers: &[
+            "installation_id",
+            "jetski_state.pbtxt",
+            "conversation_summaries.db",
+        ],
+        default_home_marker: None,
+    }),
+    terminal_login: TerminalLogin::Cli {
+        args: &["acp", "--login"],
+        setup_args: &[],
+        context: TerminalContext::DirectoryArg {
+            flag: "--gemini-dir",
+            trailing_args: &["--app-data-dir", "."],
+        },
+    },
+    private_handoff: PrivateHandoff::Unsupported,
+    install_commands: [
+        "curl -fsSL https://antigravity.google/install.sh | sh",
+        "see https://antigravity.google/docs/getting-started",
+    ],
+    install_docs: "https://antigravity.google/docs/getting-started",
 };
 
 /// The `agy` command of one Attempt. `schema` is the file holding the reply's strict output

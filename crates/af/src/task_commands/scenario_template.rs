@@ -78,7 +78,7 @@ fn capture(template: &Template) -> Result<(String, String, TaskKindProfile), Tem
     }
     let (_, state) = state_path(&template.repo, Some(&template.state))?;
     crate::storage::owned::prepare(&state, true)?;
-    let cas = Cas::open(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas = crate::providers::open_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     // Only explicit native pinning establishes the source/authority association. A machine
     // policy grant for a recomputed template digest cannot manufacture that association.
     let store = EventStore::open_read_only(state.join("events.sqlite")).map_err(journal_error)?;
@@ -117,7 +117,8 @@ pub(crate) fn preflight_implementation(
     if repository != template.repository_id || content != template.source_content_digest {
         return Err("Startup template source differs from native capture".into());
     }
-    let cas = Cas::open(template.state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_task_cas(template.state.join("cas")).map_err(|e| e.to_string())?;
     let settings: RunAuthority = serde_json::from_value(
         cas.get_json(&template.authority_id)
             .map_err(|e| e.to_string())?,
@@ -268,7 +269,7 @@ pub(super) fn pin_with<T>(
     let authority_commit = authority_commit.to_ascii_lowercase();
     let (_, state) = state_path(&repo_path, Some(&state_path_resolved))?;
     crate::storage::owned::prepare(&state, true)?;
-    let cas = Cas::open(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas = crate::providers::open_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store = EventStore::open(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     store
         .capture_scenario_template(
@@ -702,7 +703,7 @@ pub(crate) fn plan(
             .plan_id
             .as_deref()
             .ok_or("Template Task has no native plan")?;
-        let plan: ExecutionPlan = artifact(&opened.cas, plan_id, EXECUTION_PLAN_V5)?;
+        let plan: ExecutionPlan = artifact(&opened.cas, plan_id, EXECUTION_PLAN_V6)?;
         let file: TaskFile = serde_json::from_value(document.clone()).map_err(|e| e.to_string())?;
         let limits = file
             .limits
@@ -853,12 +854,12 @@ pub(super) fn performance_roles(plan: &ExecutionPlan, kind: &str) -> Result<(), 
     )
 }
 fn performance_executions<'a>(
-    bindings: impl IntoIterator<Item = (&'a str, &'a WorkerExecutionV3)>,
+    bindings: impl IntoIterator<Item = (&'a str, &'a WorkerExecutionV4)>,
     kind: &str,
 ) -> Result<(), String> {
     let mut roles = BTreeSet::new();
     for (slot, execution) in bindings {
-        let WorkerExecutionV3::Model {
+        let WorkerExecutionV4::Model {
             provider,
             provider_kind,
             model,
@@ -1064,7 +1065,7 @@ mod tests {
         let changed = capture_snapshot(&cas, &changed, &bound, Some(&rerooted)).unwrap();
         assert!(experiment_source_matches(&cas, &changed, &original).is_err());
     }
-    fn team() -> BTreeMap<String, WorkerExecutionV3> {
+    fn team() -> BTreeMap<String, WorkerExecutionV4> {
         [
             ("implementer", "gpt-6.2-sol", "medium"),
             ("bugs", "gpt-6.1-terra", "high"),
@@ -1075,19 +1076,20 @@ mod tests {
         .map(|(role, model, effort)| {
             (
                 format!("root.slots.{role}"),
-                WorkerExecutionV3::Model {
+                WorkerExecutionV4::Model {
                     provider: "codex-personal".into(),
                     provider_kind: "codex".into(),
-                    principal_id: Some("fixture".into()),
+                    authority: af_contracts::task::plan::ModelAuthorityV1::principal(Some(
+                        "fixture".into(),
+                    )),
                     model: model.into(),
                     effort: effort.into(),
-                    pi: None,
                 },
             )
         })
         .collect()
     }
-    fn check(team: &BTreeMap<String, WorkerExecutionV3>, kind: &str) -> Result<(), String> {
+    fn check(team: &BTreeMap<String, WorkerExecutionV4>, kind: &str) -> Result<(), String> {
         performance_executions(
             team.iter()
                 .map(|(name, execution)| (name.as_str(), execution)),
@@ -1120,7 +1122,7 @@ mod tests {
         ] {
             let mut wrong = team.clone();
             let execution = wrong.get_mut(&format!("root.slots.{slot}")).unwrap();
-            let WorkerExecutionV3::Model {
+            let WorkerExecutionV4::Model {
                 model,
                 effort,
                 provider,
@@ -1145,11 +1147,11 @@ mod tests {
         assert!(check(&BTreeMap::new(), "implement").is_err());
         assert!(check(&BTreeMap::new(), "verification").is_err());
         let mut mixed = team.clone();
-        mixed.insert("root.slots.bugs".into(), WorkerExecutionV3::Command {});
+        mixed.insert("root.slots.bugs".into(), WorkerExecutionV4::Command {});
         assert!(check(&mixed, "implement").is_err());
         let command_only = team
             .keys()
-            .map(|k| (k.clone(), WorkerExecutionV3::Command {}))
+            .map(|k| (k.clone(), WorkerExecutionV4::Command {}))
             .collect();
         assert!(check(&command_only, "implement").is_err());
         assert!(check(&command_only, "verification").is_err());

@@ -21,7 +21,7 @@ pub use mirror::{
     FINDING_DISPOSITION, STORE_EVENT, StoreMirror, USAGE_STATE, USAGE_WALL, install_store_mirror,
 };
 
-use af_contracts::task::plan::{ExecutionPlan, WorkerExecutionV3};
+use af_contracts::task::plan::{ExecutionPlan, WorkerExecutionV4};
 use af_graph::task::{CompiledNode, CompiledTask};
 use af_store::store::task::{TaskLease, TaskProjection, task_run_id};
 use af_store::{Cas, EventStore};
@@ -596,7 +596,7 @@ impl RunTelemetry {
         for (slot, definition) in &graph.slots {
             let binding = plan.bindings.get(slot);
             let (provider, provider_kind, model) = match binding.map(|binding| &binding.execution) {
-                Some(WorkerExecutionV3::Model {
+                Some(WorkerExecutionV4::Model {
                     provider,
                     provider_kind,
                     model,
@@ -736,7 +736,7 @@ impl RunTelemetry {
             let worker = graph.slots.get(&slot).map(|slot| slot.worker.as_str());
             let execution = plan.bindings.get(&slot).map(|binding| &binding.execution);
             let value = match execution {
-                Some(WorkerExecutionV3::Model {
+                Some(WorkerExecutionV4::Model {
                     provider,
                     model,
                     effort,
@@ -745,7 +745,7 @@ impl RunTelemetry {
                     "worker={} provider={provider} model={model} effort={effort}",
                     worker.unwrap_or("unknown")
                 ),
-                Some(WorkerExecutionV3::Command {}) => {
+                Some(WorkerExecutionV4::Command {}) => {
                     format!("worker={} command", worker.unwrap_or("unknown"))
                 }
                 None => format!("worker={} unbound", worker.unwrap_or("unknown")),
@@ -1583,7 +1583,7 @@ mod tests {
             );
         }
         let graph: CompiledTask = serde_json::from_value(serde_json::json!({
-            "schema": "af.compiled-task/6",
+            "schema": af_contracts::schema_versions::COMPILED_TASK_SCHEMA_V7,
             "nodes": nodes,
             "order": [],
             "inputs": {},

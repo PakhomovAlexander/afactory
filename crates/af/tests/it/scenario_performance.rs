@@ -1,5 +1,6 @@
 //! The shipped production loop, with real model bindings and deterministic fake Provider IO.
 use super::*;
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
 use af_store::Cas;
 use std::os::unix::fs::MetadataExt;
 
@@ -289,7 +290,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':8000001 if (ho
         .unwrap();
         std::fs::set_permissions(bin.join("codex"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
-        std::fs::write(home.join("providers.toml"), toml::to_string(&json!({"version":5,"providers":[{"id":"codex-personal","kind":"codex","auth_dir":home}]})).unwrap()).unwrap();
+        std::fs::write(home.join("providers.toml"), toml::to_string(&json!({"version":PROVIDER_REGISTRY_VERSION,"providers":[{"id":"codex-personal","kind":"codex","auth_dir":home}]})).unwrap()).unwrap();
         let path = std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
             .unwrap();
         let task_state = f.machine.join("tasks");

@@ -186,7 +186,7 @@ print(json.dumps({{'schema':'af.worker-reply/1','outputs':{{'result':[stage]}}}}
             "{result:#}"
         );
         assert!(result.to_string().contains(diagnostic), "{result:#}");
-        let cas = af_store::Cas::open_existing(self.state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(self.state.join("cas")).unwrap();
         let store = af_store::EventStore::open_read_only(self.state.join("events.sqlite")).unwrap();
         let task = store.task_projection(&cas, id).unwrap().unwrap();
         let af_contracts::task::TaskPhaseV1::Finished { result_id } = task.phase else {
@@ -351,7 +351,7 @@ fn human_evidence_satisfaction_reuse_and_waiver_are_native_zero_token_tasks() {
     assert!(ledger.demands.iter().any(|d| d.status == "satisfied"
         && d.subject_id == original["review"]["subject_id"].as_str().unwrap()
         && d.snapshot_id == original["review"]["snapshot_id"].as_str().unwrap()));
-    let cas = af_store::Cas::open_existing(f.state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
     let mut forged = cas
         .get_artifact(satisfied["review_id"].as_str().unwrap())
         .unwrap();
@@ -388,7 +388,7 @@ fn one_batch_attach_satisfy_waive_keeps_evidence_lifecycle_and_replay_identity()
     assert_eq!(code, 3, "{result:#}");
     assert_eq!(result["result"]["acceptance"], "satisfied");
     let current = f.context("satisfy-waive");
-    let cas = af_store::Cas::open_existing(f.state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
     let canonical = af_runtime::task::review::ReviewTaskDomain::recorded_ledger(
         &cas,
         current["review_id"].as_str().unwrap(),
@@ -702,7 +702,7 @@ fn human_decisions_refuse_forged_authority_cross_demand_satisfaction_and_partial
             original,
             "failed batch {fault} must leave original state intact"
         );
-        let cas = af_store::Cas::open_existing(f.state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
         let store = af_store::EventStore::open_read_only(f.state.join("events.sqlite")).unwrap();
         if let Some(task) = store.task_projection(&cas, &id).unwrap() {
             assert!(
@@ -884,7 +884,7 @@ fn missing_siblings_supply_no_human_decision_authority_or_partial_round() {
     let batch = json!({"schema":"af.review-decisions/1","review_id":shown["result"]["outputs"]["review"]["artifact_ids"][0],"policy_id":round["policy_id"],"subject_id":round["subject_id"],"snapshot_id":round["snapshot_id"],"base_snapshot_id":shown["plan"]["inputs"]["base"]["snapshot_id"],"actor":"operator","reason":"Incomplete review cannot be bypassed","actions":[{"kind":"policy_time","time":{"tick":1,"actor":"operator","reason":"Must refuse"}}]});
     let (code, result) = f.decide("partial-refused", "review-cli", &batch, true);
     assert_ne!(code, 0, "{result:#}");
-    let cas = af_store::Cas::open_existing(f.state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
     let store = af_store::EventStore::open_read_only(f.state.join("events.sqlite")).unwrap();
     assert!(
         store
@@ -1063,7 +1063,7 @@ fn waiver_remains_current_when_the_native_subject_advances() {
         demand["waiver_ids"], prior["waiver_ids"],
         "the original waiver stays current without replacement"
     );
-    let cas = af_store::Cas::open_existing(f.state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
     let ledger = af_runtime::task::review::ReviewTaskDomain::recorded_ledger(
         &cas,
         advanced["review_id"].as_str().unwrap(),
