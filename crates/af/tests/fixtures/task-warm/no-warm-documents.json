@@ -239,10 +239,10 @@
       "operation_id": "capture@1",
       "run_id": "task-file-adapter-v1"
     },
-    "type": "af/ExecutionPlan@5"
+    "type": "af/ExecutionPlan@6"
   },
   "inspection": {
-    "schema": "af/task-inspection@23",
+    "schema": "af/task-inspection@24",
     "task_id": "cold-only",
     "revision_id": "<run:1>",
     "phase": {

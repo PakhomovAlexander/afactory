@@ -72,6 +72,10 @@ use af_contracts::{Arg, Command};
 use af_runner::ModelRunner;
 use af_runner::cli::{CliFlag, CliInvocation};
 use af_runner::models;
+use af_runner::provider::{
+    AmbientCli, CliTransport, Discovery, PrivateHandoff, ProviderDescriptor, TerminalContext,
+    TerminalLogin, TransportSpec,
+};
 use af_store::Cas;
 
 pub use session::ClaudeSessionStore;
@@ -105,15 +109,15 @@ fn claude_model_flags(runner: &Command) -> Result<Vec<String>, String> {
     // A package without --model leaves the model to Claude Code; its effort level is still
     // checked, and refused through the same hint.
     let checked = match (&model, &effort) {
-        (Some(model), _) => models::check_static(models::Kind::Claude, model, effort.as_deref()),
-        (None, Some(effort)) => models::check_effort(models::Kind::Claude, effort),
+        (Some(model), _) => models::check_static(PROVIDER.authority, model, effort.as_deref()),
+        (None, Some(effort)) => models::check_effort(PROVIDER.authority, effort),
         (None, None) => Ok(()),
     };
     checked.map_err(|refusal| {
         refusal.hint(
             models::ProviderRef {
                 id: None,
-                kind: models::Kind::Claude,
+                kind: PROVIDER.authority,
             },
             model.as_deref().unwrap_or(""),
             effort.as_deref(),
@@ -152,6 +156,36 @@ pub const CLAUDE_INVOCATION: CliInvocation = CliInvocation {
         CliFlag::long("--json-schema"),
     ],
     upgrade: "npm install -g @anthropic-ai/claude-code@latest",
+};
+
+const AUTH_SELECTOR: &str = "CLAUDE_CONFIG_DIR";
+
+pub static PROVIDER: ProviderDescriptor = ProviderDescriptor {
+    authority: af_runner::provider::CLAUDE_AUTHORITY,
+    catalog_source: "claude list_models",
+    id: "claude",
+    display_name: "Claude",
+    transport: TransportSpec::Cli(CliTransport {
+        invocation: &CLAUDE_INVOCATION,
+    }),
+    discovery: Discovery::AmbientCli(AmbientCli {
+        reserved_id: "claude-ambient",
+        selector: Some(AUTH_SELECTOR),
+        default_home_dir: ".claude",
+        markers: &[".claude.json", ".credentials.json", "settings.json"],
+        default_home_marker: Some(".claude.json"),
+    }),
+    terminal_login: TerminalLogin::Cli {
+        args: &["auth", "login"],
+        setup_args: &["--claudeai"],
+        context: TerminalContext::Selector(AUTH_SELECTOR),
+    },
+    private_handoff: PrivateHandoff::ClaudeBrowser,
+    install_commands: [
+        "npm install -g @anthropic-ai/claude-code",
+        "curl -fsSL https://claude.ai/install.sh | bash",
+    ],
+    install_docs: "https://code.claude.com/docs/en/setup",
 };
 
 /// What a Claude Attempt is asked to print (design §7.3, §12).

@@ -1,4 +1,7 @@
 //! Public Task schemas checked against CLI admission and the actual serialized graph/history.
+use af_contracts::schema_versions::{
+    COMPILED_TASK_FILE, TASK_INSPECTION_FILE, TASK_PLAN_INSPECTION_FILE,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -124,7 +127,7 @@ fn task_file_and_catalog_schemas_match_real_fixtures_and_cli_refusals() {
         planned["selection"]["assessment"]["decision"]["kind"],
         "selected"
     );
-    valid(&validator("task-inspection-v23.json"), &planned);
+    valid(&validator(TASK_INSPECTION_FILE), &planned);
     let cases = [
         ("/schema", json!("af.task-file/2")),
         ("/task_id", json!("bad/task")),
@@ -232,8 +235,8 @@ fn compiled_task_schema_matches_real_graph_and_closed_rust_variants() {
         cli(&repo, &state, &["task", "plan", "--file", "ticket.json"]),
         0,
     );
-    valid(&validator("task-inspection-v23.json"), &inspection);
-    let schema = validator("compiled-task-v6.json");
+    valid(&validator(TASK_INSPECTION_FILE), &inspection);
+    let schema = validator(COMPILED_TASK_FILE);
     let graph = &inspection["graph"];
     valid(&schema, graph);
     let compiled: CompiledTask = serde_json::from_value(graph.clone()).unwrap();
@@ -246,7 +249,6 @@ fn compiled_task_schema_matches_real_graph_and_closed_rust_variants() {
     for operator in [
         json!({"kind":"root_inputs"}),
         json!({"kind":"select"}),
-        json!({"kind":"provider_admission","bindings":["slot"]}),
         json!({"kind":"primitive","operator":{"op":"select"},"signature":"select"}),
     ] {
         let mut value = graph.clone();
@@ -257,6 +259,7 @@ fn compiled_task_schema_matches_real_graph_and_closed_rust_variants() {
     for operator in [
         json!({"kind":"unknown"}),
         json!({"kind":"select","extra":true}),
+        json!({"kind":"provider_admission","bindings":["slot"]}),
         json!({"kind":"provider_admission","bindings":["slot","slot"]}),
         json!({"kind":"review_domain","review_node":"gate","operation":{"kind":"reviewer"}}),
         json!({"kind":"review_domain","review_node":"gate","operation":{"kind":"gate"}}),
@@ -269,7 +272,9 @@ fn compiled_task_schema_matches_real_graph_and_closed_rust_variants() {
             // Admission compares recorded.payload with the complete compiler serialization
             // (catalog.rs compile_inner), so ignored unit-variant extras or normalized sets
             // cannot survive admission even where serde itself accepts them.
-            assert_ne!(serde_json::to_value(parsed).unwrap(), value);
+            assert!(
+                parsed.validate_schema().is_err() || serde_json::to_value(parsed).unwrap() != value
+            );
         }
     }
     for (key, bad_value) in [
@@ -316,7 +321,7 @@ fn prepared_task_opening_uses_current_output_contracts() {
     // transition is the prepared opening that the Scenario lease path records.
     let state = directory.path().join("prepared-state");
     task_cli::copy_tree(&planned_state.join("cas"), &state.join("cas"));
-    let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let path = state.join("events.sqlite");
     let mut writer = af_store::EventStore::open(&path).unwrap();
     writer
@@ -377,7 +382,7 @@ fn prepared_task_opening_uses_current_output_contracts() {
             layout,
         ),
         (
-            Some("af/task-inspection@23"),
+            Some(af_contracts::schema_versions::TASK_INSPECTION),
             Some("af/task-event@4"),
             Some("review.kernel/RunEvent@5"),
             "review.kernel/RunEvent@5",
@@ -416,7 +421,7 @@ fn prepared_task_opening_uses_current_output_contracts() {
     );
 
     for (file, mut document, old) in [
-        ("task-inspection-v23.json", shown, "af/task-inspection@21"),
+        (TASK_INSPECTION_FILE, shown, "af/task-inspection@21"),
         ("task-event-v4.json", line, "af/task-event@3"),
         ("run-event-v5.json", envelope, "review.kernel/RunEvent@4"),
     ] {
@@ -438,9 +443,10 @@ fn prepared_task_opening_uses_current_output_contracts() {
                     .output()
                     .unwrap();
                 assert_eq!(result.status.code(), Some(1));
-                assert!(
-                    String::from_utf8_lossy(&result.stderr).contains("only af/task-inspection@23")
-                );
+                assert!(String::from_utf8_lossy(&result.stderr).contains(&format!(
+                    "only {}",
+                    af_contracts::schema_versions::TASK_INSPECTION
+                )));
             }
         }
     }
@@ -450,14 +456,17 @@ fn prepared_task_opening_uses_current_output_contracts() {
 fn inspection_and_list_schemas_preserve_actual_output_and_exact_record_types() {
     let directory = tempfile::tempdir().unwrap();
     let (repo, state) = task_cli::fixture_named(directory.path(), "pagination");
-    let inspection_schema = validator("task-inspection-v23.json");
+    let inspection_schema = validator(TASK_INSPECTION_FILE);
     let list_schema = validator("task-list-entry-v5.json");
     let planned = json_output(
         cli(&repo, &state, &["task", "plan", "--file", "ticket.json"]),
         0,
     );
     valid(&inspection_schema, &planned);
-    assert_eq!(planned["schema"], "af/task-inspection@23");
+    assert_eq!(
+        planned["schema"],
+        af_contracts::schema_versions::TASK_INSPECTION
+    );
     for old in ["af/task-inspection@17", "af/task-inspection@18"] {
         let mut retired = planned.clone();
         retired["schema"] = json!(old);
@@ -477,7 +486,7 @@ fn inspection_and_list_schemas_preserve_actual_output_and_exact_record_types() {
         ),
         0,
     );
-    let plan_schema = validator("task-plan-inspection-v7.json");
+    let plan_schema = validator(TASK_PLAN_INSPECTION_FILE);
     valid(&plan_schema, &exact);
     for old in ["af/task-plan-inspection@3", "af/task-plan-inspection@4"] {
         let mut retired = exact.clone();
@@ -506,7 +515,10 @@ fn inspection_and_list_schemas_preserve_actual_output_and_exact_record_types() {
         0,
     );
     valid(&inspection_schema, &finished);
-    assert_eq!(finished["schema"], "af/task-inspection@23");
+    assert_eq!(
+        finished["schema"],
+        af_contracts::schema_versions::TASK_INSPECTION
+    );
     assert!(
         !finished["runtime_observations"]
             .as_array()
@@ -647,7 +659,7 @@ fn inspection_and_list_schemas_preserve_actual_output_and_exact_record_types() {
 
     // Pending delivery is also public inspection output. Use the actual preparation receipt
     // retained by this same CLI delivery, rather than inventing a second copy of its shape.
-    let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let store = af_store::EventStore::open_read_only(state.join("events.sqlite")).unwrap();
     let projection = store
         .task_projection(&cas, "pagination-cli")
@@ -722,7 +734,7 @@ fn inspection_and_list_schemas_preserve_actual_output_and_exact_record_types() {
         assert!(!inspection_schema.is_valid(&view), "{case}");
         let isolated = directory.path().join(format!("delivery-{index}"));
         task_cli::copy_tree(&before_delivery, &isolated);
-        let cas = af_store::Cas::open_existing(isolated.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(isolated.join("cas")).unwrap();
         let mut store = af_store::EventStore::open(isolated.join("events.sqlite")).unwrap();
         let lease = store
             .take_task_lease(&cas, "pagination-cli", "schema-test", 15000)
@@ -753,7 +765,7 @@ fn inspection_and_list_schemas_preserve_actual_output_and_exact_record_types() {
     // preparation or receipt without it.
     let isolated = directory.path().join("delivery-missing-result");
     task_cli::copy_tree(&before_delivery, &isolated);
-    let cas = af_store::Cas::open_existing(isolated.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(isolated.join("cas")).unwrap();
     let mut store = af_store::EventStore::open(isolated.join("events.sqlite")).unwrap();
     let lease = store
         .take_task_lease(&cas, "pagination-cli", "schema-test", 15000)

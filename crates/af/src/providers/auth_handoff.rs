@@ -13,7 +13,7 @@ mod adapter;
 mod guard;
 pub(crate) use guard::supervise_early;
 
-const SCHEMA: &str = "af/provider-auth@1";
+use af_contracts::schema_versions::PROVIDER_AUTH as SCHEMA;
 const HOST_SCHEMA: &str = "af/provider-auth-host@1";
 const STATE_FILE: &str = "session.json";
 const COMMIT_LOCK: &str = "commit.lock";
@@ -362,10 +362,14 @@ fn now() -> u64 {
         .as_secs()
 }
 
-fn resolve(id: &str, kind: &str, auth: &Path, create: bool) -> Result<ProviderSpec, String> {
+fn resolve(
+    id: &str,
+    kind: ProviderKind,
+    auth: &Path,
+    create: bool,
+) -> Result<ProviderSpec, String> {
     validate_explicit_id(id)?;
-    let kind = ProviderKind::parse(kind)?;
-    if kind == ProviderKind::Pi {
+    if kind.is_sdk() {
         return Err("Pi OAuth login must be completed with Pi at a private terminal; register the existing profile with af provider setup --kind pi".into());
     }
     let missing = if create {
@@ -396,7 +400,7 @@ fn matches_context(session: &Session, spec: &ProviderSpec) -> Result<(), String>
     Ok(())
 }
 
-pub fn status(id: &str, kind: &str, auth: &Path) -> Result<i32, String> {
+pub fn status(id: &str, kind: ProviderKind, auth: &Path) -> Result<i32, String> {
     let spec = resolve(id, kind, auth, false)?;
     let auth = spec.auth_dir.as_deref().expect("explicit auth context");
     let storage = Storage::open(auth, spec.kind, false)?;
@@ -409,7 +413,7 @@ pub fn status(id: &str, kind: &str, auth: &Path) -> Result<i32, String> {
     Ok(session.emit())
 }
 
-pub fn cancel(id: &str, kind: &str, auth: &Path, recovery_id: &str) -> Result<i32, String> {
+pub fn cancel(id: &str, kind: ProviderKind, auth: &Path, recovery_id: &str) -> Result<i32, String> {
     if !opaque(recovery_id) {
         return Err("invalid recovery ID".into());
     }
@@ -687,7 +691,7 @@ impl Host {
 
 pub fn begin(
     id: &str,
-    kind: &str,
+    kind: ProviderKind,
     auth: &Path,
     read_fd: u32,
     write_fd: u32,
@@ -722,7 +726,7 @@ pub fn begin(
         schema: SCHEMA.into(),
         recovery_id: random_id()?,
         provider: id.into(),
-        kind: kind.into(),
+        kind: kind.name().into(),
         context_id: context_id(spec.kind, auth)?,
         state: State::AwaitingPermission,
         created_at,

@@ -9,7 +9,12 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts/performance'))
+from perflab.af_wire import current_const  # noqa: E402
 
 
 def main():
@@ -37,11 +42,12 @@ def main():
                          'sha256_stdout': hashlib.sha256(result.stdout.encode()).hexdigest()})
         return value
 
-    shown = read(['show', args.task], 'af/task-inspection@23')
+    inspection = current_const('task-inspection')
+    shown = read(['show', args.task], inspection)
     status = read(['status', args.task], 'af/task-status@3')
     observed = time.time_ns() // 1_000_000
-    plan = read(['explain', args.task, '--plan', shown['plan_id']], 'af/task-plan-inspection@7')
-    after = read(['show', args.task], 'af/task-inspection@23')
+    plan = read(['explain', args.task, '--plan', shown['plan_id']], current_const('task-plan-inspection'))
+    after = read(['show', args.task], inspection)
     if (not plan['current_plan'] or plan['task_revision_id'] != shown['revision_id']
             or any(after[k] != shown[k] for k in ['revision_id', 'plan_id', 'state', 'chargeable_tokens'])
             or status['state'] != shown['state']

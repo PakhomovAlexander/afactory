@@ -7,6 +7,7 @@
 //! `RUSTUP_AUTO_INSTALL=0`, so a warm key here proves no toolchain download was needed. A Task
 //! without `[warm]` is compared with exact current-format documents from two independent runs.
 
+use af_contracts::schema_versions::TASK_INSPECTION_FILE;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -295,7 +296,7 @@ fn start_with(fixture: &Fixture, extra: &[(&str, &Path)], task_id: &str, expecte
     );
     assert_eq!(code, expected, "{stderr}\n{stdout}");
     let outcome: Value = serde_json::from_str(stdout.trim()).unwrap();
-    schemas::valid(&schemas::validator("task-inspection-v23.json"), &outcome);
+    schemas::valid(&schemas::validator(TASK_INSPECTION_FILE), &outcome);
     outcome
 }
 

@@ -14,6 +14,7 @@ pub mod cli;
 pub mod model;
 pub mod models;
 pub mod native_failure;
+pub mod provider;
 pub mod stream;
 pub mod task;
 

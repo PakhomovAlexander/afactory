@@ -65,6 +65,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use af_provider_api::{DecodedStreamEvent, HarnessStreamParser};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -164,6 +165,8 @@ pub mod event {
 #[derive(Debug, Clone)]
 pub struct TapOptions {
     pub harness: Harness,
+    /// Native decoder supplied by the process's adapter.
+    pub parser: &'static dyn HarnessStreamParser,
     /// The process's `af.harness` span.
     pub parent: SpanIdentity,
     /// `gen_ai.provider.name`: `anthropic` or `openai`.
@@ -867,23 +870,16 @@ impl Tap {
             self.pend("line", Media::Text, line);
             return;
         }
-        let kind_key = match self.options.harness {
-            Harness::Antigravity => "event",
-            Harness::Claude | Harness::Codex => "type",
-        };
-        let Some(value) = serde_json::from_slice::<Value>(line)
-            .ok()
-            .filter(|value| value.get(kind_key).is_some_and(Value::is_string))
-        else {
+        let Some(decoded) = self.options.parser.parse(line) else {
             self.unparsed_lines += 1;
             self.unparsed_bytes += line.len() as u64;
             self.pend("line", Media::Text, line);
             return;
         };
         match self.options.harness {
-            Harness::Claude => self.claude(writer, &value, arrival),
-            Harness::Codex => self.codex(writer, &value, arrival),
-            Harness::Antigravity => self.antigravity(writer, &value, arrival),
+            Harness::Claude => self.claude(writer, &decoded, arrival),
+            Harness::Codex => self.codex(writer, &decoded, arrival),
+            Harness::Antigravity => self.antigravity(writer, &decoded, arrival),
         }
     }
 
@@ -1060,8 +1056,9 @@ impl Tap {
     // --------------------------------------------------------------------------------------
     // Claude
 
-    fn claude(&mut self, writer: &Writer, value: &Value, arrival: u128) {
-        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+    fn claude(&mut self, writer: &Writer, decoded: &DecodedStreamEvent, arrival: u128) {
+        let value = decoded.frame();
+        let kind = decoded.kind();
         let subtype = value.get("subtype").and_then(Value::as_str);
         match (kind, subtype) {
             ("system", Some("init")) => {
@@ -1432,8 +1429,9 @@ impl Tap {
     // --------------------------------------------------------------------------------------
     // Codex
 
-    fn codex(&mut self, writer: &Writer, value: &Value, arrival: u128) {
-        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+    fn codex(&mut self, writer: &Writer, decoded: &DecodedStreamEvent, arrival: u128) {
+        let value = decoded.frame();
+        let kind = decoded.kind();
         match kind {
             "thread.started" => {
                 let mut attrs = Attrs::new().enumerated("af.stream.kind", "thread.started");
@@ -1579,8 +1577,9 @@ impl Tap {
     // --------------------------------------------------------------------------------------
     // Antigravity
 
-    fn antigravity(&mut self, writer: &Writer, value: &Value, arrival: u128) {
-        let kind = value.get("event").and_then(Value::as_str).unwrap_or("");
+    fn antigravity(&mut self, writer: &Writer, decoded: &DecodedStreamEvent, arrival: u128) {
+        let value = decoded.frame();
+        let kind = decoded.kind();
         match kind {
             "init" => {
                 let mut attrs = Attrs::new().enumerated("af.stream.kind", "init");
@@ -1590,17 +1589,13 @@ impl Tap {
                         .id("af.corr", corr.clone())
                         .text("gen_ai.conversation.id", corr);
                 }
-                if let Some(model) = value
-                    .get("init")
-                    .and_then(|init| init.get("model"))
-                    .and_then(Value::as_str)
-                {
+                if let Some(model) = decoded.body().get("model").and_then(Value::as_str) {
                     attrs = self.model_attrs(attrs, Some(model), "gen_ai.response.model");
                 }
                 self.on_harness(writer, event::INIT, attrs, arrival);
             }
             "step_update" => {
-                let update = value.get("step_update").unwrap_or(&Value::Null);
+                let update = decoded.body();
                 let state = update.get("state").and_then(Value::as_str).unwrap_or("");
                 let step_type = update
                     .get("step_type")
@@ -1639,7 +1634,7 @@ impl Tap {
                 }
             }
             "result" => {
-                let result = value.get("result").unwrap_or(&Value::Null);
+                let result = decoded.body();
                 let ok = result.get("status").and_then(Value::as_str) == Some("SUCCESS");
                 if self.turn.is_some() {
                     self.close_turn(writer, arrival, if ok { "succeeded" } else { "failed" }, 0);

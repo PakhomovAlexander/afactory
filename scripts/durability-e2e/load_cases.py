@@ -69,6 +69,11 @@ SUITE_FILES = (
 )
 MARKER = "AF_DURABILITY_LOAD "
 DIGEST_PATTERN = r"[0-9a-f]{64}"
+PERFLAB_FILES = (
+    "performance/perflab/__init__.py",
+    "performance/perflab/af_wire.py",
+    "performance/perflab/af_wire_versions.tsv",
+)
 
 
 def digest(value):
@@ -82,12 +87,16 @@ def file_sha(path):
 
 def files_identity(root, names):
     """Include hidden fixture files and executable bits. Refuse links and special files."""
+    return digest(_file_entries(root, names))
+
+
+def _file_entries(root, names, prefix=""):
     entries = []
 
     def visit(path):
         metadata = path.lstat()
         mode = metadata.st_mode
-        relative = path.relative_to(root).as_posix()
+        relative = prefix + path.relative_to(root).as_posix()
         if path.resolve() != path:
             raise ValueError(f"fixture path traverses a symlink: {path}")
         if stat.S_ISDIR(mode):
@@ -101,7 +110,12 @@ def files_identity(root, names):
 
     for name in names:
         visit(root / name)
-    return digest(entries)
+    return entries
+
+
+def suite_identity(suite):
+    return digest(_file_entries(suite, SUITE_FILES, prefix="durability-e2e/")
+                  + _file_entries(suite.parent, PERFLAB_FILES))
 
 
 def load_profiles(path):

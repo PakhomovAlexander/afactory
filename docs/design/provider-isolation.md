@@ -83,12 +83,38 @@ Lower-layer crates (`af-contracts`, `af-pipeline-config`, `af-telemetry`) **neve
 3. **Explicit discovery eligibility and ADR-0206 rules**:
    - Declare per-provider discovery eligibility (`AmbientCli` vs. `ExplicitConfigOnly`), marker and directory validation inputs, and reserved ambient IDs (`providers.rs:4229–4237`) on the driver contract.
    - Keep token-free status probing, canonical context deduplication, unreadable-registry preservation (unknown, never overwritten), and locked `--apply` recheck/publication in shared orchestration so `detect` and `add` share the exact same admission path.
+   - The registered driver supplies the token-free CLI authentication probe. Shared orchestration
+     keeps the compatibility checks, scheduling and failure handling. Registration binds the
+     auth directory before the probe and rechecks that identity under the registry lock.
+     Search-only auth directories remain eligible.
 4. **Separate terminal login (ADR-0112) and private auth handoff (ADR-0137)**:
    - Model terminal login and private-host auth handoff as two distinct capabilities with explicit `Unsupported` cases (not one hook plus a boolean).
    - Keep action-time human authorization, private delivery, challenge-origin verification, auth-context lock ownership until child reap, deadlines, cancellation, and non-secret status publication in the shared `auth_handoff` coordinator and guard.
    - Preserve terminal-only and unsupported cases in parity fixtures; document that enabling private handoff for a new provider still requires a versioned `provider-auth` schema update if it introduces a new handoff flow.
 
 ### Phase 2: `af-provider-api` leaf, injected `HarnessStreamParser`, planning capabilities, and `CliStreamWorker` skeleton (no schema break)
+
+The current release keeps the admitted Provider kinds and persisted contracts closed.
+`af-provider-api` owns their pure capabilities, and `af-runner` applies the model
+validation policy. Catalog planning checks strict reply projections for Codex and
+Antigravity before Provider admission. A valid schema without a strict projection is
+enforced by the kernel.
+
+Each CLI adapter injects its native frame decoder into the bounded Telemetry tap.
+`CliStreamWorker` runs the adapter's staged command and hands its complete capture
+to the adapter's settlement code. The tap independently projects the frames it
+received and releases pending content only after the whole-capture redaction decision.
+Argv, confinement, native usage and outcome interpretation, and transcript cleanup
+stay with each adapter.
+
+The Telemetry source guard checks resolved Cargo package IDs across all features and targets.
+It allows `af-telemetry` to depend on `af-provider-api` and enforces that `af-provider-api`
+itself has no workspace dependencies, including dependencies resolved through Cargo patches.
+
+The new crate has an explicit functional entry in `.config/test-classes.json`.
+Release validation pins the SHA-256 of that catalog's stripped UTF-8 text in
+`pr_validation.source_files` in `scripts/release-policy.json`. Changes to Cargo
+manifests or the lockfile also require a [protected harness re-pin](../../fixtures/performance/kernel-measure/README.md#re-pinning).
 
 1. **Dependency-neutral identity & capability leaf (`af-provider-api`)**:
    - Consolidate validated `ProviderKindId`, pure effort/capability metadata (`requires_strict_schema_preflight`, `model_validation_policy`, `transport_kind`), and decoded stream event types in `af-provider-api`.
@@ -106,14 +132,36 @@ Lower-layer crates (`af-contracts`, `af-pipeline-config`, `af-telemetry`) **neve
 
 ### Phase 3: Contract/schema architecture ADR to eliminate the 200-file cascade (deliberate, one-time versioned cutover)
 
-1. **Author a binding ADR covering**:
-   - **Provider-facing schemas**: replacing closed `provider_kind` JSON Schema enums in `provider-registry`, `provider-status`, `provider-models`, `provider-detect`, and `provider-setup` with a strict identifier grammar (`^[a-z][a-z0-9-]{1,31}$`) enforced fail-closed against the compiled provider allowlist in Rust at **registry load, Task compilation/planning, Store replay, and dispatch**.
-   - **Task contracts & authority shapes**: replacing provider-name-keyed conditional branches in `task-contracts` (`WorkerExecutionV3`) with bounded **authority-shape discriminators** (e.g., principal-present vs. honestly-unavailable principal vs. typed Pi SDK authority) so a future provider with unavailable identity reuses an existing authority shape without editing `task-contracts`, while preserving Pi's typed SDK proof and existing `distinct_principals` / independence checks.
-   - **Splitting `task-contracts`**: decoupling independent Task domains so unrelated Task schemas do not share a single monolithic URN version.
-   - **Complete version map & ADR-0145 / ADR-0113 cutover rule**: enumerate every bumped public document, persisted artifact (`ExecutionPlan`, `task-inspection`, `task-provider-admission`, `task-contracts`, split domain schemas), registry version (`providers.toml` v5→v6), and transitive `$ref`. Update writers, readers, Store validation, schema inventory, and parity fixtures in lockstep. State the operator cutover rule explicitly: historical Stores and retired v5 registries remain pinned to their original release binary (never migrated in-place); retired shapes are refused fail-closed; current-release outputs replay identically. The no-cascade guarantee applies to **subsequent** provider additions that fit the new contract.
-2. **Centralize schema-version constants**: expose single-source schema-version helpers across Rust tests and Python harness scripts (`scripts/`, `fixtures/`) so deliberate future schema bumps do not require hunting down hardcoded literals across ~100 files.
+[The Phase 3 decision](../adr/2026-11-28-isolate-provider-kinds-and-version-task-authority.md)
+defines the Provider kind grammar, the compiled authority catalog, the tagged model binding and
+the coordinated Task contract cutover. The five Provider-facing schemas share the kind grammar.
+The linked catalog determines which kinds can be registered, planned, replayed and dispatched.
+The seven Task contract domains own separate schema resources. The `af` unit-test binary
+links a fifth driver that reuses the Codex CLI protocol under its own kind and discovery
+metadata. Its fixture drives Provider discovery, registration and model listing, then plans,
+confirms, runs and replays a typed Task through the normal CLI. It covers strict projection and
+kernel-only validation and refuses malformed output schemas at planning.
+Rust and Python derive current cutover schema filenames from the shared version inventory.
+`af schema show` embeds the files selected by the same inventory. Where a CAS artifact and its
+payload have different versions, the payload version selects the schema file. Schema parity uses
+the inventory for the current compiled Task and Provider model schemas and explicitly lists the
+retained Provider model observation generations. The split Task contract domains declare their
+resource versions directly. Release preflight checks resource IDs, CAS artifact types and payload
+tags against the selected schemas.
+
+Use the original pinned release to finish or inspect Tasks in its Store. Start the new release
+with a fresh Store and register Providers through its v6 writer. The new release refuses a v5
+registry and preserves its bytes.
 
 ### Phase 4: Reviewed provider conformance suite & opt-in live smoke harness
+
+The functional driver matrix covers each linked registration, including the fifth fixture
+driver. The e2e matrices exercise the shipped CLI and SDK profiles through the same public
+commands, inspect the planning and accounting contracts, and force the CLI Telemetry observer
+to drop frames while comparing authoritative settlement with Telemetry disabled.
+
+The [validation catalog and live smoke instructions](../test-classes.md#live-provider-smoke)
+describe the reviewed test ownership, token-free preflight and separately opted-in paid run.
 
 1. **Reviewed conformance suites (preserving `docs/test-classes.md` ownership)**:
    - Build reusable conformance suites parameterized over compiled providers in reviewed `functional` and `e2e` test modules with stable test identities, covering:

@@ -46,6 +46,7 @@
     "af-process::output_cap": "e2e",
     "af-process::perf_supervisor": "perf",
     "af-process::rusage": "perf",
+    "af-provider-api": "functional",
     "af-runner": "functional",
     "af-runner-antigravity": "functional",
     "af-runner-claude": "functional",
@@ -116,6 +117,8 @@
     "telemetry-runtime-smoke": "perf"
   },
   "ignored": {
+    "af::it provider_live_smoke::plan_confirmed_paid_smoke": "live-provider",
+    "af::it provider_live_smoke::token_free_preflight": "live-provider",
     "af-process sample::tests::a_failed_exit_observation_in_a_namespace_keeps_the_deadline": "namespace-child",
     "af-process sample::tests::a_failed_namespace_enumeration_is_never_clean": "namespace-child",
     "af-process sample::tests::a_namespace_init_kills_and_verifies_a_new_session_escape": "namespace-child",
@@ -165,6 +168,8 @@
       "provider_availability": "e2e",
       "provider_cli": "e2e",
       "provider_cli_health": "e2e",
+      "provider_conformance": "e2e",
+      "provider_live_smoke": "e2e",
       "provider_detect": "e2e",
       "provider_models": "e2e",
       "provider_onboarding": "e2e",
@@ -322,6 +327,7 @@
     "af::bin/af": {
       "cli::": "uix",
       "option_tests::": "uix",
+      "providers::driver::conformance::": "functional",
       "self_optimizer::optimization_adapters::": "perf",
       "self_optimizer::tests::": "perf",
       "terminal_text_tests::": "uix",

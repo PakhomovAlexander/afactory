@@ -38,10 +38,10 @@
           "type": "string"
         },
         "plan_id": {
-          "$ref": "urn:af:schema:task-contracts:5#/$defs/digest"
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
         },
         "revision_id": {
-          "$ref": "urn:af:schema:task-contracts:5#/$defs/digest"
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
         },
         "observed_at_unix_ms": {
           "type": "integer",
@@ -59,12 +59,12 @@
           ],
           "properties": {
             "expected_original_source_snapshot_id": {
-              "$ref": "urn:af:schema:task-contracts:5#/$defs/digest"
+              "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
             },
             "source_snapshot_id": {
               "anyOf": [
                 {
-                  "$ref": "urn:af:schema:task-contracts:5#/$defs/digest"
+                  "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
                 },
                 {
                   "type": "null"
@@ -74,7 +74,7 @@
             "retained_candidate_snapshot_id": {
               "anyOf": [
                 {
-                  "$ref": "urn:af:schema:task-contracts:5#/$defs/digest"
+                  "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
                 },
                 {
                   "type": "null"
@@ -213,13 +213,13 @@
               }
             },
             "owned_child_templates": {
-              "$ref": "urn:af:schema:compiled-task:6#/properties/owned_children"
+              "$ref": "urn:af:schema:compiled-task:7#/properties/owned_children"
             },
             "token_scopes": {
-              "$ref": "urn:af:schema:compiled-task:6#/properties/token_scopes"
+              "$ref": "urn:af:schema:compiled-task:7#/properties/token_scopes"
             },
             "experimental_slots": {
-              "$ref": "urn:af:schema:compiled-task:6#/properties/experimental_slots"
+              "$ref": "urn:af:schema:compiled-task:7#/properties/experimental_slots"
             }
           }
         },
@@ -340,13 +340,13 @@
           ],
           "properties": {
             "inspection": {
-              "$ref": "urn:af:schema:task-contracts:5#/$defs/digest"
+              "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
             },
             "checklist": {
-              "$ref": "urn:af:schema:task-contracts:5#/$defs/digest"
+              "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
             },
             "diff": {
-              "$ref": "urn:af:schema:task-contracts:5#/$defs/digest"
+              "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
             }
           }
         }

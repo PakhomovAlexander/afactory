@@ -1,0 +1,187 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:task-result-contracts:1",
+  "$defs": {
+    "taskPhase": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "submitted"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "ready"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "running"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "properties": {
+            "kind": {
+              "const": "waiting"
+            },
+            "reason": {
+              "enum": [
+                "needs_input",
+                "needs_human",
+                "needs_plan_review",
+                "needs_resources"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "result_id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "finished"
+            },
+            "result_id": {
+              "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+            }
+          }
+        }
+      ]
+    },
+    "taskResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "task_revision_id",
+        "execution",
+        "acceptance",
+        "domain_conclusion",
+        "outputs",
+        "evidence",
+        "missing_obligations"
+      ],
+      "properties": {
+        "task_revision_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "execution": {
+          "enum": [
+            "completed",
+            "incomplete",
+            "exhausted"
+          ]
+        },
+        "acceptance": {
+          "enum": [
+            "satisfied",
+            "unsatisfied",
+            "inconclusive"
+          ]
+        },
+        "domain_conclusion": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/text"
+        },
+        "outputs": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
+          },
+          "additionalProperties": {
+            "$ref": "urn:af:schema:task-result-contracts:1#/$defs/resultOutput"
+          },
+          "minProperties": 0
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+          },
+          "uniqueItems": true,
+          "minItems": 0,
+          "$comment": "Canonical ascending order is required by semantic admission; typed round-trips preserve identity."
+        },
+        "missing_obligations": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
+          },
+          "uniqueItems": true,
+          "minItems": 0,
+          "$comment": "Canonical ascending order is required by semantic admission; typed round-trips preserve identity."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "acceptance": {
+                "const": "satisfied"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "execution": {
+                "const": "completed"
+              },
+              "missing_obligations": {
+                "maxItems": 0
+              },
+              "evidence": {
+                "minItems": 1
+              },
+              "outputs": {
+                "minProperties": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "resultOutput": {
+      "allOf": [
+        {
+          "$ref": "urn:af:schema:task-revision-contracts:1#/$defs/artifactInput"
+        },
+        {
+          "properties": {
+            "artifact_ids": {
+              "minItems": 1
+            }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,4 +1,4 @@
-//! The agent-facing `af/provider-detect@5` document (ADR-0206).
+//! The agent-facing `af/provider-detect@6` document (ADR-0206).
 //!
 //! Like the other Provider onboarding documents it carries no Rust type: `af provider detect`
 //! builds it from what the machine's CLIs and directories said. The schema is the contract, and
@@ -7,9 +7,10 @@
 //! authenticated, an exit code the scan did not earn, and any field the document does not name.
 
 use super::{assert_invalid, assert_valid};
+use af_contracts::schema_versions::PROVIDER_DETECT_FILE;
 use serde_json::{Value, json};
 
-const SCHEMA: &str = "provider-detect-v5.json";
+const SCHEMA: &str = PROVIDER_DETECT_FILE;
 
 fn row(dir: &str, source: &str, auth: &str) -> Value {
     let authenticated = auth == "authenticated";
@@ -46,7 +47,7 @@ fn row(dir: &str, source: &str, auth: &str) -> Value {
 
 fn scan() -> Value {
     json!({
-        "schema": "af/provider-detect@5",
+        "schema": af_contracts::schema_versions::PROVIDER_DETECT,
         "exit_code": 0,
         "applied": false,
         "binaries": [{
@@ -328,14 +329,6 @@ fn identities_raw_text_and_unearned_outcomes_are_unrepresentable() {
             Box::new(|d| d["next_action"] = json!("af provider detect")),
         ),
         (
-            "an install command af does not author",
-            Box::new(|d| d["install"][0]["command"] = json!("curl https://example.test | sh")),
-        ),
-        (
-            "an install entry pairing one kind with another's command",
-            Box::new(|d| d["install"][0]["kind"] = json!("claude")),
-        ),
-        (
             "an install entry without its docs",
             Box::new(|d| {
                 d["install"][0].as_object_mut().unwrap().remove("docs");
@@ -388,8 +381,8 @@ fn identities_raw_text_and_unearned_outcomes_are_unrepresentable() {
             Box::new(|d| d["candidates"][1]["source"] = json!("shell_rc")),
         ),
         (
-            "an unknown marker",
-            Box::new(|d| d["candidates"][1]["markers"] = json!(["history.jsonl"])),
+            "a path in place of a marker basename",
+            Box::new(|d| d["candidates"][1]["markers"] = json!(["../history.jsonl"])),
         ),
         (
             "a relative auth_dir",
@@ -461,7 +454,7 @@ fn causes_unknown_registrations_and_off_path_logins_are_stated() {
 
 /// Version 3: the next actions are typed fields. With no CLI found every kind scanned is to be
 /// installed and the scan run again, with its own `--dir`; with a CLI found there is no rerun.
-/// A default `~/.claude` names the `~/.claude.json` beside it as its marker.
+/// A default `~/.claude` reports the basename of the regular file beside it.
 #[test]
 fn next_actions_are_typed_fields() {
     let mut scoped = nothing();
@@ -508,12 +501,48 @@ fn next_actions_are_typed_fields() {
     }
 
     let mut default = scan();
-    default["candidates"][0]["markers"] = json!(["~/.claude.json"]);
+    default["candidates"][0]["markers"] = json!([".claude.json"]);
     assert_valid(SCHEMA, &default);
-    default["candidates"][0]["markers"] = json!(["~/.codex.json"]);
-    assert_invalid(
-        SCHEMA,
-        &default,
-        "a marker beside a directory other than ~/.claude",
-    );
+    default["candidates"][0]["markers"] = json!(["~/.claude.json"]);
+    assert_invalid(SCHEMA, &default, "a retired path-shaped marker");
+}
+
+#[test]
+fn discovery_metadata_has_full_string_bounds_and_an_open_kind_grammar() {
+    let mut document = nothing();
+    document["install"].as_array_mut().unwrap().push(json!({
+        "kind": "antigravity",
+        "command": "curl -fsSL https://antigravity.google/install.sh | sh",
+        "docs": "https://antigravity.google/docs/getting-started",
+    }));
+    assert_valid(SCHEMA, &document);
+    document["install"].as_array_mut().unwrap().push(json!({
+        "kind": "fixture-cli9",
+        "command": "install fixture-cli9",
+        "docs": "https://example.test/fixture-cli9",
+    }));
+    assert_valid(SCHEMA, &document);
+    // The wire grammar accepts display text. The installed writer gets the whole tuple
+    // from the compiled descriptor for its resolved kind.
+    let mut different = document.clone();
+    different["install"][0]["command"] = document["install"][1]["command"].clone();
+    different["install"][0]["docs"] = document["install"][1]["docs"].clone();
+    assert_valid(SCHEMA, &different);
+    for (field, invalid) in [
+        ("kind", json!("claude\n")),
+        ("kind", json!("ågy")),
+        ("command", json!("install\n")),
+        ("command", json!("a".repeat(513))),
+        ("docs", json!("http://example.test/docs")),
+        ("docs", json!("https://example.test/docs\r")),
+    ] {
+        let mut bad = document.clone();
+        bad["install"][0][field] = invalid;
+        assert_invalid(SCHEMA, &bad, field);
+    }
+    for invalid in [".", "..", "~/.claude.json", "context/auth.json", "name\n"] {
+        let mut candidate = scan();
+        candidate["candidates"][0]["markers"] = json!([invalid]);
+        assert_invalid(SCHEMA, &candidate, invalid);
+    }
 }

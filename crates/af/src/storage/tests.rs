@@ -1,6 +1,7 @@
 //! The sweep over small real files in a private layout: never the machine's own directories.
 
 use super::*;
+use af_store::Cas;
 
 const DAY: Duration = Duration::from_secs(86_400);
 const CHUNK: usize = 256 * 1024;

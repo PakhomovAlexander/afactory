@@ -6,6 +6,8 @@
 //! wall clock starts at the first run; and every not-found error names what was looked for and
 //! where. Workers use commands or isolated fixture Providers: no test calls a live model.
 
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
+use af_contracts::schema_versions::TASK_INSPECTION_FILE;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::Output;
@@ -151,7 +153,7 @@ fn agreed_state(fixture: &Fixture) -> (String, Option<String>, String) {
 /// (`listing`), so that a test that read it for an assertion of its own reads it once.
 fn agreed_state_in(fixture: &Fixture, listing: Option<&str>) -> (String, Option<String>, String) {
     let shown = fixture.json(&["task", "show", TASK]);
-    schemas::valid(&schemas::validator("task-inspection-v23.json"), &shown);
+    schemas::valid(&schemas::validator(TASK_INSPECTION_FILE), &shown);
     let listed = fixture.json(&["task", "list"]);
     schemas::valid(&schemas::validator("task-list-v5.json"), &listed);
     let reported = fixture.json(&["task", "report", TASK]);
@@ -1092,7 +1094,7 @@ fn a_task_file_takes_its_kind_s_defaults_and_a_contradiction_names_both_values()
     let explained = fixture.json(&["task", "explain", TASK]);
     let revision: Value = {
         let id = explained["revision_id"].as_str().unwrap();
-        let cas = af_store::Cas::open_existing(fixture.state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(fixture.state.join("cas")).unwrap();
         cas.get_json(id).unwrap()["payload"].clone()
     };
     assert_eq!(revision["strategy"], "reviewed");
@@ -1648,7 +1650,7 @@ fn empty_diff_bind_failure_is_incomplete_execution_with_a_public_kernel_cause() 
     );
     assert!(!printed.contains("exhausted/budget"), "{printed}");
     let shown = fixture.json(&["task", "show", TASK]);
-    schemas::valid(&schemas::validator("task-inspection-v23.json"), &shown);
+    schemas::valid(&schemas::validator(TASK_INSPECTION_FILE), &shown);
     assert_eq!(shown["state"]["outcome"], "execution_failed");
     assert_eq!(shown["state"]["cause"], "kernel_execution");
     let expected = fixture.next("af task show pagination-cli");
@@ -1773,9 +1775,11 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':tokens,'cached
     let providers = home.join("providers.toml");
     std::fs::write(
         &providers,
-        toml::to_string(&serde_json::json!({"version":5,"providers":[{
-            "id":"codex-fixture","kind":"codex","auth_dir":home
-        }]}))
+        toml::to_string(
+            &serde_json::json!({"version":PROVIDER_REGISTRY_VERSION,"providers":[{
+                "id":"codex-fixture","kind":"codex","auth_dir":home
+            }]}),
+        )
         .unwrap(),
     )
     .unwrap();
@@ -1862,7 +1866,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':tokens,'cached
         ],
         4,
     );
-    schemas::valid(&schemas::validator("task-inspection-v23.json"), &done);
+    schemas::valid(&schemas::validator(TASK_INSPECTION_FILE), &done);
     assert_eq!(done["state"]["phase"], "finished");
     assert_eq!(done["state"]["outcome"], "exhausted");
     assert_eq!(done["state"]["cause"], "budget");
@@ -1871,7 +1875,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':tokens,'cached
     assert_eq!(done["result"]["domain_conclusion"], "incomplete");
     assert_eq!(done["attempts"], 4);
     assert_eq!(done["chargeable_tokens"], "16386");
-    let cas = af_store::Cas::open_existing(fixture.state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(fixture.state.join("cas")).unwrap();
     let store = af_store::EventStore::open_read_only(fixture.state.join("events.sqlite")).unwrap();
     let projection = store.task_projection(&cas, TASK).unwrap().unwrap();
     let execution = projection.execution.as_ref().unwrap();

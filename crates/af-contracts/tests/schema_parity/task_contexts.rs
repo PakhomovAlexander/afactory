@@ -1,6 +1,7 @@
 //! Payload schemas supplement exact Store/installed-host context reconstruction; they do
 //! not grant the input port, contract, policy or Provider identity named by the payload.
 use super::{assert_invalid, assert_valid};
+use af_contracts::schema_versions::TASK_PROVIDER_CONTEXT_FILE;
 use serde_json::{Value, json};
 
 fn id() -> String {
@@ -114,8 +115,22 @@ fn builtin_and_document_contexts_keep_their_distinct_existing_shapes() {
 
 #[test]
 fn provider_context_pins_readiness_and_keeps_business_authority_out() {
-    let schema = "task-provider-context-v3.json";
-    let value = json!({"invocation":invocation(),"capability":{"plan_id":id(),"bindings":["root.writer"],"execution":{"kind":"model","provider":"alias","provider_kind":"fixture","principal_id":"account","model":"resolved","effort":"high"},"invocation_policy_id":id(),"outcome":"passed"},"rendered_id":id(),"manifest":{"entries":[{"name":"capability_probe","required_by":"installed Provider admission","artifact_id":id(),"rendered_bytes":23,"estimated_tokens":6}],"rendered_bytes":23,"estimated_tokens":6}});
+    use af_contracts::task::execution::TaskInvocationV1;
+    use af_contracts::task::provider::TaskProviderAdmission;
+
+    let schema = TASK_PROVIDER_CONTEXT_FILE;
+    let invocation: TaskInvocationV1 = serde_json::from_value(invocation()).unwrap();
+    let receipt: TaskProviderAdmission = serde_json::from_value(json!({
+        "plan_id": invocation.plan_id,
+        "bindings": ["root.writer"],
+        "execution": {"kind":"model","provider":"alias","provider_kind":"fixture",
+            "authority":{"kind":"principal_present","principal_id":"account"},
+            "model":"resolved","effort":"high"},
+        "invocation_policy_id": id(),
+        "outcome": "passed"
+    }))
+    .unwrap();
+    let value = receipt.context_payload(&invocation, &id());
     assert_valid(schema, &value);
     for (path, replacement) in [
         (

@@ -3,6 +3,7 @@
 //! `af telemetry turns` and `tools` read what the tap recorded from the telemetry directory
 //! alone.
 
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use af_contracts::{Arg, Command};
 use af_runner::ModelRunner;
-use af_runner::stream::HarnessStream;
+use af_runner::model::CliStreamWorker;
+use af_runner_claude::task::ClaudeProtocol;
 use af_store::Cas;
 use af_telemetry::level::Level;
 use af_telemetry::record::{Attrs, Record, SealExit, SpanKind, SpanStatus};
@@ -20,6 +22,14 @@ use af_telemetry::subscriber::{RecordedSpan, SpanIdentity};
 use serde_json::{Value, json};
 
 use crate::telemetry_ledger::Recording;
+
+fn claude_worker(runner: ModelRunner, tools: &str) -> CliStreamWorker<ClaudeProtocol> {
+    CliStreamWorker::new(
+        runner,
+        &ClaudeProtocol,
+        tools.split(',').map(str::to_owned).collect(),
+    )
+}
 
 /// A shell script as a command.
 fn sh(script: &str) -> Command {
@@ -160,6 +170,7 @@ fn record_stream(root: &Path, lines: &[String], end: bool) -> Option<(Writer, Ta
         &writer,
         TapOptions {
             harness: Harness::Claude,
+            parser: &af_runner_claude::task::ClaudeProtocol,
             parent: SpanIdentity {
                 span: RecordedSpan {
                     span_id: harness.clone(),
@@ -515,12 +526,11 @@ fn telemetry_observer_sees_lines_before_exit() {
                 let _ = child.kill();
                 let _ = child.wait();
             });
-            let capture = runner.capture_observed(
+            let capture = claude_worker(runner, "Read,Glob,Grep").capture_observed(
                 &cas,
                 &sh(&script),
                 vec![],
                 None,
-                &HarnessStream::claude("Read,Glob,Grep"),
                 |_, _, _| {},
             );
             watcher.join().unwrap();
@@ -568,12 +578,11 @@ fn telemetry_observer_survives_cancellation() {
                 std::thread::sleep(Duration::from_millis(500));
                 flag.store(true, Ordering::Release);
             });
-            runner.capture_observed(
+            claude_worker(runner, "Read").capture_observed(
                 &cas,
                 &sh(&script),
                 vec![],
                 Some(&flag),
-                &HarnessStream::claude("Read"),
                 |_, _, _| {},
             )
         })
@@ -649,16 +658,15 @@ fn telemetry_stalled_consumer_never_blocks_drain() {
         format!("i=0; while [ $i -lt 2048 ]; do printf '%s\\n' '{line}'; i=$((i+1)); done");
     let started = Instant::now();
     let (capture, baseline) = recording.within(|| {
-        let runner = ModelRunner::new(temp.path(), Duration::from_secs(120));
-        let capture = runner.capture_observed(
+        let runner = || ModelRunner::new(temp.path(), Duration::from_secs(120));
+        let capture = claude_worker(runner(), "Read").capture_observed(
             &cas,
             &sh(&script),
             vec![],
             None,
-            &HarnessStream::claude("Read"),
             |_, _, _| {},
         );
-        let baseline = runner.capture(&cas, &sh(&script), vec![], None);
+        let baseline = runner().capture(&cas, &sh(&script), vec![], None);
         (capture, baseline)
     });
     let elapsed = started.elapsed();
@@ -715,17 +723,13 @@ fn telemetry_capped_capture_withholds_its_pending_content() {
     );
     let script = format!("cat >/dev/null; printf '%s\\n' '{stream}'");
     let capture = recording.within(|| {
-        ModelRunner::new(temp.path(), Duration::from_secs(120))
-            .with_harness("anthropic", Some("claude-fixture-1".into()))
-            .with_output_cap(4096)
-            .capture_observed(
-                &cas,
-                &sh(&script),
-                vec![],
-                None,
-                &HarnessStream::claude("Read"),
-                |_, _, _| {},
-            )
+        claude_worker(
+            ModelRunner::new(temp.path(), Duration::from_secs(120))
+                .with_harness("anthropic", Some("claude-fixture-1".into()))
+                .with_output_cap(4096),
+            "Read",
+        )
+        .capture_observed(&cas, &sh(&script), vec![], None, |_, _, _| {})
     });
     match capture.status {
         Err(af_runner::RunnerError::Failed {
@@ -839,12 +843,11 @@ fn telemetry_capped_stream_ends_in_a_trailing_gap_when_its_tail_was_dropped() {
                     .expect("the consumer is held on a write");
                 std::fs::write(go, b"").unwrap();
             });
-            runner.capture_observed(
+            claude_worker(runner, "Read").capture_observed(
                 &cas,
                 &sh(&script),
                 vec![],
                 None,
-                &HarnessStream::claude("Read"),
                 |_, _, _| {},
             )
         })
@@ -998,6 +1001,117 @@ fn telemetry_codex_final_message_joins_the_release_decision() {
         assert!(ids[0]["attributes"].get("af.harness.ids").is_none());
         for words in ["WXYZ", "auth.openai.com", "codex/device"] {
             assert!(!printed.contains(words), "{level:?} {words}: {printed}");
+        }
+    }
+}
+
+#[test]
+fn antigravity_settles_and_cleans_up_when_the_observer_drops_every_frame() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use af_runner::native_failure::NativeFailureKind;
+    use af_runner::task::{WorkerAccess, WorkerModelAdapter as _};
+    use af_runner_antigravity::task::AntigravityTaskAdapter;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("telemetry");
+    let store = temp.path().join("store");
+    let cas = Cas::open(store.join("cas")).unwrap();
+    let program = temp.path().join("agy");
+    let auth = temp.path().join("auth");
+    let conversation = auth.join("conversations/conv-fixture.pb");
+    let brain = auth.join("brain/conv-fixture");
+    let model = "gemini-4-neon-high";
+
+    for (ordinal, reported) in [(1, model), (2, "gemini-3.8-flash-low")] {
+        let init = json!({
+            "event": "init", "conversation_id": "conv-fixture", "init": {"model": reported}
+        });
+        let result = json!({
+            "event": "result", "result": {
+                "status": "SUCCESS", "response": "done", "conversation_id": "conv-fixture",
+                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+            }
+        });
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\ncat >/dev/null; printf '%s\\n' '{init}' '{result}'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let adapter = AntigravityTaskAdapter::new(&Command::new(
+            program.to_str().unwrap(),
+            ["--model", model, "--effort", "high"]
+                .map(Arg::literal)
+                .into(),
+        ))
+        .unwrap()
+        .with_auth(auth.clone(), None, None);
+        let invoke = || {
+            std::fs::create_dir_all(conversation.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(&brain).unwrap();
+            std::fs::write(&conversation, b"transcript").unwrap();
+            std::fs::write(brain.join("note.md"), b"note").unwrap();
+            let settled = adapter.invoke(
+                &cas,
+                temp.path(),
+                b"review".to_vec(),
+                Duration::from_secs(120),
+                WorkerAccess::ReadOnly,
+                None,
+                &[],
+            );
+            assert!(!conversation.exists());
+            assert!(!brain.exists());
+            settled
+        };
+
+        let baseline = invoke();
+        let mut options = WriterOptions::new(&root, Level::Content);
+        // Every nonempty chunk exceeds the queue limit, without relying on thread timing.
+        options.observer_queue_bytes = 0;
+        let run = "task:sha256:".to_string() + &"7".repeat(64);
+        let recording = Recording::with_options(options, &store, &run, ordinal);
+        let observed = recording.within(invoke);
+        let writer = recording.writer.clone();
+        recording.finish();
+        let sealed = af_telemetry::segment::reader::read_sealed(
+            &writer
+                .layout()
+                .sealed_segment(&writer.segment_id().unwrap()),
+        )
+        .unwrap();
+        let harness = &ended_spans(&sealed, "af.harness")[0];
+        assert!(
+            harness["dropped_chunks"]
+                .as_u64()
+                .is_some_and(|count| count > 0)
+        );
+        assert_eq!(
+            events_named(&sealed, "af.harness.ids")[0].attributes["af.stream.analysis"],
+            "incomplete"
+        );
+        assert_eq!(observed.message, baseline.message);
+        assert_eq!(observed.native_failure, baseline.native_failure);
+        assert_eq!(observed.notes, baseline.notes);
+        assert_eq!(observed.usage, baseline.usage);
+        assert_eq!(observed.usage_observation, baseline.usage_observation);
+        assert_eq!(observed.raw_artifact_ids, baseline.raw_artifact_ids);
+        assert_eq!(observed.usage.unwrap().chargeable_tokens.get(), 15);
+        if reported == model {
+            assert_eq!(observed.message.unwrap(), b"done");
+        } else {
+            assert_eq!(
+                observed.native_failure,
+                Some(NativeFailureKind::ModelUnavailable)
+            );
+            assert!(observed.notes.transient.is_none());
+            assert!(
+                observed
+                    .message
+                    .unwrap_err()
+                    .contains("switched from bound model")
+            );
         }
     }
 }
@@ -1205,7 +1319,7 @@ pub(crate) fn claude_run(
     std::fs::write(
         &providers,
         format!(
-            "version = 5\n\n[[providers]]\nid = \"claude-bench\"\nkind = \"claude\"\nauth_dir = \"{}\"\n",
+            "version = {PROVIDER_REGISTRY_VERSION}\n\n[[providers]]\nid = \"claude-bench\"\nkind = \"claude\"\nauth_dir = \"{}\"\n",
             auth.display()
         ),
     )

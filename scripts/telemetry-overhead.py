@@ -64,6 +64,8 @@ SCHEMA = 'af/telemetry-overhead@3'
 REPOSITORY = Path(__file__).resolve().parent.parent
 FIXTURES_DIR = REPOSITORY / 'fixtures' / 'telemetry-bench'
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(REPOSITORY / "scripts/performance"))
+from perflab import af_wire
 _ACCOUNT_SPEC = importlib.util.spec_from_file_location(
     'measurement_account', REPOSITORY / 'scripts/performance/perflab/account_isolation.py')
 account = importlib.util.module_from_spec(_ACCOUNT_SPEC)
@@ -94,7 +96,7 @@ DRAIN_CLOCK = 'CLOCK_MONOTONIC'
 CURRENT_CONTRACT = 'native-task-review@1'
 CHECK_RECEIPT_CURRENT = 'af/TaskCheckReceipt@2'
 CONTRACT_SCHEMAS = (
-    'pipeline-definition-v6.json', 'compiled-task-v6.json', 'task-kind-v3.json',
+    'pipeline-definition-v6.json', af_wire.current_schema_filename('compiled-task'), 'task-kind-v3.json',
     'task-check-receipt-v2.json', 'task-review-subject-v3.json',
 )
 # Each fixture: how its command is spelled and the exit it must end with. `{task}` is the
@@ -400,7 +402,7 @@ def admit_fixture(af, fixture, repo, environment=None, task=None):
                              + done.stdout.decode('utf-8', errors='replace')[-4000:])
         try:
             document = json.loads(done.stdout)
-            if (document['schema'] != 'af/task-inspection@23'
+            if (document['schema'] != af_wire.current_const("task-inspection")
                     or type(document['attempts']) is not int or document['attempts'] != 0
                     or document['phase'] != {'kind': 'ready'}
                     or document['task_id'] != expected_task

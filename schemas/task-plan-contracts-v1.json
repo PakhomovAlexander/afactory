@@ -1,0 +1,216 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:task-plan-contracts:1",
+  "$defs": {
+    "dependency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "content_digest",
+        "artifact_id"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/package"
+        },
+        "content_digest": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "artifact_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        }
+      }
+    },
+    "origin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pipeline_id",
+        "proposal_id",
+        "bootstrap_plan_id"
+      ],
+      "properties": {
+        "pipeline_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "proposal_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "bootstrap_plan_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        }
+      }
+    },
+    "executionPlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "task_revision_id",
+        "engine_id",
+        "pipeline_id",
+        "compiled_graph_id",
+        "authority",
+        "limits",
+        "inputs",
+        "bindings",
+        "dependencies",
+        "generated_origins",
+        "acceptance"
+      ],
+      "properties": {
+        "task_revision_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "engine_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "pipeline_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "compiled_graph_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "authority": {
+          "$ref": "urn:af:schema:task-revision-contracts:1#/$defs/authority"
+        },
+        "limits": {
+          "$ref": "urn:af:schema:task-revision-contracts:1#/$defs/limits"
+        },
+        "inputs": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
+          },
+          "additionalProperties": {
+            "$ref": "urn:af:schema:task-revision-contracts:1#/$defs/artifactInput"
+          },
+          "minProperties": 0
+        },
+        "bindings": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}(\\.[A-Za-z0-9][A-Za-z0-9_-]{0,127})*$"
+          },
+          "additionalProperties": {
+            "$ref": "urn:af:schema:task-provider-contracts:1#/$defs/binding"
+          },
+          "minProperties": 0
+        },
+        "dependencies": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "urn:af:schema:task-primitives:1#/$defs/package"
+          },
+          "additionalProperties": {
+            "$ref": "urn:af:schema:task-plan-contracts:1#/$defs/dependency"
+          },
+          "minProperties": 0
+        },
+        "generated_origins": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:af:schema:task-plan-contracts:1#/$defs/origin"
+          },
+          "uniqueItems": true,
+          "minItems": 0
+        },
+        "acceptance": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
+          },
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}(\\.[A-Za-z0-9][A-Za-z0-9_-]{0,127})+$"
+            },
+            "uniqueItems": true,
+            "minItems": 1,
+            "$comment": "Canonical ascending order is required by semantic admission."
+          },
+          "minProperties": 0
+        },
+        "preparation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "planning"
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "preparation"
+            ]
+          },
+          "then": {
+            "properties": {
+              "acceptance": {
+                "maxProperties": 0
+              },
+              "generated_origins": {
+                "maxItems": 0
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "acceptance": {
+                "minProperties": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "planDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "task_revision_id",
+        "plan_id",
+        "policy_id",
+        "developer",
+        "authorization_id",
+        "decision",
+        "reason"
+      ],
+      "properties": {
+        "task_revision_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "plan_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "policy_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "developer": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/text"
+        },
+        "authorization_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "decision": {
+          "enum": [
+            "approved",
+            "rejected"
+          ]
+        },
+        "reason": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/text"
+        }
+      }
+    }
+  }
+}

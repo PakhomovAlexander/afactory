@@ -25,7 +25,8 @@ use crate::providers::models::{CatalogReport, catalog_for};
 
 static PLAN_TIME: AtomicBool = AtomicBool::new(false);
 static PRINTED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-static CATALOGS: Mutex<BTreeMap<String, Option<CatalogReport>>> = Mutex::new(BTreeMap::new());
+static CATALOGS: Mutex<BTreeMap<(String, &'static str), Option<CatalogReport>>> =
+    Mutex::new(BTreeMap::new());
 
 /// This process plans: `af task plan` and `af review plan` read catalogs and print model lines.
 pub(crate) fn enable_plan_time() {
@@ -51,7 +52,9 @@ pub(crate) struct Binding<'a> {
 
 impl Binding<'_> {
     fn kind(&self) -> Result<Kind, String> {
-        Kind::parse(self.kind).ok_or_else(|| format!("{}: unsupported Provider kind", self.owner))
+        crate::providers::provider_catalog()?
+            .resolve(self.kind)
+            .copied()
     }
 
     fn provider(&self, kind: Kind) -> ProviderRef<'_> {
@@ -120,7 +123,9 @@ pub(crate) fn verdicts<'b, 'a>(
             crate::providers::availability::check_id(provider)?;
         }
         let kind = binding.kind()?;
-        let catalog = binding.provider.and_then(catalog_of);
+        let catalog = binding
+            .provider
+            .and_then(|provider| catalog_of(provider, kind));
         let verdict = rules::check(
             kind,
             catalog.as_ref().map(|report| &report.catalog),
@@ -159,13 +164,13 @@ fn shown_label(label: &str) -> String {
     }
 }
 
-fn catalog_of(provider: &str) -> Option<CatalogReport> {
+fn catalog_of(provider: &str, kind: Kind) -> Option<CatalogReport> {
     let mut catalogs = CATALOGS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     catalogs
-        .entry(provider.to_owned())
-        .or_insert_with(|| catalog_for(provider))
+        .entry((provider.to_owned(), kind.name()))
+        .or_insert_with(|| catalog_for(provider, kind))
         .clone()
 }
 

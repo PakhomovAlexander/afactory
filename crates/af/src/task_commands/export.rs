@@ -45,7 +45,8 @@ pub(crate) fn run(
     let destination = catalog::absent_destination(repo, destination)?;
     let (_, state_path) = state_path(repo, state)?;
     super::require_store(&state_path)?;
-    let cas = Cas::open_existing(state_path.join("cas")).map_err(|e| e.to_string())?;
+    let cas = crate::providers::open_existing_task_cas(state_path.join("cas"))
+        .map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state_path.join("events.sqlite")).map_err(|e| e.to_string())?;
     let state = store
@@ -56,7 +57,7 @@ pub(crate) fn run(
         .plan_id
         .as_deref()
         .ok_or("Task has no compiled plan to export")?;
-    let plan: ExecutionPlan = artifact(&cas, plan_id, EXECUTION_PLAN_V5)?;
+    let plan: ExecutionPlan = artifact(&cas, plan_id, EXECUTION_PLAN_V6)?;
     if plan.preparation.is_some() {
         return Err("Planning has not produced an executable definition to export".into());
     }
@@ -84,7 +85,7 @@ pub(crate) fn run(
                 .ok_or("Captured Planner setting is absent")?,
         )?;
         let bootstrap: ExecutionPlan =
-            artifact(&cas, proof.bootstrap_plan_id(), EXECUTION_PLAN_V5)?;
+            artifact(&cas, proof.bootstrap_plan_id(), EXECUTION_PLAN_V6)?;
         recorded_bindings(&mut compiler, &authority, &bootstrap)?;
         compiler.install_selected_proposal(&cas, &proof)?;
         private_values.extend([

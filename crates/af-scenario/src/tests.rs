@@ -1,5 +1,8 @@
 use super::adapter::{Method, Outcome, OwnedDocument, Request, Response};
 use super::*;
+use af_contracts::schema_versions::{
+    TASK_PRIMITIVES_FILE, TASK_RESULT_CONTRACTS_FILE, TASK_REVISION_CONTRACTS_FILE,
+};
 use serde_json::{Value, json};
 use std::sync::{Arc, Barrier};
 
@@ -172,7 +175,9 @@ pub fn schema(name: &str) -> jsonschema::Validator {
         "scenario-ci-diagnosis-v2.json",
         "scenario-task-output-field-v1.json",
         "artifact-envelope-v1.json",
-        "task-contracts-v5.json",
+        TASK_PRIMITIVES_FILE,
+        TASK_REVISION_CONTRACTS_FILE,
+        TASK_RESULT_CONTRACTS_FILE,
         "scenario-roadmap-proposal-v2.json",
         "scenario-roadmap-v3.json",
     ] {
@@ -204,8 +209,7 @@ pub fn valid(file: &str, value: &impl serde::Serialize) {
 
 #[test]
 fn scenario_task_receipts_resolve_current_task_contracts_and_keep_closed_results() {
-    // The Pi/main merge removed task-contracts-v1 while Scenario schemas still referenced it.
-    // TaskResultV1 itself has not changed; resolve its definition from the current bundle.
+    // A nonempty output exercises the split result schema's reference to artifactInput.
     let receipt: TaskReceipt = serde_json::from_value(json!({
         "task_id": "child", "plan_id": digest(b"plan"), "revision_id": digest(b"revision"),
         "result_id": digest(b"result"), "charged_tokens": 10,
@@ -232,6 +236,10 @@ fn scenario_task_receipts_resolve_current_task_contracts_and_keep_closed_results
         receipt
     );
     wire["result"]["extra"] = json!(true);
+    assert!(!validator.is_valid(&wire));
+    assert!(serde_json::from_value::<TaskReceipt>(wire.clone()).is_err());
+    wire["result"].as_object_mut().unwrap().remove("extra");
+    wire["result"]["outputs"]["report"]["extra"] = json!(true);
     assert!(!validator.is_valid(&wire));
     assert!(serde_json::from_value::<TaskReceipt>(wire).is_err());
 }

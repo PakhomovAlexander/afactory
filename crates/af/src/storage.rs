@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use af_store::{Cas, EventStore};
+use af_store::EventStore;
 use serde::Serialize;
 use serde_json::json;
 
@@ -551,7 +551,7 @@ fn newest_file_write(root: &Path) -> u64 {
 /// The writer leases a Store's Tasks hold now, read-only. A Store with no CAS or no log yet
 /// holds none; one whose Tasks cannot be read is `Err`: its leases are unknown, never none.
 fn live_writers(state: &Path) -> Result<Vec<(String, u64)>, String> {
-    let cas = match Cas::open_existing(state.join("cas")) {
+    let cas = match crate::providers::open_existing_task_cas(state.join("cas")) {
         Ok(cas) => cas,
         Err(_) if !state.join("cas").exists() => return Ok(Vec::new()),
         Err(error) => return Err(error.to_string()),
@@ -1296,7 +1296,7 @@ fn record_store(inventory: &mut Inventory, roots: &Roots, state: PathBuf) {
 }
 
 fn task_store(inventory: &mut Inventory, roots: &Roots, state: &Path) {
-    let plan = Cas::open_existing(state.join("cas"))
+    let plan = crate::providers::open_existing_task_cas(state.join("cas"))
         .map_err(|error| error.to_string())
         .and_then(|cas| {
             EventStore::open_read_only(state.join("events.sqlite"))
@@ -2234,7 +2234,8 @@ fn collect_tasks(
     // Exactly the planned Tasks whose leftovers are gone: the plan already applied the age and
     // newest rules, so a cleanup recorded just now does not make one recent.
     let applied = (|| -> Result<_, String> {
-        let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+        let cas = crate::providers::open_existing_task_cas(state.join("cas"))
+            .map_err(|e| e.to_string())?;
         let mut store = EventStore::open(state.join("events.sqlite")).map_err(|e| e.to_string())?;
         store
             .apply_task_collection_of(&cas, &cleared)
@@ -2512,7 +2513,8 @@ fn task_picks(
             continue;
         }
         let planned = (|| -> Result<Vec<plan::TaskPick>, String> {
-            let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+            let cas = crate::providers::open_existing_task_cas(state.join("cas"))
+                .map_err(|e| e.to_string())?;
             let plan = EventStore::open_read_only(state.join("events.sqlite"))
                 .and_then(|store| store.plan_task_collection(&cas, idle_ms, policy.keep_tasks))
                 .map_err(|e| e.to_string())?;
@@ -2675,8 +2677,8 @@ fn evict(
             // A Task whose gate leftovers are not cleaned up is never collected before they are.
             gate::before_collection(&entry.path, &task_id, policy.keep_gate_pull_requests)
                 .map_err(failed)?;
-            let cas =
-                Cas::open_existing(entry.path.join("cas")).map_err(|e| failed(e.to_string()))?;
+            let cas = crate::providers::open_existing_task_cas(entry.path.join("cas"))
+                .map_err(|e| failed(e.to_string()))?;
             let mut store = EventStore::open(entry.path.join("events.sqlite"))
                 .map_err(|e| failed(e.to_string()))?;
             let before = af_sandbox::storage::allocated_bytes(&entry.path).ok();
@@ -3192,7 +3194,8 @@ fn record_on_task(report: &SweepReport) {
         return;
     };
     let recorded = (|| -> Result<(), String> {
-        let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+        let cas = crate::providers::open_existing_task_cas(state.join("cas"))
+            .map_err(|e| e.to_string())?;
         let mut store = EventStore::open(state.join("events.sqlite")).map_err(|e| e.to_string())?;
         let lease = store
             .take_task_lease(

@@ -82,7 +82,8 @@ pub(crate) fn refresh(
 ) -> Result<i32, String> {
     let (repo, state) = state_path(&inspect.repo, inspect.state.as_deref())?;
     super::require_store(&state)?;
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let mut store = EventStore::open(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     let before = store
         .task_projection(&cas, id)

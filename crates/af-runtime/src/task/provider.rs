@@ -4,19 +4,17 @@ use super::host::{TaskDomain, TaskModelBinding};
 use super::source::invocation_producer;
 use super::{TaskOperatorHost, TaskWorkOutput, envelope};
 use af_contracts::task::execution::{TaskInvocationV1, TaskOutputV1};
-use af_contracts::task::pipeline::ReceiptOutcomeV1;
 use af_contracts::task::plan::ExecutionPlan;
 use af_contracts::task::provider::*;
 use af_contracts::task::{ArtifactInputV1, TaskResultV1, TaskRevisionV1};
 use af_graph::task::{CompiledOperator, CompiledTask};
 use af_store::store::task::execution::ReservedTaskAttempt;
 use af_store::{Cas, store::task::execution::PreparedTaskAttempt};
-use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_runner::native_failure::NativeFailureKind;
-use af_runner::task::provider::{PROBE_INPUT, PROBE_INPUT_ALTERNATE};
+use af_runner::task::provider::PROBE_INPUT_ALTERNATE;
 use af_runner::task::{RemainingTokenAllowance, reply_schema::ReplyContract};
 
 pub struct ProviderTaskDomain<'a> {
@@ -57,7 +55,7 @@ impl ProviderTaskDomain<'_> {
                 || model.binding.execution != first.binding.execution
                 || model.binding.invocation_policy_id != first.binding.invocation_policy_id
                 || model.adapter.credential_mode() != first.adapter.credential_mode()
-                || !matches!(&model.binding.execution,af_contracts::task::plan::WorkerExecutionV3::Model {provider_kind,model: id,effort,..}
+                || !matches!(&model.binding.execution,af_contracts::task::plan::WorkerExecutionV4::Model {provider_kind,model: id,effort,..}
                     if model.adapter.provider_kind()==provider_kind && model.adapter.model_settings()==Some((id.clone(),effort.clone())))
             {
                 return Err(
@@ -66,15 +64,7 @@ impl ProviderTaskDomain<'_> {
                 );
             }
         }
-        let receipt = TaskProviderAdmission {
-            plan_id: input.plan_id.clone(),
-            bindings: slots.clone(),
-            execution: first.binding.execution.clone(),
-            invocation_policy_id: first.binding.invocation_policy_id.clone(),
-            outcome: ReceiptOutcomeV1::Passed,
-        };
-        receipt.validate()?;
-        Ok(receipt)
+        TaskProviderAdmission::from_plan(&plan, &input.plan_id, slots)
     }
     fn probe(
         &self,
@@ -198,7 +188,7 @@ impl ProviderTaskDomain<'_> {
             ];
             let id = cas
                 .put_artifact(
-                    TASK_PROVIDER_ADMISSION_V5,
+                    TASK_PROVIDER_ADMISSION_V6,
                     invocation_producer(cas, input, attempt)?,
                     refs,
                     None,
@@ -210,7 +200,7 @@ impl ProviderTaskDomain<'_> {
                 "result".into(),
                 ArtifactInputV1 {
                     artifact_ids: vec![id],
-                    artifact_type: TASK_PROVIDER_ADMISSION_V5.into(),
+                    artifact_type: TASK_PROVIDER_ADMISSION_V6.into(),
                     cardinality: af_contracts::PortCardinality::One,
                     snapshot_id: None,
                 },
@@ -454,29 +444,20 @@ impl ProviderTaskDomain<'_> {
         }
         let receipt = self.receipt(cas, input)?;
         let rendered = cas.put(PROBE_INPUT).map_err(|e| e.to_string())?;
-        let mut manifest = af_runner::ContextManifest::default();
-        manifest.record(
-            "capability_probe",
-            "installed Provider admission",
-            Some(rendered.clone()),
-            None,
-            PROBE_INPUT.len(),
-        );
-        manifest.finish(PROBE_INPUT.len());
         if self
             .graph
             .allowances
             .get(&input.node)
-            .is_none_or(|a| a.tokens_per_attempt < manifest.estimated_tokens)
+            .is_none_or(|a| a.tokens_per_attempt < af_runner::estimate_tokens(PROBE_INPUT.len()))
         {
             return Err("Provider probe exceeds its captured reservation".into());
         }
         cas.put_artifact(
-            "af/TaskProviderContext@3",
+            TASK_PROVIDER_CONTEXT_V4,
             invocation_producer(cas, input, None)?,
             vec![input.plan_id.clone(), rendered.clone()],
             None,
-            json!({"invocation":input,"capability":receipt,"rendered_id":rendered,"manifest":manifest}),
+            receipt.context_payload(input, &rendered),
         )
         .map(|(id, _)| id)
         .map_err(|e| e.to_string())
@@ -606,7 +587,7 @@ impl TaskDomain for ProviderTaskDomain<'_> {
             .ok_or("Provider admission lacks a result")?;
         let artifact = envelope(cas, id)?;
         let receipt = self.receipt(cas, input)?;
-        if artifact.artifact_type != TASK_PROVIDER_ADMISSION_V5
+        if artifact.artifact_type != TASK_PROVIDER_ADMISSION_V6
             || artifact.payload != serde_json::to_value(&receipt).map_err(|e| e.to_string())?
         {
             return Err("Provider receipt changed its exact capability".into());

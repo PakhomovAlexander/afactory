@@ -58,7 +58,7 @@ impl WorkerModelAdapter for Scripted {
         "fixture"
     }
     fn model_settings(&self) -> Option<(String, String)> {
-        Some(("typed-model".into(), "high".into()))
+        Some(("typed-model-1".into(), "high".into()))
     }
     fn invoke(
         &self,
@@ -454,7 +454,7 @@ fn a_second_refusal_fails_the_admission_and_starts_no_worker() {
             "fixture"
         }
         fn model_settings(&self) -> Option<(String, String)> {
-            Some(("typed-model".into(), "high".into()))
+            Some(("typed-model-1".into(), "high".into()))
         }
         fn invoke(
             &self,

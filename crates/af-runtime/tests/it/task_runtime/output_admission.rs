@@ -75,7 +75,7 @@ impl WorkerModelAdapter for DomainModel {
         "fixture"
     }
     fn model_settings(&self) -> Option<(String, String)> {
-        Some(("typed-model".into(), "high".into()))
+        Some(("typed-model-1".into(), "high".into()))
     }
     fn invoke(
         &self,

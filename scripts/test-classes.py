@@ -186,7 +186,7 @@ def schema_documents():
     cat = obj({'schema': {'const': 'af.test-catalog/1'}, 'binaries': primary,
                'modules': mapping(primary), 'overrides': mapping(primary), 'scripts': primary,
                'utilities': names, 'always_on_scripts': names, 'exact': primary, 'hosted_checks': primary,
-               'ignored': mapping({'enum': ['live-container', 'namespace-child',
+               'ignored': mapping({'enum': ['live-container', 'live-provider', 'namespace-child',
                                            'manual-measurement', 'subprocess-helper']})})
     plan = obj({'schema': {'const': SCHEMA}, 'profile': {'enum': ['full', 'fast', 'custom']},
                 'context': {'enum': list(CONTEXTS)}, 'sha': nullable, 'version': nullable,

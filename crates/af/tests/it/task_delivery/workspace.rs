@@ -12,7 +12,7 @@ fn ordinary_accepted_candidate_export_preserves_bytes_and_refuses_forged_provena
     let outcome: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(outcome["result"]["acceptance"], "satisfied");
     let task_id = outcome["task_id"].as_str().unwrap();
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let store = af_store::EventStore::open_read_only(state.join("events.sqlite")).unwrap();
     let task = store.task_projection(&cas, task_id).unwrap().unwrap();
     let af_contracts::task::TaskPhaseV1::Finished { result_id } = &task.phase else {
@@ -133,7 +133,7 @@ fn privately_installed_workspace_adapter_prepares_native_accepted_candidate_with
     let (code, stdout, stderr) = run_task(&repo, &home, &state);
     assert_eq!(code, 0, "{stdout}\n{stderr}");
     let outcome: Value = serde_json::from_str(&stdout).unwrap();
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let store = af_store::EventStore::open_read_only(state.join("events.sqlite")).unwrap();
     let task = store
         .task_projection(&cas, outcome["task_id"].as_str().unwrap())

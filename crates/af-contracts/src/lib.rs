@@ -37,6 +37,7 @@ pub mod perf_trace;
 pub mod project;
 pub mod resolution;
 pub mod reviewer_result;
+pub mod schema_versions;
 pub mod slice;
 pub mod snapshot;
 pub mod store_writer;

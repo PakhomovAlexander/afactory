@@ -2739,7 +2739,7 @@ AF_TOOLCHAIN_SNAPSHOT ",
         receipt: &VerificationResultV1,
     ) -> Result<(), String> {
         let plan_envelope = envelope(cas, &receipt.plan_id)?;
-        if plan_envelope.artifact_type != EXECUTION_PLAN_V5 {
+        if plan_envelope.artifact_type != EXECUTION_PLAN_V6 {
             return Err("Verification result has no exact ExecutionPlan".into());
         }
         let plan: ExecutionPlan =
@@ -3348,7 +3348,7 @@ mod tests {
         let policy_id = cas
             .put_json(&serde_json::to_value(policy).unwrap())
             .unwrap();
-        let graph: CompiledTask = serde_json::from_value(json!({"schema":"af.compiled-task/6",
+        let graph: CompiledTask = serde_json::from_value(json!({"schema":af_contracts::schema_versions::COMPILED_TASK_SCHEMA_V7,
             "nodes":{"judge":{"operator":{"kind":"primitive","operator":{"op":"verify","slot":"judge"},"signature":"worker/judge"},
                 "contract":{"inputs":{"testing":{"artifact_type":IMPLEMENTATION_TEST_EVIDENCE_V1,"cardinality":"one","optional":false,"affinity":{"kind":"same_as","input":"source"},"covers":[]}},"outputs":{}},
                 "inputs":{},"conditions":[]}},

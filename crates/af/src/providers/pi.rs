@@ -1,6 +1,7 @@
 //! Pi's token-free setup/status/catalog boundary. Raw credentials never enter this process.
 use super::*;
 use af_process::{ExitPolicy, run_supervised_with_policy};
+use af_runner::provider::TransportSpec;
 use af_runner_pi::{PiConfig, Ready};
 use std::os::unix::ffi::OsStrExt;
 
@@ -8,7 +9,7 @@ pub(super) fn registry_config(
     kind: ProviderKind,
     table: &toml::Table,
 ) -> Result<Option<PiConfig>, String> {
-    if kind != ProviderKind::Pi {
+    if !kind.is_sdk() {
         if table.contains_key("backend") || table.contains_key("sdk_entrypoint") {
             return Err("Only Pi registrations carry backend/SDK configuration".into());
         }
@@ -155,8 +156,11 @@ fn discover_sdk_from_launcher(
     Ok(agent.join("index.js"))
 }
 fn node(ownership: &InstallationOwnership) -> Result<PathBuf, String> {
+    let TransportSpec::Sdk(sdk) = &ProviderKind::Pi.descriptor().transport else {
+        unreachable!("Pi uses an SDK host");
+    };
     safe_installation(
-        &resolve_program("node").ok_or("Pi requires Node >=22.19 on PATH")?,
+        &resolve_program(sdk.host_program).ok_or("Pi requires Node >=22.19 on PATH")?,
         ownership,
     )
 }
@@ -332,7 +336,7 @@ pub fn setup(
     if json {
         println!(
             "{}",
-            serde_json::json!({"schema":"af/pi-provider-setup@4","id":id,"kind":"pi","backend":backend,"outcome":state,"detail":detail})
+            serde_json::json!({"schema":af_contracts::schema_versions::PI_PROVIDER_SETUP,"id":id,"kind":"pi","backend":backend,"outcome":state,"detail":detail})
         );
     } else {
         println!("provider {}: {detail}", id.unwrap_or("pi (invalid ID)"));

@@ -197,7 +197,7 @@ impl ReviewTaskDomain {
             // authority merely by writing a declaration (ADR-0042).
             if !matches!(
                 plan.bindings.get(slot).map(|b| &b.execution),
-                Some(af_contracts::task::plan::WorkerExecutionV3::Command {})
+                Some(af_contracts::task::plan::WorkerExecutionV4::Command {})
             ) {
                 return Err(
                     "Automatic Proposal Integration requires a credential-free captured Worker"

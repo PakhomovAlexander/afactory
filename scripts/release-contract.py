@@ -14,7 +14,7 @@ import sys
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts/performance'))
-from perflab import contracts, telemetry_lab, toml_file  # noqa: E402
+from perflab import af_wire, contracts, telemetry_lab, toml_file  # noqa: E402
 
 
 def check(root=ROOT):
@@ -35,6 +35,27 @@ def check(root=ROOT):
             or overhead.CHECK_RECEIPT_CURRENT != 'af/TaskCheckReceipt@2'):
         raise ValueError('workspace release must explicitly select the current committed fixtures')
     directory = root / 'schemas'
+    for family in dict.fromkeys(family for family, _ in af_wire.CONSTANTS):
+        current = directory / af_wire.current_schema_filename(family)
+        resource_version = current.stem.rsplit("-v", 1)[1]
+        latest = max(directory.glob(f"{family}-v*.json"),
+                     key=lambda path: int(path.stem.rsplit("-v", 1)[1]), default=None)
+        if latest != current:
+            raise ValueError(f"{current.name} differs from the latest published schema {latest}")
+        document = json.loads(current.read_bytes())
+        if document["$id"] != f"urn:af:schema:{family}:{resource_version}":
+            raise ValueError(f"{current.name} differs from the schema resource identity")
+        for field in ("schema", "version", "artifact"):
+            value = af_wire.CONSTANTS.get((family, field))
+            if value is None:
+                continue
+            if field == "artifact":
+                # The title names the CAS artifact generation independently of its payload.
+                matches = f'af/{document["title"].split()[0]}' == value
+            else:
+                matches = document["properties"][field]["const"] == value
+            if not matches:
+                raise ValueError(f"{current.name} differs from the Python wire identity")
     generated = contracts.schema_documents()
     names = contracts.lab_schema_names(directory)
     if names != sorted(generated):

@@ -204,8 +204,8 @@
     "source_files": {
       ".github/workflows/ci.yml": "27944b207fc1e97dcde3b3647647b0c6666f0ddaa21ae7c32ce895dba8bcbe6b",
       ".github/workflows/validate.yml": "394257f69b5d58043cb0dc8fdd200d12cf822d346b1c47fd369bcc47aaac1106",
-      "scripts/test-classes.py": "541ab1ef3a8b93899a6b9f92a38ed8525f8b73ba3f34fe8fdbdf8cf945518c15",
-      ".config/test-classes.json": "25fc60bee93ad63e74b988e9c6cdd8da3ede46f7d7d2d57b4be5275fc4de8180"
+      "scripts/test-classes.py": "499257255511c410e370f8779d69fa3134d796dc707a23d1ecbc35689e9ecaa0",
+      ".config/test-classes.json": "2cbcf80f74d1966fc068ae752a30f521ab2a502fefd6c5179790f701296bd244"
     }
   }
 }

@@ -4,6 +4,14 @@
 //! schema, and an instance the schema should reject must actually be rejected. A schema that
 //! accepts everything passes the first check alone, which is why the negative cases are here.
 
+use af_contracts::schema_versions::{
+    COMPILED_TASK_FILE, EXECUTION_PLAN_FILE, PI_PROVIDER_SETUP_FILE, PROVIDER_DETECT_FILE,
+    PROVIDER_MODELS, PROVIDER_MODELS_FILE, PROVIDER_REGISTRY_FILE, PROVIDER_SETUP_FILE,
+    PROVIDER_STATUS_FILE, TASK_ENGINE_FILE, TASK_INSPECTION_FILE, TASK_PIPELINE_CONTRACTS_FILE,
+    TASK_PLAN_CONTRACTS_FILE, TASK_PLAN_INSPECTION_FILE, TASK_PRIMITIVES_FILE,
+    TASK_PROVIDER_ADMISSION_FILE, TASK_PROVIDER_CONTEXT_FILE, TASK_PROVIDER_CONTRACTS_FILE,
+    TASK_RESULT_CONTRACTS_FILE, TASK_REVIEW_CONTRACTS_FILE, TASK_REVISION_CONTRACTS_FILE,
+};
 use std::path::PathBuf;
 
 use af_contracts::{
@@ -22,7 +30,7 @@ use af_contracts::{
 };
 use serde_json::{Value, json};
 
-const SCHEMAS: [&str; 275] = [
+const SCHEMAS: [&str; 281] = [
     "task-wake-traversal-v1.json",
     "task-wake-route-traversal-v1.json",
     "task-wake-pi-config-v1.json",
@@ -65,8 +73,8 @@ const SCHEMAS: [&str; 275] = [
     "structured-validation-v1.json",
     "task-kind-v3.json",
     "pipeline-definition-v6.json",
-    "compiled-task-v6.json",
-    "task-engine-v4.json",
+    COMPILED_TASK_FILE,
+    TASK_ENGINE_FILE,
     "custom-issue-input-v1.json",
     "custom-issue-triage-v2.json",
     "pi-host-v7.json",
@@ -74,8 +82,8 @@ const SCHEMAS: [&str; 275] = [
     "pi-context-v1.json",
     "pi-inference-evidence-v2.json",
     "pi-validation-claim-v1.json",
-    "pi-provider-setup-v4.json",
-    "provider-registry-v5.json",
+    PI_PROVIDER_SETUP_FILE,
+    PROVIDER_REGISTRY_FILE,
     "error-v2.json",
     "findings-sarif-v1.json",
     "task-attempt-wall-end-v1.json",
@@ -110,7 +118,7 @@ const SCHEMAS: [&str; 275] = [
     "task-list-v5.json",
     "task-attention-v2.json",
     "task-checks-v4.json",
-    "provider-detect-v5.json",
+    PROVIDER_DETECT_FILE,
     "store-writer-v1.json",
     "doctor-v3.json",
     "project-registered-v1.json",
@@ -131,16 +139,16 @@ const SCHEMAS: [&str; 275] = [
     "project-policy-v2.json",
     "project-workspaces-v1.json",
     "task-report-v4.json",
-    "provider-models-v5.json",
+    PROVIDER_MODELS_FILE,
     "code-task-policy-v1.json",
     "remote-check-evidence-v1.json",
     "measurement-v1.json",
     "measurement-comparison-v1.json",
     "task-input-bindings-v1.json",
     "task-source-origin-v3.json",
-    "provider-status-v7.json",
+    PROVIDER_STATUS_FILE,
     "provider-disables-v1.json",
-    "provider-setup-v3.json",
+    PROVIDER_SETUP_FILE,
     "build-cache-v2.json",
     "worker-notes-v1.json",
     "head-delta-v1.json",
@@ -157,7 +165,7 @@ const SCHEMAS: [&str; 275] = [
     "optimization-adoption-task-evidence-v1.json",
     "optimization-evaluation-v1.json",
     "experimental-slot-v2.json",
-    "task-inspection-v23.json",
+    TASK_INSPECTION_FILE,
     "experiment-execution-plan-v3.json",
     "task-runtime-evidence-v1.json",
     "optimization-sources-v1.json",
@@ -175,9 +183,9 @@ const SCHEMAS: [&str; 275] = [
     "harness-materialization-v1.json",
     "task-context-v1.json",
     "task-builtin-context-v1.json",
-    "task-provider-context-v3.json",
+    TASK_PROVIDER_CONTEXT_FILE,
     "document-context-v1.json",
-    "task-plan-inspection-v7.json",
+    TASK_PLAN_INSPECTION_FILE,
     "task-file-v1.json",
     "task-catalog-v2.json",
     "task-list-entry-v5.json",
@@ -206,7 +214,7 @@ const SCHEMAS: [&str; 275] = [
     "task-planner-settings-v1.json",
     "task-operator-signature-v1.json",
     "pipeline-proposal-v1.json",
-    "task-provider-admission-v5.json",
+    TASK_PROVIDER_ADMISSION_FILE,
     "task-review-subject-v3.json",
     "task-review-assignment-v1.json",
     "task-review-round-v1.json",
@@ -233,7 +241,13 @@ const SCHEMAS: [&str; 275] = [
     "task-retry-feedback-v1.json",
     "worker-reply-reask-v1.json",
     "artifact-envelope-v1.json",
-    "task-contracts-v5.json",
+    TASK_PRIMITIVES_FILE,
+    TASK_REVISION_CONTRACTS_FILE,
+    TASK_PIPELINE_CONTRACTS_FILE,
+    TASK_PROVIDER_CONTRACTS_FILE,
+    TASK_PLAN_CONTRACTS_FILE,
+    TASK_RESULT_CONTRACTS_FILE,
+    TASK_REVIEW_CONTRACTS_FILE,
     "task-transition-v7.json",
     "task-collected-v1.json",
     "task-gate-cleanup-v1.json",
@@ -249,7 +263,7 @@ const SCHEMAS: [&str; 275] = [
     "task-revision-v1.json",
     "task-result-v1.json",
     "task-phase-v1.json",
-    "execution-plan-v5.json",
+    EXECUTION_PLAN_FILE,
     "plan-decision-v1.json",
     "review-history-v1.json",
     "review-decisions-v1.json",
@@ -748,8 +762,8 @@ fn provider_admission_contract_requires_exact_model_capability() {
     use af_contracts::task::provider::TaskProviderAdmission;
     let id = format!("sha256:{}", "b".repeat(64));
     let value = json!({"plan_id":id,"invocation_policy_id":id,"outcome":"passed","bindings":["root.slots.reviewer"],
-        "execution":{"kind":"model","provider":"personal","provider_kind":"claude","principal_id":id,"model":"claude-fixture-1","effort":"high"}});
-    assert_valid("task-provider-admission-v5.json", &value);
+        "execution":{"kind":"model","provider":"personal","provider_kind":"claude","authority":{"kind":"principal_present","principal_id":id},"model":"claude-fixture-1","effort":"high"}});
+    assert_valid(TASK_PROVIDER_ADMISSION_FILE, &value);
     serde_json::from_value::<TaskProviderAdmission>(value.clone())
         .unwrap()
         .validate()
@@ -762,7 +776,7 @@ fn provider_admission_contract_requires_exact_model_capability() {
         let mut changed = value.clone();
         changed[field] = replacement;
         assert_invalid(
-            "task-provider-admission-v5.json",
+            TASK_PROVIDER_ADMISSION_FILE,
             &changed,
             "invalid capability proof",
         );
@@ -795,7 +809,6 @@ fn validator(name: &str) -> &'static jsonschema::Validator {
                     .into_iter()
                     .chain([
                         "finding-report-v1.json",
-                        "task-contracts-v5.json",
                         "task-review-accounting-v1.json",
                         "task-operator-signature-v1.json",
                         "task-kind-v3.json",
@@ -1267,30 +1280,30 @@ fn current_contract_owners_and_retained_observation_schemas_are_explicit() {
         .map(Result::unwrap)
         .map(|entry| entry.file_name().into_string().unwrap())
         .collect();
-    for (family, version) in [
-        ("pipeline-definition", 6),
-        ("compiled-task", 6),
-        ("task-kind", 3),
-        ("document-draft", 3),
-        ("task-review-subject", 3),
-        ("telemetry-overhead", 3),
-        ("telemetry-invocation-cost", 3),
+    for expected in [
+        "pipeline-definition-v6.json",
+        COMPILED_TASK_FILE,
+        "task-kind-v3.json",
+        "document-draft-v3.json",
+        "task-review-subject-v3.json",
+        "telemetry-overhead-v3.json",
+        "telemetry-invocation-cost-v3.json",
     ] {
-        let expected = format!("{family}-v{version}.json");
+        let (family, _) = expected.rsplit_once("-v").unwrap();
         let actual: Vec<_> = inventory
             .iter()
             .filter(|name| name.starts_with(&format!("{family}-v")))
             .collect();
         assert_eq!(
             actual,
-            [&expected],
+            [expected],
             "{family}: only the current shape is published"
         );
         if family.starts_with("telemetry-") {
             let reader =
                 std::fs::read_to_string(root.join(format!("scripts/{family}.py"))).unwrap();
             let document: Value = serde_json::from_slice(
-                &std::fs::read(root.join("schemas").join(&expected)).unwrap(),
+                &std::fs::read(root.join("schemas").join(expected)).unwrap(),
             )
             .unwrap();
             let id = document["properties"]["schema"]["const"].as_str().unwrap();
@@ -1308,15 +1321,21 @@ fn current_contract_owners_and_retained_observation_schemas_are_explicit() {
             );
         } else {
             assert!(
-                SCHEMAS.contains(&expected.as_str()),
+                SCHEMAS.contains(&expected),
                 "{expected}: current Rust parity registry owns it"
             );
         }
     }
-    let compiled: Value =
-        serde_json::from_slice(&std::fs::read(root.join("schemas/compiled-task-v6.json")).unwrap())
-            .unwrap();
-    assert_eq!(compiled["title"], "CompiledTask@4 (af.compiled-task/6)");
+    let compiled: Value = serde_json::from_slice(
+        &std::fs::read(root.join("schemas").join(COMPILED_TASK_FILE)).unwrap(),
+    )
+    .unwrap();
+    use af_contracts::schema_versions::{COMPILED_TASK_SCHEMA_V7, COMPILED_TASK_V5};
+    let artifact_title = COMPILED_TASK_V5.strip_prefix("af/").unwrap();
+    assert_eq!(
+        compiled["title"],
+        format!("{artifact_title} ({COMPILED_TASK_SCHEMA_V7})")
+    );
     let mut versions = std::collections::BTreeMap::<&str, Vec<u32>>::new();
     for name in &inventory {
         if let Some((family, version)) = name
@@ -1331,12 +1350,14 @@ fn current_contract_owners_and_retained_observation_schemas_are_explicit() {
     for versions in versions.values_mut() {
         versions.sort();
     }
+    let (_, current_provider_models) = PROVIDER_MODELS.rsplit_once('@').unwrap();
+    let current_provider_models = current_provider_models.parse::<u32>().unwrap();
     assert_eq!(
         versions,
         std::collections::BTreeMap::from([
             ("performance-executor-request", vec![1, 2, 3]),
             ("performance-executor-result", vec![2, 3]),
-            ("provider-models", vec![2, 4, 5]),
+            ("provider-models", vec![2, 4, current_provider_models]),
         ]),
         "additional coexisting schema versions need a concrete current owner and proof"
     );
@@ -2226,12 +2247,20 @@ fn finding_set_roundtrips_as_an_exact_reducer_projection() {
 
 #[path = "schema_parity/attempt_wall.rs"]
 mod attempt_wall;
+#[path = "schema_parity/provider_detect.rs"]
+mod provider_detect;
+#[path = "schema_parity/provider_models.rs"]
+mod provider_models;
+#[path = "schema_parity/provider_onboarding.rs"]
+mod provider_onboarding;
 #[path = "schema_parity/remote_check.rs"]
 mod remote_check;
 #[path = "schema_parity/task_agent_loop.rs"]
 mod task_agent_loop;
 #[path = "schema_parity/task_check_receipt.rs"]
 mod task_check_receipt;
+#[path = "schema_parity/task_contexts.rs"]
+mod task_contexts;
 #[path = "schema_parity/task_contracts.rs"]
 mod task_contracts;
 #[path = "schema_parity/task_owned.rs"]

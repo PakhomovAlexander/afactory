@@ -60,7 +60,8 @@ pub(super) fn doctor(args: crate::cli::DoctorArgs) -> Result<i32, String> {
     let (repo, state) = crate::project::resolve_inspect(&args.inspect)?;
     let (_, state) = state_path(&repo, state.as_deref())?;
     require_store(&state)?;
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let mut store = EventStore::open(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     let id = &args.task_id;
     let projection = store
@@ -81,11 +82,11 @@ pub(super) fn doctor(args: crate::cli::DoctorArgs) -> Result<i32, String> {
     )
     .map_err(|e| e.to_string())?;
     let mut compiler = planning::restore(&cas, &projection, &authority)?;
-    let plan: ExecutionPlan = artifact(&cas, &args.confirm_plan, EXECUTION_PLAN_V5)?;
+    let plan: ExecutionPlan = artifact(&cas, &args.confirm_plan, EXECUTION_PLAN_V6)?;
     if plan.preparation.is_some() {
         return Err("Provider doctor requires an executable native Task plan".into());
     }
-    let graph: CompiledTask = artifact(&cas, &plan.compiled_graph_id, COMPILED_TASK_V4)?;
+    let graph: CompiledTask = artifact(&cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
     compiler = restore_experimental_slots(compiler, &graph)?;
     let root = &graph
         .calls

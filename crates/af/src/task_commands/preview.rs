@@ -2,7 +2,7 @@
 use super::*;
 use af_contracts::task::input_bindings::TaskInputBindingV1;
 use af_contracts::task::pipeline::TaskOperatorV1;
-use af_contracts::task::plan::WorkerExecutionV3;
+use af_contracts::task::plan::WorkerExecutionV4;
 use af_graph::task::{CompiledNode, CompiledOperator};
 use std::fmt::Write;
 
@@ -98,21 +98,21 @@ fn worker(node: &CompiledNode) -> Option<&str> {
         _ => None,
     }
 }
-fn execution_label(execution: &WorkerExecutionV3) -> String {
+fn execution_label(execution: &WorkerExecutionV4) -> String {
     match execution {
-        WorkerExecutionV3::Command {} => "command Worker".into(),
-        WorkerExecutionV3::Model {
+        WorkerExecutionV4::Command {} => "command Worker".into(),
+        WorkerExecutionV4::Model {
             model,
             effort,
             provider,
-            principal_id,
+            authority,
             ..
         } => format!(
             "{}/{} via {}{}",
             text(model),
             text(effort),
             text(provider),
-            if principal_id.is_none() {
+            if authority.principal_id().is_none() {
                 " (account identity unavailable; auth context only)"
             } else {
                 ""
@@ -254,7 +254,7 @@ pub(super) fn slots_value(
                     "attempt_wall_ms": slot_wall(cas, plan, graph, &slot),
                 });
                 match plan.bindings.get(&slot).map(|b| &b.execution) {
-                    Some(WorkerExecutionV3::Model {
+                    Some(WorkerExecutionV4::Model {
                         provider,
                         model,
                         effort,
@@ -265,7 +265,7 @@ pub(super) fn slots_value(
                         row["model"] = json!(model);
                         row["effort"] = json!(effort);
                     }
-                    Some(WorkerExecutionV3::Command {}) => row["execution"] = json!("command"),
+                    Some(WorkerExecutionV4::Command {}) => row["execution"] = json!("command"),
                     None => row["execution"] = json!(null),
                 }
                 row
@@ -841,8 +841,8 @@ pub(super) fn current_marked(
         .plan_id
         .as_deref()
         .ok_or("Task has no captured plan")?;
-    let plan: ExecutionPlan = artifact(cas, id, EXECUTION_PLAN_V5)?;
-    let graph: CompiledTask = artifact(cas, &plan.compiled_graph_id, COMPILED_TASK_V4)?;
+    let plan: ExecutionPlan = artifact(cas, id, EXECUTION_PLAN_V6)?;
+    let graph: CompiledTask = artifact(cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
     let status = if matches!(state.phase, TaskPhaseV1::Finished { .. }) {
         "finished"
     } else if state.phase
@@ -900,12 +900,13 @@ mod tests {
     }
     #[test]
     fn model_display_uses_the_effective_model_effort_and_account() {
-        let execution = WorkerExecutionV3::Model {
+        let execution = WorkerExecutionV4::Model {
             provider: "claude-personal".into(),
             provider_kind: "claude".into(),
-            principal_id: Some("private-account-identity".into()),
+            authority: af_contracts::task::plan::ModelAuthorityV1::principal(Some(
+                "private-account-identity".into(),
+            )),
             model: "claude-opus-5".into(),
-            pi: None,
             effort: "xhigh".into(),
         };
         assert_eq!(
@@ -914,7 +915,7 @@ mod tests {
         );
         assert!(!execution_label(&execution).contains("private-account-identity"));
         assert_eq!(
-            execution_label(&WorkerExecutionV3::Command {}),
+            execution_label(&WorkerExecutionV4::Command {}),
             "command Worker"
         );
     }
