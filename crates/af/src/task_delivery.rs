@@ -1013,8 +1013,13 @@ pub(super) fn report(
     let repository = std::fs::canonicalize(&options.repo)
         .map_err(|error| format!("opening repository {}: {error}", options.repo.display()))?;
     let state = resolve_task_state(&options.state, &repository)?;
-    let report = super::task_commands::task_report::read(&state, task_ids)
-        .map_err(|error| super::store_release::explain(&state, error))?;
+    let (report, unresolved) = if pr_body.is_some() && !options.json {
+        super::task_commands::task_report::read_pr(&state, task_ids)
+            .map(|(report, counts)| (report, Some(counts)))
+    } else {
+        super::task_commands::task_report::read(&state, task_ids).map(|report| (report, None))
+    }
+    .map_err(|error| super::store_release::explain(&state, error))?;
     for line in super::task_commands::task_report::adr_collisions(&repository, &state, task_ids) {
         if line.starts_with("warning:") {
             eprintln!("af task report: {line}");
@@ -1027,8 +1032,7 @@ pub(super) fn report(
             "{}",
             serde_json::to_string(&report).map_err(|error| error.to_string())?
         );
-    } else if let Some(body) = pr_body {
-        let unresolved = super::task_commands::task_report::unresolved(&state, &report)?;
+    } else if let (Some(body), Some(unresolved)) = (pr_body, unresolved) {
         let block = super::task_commands::task_report::markdown_pr_body(&report, unresolved);
         print!(
             "{}",
