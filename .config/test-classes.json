@@ -49,6 +49,7 @@
     "af-provider-api": "functional",
     "af-runner": "functional",
     "af-runner-antigravity": "functional",
+    "af-runner-kimi-cli": "functional",
     "af-runner-claude": "functional",
     "af-runner-codex": "functional",
     "af-runner-pi": "functional",
@@ -120,6 +121,7 @@
   "ignored": {
     "af::it provider_live_smoke::plan_confirmed_paid_smoke": "live-provider",
     "af::it provider_live_smoke::token_free_preflight": "live-provider",
+    "af-runner-kimi-cli tests::token_free_native_smoke": "live-provider",
     "af-process sample::tests::a_failed_exit_observation_in_a_namespace_keeps_the_deadline": "namespace-child",
     "af-process sample::tests::a_failed_namespace_enumeration_is_never_clean": "namespace-child",
     "af-process sample::tests::a_namespace_init_kills_and_verifies_a_new_session_escape": "namespace-child",

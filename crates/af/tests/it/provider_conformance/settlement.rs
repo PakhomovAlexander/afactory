@@ -77,6 +77,15 @@ exit {exit}
                         .unwrap()
                         .with_auth(auth, None, None),
                 ),
+                "kimi" => {
+                    super::write_kimi_profile(&auth);
+                    let selector = super::kimi_selector(&auth, model);
+                    Box::new(af_runner_kimi_cli::KimiWorker::new(
+                        program.to_str().unwrap().into(),
+                        auth,
+                        selector,
+                    ))
+                }
                 kind => panic!("missing CLI settlement fixture for {kind}"),
             };
             let invoke = || {
@@ -100,7 +109,9 @@ exit {exit}
                 result
             };
             let off = invoke();
-            let dropped = with_dropped_frames(dir, invoke);
+            // Kimi supplies no Telemetry stream projection. The other CLI fixtures must
+            // actually drop frames for this comparison to cover the bounded observer.
+            let dropped = with_tiny_observer(dir, provider.id != "kimi", invoke);
             assert_eq!(
                 off.message.is_err(),
                 rejected,
@@ -197,11 +208,25 @@ fn frames(kind: &str, rejected: bool) -> (&'static str, Vec<Value>, i32, Option<
                 Some(5),
             )
         }
+        "kimi" => {
+            let model = super::KIMI_MODEL;
+            let answered = if rejected { "different-model" } else { model };
+            (
+                model,
+                vec![
+                    json!({"role":"meta","type":"system.version","version":"2.7.2","model":answered}),
+                    json!({"role":"assistant","content":"OK"}),
+                    json!({"role":"usage","input_tokens":3,"output_tokens":2}),
+                ],
+                0,
+                None,
+            )
+        }
         _ => panic!("missing frames for {kind}"),
     }
 }
 
-fn with_dropped_frames<T>(dir: &Path, invoke: impl FnOnce() -> T) -> T {
+fn with_tiny_observer<T>(dir: &Path, expect_drops: bool, invoke: impl FnOnce() -> T) -> T {
     let mut options = WriterOptions::new(dir.join("telemetry"), Level::Spans);
     options.observer_queue_bytes = 1;
     let writer = Writer::new(options).unwrap();
@@ -223,12 +248,13 @@ fn with_dropped_frames<T>(dir: &Path, invoke: impl FnOnce() -> T) -> T {
     writer.flush();
     let recorded = fs::read_to_string(writer.path().unwrap()).unwrap();
     writer.finish(SealExit::Ok).unwrap();
-    assert!(
-        recorded.lines().any(|line| {
-            matches!(Record::parse_line(line.as_bytes()).unwrap(), Record::SpanEnd(end)
-            if end.attributes["dropped_chunks"].as_u64().is_some_and(|drops| drops > 0))
-        }),
-        "fixture never dropped an observer frame"
+    let dropped = recorded.lines().any(|line| {
+        matches!(Record::parse_line(line.as_bytes()).unwrap(), Record::SpanEnd(end)
+        if end.attributes.get("dropped_chunks").and_then(Value::as_u64).is_some_and(|drops| drops > 0))
+    });
+    assert_eq!(
+        dropped, expect_drops,
+        "unexpected observer frame drop state"
     );
     outcome
 }

@@ -187,7 +187,7 @@ impl Smoke {
             "claude" => &["projects"],
             "codex" => &["sessions", "archived_sessions"],
             "antigravity" => &["conversations", "brain"],
-            "pi" => &["sessions"],
+            "pi" | "kimi" => &["sessions"],
             kind => panic!("missing transcript policy for {kind}"),
         };
         let mut files = BTreeSet::new();

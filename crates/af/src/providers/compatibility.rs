@@ -249,7 +249,7 @@ pub(super) fn check_invocation(
     let timeout = probe_timeout(match spec.kind.protocol() {
         NativeProtocol::Pi => PROBE_TIMEOUT,
         NativeProtocol::Claude => CLAUDE_STRUCTURAL_TIMEOUT,
-        NativeProtocol::Codex | NativeProtocol::Antigravity => PROBE_TIMEOUT,
+        NativeProtocol::Codex | NativeProtocol::Antigravity | NativeProtocol::Kimi => PROBE_TIMEOUT,
     });
     let path = program.display().to_string();
     let run = run_bounded(
@@ -301,7 +301,7 @@ pub(super) fn check_invocation(
             let missing = invocation.missing_flags(&page);
             if missing.is_empty() {
                 return match spec.kind.protocol() {
-                    NativeProtocol::Pi | NativeProtocol::Claude => Ok(()),
+                    NativeProtocol::Pi | NativeProtocol::Claude | NativeProtocol::Kimi => Ok(()),
                     NativeProtocol::Codex => {
                         check_app_server(program, spec, probe_path, cancelled, attempt_deadline)
                     }

@@ -273,8 +273,18 @@ impl TaskProviderIdentity {
             .as_ref()
             .and_then(|p| p.to_str())
             .ok_or("Provider auth directory is not absolute UTF-8")?;
+        if matches!(self.spec.kind.protocol(), NativeProtocol::Kimi) {
+            super::kimi::profile(&self.spec)?.check_model(model)?;
+            return Ok(Box::new(af_runner_kimi_cli::KimiWorker::new(
+                program.into(),
+                PathBuf::from(auth),
+                model.into(),
+            )));
+        }
         let flags = match self.spec.kind.protocol() {
-            NativeProtocol::Pi => unreachable!("Pi uses the SDK host"),
+            NativeProtocol::Pi | NativeProtocol::Kimi => {
+                unreachable!("native adapter already selected")
+            }
             NativeProtocol::Claude | NativeProtocol::Antigravity => vec![
                 "--model".into(),
                 model.into(),
@@ -296,7 +306,9 @@ impl TaskProviderIdentity {
             flags.into_iter().map(af_contracts::Arg::literal).collect(),
         );
         Ok(match self.spec.kind.protocol() {
-            NativeProtocol::Pi => unreachable!("Pi uses the SDK host"),
+            NativeProtocol::Pi | NativeProtocol::Kimi => {
+                unreachable!("native adapter already selected")
+            }
             NativeProtocol::Claude => Box::new(
                 af_runner_claude::task::ClaudeTaskAdapter::new(&command)?
                     .for_provider(self.spec.id.clone())
@@ -556,7 +568,9 @@ impl Recheck {
                     probe_timeout(match kind.protocol() {
                         NativeProtocol::Pi => PROBE_TIMEOUT,
                         NativeProtocol::Claude => CLAUDE_STRUCTURAL_TIMEOUT,
-                        NativeProtocol::Codex | NativeProtocol::Antigravity => PROBE_TIMEOUT,
+                        NativeProtocol::Codex
+                        | NativeProtocol::Antigravity
+                        | NativeProtocol::Kimi => PROBE_TIMEOUT,
                     })
                 });
                 let each = if silences.contains(&ProbeSilenceV1::TimedOut) {
@@ -779,6 +793,14 @@ fn observe_identity(
                 org: None,
             })
         }
+        // A Kimi registration can have several methods and has no account identity. The
+        // model selector carries the exact method. The adapter checks it on admission and
+        // again against the private launch config on every invocation.
+        NativeProtocol::Kimi => Ok(Observation {
+            principal: None,
+            auth_method: String::new(),
+            org: None,
+        }),
         NativeProtocol::Antigravity => {
             let mut observed = AppServerProbe::default();
             let session = super::antigravity::probe_acp_session(

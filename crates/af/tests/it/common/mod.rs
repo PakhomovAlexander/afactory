@@ -900,6 +900,7 @@ pub fn open_existing_task_cas(
         af_runner_codex::PROVIDER.authority,
         af_runner_antigravity::PROVIDER.authority,
         af_runner_pi::PROVIDER.authority,
+        af_runner_kimi_cli::PROVIDER.authority,
     ])
     .unwrap();
     Ok(af_store::Cas::open_existing(path)?.with_provider_catalog(&catalog))

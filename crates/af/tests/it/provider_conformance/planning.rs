@@ -1,7 +1,12 @@
 //! The reviewed typed Worker fixture shared by hermetic planning and the live smoke.
 
-use super::{ID, Machine, PROVIDERS, document, fixture_fs, write_registry};
-use af_contracts::schema_versions::TASK_INSPECTION_FILE;
+use super::{
+    ID, KIMI_API_CONFIG, KIMI_API_MODEL, KIMI_MODEL, Machine, PROVIDERS, document, fixture_fs,
+    kimi_selector, write_kimi_profile, write_registry,
+};
+use af_contracts::schema_versions::{
+    PROVIDER_SETUP_FILE, PROVIDER_STATUS_FILE, TASK_INSPECTION_FILE,
+};
 use af_contracts::task::plan::{
     EffectiveWorkerBindingV4, IndependencePolicyV1, WorkerExecutionV4,
     validate_independent_bindings,
@@ -174,40 +179,24 @@ fn compiled_providers_plan_typed_outputs_and_refuse_malformed_contracts() {
             std::env::split_paths(&path).chain([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]),
         )
         .unwrap();
+        let kimi_model;
         let model = match kind {
             "claude" => "claude-fable-5-1",
             "codex" => "gpt-6.2-sol",
             "antigravity" => "gemini-4-neon-high",
             "pi" => "o3",
+            "kimi" => {
+                kimi_model = kimi_selector(&machine.auth, KIMI_MODEL);
+                &kimi_model
+            }
             _ => panic!("missing planning fixture for {kind}"),
-        };
-        let plan = |repo: &Path| {
-            machine
-                .process(&path)
-                .current_dir(repo)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("AF_STORAGE__MIN_FREE_BYTES", "0B")
-                .args([
-                    "task",
-                    "plan",
-                    "--file",
-                    "task.json",
-                    "--input-json",
-                    "note=note.json",
-                    "--state",
-                ])
-                .arg(repo.with_extension("store"))
-                .arg("--json")
-                .output()
-                .unwrap()
         };
         let mut fixture = Fixture {
             id: ID,
             kind,
             model,
-            effort: "high",
-            distinct_principals: kind != "antigravity",
+            effort: if kind == "kimi" { "default" } else { "high" },
+            distinct_principals: !matches!(kind, "antigravity" | "kimi"),
             projection: Projection::Strict,
         };
         for projection in [
@@ -217,7 +206,7 @@ fn compiled_providers_plan_typed_outputs_and_refuse_malformed_contracts() {
         ] {
             fixture.projection = projection;
             let repo = fixture.commit(machine.root.path());
-            let output = plan(&repo);
+            let output = plan_task(&machine, &path, &repo);
             if matches!(projection, Projection::Malformed) {
                 assert!(!output.status.success(), "{kind}: {output:?}");
                 let diagnostic = String::from_utf8_lossy(&output.stderr);
@@ -243,13 +232,22 @@ fn compiled_providers_plan_typed_outputs_and_refuse_malformed_contracts() {
                 if fixture.distinct_principals {
                     assert_aliases_are_not_distinct(binding);
                 }
+                if kind == "kimi" && matches!(projection, Projection::KernelOnly) {
+                    assert_eq!(
+                        execution["authority"],
+                        json!({
+                            "kind": "principal_unavailable", "principal_id": null,
+                        })
+                    );
+                    run_kimi_task(&machine, &path, &repo, planned["plan_id"].as_str().unwrap());
+                }
             }
         }
-        if kind == "antigravity" {
+        if matches!(kind, "antigravity" | "kimi") {
             fixture.projection = Projection::Strict;
             fixture.distinct_principals = true;
             let root = machine.root.path().join("require-principal");
-            let output = plan(&fixture.commit(&root));
+            let output = plan_task(&machine, &path, &fixture.commit(&root));
             assert!(!output.status.success(), "{output:?}");
             assert!(
                 String::from_utf8_lossy(&output.stderr).contains("distinct_principals"),
@@ -262,6 +260,206 @@ fn compiled_providers_plan_typed_outputs_and_refuse_malformed_contracts() {
             assert!(crate::fake_models::turns(&machine.auth).is_empty());
         }
     }
+}
+
+fn task_command(
+    machine: &Machine,
+    path: &std::ffi::OsStr,
+    repo: &Path,
+    args: &[&str],
+) -> std::process::Output {
+    machine
+        .process(path)
+        .current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("AF_STORAGE__MIN_FREE_BYTES", "0B")
+        .arg("task")
+        .args(args)
+        .arg("--state")
+        .arg(repo.with_extension("store"))
+        .arg("--json")
+        .output()
+        .unwrap()
+}
+
+fn plan_task(machine: &Machine, path: &std::ffi::OsStr, repo: &Path) -> std::process::Output {
+    task_command(
+        machine,
+        path,
+        repo,
+        &[
+            "plan",
+            "--file",
+            "task.json",
+            "--input-json",
+            "note=note.json",
+        ],
+    )
+}
+
+#[test]
+fn kimi_binds_the_selected_credential_and_refuses_a_changed_route() {
+    let machine = Machine::new();
+    machine.install_cli(&af_runner_kimi_cli::PROVIDER);
+    let config_path = machine.auth.join("config.toml");
+    fixture_fs::write(&config_path, KIMI_API_CONFIG).unwrap();
+    let setup = machine.command(&[
+        "setup",
+        ID,
+        "--kind",
+        "kimi",
+        "--auth-dir",
+        machine.auth.to_str().unwrap(),
+        "--json",
+    ]);
+    let setup = document(&setup, 0, PROVIDER_SETUP_FILE);
+    assert!(!setup.to_string().contains("fixture-api-secret"));
+    let status = || {
+        document(
+            &machine.command(&["status", "--json"]),
+            0,
+            PROVIDER_STATUS_FILE,
+        )["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == ID)
+            .unwrap()
+            .clone()
+    };
+    let api_status = status();
+    assert_eq!(api_status["credential"], "api_key", "{api_status}");
+    assert!(!api_status.to_string().contains("fixture-api-secret"));
+
+    write_kimi_profile(&machine.auth);
+    let mixed = fs::read_to_string(&config_path).unwrap() + KIMI_API_CONFIG;
+    fixture_fs::write(&config_path, &mixed).unwrap();
+    assert_eq!(status()["credential"], "other");
+    let model = kimi_selector(&machine.auth, KIMI_API_MODEL);
+    let oauth_model = kimi_selector(&machine.auth, KIMI_MODEL);
+    assert!(model.starts_with("af-kimi-model-api_key-"));
+    assert!(oauth_model.starts_with("af-kimi-model-oauth-"));
+    let fixture = Fixture {
+        id: ID,
+        kind: "kimi",
+        model: &model,
+        effort: "default",
+        distinct_principals: false,
+        projection: Projection::KernelOnly,
+    };
+    let path = std::env::join_paths([
+        machine.bin.as_path(),
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+    ])
+    .unwrap();
+    let repo = fixture.commit(machine.root.path());
+    let planned = document(&plan_task(&machine, &path, &repo), 0, TASK_INSPECTION_FILE);
+    let plan = planned["plan_id"].as_str().unwrap();
+    assert_eq!(
+        planned["plan"]["bindings"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()["execution"]["model"],
+        model
+    );
+    assert!(!planned.to_string().contains("fixture-api-secret"));
+
+    let prompts = machine.bin.join("kimi-prompts");
+    fixture_fs::write(
+        &config_path,
+        mixed.replace("native-key-model", "changed-model"),
+    )
+    .unwrap();
+    let run = task_command(
+        &machine,
+        &path,
+        &repo,
+        &["run", TASK, "--confirm-plan", plan],
+    );
+    assert!(!run.status.success(), "{run:?}");
+    assert!(!prompts.exists());
+
+    // An OAuth sibling cannot substitute for the planned API credential.
+    fixture_fs::write(
+        &config_path,
+        mixed.replace(
+            "api_key = \"fixture-api-secret\"",
+            "oauth = { storage = \"file\", key = \"oauth/kimi-code\" }",
+        ),
+    )
+    .unwrap();
+    let run = task_command(
+        &machine,
+        &path,
+        &repo,
+        &["run", TASK, "--confirm-plan", plan],
+    );
+    assert!(!run.status.success(), "{run:?}");
+    assert!(!prompts.exists());
+
+    fixture_fs::write(
+        &config_path,
+        mixed.replace("fixture-api-secret", "rotated-fixture-api-secret"),
+    )
+    .unwrap();
+    run_kimi_task(&machine, &path, &repo, plan);
+    assert_eq!(
+        fs::read_to_string(&prompts).unwrap(),
+        format!("{KIMI_API_MODEL}\n{KIMI_API_MODEL}\n")
+    );
+
+    // The API-key route remains ready when the selected OAuth route loses its token file.
+    fs::remove_file(machine.auth.join("credentials/kimi-code.json")).unwrap();
+    assert_eq!(status()["credential"], "api_key");
+    let oauth_repo = Fixture {
+        model: &oauth_model,
+        ..fixture
+    }
+    .commit(&machine.root.path().join("oauth-task"));
+    let refused = plan_task(&machine, &path, &oauth_repo);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("no local oauth credential evidence"),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read_to_string(prompts).unwrap().lines().count(), 2);
+}
+
+fn run_kimi_task(machine: &Machine, path: &std::ffi::OsStr, repo: &Path, plan: &str) {
+    let task = |args: &[&str]| task_command(machine, path, repo, args);
+    let run = task(&["run", TASK, "--confirm-plan", plan]);
+    let settled = document(&run, 0, TASK_INSPECTION_FILE);
+    assert_eq!(settled["result"]["acceptance"], "satisfied", "{settled}");
+    assert_eq!(settled["unknown_usage_attempts"], 2, "{settled}");
+    assert!(!machine.auth.join("sessions").exists());
+
+    let destination = repo.with_extension("output.json");
+    let output = task(&[
+        "output",
+        TASK,
+        "--port",
+        "capitalized",
+        "--format",
+        "json",
+        "--output",
+        destination.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let artifact: Value = serde_json::from_slice(&fs::read(destination).unwrap()).unwrap();
+    assert_eq!(artifact["payload"]["text"], "A REUSABLE CUSTOM TASK");
+
+    let replay = document(&task(&["run", TASK]), 0, TASK_INSPECTION_FILE);
+    assert_eq!(replay["result"], settled["result"]);
+
+    let store = repo.with_extension("store");
+    let cas = crate::common::open_existing_task_cas(store.join("cas")).unwrap();
+    let events = af_store::EventStore::open_read_only(store.join("events.sqlite")).unwrap();
+    let projection = events.task_projection(&cas, TASK).unwrap().unwrap();
+    assert_eq!(projection.plan_id.as_deref(), Some(plan));
 }
 
 fn assert_aliases_are_not_distinct(binding: &Value) {

@@ -87,7 +87,7 @@ pub(super) fn probe_login(probe: &LoginProbe<'_>) -> Result<LoginAnswer, Authent
         &mut observed,
     )
     .map(|session| LoginAnswer::Session {
-        authenticated: session.authenticated,
+        auth_type: session.authenticated.then_some("OAuth"),
         subscription: session.tier.unwrap_or_else(|| "Google AI".to_string()),
     })
     .map_err(|error| {

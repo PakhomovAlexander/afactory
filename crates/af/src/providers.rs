@@ -5,13 +5,13 @@
 //! Attempts (see `task`). Before any of them asks a CLI about a login, the token-free capability
 //! check (`compatibility`, ADR-0146) reads the help page of the (sub)command af invokes and
 //! refuses a CLI that does not declare every option its adapter passes. Authentication status is
-//! then obtained from the two fixed adapter CLIs with bounded output and wall time, and is the
+//! then obtained through the registered driver's token-free probe, and is the
 //! only thing `af provider status` probes beyond that check by default. Subscription and quota
 //! windows are opt-in behind `--usage`: Codex exposes them through the official local app-server
 //! protocol, started bare on its default stdio transport, while Claude has no headless usage-status
 //! command, so its fixed local `/usage` screen is opened in a bounded pseudo-terminal and only the
-//! weekly percentages are parsed. The probe neither reads credentials nor starts a billable
-//! model session. Accepted response shapes are pinned by fixtures. `af provider models` reads
+//! weekly percentages are parsed. Kimi inspects local credential configuration in a staged profile.
+//! These probes start no billable model session. Accepted response shapes are pinned by fixtures. `af provider models` reads
 //! each Provider's model catalog the same token-free way, from the harness's own protocol
 //! (`models`, ADR-0148).
 //!
@@ -65,6 +65,7 @@ pub(crate) fn open_existing_task_cas(
 #[cfg(test)]
 mod fixture_fs;
 mod installation;
+mod kimi;
 mod login_probe;
 pub mod models;
 mod pi;
@@ -534,6 +535,7 @@ pub(crate) fn telemetry_registry() -> (Result<Vec<NamedValue>, String>, Vec<Name
                     NativeProtocol::Claude => "<grant:CLAUDE_CONFIG_DIR>",
                     NativeProtocol::Codex => "<grant:CODEX_HOME>",
                     NativeProtocol::Antigravity => "<grant:ANTIGRAVITY_DIR>",
+                    NativeProtocol::Kimi => "<grant:KIMI_CODE_HOME>",
                 };
                 (
                     spec.id.clone(),
@@ -837,11 +839,11 @@ fn credential_name(kind: &str, auth_type: &str) -> &'static str {
     let method = auth_type.split('/').next().unwrap_or_default().trim();
     match (kind, method) {
         (_, "-" | "") => "none",
-        ("claude", "api_key") | ("codex", "API key") => "api_key",
+        ("claude" | "kimi", "api_key") | ("codex", "API key") => "api_key",
         ("claude", "claude.ai" | "oauth")
         | ("codex", "ChatGPT")
         | ("pi", "OAuth")
-        | ("antigravity", "OAuth" | "oauth") => "subscription",
+        | ("antigravity" | "kimi", "OAuth" | "oauth") => "subscription",
         _ => "other",
     }
 }
@@ -4247,13 +4249,13 @@ fn probe_checked(
             detail,
         } => (output, status, auth_type, detail),
         LoginAnswer::Session {
-            authenticated,
+            auth_type,
             subscription,
         } => {
-            let (status, auth_type, subscription, detail) = if authenticated {
+            let (status, auth_type, subscription, detail) = if let Some(auth_type) = auth_type {
                 (
                     "authenticated".to_string(),
-                    "OAuth".to_string(),
+                    auth_type.to_string(),
                     subscription,
                     String::new(),
                 )
@@ -4295,7 +4297,7 @@ fn probe_checked(
     }
     let mut subscription = match spec.kind.protocol() {
         NativeProtocol::Pi => "unsupported".into(),
-        NativeProtocol::Antigravity => "-".to_string(),
+        NativeProtocol::Antigravity | NativeProtocol::Kimi => "-".to_string(),
         NativeProtocol::Claude => claude_subscription(&output.stdout),
         NativeProtocol::Codex if auth_type == "API key" => "API billing".to_string(),
         NativeProtocol::Codex if auth_type == "ChatGPT" => "ChatGPT (plan unavailable)".to_string(),

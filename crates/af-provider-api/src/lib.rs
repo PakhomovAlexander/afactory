@@ -31,6 +31,7 @@ pub enum TransportKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelValidationPolicy {
     VersionedCliId,
+    ExactCliCatalog,
     ExactSdkCatalog,
 }
 

@@ -35,6 +35,7 @@ pub(super) fn create(
                 af_process::SpawnAdmission {
                     deadline,
                     cancellation,
+                    check: None,
                 },
                 deadline + CLEANUP_TIMEOUT,
                 ExitPolicy::KillDescendants,

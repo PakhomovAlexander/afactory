@@ -2,7 +2,7 @@
 //! this table. A Provider kind can reuse an existing native protocol.
 
 use super::login_probe::LoginProbeFn;
-use super::{ProviderSpec, antigravity, claude, codex, models};
+use super::{ProviderSpec, antigravity, claude, codex, kimi, models};
 use af_runner::provider::{
     AmbientCli, CliTransport, Discovery, ProviderCatalogView, ProviderDescriptor, ProviderDriver,
     TransportSpec,
@@ -19,6 +19,7 @@ pub(crate) enum ProviderKind {
     Claude,
     Codex,
     Antigravity,
+    Kimi,
     #[cfg(test)]
     Fixture,
 }
@@ -29,6 +30,7 @@ pub(super) enum NativeProtocol {
     Claude,
     Codex,
     Antigravity,
+    Kimi,
 }
 
 type CliCatalogProbe =
@@ -87,6 +89,13 @@ static ALL_PROVIDERS: &[&NativeDriver] = &[
         login_probe: Some(antigravity::probe_login),
         protocol: NativeProtocol::Antigravity,
         cli_catalog_probe: Some(models::antigravity_catalog),
+    },
+    &NativeDriver {
+        kind: ProviderKind::Kimi,
+        descriptor: &af_runner_kimi_cli::PROVIDER,
+        login_probe: Some(kimi::probe_login),
+        protocol: NativeProtocol::Kimi,
+        cli_catalog_probe: Some(kimi::catalog),
     },
     #[cfg(test)]
     &fixture::DRIVER,
