@@ -722,6 +722,7 @@ exit 64
 "#,
     );
     let config = root.path().join("config");
+    let state = root.path().join(".local/state");
     let (code, output) = in_terminal(
         OsStr::new("/bin/sh"),
         &[
@@ -737,6 +738,7 @@ exit 64
         &[
             ("HOME", root.path().as_os_str()),
             ("XDG_CONFIG_HOME", config.as_os_str()),
+            ("XDG_STATE_HOME", state.as_os_str()),
             ("AF_SELF_OFFLINE", OsStr::new("1")),
             (
                 crate::common::PROBE_TIMEOUT_SETTING,
@@ -749,10 +751,9 @@ exit 64
         std::fs::metadata(&auth).unwrap().permissions().mode() & 0o777,
         0o700
     );
-    // The auth-context lock lives in af's state, below the home's `.local/state`, never in the
-    // auth directory (ADR-0206).
+    // Setup keeps the auth-context lock under XDG_STATE_HOME (ADR-0206).
     assert!(!auth.join(".af-codex-setup.lock").exists());
-    let locks = root.path().join(".local/state/af/locks");
+    let locks = state.join("af/locks");
     assert_eq!(
         std::fs::metadata(&locks).unwrap().permissions().mode() & 0o777,
         0o700
