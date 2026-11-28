@@ -292,15 +292,63 @@ pub(crate) fn register_producer_root(
 fn register_root(account: &OwnedFd, directory: &OwnedFd, root: &Path) -> io::Result<()> {
     let key = root_key(root);
     match nix::unistd::symlinkat(root, directory, key.as_str()) {
-        Ok(()) => {}
-        Err(nix::errno::Errno::EEXIST)
-            if nix::fcntl::readlinkat(directory, key.as_str())? == root.as_os_str() => {}
+        Ok(()) if !cfg!(target_os = "macos") => {}
+        Ok(()) | Err(nix::errno::Errno::EEXIST) => {
+            if read_registration(account, directory, key.as_str())? != root.as_os_str() {
+                return Err(nix::errno::Errno::EEXIST.into());
+            }
+        }
         Err(error) => return Err(error.into()),
     }
     // Persist both registry entries before any stage can reach disk.
     nix::unistd::fsync(directory)?;
     nix::unistd::fsync(account)?;
     Ok(())
+}
+
+fn read_registration<P: nix::NixPath + ?Sized>(
+    _account: &OwnedFd,
+    directory: &OwnedFd,
+    name: &P,
+) -> io::Result<std::ffi::OsString> {
+    let target = nix::fcntl::readlinkat(directory, name);
+    #[cfg(target_os = "macos")]
+    if target == Err(nix::errno::Errno::EACCES) {
+        use nix::fcntl::AtFlags;
+        use nix::sys::stat::{FchmodatFlags, Mode, SFlag, fchmodat, fstat, fstatat};
+
+        // Darwin applies umask to symlink permissions and requires read access for readlink.
+        // Repair only an owned link inside the private registry and an owner-controlled home.
+        let home = fstat(_account)?;
+        let before = fstatat(directory, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+        let uid = nix::unistd::geteuid().as_raw();
+        if home.st_uid != uid
+            || home.st_mode & 0o022 != 0
+            || before.st_uid != uid
+            || SFlag::from_bits_truncate(before.st_mode) != SFlag::S_IFLNK
+        {
+            return Err(nix::errno::Errno::EACCES.into());
+        }
+        let mode = Mode::from_bits_truncate(before.st_mode);
+        // Another reader may already have repaired this inode. AF never replaces a link.
+        if !mode.contains(Mode::S_IRUSR) {
+            fchmodat(
+                directory,
+                name,
+                mode | Mode::S_IRUSR,
+                FchmodatFlags::NoFollowSymlink,
+            )?;
+        }
+        let target = nix::fcntl::readlinkat(directory, name)?;
+        let after = fstatat(directory, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+        if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino) {
+            return Err(io::Error::other(
+                "storage root registration changed during repair",
+            ));
+        }
+        return Ok(target);
+    }
+    target.map_err(Into::into)
 }
 
 pub(crate) fn registered_roots(current: &Path) -> io::Result<BTreeSet<PathBuf>> {
@@ -328,7 +376,7 @@ fn read_roots(registry: &str, suffix: Option<&str>) -> io::Result<BTreeSet<PathB
         if matches!(name.to_bytes(), b"." | b"..") {
             continue;
         }
-        let root = PathBuf::from(nix::fcntl::readlinkat(&directory, name)?);
+        let root = PathBuf::from(read_registration(&account, &directory, name)?);
         if !root.is_absolute()
             || root == Path::new("/")
             || suffix.is_some_and(|suffix| !root.ends_with(suffix))

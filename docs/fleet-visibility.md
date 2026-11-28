@@ -111,6 +111,9 @@ used by cache writers, so switching `XDG_STATE_HOME` cannot hide those records f
 Producer registries live under the OS account home regardless of `HOME` and XDG overrides.
 Writers create them owner-only and restore owner access removed by a restrictive umask
 on the existing directory, preserving its inode and the shared lock identity.
+On macOS, registration and inventory also restore owner read access to unreadable
+registration symlinks in place. They validate the target against the registration key
+before using it and leave the target itself untouched.
 A cache write declines persistence while a Task or another AF storage producer holds the
 account's shared producer lock. When a cache writer already holds the exclusive lock,
 a producer waits through the staging and publication interval. Admission checks retained

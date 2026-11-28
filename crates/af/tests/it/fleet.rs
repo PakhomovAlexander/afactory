@@ -1310,6 +1310,64 @@ esac
     assert!(serde_json::from_value::<af_contracts::fleet::BriefingV3>(old_briefing).is_err());
 
     let can_stage = cache_can_stage(&machine.path("state"));
+    #[cfg(target_os = "macos")]
+    if can_stage {
+        let cache_root = machine.path("state/af/fleet-cache").canonicalize().unwrap();
+        let key = af_telemetry::trace::sha256_digest(cache_root.as_os_str().as_encoded_bytes())
+            .replace(':', "-");
+        let registry = machine.path("home/.af-fleet-cache-roots.v1");
+        let directory = fs::File::open(&registry).unwrap();
+        let registration = registry.join(&key);
+        let target = fs::metadata(&cache_root).unwrap();
+        let original = fs::symlink_metadata(&registration).unwrap();
+        let hide_registration = || {
+            nix::sys::stat::fchmodat(
+                &directory,
+                key.as_str(),
+                nix::sys::stat::Mode::empty(),
+                nix::sys::stat::FchmodatFlags::NoFollowSymlink,
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read_link(&registration).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        };
+        let measured = machine.json(&["storage", "--json"])["total_bytes"]
+            .as_u64()
+            .unwrap();
+        assert!(measured > 0);
+        hide_registration();
+        let sibling = as_json(
+            machine
+                .af(&["storage", "--json"])
+                .env("XDG_STATE_HOME", machine.path("alternate"))
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(sibling["total_bytes"], measured);
+        assert_eq!(fs::read_link(&registration).unwrap(), cache_root);
+
+        hide_registration();
+        let live = as_json(
+            machine
+                .af(&["infra", "status", "--context", "lab", "--json"])
+                .env("AF_STORAGE__MAX_BYTES", "1B")
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(live["inventory"]["data"], fresh["inventory"]["data"]);
+        assert_eq!(fs::read_link(&registration).unwrap(), cache_root);
+        let after = fs::metadata(&cache_root).unwrap();
+        assert_eq!(
+            (after.dev(), after.ino(), after.mode()),
+            (target.dev(), target.ino(), target.mode())
+        );
+        assert_eq!(
+            fs::symlink_metadata(&registration).unwrap().ino(),
+            original.ino()
+        );
+    }
     if !can_stage {
         assert!(
             std::env::var_os("AF_TEST_FLEET_REQUIRE_FIRST_USE").is_none(),

@@ -782,7 +782,8 @@ fn registered_producer_roots(inventory: &mut Inventory, registry: &str) -> BTree
     })
 }
 
-/// Take stock of every entry: the default roots and the registered Stores. Reads only.
+/// Take stock of the default roots and registered Stores. Registry reads can restore owner
+/// access to Darwin symlinks created under a restrictive umask.
 pub(crate) fn inventory(roots: &Roots, detail: Detail<'_>) -> Inventory {
     let mut inventory = Inventory::default();
     let admission = matches!(detail, Detail::Admission { .. });

@@ -12,20 +12,29 @@ use std::process::{Command, Output};
 const PRODUCER_REGISTRIES: [&str; 2] = [".af-fleet-cache-roots.v1", ".af-storage-state-homes.v1"];
 
 fn producer_command(root: &Path, client: usize, mask: &str) -> Command {
+    let mut command = standalone_command(root, client, mask);
+    command.args(["telemetry", "status", "--json"]);
+    command
+}
+
+fn standalone_command(root: &Path, client: usize, mask: &str) -> Command {
     let home = root.join(format!("home-{client}"));
-    crate::common::provider_fixture_fs::create_dir(&home).unwrap();
+    crate::common::provider_fixture_fs::create_dir_all(&home).unwrap();
     let mut command = Command::new("/bin/sh");
     command
         .args(["-c", "umask \"$1\"; shift; exec \"$@\"", "sh", mask])
         .arg(crate::common::af_binary())
-        .args(["telemetry", "status", "--json"])
         .current_dir(root)
         .envs(crate::common::private_home_env())
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_STATE_HOME", root.join(format!("state-{client}")))
         .env("AF_TEST_WAKE_ACCOUNT_HOME", root.join("account"))
-        .env("AF_SELF_OFFLINE", "1");
+        .env("AF_SELF_OFFLINE", "1")
+        .env("PATH", "/usr/bin:/bin")
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("AF_PROVIDERS_FILE");
     command
 }
 
@@ -74,6 +83,109 @@ fn assert_registered_states(account: &Path, root: &Path, clients: usize) {
             .map(|client| root.join(format!("state-{client}")))
             .collect::<Vec<_>>()
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn catalog_and_provider_retry_after_restrictive_umask() {
+    let fixture = crate::common::provider_fixture_fs::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let account = root.join("account");
+    crate::common::provider_fixture_fs::create_dir(&account).unwrap();
+    let catalog = |mask| {
+        standalone_command(&root, 0, mask)
+            .args([
+                "catalog",
+                "init",
+                "--profile",
+                "software",
+                "--destination",
+                "demo",
+            ])
+            .output()
+            .unwrap()
+    };
+    let first = catalog("0777");
+    if !first.status.success() {
+        assert!(err(&first).contains("Permission denied"), "{}", err(&first));
+        let retry = catalog("0077");
+        assert!(retry.status.success(), "{}", err(&retry));
+        // The scaffold itself may leave its mode-000 staging directory behind.
+        for entry in fs::read_dir(&root).unwrap() {
+            let entry = entry.unwrap();
+            if entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b".af-catalog-")
+            {
+                fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+    }
+    assert!(root.join("demo/catalog.toml").is_file());
+    assert_registered_states(&account, &root, 1);
+
+    let registration = fs::read_dir(account.join(PRODUCER_REGISTRIES[1]))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let dir = fs::File::open(registration.parent().unwrap()).unwrap();
+    let name = registration.file_name().unwrap();
+    let expected = root.join("state-0");
+    crate::common::provider_fixture_fs::create_dir_all(&expected).unwrap();
+    let wrong = root.join("wrong");
+    crate::common::provider_fixture_fs::create_dir(&wrong).unwrap();
+    let provider = || {
+        standalone_command(&root, 0, "0077")
+            .args(["provider", "status", "--json"])
+            .output()
+            .unwrap()
+    };
+    fs::remove_file(&registration).unwrap();
+    fs::write(&registration, "sentinel").unwrap();
+    let spoof = fs::symlink_metadata(&registration).unwrap();
+    let refused = provider();
+    assert!(!refused.status.success());
+    assert!(err(&refused).contains("Cannot register the storage state home"));
+    let after = fs::symlink_metadata(&registration).unwrap();
+    assert_eq!((after.ino(), after.mode()), (spoof.ino(), spoof.mode()));
+    assert_eq!(fs::read_to_string(&registration).unwrap(), "sentinel");
+    for (target, accepted) in [(&wrong, false), (&expected, true)] {
+        fs::remove_file(&registration).unwrap();
+        symlink(target, &registration).unwrap();
+        nix::sys::stat::fchmodat(
+            &dir,
+            name,
+            nix::sys::stat::Mode::empty(),
+            nix::sys::stat::FchmodatFlags::NoFollowSymlink,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_link(&registration).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let link = fs::symlink_metadata(&registration).unwrap();
+        let before = fs::symlink_metadata(target).unwrap();
+        let output = provider();
+        assert_eq!(output.status.success(), accepted, "{}", err(&output));
+        if !accepted {
+            assert!(err(&output).contains("Cannot register the storage state home"));
+        }
+        let after = fs::symlink_metadata(target).unwrap();
+        assert_eq!(
+            (after.dev(), after.ino(), after.mode()),
+            (before.dev(), before.ino(), before.mode())
+        );
+        let registration_after = fs::symlink_metadata(&registration).unwrap();
+        assert_eq!(
+            (registration_after.dev(), registration_after.ino()),
+            (link.dev(), link.ino())
+        );
+    }
+    assert_registered_states(&account, &root, 1);
+    assert!(provider().status.success());
 }
 
 #[test]
