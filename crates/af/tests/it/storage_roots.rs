@@ -4,8 +4,166 @@
 //! uninstall --purge` removes within the resolved root. A registered Store a test left half
 //! made is a note of `af storage --verbose`, never a warning after every run.
 
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+const PRODUCER_REGISTRIES: [&str; 2] = [".af-fleet-cache-roots.v1", ".af-storage-state-homes.v1"];
+
+fn producer_command(root: &Path, client: usize, mask: &str) -> Command {
+    let home = root.join(format!("home-{client}"));
+    crate::common::provider_fixture_fs::create_dir(&home).unwrap();
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "umask \"$1\"; shift; exec \"$@\"", "sh", mask])
+        .arg(crate::common::af_binary())
+        .args(["telemetry", "status", "--json"])
+        .current_dir(root)
+        .envs(crate::common::private_home_env())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_STATE_HOME", root.join(format!("state-{client}")))
+        .env("AF_TEST_WAKE_ACCOUNT_HOME", root.join("account"))
+        .env("AF_SELF_OFFLINE", "1");
+    command
+}
+
+fn assert_producer_succeeded(output: Output) {
+    assert!(output.status.success(), "{}", err(&output));
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["schema"], "af/telemetry-status@1");
+}
+
+#[test]
+fn standalone_producer_registers_state_under_a_restrictive_umask() {
+    let fixture = crate::common::provider_fixture_fs::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let account = root.join("account");
+    crate::common::provider_fixture_fs::create_dir(&account).unwrap();
+
+    assert_producer_succeeded(producer_command(&root, 0, "0777").output().unwrap());
+    let identities = PRODUCER_REGISTRIES.map(|name| {
+        let metadata = fs::symlink_metadata(account.join(name)).unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.mode() & 0o7777, 0o700);
+        assert_eq!(metadata.uid(), nix::unistd::geteuid().as_raw());
+        (metadata.dev(), metadata.ino())
+    });
+    assert_producer_succeeded(producer_command(&root, 1, "0077").output().unwrap());
+    for (name, identity) in PRODUCER_REGISTRIES.into_iter().zip(identities) {
+        let metadata = fs::symlink_metadata(account.join(name)).unwrap();
+        assert_eq!((metadata.dev(), metadata.ino()), identity);
+        for client in 0..=1 {
+            assert!(!root.join(format!("home-{client}")).join(name).exists());
+            assert!(!root.join(format!("state-{client}")).join(name).exists());
+        }
+    }
+    assert_registered_states(&account, &root, 2);
+}
+
+fn assert_registered_states(account: &Path, root: &Path, clients: usize) {
+    let mut targets: Vec<_> = fs::read_dir(account.join(PRODUCER_REGISTRIES[1]))
+        .unwrap()
+        .map(|entry| fs::read_link(entry.unwrap().path()).unwrap())
+        .collect();
+    targets.sort();
+    assert_eq!(
+        targets,
+        (0..clients)
+            .map(|client| root.join(format!("state-{client}")))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn concurrent_producers_share_fresh_and_recovered_registry_inodes() {
+    const CLIENTS: usize = 4;
+    for recover in [false, true] {
+        let fixture = crate::common::provider_fixture_fs::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let account = root.join("account");
+        crate::common::provider_fixture_fs::create_dir(&account).unwrap();
+        let before = recover.then(|| {
+            PRODUCER_REGISTRIES.map(|name| {
+                let path = account.join(name);
+                fs::create_dir(&path).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+                fs::metadata(path).unwrap().ino()
+            })
+        });
+
+        let commands: Vec<_> = (0..CLIENTS)
+            .map(|client| producer_command(&root, client, "0777"))
+            .collect();
+        let start = std::sync::Barrier::new(commands.len());
+        std::thread::scope(|scope| {
+            for mut command in commands {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    assert_producer_succeeded(command.output().unwrap());
+                });
+            }
+        });
+        for (index, name) in PRODUCER_REGISTRIES.into_iter().enumerate() {
+            let metadata = fs::symlink_metadata(account.join(name)).unwrap();
+            assert!(metadata.is_dir());
+            assert_eq!(metadata.mode() & 0o7777, 0o700);
+            if let Some(before) = before {
+                assert_eq!(metadata.ino(), before[index]);
+            }
+        }
+        assert_registered_states(&account, &root, CLIENTS);
+    }
+}
+
+#[test]
+fn producers_refuse_symlink_regular_file_and_public_registry_directories() {
+    for name in PRODUCER_REGISTRIES {
+        for kind in ["symlink", "file", "public directory"] {
+            let fixture = crate::common::provider_fixture_fs::tempdir().unwrap();
+            let root = fixture.path().canonicalize().unwrap();
+            let account = root.join("account");
+            crate::common::provider_fixture_fs::create_dir(&account).unwrap();
+            let path = account.join(name);
+            let target = root.join("target");
+            match kind {
+                "symlink" => {
+                    fs::create_dir(&target).unwrap();
+                    fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+                    symlink(&target, &path).unwrap();
+                }
+                "file" => {
+                    fs::write(&path, "sentinel").unwrap();
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+                }
+                _ => {
+                    fs::create_dir(&path).unwrap();
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o075)).unwrap();
+                }
+            }
+            let before = fs::symlink_metadata(&path).unwrap();
+            let output = producer_command(&root, 0, "0777").output().unwrap();
+            assert!(!output.status.success(), "{name} accepted a {kind}");
+            let message = if name == PRODUCER_REGISTRIES[0] {
+                "Cannot coordinate storage writes"
+            } else {
+                "Cannot register the storage state home"
+            };
+            assert!(err(&output).contains(message), "{}", err(&output));
+            let after = fs::symlink_metadata(&path).unwrap();
+            assert_eq!((after.ino(), after.mode()), (before.ino(), before.mode()));
+            if kind == "symlink" {
+                assert_eq!(fs::read_link(&path).unwrap(), target);
+                assert_eq!(fs::metadata(&target).unwrap().mode() & 0o7777, 0);
+                fs::set_permissions(target, fs::Permissions::from_mode(0o700)).unwrap();
+            } else if kind == "file" {
+                assert_eq!(fs::read_to_string(path).unwrap(), "sentinel");
+            }
+        }
+    }
+}
 
 /// A home whose every directory is reached through `link`, a symbolic link to `real`.
 struct LinkedHome {

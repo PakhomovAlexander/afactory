@@ -108,6 +108,9 @@ machine's `[storage] max_bytes` budget. Admission includes the old record and th
 needed to stage and sync its replacement. The OS account keeps one registry of roots
 used by cache writers, so switching `XDG_STATE_HOME` cannot hide those records from
 `af storage` or a later cache admission. The old record remains readable during staging.
+Producer registries live under the OS account home regardless of `HOME` and XDG overrides.
+Writers create them owner-only and restore owner access removed by a restrictive umask
+on the existing directory, preserving its inode and the shared lock identity.
 A cache write declines persistence while a Task or another AF storage producer holds the
 account's shared producer lock. When a cache writer already holds the exclusive lock,
 a producer waits through the staging and publication interval. Admission checks retained
