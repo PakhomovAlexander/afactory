@@ -117,9 +117,13 @@ write or `af storage prune --apply` can reclaim them.
 
 Linux tmpfs admission rounds up to the maximum huge-page allocation unit. On ext4, the reservation
 covers the largest supported cluster and possible file mapping and attribute allocations.
+On macOS APFS, admission rounds the new record up to the volume's allocation block size.
+The writer fills a fresh sparse file within its declared length, syncs it, and checks its
+allocated file bytes before publishing. AF inventory counts regular-file allocation. Shared
+APFS metadata and snapshots use volume space outside that inventory.
 The conservative reservation can decline a refresh even when its final file would fit.
 A live observation still prints when persistence is declined. Volumes without a qualified
-bound, including APFS, keep serving usable existing observations and decline new writes.
+bound keep serving usable existing observations and decline new writes.
 An authenticated management command can return exit 75 to carry forward
 a stale observation from the exact binding for up to 24 hours. A failed connection, refused
 credential, host-key mismatch or invalid response cannot disclose a cached observation. Only

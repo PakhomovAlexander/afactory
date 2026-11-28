@@ -1225,14 +1225,29 @@ fn storage_pool_inventory_survives_only_current_cache_format() {
     );
     // The real pinned OpenSSH fixture below covers authentication. Here, exit 75 makes
     // the outage deterministic and independent of the host's sshd setup.
+    machine.write(
+        "pool-response",
+        &json!({
+            "static": ["static-builder"],
+            "dynamic": ["dynamic-worker"],
+            "release": "explicit",
+            "available": [
+                {"node": "alpha", "cpu_ids": [], "ram_gib": 1, "ssd_gib": 1},
+                {"node": "beta", "cpu_ids": [], "ram_gib": 2, "ssd_gib": 2},
+                {"node": "gamma", "cpu_ids": [], "ram_gib": 3, "ssd_gib": 3}
+            ]
+        }),
+    );
     executable(
         &machine.path("bin/ssh"),
         r#"#!/bin/sh
 for operation do :; done
 case "$operation" in
   'control-api http://localhost/pools')
+    [ ! -e auth-denied ] || { echo 'Permission denied (publickey).' >&2; exit 255; }
+    [ ! -e transport-lost ] || { echo 'Connection reset by peer' >&2; exit 255; }
     [ ! -e temporary ] || exit 75
-    echo '{"static":["static-builder"],"dynamic":["dynamic-worker"],"release":"explicit","available":[]}' ;;
+    exec /bin/cat pool-response ;;
   'control-api http://localhost/dynamic/allocations') echo '[]' ;;
   *) exit 77 ;;
 esac
@@ -1265,13 +1280,16 @@ esac
     };
     let briefing_schema = schemas::validator("fleet-briefing-v3.json");
     let cache_schema = schemas::validator("fleet-cache-v2.json");
+    let cache = "state/af/fleet-cache/lab/pools.json";
+    assert!(!machine.path(cache).exists());
     let fresh = status();
     schemas::valid(&briefing_schema, &fresh);
     let typed = serde_json::from_value::<af_contracts::fleet::BriefingV3>(fresh.clone()).unwrap();
     let inventory = typed.inventory.unwrap();
     assert!(!inventory.timed_out);
-    assert!(inventory.data.unwrap().pools.is_none());
-    assert!(render().contains("Storage pool inventory unknown"));
+    let data = inventory.data.unwrap();
+    assert!(data.pools.is_none());
+    assert_eq!(data.hosts.len(), 3);
     let mut missing = fresh.clone();
     missing["inventory"]["data"]
         .as_object_mut()
@@ -1291,7 +1309,6 @@ esac
     assert!(!briefing_schema.is_valid(&old_briefing));
     assert!(serde_json::from_value::<af_contracts::fleet::BriefingV3>(old_briefing).is_err());
 
-    let cache = "state/af/fleet-cache/lab/pools.json";
     let can_stage = cache_can_stage(&machine.path("state"));
     if !can_stage {
         assert!(
@@ -1304,11 +1321,30 @@ esac
     let record: Value = serde_json::from_slice(&fs::read(machine.path(cache)).unwrap()).unwrap();
     schemas::valid(&cache_schema, &record);
     assert_eq!(record["data"], fresh["inventory"]["data"]);
+    if can_stage {
+        assert_eq!(
+            record["observed_unix_ms"],
+            fresh["inventory"]["observation"]["observed_unix_ms"]
+        );
+    }
     fs::write(machine.path("temporary"), "").unwrap();
     let stale = status();
     assert_eq!(stale["inventory"]["observation"]["freshness"], "stale");
     assert_eq!(stale["inventory"]["data"], record["data"]);
     assert!(stale["inventory"]["observation"]["age_ms"].is_u64());
+    assert_eq!(
+        stale["inventory"]["observation"]["observed_unix_ms"],
+        record["observed_unix_ms"]
+    );
+    assert!(render().contains("Storage pool inventory unknown"));
+    for (fault, expected) in [("auth-denied", "denied"), ("transport-lost", "unavailable")] {
+        fs::write(machine.path(fault), "").unwrap();
+        let withheld = status();
+        schemas::valid(&briefing_schema, &withheld);
+        assert_eq!(withheld["inventory"]["observation"]["freshness"], expected);
+        assert!(withheld["inventory"]["data"].is_null());
+        fs::remove_file(machine.path(fault)).unwrap();
+    }
 
     // Only the current-format synthetic observation has explicitly observed an empty list.
     let mut empty = record;
@@ -1469,7 +1505,11 @@ fn cache_can_stage(volume: &Path) -> bool {
             || (fs == TMPFS_MAGIC
                 && Path::new("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size").exists())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        nix::sys::statfs::statfs(volume).is_ok_and(|fs| fs.filesystem_type_name() == "apfs")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = volume;
         false
@@ -1583,7 +1623,9 @@ esac
     );
 
     let offline = machine.path("offline");
-    let root = machine.path("state/af/fleet-cache");
+    let root = fs::canonicalize(machine.path("state"))
+        .unwrap()
+        .join("af/fleet-cache");
     let record = root.join("lab/pools.json");
     let staging = root.join(".staging");
     let marker = machine.path("staged");
@@ -1610,12 +1652,17 @@ esac
     let read = |budget| as_json(status(budget).output().unwrap());
     let without_stage = |budget| {
         let mut command = status(budget);
-        // The optional external witness stops either binary at its real fsync,
+        // The optional external witness stops either binary before publication,
         // including the published head, which has no built-in staging pause.
         if let Some(hook) = std::env::var_os("AF_TEST_FLEET_PAIRED_SYNC_HOOK") {
+            let preload = if cfg!(target_os = "macos") {
+                "DYLD_INSERT_LIBRARIES"
+            } else {
+                "LD_PRELOAD"
+            };
             command
-                .env("LD_PRELOAD", hook)
-                .env("AF_PAIRED_CACHE_ROOT", &root)
+                .env(preload, hook)
+                .env("AF_PAIRED_CACHE_ROOT", &staging)
                 .env("AF_PAIRED_SYNC_MARKER", &marker);
         } else {
             command.env("AF_TEST_FLEET_CACHE_PAUSE", &marker);
@@ -1737,7 +1784,7 @@ esac
     while !allocation_marker.exists() {
         assert!(
             Instant::now() < deadline && first.0.as_mut().unwrap().try_wait().unwrap().is_none(),
-            "first writer never preallocated"
+            "first writer never reached the allocated stage"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -1749,7 +1796,7 @@ esac
     assert_eq!(native_total(), baseline + cache_bytes);
     assert_eq!(alternate_total(), baseline + cache_bytes);
     eprintln!(
-        "first preallocation: budget={first_budget} native={} staged={cache_bytes}",
+        "first stage: budget={first_budget} native={} staged={cache_bytes}",
         baseline + cache_bytes
     );
     let mut killed = first.0.take().unwrap();
@@ -1825,6 +1872,9 @@ esac
         assert_eq!(bytes(&record), old_bytes);
         assert_eq!(native_total(), peak);
         assert_eq!(fs::read(&record).unwrap(), old);
+        eprintln!(
+            "refresh stage: budget={admission_budget} native={peak} published={old_bytes} staged={cache_bytes} kill={kill}"
+        );
 
         fs::write(&offline, []).unwrap();
         check(&read(peak), "stale", "old-node");

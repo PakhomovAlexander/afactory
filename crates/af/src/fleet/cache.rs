@@ -124,17 +124,11 @@ impl Cache {
                 }
                 #[cfg(debug_assertions)]
                 pause_at("AF_TEST_FLEET_CACHE_PAUSE_BEFORE_ALLOCATE");
-                let mut staged =
+                let staged =
                     tempfile::NamedTempFile::new_in(&staging).map_err(|e| e.to_string())?;
-                // Allocate the admitted range before writing. The old record remains named
-                // throughout, and the staged file itself is inventoried if the writer dies.
-                preallocate(staged.as_file(), len).map_err(|e| e.to_string())?;
-                #[cfg(debug_assertions)]
-                pause_at("AF_TEST_FLEET_CACHE_PAUSE_ALLOCATED");
-                check_allocation(staged.as_file(), reserved).map_err(|e| e.to_string())?;
-                staged.write_all(&encoded).map_err(|e| e.to_string())?;
-                staged.as_file().sync_all().map_err(|e| e.to_string())?;
-                check_allocation(staged.as_file(), reserved).map_err(|e| e.to_string())?;
+                // The old record remains named throughout, and the staged file itself is
+                // inventoried if the writer dies.
+                write_stage(staged.as_file(), &encoded, reserved).map_err(|e| e.to_string())?;
                 #[cfg(debug_assertions)]
                 pause_at("AF_TEST_FLEET_CACHE_PAUSE");
 
@@ -383,21 +377,46 @@ fn allocation_bound(directory: &OwnedFd, len: u64) -> io::Result<u64> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn allocation_bound(directory: &OwnedFd, len: u64) -> io::Result<u64> {
+    let volume = nix::sys::statfs::fstatfs(directory)?;
+    let unit = u64::from(volume.block_size());
+    if volume.filesystem_type_name() != "apfs" || !unit.is_power_of_two() || unit < 512 {
+        return Err(io::Error::other("unknown fleet cache allocation bound"));
+    }
+    // APFS maps the fresh data stream in volume blocks. There are no file-owned mapping
+    // blocks: extent records and other filesystem metadata live in shared volume trees.
+    // This bounds the regular-file allocation AF inventories, not volume metadata.
+    Ok(len.div_ceil(unit) * unit)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn allocation_bound(_: &OwnedFd, _: u64) -> io::Result<u64> {
     Err(io::Error::other("unknown fleet cache allocation bound"))
 }
 
-#[cfg(target_os = "linux")]
-fn preallocate(file: &fs::File, len: u64) -> io::Result<()> {
-    use nix::fcntl::{FallocateFlags, fallocate};
-    fallocate(file, FallocateFlags::empty(), 0, len as i64)?;
-    Ok(())
-}
+fn write_stage(mut file: &fs::File, encoded: &[u8], reserved: u64) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::fcntl::{FallocateFlags, fallocate};
 
-#[cfg(not(target_os = "linux"))]
-fn preallocate(_: &fs::File, _: u64) -> io::Result<()> {
-    Err(io::Error::other("unknown fleet cache allocation bound"))
+        fallocate(file, FallocateFlags::empty(), 0, encoded.len() as i64)?;
+        #[cfg(debug_assertions)]
+        pause_at("AF_TEST_FLEET_CACHE_PAUSE_ALLOCATED");
+        check_allocation(file, reserved)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Give the new file a sparse logical range and fill it once from offset zero.
+        // Darwin's F_PREALLOCATE can allocate beyond the requested range.
+        file.set_len(encoded.len() as u64)?;
+        check_allocation(file, 0)?;
+    }
+    file.write_all(encoded)?;
+    #[cfg(all(debug_assertions, target_os = "macos"))]
+    pause_at("AF_TEST_FLEET_CACHE_PAUSE_ALLOCATED");
+    file.sync_all()?;
+    check_allocation(file, reserved)
 }
 
 fn check_allocation(file: &fs::File, reserved: u64) -> io::Result<()> {

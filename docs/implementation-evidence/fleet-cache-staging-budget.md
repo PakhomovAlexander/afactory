@@ -94,15 +94,71 @@ process with the same context after the authenticated endpoint begins returning 
 refusals. The old observation must return as stale with its recorded age. Repeat separately
 with an authentication failure and a lost SSH transport. Neither may disclose the record.
 
-The strict first-use test fails on an APFS volume while writes are disabled. The second
-fixture exercises live reads and preservation of an existing seeded record, which provides
-only a refusal and retention control. The candidate still declines APFS staging because
-no pre-write bound has been established. An on-disk allocation counter describes what a
-file already occupies, and the volume minimum and allocation clump attributes describe
-allocation granularity. Those are insufficient to bound what the APFS preallocator and
-copy-on-write path may consume.
-[Apple allocated file size](https://developer.apple.com/documentation/foundation/urlresourcevalues/fileallocatedsize)
-[Darwin volume attributes](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/getattrlist.2)
+For the three budget refusal controls, follow the Linux procedure with a macOS build
+of the witness and set `AF_TEST_FLEET_PAIRED_SYNC_HOOK` to its absolute path.
+The witness pauses on the stage file's allocated-byte query after `F_FULLFSYNC`.
+
+```sh
+mkdir -p target/observation-evidence
+cc -dynamiclib -Wall -Wextra -Werror crates/af/tests/fixtures/fleet-cache-sync.c \
+  -o target/observation-evidence/fleet-cache-sync.dylib
+```
+
+The APFS stage sets the logical length of a fresh sparse file before writing its data once
+within that range. Admission rounds that range up to the APFS block size reported on the
+stage directory's descriptor. The APFS file extent map uses logical data offsets and block
+multiples. Its extent records are in the shared filesystem tree. AF counts the regular file's
+allocation under its existing machine budget. Shared metadata updates and snapshot retention
+have no volume-wide bound in this calculation. Darwin's `F_PREALLOCATE` can allocate more than
+requested, so this path uses sparse sizing and ordinary writes.
+[Apple File System Reference](https://developer.apple.com/support/downloads/Apple-File-System-Reference.pdf)
+[Darwin fcntl manual](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/fcntl.2)
+
+### macOS worker receipts
+
+The arm64 macOS 27.0.1 worker used APFS with 4,096-byte allocation blocks.
+Separate empty HOME and XDG roots used default storage policy for each first-use trial.
+The same fixture ran `af infra status --context lab --json` in separate processes.
+The local SSH fixture emitted an inventory of three hosts, named alpha, beta and gamma,
+then the exit status and diagnostics for each fault.
+
+| Debug binary | Recorded allocation | Temporary refusal after restart |
+| --- | ---: | --- |
+| Published `96b815ccf4ea` | 4,096 bytes | Same inventory and timestamp, stale at 82 ms |
+| Task source `c7e99ae4d0e2` | No record | Unavailable |
+| APFS repair | 4,096 bytes | Same inventory and timestamp, stale at 82 ms |
+
+The published, Task source and repair binaries reported no inventory for either the
+authentication failure or the lost transport. The real pinned OpenSSH fixture requires
+independent execution because this worker's sandbox denied Apple's pre-authentication
+`sandbox_init`.
+
+The budget controls used the published and repair binaries with the same sync witness.
+In each published control the native inventory and the independent file-block sum agreed
+at the pause and after a forced writer exit. The repair returned fresh inventory in
+all three cases without reaching the witness, and kept the old record byte-identical
+when present.
+
+| Stimulus | Budget | Published at pause and after exit | Repair retained |
+| --- | ---: | ---: | ---: |
+| First write | 4,095 | 4,096 | 0 |
+| Equal-size refresh | 4,096 | 8,192 | 4,096 |
+| Oversized refresh | 8,192 | 24,576 | 4,096 |
+
+The positive repair fixture held the first writer before sync with 4,096 staged bytes,
+then killed it. The bytes stayed visible across state roots until a subsequent write
+reclaimed the stage. A synced refresh held 8,192 bytes with the old record still readable.
+The same total remained after a forced exit and returned to 4,096 on recovery. At the
+concurrent Task boundary, the native and file-block measurements went from 4,096 to 8,192
+while the Task waited to create its Store. After the Task retained a 12,288-byte warm
+key in another cache root, both roots reported the same budget usage.
+
+The supplied Linux mounted qualification applies to Task source `c7e99ae4d0e2`,
+tree `802502043db740ca102503e93f51359f49f0553b`. Unit
+`af-dist-mounted-access-c7e99ae4d0e2.service` exited 0 with log digest
+`534b0b4429b2de8a4c6f7f25878ef533cd350a637e9870785856d92ac2c6fc09`.
+The final candidate needs independent Linux mounted qualification and reconciliation of
+both native reviews.
 
 ## Prior Linux receipts
 
@@ -138,8 +194,7 @@ process read the old record during staging and the new record after publication.
 The unmounted e2fsprogs 1.47.2 geometry control wrote the same 1,024-byte file
 into separate 4,096-byte-block images. The ordinary ext4 inode reported eight
 512-byte blocks. The bigalloc inode reported 128, matching its 65,536-byte
-cluster. The mounted bigalloc process trial and independent macOS APFS
-qualification remain pending.
+cluster. Mounted bigalloc and macOS APFS qualifications are separate from these receipts.
 
 ## Continuation Linux receipts
 
@@ -169,6 +224,5 @@ the Task create its Store and retain 12,288 bytes in a separate XDG cache root. 
 cache homes returned equal native inventory totals. A subsequent fleet refresh at the
 reservation boundary declined persistence and kept the prior observation byte-identical.
 
-Mounted bigalloc and independent APFS trials did not execute. The sandbox has no loop
-devices or FUSE device for mounting a private bigalloc image, and its only available
-platform is Linux. The APFS first-use requirement remains open.
+The Linux sandbox for these receipts had no loop or FUSE devices for mounting a private
+bigalloc image.
