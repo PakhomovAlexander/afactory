@@ -1447,8 +1447,8 @@ for name in ('telemetry-overhead.py', 'telemetry-invocation-cost.py', 'telemetry
                 .unwrap();
         }
     }
-    // Writable measurement work belongs to Cargo's runtime volume, independently of
-    // the sealed source and of a potentially small /tmp filesystem.
+    // Keep writable measurement work with the isolated test home, outside the sealed source
+    // and any reusable Cargo target.
     let work_home = crate::common::private_home_env()
         .into_iter()
         .find(|(name, _)| *name == "HOME")

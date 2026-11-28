@@ -97,9 +97,14 @@ review corpora belong in consuming repositories, not here.
   is left for the operator. Do not clear `$TMPDIR` by hand while a review or Task runs: a live
   sandbox is a directory nobody else may touch.
 - Integration tests launch `af` through `crate::common::af()`, which gives each test process a
-  private `HOME` and XDG directories below cargo's target directory. A run ends with a sweep of
-  what af keeps on the machine (ADR-0144), so an `af` that inherits the developer's real home can
-  remove their own Stores and campaigns; never spawn the binary without that isolation.
+  private `HOME` and XDG directories in check scratch (`AF_CHECK_SCRATCH`) or the system temp
+  location (`TMPDIR` when set). Reusable Cargo targets must stay free of the registry links
+  AF creates in test homes. Check-runtime cleanup removes these homes after the gate finishes,
+  including after interruption. Standalone test homes use the existing PID-scoped check-runtime
+  naming so AF's runtime recovery can remove them after their process ends. For standalone
+  tests that run Tasks, place scratch on a volume with room for the production disk floor.
+  A run ends with a sweep of what af keeps on the machine (ADR-0144), so always isolate the
+  binary from the developer's Stores and campaigns.
 - Everything else `af` keeps between runs is held to one machine budget, `[storage] max_bytes`;
   `af storage` shows it and `af storage prune --apply` reclaims it
   ([ADR-0144](docs/adr/0144-hold-afs-disk-use-to-a-machine-budget.md)).

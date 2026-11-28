@@ -112,7 +112,7 @@ pub const TARGET: &str = env!("AF_TARGET");
 pub const NIGHTLY_COMMIT: &str = "0123456789ab";
 
 /// `af` for a test: the binary under test with `HOME` and every XDG directory in a private
-/// directory of this test process, below cargo's target directory, so no test reads or changes
+/// scratch directory of this test process, so no test reads or changes
 /// the developer's real af state. A run ends with the Storage Budget's sweep of everything af
 /// keeps on the machine (ADR-0144), so a test that reached the real `~/.local/state/af` could
 /// remove a developer's own history. The toolchain stays reachable: rustup hands every process
@@ -174,15 +174,31 @@ pub const LOAD_SAFE_PROBE_TIMEOUT_MS: &str = "120000";
 pub fn private_home_env() -> Vec<(&'static str, PathBuf)> {
     static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     let home = HOME.get_or_init(|| {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or(0);
+        let check_scratch = std::env::var_os("AF_CHECK_SCRATCH");
+        let prefix = if check_scratch.is_some() {
+            "af-test-".to_owned()
+        } else {
+            // Standalone tests lack an enclosing CheckRuntime. Use its PID-qualified
+            // scratch naming convention so existing AF runtime recovery can reap the
+            // home after this process ends, without the fixture doing a sweep.
+            format!("af-check-{}-", std::process::id())
+        };
+        let scratch = check_scratch.map_or_else(std::env::temp_dir, PathBuf::from);
+        let target_tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let targets = [
+            target_tmp.parent().map(Path::to_path_buf),
+            std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from),
+            std::env::var_os("AF_GATE_NEXTEST_TARGET").map(PathBuf::from),
+        ];
+        // Keep one home alive for the test process and all the children it starts.
+        // The outer check runtime owns removal, including after an interrupted test.
         create_test_home(
-            Path::new(env!("CARGO_TARGET_TMPDIR")),
-            &format!("{}-{nanos}", std::process::id()),
+            &scratch,
+            &prefix,
+            targets.iter().flatten().map(PathBuf::as_path),
         )
-        .unwrap()
+        .unwrap_or_else(|error| panic!("creating test home in {}: {error}", scratch.display()))
+        .keep()
     });
     vec![
         ("HOME", home.clone()),
@@ -195,59 +211,64 @@ pub fn private_home_env() -> Vec<(&'static str, PathBuf)> {
     ]
 }
 
-fn create_test_home(target_tmp: &Path, leaf: &str) -> std::io::Result<PathBuf> {
-    use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
-    use std::fs::File;
+fn create_test_home<'a>(
+    scratch: &Path,
+    prefix: &str,
+    targets: impl IntoIterator<Item = &'a Path>,
+) -> std::io::Result<tempfile::TempDir> {
+    use nix::sys::stat::{FchmodatFlags, Mode, fchmodat};
     use std::io::{Error, ErrorKind};
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    // Cargo's build directory already exists, but tmp/ may first be created by a Scenario
-    // child with umask 000. Recursive create_dir_all would then leave shared ancestors 0777,
-    // poisoning every later Provider ancestry check. Create each descendant as 0700 instead.
-    // Resolve only the existing build root (macOS /var aliases and warm target links are valid).
-    // Below it, bind directories without following links, and never chmod an existing path.
-    let mut home = target_tmp
-        .parent()
-        .ok_or_else(|| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "Cargo test temp has no build parent",
-            )
-        })?
-        .canonicalize()?;
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut directory = File::from(open(&home, flags, Mode::empty())?);
-    let effective_uid = nix::unistd::geteuid().as_raw();
-    let validate = |directory: &File, path: &Path| -> std::io::Result<()> {
-        let metadata = directory.metadata()?;
-        if metadata.uid() != effective_uid || metadata.mode() & 0o022 != 0 {
+    // Resolve the scratch root once (including Darwin's /var and /tmp aliases). Compare
+    // resolved paths so even a TMPDIR alias into a warm target cannot put registry links there.
+    let scratch = scratch.canonicalize()?;
+    for target in targets {
+        match target.canonicalize() {
+            Ok(target) if scratch.starts_with(&target) => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "test scratch {} is inside Cargo target {}",
+                        scratch.display(),
+                        target.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            // A cached test may still name the build directory of a check that ended.
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    let uid = nix::unistd::geteuid().as_raw();
+    // Some sandbox mounts remap the system UID. Use the filesystem root's owner
+    // as well as UID 0 when checking who can rename entries in the scratch path.
+    let system_uid = std::fs::metadata("/")?.uid();
+    for ancestor in scratch.ancestors() {
+        let metadata = std::fs::symlink_metadata(ancestor)?;
+        let sticky = metadata.mode() & 0o1000 != 0;
+        if !metadata.is_dir()
+            || ![uid, 0, system_uid].contains(&metadata.uid())
+            || (metadata.mode() & 0o022 != 0 && !sticky)
+        {
             return Err(Error::new(
                 ErrorKind::PermissionDenied,
-                format!(
-                    "test-home directory {} must be owned by the current user and not writable by others",
-                    path.display()
-                ),
+                format!("unsafe test scratch directory {}", ancestor.display()),
             ));
         }
-        Ok(())
-    };
-    validate(&directory, &home)?;
-    let temp_name = target_tmp.file_name().ok_or_else(|| {
-        Error::new(
-            ErrorKind::InvalidInput,
-            "Cargo test temp has no directory name",
-        )
-    })?;
-    for name in [temp_name, "af-test-homes".as_ref(), leaf.as_ref()] {
-        match mkdirat(&directory, name, Mode::RWXU) {
-            Ok(()) => {}
-            Err(rustix::io::Errno::EXIST) => {}
-            Err(error) => return Err(error.into()),
-        }
-        directory = File::from(openat(&directory, name, flags, Mode::empty())?);
-        home.push(name);
-        validate(&directory, &home)?;
     }
+
+    let parent = af_sandbox::open_anchor(&scratch)?;
+    let home = tempfile::Builder::new()
+        .prefix(prefix)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(&scratch)?;
+    // Fresh names are created atomically. Restore access removed by a restrictive
+    // umask without following a symlink or changing any pre-existing directory.
+    let name = home.path().file_name().unwrap();
+    fchmodat(&parent, name, Mode::S_IRWXU, FchmodatFlags::NoFollowSymlink)?;
     Ok(home)
 }
 
@@ -638,16 +659,18 @@ pub fn written_by_a_child(path: &Path, bytes: &[u8]) {
 pub fn private_af() -> &'static Path {
     static COPY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     COPY.get_or_init(|| {
-        let home = private_home_env()
-            .into_iter()
-            .find(|(name, _)| *name == "HOME")
-            .map(|(_, home)| home)
-            .unwrap();
-        let directory = home.with_extension("binaries");
-        std::fs::create_dir_all(&directory).unwrap();
-        let copy = directory.join("af");
-        copy_by_a_child(af_binary(), &copy);
-        copy
+        // This is only a regular executable. Keep the copy on the build volume,
+        // where the existing PID-named executable cleanup also reaps it.
+        let source = af_binary();
+        let directory = executables::directory(&executables::profile());
+        let copy = tempfile::Builder::new()
+            .prefix("af-private-")
+            .suffix(&format!(".{}", std::process::id()))
+            .tempfile_in(directory)
+            .unwrap()
+            .into_temp_path();
+        copy_by_a_child(source, &copy);
+        copy.keep().unwrap()
     })
 }
 
@@ -816,98 +839,85 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_test_home_creation_is_private_under_a_permissive_umask() {
+    fn first_test_home_creation_is_private_under_both_umasks() {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
         const CHILD: &str = "AF_TEST_HOME_CREATION_CHILD";
-        const TEST: &str =
-            "common::tests::first_test_home_creation_is_private_under_a_permissive_umask";
-        if let Some(build) = std::env::var_os(CHILD) {
-            let build = PathBuf::from(build);
-            let target_tmp = build.join("tmp");
-            assert!(
-                !target_tmp.exists(),
-                "exercise the first creation, not reuse"
-            );
-            let probe = build.join("umask-probe");
+        const TEST: &str = "common::tests::first_test_home_creation_is_private_under_both_umasks";
+        if let Some(mask) = std::env::var_os(CHILD) {
+            let mask = u32::from_str_radix(mask.to_str().unwrap(), 8).unwrap();
+            let scratch = std::env::temp_dir();
+            let probe = scratch.join("umask-probe");
             std::fs::DirBuilder::new()
                 .mode(0o777)
                 .create(&probe)
                 .unwrap();
-            assert_eq!(
-                probe.metadata().unwrap().permissions().mode() & 0o777,
-                0o777
-            );
+            assert_eq!(probe.metadata().unwrap().mode() & 0o777, 0o777 & !mask);
+            std::fs::remove_dir(probe).unwrap();
+            std::fs::write(scratch.join("sentinel"), "keep").unwrap();
 
-            let home = create_test_home(&target_tmp, "first").unwrap();
-            assert_eq!(home, home.canonicalize().unwrap());
-            for path in [&target_tmp, &target_tmp.join("af-test-homes"), &home] {
-                assert_eq!(
-                    path.metadata().unwrap().uid(),
-                    nix::unistd::geteuid().as_raw()
-                );
-                assert_eq!(
-                    path.metadata().unwrap().permissions().mode() & 0o777,
-                    0o700,
-                    "{} must be private even when this child creates it first",
-                    path.display()
-                );
-            }
-            assert_eq!(create_test_home(&target_tmp, "first").unwrap(), home);
-            create_test_home(&target_tmp, "second").unwrap();
+            let env = private_home_env();
+            assert_eq!(private_home_env(), env);
+            let home = &env[0].1;
+            assert_eq!(home.parent().unwrap(), scratch.canonicalize().unwrap());
+            let metadata = home.metadata().unwrap();
+            assert_eq!(metadata.uid(), nix::unistd::geteuid().as_raw());
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
             return;
         }
 
-        let root = tempfile::tempdir().unwrap();
-        let build = root.path().join("cargo-target");
-        std::fs::create_dir(&build).unwrap();
-        let alias = root.path().join("target-alias");
-        std::os::unix::fs::symlink(&build, &alias).unwrap();
-        // The umask belongs only to this child, never the concurrent test runner.
-        let output = Command::new("/bin/sh")
-            .args([
-                "-c",
-                "umask 000; exec \"$1\" --exact \"$2\" --nocapture --test-threads=1",
-                "test-home-regression",
-            ])
-            .arg(std::env::current_exe().unwrap())
-            .arg(TEST)
-            .env_clear()
-            .env(CHILD, &alias)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            out(&output),
-            err(&output)
-        );
-        assert!(out(&output).contains("1 passed; 0 failed"));
+        for mask in ["000", "777"] {
+            let scratch = tempfile::tempdir().unwrap();
+            let output = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "umask \"$1\"; exec \"$2\" --exact \"$3\" --nocapture --test-threads=1",
+                    "test-home-regression",
+                    mask,
+                ])
+                .arg(std::env::current_exe().unwrap())
+                .arg(TEST)
+                .env_clear()
+                .env(CHILD, mask)
+                .env("TMPDIR", scratch.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                out(&output),
+                err(&output)
+            );
+            assert!(out(&output).contains("1 passed; 0 failed"));
+            let report = af_sandbox::sweep_stale_sandboxes_in(scratch.path());
+            assert_eq!(report.removed, 1);
+            let mut entries = std::fs::read_dir(scratch.path()).unwrap();
+            assert_eq!(entries.next().unwrap().unwrap().file_name(), "sentinel");
+            assert!(entries.next().is_none());
+        }
     }
 
     #[test]
     fn test_home_setup_refuses_public_directories_without_changing_their_modes() {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
 
         for unsafe_depth in 0..4 {
             let root = tempfile::tempdir().unwrap();
-            let build = root.path().join("cargo-target");
-            let target_tmp = build.join("tmp");
-            let homes = target_tmp.join("af-test-homes");
-            let home = homes.join("first");
-            let directories = [&build, &target_tmp, &homes, &home];
+            let first = root.path().join("first");
+            let second = first.join("second");
+            let third = second.join("third");
+            let scratch = third.join("scratch");
+            let directories = [&first, &second, &third, &scratch];
             for directory in directories {
-                std::fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(directory)
-                    .unwrap();
+                provider_fixture_fs::create_dir(directory).unwrap();
             }
             std::fs::set_permissions(
                 directories[unsafe_depth],
                 std::fs::Permissions::from_mode(0o777),
             )
             .unwrap();
-            let error = create_test_home(&target_tmp, "first").unwrap_err();
+
+            let error = create_test_home(&scratch, "af-test-", []).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
             for (depth, directory) in directories.into_iter().enumerate() {
                 assert_eq!(
@@ -917,32 +927,175 @@ mod tests {
                     directory.display()
                 );
             }
+            assert_eq!(std::fs::read_dir(scratch).unwrap().count(), 0);
         }
     }
 
     #[test]
-    fn test_home_setup_refuses_symlinked_temp_homes_and_process_directories() {
-        use std::os::unix::fs::DirBuilderExt;
+    fn test_home_setup_resolves_scratch_aliases_and_refuses_aliases_into_the_target() {
+        use std::os::unix::fs::symlink;
 
-        for linked_depth in 0..3 {
-            let root = tempfile::tempdir().unwrap();
-            let build = root.path().join("cargo-target");
-            let target_tmp = build.join("tmp");
-            let homes = target_tmp.join("af-test-homes");
-            let home = homes.join("first");
-            let linked = [&target_tmp, &homes, &home][linked_depth];
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(linked.parent().unwrap())
-                .unwrap();
-            let outside = root.path().join("outside");
-            std::fs::create_dir(&outside).unwrap();
-            std::os::unix::fs::symlink(&outside, linked).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("cargo-target");
+        let target_tmp = target.join("tmp");
+        std::fs::create_dir_all(&target_tmp).unwrap();
+        let scratch = root.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let scratch_alias = root.path().join("scratch-alias");
+        symlink(&scratch, &scratch_alias).unwrap();
+        let target_alias = root.path().join("target-alias");
+        symlink(&target, &target_alias).unwrap();
+        let target_tmp_alias = root.path().join("target-tmp-alias");
+        symlink(&target_tmp, &target_tmp_alias).unwrap();
 
-            assert!(create_test_home(&target_tmp, "first").is_err());
-            assert!(linked.symlink_metadata().unwrap().file_type().is_symlink());
-            assert_eq!(std::fs::read_dir(outside).unwrap().count(), 0);
+        let home = create_test_home(&scratch_alias, "af-test-", [&target_alias as &Path]).unwrap();
+        assert_eq!(
+            home.path().parent().unwrap(),
+            scratch.canonicalize().unwrap()
+        );
+        for inside in [&target, &target_alias, &target_tmp_alias, &target_tmp] {
+            assert_eq!(
+                create_test_home(inside, "af-test-", [&target_alias as &Path])
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+        let planted = scratch.join("af-test-planted");
+        symlink(&target_tmp, &planted).unwrap();
+        home.close().unwrap();
+        assert!(planted.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_dir(target_tmp).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_home_setup_accepts_the_darwin_system_tmp_alias() {
+        let home = create_test_home(Path::new("/tmp"), "af-test-", []).unwrap();
+        assert_eq!(home.path().parent().unwrap(), Path::new("/private/tmp"));
+    }
+
+    #[test]
+    fn registry_links_stay_outside_a_reusable_target_after_exit_or_sigkill() {
+        use af_sandbox::{Ensured, TaskBuildCacheLock, lock_task_build_cache};
+        use std::os::unix::{
+            ffi::{OsStrExt, OsStringExt},
+            process::{CommandExt, ExitStatusExt},
+        };
+        use std::time::{Duration, Instant};
+
+        const TEST: &str =
+            "common::tests::registry_links_stay_outside_a_reusable_target_after_exit_or_sigkill";
+        const READY: &str = "AF_TEST_HOME_REGISTRY_READY";
+        const INTERRUPT: &str = "AF_TEST_HOME_INTERRUPT";
+        const REGISTRY: &str = ".af-storage-state-homes.v1";
+
+        if let Some(ready) = std::env::var_os(READY) {
+            let mut af = af();
+            let env = private_home_env();
+            let home = &env[0].1;
+            let ready = PathBuf::from(ready);
+            let pending = ready.with_extension("pending");
+            std::fs::write(&pending, home.as_os_str().as_bytes()).unwrap();
+            std::fs::rename(pending, ready).unwrap();
+            let command = if std::env::var_os(INTERRUPT).is_some() {
+                "tail"
+            } else {
+                "status"
+            };
+            // Replace the fixture subprocess so the parent interrupts AF itself.
+            panic!(
+                "exec AF: {}",
+                af.args(["telemetry", command, "--json"]).exec()
+            );
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let TaskBuildCacheLock::Held(target) = lock_task_build_cache(
+            &root.path().join("cache"),
+            &"a".repeat(64),
+            &"b".repeat(64),
+            "cargo_target",
+            Duration::ZERO,
+        )
+        .unwrap() else {
+            panic!("private cache lock is busy");
+        };
+        assert_eq!(target.ensure().unwrap(), Ensured::Created);
+        let target_tmp = target.path().join("tmp");
+        std::fs::create_dir(&target_tmp).unwrap();
+        let cached = target.path().join("cached");
+        std::fs::write(&cached, "build output").unwrap();
+
+        for interrupt in [false, true] {
+            let runtime = af_sandbox::check_runtime::CheckRuntime::new().unwrap();
+            let scratch = runtime.path().join("scratch");
+            let ready = root.path().join("ready");
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", TEST, "--nocapture"])
+                .current_dir(root.path())
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("CARGO_TARGET_DIR", target.path())
+                .env("TMPDIR", &target_tmp)
+                .env("AF_CHECK_SCRATCH", &scratch)
+                .env(READY, &ready);
+            if interrupt {
+                command.env(INTERRUPT, "1");
+            }
+            let mut process = crate::task_interrupt::ChildGuard(Some(command.spawn().unwrap()));
+            let child = process.0.as_mut().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !ready.is_file() {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(
+                        ready.is_file(),
+                        "fixture exited before choosing a home: {status}"
+                    );
+                }
+                assert!(Instant::now() < deadline, "fixture did not choose a home");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let home = PathBuf::from(std::ffi::OsString::from_vec(std::fs::read(&ready).unwrap()));
+            std::fs::remove_file(&ready).unwrap();
+            assert_eq!(home.parent().unwrap(), scratch.canonicalize().unwrap());
+            let registry = home.join(REGISTRY);
+            let state = home.join(".local/state");
+            if interrupt {
+                // The fresh registry is written by AF before tail begins to wait.
+                while !std::fs::read_dir(&registry)
+                    .is_ok_and(|mut entries| entries.next().is_some())
+                {
+                    assert_eq!(
+                        child.try_wait().unwrap(),
+                        None,
+                        "AF exited before registration"
+                    );
+                    assert!(
+                        Instant::now() < deadline,
+                        "AF did not register a state home"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(target.inspect(), None);
+                child.kill().unwrap();
+                assert_eq!(child.wait().unwrap().signal(), Some(nix::libc::SIGKILL));
+            } else {
+                assert!(child.wait().unwrap().success());
+            }
+            let registrations: Vec<_> = std::fs::read_dir(registry)
+                .unwrap()
+                .map(|entry| std::fs::read_link(entry.unwrap().path()).unwrap())
+                .collect();
+            assert_eq!(registrations, [state]);
+            assert_eq!(target.inspect(), None);
+            assert_eq!(target.ensure().unwrap(), Ensured::Reused);
+            assert_eq!(std::fs::read_to_string(&cached).unwrap(), "build output");
+            let runtime_path = runtime.path().to_path_buf();
+            drop(runtime);
+            assert!(!runtime_path.exists());
+            assert!(cached.is_file());
         }
     }
 
