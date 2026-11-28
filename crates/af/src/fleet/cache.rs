@@ -232,11 +232,40 @@ fn root_key(root: &Path) -> String {
 }
 
 fn ensure_registry(account: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
-    match nix::sys::stat::mkdirat(account, name, nix::sys::stat::Mode::S_IRWXU) {
+    use nix::fcntl::AtFlags;
+    use nix::sys::stat::{FchmodatFlags, Mode, SFlag, fchmodat, fstat, fstatat, mkdirat};
+
+    match mkdirat(account, name, Mode::S_IRWXU) {
         Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
         Err(error) => return Err(error.into()),
     }
-    open_registry(account, name)
+    // A restrictive umask can remove even the read bit needed to open the directory.
+    let entry = fstatat(account, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    let mode = Mode::from_bits_truncate(entry.st_mode);
+    if mode.contains(Mode::S_IRWXU) {
+        return open_registry(account, name);
+    }
+    let home = fstat(account)?;
+    let uid = nix::unistd::geteuid().as_raw();
+    if SFlag::from_bits_truncate(entry.st_mode) != SFlag::S_IFDIR
+        || entry.st_uid != uid
+        || entry.st_mode & 0o077 != 0
+        || home.st_uid != uid
+        || home.st_mode & 0o022 != 0
+    {
+        return Err(io::Error::other("fleet cache registry is not private"));
+    }
+    // The owned parent excludes other users from replacing this name during repair.
+    // Concurrent producers repair in place, keeping the inode used for flock.
+    fchmodat(account, name, Mode::S_IRWXU, FchmodatFlags::NoFollowSymlink)?;
+    let directory = open_registry(account, name)?;
+    let opened = fstat(&directory)?;
+    if (opened.st_dev, opened.st_ino) != (entry.st_dev, entry.st_ino) {
+        return Err(io::Error::other(
+            "fleet cache registry changed during repair",
+        ));
+    }
+    Ok(directory)
 }
 
 /// Separate from origin admission, since a Task can invoke a diskless origin read.

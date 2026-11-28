@@ -148,6 +148,9 @@ fn in_terminal(
         command.arg(argument);
     }
     command.env_clear();
+    for (name, value) in crate::common::private_home_env() {
+        command.env(name, value);
+    }
     // Preserve the test runner's writable scratch root in a restricted Task sandbox.
     command.env("TMPDIR", std::env::temp_dir());
     command.cwd("/");
@@ -199,6 +202,9 @@ fn in_terminal_answering(
         command.arg(argument);
     }
     command.env_clear();
+    for (name, value) in crate::common::private_home_env() {
+        command.env(name, value);
+    }
     command.env("TMPDIR", std::env::temp_dir());
     command.cwd("/");
     // The parent's TMPDIR, unless the caller names its own: the system default is forbidden in
@@ -1166,6 +1172,8 @@ fn add_creates_private_registry_state_even_with_a_wide_umask() {
             .args(["-c", &script, "sh"])
             .arg(crate::common::af_binary())
             .arg(&auth)
+            .envs(crate::common::private_home_env())
+            .env("AF_TEST_WAKE_ACCOUNT_HOME", root.path())
             .env("HOME", root.path())
             .env("XDG_CONFIG_HOME", root.path().join("config"))
             .env("AF_SELF_OFFLINE", "1")
@@ -1183,6 +1191,8 @@ fn add_creates_private_registry_state_even_with_a_wide_umask() {
             .args(["-c", &second_script, "sh"])
             .arg(crate::common::af_binary())
             .arg(&second_auth)
+            .envs(crate::common::private_home_env())
+            .env("AF_TEST_WAKE_ACCOUNT_HOME", root.path())
             .env("HOME", root.path())
             .env("XDG_CONFIG_HOME", root.path().join("config"))
             .env("AF_SELF_OFFLINE", "1")
