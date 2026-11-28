@@ -22,6 +22,12 @@ pub trait StorageHost: Send + Sync {
     /// The budget step of the sweep, run before a warm check creates a toolchain key that does
     /// not exist yet. Best effort: a failure is the host's to report, never the check's.
     fn before_new_warm_key(&self);
+
+    /// Keep storage admission stable while a check can grow the retained warm cache.
+    /// A busy admission gives the check a private cold cache.
+    fn hold_warm_writes(&self) -> Result<Option<Box<dyn Send>>, String> {
+        Ok(None)
+    }
 }
 
 static HOST: OnceLock<Arc<dyn StorageHost>> = OnceLock::new();
@@ -42,4 +48,9 @@ pub(crate) fn before_new_warm_key() {
     if let Some(host) = HOST.get() {
         host.before_new_warm_key();
     }
+}
+
+/// Hold the installed admission guard for the lifetime of the prepared warm check.
+pub(crate) fn hold_warm_writes() -> Result<Option<Box<dyn Send>>, String> {
+    HOST.get().map_or(Ok(None), |host| host.hold_warm_writes())
 }

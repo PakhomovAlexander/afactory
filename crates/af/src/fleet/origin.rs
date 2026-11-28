@@ -1,6 +1,4 @@
 use std::collections::BTreeSet;
-use std::fs;
-use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -119,23 +117,7 @@ struct ObservationRuntime<'a> {
 impl<'a> ObservationRuntime<'a> {
     fn lock(origin_state_home: &'a Path) -> Result<Self, String> {
         let policy = crate::storage::policy()?;
-        let account_home = crate::config::machine_account_home()?
-            .ok_or("Cannot determine the OS account home for observation admission")?;
-        let acquire = || -> io::Result<Flock<OwnedFd>> {
-            // Lock a stable, existing account inode. Creating a lock or runtime
-            // directory here could itself consume space below the volume floor.
-            let home = fs::canonicalize(account_home)?;
-            let relative = home.strip_prefix("/").map_err(io::Error::other)?;
-            let directory =
-                af_sandbox::open_beneath(af_sandbox::open_anchor(Path::new("/"))?, relative)?;
-            if nix::sys::stat::fstat(&directory)?.st_uid != nix::unistd::geteuid().as_raw() {
-                return Err(io::Error::other(
-                    "observation account home is not owned by the reader",
-                ));
-            }
-            Flock::lock(directory, FlockArg::LockExclusive).map_err(|(_, error)| error.into())
-        };
-        let admission = acquire().map_err(|e| format!("Cannot lock observation admission: {e}"))?;
+        let admission = crate::storage::lock_account_admission(FlockArg::LockExclusive)?;
         Ok(Self {
             policy,
             origin_state_home,
@@ -160,7 +142,7 @@ fn pause_with_snapshot() {
         return;
     };
     let marker = PathBuf::from(marker);
-    if fs::write(&marker, []).is_ok() {
+    if std::fs::write(&marker, []).is_ok() {
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
         while marker.exists() && Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));

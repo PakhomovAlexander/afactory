@@ -104,9 +104,23 @@ failures still determine the next action when present.
 
 The infrastructure cache lives under `${XDG_STATE_HOME:-$HOME/.local/state}/af/fleet-cache`.
 A successful management read can refresh its per-context observation if it fits the
-machine's `[storage] max_bytes` budget. `af storage` reports these directories as fleet
-cache entries and `af storage prune --apply` can reclaim them. A live observation still prints
-when there is no room to cache it. An authenticated management command can return exit 75 to carry forward
+machine's `[storage] max_bytes` budget. Admission includes the old record and the space
+needed to stage and sync its replacement. The OS account keeps one registry of roots
+used by cache writers, so switching `XDG_STATE_HOME` cannot hide those records from
+`af storage` or a later cache admission. The old record remains readable during staging.
+A cache write declines persistence while a Task or another AF storage producer holds the
+account's shared producer lock. When a cache writer already holds the exclusive lock,
+a producer waits through the staging and publication interval. Admission checks retained
+warm keys across registered cache roots, including when a Task has already exited.
+If a writer dies before publication, `af storage` counts the staged bytes. The next cache
+write or `af storage prune --apply` can reclaim them.
+
+Linux tmpfs admission rounds up to the maximum huge-page allocation unit. On ext4, the reservation
+covers the largest supported cluster and possible file mapping and attribute allocations.
+The conservative reservation can decline a refresh even when its final file would fit.
+A live observation still prints when persistence is declined. Volumes without a qualified
+bound, including APFS, keep serving usable existing observations and decline new writes.
+An authenticated management command can return exit 75 to carry forward
 a stale observation from the exact binding for up to 24 hours. A failed connection, refused
 credential, host-key mismatch or invalid response cannot disclose a cached observation. Only
 current [version 2 cache records](../schemas/fleet-cache-v2.json) are eligible. If the management

@@ -1614,6 +1614,7 @@ impl CodeTaskDomain {
                     observations: session.skipped(cas, DEADLINE_EXHAUSTED)?,
                     refusal: None,
                     layer: LayerFacts::unresolved(),
+                    _storage_admission: None,
                 }),
                 None => None,
             };

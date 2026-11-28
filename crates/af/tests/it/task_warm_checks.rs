@@ -299,6 +299,31 @@ fn start_with(fixture: &Fixture, extra: &[(&str, &Path)], task_id: &str, expecte
     outcome
 }
 
+#[cfg(debug_assertions)]
+pub(super) fn produce_warm_cache(
+    account: &Path,
+    cache: &Path,
+    state_home: &Path,
+    blocked: &Path,
+    store: &Path,
+) {
+    let mut fixture = fixture(code_policy(
+        BUILD,
+        60_000,
+        false,
+        Some("build_cache = [\"cargo_target\"]"),
+    ));
+    fixture.state = store.to_owned();
+    let extra = &[
+        ("AF_TEST_WAKE_ACCOUNT_HOME", account),
+        ("XDG_CACHE_HOME", cache),
+        ("XDG_STATE_HOME", state_home),
+        ("AF_TEST_STORAGE_PRODUCER_BLOCKED", blocked),
+    ];
+    let outcome = start_with(&fixture, extra, "fleet-stage-overlap", 0);
+    assert_eq!(observations(&outcome)[0]["eligible"], true);
+}
+
 fn cas(fixture: &Fixture) -> Cas {
     Cas::open_existing(fixture.state.join("cas")).unwrap()
 }

@@ -529,20 +529,29 @@ fn reader_artifact(path: &Path) -> bool {
             && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.len() == 0))
 }
 
-fn fleet_cache_inventory(roots: &Roots, inventory: &mut Inventory) {
-    let root = &roots.fleet_cache;
+fn fleet_cache_inventory(
+    roots: &Roots,
+    inventory: &mut Inventory,
+    root: &Path,
+    seen: &mut BTreeSet<af_sandbox::Identity>,
+) {
     if let Err(error) = std::fs::symlink_metadata(root) {
         if error.kind() == std::io::ErrorKind::NotFound {
             return;
         }
     }
-    let state_home = roots.telemetry.state_root.parent().expect("state home");
-    if let Err(reason) = plain_path(state_home, root) {
-        inventory.problems.push(Problem {
-            path: root.clone(),
-            reason,
-        });
-        return;
+    let directory =
+        crate::fleet::cache::open_root(root).and_then(af_sandbox::Identity::of_descriptor);
+    match directory {
+        Ok(identity) if seen.insert(identity) => {}
+        Ok(_) => return,
+        Err(error) => {
+            inventory.problems.push(Problem {
+                path: root.to_path_buf(),
+                reason: error.to_string(),
+            });
+            return;
+        }
     }
     for path in listed(inventory, root) {
         if path
@@ -760,12 +769,48 @@ pub(crate) enum Detail<'a> {
     Tasks,
 }
 
+const WARM_ROOTS: &str = ".af-warm-cache-roots.v1";
+const STATE_HOMES: &str = ".af-storage-state-homes.v1";
+
+fn registered_producer_roots(inventory: &mut Inventory, registry: &str) -> BTreeSet<PathBuf> {
+    crate::fleet::cache::registered_producer_roots(registry).unwrap_or_else(|error| {
+        inventory.problems.push(Problem {
+            path: PathBuf::from(registry),
+            reason: error.to_string(),
+        });
+        BTreeSet::new()
+    })
+}
+
 /// Take stock of every entry: the default roots and the registered Stores. Reads only.
 pub(crate) fn inventory(roots: &Roots, detail: Detail<'_>) -> Inventory {
     let mut inventory = Inventory::default();
     let admission = matches!(detail, Detail::Admission { .. });
-    warm_keys(roots, &mut inventory, admission);
-    fleet_cache_inventory(roots, &mut inventory);
+    let mut warm_roots = BTreeSet::from([roots.warm.clone()]);
+    if admission || detail == Detail::Tasks {
+        warm_roots.extend(registered_producer_roots(&mut inventory, WARM_ROOTS));
+        warm_roots = warm_roots
+            .iter()
+            .map(|root| config::canonical_root(root))
+            .collect();
+    }
+    for root in &warm_roots {
+        warm_keys(root, &mut inventory, admission);
+    }
+    let cache_roots = match crate::fleet::cache::registered_roots(&roots.fleet_cache) {
+        Ok(paths) => paths,
+        Err(error) => {
+            inventory.problems.push(Problem {
+                path: roots.fleet_cache.clone(),
+                reason: error.to_string(),
+            });
+            BTreeSet::from([roots.fleet_cache.clone()])
+        }
+    };
+    let mut seen = BTreeSet::new();
+    for root in &cache_roots {
+        fleet_cache_inventory(roots, &mut inventory, root, &mut seen);
+    }
     for path in listed(&mut inventory, &roots.workspaces) {
         if path
             .file_name()
@@ -802,14 +847,19 @@ pub(crate) fn inventory(roots: &Roots, detail: Detail<'_>) -> Inventory {
     if let Detail::Admission { origin_state_home } = detail {
         let state = &roots.telemetry.state_root;
         projects.extend(listed(&mut inventory, &state.join("project")));
-        let origin_state = config::canonical_root(origin_state_home).join("af");
-        if origin_state != *state {
-            // A forced reader can be given a separate Project state home by its operator.
-            projects.extend(listed(&mut inventory, &origin_state.join("project")));
-            tasks.extend(listed(&mut inventory, &origin_state.join("task/local")));
+        let mut homes = registered_producer_roots(&mut inventory, STATE_HOMES);
+        homes.insert(config::canonical_root(origin_state_home));
+        for other in homes.into_iter().map(|home| home.join("af")) {
+            if other == *state {
+                continue;
+            }
+            projects.extend(listed(&mut inventory, &other.join("project")));
+            tasks.extend(listed(&mut inventory, &other.join("task/local")));
+            campaigns.extend(listed(&mut inventory, &other.join("review/campaigns")));
+            campaigns.extend(listed(&mut inventory, &other.join("review/local")));
             registered.extend(inventory_registrations(
                 &mut inventory,
-                &origin_state.join("stores.toml"),
+                &other.join("stores.toml"),
             ));
         }
     }
@@ -906,7 +956,7 @@ pub(crate) fn inventory(roots: &Roots, detail: Detail<'_>) -> Inventory {
     if !admission {
         telemetry_inventory(roots, &mut inventory);
     }
-    abandoned_claims(roots, &registered, &mut inventory);
+    abandoned_claims(roots, &registered, &mut inventory, cache_roots, warm_roots);
     inventory
 }
 
@@ -1044,7 +1094,6 @@ pub(crate) fn accounted(roots: &Roots) -> (Vec<Accounted>, Option<String>) {
         Accounted::new(&roots.tasks, "the Task Store root"),
         Accounted::new(&roots.campaigns, "the review campaign root"),
         Accounted::new(&roots.local_reviews, "the local review root"),
-        Accounted::new(&roots.fleet_cache, "the fleet cache"),
         Accounted::new(&roots.warm, "the warm check cache"),
         Accounted::new(&roots.workspaces, "the warm Workspaces"),
         Accounted::new(&roots.installs.versions, "the release installations"),
@@ -1052,6 +1101,17 @@ pub(crate) fn accounted(roots: &Roots) -> (Vec<Accounted>, Option<String>) {
     if let Some(path) = &roots.wake_authority {
         accounted.push(Accounted::new(path, "the OS-account wake authority Store"));
     }
+    let cache_error = match crate::fleet::cache::registered_roots(&roots.fleet_cache) {
+        Ok(paths) => {
+            accounted.extend(
+                paths
+                    .iter()
+                    .map(|root| Accounted::new(root, "the fleet cache")),
+            );
+            None
+        }
+        Err(error) => Some(format!("the fleet cache registry cannot be read: {error}")),
+    };
     let unknown = match registry::read(&roots.registry) {
         Ok(stores) => {
             for store in stores {
@@ -1061,23 +1121,31 @@ pub(crate) fn accounted(roots: &Roots) -> (Vec<Accounted>, Option<String>) {
         }
         Err(error) => Some(format!("the Store registry cannot be read: {error}")),
     };
-    (accounted, unknown)
+    (accounted, cache_error.or(unknown))
 }
 
 /// Every telemetry directory to inventory: each one registered, and the configured one when it
 /// exists, by canonical path.
 fn telemetry_roots(roots: &Roots, inventory: &mut Inventory, admission: bool) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = match telemetry_dirs::read(&roots.telemetry.registry) {
+    telemetry_roots_for(&roots.telemetry, inventory, admission)
+}
+
+fn telemetry_roots_for(
+    roots: &TelemetryRoots,
+    inventory: &mut Inventory,
+    admission: bool,
+) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = match telemetry_dirs::read(&roots.registry) {
         Ok(registered) => registered.into_iter().map(|entry| entry.path).collect(),
         Err(reason) => {
             inventory.problems.push(Problem {
-                path: roots.telemetry.registry.clone(),
+                path: roots.registry.clone(),
                 reason: format!("the telemetry directory registry cannot be read: {reason}"),
             });
             Vec::new()
         }
     };
-    if let Some(current) = &roots.telemetry.current {
+    if let Some(current) = &roots.current {
         let current = telemetry_dirs::canonical(current);
         if admission {
             match std::fs::symlink_metadata(&current) {
@@ -1298,11 +1366,11 @@ fn unreadable(
     }
 }
 
-fn warm_keys(roots: &Roots, inventory: &mut Inventory, admission: bool) {
+fn warm_keys(root: &Path, inventory: &mut Inventory, admission: bool) {
     let now = now_unix_ms();
-    for project in listed(inventory, &roots.warm) {
+    for project in listed(inventory, root) {
         let first = inventory.entries.len();
-        project_warm_keys(roots, inventory, &project, admission);
+        project_warm_keys(root, inventory, &project, admission);
         keep_newest_warm_key(&mut inventory.entries[first..], now);
     }
 }
@@ -1326,7 +1394,7 @@ fn keep_newest_warm_key(keys: &mut [Entry], now: u64) {
     }
 }
 
-fn project_warm_keys(roots: &Roots, inventory: &mut Inventory, project: &Path, admission: bool) {
+fn project_warm_keys(root: &Path, inventory: &mut Inventory, project: &Path, admission: bool) {
     let Some(project_name) = project.file_name().and_then(|name| name.to_str()) else {
         return;
     };
@@ -1346,7 +1414,7 @@ fn project_warm_keys(roots: &Roots, inventory: &mut Inventory, project: &Path, a
             .unwrap_or(0);
         let in_use = lock_held(&lock).then(|| "a check holds its warm.lock".to_string());
         let recorded = (!admission)
-            .then(|| af_sandbox::recorded_key_size(&roots.warm, project_name, toolchain))
+            .then(|| af_sandbox::recorded_key_size(root, project_name, toolchain))
             .flatten();
         let bytes = match recorded {
             Some(bytes) => Ok(bytes),
@@ -2434,11 +2502,20 @@ fn collect_tasks(
 /// and installed versions, the parent of every registered Store and the Claude project
 /// directories. Each is an entry of kind `claim` with the identity and bytes the listing found,
 /// which its removal checks again (ADR-0144).
-fn abandoned_claims(roots: &Roots, registered: &[registry::Registered], inventory: &mut Inventory) {
-    let mut parents: Vec<PathBuf> = real_directories(&roots.warm);
+fn abandoned_claims(
+    roots: &Roots,
+    registered: &[registry::Registered],
+    inventory: &mut Inventory,
+    cache_roots: BTreeSet<PathBuf>,
+    warm_roots: BTreeSet<PathBuf>,
+) {
+    let mut parents: Vec<PathBuf> = warm_roots
+        .iter()
+        .flat_map(|root| listed(inventory, root))
+        .collect();
+    parents.extend(cache_roots);
     parents.extend([
         roots.workspaces.clone(),
-        roots.fleet_cache.clone(),
         roots.campaigns.clone(),
         roots.local_reviews.clone(),
         roots.tasks.clone(),
@@ -2794,15 +2871,43 @@ fn evict(
             }
         }
         Kind::FleetCache => {
-            let _held = crate::fleet::cache::lock_root(&roots.fleet_cache)
-                .map_err(|error| failed(error.to_string()))?;
+            let root = entry
+                .path
+                .parent()
+                .ok_or_else(|| failed("missing cache root".into()))?;
+            let held =
+                crate::fleet::cache::lock_root(root).map_err(|error| failed(error.to_string()))?;
             still_measured(entry).map_err(failed)?;
+            let name = entry
+                .path
+                .file_name()
+                .ok_or_else(|| failed("missing fleet cache directory name".into()))?;
+            let _exclusive = if entry
+                .path
+                .symlink_metadata()
+                .map_err(|error| failed(error.to_string()))?
+                .is_dir()
+            {
+                let directory = af_sandbox::open_beneath(&*held, Path::new(name))
+                    .map_err(|error| failed(error.to_string()))?;
+                Some(
+                    nix::fcntl::Flock::lock(directory, nix::fcntl::FlockArg::LockExclusiveNonblock)
+                        .map_err(|(_, error)| failed(error.to_string()))?,
+                )
+            } else {
+                None
+            };
             if fleet_cache_last_write(&entry.path) != entry.last_use_unix_ms
                 || entry.last_use_unix_ms.saturating_add(HOUR_MS) > now_unix_ms()
             {
                 return Err(failed("the observation cache was refreshed".into()).into());
             }
-            remove_entry(roots, entry).map_err(partly)
+            let identity = entry
+                .identity
+                .ok_or_else(|| failed("its identity was not measured".into()))?;
+            remove_directory(root, &entry.path, Some(identity), entry.bytes)
+                .map(|(freed, started)| (freed, started, Vec::new()))
+                .map_err(partly)
         }
         Kind::Workspace => {
             // Not even its lock file is touched unless it is still the measured directory.
@@ -3482,6 +3587,20 @@ impl af_runtime::storage::StorageHost for MachineStorage {
         judge_floor(&volumes_of(&self.policy), floor)
     }
 
+    fn hold_warm_writes(&self) -> Result<Option<Box<dyn Send>>, String> {
+        let account = open_storage_account()
+            .map_err(|error| error.to_string())?
+            .ok_or("Cannot determine the OS account home for storage admission")?;
+        let warm = crate::fleet::cache::lock_storage_producers(
+            &account,
+            nix::fcntl::FlockArg::LockSharedNonblock,
+        )
+        .map_err(|error| error.to_string())?;
+        crate::fleet::cache::register_producer_root(&account, WARM_ROOTS, &self.roots.warm)
+            .map_err(|error| error.to_string())?;
+        Ok(Some(Box::new(warm)))
+    }
+
     fn before_new_warm_key(&self) {
         let report = sweep(&self.roots, &self.policy, false, true);
         report_to_stderr(&report);
@@ -3604,15 +3723,104 @@ pub(crate) fn judge_floor(volumes: &[Volume], floor: u64) -> Result<(), String> 
     Ok(())
 }
 
+/// Open the private authority by OS account, independent of HOME and XDG overrides.
+pub(crate) fn open_storage_account() -> std::io::Result<Option<std::os::fd::OwnedFd>> {
+    use std::io;
+
+    let Some(home) = config::machine_account_home().map_err(io::Error::other)? else {
+        return Ok(None);
+    };
+    let home = std::fs::canonicalize(home)?;
+    let relative = home.strip_prefix("/").map_err(io::Error::other)?;
+    let directory = af_sandbox::open_beneath(af_sandbox::open_anchor(Path::new("/"))?, relative)?;
+    if nix::sys::stat::fstat(&directory)?.st_uid != nix::unistd::geteuid().as_raw() {
+        return Err(io::Error::other(
+            "the storage account home is not owned by this user",
+        ));
+    }
+    Ok(Some(directory))
+}
+
+/// Coordinate cache writers and diskless origin readers across TMPDIR and XDG roots.
+/// Lock an existing inode so admission itself needs no disk space.
+pub(crate) fn lock_account_admission(
+    mode: nix::fcntl::FlockArg,
+) -> Result<nix::fcntl::Flock<std::os::fd::OwnedFd>, String> {
+    let home = open_storage_account()
+        .map_err(|error| format!("Cannot open storage admission authority: {error}"))?
+        .ok_or("Cannot determine the OS account home for storage admission")?;
+    nix::fcntl::Flock::lock(home, mode)
+        .map_err(|(_, error)| format!("Cannot lock storage admission: {error}"))
+}
+
+/// Keep command-level writes outside the fleet writer's inventory and publication interval.
+pub(crate) fn hold_storage_producer()
+-> Result<Option<nix::fcntl::Flock<std::os::fd::OwnedFd>>, String> {
+    use nix::fcntl::FlockArg;
+
+    let Some(account) = open_storage_account().ok().flatten() else {
+        // Fleet staging requires this same account authority and will decline without it.
+        return Ok(None);
+    };
+    #[cfg(debug_assertions)]
+    if let Some(marker) = std::env::var_os("AF_TEST_STORAGE_PRODUCER_BLOCKED")
+        && crate::fleet::cache::lock_storage_producers(&account, FlockArg::LockSharedNonblock)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+    {
+        let _ = std::fs::write(marker, []);
+    }
+    let guard = crate::fleet::cache::lock_storage_producers(&account, FlockArg::LockShared)
+        .map_err(|error| format!("Cannot coordinate storage writes: {error}"))?;
+    if let Ok(home) = config::state_home() {
+        crate::fleet::cache::register_producer_root(&account, STATE_HOMES, &home)
+            .map_err(|error| format!("Cannot register the storage state home: {error}"))?;
+    }
+    Ok(Some(guard))
+}
+
 /// Admit a diskless observation under the account lock. Existing owned bytes must fit
 /// the machine budget and available volume space must independently satisfy the floor.
 pub(crate) fn check_observation_storage(
     policy: &StoragePolicy,
     origin_state_home: &Path,
 ) -> Result<(), String> {
+    let used = observation_storage_used(origin_state_home)?;
+    if used > policy.max_bytes {
+        return Err("observation snapshot exceeds the available storage budget".into());
+    }
+    let runtime = sandbox_root(policy);
+    let free = measure_volume(&runtime).free?;
+    if free < policy.min_free_bytes {
+        return Err(format!(
+            "observation volume {} has {free} free bytes below the configured floor of {}",
+            runtime.display(),
+            policy.min_free_bytes
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn observation_storage_used(origin_state_home: &Path) -> Result<u64, String> {
     let roots = Roots::current_for(true)?;
     let mut stock = inventory(&roots, Detail::Admission { origin_state_home });
-    let telemetry = telemetry_roots(&roots, &mut stock, true);
+    let mut telemetry: BTreeSet<_> = telemetry_roots(&roots, &mut stock, true)
+        .into_iter()
+        .collect();
+    for home in registered_producer_roots(&mut stock, STATE_HOMES) {
+        let state = home.join("af");
+        if state != roots.telemetry.state_root {
+            telemetry.extend(telemetry_roots_for(
+                &TelemetryRoots {
+                    registry: telemetry_dirs::location(&home),
+                    current: Some(state.join("telemetry")),
+                    max_bytes: None,
+                    state_root: state,
+                },
+                &mut stock,
+                true,
+            ));
+        }
+    }
     if let Some(problem) = stock.problems.first() {
         return Err(format!(
             "cannot determine the observation storage budget: {}: {}",
@@ -3661,7 +3869,7 @@ pub(crate) fn check_observation_storage(
         }
     }
     // Each entry covers a whole tree or a single file. Charge only the outermost roots.
-    let used = whole
+    whole
         .iter()
         .filter_map(|(path, bytes)| {
             (!path
@@ -3671,20 +3879,9 @@ pub(crate) fn check_observation_storage(
             .then_some(*bytes)
         })
         .try_fold(0_u64, u64::checked_add)
-        .ok_or("cannot determine the observation storage budget: inventory byte count overflow")?;
-    if used > policy.max_bytes {
-        return Err("observation snapshot exceeds the available storage budget".into());
-    }
-    let runtime = sandbox_root(policy);
-    let free = measure_volume(&runtime).free?;
-    if free < policy.min_free_bytes {
-        return Err(format!(
-            "observation volume {} has {free} free bytes below the configured floor of {}",
-            runtime.display(),
-            policy.min_free_bytes
-        ));
-    }
-    Ok(())
+        .ok_or_else(|| {
+            "cannot determine the observation storage budget: inventory byte count overflow".into()
+        })
 }
 
 fn observation_measurement_error(path: &Path, reason: &str) -> String {

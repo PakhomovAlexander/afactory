@@ -1,6 +1,8 @@
+use std::collections::BTreeSet;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -8,10 +10,11 @@ use nix::fcntl::{Flock, FlockArg};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::context::{Binding, write_record};
+use super::context::Binding;
 use super::transport::MAX_REPLY_BYTES;
 
 pub(crate) const STAGING: &str = ".staging";
+const ROOTS: &str = ".af-fleet-cache-roots.v1";
 const SCHEMA: &str = "af/fleet-cache@2";
 pub(crate) const MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -56,43 +59,44 @@ impl Cache {
         let save = || -> Result<(), String> {
             let roots = crate::storage::Roots::current()?;
             let policy = crate::storage::policy()?;
+            // Keep both exclusions through publication or cleanup. The producer lock
+            // is separate so a Task cannot block a diskless origin reader.
+            let admission =
+                crate::storage::lock_account_admission(FlockArg::LockExclusiveNonblock)?;
+            let producers = lock_storage_producers(&admission, FlockArg::LockExclusiveNonblock)
+                .map_err(|e| e.to_string())?;
             let cache_root = &roots.fleet_cache;
+            register_root(&admission, &producers, cache_root).map_err(|e| e.to_string())?;
+            for root in registered_roots(cache_root).map_err(|e| e.to_string())? {
+                recover_stage(&root).map_err(|e| e.to_string())?;
+            }
             af_store::local_fs::create_private_dir_all(cache_root).map_err(|e| e.to_string())?;
             let held = lock_root(cache_root).map_err(|e| e.to_string())?;
             let staging = cache_root.join(STAGING);
-            match af_sandbox::Identity::of(&staging) {
-                Ok(identity) => {
-                    af_sandbox::remove_tree_at(
-                        &*held,
-                        std::ffi::OsStr::new(STAGING),
-                        Some(identity),
-                    )
-                    .map_err(|e| e.to_string())?;
+            match self.open_directory(&held) {
+                Ok(directory) => {
+                    if let Ok(_exclusive) = Flock::lock(directory, FlockArg::LockExclusiveNonblock)
+                    {
+                        for subject in ["pools", "allocations"] {
+                            let path = self.root.join(format!("{subject}.json"));
+                            if read_record::<serde::de::IgnoredAny>(&path)
+                                .is_some_and(|record| expired(record.observed_unix_ms, now))
+                            {
+                                let _ = fs::remove_file(path);
+                            }
+                        }
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.to_string()),
             }
-            let old_bytes = match self.open_directory(&held) {
-                Ok(_) => {
-                    for subject in ["pools", "allocations"] {
-                        let path = self.root.join(format!("{subject}.json"));
-                        if read_record::<serde::de::IgnoredAny>(&path)
-                            .is_some_and(|record| expired(record.observed_unix_ms, now))
-                        {
-                            let _ = fs::remove_file(path);
-                        }
-                    }
-                    fs::symlink_metadata(self.root.join(format!("{subject}.json")))
-                        .ok()
-                        .filter(|metadata| metadata.is_file() && metadata.nlink() == 1)
-                        .map_or(0, |metadata| metadata.blocks().saturating_mul(512))
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-                Err(error) => return Err(error.to_string()),
-            };
-            let inventory = crate::storage::inventory(&roots, crate::storage::Detail::Stores);
-            let used = inventory.total().saturating_sub(old_bytes);
-            if !inventory.problems.is_empty() || used >= policy.max_bytes {
+            let state_home = cache_root
+                .parent()
+                .and_then(Path::parent)
+                .expect("state home");
+            let used = crate::storage::observation_storage_used(state_home)?;
+            let available = policy.max_bytes.saturating_sub(used);
+            if available == 0 {
                 return Ok(());
             }
             let cached = Cached {
@@ -104,29 +108,51 @@ impl Cache {
                 observed_unix_ms: now,
                 data,
             };
+            let mut encoded = serde_json::to_vec(&cached).map_err(|e| e.to_string())?;
+            encoded.push(b'\n');
+            if encoded.len() > MAX_REPLY_BYTES * 2 {
+                return Ok(());
+            }
+            let len = encoded.len() as u64;
             af_store::local_fs::create_private_dir_all(&staging).map_err(|e| e.to_string())?;
-            af_sandbox::open_beneath(&*held, Path::new(STAGING)).map_err(|e| e.to_string())?;
-            // Keep at most one staged reply on disk across interrupted writers. It is
-            // inventoried until the next write or sweep clears it.
-            let staged = write_record(&staging, &cached)?;
-            let staged_bytes = staged
-                .as_file()
-                .metadata()
-                .map_err(|e| e.to_string())?
-                .blocks()
-                .saturating_mul(512);
-            if used.saturating_add(staged_bytes) <= policy.max_bytes {
+            let publish = || -> Result<(), String> {
+                let directory = af_sandbox::open_beneath(&*held, Path::new(STAGING))
+                    .map_err(|e| e.to_string())?;
+                let reserved = allocation_bound(&directory, len).map_err(|e| e.to_string())?;
+                if reserved > available {
+                    return Ok(());
+                }
+                #[cfg(debug_assertions)]
+                pause_at("AF_TEST_FLEET_CACHE_PAUSE_BEFORE_ALLOCATE");
+                let mut staged =
+                    tempfile::NamedTempFile::new_in(&staging).map_err(|e| e.to_string())?;
+                // Allocate the admitted range before writing. The old record remains named
+                // throughout, and the staged file itself is inventoried if the writer dies.
+                preallocate(staged.as_file(), len).map_err(|e| e.to_string())?;
+                #[cfg(debug_assertions)]
+                pause_at("AF_TEST_FLEET_CACHE_PAUSE_ALLOCATED");
+                check_allocation(staged.as_file(), reserved).map_err(|e| e.to_string())?;
+                staged.write_all(&encoded).map_err(|e| e.to_string())?;
+                staged.as_file().sync_all().map_err(|e| e.to_string())?;
+                check_allocation(staged.as_file(), reserved).map_err(|e| e.to_string())?;
+                #[cfg(debug_assertions)]
+                pause_at("AF_TEST_FLEET_CACHE_PAUSE");
+
                 af_store::local_fs::create_private_dir_all(&self.root)
                     .map_err(|e| e.to_string())?;
-                self.open_directory(&held).map_err(|e| e.to_string())?;
+                let directory = self.open_directory(&held).map_err(|e| e.to_string())?;
+                // A reader may open the old record during staging. Publish only after
+                // its descriptor has closed, so unlinked bytes remain accounted for.
+                let _exclusive = Flock::lock(directory, FlockArg::LockExclusiveNonblock)
+                    .map_err(|(_, error)| error.to_string())?;
                 staged
                     .persist(self.root.join(format!("{subject}.json")))
                     .map_err(|e| e.error.to_string())?;
-            } else {
-                drop(staged);
-            }
+                Ok(())
+            };
+            let result = publish();
             let _ = fs::remove_dir(staging);
-            Ok(())
+            result
         };
         // A failed local cache write does not erase a live observation.
         let _ = save();
@@ -135,13 +161,18 @@ impl Cache {
     pub(super) fn last<T: DeserializeOwned>(&self, subject: &str, now: u64) -> Option<Cached<T>> {
         let cache_root = self.root.parent()?;
         let directory = open_root(cache_root).ok()?;
-        self.open_directory(&directory).ok()?;
         let path = self.root.join(format!("{subject}.json"));
-        let record: Cached<T> = read_record(&path)?;
+        let record: Cached<T> = {
+            let alias = self.open_directory(&directory).ok()?;
+            let _reading = Flock::lock(alias, FlockArg::LockShared).ok()?;
+            read_record(&path)?
+        };
         if now.checked_sub(record.observed_unix_ms)? > MAX_AGE_MS {
             // An atomic refresh may have replaced the first read. Recheck under the
             // same lock as writers and the storage sweep before removing the file.
-            if let Ok(_held) = lock_root(cache_root)
+            if let Ok(held) = lock_root(cache_root)
+                && let Ok(alias) = self.open_directory(&held)
+                && let Ok(_exclusive) = Flock::lock(alias, FlockArg::LockExclusiveNonblock)
                 && read_record::<serde::de::IgnoredAny>(&path)
                     .is_some_and(|current| expired(current.observed_unix_ms, now))
             {
@@ -173,7 +204,7 @@ fn expired(at: u64, now: u64) -> bool {
     now.saturating_sub(at) > MAX_AGE_MS
 }
 
-fn open_root(root: &Path) -> io::Result<OwnedFd> {
+pub(crate) fn open_root(root: &Path) -> io::Result<OwnedFd> {
     let state_home = root
         .parent()
         .and_then(Path::parent)
@@ -185,4 +216,209 @@ fn open_root(root: &Path) -> io::Result<OwnedFd> {
 pub(crate) fn lock_root(root: &Path) -> io::Result<Flock<OwnedFd>> {
     Flock::lock(open_root(root)?, FlockArg::LockExclusiveNonblock)
         .map_err(|(_, error)| error.into())
+}
+
+fn open_registry(account: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
+    let directory = af_sandbox::open_beneath(account, Path::new(name))?;
+    let stat = nix::sys::stat::fstat(&directory)?;
+    if stat.st_uid != nix::unistd::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {
+        return Err(io::Error::other("fleet cache registry is not private"));
+    }
+    Ok(directory)
+}
+
+fn root_key(root: &Path) -> String {
+    af_telemetry::trace::sha256_digest(root.as_os_str().as_bytes()).replace(':', "-")
+}
+
+fn ensure_registry(account: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
+    match nix::sys::stat::mkdirat(account, name, nix::sys::stat::Mode::S_IRWXU) {
+        Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
+        Err(error) => return Err(error.into()),
+    }
+    open_registry(account, name)
+}
+
+/// Separate from origin admission, since a Task can invoke a diskless origin read.
+pub(crate) fn lock_storage_producers(
+    account: &OwnedFd,
+    mode: FlockArg,
+) -> io::Result<Flock<OwnedFd>> {
+    Flock::lock(ensure_registry(account, ROOTS)?, mode).map_err(|(_, error)| error.into())
+}
+
+pub(crate) fn register_producer_root(
+    account: &OwnedFd,
+    registry: &str,
+    root: &Path,
+) -> io::Result<()> {
+    let root = crate::config::canonical_root(root);
+    if !root.is_absolute()
+        || root == Path::new("/")
+        || root
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(io::Error::other("invalid storage producer root"));
+    }
+    let directory = ensure_registry(account, registry)?;
+    register_root(account, &directory, &root)
+}
+
+/// Register before creating the first cache file, under both admission locks.
+fn register_root(account: &OwnedFd, directory: &OwnedFd, root: &Path) -> io::Result<()> {
+    let key = root_key(root);
+    match nix::unistd::symlinkat(root, directory, key.as_str()) {
+        Ok(()) => {}
+        Err(nix::errno::Errno::EEXIST)
+            if nix::fcntl::readlinkat(directory, key.as_str())? == root.as_os_str() => {}
+        Err(error) => return Err(error.into()),
+    }
+    // Persist both registry entries before any stage can reach disk.
+    nix::unistd::fsync(directory)?;
+    nix::unistd::fsync(account)?;
+    Ok(())
+}
+
+pub(crate) fn registered_roots(current: &Path) -> io::Result<BTreeSet<PathBuf>> {
+    let roots = read_roots(ROOTS, Some("af/fleet-cache"))?;
+    Ok(roots.into_iter().chain([current.to_path_buf()]).collect())
+}
+
+pub(crate) fn registered_producer_roots(registry: &str) -> io::Result<BTreeSet<PathBuf>> {
+    read_roots(registry, None)
+}
+
+fn read_roots(registry: &str, suffix: Option<&str>) -> io::Result<BTreeSet<PathBuf>> {
+    let mut roots = BTreeSet::new();
+    let Some(account) = crate::storage::open_storage_account()? else {
+        return Ok(roots);
+    };
+    let directory = match open_registry(&account, registry) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(roots),
+        Err(error) => return Err(error),
+    };
+    for entry in rustix::fs::Dir::read_from(&directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let root = PathBuf::from(nix::fcntl::readlinkat(&directory, name)?);
+        if !root.is_absolute()
+            || root == Path::new("/")
+            || suffix.is_some_and(|suffix| !root.ends_with(suffix))
+            || root
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            || name.to_bytes() != root_key(&root).as_bytes()
+        {
+            return Err(io::Error::other("invalid storage root registration"));
+        }
+        roots.insert(root);
+    }
+    Ok(roots)
+}
+
+fn recover_stage(root: &Path) -> io::Result<()> {
+    let held = match lock_root(root) {
+        Ok(held) => held,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    match af_sandbox::Identity::of(&root.join(STAGING)) {
+        Ok(identity) => {
+            af_sandbox::remove_tree_at(&*held, std::ffi::OsStr::new(STAGING), Some(identity))
+                .map(|_| ())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn allocation_bound(directory: &OwnedFd, len: u64) -> io::Result<u64> {
+    use nix::sys::statfs::{EXT4_SUPER_MAGIC, TMPFS_MAGIC, fstatfs};
+    let volume = nix::sys::statvfs::fstatvfs(directory)?;
+    #[allow(clippy::useless_conversion)]
+    let unit = u64::from(volume.fragment_size());
+    if unit == 0 {
+        return Err(io::Error::other("missing fleet cache allocation unit"));
+    }
+
+    let blocks = len.div_ceil(unit);
+    match fstatfs(directory)?.filesystem_type() {
+        TMPFS_MAGIC => {
+            // A tmpfs mount or the global shmem policy can allow huge folios.
+            let huge_page =
+                fs::read_to_string("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size")?
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(io::Error::other)?;
+            if !huge_page.is_power_of_two() || huge_page < unit {
+                return Err(io::Error::other("unknown tmpfs maximum allocation unit"));
+            }
+            Ok(len.div_ceil(huge_page) * huge_page)
+        }
+        EXT4_SUPER_MAGIC => {
+            // Clusters are power-of-two multiples of the block size, up to 1 GiB
+            // on older kernels. Rounding to that maximum bounds the entire data
+            // range. Four extents fit in the inode. A single external node can
+            // then hold (block_size - header) / entry_size entries. Beyond that,
+            // allow a node per logical block at each external tree level.
+            const MAX_CLUSTER: u64 = 1 << 30;
+            let mapping = if blocks <= 4 {
+                0
+            } else if blocks <= (unit.saturating_sub(12)) / 12 {
+                1
+            } else {
+                5 * blocks
+            };
+            // An external xattr block and separate values for an inherited access
+            // ACL and security label can also be charged to the new file.
+            Ok((len.div_ceil(MAX_CLUSTER) + mapping + 3) * MAX_CLUSTER)
+        }
+        _ => Err(io::Error::other("unknown fleet cache allocation bound")),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn allocation_bound(_: &OwnedFd, _: u64) -> io::Result<u64> {
+    Err(io::Error::other("unknown fleet cache allocation bound"))
+}
+
+#[cfg(target_os = "linux")]
+fn preallocate(file: &fs::File, len: u64) -> io::Result<()> {
+    use nix::fcntl::{FallocateFlags, fallocate};
+    fallocate(file, FallocateFlags::empty(), 0, len as i64)?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn preallocate(_: &fs::File, _: u64) -> io::Result<()> {
+    Err(io::Error::other("unknown fleet cache allocation bound"))
+}
+
+fn check_allocation(file: &fs::File, reserved: u64) -> io::Result<()> {
+    if file.metadata()?.blocks().saturating_mul(512) > reserved {
+        return Err(io::Error::other(
+            "fleet cache exceeded its allocation bound",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+fn pause_at(variable: &str) {
+    let Some(marker) = std::env::var_os(variable) else {
+        return;
+    };
+    let marker = PathBuf::from(marker);
+    if fs::write(&marker, []).is_ok() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 }

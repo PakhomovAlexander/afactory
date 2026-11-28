@@ -253,6 +253,43 @@ fn main() {
         }
         return;
     }
+    let _storage_producer = match &parsed {
+        Ok(cli::Af {
+            version: false,
+            command,
+            ..
+        }) if !matches!(
+            command,
+            Some(
+                cli::Command::Infra(_)
+                    | cli::Command::Cluster(_)
+                    | cli::Command::Help { .. }
+                    | cli::Command::Schema { .. }
+                    | cli::Command::Config { .. }
+                    | cli::Command::Doctor(_)
+                    | cli::Command::Completions { .. }
+                    | cli::Command::Storage {
+                        command: None | Some(cli::StorageCommand::Prune { apply: false, .. }),
+                        ..
+                    }
+            )
+        ) =>
+        {
+            match storage::hold_storage_producer() {
+                Ok(guard) => guard,
+                Err(error) => {
+                    let chain = telemetry::command_chain(&argv).join(" ");
+                    let prefix = format!("af {chain}");
+                    if argv.iter().skip(1).any(|word| word == "--json") {
+                        println!("{}", error_document::document(&prefix, &error, 1, None));
+                    }
+                    eprintln!("{}", error_text(&prefix, &error, None));
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => None,
+    };
     self_management::maybe_dispatch(&argv);
     // `parse_from`, with the trace exported before help, usage and errors exit.
     let parsed = match parsed {

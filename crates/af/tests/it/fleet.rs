@@ -27,7 +27,25 @@ impl Machine {
     }
 
     fn af(&self, args: &[&str]) -> Command {
-        let mut command = common::af();
+        self.af_using(None, args)
+    }
+
+    fn af_using(&self, binary: Option<&Path>, args: &[&str]) -> Command {
+        let default = common::af();
+        let mut command = if let Some(binary) = binary {
+            assert!(binary.is_absolute());
+            let mut alternate = Command::new(binary);
+            for (name, value) in default.get_envs() {
+                if let Some(value) = value {
+                    alternate.env(name, value);
+                } else {
+                    alternate.env_remove(name);
+                }
+            }
+            alternate
+        } else {
+            default
+        };
         let path = std::env::join_paths(
             std::iter::once(self.path("bin"))
                 .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
@@ -1274,6 +1292,15 @@ esac
     assert!(serde_json::from_value::<af_contracts::fleet::BriefingV3>(old_briefing).is_err());
 
     let cache = "state/af/fleet-cache/lab/pools.json";
+    let can_stage = cache_can_stage(&machine.path("state"));
+    if !can_stage {
+        assert!(
+            std::env::var_os("AF_TEST_FLEET_REQUIRE_FIRST_USE").is_none(),
+            "the fresh CLI read did not persist a first-use observation"
+        );
+        assert!(!machine.path(cache).exists());
+        seed_cache(&machine, &fresh["inventory"]["data"]);
+    }
     let record: Value = serde_json::from_slice(&fs::read(machine.path(cache)).unwrap()).unwrap();
     schemas::valid(&cache_schema, &record);
     assert_eq!(record["data"], fresh["inventory"]["data"]);
@@ -1281,6 +1308,7 @@ esac
     let stale = status();
     assert_eq!(stale["inventory"]["observation"]["freshness"], "stale");
     assert_eq!(stale["inventory"]["data"], record["data"]);
+    assert!(stale["inventory"]["observation"]["age_ms"].is_u64());
 
     // Only the current-format synthetic observation has explicitly observed an empty list.
     let mut empty = record;
@@ -1328,8 +1356,12 @@ esac
     assert_eq!(recovered["inventory"]["observation"]["freshness"], "fresh");
     assert_eq!(recovered["inventory"]["data"], fresh["inventory"]["data"]);
     let refreshed: Value = serde_json::from_slice(&fs::read(machine.path(cache)).unwrap()).unwrap();
-    schemas::valid(&cache_schema, &refreshed);
-    assert_eq!(refreshed["data"], recovered["inventory"]["data"]);
+    if can_stage {
+        schemas::valid(&cache_schema, &refreshed);
+        assert_eq!(refreshed["data"], recovered["inventory"]["data"]);
+    } else {
+        assert_eq!(refreshed, obsolete);
+    }
 
     // Drop the existing record so simultaneous processes compete for space for one
     // observation. The broker reads themselves must all still succeed.
@@ -1347,6 +1379,8 @@ esac
     let budget = stored["total_bytes"].as_u64().unwrap();
     assert!(cache_bytes > 0);
     fs::remove_file(machine.path(cache)).unwrap();
+    let admission_budget =
+        budget - cache_bytes + cache_admission_small_record(&machine.path("state"), cache_bytes);
     let children: Vec<_> = (0..6)
         .map(|index| {
             let alias = format!("reader-{index}");
@@ -1372,7 +1406,7 @@ esac
         .map(|alias| {
             machine
                 .af(&["infra", "status", "--context", &alias, "--json"])
-                .env("AF_STORAGE__MAX_BYTES", format!("{budget}B"))
+                .env("AF_STORAGE__MAX_BYTES", format!("{admission_budget}B"))
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap()
@@ -1384,14 +1418,22 @@ esac
     }
     let retained = machine.json(&["storage", "--json"]);
     schemas::valid(&storage_schema, &retained);
-    assert_eq!(retained["total_bytes"], budget);
+    let expected_total = if can_stage {
+        budget
+    } else {
+        budget - cache_bytes
+    };
+    assert_eq!(retained["total_bytes"], expected_total);
     let actual: Vec<_> = retained["entries"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|entry| entry["kind"] == "fleet_cache" && entry["bytes"] == cache_bytes)
         .collect();
-    assert_eq!(actual.len(), 1);
+    assert_eq!(actual.len(), usize::from(can_stage));
+    if !can_stage {
+        return;
+    }
     let dir = Path::new(actual[0]["path"].as_str().unwrap());
     let expired = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60);
     fs::File::open(dir.join("pools.json"))
@@ -1415,6 +1457,504 @@ esac
     assert_eq!(
         machine.json(&["storage", "--json"])["total_bytes"],
         budget - cache_bytes
+    );
+}
+
+fn cache_can_stage(volume: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::statfs::{EXT4_SUPER_MAGIC, TMPFS_MAGIC, statfs};
+        let fs = statfs(volume).unwrap().filesystem_type();
+        fs == EXT4_SUPER_MAGIC
+            || (fs == TMPFS_MAGIC
+                && Path::new("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size").exists())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = volume;
+        false
+    }
+}
+
+/// Seed a current record for volumes that deliberately decline persistence.
+/// The saved binding is already serialized in the field order used by the cache identity.
+fn seed_cache(machine: &Machine, data: &Value) {
+    let binding = fs::read_to_string(machine.path("config/af/fleet/contexts/lab.json")).unwrap();
+    let identity =
+        af_telemetry::trace::sha256_digest(format!("[\"lab\",{}]", binding.trim_end()).as_bytes());
+    let observed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    fs::create_dir_all(machine.path("state/af/fleet-cache/lab")).unwrap();
+    machine.write(
+        "state/af/fleet-cache/lab/pools.json",
+        &json!({
+            "schema": "af/fleet-cache@2",
+            "visibility": "infrastructure",
+            "binding_id": identity,
+            "source": "fleet-fixture",
+            "subject": "pools",
+            "observed_unix_ms": observed,
+            "data": data,
+        }),
+    );
+}
+
+fn cache_admission_small_record(volume: &Path, unit: u64) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::statfs::{EXT4_SUPER_MAGIC, TMPFS_MAGIC, statfs};
+        match statfs(volume).unwrap().filesystem_type() {
+            EXT4_SUPER_MAGIC => return 4 << 30,
+            TMPFS_MAGIC => {
+                return fs::read_to_string("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size")
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+            }
+            _ => {}
+        }
+    }
+    let _ = volume;
+    unit
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn fleet_cache_staging_keeps_the_old_record_and_stays_within_budget() {
+    let machine = Machine::new();
+    let binary = std::env::var_os("AF_TEST_FLEET_PAIRED_BINARY").map(PathBuf::from);
+    let cli = |args: &[&str]| machine.af_using(binary.as_deref(), args);
+    let host_key = key(&machine, "host-key");
+    key(&machine, "management");
+    link(
+        &machine,
+        "management",
+        "config/af/fleet/credentials/operator",
+    );
+    machine.write(
+        "lab.afcontext",
+        &json!({
+            "schema": "af/fleet-context@1",
+            "scope": "fleet-fixture",
+            "management": {
+                "host": "broker.invalid", "port": 22, "user": "operator", "host_key": host_key
+            }
+        }),
+    );
+    executable(
+        &machine.path("bin/ssh"),
+        r#"#!/bin/sh
+for operation do :; done
+case "$operation" in
+  'control-api http://localhost/pools')
+    [ ! -e offline ] || exit 75
+    exec /bin/cat pools ;;
+  'control-api http://localhost/dynamic/allocations') echo '[]' ;;
+  *) exit 77 ;;
+esac
+"#,
+    );
+    let offer = |node: &str| {
+        machine.write(
+            "pools",
+            &json!({
+                "static": [], "dynamic": [], "release": "explicit",
+                "available": [{"node": node, "cpu_ids": [], "ram_gib": 1, "ssd_gib": 1}]
+            }),
+        );
+    };
+    offer("old-node");
+    success(
+        cli(&[
+            "infra",
+            "connect",
+            "--context",
+            "lab",
+            "--from",
+            "lab.afcontext",
+            "--credential-ref",
+            "operator",
+        ])
+        .output()
+        .unwrap(),
+    );
+
+    let offline = machine.path("offline");
+    let root = machine.path("state/af/fleet-cache");
+    let record = root.join("lab/pools.json");
+    let staging = root.join(".staging");
+    let marker = machine.path("staged");
+    let native_total = || {
+        as_json(cli(&["storage", "--json"]).output().unwrap())["total_bytes"]
+            .as_u64()
+            .unwrap()
+    };
+    let bytes = |path: &Path| {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        assert!(metadata.is_file());
+        metadata.blocks() * 512
+    };
+    let unit = destination_allocation_unit(&machine);
+    let status = |budget| {
+        let mut command = cli(&["infra", "status", "--context", "lab", "--json"]);
+        command.env("AF_STORAGE__MAX_BYTES", format!("{budget}B"));
+        command
+    };
+    let check = |brief: &Value, freshness, node: &str| {
+        assert_eq!(brief["inventory"]["observation"]["freshness"], freshness);
+        assert_eq!(brief["inventory"]["data"]["hosts"][0]["node"], node);
+    };
+    let read = |budget| as_json(status(budget).output().unwrap());
+    let without_stage = |budget| {
+        let mut command = status(budget);
+        // The optional external witness stops either binary at its real fsync,
+        // including the published head, which has no built-in staging pause.
+        if let Some(hook) = std::env::var_os("AF_TEST_FLEET_PAIRED_SYNC_HOOK") {
+            command
+                .env("LD_PRELOAD", hook)
+                .env("AF_PAIRED_CACHE_ROOT", &root)
+                .env("AF_PAIRED_SYNC_MARKER", &marker);
+        } else {
+            command.env("AF_TEST_FLEET_CACHE_PAUSE", &marker);
+        }
+        let child = command
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut writer = crate::task_interrupt::ChildGuard(Some(child));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while writer.0.as_mut().unwrap().try_wait().unwrap().is_none() {
+            if marker.exists() {
+                let measured = af_sandbox::storage::allocated_bytes(&root).unwrap();
+                let published = if record.exists() { bytes(&record) } else { 0 };
+                let staged_bytes = measured - published;
+                let before_exit = native_total();
+                let mut writer = writer.0.take().unwrap();
+                writer.kill().unwrap();
+                writer.wait().unwrap();
+                let after_exit = native_total();
+                let after_exit_disk = af_sandbox::storage::allocated_bytes(&root).unwrap();
+                eprintln!(
+                    "budget={budget} native_during={before_exit} native_after_kill={after_exit} \
+                     file_bytes_during={measured} file_bytes_after_kill={after_exit_disk} \
+                     published={published} staged={staged_bytes}"
+                );
+                assert_eq!(after_exit, before_exit);
+                assert_eq!(after_exit_disk, measured);
+                panic!("refused write reached synced staging");
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        as_json(writer.0.take().unwrap().wait_with_output().unwrap())
+    };
+
+    let alternate = machine.path("alternate");
+    let alternate_record = alternate.join("af/fleet-cache/lab/pools.json");
+    let alternate_total = || {
+        as_json(
+            cli(&["storage", "--json"])
+                .env("XDG_STATE_HOME", &alternate)
+                .output()
+                .unwrap(),
+        )["total_bytes"]
+            .as_u64()
+            .unwrap()
+    };
+    let baseline = native_total();
+    if !cache_can_stage(&machine.path("state")) {
+        check(&read(baseline + unit), "fresh", "old-node");
+        assert!(!record.exists());
+        let fresh = read(baseline + (8 << 30));
+        check(&fresh, "fresh", "old-node");
+        assert_eq!(native_total(), baseline);
+        seed_cache(&machine, &fresh["inventory"]["data"]);
+        let old = fs::read(&record).unwrap();
+        let full = native_total();
+        offer("new-node");
+        check(&without_stage(full), "fresh", "new-node");
+        check(&without_stage(full + (8 << 30)), "fresh", "new-node");
+        assert!(!staging.exists());
+        assert_eq!(native_total(), full);
+        assert_eq!(fs::read(&record).unwrap(), old);
+        fs::write(&offline, []).unwrap();
+        check(&read(full), "stale", "old-node");
+        eprintln!(
+            "unqualified volume: budget={full} native={full} cache_file={}",
+            bytes(&record)
+        );
+        return;
+    }
+    let first_budget = baseline + cache_admission_small_record(&machine.path("state"), unit);
+    if let Ok(case) = std::env::var("AF_TEST_FLEET_PAIRED_CASE") {
+        let budget = if case == "first" {
+            let budget = baseline + unit - 1;
+            check(&without_stage(budget), "fresh", "old-node");
+            assert!(!record.exists());
+            assert_eq!(native_total(), baseline);
+            budget
+        } else {
+            check(&read(first_budget), "fresh", "old-node");
+            let old = fs::read(&record).unwrap();
+            let full = native_total();
+            let (node, budget) = match case.as_str() {
+                "refresh" => ("new-node".to_owned(), full),
+                "oversized" => ("x".repeat(4 * unit as usize), full + unit),
+                _ => panic!("unknown fleet paired control: {case}"),
+            };
+            offer(&node);
+            check(&without_stage(budget), "fresh", &node);
+            assert_eq!(fs::read(&record).unwrap(), old);
+            assert_eq!(native_total(), full);
+            budget
+        };
+        eprintln!(
+            "case={case} budget={budget} native_after={} cache_file_bytes={}",
+            native_total(),
+            af_sandbox::storage::allocated_bytes(&root).unwrap()
+        );
+        return;
+    }
+    check(&without_stage(baseline + unit - 1), "fresh", "old-node");
+    assert!(!record.exists() && !staging.exists());
+    assert_eq!(native_total(), baseline);
+
+    let cache_bytes = std::env::var("AF_TEST_FLEET_EXPECT_CLUSTER_BYTES")
+        .ok()
+        .map_or(unit, |bytes| bytes.parse::<u64>().unwrap());
+    let allocation_marker = machine.path("allocated");
+    let mut first = crate::task_interrupt::ChildGuard(Some(
+        status(first_budget)
+            .env("AF_TEST_FLEET_CACHE_PAUSE_ALLOCATED", &allocation_marker)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !allocation_marker.exists() {
+        assert!(
+            Instant::now() < deadline && first.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "first writer never preallocated"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!record.exists());
+    assert_eq!(
+        af_sandbox::storage::allocated_bytes(&staging).unwrap(),
+        cache_bytes
+    );
+    assert_eq!(native_total(), baseline + cache_bytes);
+    assert_eq!(alternate_total(), baseline + cache_bytes);
+    eprintln!(
+        "first preallocation: budget={first_budget} native={} staged={cache_bytes}",
+        baseline + cache_bytes
+    );
+    let mut killed = first.0.take().unwrap();
+    killed.kill().unwrap();
+    assert!(!killed.wait().unwrap().success());
+    assert_eq!(alternate_total(), baseline + cache_bytes);
+    let recovered = as_json(
+        status(first_budget)
+            .env("XDG_STATE_HOME", &alternate)
+            .output()
+            .unwrap(),
+    );
+    check(&recovered, "fresh", "old-node");
+    assert!(!staging.exists());
+    assert_eq!(bytes(&alternate_record), cache_bytes);
+    assert_eq!(alternate_total(), baseline + cache_bytes);
+    assert_eq!(native_total(), baseline + cache_bytes);
+    fs::remove_file(&alternate_record).unwrap();
+    assert_eq!(alternate_total(), baseline);
+    check(&read(first_budget), "fresh", "old-node");
+    let old = fs::read(&record).unwrap();
+    let old_bytes = bytes(&record);
+    assert_eq!(old_bytes, cache_bytes);
+    let full = native_total();
+    assert_eq!(full, baseline + old_bytes);
+
+    offer("new-node");
+    let sibling = as_json(
+        status(first_budget)
+            .env("XDG_STATE_HOME", &alternate)
+            .output()
+            .unwrap(),
+    );
+    check(&sibling, "fresh", "new-node");
+    assert!(!alternate_record.exists());
+    assert_eq!(alternate_total(), full);
+    check(&without_stage(full), "fresh", "new-node");
+    assert_eq!(
+        fs::read(&record).unwrap(),
+        old,
+        "equal-size refresh at the limit"
+    );
+    let large = "x".repeat(usize::try_from(4 * unit).unwrap());
+    offer(&large);
+    check(&without_stage(full + unit), "fresh", &large);
+    assert_eq!(fs::read(&record).unwrap(), old);
+    assert!(!staging.exists());
+    assert_eq!(native_total(), full);
+
+    offer("new-node");
+    let peak = full + cache_bytes;
+    let admission_budget = full + cache_admission_small_record(&root, unit);
+    for kill in [true, false] {
+        let child = status(admission_budget)
+            .env("AF_TEST_FLEET_CACHE_PAUSE", &marker)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut writer = crate::task_interrupt::ChildGuard(Some(child));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !marker.exists() {
+            assert!(
+                Instant::now() < deadline
+                    && writer.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+                "writer never reached synced staging"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut staged = fs::read_dir(&staging).unwrap();
+        let staged_path = staged.next().unwrap().unwrap().path();
+        assert!(staged.next().is_none());
+        assert_eq!(bytes(&staged_path), cache_bytes);
+        assert_eq!(bytes(&record), old_bytes);
+        assert_eq!(native_total(), peak);
+        assert_eq!(fs::read(&record).unwrap(), old);
+
+        fs::write(&offline, []).unwrap();
+        check(&read(peak), "stale", "old-node");
+        fs::remove_file(&offline).unwrap();
+        assert_eq!(alternate_total(), peak);
+        let mut writer = writer.0.take().unwrap();
+        if kill {
+            writer.kill().unwrap();
+            assert!(!writer.wait().unwrap().success());
+            assert_eq!(native_total(), peak);
+            assert_eq!(
+                bytes(&staged_path) + bytes(&record),
+                cache_bytes + old_bytes
+            );
+            fs::write(&offline, []).unwrap();
+            check(&read(peak), "stale", "old-node");
+            fs::remove_file(&offline).unwrap();
+            fs::remove_file(&marker).unwrap();
+            // Even a refresh with no spare block reclaims the dead writer's stage.
+            let sibling = as_json(
+                status(full)
+                    .env("XDG_STATE_HOME", &alternate)
+                    .output()
+                    .unwrap(),
+            );
+            check(&sibling, "fresh", "new-node");
+            assert!(!alternate_record.exists());
+            assert_eq!(fs::read(&record).unwrap(), old);
+        } else {
+            fs::remove_file(&marker).unwrap();
+            check(
+                &as_json(writer.wait_with_output().unwrap()),
+                "fresh",
+                "new-node",
+            );
+            fs::write(&offline, []).unwrap();
+            check(&read(peak), "stale", "new-node");
+        }
+        assert_eq!(native_total(), full);
+        assert!(!staging.exists());
+    }
+
+    // A real Task reaches admission while the fleet writer has measured its headroom.
+    fs::remove_file(&offline).unwrap();
+    let before = machine.path("before-allocation");
+    let allocated = machine.path("after-allocation");
+    let blocked = machine.path("producer-blocked");
+    let task_store = machine.path("overlap-task-store");
+    let warm_cache = machine.path("warm-cache");
+    let warm_root = warm_cache.join("af/task-build-cache");
+    let home = machine.path("home");
+    let state_home = machine.path("state");
+    let mut writer = crate::task_interrupt::ChildGuard(Some(
+        status(admission_budget)
+            .env("AF_TEST_FLEET_CACHE_PAUSE_BEFORE_ALLOCATE", &before)
+            .env("AF_TEST_FLEET_CACHE_PAUSE_ALLOCATED", &allocated)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    let await_marker = |path: &Path| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "missing marker: {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    await_marker(&before);
+    std::thread::scope(|scope| {
+        let task = scope.spawn(|| {
+            crate::task_warm_checks::produce_warm_cache(
+                &home,
+                &warm_cache,
+                &state_home,
+                &blocked,
+                &task_store,
+            );
+        });
+        await_marker(&blocked);
+        assert!(!task_store.exists());
+        assert_eq!(native_total(), full);
+        assert_eq!(af_sandbox::storage::allocated_bytes(&staging).unwrap(), 0);
+        fs::remove_file(&before).unwrap();
+        await_marker(&allocated);
+        assert_eq!(native_total(), peak);
+        assert_eq!(
+            af_sandbox::storage::allocated_bytes(&staging).unwrap(),
+            cache_bytes
+        );
+        assert_eq!(bytes(&record), old_bytes);
+        assert!(!task_store.exists());
+        assert!(!warm_root.exists());
+        eprintln!(
+            "Task Store overlap: budget={admission_budget} before={full} allocated={peak} published={old_bytes} staged={cache_bytes}"
+        );
+        fs::remove_file(&allocated).unwrap();
+        check(
+            &as_json(writer.0.take().unwrap().wait_with_output().unwrap()),
+            "fresh",
+            "new-node",
+        );
+        task.join().unwrap();
+    });
+
+    // The producer has exited, and its retained build is in a different XDG cache home.
+    // An empty root and the producer's root must observe the same machine allocation.
+    let warm_bytes = af_sandbox::storage::allocated_bytes(&warm_root).unwrap();
+    assert!(warm_bytes > 0);
+    assert!(bytes(&task_store.join("events.sqlite")) > 0);
+    let with_warm = native_total();
+    let producer_total = as_json(
+        cli(&["storage", "--json"])
+            .env("XDG_CACHE_HOME", &warm_cache)
+            .output()
+            .unwrap(),
+    )["total_bytes"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(with_warm, producer_total);
+    let retained = fs::read(&record).unwrap();
+    offer("after-warm");
+    let boundary = with_warm - warm_bytes + cache_admission_small_record(&root, unit);
+    check(&without_stage(boundary), "fresh", "after-warm");
+    assert_eq!(fs::read(&record).unwrap(), retained);
+    eprintln!(
+        "sequential cross-root warm cache: budget={boundary} native={with_warm} warm={warm_bytes}"
     );
 }
 
@@ -1954,6 +2494,10 @@ if [ -e {} ]; then exec /bin/cat {}; fi
     assert!(!allocations.to_string().contains("private-native-task"));
 
     let cache = machine.path("state/af/fleet-cache/lab/pools.json");
+    if !cache_can_stage(&machine.path("state")) {
+        assert!(!cache.exists());
+        seed_cache(&machine, inventory);
+    }
     let mut record: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
     schemas::valid(&schemas::validator("fleet-cache-v2.json"), &record);
     fs::write(machine.path("temporary"), "").unwrap();
