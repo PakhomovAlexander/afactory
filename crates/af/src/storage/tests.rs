@@ -14,7 +14,10 @@ struct Layout {
 fn layout() -> Layout {
     let root = tempfile::tempdir().unwrap();
     let base = root.path().canonicalize().unwrap();
+    let account = base.join("account");
+    private_dir(&account);
     let roots = Roots {
+        account: StorageAccount::Fixture(account),
         warm: base.join("cache/af/task-build-cache"),
         fleet_cache: base.join("state/af/fleet-cache"),
         workspaces: base.join("cache/af/workspaces"),
@@ -41,6 +44,76 @@ fn layout() -> Layout {
         root: base,
         roots,
     }
+}
+
+#[test]
+fn inventory_and_sweep_use_only_the_layouts_producer_registry() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    const REGISTRY: &str = ".af-fleet-cache-roots.v1";
+    let left = layout();
+    let right = layout();
+    let register = |layout: &Layout| {
+        let root = layout.root.join("alternate/af/fleet-cache");
+        let entry = root.join("lab");
+        private_dir(&entry);
+        std::fs::write(entry.join("pools.json"), "cached observation").unwrap();
+        age(&entry, DAY);
+        crate::fleet::cache::register_producer_root(
+            &layout.roots.account.open().unwrap().unwrap(),
+            REGISTRY,
+            &root,
+        )
+        .unwrap();
+        entry
+    };
+    let left_entry = register(&left);
+    let right_entry = register(&right);
+    for (layout, entry) in [(&left, &left_entry), (&right, &right_entry)] {
+        let stock = inventory(&layout.roots, Detail::Tasks);
+        assert!(stock.problems.is_empty(), "{:?}", stock.problems);
+        assert_eq!(stock.entries.len(), 1);
+        assert_eq!(stock.entries[0].path, *entry);
+    }
+
+    let unreadable = right.root.join("account").join(REGISTRY);
+    // The owner cannot open this registry, and even a privileged reader must refuse it.
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o044)).unwrap();
+    let before = unreadable.symlink_metadata().unwrap();
+    let (clean, incomplete) = std::thread::scope(|scope| {
+        let clean = scope.spawn(|| {
+            assert!(accounted(&left.roots).1.is_none());
+            sweep(&left.roots, &policy(0), false, true)
+        });
+        let incomplete = scope.spawn(|| {
+            let stock = inventory(&right.roots, Detail::Tasks);
+            assert_eq!(stock.problems.len(), 1);
+            assert_eq!(stock.problems[0].path, right.roots.fleet_cache);
+            assert!(accounted(&right.roots).1.is_some());
+            sweep(&right.roots, &policy(0), false, true)
+        });
+        (clean.join().unwrap(), incomplete.join().unwrap())
+    });
+    let after = unreadable.symlink_metadata().unwrap();
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        (before.dev(), before.ino(), before.mode()),
+        (after.dev(), after.ino(), after.mode())
+    );
+    assert!(clean.failures.is_empty(), "{clean:?}");
+    assert_eq!(removed_paths(&clean), [left_entry.clone()]);
+    assert!(!left_entry.exists());
+    assert!(removed_paths(&incomplete).is_empty(), "{incomplete:?}");
+    assert!(
+        incomplete
+            .failures
+            .iter()
+            .any(|failure| { failure.contains(right.roots.fleet_cache.to_str().unwrap()) })
+    );
+    assert_eq!(
+        std::fs::read_to_string(right_entry.join("pools.json")).unwrap(),
+        "cached observation"
+    );
 }
 
 #[test]

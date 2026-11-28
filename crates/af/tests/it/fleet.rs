@@ -1333,22 +1333,74 @@ esac
                 std::io::ErrorKind::PermissionDenied
             );
         };
+        let alternate = machine
+            .root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("alternate");
+        let alternate_cache = alternate.join("af/fleet-cache");
+        let sibling = |args: &[&str]| {
+            as_json(
+                machine
+                    .af(args)
+                    .env("XDG_STATE_HOME", &alternate)
+                    .output()
+                    .unwrap(),
+            )
+        };
         let measured = machine.json(&["storage", "--json"])["total_bytes"]
             .as_u64()
             .unwrap();
         assert!(measured > 0);
-        hide_registration();
-        let sibling = as_json(
-            machine
-                .af(&["storage", "--json"])
-                .env("XDG_STATE_HOME", machine.path("alternate"))
-                .output()
-                .unwrap(),
-        );
-        assert_eq!(sibling["total_bytes"], measured);
-        assert_eq!(fs::read_link(&registration).unwrap(), cache_root);
+        assert_eq!(sibling(&["storage", "--json"])["total_bytes"], measured);
 
         hide_registration();
+        let hidden = fs::symlink_metadata(&registration).unwrap();
+        let inventory = sibling(&["storage", "--json"]);
+        let problems = inventory["problems"].as_array().unwrap();
+        assert!(
+            problems.iter().any(|problem| {
+                problem["path"] == path(&alternate_cache)
+                    && problem["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("Permission denied"))
+            }),
+            "{inventory}"
+        );
+        let local = machine.json(&["storage", "--json"]);
+        assert_eq!(local["total_bytes"], measured);
+        assert!(!local["problems"].as_array().unwrap().is_empty());
+        let preview = sibling(&["storage", "prune", "--json"]);
+        assert_eq!(preview["applied"], false);
+        assert!(
+            preview["failures"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|failure| {
+                    failure.as_str().is_some_and(|failure| {
+                        failure.contains(path(&alternate_cache))
+                            && failure.contains("Permission denied")
+                    })
+                }),
+            "{preview}"
+        );
+        let after = fs::symlink_metadata(&registration).unwrap();
+        assert_eq!(
+            (after.dev(), after.ino(), after.mode()),
+            (hidden.dev(), hidden.ino(), hidden.mode())
+        );
+        let after = fs::symlink_metadata(&cache_root).unwrap();
+        assert_eq!(
+            (after.dev(), after.ino(), after.mode()),
+            (target.dev(), target.ino(), target.mode())
+        );
+        assert_eq!(
+            fs::read_link(&registration).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
         let live = as_json(
             machine
                 .af(&["infra", "status", "--context", "lab", "--json"])
@@ -1358,6 +1410,7 @@ esac
         );
         assert_eq!(live["inventory"]["data"], fresh["inventory"]["data"]);
         assert_eq!(fs::read_link(&registration).unwrap(), cache_root);
+        assert_eq!(sibling(&["storage", "--json"])["total_bytes"], measured);
         let after = fs::metadata(&cache_root).unwrap();
         assert_eq!(
             (after.dev(), after.ino(), after.mode()),

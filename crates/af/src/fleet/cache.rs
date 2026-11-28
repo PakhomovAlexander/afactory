@@ -67,7 +67,7 @@ impl Cache {
                 .map_err(|e| e.to_string())?;
             let cache_root = &roots.fleet_cache;
             register_root(&admission, &producers, cache_root).map_err(|e| e.to_string())?;
-            for root in registered_roots(cache_root).map_err(|e| e.to_string())? {
+            for root in registered_roots(Some(&admission), cache_root).map_err(|e| e.to_string())? {
                 recover_stage(&root).map_err(|e| e.to_string())?;
             }
             af_store::local_fs::create_private_dir_all(cache_root).map_err(|e| e.to_string())?;
@@ -294,7 +294,11 @@ fn register_root(account: &OwnedFd, directory: &OwnedFd, root: &Path) -> io::Res
     match nix::unistd::symlinkat(root, directory, key.as_str()) {
         Ok(()) if !cfg!(target_os = "macos") => {}
         Ok(()) | Err(nix::errno::Errno::EEXIST) => {
-            if read_registration(account, directory, key.as_str())? != root.as_os_str() {
+            #[cfg(target_os = "macos")]
+            let target = read_or_repair_registration(account, directory, &key)?;
+            #[cfg(not(target_os = "macos"))]
+            let target = nix::fcntl::readlinkat(directory, key.as_str())?;
+            if target != root.as_os_str() {
                 return Err(nix::errno::Errno::EEXIST.into());
             }
         }
@@ -306,20 +310,20 @@ fn register_root(account: &OwnedFd, directory: &OwnedFd, root: &Path) -> io::Res
     Ok(())
 }
 
-fn read_registration<P: nix::NixPath + ?Sized>(
-    _account: &OwnedFd,
+#[cfg(target_os = "macos")]
+fn read_or_repair_registration(
+    account: &OwnedFd,
     directory: &OwnedFd,
-    name: &P,
+    name: &str,
 ) -> io::Result<std::ffi::OsString> {
     let target = nix::fcntl::readlinkat(directory, name);
-    #[cfg(target_os = "macos")]
     if target == Err(nix::errno::Errno::EACCES) {
         use nix::fcntl::AtFlags;
         use nix::sys::stat::{FchmodatFlags, Mode, SFlag, fchmodat, fstat, fstatat};
 
         // Darwin applies umask to symlink permissions and requires read access for readlink.
         // Repair only an owned link inside the private registry and an owner-controlled home.
-        let home = fstat(_account)?;
+        let home = fstat(account)?;
         let before = fstatat(directory, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
         let uid = nix::unistd::geteuid().as_raw();
         if home.st_uid != uid
@@ -330,7 +334,7 @@ fn read_registration<P: nix::NixPath + ?Sized>(
             return Err(nix::errno::Errno::EACCES.into());
         }
         let mode = Mode::from_bits_truncate(before.st_mode);
-        // Another reader may already have repaired this inode. AF never replaces a link.
+        // Another producer may already have repaired this inode. AF never replaces a link.
         if !mode.contains(Mode::S_IRUSR) {
             fchmodat(
                 directory,
@@ -351,21 +355,31 @@ fn read_registration<P: nix::NixPath + ?Sized>(
     target.map_err(Into::into)
 }
 
-pub(crate) fn registered_roots(current: &Path) -> io::Result<BTreeSet<PathBuf>> {
-    let roots = read_roots(ROOTS, Some("af/fleet-cache"))?;
+pub(crate) fn registered_roots(
+    account: Option<&OwnedFd>,
+    current: &Path,
+) -> io::Result<BTreeSet<PathBuf>> {
+    let roots = read_roots(account, ROOTS, Some("af/fleet-cache"))?;
     Ok(roots.into_iter().chain([current.to_path_buf()]).collect())
 }
 
-pub(crate) fn registered_producer_roots(registry: &str) -> io::Result<BTreeSet<PathBuf>> {
-    read_roots(registry, None)
+pub(crate) fn registered_producer_roots(
+    account: Option<&OwnedFd>,
+    registry: &str,
+) -> io::Result<BTreeSet<PathBuf>> {
+    read_roots(account, registry, None)
 }
 
-fn read_roots(registry: &str, suffix: Option<&str>) -> io::Result<BTreeSet<PathBuf>> {
+fn read_roots(
+    account: Option<&OwnedFd>,
+    registry: &str,
+    suffix: Option<&str>,
+) -> io::Result<BTreeSet<PathBuf>> {
     let mut roots = BTreeSet::new();
-    let Some(account) = crate::storage::open_storage_account()? else {
+    let Some(account) = account else {
         return Ok(roots);
     };
-    let directory = match open_registry(&account, registry) {
+    let directory = match open_registry(account, registry) {
         Ok(directory) => directory,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(roots),
         Err(error) => return Err(error),
@@ -376,7 +390,7 @@ fn read_roots(registry: &str, suffix: Option<&str>) -> io::Result<BTreeSet<PathB
         if matches!(name.to_bytes(), b"." | b"..") {
             continue;
         }
-        let root = PathBuf::from(read_registration(&account, &directory, name)?);
+        let root = PathBuf::from(nix::fcntl::readlinkat(&directory, name)?);
         if !root.is_absolute()
             || root == Path::new("/")
             || suffix.is_some_and(|suffix| !root.ends_with(suffix))

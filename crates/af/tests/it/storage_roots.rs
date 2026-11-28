@@ -59,7 +59,7 @@ fn standalone_producer_registers_state_under_a_restrictive_umask() {
         assert_eq!(metadata.uid(), nix::unistd::geteuid().as_raw());
         (metadata.dev(), metadata.ino())
     });
-    assert_producer_succeeded(producer_command(&root, 1, "0077").output().unwrap());
+    assert_producer_succeeded(producer_command(&root, 1, "0022").output().unwrap());
     for (name, identity) in PRODUCER_REGISTRIES.into_iter().zip(identities) {
         let metadata = fs::symlink_metadata(account.join(name)).unwrap();
         assert_eq!((metadata.dev(), metadata.ino()), identity);

@@ -80,6 +80,7 @@ pub(crate) fn policy() -> Result<StoragePolicy, String> {
 
 /// Where every kind of entry lives on this machine.
 pub(crate) struct Roots {
+    account: StorageAccount,
     pub(crate) warm: PathBuf,
     pub(crate) fleet_cache: PathBuf,
     pub(crate) workspaces: PathBuf,
@@ -135,6 +136,7 @@ impl Roots {
             .and_then(|config| config.storage_policy().ok())
             .and_then(|policy| policy.build_cache_root);
         Ok(Self {
+            account: StorageAccount::Machine,
             warm: build_cache_root.unwrap_or_else(|| {
                 cache.join(af_sandbox::task_build_cache::TASK_BUILD_CACHE_DIRECTORY)
             }),
@@ -153,6 +155,11 @@ impl Roots {
                 state_root: state,
             },
         })
+    }
+
+    fn registered_fleet_roots(&self) -> std::io::Result<BTreeSet<PathBuf>> {
+        let account = self.account.open()?;
+        crate::fleet::cache::registered_roots(account.as_ref(), &self.fleet_cache)
     }
 
     /// The trusted anchors every removal starts from, as configured: an entry below one is
@@ -772,8 +779,15 @@ pub(crate) enum Detail<'a> {
 const WARM_ROOTS: &str = ".af-warm-cache-roots.v1";
 const STATE_HOMES: &str = ".af-storage-state-homes.v1";
 
-fn registered_producer_roots(inventory: &mut Inventory, registry: &str) -> BTreeSet<PathBuf> {
-    crate::fleet::cache::registered_producer_roots(registry).unwrap_or_else(|error| {
+fn registered_producer_roots(
+    roots: &Roots,
+    inventory: &mut Inventory,
+    registry: &str,
+) -> BTreeSet<PathBuf> {
+    let read = roots.account.open().and_then(|account| {
+        crate::fleet::cache::registered_producer_roots(account.as_ref(), registry)
+    });
+    read.unwrap_or_else(|error| {
         inventory.problems.push(Problem {
             path: PathBuf::from(registry),
             reason: error.to_string(),
@@ -782,14 +796,13 @@ fn registered_producer_roots(inventory: &mut Inventory, registry: &str) -> BTree
     })
 }
 
-/// Take stock of the default roots and registered Stores. Registry reads can restore owner
-/// access to Darwin symlinks created under a restrictive umask.
+/// Take stock of the default roots and registered Stores.
 pub(crate) fn inventory(roots: &Roots, detail: Detail<'_>) -> Inventory {
     let mut inventory = Inventory::default();
     let admission = matches!(detail, Detail::Admission { .. });
     let mut warm_roots = BTreeSet::from([roots.warm.clone()]);
     if admission || detail == Detail::Tasks {
-        warm_roots.extend(registered_producer_roots(&mut inventory, WARM_ROOTS));
+        warm_roots.extend(registered_producer_roots(roots, &mut inventory, WARM_ROOTS));
         warm_roots = warm_roots
             .iter()
             .map(|root| config::canonical_root(root))
@@ -798,7 +811,7 @@ pub(crate) fn inventory(roots: &Roots, detail: Detail<'_>) -> Inventory {
     for root in &warm_roots {
         warm_keys(root, &mut inventory, admission);
     }
-    let cache_roots = match crate::fleet::cache::registered_roots(&roots.fleet_cache) {
+    let cache_roots = match roots.registered_fleet_roots() {
         Ok(paths) => paths,
         Err(error) => {
             inventory.problems.push(Problem {
@@ -848,7 +861,7 @@ pub(crate) fn inventory(roots: &Roots, detail: Detail<'_>) -> Inventory {
     if let Detail::Admission { origin_state_home } = detail {
         let state = &roots.telemetry.state_root;
         projects.extend(listed(&mut inventory, &state.join("project")));
-        let mut homes = registered_producer_roots(&mut inventory, STATE_HOMES);
+        let mut homes = registered_producer_roots(roots, &mut inventory, STATE_HOMES);
         homes.insert(config::canonical_root(origin_state_home));
         for other in homes.into_iter().map(|home| home.join("af")) {
             if other == *state {
@@ -1102,7 +1115,7 @@ pub(crate) fn accounted(roots: &Roots) -> (Vec<Accounted>, Option<String>) {
     if let Some(path) = &roots.wake_authority {
         accounted.push(Accounted::new(path, "the OS-account wake authority Store"));
     }
-    let cache_error = match crate::fleet::cache::registered_roots(&roots.fleet_cache) {
+    let cache_error = match roots.registered_fleet_roots() {
         Ok(paths) => {
             accounted.extend(
                 paths
@@ -3589,7 +3602,10 @@ impl af_runtime::storage::StorageHost for MachineStorage {
     }
 
     fn hold_warm_writes(&self) -> Result<Option<Box<dyn Send>>, String> {
-        let account = open_storage_account()
+        let account = self
+            .roots
+            .account
+            .open()
             .map_err(|error| error.to_string())?
             .ok_or("Cannot determine the OS account home for storage admission")?;
         let warm = crate::fleet::cache::lock_storage_producers(
@@ -3724,22 +3740,37 @@ pub(crate) fn judge_floor(volumes: &[Volume], floor: u64) -> Result<(), String> 
     Ok(())
 }
 
-/// Open the private authority by OS account, independent of HOME and XDG overrides.
-pub(crate) fn open_storage_account() -> std::io::Result<Option<std::os::fd::OwnedFd>> {
-    use std::io;
+/// The account that owns the storage producer registries, independent of XDG roots.
+enum StorageAccount {
+    Machine,
+    #[cfg(test)]
+    Fixture(PathBuf),
+}
 
-    let Some(home) = config::machine_account_home().map_err(io::Error::other)? else {
-        return Ok(None);
-    };
-    let home = std::fs::canonicalize(home)?;
-    let relative = home.strip_prefix("/").map_err(io::Error::other)?;
-    let directory = af_sandbox::open_beneath(af_sandbox::open_anchor(Path::new("/"))?, relative)?;
-    if nix::sys::stat::fstat(&directory)?.st_uid != nix::unistd::geteuid().as_raw() {
-        return Err(io::Error::other(
-            "the storage account home is not owned by this user",
-        ));
+impl StorageAccount {
+    fn open(&self) -> std::io::Result<Option<std::os::fd::OwnedFd>> {
+        use std::io;
+
+        let home = match self {
+            Self::Machine => {
+                let Some(home) = config::machine_account_home().map_err(io::Error::other)? else {
+                    return Ok(None);
+                };
+                std::fs::canonicalize(home)?
+            }
+            #[cfg(test)]
+            Self::Fixture(home) => home.clone(),
+        };
+        let relative = home.strip_prefix("/").map_err(io::Error::other)?;
+        let directory =
+            af_sandbox::open_beneath(af_sandbox::open_anchor(Path::new("/"))?, relative)?;
+        if nix::sys::stat::fstat(&directory)?.st_uid != nix::unistd::geteuid().as_raw() {
+            return Err(io::Error::other(
+                "the storage account home is not owned by this user",
+            ));
+        }
+        Ok(Some(directory))
     }
-    Ok(Some(directory))
 }
 
 /// Coordinate cache writers and diskless origin readers across TMPDIR and XDG roots.
@@ -3747,7 +3778,8 @@ pub(crate) fn open_storage_account() -> std::io::Result<Option<std::os::fd::Owne
 pub(crate) fn lock_account_admission(
     mode: nix::fcntl::FlockArg,
 ) -> Result<nix::fcntl::Flock<std::os::fd::OwnedFd>, String> {
-    let home = open_storage_account()
+    let home = StorageAccount::Machine
+        .open()
         .map_err(|error| format!("Cannot open storage admission authority: {error}"))?
         .ok_or("Cannot determine the OS account home for storage admission")?;
     nix::fcntl::Flock::lock(home, mode)
@@ -3759,7 +3791,7 @@ pub(crate) fn hold_storage_producer()
 -> Result<Option<nix::fcntl::Flock<std::os::fd::OwnedFd>>, String> {
     use nix::fcntl::FlockArg;
 
-    let Some(account) = open_storage_account().ok().flatten() else {
+    let Some(account) = StorageAccount::Machine.open().ok().flatten() else {
         // Fleet staging requires this same account authority and will decline without it.
         return Ok(None);
     };
@@ -3807,7 +3839,7 @@ pub(crate) fn observation_storage_used(origin_state_home: &Path) -> Result<u64, 
     let mut telemetry: BTreeSet<_> = telemetry_roots(&roots, &mut stock, true)
         .into_iter()
         .collect();
-    for home in registered_producer_roots(&mut stock, STATE_HOMES) {
+    for home in registered_producer_roots(&roots, &mut stock, STATE_HOMES) {
         let state = home.join("af");
         if state != roots.telemetry.state_root {
             telemetry.extend(telemetry_roots_for(
