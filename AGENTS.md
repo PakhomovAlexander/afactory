@@ -104,8 +104,11 @@ review corpora belong in consuming repositories, not here.
   and a lease inherited by child processes. The fixture publishes that name after creating its
   lease marker. An independently launched AF client using the marked home, including through a
   symlink, takes its own lease at startup. AF's runtime recovery can remove the home after the
-  test process has exited and every lease descriptor has closed. Unmarked homes with the same
-  name pattern remain ordinary homes, including directly under `TMPDIR`. For standalone
+  test process has exited and every lease descriptor has closed. A locked sibling directory
+  identifies a removal even after the home has moved into its private claim. Independent clients
+  refuse startup through the direct path or a symlink until recovery has removed the claim.
+  Unmarked homes with the same name pattern remain ordinary homes, including directly under
+  `TMPDIR`. For standalone
   tests that run Tasks, place scratch on a volume with room for the production disk floor.
   A run ends with a sweep of what af keeps on the machine (ADR-0144), so always isolate the
   binary from the developer's Stores and campaigns.

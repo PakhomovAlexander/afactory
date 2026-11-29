@@ -163,11 +163,15 @@ fn a_zero_duration_flag_is_refused_before_the_task_file_is_read() {
 fn a_missing_goal_file_names_its_path_and_the_fix() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+    let scratch = root.join("scratch");
+    std::fs::create_dir(&scratch).unwrap();
+    let scratch = scratch.canonicalize().unwrap();
     let (repo, state) = crate::task_cli::fixture_named(root, "pagination");
     let planned = crate::common::af()
         .current_dir(&repo)
         .args(["task", "plan", "--file", "ticket.json", "--state"])
         .arg(&state)
+        .env("TMPDIR", &scratch)
         .output()
         .unwrap();
     assert!(planned.status.success(), "{}", err(&planned));
@@ -184,24 +188,55 @@ fn a_missing_goal_file_names_its_path_and_the_fix() {
         "--state",
         state.to_str().unwrap(),
     ];
-    let refused = af(&repo, &args);
-    assert_eq!(refused.status.code(), Some(1), "{}", err(&refused));
-    let said = err(&refused);
+    let run = |json: bool| {
+        let mut command = crate::common::af();
+        command
+            .args(args)
+            .current_dir(&repo)
+            .env("NO_COLOR", "1")
+            .env("TMPDIR", &scratch);
+        if json {
+            command.arg("--json");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{}", err(&output));
+        output
+    };
+    let cleanup = format!(
+        "af: removed 1 stale sandbox directory left by exited processes under {}",
+        scratch.display()
+    );
+    let stale = scratch.join("af-sandbox-2000000000-missing-goal");
+    let ordinary = err(&run(false));
+    let diagnostic = ordinary.trim_end_matches('\n');
     assert!(
-        said.contains(&format!("cannot open goal file {shown}: ")),
-        "{said}"
+        diagnostic.starts_with(&format!("af task: cannot open goal file {shown}: ")),
+        "{ordinary}"
     );
     assert!(
-        said.trim_end().ends_with(
+        diagnostic.ends_with(
             "; write the goal there, or pass --goal FILE naming an existing Markdown file"
         ),
-        "{said}"
+        "{ordinary}"
     );
-    let json = af(&repo, &[&args[..], &["--json"]].concat());
-    assert_eq!(json.status.code(), Some(1));
+    assert_eq!(ordinary.lines().count(), 1, "{ordinary}");
+
+    std::fs::create_dir(&stale).unwrap();
+    std::fs::write(stale.join("leftover"), b"abandoned").unwrap();
+    assert_eq!(err(&run(false)), format!("{ordinary}{cleanup}\n"));
+    assert!(!stale.exists());
+
+    std::fs::create_dir(&stale).unwrap();
+    let json = run(true);
     let document: Value = serde_json::from_slice(&json.stdout).unwrap();
     crate::schemas::valid(&crate::schemas::validator("error-v2.json"), &document);
     assert_eq!(document["cause"], "input_unreadable", "{document}");
+    assert_eq!(document["command"], "af task");
+    assert_eq!(document["exit_code"], 1);
+    assert_eq!(
+        document["error"],
+        diagnostic.strip_prefix("af task: ").unwrap()
+    );
     assert_eq!(
         document["details"],
         json!({"file": shown, "what": "goal file"})
@@ -213,4 +248,76 @@ fn a_missing_goal_file_names_its_path_and_the_fix() {
             state.display()
         )
     );
+    assert_eq!(err(&json), format!("{ordinary}{cleanup}\n"));
+    assert!(!stale.exists());
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn an_independent_client_refuses_a_test_home_after_cleanup_claims_it() {
+    use af_sandbox::removal::set_before_final_unlink;
+    use af_sandbox::stale::{TEST_HOME_LEASE, sweep_stale_sandboxes_in};
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let home = root.join("af-check-2000000000-test-home-claimed");
+    let alias = root.join("alias");
+    let alias_with_trailing_slash = alias.join("");
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(home.file_name().unwrap(), &alias).unwrap();
+
+    let client = |path: &Path| {
+        crate::common::af()
+            .arg("--version")
+            .env("HOME", path)
+            .output()
+            .unwrap()
+    };
+    for path in [&home, &alias, &alias_with_trailing_slash] {
+        let started = client(path);
+        assert!(started.status.success(), "{}", err(&started));
+    }
+
+    let marker = home.join(TEST_HOME_LEASE);
+    fs::write(&marker, []).unwrap();
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o400)).unwrap();
+    let claimed = af_sandbox::removal::claim_name(
+        std::process::id(),
+        af_sandbox::Identity::of(&home).unwrap(),
+    );
+    let observed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let witness = observed.clone();
+    set_before_final_unlink(Some(Box::new(move |name| {
+        if name == claimed {
+            witness.set(true);
+            assert!(!home.exists(), "HOME must already have been moved");
+            for path in [&home, &alias, &alias_with_trailing_slash] {
+                let refused = client(path);
+                assert_eq!(
+                    refused.status.code(),
+                    Some(1),
+                    "HOME={}: {}",
+                    path.display(),
+                    err(&refused)
+                );
+                let diagnostic = err(&refused);
+                assert!(
+                    diagnostic.contains(&format!("af: cannot hold test home {}", path.display())),
+                    "{diagnostic}"
+                );
+                assert!(
+                    diagnostic.contains("test home cleanup is in progress"),
+                    "{diagnostic}"
+                );
+                assert!(refused.stdout.is_empty());
+            }
+        }
+    })));
+    let report = sweep_stale_sandboxes_in(&root);
+    set_before_final_unlink(None);
+    assert!(observed.get(), "the sweep must claim the test home");
+    assert_eq!((report.removed, report.failed), (1, 0));
 }

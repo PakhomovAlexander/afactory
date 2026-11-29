@@ -60,6 +60,8 @@ pub(crate) const CHECK_PREFIX: &str = "af-check-";
 pub const TEST_HOME_TAG: &str = "test-home-";
 #[doc(hidden)]
 pub const TEST_HOME_LEASE: &str = ".test-home-lease";
+#[cfg(unix)]
+const TEST_HOME_REMOVAL_PREFIX: &str = ".af-test-home-removal-";
 
 /// The name prefix of the directory a Tree Digest spills its manifest runs into.
 const TREE_DIGEST_PREFIX: &str = af_source_git::digest::SPILL_PREFIX;
@@ -295,6 +297,11 @@ fn sweep_owned(
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return;
         }
+        #[cfg(unix)]
+        if prefixes.contains(&CHECK_PREFIX) && is_test_home_removal(&entry.file_name()) {
+            record_removal(finish_test_home_removal(root, &entry.file_name()), report);
+            continue;
+        }
         let Some(pid) = entry
             .file_name()
             .to_str()
@@ -329,7 +336,7 @@ fn sweep_owned(
             continue;
         }
         #[cfg(unix)]
-        let _test_home_lease = if is_test_home(&entry.file_name()) {
+        let test_home_lease = if is_test_home(&entry.file_name()) {
             match test_home_removal_lease(root, &entry.file_name(), &metadata) {
                 Ok(Some(lease)) => Some(lease),
                 // A published test home always has a marker. Leave ordinary homes alone.
@@ -351,12 +358,126 @@ fn sweep_owned(
             report.failed += 1;
             continue;
         }
+        #[cfg(unix)]
+        if let Some(_lease) = test_home_lease {
+            record_removal(
+                remove_test_home(root, &entry.file_name(), &metadata),
+                report,
+            );
+            continue;
+        }
         if remove_listed(root, &entry.file_name(), &metadata) {
             report.removed += 1;
         } else {
             report.failed += 1;
         }
     }
+}
+
+#[cfg(unix)]
+fn is_test_home_removal(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(TEST_HOME_REMOVAL_PREFIX))
+        .is_some_and(|home| is_test_home(home.as_ref()))
+}
+
+#[cfg(unix)]
+fn test_home_removal_name(home: &std::ffi::OsStr) -> String {
+    format!("{TEST_HOME_REMOVAL_PREFIX}{}", home.to_string_lossy())
+}
+
+#[cfg(unix)]
+fn record_removal(result: std::io::Result<bool>, report: &mut SweepReport) {
+    use std::io::ErrorKind;
+
+    match result {
+        Ok(true) => report.removed += 1,
+        Ok(false) => {}
+        Err(error) if error.kind() == ErrorKind::WouldBlock => report.live += 1,
+        Err(_) => report.failed += 1,
+    }
+}
+
+#[cfg(unix)]
+fn remove_test_home(
+    root: &Path,
+    name: &std::ffi::OsStr,
+    listed: &std::fs::Metadata,
+) -> std::io::Result<bool> {
+    use nix::sys::stat::{FchmodatFlags, Mode, fchmodat};
+    use rustix::fs::{RenameFlags, renameat_with};
+    use std::fs::{File, Permissions};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    // Publish a separately locked removal directory before renaming HOME. The original
+    // lease still excludes clients that saw its marker. Later clients can find this
+    // directory even after the original marker is unlinked from the nested claim.
+    let parent = crate::open_anchor(root)?;
+    let staging = private_tempdir_in(&format!("{CHECK_PREFIX}{}-", std::process::id()), root)?;
+    let staged_name = staging.path().file_name().unwrap();
+    fchmodat(
+        &parent,
+        staged_name,
+        Mode::S_IRWXU,
+        FchmodatFlags::NoFollowSymlink,
+    )?;
+    let directory = crate::open_beneath(&parent, Path::new(staged_name))?;
+    File::create_new(staging.path().join(TEST_HOME_LEASE))?
+        .set_permissions(Permissions::from_mode(0o400))?;
+    let identity = crate::Identity::of_descriptor(&directory)?;
+    let lease = open_test_home_lease(&directory)?;
+    rustix::fs::flock(&lease, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+    let removal = test_home_removal_name(name);
+    renameat_with(
+        &parent,
+        staged_name,
+        &parent,
+        removal.as_str(),
+        RenameFlags::NOREPLACE,
+    )?;
+    let _ = staging.keep();
+
+    let home_identity = crate::Identity {
+        device: listed.dev(),
+        inode: listed.ino(),
+        born: None,
+    };
+    crate::removal::remove_tree_into(&parent, &directory, name, home_identity)?;
+    crate::remove_tree_at(&parent, removal.as_ref(), Some(identity))?;
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn finish_test_home_removal(root: &Path, name: &std::ffi::OsStr) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+
+    let parent = crate::open_anchor(root)?;
+    let directory = match crate::open_beneath(&parent, Path::new(name)) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let lease = match open_test_home_lease(&directory) {
+        Ok(lease) => lease,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    rustix::fs::flock(&lease, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+    let identity = crate::Identity::of_descriptor(&directory)?;
+    let path = root.join(name);
+    let (_, left) = crate::removal::finish_abandoned_claims_at(&path, &directory);
+    if !left.is_empty() {
+        return Err(std::io::Error::other(left.join("\n")));
+    }
+    // A partial claim owned by a process that is still alive stays protected. The marker
+    // can be retired only when the directory holds nothing else.
+    for entry in std::fs::read_dir(&path)? {
+        if entry?.file_name() != TEST_HOME_LEASE {
+            return Ok(false);
+        }
+    }
+    crate::remove_tree_at(&parent, name, Some(identity))?;
+    Ok(true)
 }
 
 #[cfg(unix)]
@@ -381,7 +502,14 @@ pub fn hold_test_home(home: &Path) -> std::io::Result<Option<std::os::fd::OwnedF
     // must work even when HOME cannot be read or has a test-home-shaped name.
     let marker_path = home.join(TEST_HOME_LEASE);
     let Ok(observed_marker) = crate::Identity::of(&marker_path) else {
-        return Ok(None);
+        return if test_home_removal_exists(home) {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "test home cleanup is in progress",
+            ))
+        } else {
+            Ok(None)
+        };
     };
     let resolved = home.canonicalize()?;
     let Some(name) = resolved.file_name().filter(|name| is_test_home(name)) else {
@@ -412,6 +540,30 @@ pub fn hold_test_home(home: &Path) -> std::io::Result<Option<std::os::fd::OwnedF
     // using the fixture. The lock lasts until the last descriptor is closed.
     fcntl(&lease, FcntlArg::F_SETFD(FdFlag::empty()))?;
     Ok(Some(lease))
+}
+
+#[cfg(unix)]
+fn test_home_removal_exists(home: &Path) -> bool {
+    // A dangling HOME alias cannot be canonicalized. Follow its final links explicitly;
+    // path lookup still resolves links in the ancestor components.
+    let mut path: PathBuf = home.components().collect();
+    for _ in 0..40 {
+        if let Ok(target) = std::fs::read_link(&path) {
+            path = path.with_file_name(target).components().collect();
+            continue;
+        }
+        return path
+            .file_name()
+            .filter(|name| is_test_home(name))
+            .is_some_and(|name| {
+                let sibling = test_home_removal_name(name);
+                crate::open_anchor(path.parent().unwrap())
+                    .and_then(|parent| crate::open_beneath(parent, Path::new(&sibling)))
+                    .and_then(|directory| open_test_home_lease(&directory))
+                    .is_ok()
+            });
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -637,6 +789,42 @@ mod tests {
         assert!(hold_test_home(&home).unwrap().is_none());
         assert!(std::fs::symlink_metadata(&alias).unwrap().is_symlink());
         assert_eq!(std::fs::read_dir(&ordinary).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dead_test_home_removal_keeps_clients_out_until_the_sweep_finishes_it() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch
+            .path()
+            .join("af-check-2000000000-test-home-abandoned");
+        let alias = scratch.path().join("alias");
+        symlink(&home, &alias).unwrap();
+        let removal = scratch
+            .path()
+            .join(test_home_removal_name(home.file_name().unwrap()));
+        std::fs::create_dir(&removal).unwrap();
+        std::fs::set_permissions(&removal, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = removal.join(TEST_HOME_LEASE);
+        std::fs::write(&marker, []).unwrap();
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("leftover"), b"partial removal").unwrap();
+        let claim = removal.join(crate::removal::claim_name(
+            2_000_000_000,
+            crate::Identity::of(&home).unwrap(),
+        ));
+        std::fs::rename(&home, &claim).unwrap();
+
+        assert!(hold_test_home(&home).is_err());
+        assert!(hold_test_home(&alias).is_err());
+        let report = sweep_stale_sandboxes_in(scratch.path());
+        assert_eq!((report.removed, report.failed), (1, 0));
+        assert!(!removal.exists());
+        assert!(hold_test_home(&home).unwrap().is_none());
+        assert!(hold_test_home(&alias).unwrap().is_none());
     }
 
     #[test]
