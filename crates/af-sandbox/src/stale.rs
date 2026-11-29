@@ -329,16 +329,22 @@ fn sweep_owned(
             continue;
         }
         #[cfg(unix)]
-        let _test_home_lease = match test_home_removal_lease(root, &entry.file_name(), &metadata) {
-            Ok(lease) => lease,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                report.live += 1;
-                continue;
+        let _test_home_lease = if is_test_home(&entry.file_name()) {
+            match test_home_removal_lease(root, &entry.file_name(), &metadata) {
+                Ok(Some(lease)) => Some(lease),
+                // A published test home always has a marker. Leave ordinary homes alone.
+                Ok(None) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    report.live += 1;
+                    continue;
+                }
+                Err(_) => {
+                    report.failed += 1;
+                    continue;
+                }
             }
-            Err(_) => {
-                report.failed += 1;
-                continue;
-            }
+        } else {
+            None
         };
         if !observation && crate::container::recover_worker_storage(&path).is_err() {
             // Keep the intent; an unconfirmed cleanup is preserved for the operator.
@@ -362,29 +368,41 @@ fn is_test_home(name: &std::ffi::OsStr) -> bool {
         .is_some_and(|random| !random.is_empty())
 }
 
-/// Hold the lease of the standalone integration-test home named by HOME. Its reserved name
-/// still identifies the home if a concurrent sweep has already claimed or removed it.
+/// Hold the lease of a marked standalone integration-test home, including through a HOME alias.
 #[cfg(unix)]
 #[doc(hidden)]
 pub fn hold_test_home(home: &Path) -> std::io::Result<Option<std::os::fd::OwnedFd>> {
     use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 
-    let Some(name) = home.file_name().filter(|name| is_test_home(name)) else {
-        return Ok(None);
-    };
     if !home.is_absolute() {
         return Ok(None);
     }
-    let parent = crate::open_anchor(home.parent().unwrap())?;
+    // Probe through HOME as supplied. Without evidence of a marker, ordinary startup
+    // must work even when HOME cannot be read or has a test-home-shaped name.
+    let marker_path = home.join(TEST_HOME_LEASE);
+    let Ok(observed_marker) = crate::Identity::of(&marker_path) else {
+        return Ok(None);
+    };
+    let resolved = home.canonicalize()?;
+    let Some(name) = resolved.file_name().filter(|name| is_test_home(name)) else {
+        return if crate::Identity::of(&marker_path)? == observed_marker {
+            Ok(None)
+        } else {
+            Err(std::io::Error::other(
+                "test home changed during lease acquisition",
+            ))
+        };
+    };
+    let parent = crate::open_anchor(resolved.parent().unwrap())?;
     let directory = crate::open_beneath(&parent, Path::new(name))?;
     let lease = open_test_home_lease(&directory)?;
     rustix::fs::flock(&lease, rustix::fs::FlockOperation::NonBlockingLockShared)?;
-    // A sweep can finish between open and flock. Check that the name still binds
-    // the held directory and marker before any command can use HOME.
-    let current = crate::open_beneath(&parent, Path::new(name))?;
+    // A sweep can finish between open and flock. Recheck the original spelling as well
+    // so an alias must still reach the held directory and the marker we observed.
+    let current = crate::open_anchor(home)?;
     if crate::Identity::of_descriptor(&directory)? != crate::Identity::of_descriptor(&current)?
-        || crate::Identity::of_descriptor(&lease)?
-            != crate::Identity::of_descriptor(open_test_home_lease(&current)?)?
+        || crate::Identity::of_descriptor(&lease)? != observed_marker
+        || crate::Identity::of(&marker_path)? != observed_marker
     {
         return Err(std::io::Error::other(
             "test home changed during lease acquisition",
@@ -433,22 +451,22 @@ fn test_home_removal_lease(
     name: &std::ffi::OsStr,
     listed: &std::fs::Metadata,
 ) -> std::io::Result<Option<std::os::fd::OwnedFd>> {
+    use nix::errno::Errno;
+    use nix::fcntl::AtFlags;
+    use nix::sys::stat::fstatat;
     use std::os::unix::fs::MetadataExt;
 
-    if !is_test_home(name) {
-        return Ok(None);
-    }
     let directory = crate::open_beneath(crate::open_anchor(root)?, Path::new(name))?;
     let identity = crate::Identity::of_descriptor(&directory)?;
     if identity.device != listed.dev() || identity.inode != listed.ino() {
         return Err(std::io::Error::other("test home changed before removal"));
     }
-    let lease = match open_test_home_lease(&directory) {
-        Ok(lease) => lease,
-        // The test process can die before it creates the lease or starts any children.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
+    match fstatat(&directory, TEST_HOME_LEASE, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(_) => {}
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let lease = open_test_home_lease(&directory)?;
     rustix::fs::flock(&lease, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
     Ok(Some(lease))
 }
@@ -569,7 +587,9 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let home = scratch.path().join("af-check-2000000000-test-home-lease");
         let marker = home.join(TEST_HOME_LEASE);
-        let ordinary = scratch.path().join("customer-home");
+        let ordinary = scratch
+            .path()
+            .join("af-check-2000000000-test-home-customer");
         std::fs::create_dir(&ordinary).unwrap();
         std::fs::set_permissions(&ordinary, std::fs::Permissions::from_mode(0o555)).unwrap();
         assert!(hold_test_home(&ordinary).unwrap().is_none());
@@ -581,11 +601,11 @@ mod tests {
 
         std::fs::create_dir(&home).unwrap();
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(hold_test_home(&home).is_err());
-        let incomplete = scratch.path().join("af-check-2000000000-test-home-pending");
+        assert!(hold_test_home(&home).unwrap().is_none());
+        let incomplete = scratch.path().join("af-check-2000000000-pending");
         std::fs::create_dir(&incomplete).unwrap();
         std::fs::set_permissions(&incomplete, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::write(incomplete.join("lease.pending"), []).unwrap();
+        std::fs::write(incomplete.join(TEST_HOME_LEASE), []).unwrap();
         symlink(&ordinary, &marker).unwrap();
         assert!(hold_test_home(&home).is_err());
         let report = sweep_stale_sandboxes_in(scratch.path());
@@ -597,22 +617,26 @@ mod tests {
         std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o400)).unwrap();
 
         let listed = home.metadata().unwrap();
+        let alias = scratch.path().join("alias");
+        symlink(&home, &alias).unwrap();
         let exclusive = test_home_removal_lease(scratch.path(), home.file_name().unwrap(), &listed)
             .unwrap()
             .unwrap();
         assert_eq!(
-            hold_test_home(&home).unwrap_err().kind(),
+            hold_test_home(&alias).unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
         drop(exclusive);
         let first = hold_test_home(&home).unwrap().unwrap();
-        let second = hold_test_home(&home).unwrap().unwrap();
+        let second = hold_test_home(&alias).unwrap().unwrap();
         drop(first);
         let report = sweep_stale_sandboxes_in(scratch.path());
         assert_eq!((report.live, report.removed, report.failed), (1, 0, 0));
         drop(second);
         assert_eq!(sweep_stale_sandboxes_in(scratch.path()).removed, 1);
-        assert!(hold_test_home(&home).is_err());
+        assert!(hold_test_home(&home).unwrap().is_none());
+        assert!(std::fs::symlink_metadata(&alias).unwrap().is_symlink());
+        assert_eq!(std::fs::read_dir(&ordinary).unwrap().count(), 0);
     }
 
     #[test]

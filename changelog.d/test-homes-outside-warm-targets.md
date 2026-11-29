@@ -2,5 +2,7 @@
   a reusable Cargo target, including when the test executable runs from a relocated target.
   Keep standalone homes available to surviving children and independent AF clients after the
   test parent exits. Reclaim interrupted executable staging from reusable Cargo targets.
+- Preserve startup for ordinary homes with test-fixture-shaped names, including symlinks and
+  homes under `TMPDIR`. Keep marked test homes leased when clients reach them through a symlink.
 - Exercise the exact gate-retry refusal both with and without an abandoned sandbox, and report
   exit status and both output streams when the registered Store or Git setup fixture fails.

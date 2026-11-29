@@ -101,9 +101,11 @@ review corpora belong in consuming repositories, not here.
   location (`TMPDIR` when set). Reusable Cargo targets must stay free of the registry links
   AF creates in test homes. Check-runtime cleanup removes these homes after the gate finishes,
   including after interruption. Standalone test homes use PID-scoped check-runtime naming
-  and a lease inherited by child processes. An independently launched AF client using that
-  marked home takes its own lease at startup. AF's runtime recovery can remove the home after
-  the test process has exited and every lease descriptor has closed. For standalone
+  and a lease inherited by child processes. The fixture publishes that name after creating its
+  lease marker. An independently launched AF client using the marked home, including through a
+  symlink, takes its own lease at startup. AF's runtime recovery can remove the home after the
+  test process has exited and every lease descriptor has closed. Unmarked homes with the same
+  name pattern remain ordinary homes, including directly under `TMPDIR`. For standalone
   tests that run Tasks, place scratch on a volume with room for the production disk floor.
   A run ends with a sweep of what af keeps on the machine (ADR-0144), so always isolate the
   binary from the developer's Stores and campaigns.

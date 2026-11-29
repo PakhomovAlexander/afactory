@@ -175,16 +175,12 @@ pub fn private_home_env() -> Vec<(&'static str, PathBuf)> {
     static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     let home = HOME.get_or_init(|| {
         let check_scratch = std::env::var_os("AF_CHECK_SCRATCH");
-        let prefix = if check_scratch.is_some() {
-            "af-test-".to_owned()
-        } else {
-            format!(
-                "af-check-{}-{}",
-                std::process::id(),
-                af_sandbox::stale::TEST_HOME_TAG
-            )
-        };
         let standalone = check_scratch.is_none();
+        let prefix = if standalone {
+            format!("af-check-{}-", std::process::id())
+        } else {
+            "af-test-".to_owned()
+        };
         let scratch = check_scratch.map_or_else(std::env::temp_dir, PathBuf::from);
         let built_target = Path::new(env!("CARGO_TARGET_TMPDIR")).parent().unwrap();
         let targets = [
@@ -202,7 +198,7 @@ pub fn private_home_env() -> Vec<(&'static str, PathBuf)> {
         // A gate's CheckRuntime owns its scratch. A standalone home is swept only when
         // the test process has exited and all client and inherited leases are closed.
         if standalone {
-            hold_test_home_lease(home.path());
+            return publish_standalone_home(home, &prefix);
         }
         home.keep()
     });
@@ -236,21 +232,29 @@ fn active_test_target(built_target: &Path) -> Option<PathBuf> {
     Some(target.to_path_buf())
 }
 
-fn hold_test_home_lease(home: &Path) {
+fn publish_standalone_home(staged: tempfile::TempDir, prefix: &str) -> PathBuf {
+    use af_sandbox::stale::{TEST_HOME_LEASE, TEST_HOME_TAG, hold_test_home};
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
     use std::fs::{File, Permissions};
     use std::os::unix::fs::PermissionsExt;
 
+    // Recover interrupted setup as an ordinary check runtime. Publish the standalone
+    // name only once the marker is complete, so a missing marker never authorizes removal.
+    File::create_new(staged.path().join(TEST_HOME_LEASE))
+        .unwrap()
+        .set_permissions(Permissions::from_mode(0o400))
+        .unwrap();
+    let name = staged.path().file_name().unwrap().to_str().unwrap();
+    let suffix = name.strip_prefix(prefix).unwrap();
+    let home = staged
+        .path()
+        .with_file_name(format!("{prefix}{TEST_HOME_TAG}{suffix}"));
+    renameat_with(CWD, staged.path(), CWD, &home, RenameFlags::NOREPLACE).unwrap();
+    let _ = staged.keep();
+
     static LEASE: std::sync::OnceLock<std::os::fd::OwnedFd> = std::sync::OnceLock::new();
-    LEASE.get_or_init(|| {
-        let path = home.join(af_sandbox::stale::TEST_HOME_LEASE);
-        let pending = path.with_extension("pending");
-        File::create_new(&pending)
-            .unwrap()
-            .set_permissions(Permissions::from_mode(0o400))
-            .unwrap();
-        std::fs::rename(pending, path).unwrap();
-        af_sandbox::stale::hold_test_home(home).unwrap().unwrap()
-    });
+    LEASE.get_or_init(|| hold_test_home(&home).unwrap().unwrap());
+    home
 }
 
 fn create_test_home<'a>(
@@ -1114,6 +1118,7 @@ mod tests {
         use af_telemetry::level::Level;
         use af_telemetry::record::{Attrs, SealExit, SpanKind, SpanStatus};
         use af_telemetry::segment::writer::{Writer, WriterOptions};
+        use std::os::unix::fs::symlink;
         use std::os::unix::process::ExitStatusExt;
         use std::process::Stdio;
 
@@ -1163,26 +1168,29 @@ mod tests {
         let prior_state = std::fs::read(&live).unwrap();
         let account = scratch.join("account");
         provider_fixture_fs::create_dir(&account).unwrap();
+        let start_tail = |home: &Path, stdout: &Path| {
+            crate::task_interrupt::ChildGuard(Some(
+                Command::new(af_binary())
+                    .args(["telemetry", "tail", "--json"])
+                    .current_dir(&scratch)
+                    .env_clear()
+                    .env("TMPDIR", &scratch)
+                    .env("HOME", home)
+                    .env("XDG_CONFIG_HOME", home.join(".config"))
+                    .env("XDG_STATE_HOME", home.join(".local/state"))
+                    .env("XDG_CACHE_HOME", home.join(".cache"))
+                    .env("XDG_DATA_HOME", home.join(".local/share"))
+                    .env("XDG_BIN_HOME", home.join(".local/bin"))
+                    .env("AF_TEST_WAKE_ACCOUNT_HOME", &account)
+                    .env("AF_SELF_OFFLINE", "1")
+                    .stdout(std::fs::File::create(stdout).unwrap())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            ))
+        };
         let stdout = scratch.join("tail.stdout");
-        let mut tail = crate::task_interrupt::ChildGuard(Some(
-            Command::new(af_binary())
-                .args(["telemetry", "tail", "--json"])
-                .current_dir(&scratch)
-                .env_clear()
-                .env("TMPDIR", &scratch)
-                .env("HOME", &home)
-                .env("XDG_CONFIG_HOME", home.join(".config"))
-                .env("XDG_STATE_HOME", &state)
-                .env("XDG_CACHE_HOME", home.join(".cache"))
-                .env("XDG_DATA_HOME", home.join(".local/share"))
-                .env("XDG_BIN_HOME", home.join(".local/bin"))
-                .env("AF_TEST_WAKE_ACCOUNT_HOME", account)
-                .env("AF_SELF_OFFLINE", "1")
-                .stdout(std::fs::File::create(&stdout).unwrap())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        ));
+        let mut tail = start_tail(&home, &stdout);
         let client = tail.0.as_mut().unwrap();
         wait_for_fixture(client, || {
             std::fs::read_to_string(&stdout).is_ok_and(|output| output.contains("af.fixture.ready"))
@@ -1199,14 +1207,33 @@ mod tests {
         );
         assert_eq!(std::fs::read(&live).unwrap(), prior_state);
 
+        let alias = scratch.join("aliased-home");
+        symlink(&home, &alias).unwrap();
+        let alias_stdout = scratch.join("alias-tail.stdout");
+        let mut alias_tail = start_tail(&alias, &alias_stdout);
+        let alias_client = alias_tail.0.as_mut().unwrap();
+        wait_for_fixture(alias_client, || {
+            std::fs::read_to_string(&alias_stdout)
+                .is_ok_and(|output| output.contains("af.fixture.ready"))
+        });
+        client.kill().unwrap();
+        assert_eq!(client.wait().unwrap().signal(), Some(nix::libc::SIGKILL));
+        let report = af_sandbox::sweep_stale_sandboxes_in(&scratch);
+        assert_eq!((report.live, report.removed, report.failed), (1, 0, 0));
+        assert_eq!(
+            std::fs::read(home.join("marker")).unwrap(),
+            b"fixture state"
+        );
+        assert_eq!(std::fs::read(&live).unwrap(), prior_state);
+
         writer.event(&span, "af.fixture.finished", Attrs::new());
         writer.span_end(&span, SpanStatus::Ok, Attrs::new(), 0);
         writer.finish(SealExit::Ok).unwrap().unwrap();
-        wait_for_fixture(client, || {
-            std::fs::read_to_string(&stdout)
+        wait_for_fixture(alias_client, || {
+            std::fs::read_to_string(&alias_stdout)
                 .is_ok_and(|output| output.contains("af.fixture.finished"))
         });
-        let output = tail.0.take().unwrap().wait_with_output().unwrap();
+        let output = alias_tail.0.take().unwrap().wait_with_output().unwrap();
         assert!(output.status.success(), "{}", err(&output));
         let report = af_sandbox::sweep_stale_sandboxes_in(&scratch);
         assert_eq!((report.live, report.removed, report.failed), (0, 1, 0));
@@ -1230,24 +1257,45 @@ mod tests {
 
     #[test]
     fn read_only_invocation_leaves_an_ordinary_home_untouched() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{PermissionsExt, symlink};
 
         let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("customer-home");
-        std::fs::create_dir(&home).unwrap();
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let output = Command::new(af_binary())
-            .args(["--help"])
-            .current_dir(root.path())
-            .env_clear()
-            .env("HOME", &home)
-            .env("AF_SELF_OFFLINE", "1")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", err(&output));
-        assert!(out(&output).contains("Usage:"));
-        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
-        assert_eq!(home.metadata().unwrap().permissions().mode() & 0o777, 0o555);
+        let scratch = root.path().join("scratch");
+        let users = root.path().join("users");
+        std::fs::create_dir(&scratch).unwrap();
+        std::fs::create_dir(&users).unwrap();
+        for parent in [&users, &scratch] {
+            let name = "af-check-2000000000-test-home-buildagent";
+            let home = parent.join(name);
+            std::fs::create_dir(&home).unwrap();
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let links = tempfile::tempdir_in(root.path()).unwrap();
+            let alias = links.path().join(name);
+            symlink(&home, &alias).unwrap();
+            for path in [&home, &alias] {
+                for (arg, expected) in [("--version", "af "), ("--help", "Usage:")] {
+                    let output = Command::new(af_binary())
+                        .arg(arg)
+                        .current_dir(root.path())
+                        .env_clear()
+                        .env("TMPDIR", &scratch)
+                        .env("HOME", path)
+                        .env("AF_SELF_OFFLINE", "1")
+                        .output()
+                        .unwrap();
+                    assert!(
+                        output.status.success(),
+                        "{arg} {}: {}",
+                        path.display(),
+                        err(&output)
+                    );
+                    assert!(output.stderr.is_empty(), "{}", err(&output));
+                    assert!(out(&output).contains(expected), "{}", out(&output));
+                }
+            }
+            assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+            assert_eq!(home.metadata().unwrap().permissions().mode() & 0o777, 0o555);
+        }
     }
 
     #[test]
