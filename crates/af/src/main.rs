@@ -217,6 +217,21 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Standalone test fixtures may be shared with an independently launched AF client.
+    // Admit that client before self-management or any command can use the private home.
+    let _test_home = match config::home() {
+        Ok(home) => match af_sandbox::stale::hold_test_home(&home) {
+            Ok(lease) => lease,
+            Err(error) => {
+                eprintln!(
+                    "af: cannot hold test home {}: {error}",
+                    terminal_text(&home.to_string_lossy())
+                );
+                std::process::exit(1);
+            }
+        },
+        Err(_) => None,
+    };
     // The calibration loop of a laboratory slowdown trial runs inside this process, before
     // anything else (ADR-0181); a build without `perf-calibration` refuses its control.
     if let Err(error) = af_contracts::perf_calibration::configure_from_env() {

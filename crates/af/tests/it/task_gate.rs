@@ -478,7 +478,10 @@ fn a_failed_gate_is_retried_on_the_same_candidate_and_continues_into_review() {
     );
 
     // A verified Task has no failed gate left to retry.
-    let (code, stdout, stderr) = fixture.af(&["task", "run", "gate-retry", "--retry-gate"]);
+    let (code, stdout, stderr) = fixture.af_env(
+        &[("TMPDIR", scratch.path().to_str().unwrap())],
+        &["task", "run", "gate-retry", "--retry-gate"],
+    );
     assert_eq!(code, 1, "{stdout}");
     assert!(
         stderr.trim_end().ends_with(

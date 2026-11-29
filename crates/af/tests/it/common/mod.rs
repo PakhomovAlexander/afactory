@@ -200,7 +200,7 @@ pub fn private_home_env() -> Vec<(&'static str, PathBuf)> {
         )
         .unwrap_or_else(|error| panic!("creating test home in {}: {error}", scratch.display()));
         // A gate's CheckRuntime owns its scratch. A standalone home is swept only when
-        // the test process has exited and all inherited copies of its lease are closed.
+        // the test process has exited and all client and inherited leases are closed.
         if standalone {
             hold_test_home_lease(home.path());
         }
@@ -237,24 +237,19 @@ fn active_test_target(built_target: &Path) -> Option<PathBuf> {
 }
 
 fn hold_test_home_lease(home: &Path) {
-    use nix::fcntl::{FcntlArg, FdFlag, Flock, FlockArg, fcntl};
     use std::fs::{File, Permissions};
     use std::os::unix::fs::PermissionsExt;
 
-    static LEASE: std::sync::OnceLock<Flock<File>> = std::sync::OnceLock::new();
+    static LEASE: std::sync::OnceLock<std::os::fd::OwnedFd> = std::sync::OnceLock::new();
     LEASE.get_or_init(|| {
         let path = home.join(af_sandbox::stale::TEST_HOME_LEASE);
-        File::create_new(&path)
+        let pending = path.with_extension("pending");
+        File::create_new(&pending)
             .unwrap()
             .set_permissions(Permissions::from_mode(0o400))
             .unwrap();
-        let lease = Flock::lock(File::open(path).unwrap(), FlockArg::LockShared)
-            .map_err(|(_, error)| error)
-            .unwrap();
-        // Even callers that apply private_home_env to their own Command inherit the
-        // lease. Expose only a read-only descriptor for the empty lease file.
-        fcntl(&*lease, FcntlArg::F_SETFD(FdFlag::empty())).unwrap();
-        lease
+        std::fs::rename(pending, path).unwrap();
+        af_sandbox::stale::hold_test_home(home).unwrap().unwrap()
     });
 }
 
@@ -716,7 +711,8 @@ pub fn private_af() -> &'static Path {
         // where the existing PID-named executable cleanup also reaps it.
         let source = af_binary();
         let directory = executables::directory(&executables::profile());
-        let staging = private_tempdir_in(&directory, "af-private-").unwrap();
+        let staging =
+            private_tempdir_in(&directory, &executables::private_staging_prefix()).unwrap();
         let staged = staging.path().join("af");
         copy_by_a_child(source, &staged);
         let copy = staging
@@ -1111,6 +1107,171 @@ mod tests {
             .map(|entry| std::fs::read_link(entry.unwrap().path()).unwrap())
             .collect();
         assert_eq!(state_homes, [home.join(".local/state")]);
+    }
+
+    #[test]
+    fn standalone_home_survives_for_an_independent_telemetry_client() {
+        use af_telemetry::level::Level;
+        use af_telemetry::record::{Attrs, SealExit, SpanKind, SpanStatus};
+        use af_telemetry::segment::writer::{Writer, WriterOptions};
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Stdio;
+
+        const READY: &str = "AF_TEST_INDEPENDENT_HOME_READY";
+        const TEST: &str =
+            "common::tests::standalone_home_survives_for_an_independent_telemetry_client";
+        if let Some(ready) = std::env::var_os(READY) {
+            let env = private_home_env();
+            let home = &env[0].1;
+            std::fs::write(home.join("marker"), b"fixture state").unwrap();
+            std::fs::write(ready, []).unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch.path().canonicalize().unwrap();
+        let ready = scratch.join("ready");
+        let mut creator = crate::task_interrupt::ChildGuard(Some(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env_clear()
+                .env("TMPDIR", &scratch)
+                .env(READY, &ready)
+                .spawn()
+                .unwrap(),
+        ));
+        let creator = creator.0.as_mut().unwrap();
+        wait_for_fixture(creator, || ready.is_file());
+        let prefix = format!("af-check-{}-test-home-", creator.id());
+        let home = std::fs::read_dir(&scratch)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .unwrap()
+            .path();
+        let state = home.join(".local/state");
+        let telemetry = state.join("af/telemetry");
+        let writer = Writer::new(WriterOptions::new(telemetry, Level::Spans)).unwrap();
+        let span = writer
+            .span_start(None, None, "af.command", SpanKind::Internal, Attrs::new())
+            .unwrap();
+        writer.event(&span, "af.fixture.ready", Attrs::new());
+        writer.flush();
+        let live = writer.path().unwrap();
+        let prior_state = std::fs::read(&live).unwrap();
+        let account = scratch.join("account");
+        provider_fixture_fs::create_dir(&account).unwrap();
+        let stdout = scratch.join("tail.stdout");
+        let mut tail = crate::task_interrupt::ChildGuard(Some(
+            Command::new(af_binary())
+                .args(["telemetry", "tail", "--json"])
+                .current_dir(&scratch)
+                .env_clear()
+                .env("TMPDIR", &scratch)
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("XDG_STATE_HOME", &state)
+                .env("XDG_CACHE_HOME", home.join(".cache"))
+                .env("XDG_DATA_HOME", home.join(".local/share"))
+                .env("XDG_BIN_HOME", home.join(".local/bin"))
+                .env("AF_TEST_WAKE_ACCOUNT_HOME", account)
+                .env("AF_SELF_OFFLINE", "1")
+                .stdout(std::fs::File::create(&stdout).unwrap())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ));
+        let client = tail.0.as_mut().unwrap();
+        wait_for_fixture(client, || {
+            std::fs::read_to_string(&stdout).is_ok_and(|output| output.contains("af.fixture.ready"))
+        });
+        creator.kill().unwrap();
+        assert_eq!(creator.wait().unwrap().signal(), Some(nix::libc::SIGKILL));
+
+        let report = af_sandbox::sweep_stale_sandboxes_in(&scratch);
+        assert_eq!((report.live, report.removed, report.failed), (1, 0, 0));
+        assert_eq!(client.try_wait().unwrap(), None);
+        assert_eq!(
+            std::fs::read(home.join("marker")).unwrap(),
+            b"fixture state"
+        );
+        assert_eq!(std::fs::read(&live).unwrap(), prior_state);
+
+        writer.event(&span, "af.fixture.finished", Attrs::new());
+        writer.span_end(&span, SpanStatus::Ok, Attrs::new(), 0);
+        writer.finish(SealExit::Ok).unwrap().unwrap();
+        wait_for_fixture(client, || {
+            std::fs::read_to_string(&stdout)
+                .is_ok_and(|output| output.contains("af.fixture.finished"))
+        });
+        let output = tail.0.take().unwrap().wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", err(&output));
+        let report = af_sandbox::sweep_stale_sandboxes_in(&scratch);
+        assert_eq!((report.live, report.removed, report.failed), (0, 1, 0));
+        assert!(!home.exists());
+    }
+
+    fn wait_for_fixture(child: &mut std::process::Child, mut ready: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !ready() {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(ready(), "fixture exited before it was ready: {status}");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fixture did not get ready"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn read_only_invocation_leaves_an_ordinary_home_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("customer-home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let output = Command::new(af_binary())
+            .args(["--help"])
+            .current_dir(root.path())
+            .env_clear()
+            .env("HOME", &home)
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", err(&output));
+        assert!(out(&output).contains("Usage:"));
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+        assert_eq!(home.metadata().unwrap().permissions().mode() & 0o777, 0o555);
+    }
+
+    #[test]
+    fn executable_coordination_reaps_only_abandoned_private_staging() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let owner = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let abandoned = root.join(format!("af-private-{}-copy", owner.id()));
+        let active = root.join(format!("{}copy", executables::private_staging_prefix()));
+        let unrelated = root.join("other.2000000000");
+        for staging in [&abandoned, &active, &unrelated] {
+            std::fs::create_dir(staging).unwrap();
+            std::fs::write(staging.join("af"), b"partial copy").unwrap();
+        }
+        let mut owner = owner;
+        assert!(owner.wait().unwrap().success());
+        executables::prune_links(root);
+        assert!(!abandoned.exists());
+        for staging in [active, unrelated] {
+            assert_eq!(std::fs::read(staging.join("af")).unwrap(), b"partial copy");
+        }
     }
 
     #[test]

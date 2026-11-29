@@ -248,14 +248,33 @@ pub fn link(file: &Path, directory: &Path) -> PathBuf {
     mine
 }
 
-/// Remove the links of processes that have exited. A link names its process; a live process,
-/// or one whose number was reused, keeps it.
+const PRIVATE_STAGING: &str = "af-private-";
+
+pub fn private_staging_prefix() -> String {
+    format!("{PRIVATE_STAGING}{}-", std::process::id())
+}
+
+/// Remove links and private executable staging left by processes that have exited.
+/// A live process, or one whose number was reused, keeps its entries.
 pub fn prune_links(directory: &Path) {
     for entry in std::fs::read_dir(directory).unwrap().flatten() {
         let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let owner = name
+                .strip_prefix(PRIVATE_STAGING)
+                .and_then(|suffix| suffix.split_once('-'))
+                .filter(|(_, random)| {
+                    !random.is_empty() && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                })
+                .and_then(|(pid, _)| pid.parse::<i32>().ok());
+            if owner.is_some_and(|pid| pid > 0 && !alive(pid)) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+            continue;
+        }
         let Some(pid) = name
-            .to_str()
-            .and_then(|name| name.rsplit_once('.'))
+            .rsplit_once('.')
             .and_then(|(_, pid)| pid.parse::<i32>().ok())
         else {
             continue;
