@@ -516,12 +516,34 @@ fn allocation_bound(directory: &OwnedFd, len: u64) -> io::Result<u64> {
             Ok(len.div_ceil(huge_page) * huge_page)
         }
         EXT4_SUPER_MAGIC => {
-            // Clusters are power-of-two multiples of the block size, up to 1 GiB
-            // on older kernels. Rounding to that maximum bounds the entire data
-            // range. Four extents fit in the inode. A single external node can
-            // then hold (block_size - header) / entry_size entries. Beyond that,
+            // statvfs reports the block size even on bigalloc filesystems. A
+            // non-inline staging directory has a data block at offset zero,
+            // charged at a full cluster in st_blocks. Round its total charge
+            // up to a power of two so the bound is a multiple of the cluster.
+            let stat = nix::sys::stat::fstat(directory)?;
+            let cluster = if stat.st_size >= unit as i64 && stat.st_blocks > 0 {
+                (stat.st_blocks as u64)
+                    .saturating_mul(512)
+                    .checked_next_power_of_two()
+                    .ok_or_else(|| io::Error::other("unknown ext4 allocation unit"))?
+                    .max(unit)
+            } else {
+                // An inline directory has no data blocks. Ext4 reports free
+                // space as whole clusters unless a project quota adjusts it.
+                use rustix::fs::{IFlags, ioctl_getflags};
+                if ioctl_getflags(directory)?.contains(IFlags::PROJECT_INHERIT) {
+                    return Err(io::Error::other("unknown ext4 allocation unit"));
+                }
+                let free = volume.blocks_free();
+                let ratio = 1_u64
+                    .checked_shl(free.trailing_zeros())
+                    .ok_or_else(|| io::Error::other("unknown ext4 allocation unit"))?;
+                unit.checked_mul(ratio)
+                    .ok_or_else(|| io::Error::other("unknown ext4 allocation unit"))?
+            };
+            // Four extents fit in the inode. A single external node can then
+            // hold (block_size - header) / entry_size entries. Beyond that,
             // allow a node per logical block at each external tree level.
-            const MAX_CLUSTER: u64 = 1 << 30;
             let mapping = if blocks <= 4 {
                 0
             } else if blocks <= (unit.saturating_sub(12)) / 12 {
@@ -529,9 +551,18 @@ fn allocation_bound(directory: &OwnedFd, len: u64) -> io::Result<u64> {
             } else {
                 5 * blocks
             };
-            // An external xattr block and separate values for an inherited access
-            // ACL and security label can also be charged to the new file.
-            Ok((len.div_ceil(MAX_CLUSTER) + mapping + 3) * MAX_CLUSTER)
+            // Allow an xattr block and separately charged short attributes
+            // (Smack, EVM and fscrypt), plus the access ACL. SELinux may create
+            // a label inside the kernel, where the userspace xattr limit does
+            // not apply. Reserve the ext4 format limit if the directory is
+            // labeled or the label cannot be queried.
+            let acl = (64_u64 * 1024).div_ceil(cluster);
+            let selinux =
+                match rustix::fs::fgetxattr(directory, c"security.selinux", &mut [0_u8; 0]) {
+                    Err(rustix::io::Errno::NODATA | rustix::io::Errno::OPNOTSUPP) => 0,
+                    _ => (16_u64 * 1024 * 1024).div_ceil(cluster),
+                };
+            Ok((len.div_ceil(cluster) + mapping + 4 + acl + selinux).saturating_mul(cluster))
         }
         _ => Err(io::Error::other("unknown fleet cache allocation bound")),
     }

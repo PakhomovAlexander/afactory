@@ -1970,7 +1970,17 @@ fn cache_admission_small_record(volume: &Path, unit: u64) -> u64 {
     {
         use nix::sys::statfs::{EXT4_SUPER_MAGIC, TMPFS_MAGIC, statfs};
         match statfs(volume).unwrap().filesystem_type() {
-            EXT4_SUPER_MAGIC => return 4 << 30,
+            EXT4_SUPER_MAGIC => {
+                let cluster = std::env::var("AF_TEST_FLEET_EXPECT_CLUSTER_BYTES")
+                    .ok()
+                    .map_or(unit, |bytes| bytes.parse::<u64>().unwrap());
+                let selinux =
+                    match rustix::fs::getxattr(volume, c"security.selinux", &mut [0_u8; 0]) {
+                        Err(rustix::io::Errno::NODATA | rustix::io::Errno::OPNOTSUPP) => 0,
+                        _ => (16_u64 * 1024 * 1024).next_multiple_of(cluster),
+                    };
+                return 5 * cluster + (64_u64 * 1024).next_multiple_of(cluster) + selinux;
+            }
             TMPFS_MAGIC => {
                 return fs::read_to_string("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size")
                     .unwrap()
@@ -1985,16 +1995,21 @@ fn cache_admission_small_record(volume: &Path, unit: u64) -> u64 {
     unit
 }
 
-#[cfg(debug_assertions)]
-#[test]
-fn fleet_cache_staging_keeps_the_old_record_and_stays_within_budget() {
-    let machine = Machine::new();
-    let binary = std::env::var_os("AF_TEST_FLEET_PAIRED_BINARY").map(PathBuf::from);
-    let cli = |args: &[&str]| machine.af_using(binary.as_deref(), args);
-    let host_key = key(&machine, "host-key");
-    key(&machine, "management");
+fn offer_cache_pools(machine: &Machine, node: &str) {
+    machine.write(
+        "pools",
+        &json!({
+            "static": [], "dynamic": [], "release": "explicit",
+            "available": [{"node": node, "cpu_ids": [], "ram_gib": 1, "ssd_gib": 1}]
+        }),
+    );
+}
+
+fn connect_cache_broker(machine: &Machine, binary: Option<&Path>) {
+    let host_key = key(machine, "host-key");
+    key(machine, "management");
     link(
-        &machine,
+        machine,
         "management",
         "config/af/fleet/credentials/operator",
     );
@@ -2021,30 +2036,137 @@ case "$operation" in
 esac
 "#,
     );
-    let offer = |node: &str| {
-        machine.write(
-            "pools",
-            &json!({
-                "static": [], "dynamic": [], "release": "explicit",
-                "available": [{"node": node, "cpu_ids": [], "ram_gib": 1, "ssd_gib": 1}]
-            }),
-        );
-    };
-    offer("old-node");
+
+    offer_cache_pools(machine, "old-node");
     success(
-        cli(&[
-            "infra",
-            "connect",
-            "--context",
-            "lab",
-            "--from",
-            "lab.afcontext",
-            "--credential-ref",
-            "operator",
-        ])
-        .output()
-        .unwrap(),
+        machine
+            .af_using(
+                binary,
+                &[
+                    "infra",
+                    "connect",
+                    "--context",
+                    "lab",
+                    "--from",
+                    "lab.afcontext",
+                    "--credential-ref",
+                    "operator",
+                ],
+            )
+            .output()
+            .unwrap(),
     );
+}
+
+#[test]
+fn fleet_cache_recalls_a_small_record_under_a_sub_gib_budget() {
+    let machine = Machine::new();
+    if !cache_can_stage(&machine.path("state")) {
+        return;
+    }
+    connect_cache_broker(&machine, None);
+    let status = || {
+        as_json(
+            machine
+                .af(&["infra", "status", "--context", "lab", "--json"])
+                .env("AF_STORAGE__MAX_BYTES", "128MiB")
+                .output()
+                .unwrap(),
+        )
+    };
+    let fresh = status();
+    assert_eq!(fresh["inventory"]["observation"]["freshness"], "fresh");
+    assert!(
+        machine
+            .path("state/af/fleet-cache/lab/pools.json")
+            .is_file()
+    );
+    fs::write(machine.path("offline"), []).unwrap();
+    let stale = status();
+    assert_eq!(stale["inventory"]["observation"]["freshness"], "stale");
+    assert_eq!(stale["inventory"]["data"], fresh["inventory"]["data"]);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn fleet_cache_admission_sees_alternate_xdg_roots_and_refuses_unreadable_receipts() {
+    let machine = Machine::new();
+    if !cache_can_stage(&machine.path("state")) {
+        return;
+    }
+    connect_cache_broker(&machine, None);
+    let keys = tempfile::tempdir().unwrap();
+    let signer = common::Signer::new(keys.path());
+    let releases = common::Sandbox::new().with_key(&signer);
+    let version = "0.8.1";
+    releases.publish(version, false);
+    releases.sign(version, &signer, None);
+    let workspace = releases.path(&format!("cache/af/workspaces/{}", "a".repeat(32)));
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("build"), vec![1; 32 << 20]).unwrap();
+    success(
+        releases
+            .command(common::af_binary())
+            .env("AF_TEST_WAKE_ACCOUNT_HOME", machine.path("home"))
+            .args(["self", "install", version])
+            .output()
+            .unwrap(),
+    );
+    let release = releases.versions().join(version);
+    fs::write(release.join("retained"), vec![1; 32 << 20]).unwrap();
+
+    let used = |path| af_sandbox::storage::allocated_bytes(path).unwrap();
+    let total = machine.json(&["storage", "--json"])["total_bytes"]
+        .as_u64()
+        .unwrap();
+    let reserve = cache_admission_small_record(
+        &machine.path("state"),
+        destination_allocation_unit(&machine),
+    );
+    assert!(total >= used(&release) + used(&workspace));
+    let retained = used(&release).min(used(&workspace));
+    assert!(retained > reserve);
+    let status = |budget| {
+        let result = as_json(
+            machine
+                .af(&["infra", "status", "--context", "lab", "--json"])
+                .env("AF_STORAGE__MAX_BYTES", format!("{budget}B"))
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(result["inventory"]["observation"]["freshness"], "fresh");
+    };
+    let record = machine.path("state/af/fleet-cache/lab/pools.json");
+    // Omitting either retained entry would leave enough headroom to stage.
+    status(total - retained + reserve);
+    assert!(!record.exists());
+    let roomy = 128 << 20;
+    status(roomy);
+    assert!(record.is_file());
+    fs::remove_file(&record).unwrap();
+
+    let receipt = release.join("receipt.toml");
+    if nix::unistd::geteuid().is_root() {
+        // Root can read a mode-000 file. Use a directory to force a read error.
+        fs::remove_file(&receipt).unwrap();
+        fs::create_dir(&receipt).unwrap();
+    } else {
+        fs::set_permissions(&receipt, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let report = success(machine.af(&["storage", "--verbose"]).output().unwrap());
+    assert!(report.contains("receipt.toml"), "{report}");
+    status(roomy);
+    assert!(!record.exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn fleet_cache_staging_keeps_the_old_record_and_stays_within_budget() {
+    let machine = Machine::new();
+    let binary = std::env::var_os("AF_TEST_FLEET_PAIRED_BINARY").map(PathBuf::from);
+    let cli = |args: &[&str]| machine.af_using(binary.as_deref(), args);
+    connect_cache_broker(&machine, binary.as_deref());
+    let offer = |node| offer_cache_pools(&machine, node);
 
     let offline = machine.path("offline");
     let root = fs::canonicalize(machine.path("state"))

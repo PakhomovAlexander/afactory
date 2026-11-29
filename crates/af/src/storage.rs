@@ -162,6 +162,11 @@ impl Roots {
         crate::fleet::cache::registered_roots(account.as_ref(), &self.fleet_cache)
     }
 
+    fn registered_producer_roots(&self, registry: &str) -> std::io::Result<BTreeSet<PathBuf>> {
+        let account = self.account.open()?;
+        crate::fleet::cache::registered_producer_roots(account.as_ref(), registry)
+    }
+
     /// The trusted anchors every removal starts from, as configured: an entry below one is
     /// opened from it, every component below without following a link.
     fn anchors(&self) -> [&Path; 7] {
@@ -777,22 +782,23 @@ pub(crate) enum Detail<'a> {
 
 const WARM_ROOTS: &str = ".af-warm-cache-roots.v1";
 const STATE_HOMES: &str = ".af-storage-state-homes.v1";
+const WORKSPACE_ROOTS: &str = ".af-storage-workspace-roots.v1";
+const VERSION_ROOTS: &str = ".af-storage-version-roots.v1";
 
 fn registered_producer_roots(
     roots: &Roots,
     inventory: &mut Inventory,
     registry: &str,
 ) -> BTreeSet<PathBuf> {
-    let read = roots.account.open().and_then(|account| {
-        crate::fleet::cache::registered_producer_roots(account.as_ref(), registry)
-    });
-    read.unwrap_or_else(|error| {
-        inventory.problems.push(Problem {
-            path: PathBuf::from(registry),
-            reason: error.to_string(),
-        });
-        BTreeSet::new()
-    })
+    roots
+        .registered_producer_roots(registry)
+        .unwrap_or_else(|error| {
+            inventory.problems.push(Problem {
+                path: PathBuf::from(registry),
+                reason: error.to_string(),
+            });
+            BTreeSet::new()
+        })
 }
 
 /// Take stock of the default roots and registered Stores.
@@ -827,7 +833,14 @@ pub(crate) fn inventory(roots: &Roots, detail: Detail<'_>) -> Inventory {
     for root in &cache_roots {
         fleet_cache_inventory(roots, &mut inventory, root, &mut seen);
     }
-    for path in listed(&mut inventory, &roots.workspaces) {
+    let mut workspace_roots = registered_producer_roots(roots, &mut inventory, WORKSPACE_ROOTS);
+    workspace_roots.remove(&config::canonical_root(&roots.workspaces));
+    workspace_roots.insert(roots.workspaces.clone());
+    let workspaces: Vec<_> = workspace_roots
+        .iter()
+        .flat_map(|root| listed(&mut inventory, root))
+        .collect();
+    for path in workspaces {
         if path
             .file_name()
             .and_then(|name| name.to_str())
@@ -897,8 +910,6 @@ pub(crate) fn inventory(roots: &Roots, detail: Detail<'_>) -> Inventory {
     }
     if admission {
         list_admission_stores(&mut inventory, roots, projects, tasks, campaigns);
-        // The install catalog ignores unreadable directories when enumerating versions.
-        listed(&mut inventory, &roots.installs.versions);
     } else {
         inventory.delivered = delivered(roots, &projects);
         // The Surveys of at most so many Project Stores are read, in path order (the Store
@@ -953,28 +964,42 @@ pub(crate) fn inventory(roots: &Roots, detail: Detail<'_>) -> Inventory {
             }
         }
     }
-    match crate::self_management::installed_for_storage(&roots.installs) {
-        Ok(versions) => {
-            for version in versions {
-                let protected = version.protected.map(str::to_string);
-                measure_into(
-                    &mut inventory,
-                    roots,
-                    Kind::Version,
-                    &version.directory,
-                    |_| (version.installed_unix_ms, protected),
-                );
+    let mut version_roots = registered_producer_roots(roots, &mut inventory, VERSION_ROOTS);
+    version_roots.remove(&config::canonical_root(&roots.installs.versions));
+    version_roots.insert(roots.installs.versions.clone());
+    for root in &version_roots {
+        match crate::self_management::installed_for_storage(&roots.installs, root, admission) {
+            Ok(versions) => {
+                for version in versions {
+                    let protected = version.protected.map(str::to_string);
+                    measure_into(
+                        &mut inventory,
+                        roots,
+                        Kind::Version,
+                        &version.directory,
+                        |_| (version.installed_unix_ms, protected),
+                    );
+                }
             }
+            Err(reason) => inventory.problems.push(Problem {
+                path: root.clone(),
+                reason,
+            }),
         }
-        Err(reason) => inventory.problems.push(Problem {
-            path: PathBuf::from("versions"),
-            reason,
-        }),
     }
     if !admission {
         telemetry_inventory(roots, &mut inventory);
     }
-    abandoned_claims(roots, &registered, &mut inventory, cache_roots, warm_roots);
+    abandoned_claims(
+        roots,
+        &registered,
+        &mut inventory,
+        cache_roots
+            .into_iter()
+            .chain(workspace_roots)
+            .chain(version_roots),
+        warm_roots,
+    );
     inventory
 }
 
@@ -1109,7 +1134,7 @@ pub(crate) fn accounted(roots: &Roots) -> (Vec<Accounted>, Option<String>) {
     if let Some(path) = &roots.wake_authority {
         accounted.push(Accounted::new(path, "the OS-account wake authority Store"));
     }
-    let cache_error = match roots.registered_fleet_roots() {
+    let mut root_error = match roots.registered_fleet_roots() {
         Ok(paths) => {
             accounted.extend(
                 paths
@@ -1120,6 +1145,26 @@ pub(crate) fn accounted(roots: &Roots) -> (Vec<Accounted>, Option<String>) {
         }
         Err(error) => Some(format!("the fleet cache registry cannot be read: {error}")),
     };
+    for (registry, current, label) in [
+        (WORKSPACE_ROOTS, &roots.workspaces, "the warm Workspaces"),
+        (
+            VERSION_ROOTS,
+            &roots.installs.versions,
+            "the release installations",
+        ),
+    ] {
+        match roots.registered_producer_roots(registry) {
+            Ok(paths) => accounted.extend(
+                paths
+                    .iter()
+                    .filter(|path| *path != current)
+                    .map(|root| Accounted::new(root, label)),
+            ),
+            Err(error) => {
+                root_error.get_or_insert_with(|| format!("{registry} cannot be read: {error}"));
+            }
+        }
+    }
     let unknown = match registry::read(&roots.registry) {
         Ok(stores) => {
             for store in stores {
@@ -1129,7 +1174,7 @@ pub(crate) fn accounted(roots: &Roots) -> (Vec<Accounted>, Option<String>) {
         }
         Err(error) => Some(format!("the Store registry cannot be read: {error}")),
     };
-    (accounted, cache_error.or(unknown))
+    (accounted, root_error.or(unknown))
 }
 
 /// Every telemetry directory to inventory: each one registered, and the configured one when it
@@ -2527,20 +2572,18 @@ fn abandoned_claims(
     roots: &Roots,
     registered: &[registry::Registered],
     inventory: &mut Inventory,
-    cache_roots: BTreeSet<PathBuf>,
+    producer_roots: impl IntoIterator<Item = PathBuf>,
     warm_roots: BTreeSet<PathBuf>,
 ) {
     let mut parents: Vec<PathBuf> = warm_roots
         .iter()
         .flat_map(|root| listed(inventory, root))
         .collect();
-    parents.extend(cache_roots);
+    parents.extend(producer_roots);
     parents.extend([
-        roots.workspaces.clone(),
         roots.campaigns.clone(),
         roots.local_reviews.clone(),
         roots.tasks.clone(),
-        roots.installs.versions.clone(),
     ]);
     parents.extend(
         registered
@@ -3814,6 +3857,22 @@ pub(crate) fn hold_storage_producer()
     if let Ok(home) = config::state_home() {
         crate::fleet::cache::register_producer_root(&account, STATE_HOMES, &home)
             .map_err(|error| format!("Cannot register the storage state home: {error}"))?;
+    }
+    for (registry, root) in [
+        (
+            WORKSPACE_ROOTS,
+            config::cache_home().map(|home| home.join("af/workspaces")),
+        ),
+        (
+            VERSION_ROOTS,
+            config::data_home().map(|home| home.join("af/versions")),
+        ),
+    ] {
+        if let Ok(root) = root {
+            crate::fleet::cache::register_producer_root(&account, registry, &root).map_err(
+                |error| format!("Cannot register storage root {}: {error}", root.display()),
+            )?;
+        }
     }
     Ok(Some(guard))
 }

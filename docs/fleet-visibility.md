@@ -120,7 +120,11 @@ registrations as incomplete inventory. Cache admission requires complete account
 A cache write declines persistence while a Task or another AF storage producer holds the
 account's shared producer lock. When a cache writer already holds the exclusive lock,
 a producer waits through the staging and publication interval. Admission checks retained
-warm keys across registered cache roots, including when a Task has already exited.
+warm keys, warm Workspaces, and installed releases across registered roots, including
+when a Task has already exited or the CLI runs under different XDG roots. An unreadable
+install receipt makes inventory incomplete and prevents persistence. Storage sweeps keep
+releases in alternate data roots so the owning installation can apply its activation and
+pin protections.
 Admission resolves warm-key parent paths before measurement so a key reached through an
 intermediate symlink into a counted Project Store is charged once. The walk leaves symlinks
 at the key itself or within its tree unfollowed.
@@ -128,7 +132,8 @@ If a writer dies before publication, `af storage` counts the staged bytes. The n
 write or `af storage prune --apply` can reclaim them.
 
 Linux tmpfs admission rounds up to the maximum huge-page allocation unit. On ext4, the reservation
-covers the largest supported cluster and possible file mapping and attribute allocations.
+uses the staging directory's allocated blocks to bound the volume's cluster size and allows
+for possible file mapping and attribute allocations.
 On macOS APFS, admission rounds the new record up to the volume's allocation block size.
 The writer fills a fresh sparse file within its declared length, syncs it, and checks its
 allocated file bytes before publishing. AF inventory counts regular-file allocation. Shared
