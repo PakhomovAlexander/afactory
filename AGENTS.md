@@ -106,7 +106,8 @@ review corpora belong in consuming repositories, not here.
   symlink, takes its own lease at startup. AF's runtime recovery can remove the home after the
   test process has exited and every lease descriptor has closed. A locked sibling directory
   identifies a removal even after the home has moved into its private claim. Independent clients
-  refuse startup through the direct path or a symlink until recovery has removed the claim.
+  refuse startup through the direct path or a symlink until recovery has removed the claim,
+  including through a chain of 40 HOME symlinks on Linux.
   Unmarked homes with the same name pattern remain ordinary homes, including directly under
   `TMPDIR`. For standalone
   tests that run Tasks, place scratch on a volume with room for the production disk floor.

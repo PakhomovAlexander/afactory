@@ -269,6 +269,28 @@ fn an_independent_client_refuses_a_test_home_after_cleanup_claims_it() {
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
     symlink(home.file_name().unwrap(), &alias).unwrap();
 
+    let mut paths = vec![home.clone(), alias.clone(), alias_with_trailing_slash];
+    let over_limit = if cfg!(target_os = "linux") {
+        let mut previous = alias;
+        for hops in 2..=41 {
+            let path = root.join(format!("alias-{hops}"));
+            symlink(previous.file_name().unwrap(), &path).unwrap();
+            previous = path;
+            if matches!(hops, 39 | 40) {
+                assert_eq!(previous.canonicalize().unwrap(), home);
+                paths.push(previous.clone());
+            }
+        }
+        paths.push(root.join("alias-40/"));
+        assert_eq!(
+            fs::metadata(&previous).unwrap_err().raw_os_error(),
+            Some(nix::libc::ELOOP)
+        );
+        Some(previous)
+    } else {
+        None
+    };
+
     let client = |path: &Path| {
         crate::common::af()
             .arg("--version")
@@ -276,25 +298,37 @@ fn an_independent_client_refuses_a_test_home_after_cleanup_claims_it() {
             .output()
             .unwrap()
     };
-    for path in [&home, &alias, &alias_with_trailing_slash] {
+    let assert_started = move |path: &Path| {
         let started = client(path);
-        assert!(started.status.success(), "{}", err(&started));
+        assert!(
+            started.status.success(),
+            "HOME={}: {}",
+            path.display(),
+            err(&started)
+        );
+    };
+    for path in paths.iter().chain(&over_limit) {
+        assert_started(path);
     }
 
     let marker = home.join(TEST_HOME_LEASE);
     fs::write(&marker, []).unwrap();
     fs::set_permissions(&marker, fs::Permissions::from_mode(0o400)).unwrap();
+    for path in &paths {
+        assert_started(path);
+    }
     let claimed = af_sandbox::removal::claim_name(
         std::process::id(),
         af_sandbox::Identity::of(&home).unwrap(),
     );
     let observed = std::rc::Rc::new(std::cell::Cell::new(false));
     let witness = observed.clone();
+    let claimed_paths = paths.clone();
     set_before_final_unlink(Some(Box::new(move |name| {
         if name == claimed {
             witness.set(true);
             assert!(!home.exists(), "HOME must already have been moved");
-            for path in [&home, &alias, &alias_with_trailing_slash] {
+            for path in &claimed_paths {
                 let refused = client(path);
                 assert_eq!(
                     refused.status.code(),
@@ -314,10 +348,16 @@ fn an_independent_client_refuses_a_test_home_after_cleanup_claims_it() {
                 );
                 assert!(refused.stdout.is_empty());
             }
+            if let Some(path) = &over_limit {
+                assert_started(path);
+            }
         }
     })));
     let report = sweep_stale_sandboxes_in(&root);
     set_before_final_unlink(None);
     assert!(observed.get(), "the sweep must claim the test home");
     assert_eq!((report.removed, report.failed), (1, 0));
+    for path in &paths {
+        assert_started(path);
+    }
 }

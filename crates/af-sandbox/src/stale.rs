@@ -546,9 +546,14 @@ pub fn hold_test_home(home: &Path) -> std::io::Result<Option<std::os::fd::OwnedF
 fn test_home_removal_exists(home: &Path) -> bool {
     // A dangling HOME alias cannot be canonicalized. Follow its final links explicitly;
     // path lookup still resolves links in the ancestor components.
+    const MAX_SYMLINKS: usize = 40;
     let mut path: PathBuf = home.components().collect();
-    for _ in 0..40 {
+    for followed in 0..=MAX_SYMLINKS {
         if let Ok(target) = std::fs::read_link(&path) {
+            // Inspect the endpoint after Linux's last permitted hop, but never follow a 41st.
+            if followed == MAX_SYMLINKS {
+                return false;
+            }
             path = path.with_file_name(target).components().collect();
             continue;
         }
