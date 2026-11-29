@@ -5,6 +5,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use nix::fcntl::{Flock, FlockArg};
 
@@ -36,6 +37,7 @@ enum Visibility {
     Infrastructure,
 }
 
+#[derive(Clone)]
 pub(super) struct Cache {
     root: PathBuf,
     binding_id: String,
@@ -55,7 +57,39 @@ impl Cache {
         })
     }
 
-    pub(super) fn remember<T: Serialize>(&self, subject: &str, now: u64, data: &T) {
+    pub(super) fn remember<T: Serialize>(
+        &self,
+        subject: &'static str,
+        now: u64,
+        data: &T,
+        deadline: Instant,
+    ) {
+        if Instant::now() >= deadline {
+            return;
+        }
+        let cached = Cached {
+            schema: SCHEMA.into(),
+            visibility: Visibility::Infrastructure,
+            binding_id: self.binding_id.clone(),
+            source: self.scope.clone(),
+            subject: subject.into(),
+            observed_unix_ms: now,
+            data,
+        };
+        let Ok(mut encoded) = serde_json::to_vec(&cached) else {
+            return;
+        };
+        encoded.push(b'\n');
+        if encoded.len() > MAX_REPLY_BYTES * 2 {
+            return;
+        }
+        let cache = self.clone();
+        before_deadline(deadline, move || {
+            cache.save(subject, now, &encoded, deadline)
+        });
+    }
+
+    fn save(&self, subject: &str, now: u64, encoded: &[u8], deadline: Instant) {
         let save = || -> Result<(), String> {
             let roots = crate::storage::Roots::current()?;
             let policy = crate::storage::policy()?;
@@ -94,23 +128,11 @@ impl Cache {
                 .parent()
                 .and_then(Path::parent)
                 .expect("state home");
+            #[cfg(debug_assertions)]
+            pause_at("AF_TEST_FLEET_CACHE_PAUSE_BEFORE_INVENTORY");
             let used = crate::storage::observation_storage_used(state_home)?;
             let available = policy.max_bytes.saturating_sub(used);
-            if available == 0 {
-                return Ok(());
-            }
-            let cached = Cached {
-                schema: SCHEMA.into(),
-                visibility: Visibility::Infrastructure,
-                binding_id: self.binding_id.clone(),
-                source: self.scope.clone(),
-                subject: subject.into(),
-                observed_unix_ms: now,
-                data,
-            };
-            let mut encoded = serde_json::to_vec(&cached).map_err(|e| e.to_string())?;
-            encoded.push(b'\n');
-            if encoded.len() > MAX_REPLY_BYTES * 2 {
+            if available == 0 || Instant::now() >= deadline {
                 return Ok(());
             }
             let len = encoded.len() as u64;
@@ -124,11 +146,14 @@ impl Cache {
                 }
                 #[cfg(debug_assertions)]
                 pause_at("AF_TEST_FLEET_CACHE_PAUSE_BEFORE_ALLOCATE");
+                if Instant::now() >= deadline {
+                    return Ok(());
+                }
                 let staged =
                     tempfile::NamedTempFile::new_in(&staging).map_err(|e| e.to_string())?;
                 // The old record remains named throughout, and the staged file itself is
                 // inventoried if the writer dies.
-                write_stage(staged.as_file(), &encoded, reserved).map_err(|e| e.to_string())?;
+                write_stage(staged.as_file(), encoded, reserved).map_err(|e| e.to_string())?;
                 #[cfg(debug_assertions)]
                 pause_at("AF_TEST_FLEET_CACHE_PAUSE");
 
@@ -139,6 +164,9 @@ impl Cache {
                 // its descriptor has closed, so unlinked bytes remain accounted for.
                 let _exclusive = Flock::lock(directory, FlockArg::LockExclusiveNonblock)
                     .map_err(|(_, error)| error.to_string())?;
+                if Instant::now() >= deadline {
+                    return Ok(());
+                }
                 staged
                     .persist(self.root.join(format!("{subject}.json")))
                     .map_err(|e| e.error.to_string())?;
@@ -152,7 +180,17 @@ impl Cache {
         let _ = save();
     }
 
-    pub(super) fn last<T: DeserializeOwned>(&self, subject: &str, now: u64) -> Option<Cached<T>> {
+    pub(super) fn last<T: DeserializeOwned + Send + 'static>(
+        &self,
+        subject: &'static str,
+        now: u64,
+        deadline: Instant,
+    ) -> Option<Cached<T>> {
+        let cache = self.clone();
+        before_deadline(deadline, move || cache.recall(subject, now)).flatten()
+    }
+
+    fn recall<T: DeserializeOwned>(&self, subject: &str, now: u64) -> Option<Cached<T>> {
         let cache_root = self.root.parent()?;
         let directory = open_root(cache_root).ok()?;
         let path = self.root.join(format!("{subject}.json"));
@@ -187,6 +225,28 @@ impl Cache {
             .ok_or_else(|| io::Error::other("missing cache alias"))?;
         af_sandbox::open_beneath(root, Path::new(name))
     }
+}
+
+fn before_deadline<T: Send + 'static>(
+    deadline: Instant,
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    // Filesystem calls may block past the deadline. The CLI can exit without joining
+    // this thread, leaving any accounted stage to the existing recovery path.
+    std::thread::Builder::new()
+        .spawn(move || {
+            if Instant::now() < deadline {
+                let _ = send.send(operation());
+            }
+        })
+        .ok()?;
+    receive
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
 }
 
 fn read_record<T: DeserializeOwned>(path: &Path) -> Option<Cached<T>> {

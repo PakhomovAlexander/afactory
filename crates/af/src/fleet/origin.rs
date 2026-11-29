@@ -56,24 +56,28 @@ pub(super) fn serve(args: ReaderArgs) -> Result<i32, String> {
         return Err("Invalid Project reader configuration".into());
     }
     let runtime = ObservationRuntime::lock(&args.state_home)?;
-    let project = ProjectStore::open_origin_snapshot(&args.state_home, &args.project, |path| {
-        runtime.snapshot(path)
-    })?;
-    #[cfg(debug_assertions)]
-    pause_with_snapshot();
-    let log = project.log()?;
-    if log.project.as_ref().map(|p| p.project_id.as_str()) != Some(&args.project) {
-        return Err("Project reader identity mismatch".into());
-    }
-    let workspace = log
-        .by_label(&args.workspace)
-        .ok_or("Workspace is not registered")?;
-    let state = project
-        .paths()?
-        .into_iter()
-        .find(|paths| paths.id == workspace.workspace_id && paths.label == workspace.label)
-        .ok_or("Registered Workspace has no Task Store binding")?
-        .state;
+    let (state, project_lock) = ProjectStore::observe_origin(
+        &args.state_home,
+        &args.project,
+        |path| runtime.snapshot(path),
+        |project| {
+            #[cfg(debug_assertions)]
+            pause_with_snapshot();
+            let log = project.log()?;
+            if log.project.as_ref().map(|p| p.project_id.as_str()) != Some(&args.project) {
+                return Err("Project reader identity mismatch".into());
+            }
+            let workspace = log
+                .by_label(&args.workspace)
+                .ok_or("Workspace is not registered")?;
+            project
+                .paths()?
+                .into_iter()
+                .find(|paths| paths.id == workspace.workspace_id && paths.label == workspace.label)
+                .map(|paths| paths.state)
+                .ok_or_else(|| "Registered Workspace has no Task Store binding".into())
+        },
+    )?;
     let store_id = format!(
         "sha256:{}",
         af_telemetry::trace::store_id(&state).map_err(|e| e.to_string())?
@@ -102,7 +106,7 @@ pub(super) fn serve(args: ReaderArgs) -> Result<i32, String> {
     if bytes.len() >= super::transport::MAX_REPLY_BYTES {
         return Err("Project observation exceeds its output bound".into());
     }
-    drop(project);
+    drop(project_lock);
     drop(runtime);
     println!("{bytes}");
     Ok(0)

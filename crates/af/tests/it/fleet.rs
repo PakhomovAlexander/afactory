@@ -66,23 +66,30 @@ impl Machine {
     }
 
     fn origin_reader(&self, project: &Value) -> Command {
-        self.af(&[
-            "cluster",
-            "origin-read",
-            "--scope",
-            "fleet-fixture",
-            "--origin",
-            "project",
-            "--project",
-            project["project_id"].as_str().unwrap(),
-            "--workspace",
-            project["workspaces"][0]["label"].as_str().unwrap(),
-            "--principal",
-            "owner",
-            "--allow-plan-decisions",
-            "--state-home",
-            path(&self.path("state")),
-        ])
+        self.origin_reader_using(None, project)
+    }
+
+    fn origin_reader_using(&self, binary: Option<&Path>, project: &Value) -> Command {
+        self.af_using(
+            binary,
+            &[
+                "cluster",
+                "origin-read",
+                "--scope",
+                "fleet-fixture",
+                "--origin",
+                "project",
+                "--project",
+                project["project_id"].as_str().unwrap(),
+                "--workspace",
+                project["workspaces"][0]["label"].as_str().unwrap(),
+                "--principal",
+                "owner",
+                "--allow-plan-decisions",
+                "--state-home",
+                path(&self.path("state")),
+            ],
+        )
     }
 
     fn json(&self, args: &[&str]) -> Value {
@@ -669,6 +676,55 @@ fn origin_refuses_rollback_journal_and_oversized_sparse_sources() {
     assert_no_observation_files(&machine);
 }
 
+#[test]
+fn origin_replays_near_limit_project_and_task_images_within_one_snapshot_budget() {
+    const MIB: u64 = 1024 * 1024;
+    let machine = Machine::new();
+    let (project, project_db) = planned_origin(&machine);
+    let task_db = origin_workspace_state(&project).join("events.sqlite");
+    let mut live = Vec::new();
+    for db in [&project_db, &task_db] {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch(
+            "PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE padding(bytes BLOB);
+             INSERT INTO padding VALUES (zeroblob(62 * 1024 * 1024));
+             PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO padding VALUES (NULL);",
+        )
+        .unwrap();
+        let db_bytes = fs::metadata(db).unwrap().len();
+        let wal_bytes = fs::metadata(db.with_file_name("events.sqlite-wal"))
+            .unwrap()
+            .len();
+        assert!(db_bytes > 62 * MIB && wal_bytes > 32 && db_bytes + wal_bytes <= 64 * MIB);
+        live.push(conn);
+    }
+
+    #[cfg(target_os = "linux")]
+    let mut reader = {
+        // Linux applies the data limit to anonymous allocations and excludes
+        // executable code mappings. Two image allocations cannot fit.
+        let wrapper = machine.path("bin/limited-reader");
+        let command = machine.origin_reader(&project);
+        executable(
+            &wrapper,
+            &format!(
+                "#!/bin/sh\nulimit -d 122880 || exit 1\nexec {} \"$@\"\n",
+                quoted(Path::new(command.get_program()))
+            ),
+        );
+        machine.origin_reader_using(Some(&wrapper), &project)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut reader = machine.origin_reader(&project);
+    let response = as_json(reader.output().unwrap());
+    assert_eq!(response["origin"]["project_id"], project["project_id"]);
+    assert_eq!(response["origin"]["tasks"], json!([]));
+    drop(live);
+    assert_no_observation_files(&machine);
+}
+
 #[cfg(debug_assertions)]
 fn paused_reader(mut command: Command, marker: &Path) -> crate::task_interrupt::ChildGuard {
     let child = command
@@ -996,6 +1052,150 @@ fn native_origin_respects_interrupted_live_wal_publication() {
 fn executable(file: &Path, text: &str) {
     fs::write(file, text).unwrap();
     fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn connect_timeout_fixture(machine: &Machine) -> Command {
+    let host_key = key(machine, "host-key");
+    key(machine, "management");
+    for reference in ["credentials/operator", "project-credentials/lab/project"] {
+        link(
+            machine,
+            "management",
+            &format!("config/af/fleet/{reference}"),
+        );
+    }
+    let target = json!({
+        "host": "fixture.invalid", "port": 22, "user": "reader", "host_key": host_key
+    });
+    let digest = format!("sha256:{}", "a".repeat(64));
+    machine.write(
+        "lab.afcontext",
+        &json!({
+            "schema": "af/fleet-context@1",
+            "scope": "fleet-fixture",
+            "management": target,
+            "origins": {"project": {"target": target, "project_id": digest, "store_id": digest}}
+        }),
+    );
+    executable(
+        &machine.path("bin/ssh"),
+        r#"#!/bin/sh
+for arg do
+  [ "$arg" != ConnectTimeout=5 ] || timeout=yes
+  operation=$arg
+done
+[ "$timeout" = yes ] || exit 1
+if [ "$AF_FIXTURE_SSH_TIMEOUT" = all ] || {
+  [ "$AF_FIXTURE_SSH_TIMEOUT" = allocations ] &&
+  [ "$operation" = 'control-api http://localhost/dynamic/allocations' ]
+}; then
+  printf '%s\r\n' 'Connection timed out during banner exchange' \
+    'Connection to fixture.invalid port 22 timed out' >&2
+  exit 255
+fi
+case "$operation" in
+  'control-api http://localhost/pools')
+    echo '{"static":[],"dynamic":[],"release":"explicit","available":[]}' ;;
+  'control-api http://localhost/dynamic/allocations') echo '[]' ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    machine.af(&[
+        "infra",
+        "connect",
+        "--context",
+        "lab",
+        "--from",
+        "lab.afcontext",
+        "--credential-ref",
+        "operator",
+    ])
+}
+
+#[test]
+fn openssh_connect_timeout_exit_255_is_reported_as_a_timeout() {
+    let machine = Machine::new();
+    let mut connect = connect_timeout_fixture(&machine);
+    let refused = connect
+        .env("AF_FIXTURE_SSH_TIMEOUT", "all")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    for capability in ["pools", "allocations"] {
+        assert!(
+            stderr.contains(&format!(
+                "Management {capability} capability: reader exceeded the command deadline"
+            )),
+            "{stderr}"
+        );
+    }
+    assert!(!stderr.contains("fixture.invalid"), "{stderr}");
+    success(
+        connect
+            .env_remove("AF_FIXTURE_SSH_TIMEOUT")
+            .output()
+            .unwrap(),
+    );
+    for (args, field) in [
+        (&["infra", "status", "--json"][..], "inventory"),
+        (&["cluster", "inbox", "--json"][..], "origins"),
+    ] {
+        let brief = as_json(
+            machine
+                .af(args)
+                .env("AF_FIXTURE_SSH_TIMEOUT", "all")
+                .output()
+                .unwrap(),
+        );
+        let reading = if field == "origins" {
+            &brief[field][0]
+        } else {
+            &brief[field]
+        };
+        assert_eq!(reading["timed_out"], true);
+        assert_eq!(reading["observation"]["freshness"], "unavailable");
+        assert!(reading["data"].is_null());
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn stalled_cache_persistence_releases_live_results_at_the_command_deadline() {
+    use std::process::Stdio;
+
+    let machine = Machine::new();
+    success(connect_timeout_fixture(&machine).output().unwrap());
+    let marker = machine.path("cache-inventory-paused");
+    let start = Instant::now();
+    let child = machine
+        .af(&["infra", "--json"])
+        .env("AF_FIXTURE_SSH_TIMEOUT", "allocations")
+        .env("AF_TEST_FLEET_CACHE_PAUSE_BEFORE_INVENTORY", &marker)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = crate::task_interrupt::ChildGuard(Some(child));
+    while reader.0.as_mut().unwrap().try_wait().unwrap().is_none() {
+        // The pause holds for 30 seconds unless released. Leave it in place beyond
+        // the production 20-second command deadline.
+        assert!(
+            start.elapsed() < Duration::from_secs(27),
+            "cache delayed the briefing"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        marker.is_file(),
+        "cache persistence never reached inventory"
+    );
+    let brief = as_json(reader.0.take().unwrap().wait_with_output().unwrap());
+    assert_eq!(brief["inventory"]["observation"]["freshness"], "fresh");
+    assert!(brief["inventory"]["data"].is_object());
+    assert_eq!(brief["allocations"]["timed_out"], true);
+    assert_eq!(brief["discovery"], "partial");
+    assert!(!machine.path("state/af/fleet-cache/lab/pools.json").exists());
 }
 
 #[test]

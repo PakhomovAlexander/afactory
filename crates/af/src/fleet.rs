@@ -264,12 +264,18 @@ fn brief(config: Config, view: View, read: ReadArgs) -> Result<i32, String> {
             _ => unreachable!(),
         };
         if let Some(result) = pools {
-            let reading = observe(&descriptor.scope, "pools", cache.as_ref(), result)?;
+            let reading = observe(&descriptor.scope, "pools", cache.as_ref(), result, deadline)?;
             readings.push(reading.observation.freshness);
             briefing.inventory = Some(reading);
         }
         if let Some(result) = allocations {
-            let reading = observe(&descriptor.scope, "allocations", cache.as_ref(), result)?;
+            let reading = observe(
+                &descriptor.scope,
+                "allocations",
+                cache.as_ref(),
+                result,
+                deadline,
+            )?;
             readings.push(reading.observation.freshness);
             briefing.allocations = Some(reading);
         }
@@ -387,17 +393,18 @@ fn readiness(readings: &[Freshness], view: View) -> (Readiness, NextAction) {
     (readiness, action)
 }
 
-fn observe<T: Serialize + DeserializeOwned>(
+fn observe<T: Serialize + DeserializeOwned + Send + 'static>(
     scope: &str,
-    subject: &str,
+    subject: &'static str,
     cache: Option<&Cache>,
     result: Result<T, ReadFailure>,
+    deadline: Instant,
 ) -> Result<Reading<T>, String> {
     let now = now_ms()?;
     Ok(match result {
         Ok(data) => {
             if let Some(cache) = cache {
-                cache.remember(subject, now, &data);
+                cache.remember(subject, now, &data, deadline);
             }
             Reading {
                 observation: observation(scope, subject, Some((now, 0)), Freshness::Fresh),
@@ -405,19 +412,21 @@ fn observe<T: Serialize + DeserializeOwned>(
                 data: Some(data),
             }
         }
-        Err(ReadFailure::Temporary) => match cache.and_then(|cache| cache.last(subject, now)) {
-            Some(record) => Reading {
-                observation: observation(
-                    &record.source,
-                    subject,
-                    Some((record.observed_unix_ms, now - record.observed_unix_ms)),
-                    Freshness::Stale,
-                ),
-                timed_out: false,
-                data: Some(record.data),
-            },
-            None => unavailable(scope, subject, ReadFailure::Temporary),
-        },
+        Err(ReadFailure::Temporary) => {
+            match cache.and_then(|cache| cache.last(subject, now, deadline)) {
+                Some(record) => Reading {
+                    observation: observation(
+                        &record.source,
+                        subject,
+                        Some((record.observed_unix_ms, now - record.observed_unix_ms)),
+                        Freshness::Stale,
+                    ),
+                    timed_out: false,
+                    data: Some(record.data),
+                },
+                None => unavailable(scope, subject, ReadFailure::Temporary),
+            }
+        }
         Err(failure) => unavailable(scope, subject, failure),
     })
 }

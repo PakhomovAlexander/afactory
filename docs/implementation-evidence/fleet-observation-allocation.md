@@ -268,12 +268,12 @@ processes or the operating system.
 
 Before reading either file into a buffer, the reader checks the combined logical lengths
 against 64 MiB, including holes. It checks again with any WAL-driven expansion before
-allocating the database image. Capture keeps at most 64 MiB of database and WAL buffers.
-After dropping the WAL, SQLite deserialization can use one further copy of the image.
-The Project image can remain live while replaying the Task Store, yielding at most 192 MiB
-in snapshot buffers per account, with ordinary SQLite and projection working memory in
-addition. An existing account inode carries the exclusive lock across both reads. The
-kernel releases that lock and reclaims the images if the process exits or is killed.
+allocating the database image. The reader fills SQLite's image allocation directly and
+releases the WAL buffer after capture. The reader releases the Project image before capturing the Task
+Store and holds the shared Project lock to keep Workspace bindings stable. The database and
+WAL buffers therefore peak at 64 MiB per account, with ordinary SQLite and projection
+working memory in addition. An existing account inode carries the exclusive observation
+lock across both reads. Process exit releases that lock and reclaims the images.
 
 The database shared lock and the WAL write, checkpoint and recovery byte ranges exclude
 native mutations during capture. The reader verifies file identities and refuses a rollback

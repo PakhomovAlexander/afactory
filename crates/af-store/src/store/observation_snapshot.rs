@@ -21,24 +21,21 @@ const WAL_MUTATION_LOCKS: libc::off_t = 3;
 const WAL_DMS: libc::off_t = 128;
 
 // Bound the database, WAL and any WAL-driven expansion using logical lengths, including
-// holes. Once capture returns, the WAL is gone and deserialization may duplicate the
-// database once. The caller serializes observations for the OS account.
+// holes. SQLite takes ownership of the captured image without a copy. The caller
+// serializes observations for the OS account and drops each image before the next.
 const INPUT_LIMIT: u64 = 64 * 1024 * 1024;
 
 impl EventStore {
     /// Capture committed bytes into a private, read-only in-memory database. The caller
-    /// holds the account observation lock from admission until the Store is dropped. Use
+    /// holds the account observation lock and drops this Store before capturing another. Use
     /// a dedicated reader process: closing another handle on a source inode can drop its
     /// POSIX locks, and a writer in the same process would not conflict with them.
     pub fn open_observation_snapshot(path: &Path) -> Result<Self, StoreError> {
-        let image = capture(path).map_err(|error| {
-            StoreError::Conflict(format!("cannot observe {}: {error}", path.display()))
-        })?;
         let mut conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
-        // The source is an already complete buffer, so this read cannot fail partway.
-        conn.deserialize_read_exact(MAIN_DB, image.as_slice(), image.len(), true)?;
-        drop(image);
+        capture(&mut conn, path).map_err(|error| {
+            StoreError::Conflict(format!("cannot observe {}: {error}", path.display()))
+        })?;
         conn.pragma_update(None, "query_only", true)?;
         require_event_layout(&conn)?;
         Ok(Self {
@@ -50,7 +47,7 @@ impl EventStore {
     }
 }
 
-fn capture(path: &Path) -> io::Result<Vec<u8>> {
+fn capture(conn: &mut Connection, path: &Path) -> io::Result<()> {
     let mut database = open_source(path)?;
     // Prevent rollback-mode writes to the main file and SQLite's last-close removal of
     // the WAL. A writer can still start WAL mode, so absence must be checked again.
@@ -98,45 +95,72 @@ fn capture(path: &Path) -> io::Result<Vec<u8>> {
     let final_size = commit
         .as_ref()
         .map_or(original.len(), wal::Commit::image_size);
-    let copy_size = final_size.max(original.len());
-    check_size(copy_size, wal_size)?;
-    let mut image = zeroed(copy_size)?;
-    image[..header.len()].copy_from_slice(&header);
-    database.read_exact(&mut image[header.len()..original.len() as usize])?;
+    check_size(final_size.max(original.len()), wal_size)?;
+    deserialize_image(conn, final_size as usize, |image| {
+        image[..header.len()].copy_from_slice(&header);
+        let database_end = image.len().min(original.len() as usize);
+        database.read_exact(&mut image[header.len()..database_end])?;
 
-    if let Some(meta) = &wal_meta {
-        require_same_file(&wal_path, meta, true)?;
-    } else {
-        require_absent(&wal_path)?;
-    }
-    if let Some(file) = &shm {
-        require_same_file(&shm_path, &file.metadata()?, false)?;
-        if live_index(file)? != index {
-            return Err(io::Error::other(
-                "SQLite WAL index changed during capture; retry the observation",
-            ));
+        if let Some(meta) = &wal_meta {
+            require_same_file(&wal_path, meta, true)?;
+        } else {
+            require_absent(&wal_path)?;
         }
-    } else {
-        // A cold WAL can survive without an index. A native writer needs to create
-        // the index to mutate the WAL, and the shared database lock prevents removal.
-        require_absent(&shm_path)?;
-    }
-    require_absent(&journal)?;
-    require_same_file(path, &original, true)?;
+        if let Some(file) = &shm {
+            require_same_file(&shm_path, &file.metadata()?, false)?;
+            if live_index(file)? != index {
+                return Err(io::Error::other(
+                    "SQLite WAL index changed during capture; retry the observation",
+                ));
+            }
+        } else {
+            // A cold WAL can survive without an index. A native writer needs to create
+            // the index to mutate the WAL, and the shared database lock prevents removal.
+            require_absent(&shm_path)?;
+        }
+        require_absent(&journal)?;
+        require_same_file(path, &original, true)?;
 
-    image.truncate(final_size as usize);
-    if let Some(commit) = commit {
-        commit.apply(&mut image);
-        let recovered = image[..100].try_into().expect("recovered SQLite header");
-        if database_page_size(recovered, final_size)? != page_size {
-            return Err(io::Error::other(
-                "SQLite WAL changed the database page size",
-            ));
+        if let Some(commit) = commit {
+            commit.apply(image);
+            let recovered = image[..100].try_into().expect("recovered SQLite header");
+            if database_page_size(recovered, final_size)? != page_size {
+                return Err(io::Error::other(
+                    "SQLite WAL changed the database page size",
+                ));
+            }
+        }
+        // Deserialization needs a standalone image. SQLite must not look for a WAL.
+        image[18..20].fill(1);
+        Ok(())
+    })
+}
+
+fn deserialize_image(
+    conn: &mut Connection,
+    size: usize,
+    fill: impl FnOnce(&mut [u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    struct ImageReader<F>(Option<F>);
+
+    impl<F: FnOnce(&mut [u8])> Read for ImageReader<F> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let Some(fill) = self.0.take() else {
+                return Ok(0);
+            };
+            buffer.fill(0);
+            fill(buffer);
+            Ok(buffer.len())
         }
     }
-    // Deserialization needs a standalone image. SQLite must not look for a WAL.
-    image[18..20].fill(1);
-    Ok(image)
+
+    // Fill SQLite's allocation directly. Report capture errors separately, so rusqlite
+    // transfers the allocation to the connection for cleanup even if the input changed.
+    let mut capture = Ok(());
+    let image = ImageReader(Some(|buffer: &mut [u8]| capture = fill(buffer)));
+    let deserialize = conn.deserialize_read_exact(MAIN_DB, image, size, true);
+    capture?;
+    deserialize.map_err(io::Error::other)
 }
 
 fn database_page_size(header: &[u8; 100], bytes: u64) -> io::Result<usize> {

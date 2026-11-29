@@ -97,8 +97,8 @@ action, its reason and its success condition. JSON reports unknown storage pool 
 `inventory.data.pools: null` and a known empty inventory as `inventory.data.pools: []`. Text
 displays “Storage pool inventory unknown” and “No storage pools” respectively. Host-level SSD
 availability is reported independently. Infrastructure and Project reads run concurrently under
-one 20-second deadline per invocation. A reading whose command exceeds this deadline has
-`timed_out: true` in JSON and a deadline message on its text row. Its freshness is `unavailable`
+one 20-second deadline per invocation. A reading whose SSH command or OpenSSH connection
+attempt times out has `timed_out: true` in JSON and a deadline message on its text row. Its freshness is `unavailable`
 and its data is null. Other readings retain their own outcomes, and identity, protocol or access
 failures still determine the next action when present.
 
@@ -129,7 +129,8 @@ The writer fills a fresh sparse file within its declared length, syncs it, and c
 allocated file bytes before publishing. AF inventory counts regular-file allocation. Shared
 APFS metadata and snapshots use volume space outside that inventory.
 The conservative reservation can decline a refresh even when its final file would fit.
-A live observation still prints when persistence is declined. Volumes without a qualified
+Cache access uses only the time remaining on the command deadline. Live observations and
+reader diagnostics still print if persistence stalls. Volumes without a qualified
 bound keep serving usable existing observations and decline new writes.
 An authenticated management command can return exit 75 to carry forward
 a stale observation from the exact binding for up to 24 hours. A failed connection, refused
@@ -146,8 +147,10 @@ reader at both exact limits can proceed because it creates no runtime directory,
 WAL or shared-memory index on the volume. The check measures available space at admission.
 Other processes can change available space independently.
 
-Each input is limited to 64 MiB for the combined logical database and WAL lengths, including any
-database expansion declared by the selected commit. Sparse inputs count by logical length.
+The reader uses at most 64 MiB of database and WAL buffers across Project and Task observation.
+Sparse inputs count by logical length, including database expansion declared by the selected
+commit. SQLite takes ownership of the captured image, and the reader releases the Project image
+before capturing the Task Store.
 The reader holds an exclusive lock on its existing OS account home directory across
 admission and replay. Other origin commands under that account wait for the same lock even
 with different runtime roots. Process exit releases both the memory and the lock.

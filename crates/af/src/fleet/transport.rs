@@ -156,6 +156,15 @@ impl Target {
                     Err(ReadFailure::IdentityMismatch)
                 } else if stderr.contains("Permission denied (") {
                     Err(ReadFailure::Denied)
+                } else if stderr.lines().any(|line| {
+                    let line = line.trim_end_matches('\r');
+                    line == "Connection timed out during banner exchange"
+                        || (line.starts_with("Connection to ") && line.ends_with(" timed out"))
+                        || ((line.starts_with("ssh: connect to host ")
+                            || line.starts_with("ssh_dispatch_run_fatal: Connection to "))
+                            && line.ends_with(": Connection timed out"))
+                }) {
+                    Err(ReadFailure::TimedOut)
                 } else {
                     Err(ReadFailure::Unavailable)
                 }
