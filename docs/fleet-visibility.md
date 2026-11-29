@@ -98,9 +98,11 @@ action, its reason and its success condition. JSON reports unknown storage pool 
 displays “Storage pool inventory unknown” and “No storage pools” respectively. Host-level SSD
 availability is reported independently. Infrastructure and Project reads run concurrently under
 one 20-second deadline per invocation. A reading whose SSH command or OpenSSH connection
-attempt times out has `timed_out: true` in JSON and a deadline message on its text row. Its freshness is `unavailable`
-and its data is null. Other readings retain their own outcomes, and identity, protocol or access
-failures still determine the next action when present.
+attempt times out has `timed_out: true` in JSON and a deadline message on its text row. This
+includes OpenSSH connection diagnostics ending in `Connection timed out` or, on macOS,
+`Operation timed out`. The reading's freshness is `unavailable` and its data is null. Other
+readings retain their own outcomes, and identity, protocol or access failures still determine
+the next action when present.
 
 The infrastructure cache lives under `${XDG_STATE_HOME:-$HOME/.local/state}/af/fleet-cache`.
 A successful management read can refresh its per-context observation if it fits the

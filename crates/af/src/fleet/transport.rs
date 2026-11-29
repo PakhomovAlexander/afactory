@@ -162,7 +162,8 @@ impl Target {
                         || (line.starts_with("Connection to ") && line.ends_with(" timed out"))
                         || ((line.starts_with("ssh: connect to host ")
                             || line.starts_with("ssh_dispatch_run_fatal: Connection to "))
-                            && line.ends_with(": Connection timed out"))
+                            && (line.ends_with(": Connection timed out")
+                                || line.ends_with(": Operation timed out")))
                 }) {
                     Err(ReadFailure::TimedOut)
                 } else {

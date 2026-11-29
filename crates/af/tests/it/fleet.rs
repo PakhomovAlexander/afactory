@@ -1089,8 +1089,7 @@ if [ "$AF_FIXTURE_SSH_TIMEOUT" = all ] || {
   [ "$AF_FIXTURE_SSH_TIMEOUT" = allocations ] &&
   [ "$operation" = 'control-api http://localhost/dynamic/allocations' ]
 }; then
-  printf '%s\r\n' 'Connection timed out during banner exchange' \
-    'Connection to fixture.invalid port 22 timed out' >&2
+  printf '%s\r\n' "${AF_FIXTURE_SSH_TIMEOUT_DIAGNOSTIC:-Connection timed out during banner exchange}" >&2
   exit 255
 fi
 case "$operation" in
@@ -1115,10 +1114,24 @@ esac
 
 #[test]
 fn openssh_connect_timeout_exit_255_is_reported_as_a_timeout() {
+    for diagnostic in [
+        "Connection timed out during banner exchange",
+        "Connection to fixture.invalid port 22 timed out",
+        "ssh: connect to host fixture.invalid port 22: Connection timed out",
+        "ssh_dispatch_run_fatal: Connection to fixture.invalid port 22: Connection timed out",
+        "ssh: connect to host fixture.invalid port 22: Operation timed out",
+        "ssh_dispatch_run_fatal: Connection to fixture.invalid port 22: Operation timed out",
+    ] {
+        assert_openssh_timeout_diagnostic(diagnostic);
+    }
+}
+
+fn assert_openssh_timeout_diagnostic(diagnostic: &str) {
     let machine = Machine::new();
     let mut connect = connect_timeout_fixture(&machine);
     let refused = connect
         .env("AF_FIXTURE_SSH_TIMEOUT", "all")
+        .env("AF_FIXTURE_SSH_TIMEOUT_DIAGNOSTIC", diagnostic)
         .output()
         .unwrap();
     assert!(!refused.status.success(), "{refused:?}");
@@ -1128,7 +1141,7 @@ fn openssh_connect_timeout_exit_255_is_reported_as_a_timeout() {
             stderr.contains(&format!(
                 "Management {capability} capability: reader exceeded the command deadline"
             )),
-            "{stderr}"
+            "{diagnostic}: {stderr}"
         );
     }
     assert!(!stderr.contains("fixture.invalid"), "{stderr}");
@@ -1146,6 +1159,7 @@ fn openssh_connect_timeout_exit_255_is_reported_as_a_timeout() {
             machine
                 .af(args)
                 .env("AF_FIXTURE_SSH_TIMEOUT", "all")
+                .env("AF_FIXTURE_SSH_TIMEOUT_DIAGNOSTIC", diagnostic)
                 .output()
                 .unwrap(),
         );
@@ -1154,7 +1168,7 @@ fn openssh_connect_timeout_exit_255_is_reported_as_a_timeout() {
         } else {
             &brief[field]
         };
-        assert_eq!(reading["timed_out"], true);
+        assert_eq!(reading["timed_out"], true, "{diagnostic}: {brief}");
         assert_eq!(reading["observation"]["freshness"], "unavailable");
         assert!(reading["data"].is_null());
     }
