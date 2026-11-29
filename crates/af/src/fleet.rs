@@ -254,28 +254,45 @@ fn brief(config: Config, view: View, read: ReadArgs) -> Result<i32, String> {
             key: config.management_key(&binding.credential_ref),
             deadline,
         };
-        let (pools, allocations) = match view {
-            View::Infra => {
-                let (pools, allocations) = reader.both()?;
-                (Some(pools), Some(allocations))
-            }
-            View::Status => (Some(reader.pools()), None),
-            View::Allocations => (None, Some(reader.allocations())),
-            _ => unreachable!(),
+        let pools = || {
+            observe(
+                &descriptor.scope,
+                "pools",
+                cache.as_ref(),
+                reader.pools(),
+                deadline,
+            )
         };
-        if let Some(result) = pools {
-            let reading = observe(&descriptor.scope, "pools", cache.as_ref(), result, deadline)?;
-            readings.push(reading.observation.freshness);
-            briefing.inventory = Some(reading);
-        }
-        if let Some(result) = allocations {
-            let reading = observe(
+        let allocations = || {
+            observe(
                 &descriptor.scope,
                 "allocations",
                 cache.as_ref(),
-                result,
+                reader.allocations(),
                 deadline,
-            )?;
+            )
+        };
+        let (pools, allocations) = match view {
+            View::Infra => std::thread::scope(|threads| {
+                let pools = threads.spawn(pools);
+                let allocations = threads.spawn(allocations);
+                let pools = pools
+                    .join()
+                    .map_err(|_| "Management pools reader terminated");
+                let allocations = allocations
+                    .join()
+                    .map_err(|_| "Management allocations reader terminated");
+                Ok::<_, String>((Some(pools??), Some(allocations??)))
+            })?,
+            View::Status => (Some(pools()?), None),
+            View::Allocations => (None, Some(allocations()?)),
+            _ => unreachable!(),
+        };
+        if let Some(reading) = pools {
+            readings.push(reading.observation.freshness);
+            briefing.inventory = Some(reading);
+        }
+        if let Some(reading) = allocations {
             readings.push(reading.observation.freshness);
             briefing.allocations = Some(reading);
         }

@@ -5,6 +5,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use nix::fcntl::{Flock, FlockArg};
@@ -42,6 +43,7 @@ pub(super) struct Cache {
     root: PathBuf,
     binding_id: String,
     scope: String,
+    writes: Arc<Mutex<()>>,
 }
 
 impl Cache {
@@ -54,6 +56,7 @@ impl Cache {
                 .join(alias),
             binding_id: af_telemetry::trace::sha256_digest(&bytes),
             scope: binding.descriptor.scope.clone(),
+            writes: Arc::default(),
         })
     }
 
@@ -85,7 +88,13 @@ impl Cache {
         }
         let cache = self.clone();
         before_deadline(deadline, move || {
-            cache.save(subject, now, &encoded, deadline)
+            // Serialize this command's writes so they do not contend for the account
+            // admission lock. Recall does not use this mutex.
+            if let Ok(_write) = cache.writes.lock()
+                && Instant::now() < deadline
+            {
+                cache.save(subject, now, &encoded, deadline);
+            }
         });
     }
 

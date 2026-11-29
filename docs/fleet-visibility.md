@@ -131,9 +131,11 @@ The writer fills a fresh sparse file within its declared length, syncs it, and c
 allocated file bytes before publishing. AF inventory counts regular-file allocation. Shared
 APFS metadata and snapshots use volume space outside that inventory.
 The conservative reservation can decline a refresh even when its final file would fit.
-Cache access uses only the time remaining on the command deadline. Live observations and
-reader diagnostics still print if persistence stalls. Volumes without a qualified
-bound keep serving usable existing observations and decline new writes.
+Each management capability accesses its cache as soon as its read completes, using only the
+time remaining on the command deadline. Independent storage trees are measured concurrently
+under the account admission lock. Live observations and reader diagnostics still print if
+persistence stalls. Volumes without a qualified bound keep serving usable existing observations
+and decline new writes.
 An authenticated management command can return exit 75 to carry forward
 a stale observation from the exact binding for up to 24 hours. A failed connection, refused
 credential, host-key mismatch or invalid response cannot disclose a cached observation. Only

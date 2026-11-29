@@ -1094,8 +1094,11 @@ if [ "$AF_FIXTURE_SSH_TIMEOUT" = all ] || {
 fi
 case "$operation" in
   'control-api http://localhost/pools')
+    [ "$AF_FIXTURE_MIXED_READ" != stale ] || exit 75
     echo '{"static":[],"dynamic":[],"release":"explicit","available":[]}' ;;
-  'control-api http://localhost/dynamic/allocations') echo '[]' ;;
+  'control-api http://localhost/dynamic/allocations')
+    [ "$AF_FIXTURE_MIXED_READ" != stale ] || exec /bin/sleep 90
+    echo '[]' ;;
   *) exit 1 ;;
 esac
 "#,
@@ -1210,6 +1213,102 @@ fn stalled_cache_persistence_releases_live_results_at_the_command_deadline() {
     assert_eq!(brief["allocations"]["timed_out"], true);
     assert_eq!(brief["discovery"], "partial");
     assert!(!machine.path("state/af/fleet-cache/lab/pools.json").exists());
+}
+
+#[test]
+fn a_stalled_allocation_read_does_not_starve_cached_pools() {
+    let machine = Machine::new();
+    success(connect_timeout_fixture(&machine).output().unwrap());
+    let fresh = machine.json(&["infra", "status", "--json"]);
+    let data = &fresh["inventory"]["data"];
+    assert!(data.is_object());
+    seed_cache(&machine, data);
+    let record = "state/af/fleet-cache/lab/pools.json";
+    let mut cached: Value =
+        serde_json::from_slice(&fs::read(machine.path(record)).unwrap()).unwrap();
+    let observed = cached["observed_unix_ms"].as_u64().unwrap() - 60_000;
+    cached["observed_unix_ms"] = json!(observed);
+    machine.write(record, &cached);
+
+    let started = Instant::now();
+    let brief = as_json(
+        machine
+            .af(&["infra", "--json"])
+            .env("AF_FIXTURE_MIXED_READ", "stale")
+            .output()
+            .unwrap(),
+    );
+    assert!(started.elapsed() < Duration::from_secs(27));
+    let pools = &brief["inventory"];
+    assert_eq!(pools["observation"]["freshness"], "stale", "{brief}");
+    assert_eq!(&pools["data"], data);
+    assert_eq!(pools["timed_out"], false);
+    assert_eq!(
+        pools["observation"]["observed_unix_ms"],
+        cached["observed_unix_ms"]
+    );
+    let age = pools["observation"]["age_ms"].as_u64().unwrap();
+    assert!((60_000..24 * 60 * 60 * 1000).contains(&age));
+    assert_eq!(brief["allocations"]["timed_out"], true);
+    assert_eq!(
+        brief["allocations"]["observation"]["freshness"],
+        "unavailable"
+    );
+    assert!(brief["allocations"]["data"].is_null());
+}
+
+#[test]
+fn first_fleet_cache_write_accounts_for_multiple_large_trees_before_deadline() {
+    let machine = Machine::new();
+    if !cache_can_stage(&machine.path("state")) {
+        return;
+    }
+    success(connect_timeout_fixture(&machine).output().unwrap());
+    let warm_key = machine
+        .path("cache/af/task-build-cache")
+        .join("a".repeat(64))
+        .join("b".repeat(64));
+    let telemetry = machine.path("state/af/telemetry");
+    let mut trees = vec![warm_key, telemetry];
+    let mut registry = String::from("version = 2\n");
+    for index in 0..4 {
+        use std::fmt::Write as _;
+        let store = machine.path(&format!("external-store-{index}"));
+        fs::create_dir(&store).unwrap();
+        fs::write(store.join("events.sqlite"), [1]).unwrap();
+        let store = fs::canonicalize(store).unwrap();
+        let quoted = serde_json::to_string(path(&store)).unwrap();
+        writeln!(registry, "[[store]]\npath = {quoted}\nkind = \"task\"\nfirst_use_unix_ms = 1\nlast_use_unix_ms = 1").unwrap();
+        trees.push(store.join("cas"));
+    }
+    fs::create_dir_all(machine.path("state/af")).unwrap();
+    fs::write(machine.path("state/af/stores.toml"), registry).unwrap();
+    for tree in trees {
+        for dir in 0..16 {
+            let directory = tree.join(dir.to_string());
+            fs::create_dir_all(&directory).unwrap();
+            for file in 0..128 {
+                fs::write(directory.join(file.to_string()), [1; 4096]).unwrap();
+            }
+        }
+    }
+
+    let cache = machine.path("state/af/fleet-cache/lab");
+    assert!(!cache.exists());
+    let started = Instant::now();
+    let brief = machine.json(&["infra", "--json"]);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "cache admission took {elapsed:?}"
+    );
+    for (field, subject) in [("inventory", "pools"), ("allocations", "allocations")] {
+        let record: Value =
+            serde_json::from_slice(&fs::read(cache.join(format!("{subject}.json"))).unwrap())
+                .unwrap();
+        assert_eq!(brief[field]["observation"]["freshness"], "fresh");
+        assert_eq!(record["data"], brief[field]["data"]);
+    }
 }
 
 #[test]

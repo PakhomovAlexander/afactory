@@ -341,9 +341,8 @@ pub(crate) struct Problem {
 pub(crate) struct Inventory {
     pub(crate) entries: Vec<Entry>,
     pub(crate) problems: Vec<Problem>,
-    /// Admission measures external Stores by owned entry so it can union their actual
-    /// coverage with other counted trees, without charging the rest of the Store directory.
-    admission_store_entries: BTreeMap<PathBuf, u64>,
+    /// Admission discovers paths before measuring their independent trees in parallel.
+    admission: Option<Vec<AdmissionMeasurement>>,
     /// Readable Task Stores, for collection.
     pub(crate) task_stores: Vec<PathBuf>,
     /// Each Store's directory identity as inventory reached it, opened from `/` without
@@ -798,8 +797,11 @@ fn registered_producer_roots(
 
 /// Take stock of the default roots and registered Stores.
 pub(crate) fn inventory(roots: &Roots, detail: Detail<'_>) -> Inventory {
-    let mut inventory = Inventory::default();
     let admission = matches!(detail, Detail::Admission { .. });
+    let mut inventory = Inventory {
+        admission: admission.then(Vec::new),
+        ..Inventory::default()
+    };
     let mut warm_roots = BTreeSet::from([roots.warm.clone()]);
     if admission || detail == Detail::Tasks {
         warm_roots.extend(registered_producer_roots(roots, &mut inventory, WARM_ROOTS));
@@ -809,7 +811,7 @@ pub(crate) fn inventory(roots: &Roots, detail: Detail<'_>) -> Inventory {
             .collect();
     }
     for root in &warm_roots {
-        warm_keys(root, &mut inventory, admission);
+        warm_keys(root, &mut inventory);
     }
     let cache_roots = match roots.registered_fleet_roots() {
         Ok(paths) => paths,
@@ -841,11 +843,13 @@ pub(crate) fn inventory(roots: &Roots, detail: Detail<'_>) -> Inventory {
         });
     }
     let mut registered = inventory_registrations(&mut inventory, &roots.registry);
-    inventory.gone_registrations = registered
-        .iter()
-        .filter(|entry| !holds_store(entry))
-        .map(|entry| entry.path.clone())
-        .collect();
+    if !admission {
+        inventory.gone_registrations = registered
+            .iter()
+            .filter(|entry| !holds_store(entry))
+            .map(|entry| entry.path.clone())
+            .collect();
+    }
     let mut campaigns: BTreeSet<PathBuf> = listed(&mut inventory, &roots.campaigns)
         .into_iter()
         .chain(listed(&mut inventory, &roots.local_reviews))
@@ -892,7 +896,7 @@ pub(crate) fn inventory(roots: &Roots, detail: Detail<'_>) -> Inventory {
         }
     }
     if admission {
-        measure_admission_stores(&mut inventory, roots, projects, tasks, campaigns);
+        list_admission_stores(&mut inventory, roots, projects, tasks, campaigns);
         // The install catalog ignores unreadable directories when enumerating versions.
         listed(&mut inventory, &roots.installs.versions);
     } else {
@@ -986,14 +990,14 @@ fn inventory_registrations(inventory: &mut Inventory, path: &Path) -> Vec<regist
 
 /// Measure whole Project Stores, including their nested Workspace Stores. Registered
 /// Stores can also appear under a default root or under another Store already measured.
-fn measure_admission_stores(
+fn list_admission_stores(
     inventory: &mut Inventory,
     roots: &Roots,
     projects: BTreeSet<PathBuf>,
     tasks: BTreeSet<PathBuf>,
     campaigns: BTreeSet<PathBuf>,
 ) {
-    let mut measured = BTreeSet::new();
+    let mut whole = BTreeSet::new();
     let mut stores = BTreeMap::new();
     for (paths, kind) in [
         (projects, Kind::ProjectStore),
@@ -1017,34 +1021,24 @@ fn measure_admission_stores(
             }
         }
     }
+    let measurements = inventory.admission.as_mut().expect("admission inventory");
     for (path, kind) in stores {
         if path
             .ancestors()
             .skip(1)
-            .any(|parent| measured.contains(parent))
+            .any(|parent| whole.contains(parent))
         {
             continue;
         }
         if kind == Kind::ProjectStore || !roots.outside_af_state(&path) {
-            measure_into(inventory, roots, kind, &path, |_| (0, None));
-            measured.insert(path);
-        } else {
-            let entries = owned::af_entries(&path).and_then(|entries| {
-                entries
-                    .map(|entry| {
-                        let entry = entry?.path();
-                        let bytes = af_sandbox::storage::allocated_bytes(&entry)?;
-                        Ok((entry, bytes))
-                    })
-                    .collect::<std::io::Result<Vec<_>>>()
+            whole.insert(path.clone());
+            measurements.push(AdmissionMeasurement::Whole {
+                path,
+                kind,
+                canonical: true,
             });
-            match entries {
-                Ok(entries) => inventory.admission_store_entries.extend(entries),
-                Err(error) => inventory.problems.push(Problem {
-                    path,
-                    reason: format!("cannot be measured: {error}"),
-                }),
-            }
+        } else {
+            measurements.push(AdmissionMeasurement::ExternalStore(path));
         }
     }
 }
@@ -1298,17 +1292,15 @@ fn measure_into(
     path: &Path,
     judge: impl FnOnce(&Path) -> (u64, Option<String>),
 ) {
-    // A Store outside af's state is measured by af's entries alone (ADR-0144).
-    let measured = if matches!(
-        kind,
-        Kind::Campaign | Kind::UnreadableStore | Kind::TaskStore
-    ) && roots.outside_af_state(path)
-    {
-        owned::af_bytes_and_depth(path)
-    } else {
-        af_sandbox::storage::allocated_bytes_and_depth(path)
-    };
-    match measured {
+    if let Some(measurements) = &mut inventory.admission {
+        measurements.push(AdmissionMeasurement::Whole {
+            path: path.to_path_buf(),
+            kind,
+            canonical: false,
+        });
+        return;
+    }
+    match entry_bytes(roots, kind, path) {
         Ok((bytes, depth)) => {
             let (last_use_unix_ms, in_use) = judge(path);
             let too_deep = matches!(
@@ -1347,6 +1339,19 @@ fn measure_into(
     }
 }
 
+fn entry_bytes(roots: &Roots, kind: Kind, path: &Path) -> std::io::Result<(u64, u32)> {
+    // A Store outside af's state is measured by af's entries alone (ADR-0144).
+    if matches!(
+        kind,
+        Kind::Campaign | Kind::UnreadableStore | Kind::TaskStore
+    ) && roots.outside_af_state(path)
+    {
+        owned::af_bytes_and_depth(path)
+    } else {
+        af_sandbox::storage::allocated_bytes_and_depth(path)
+    }
+}
+
 /// The allocated bytes of a Store: the whole directory below af's own state; outside it (a
 /// registered `--state` or `--state-root` Store) only af's entries, for the rest is not af's
 /// (ADR-0144).
@@ -1380,11 +1385,11 @@ fn unreadable(
     }
 }
 
-fn warm_keys(root: &Path, inventory: &mut Inventory, admission: bool) {
+fn warm_keys(root: &Path, inventory: &mut Inventory) {
     let now = now_unix_ms();
     for project in listed(inventory, root) {
         let first = inventory.entries.len();
-        project_warm_keys(root, inventory, &project, admission);
+        project_warm_keys(root, inventory, &project);
         keep_newest_warm_key(&mut inventory.entries[first..], now);
     }
 }
@@ -1408,7 +1413,7 @@ fn keep_newest_warm_key(keys: &mut [Entry], now: u64) {
     }
 }
 
-fn project_warm_keys(root: &Path, inventory: &mut Inventory, project: &Path, admission: bool) {
+fn project_warm_keys(root: &Path, inventory: &mut Inventory, project: &Path) {
     let Some(project_name) = project.file_name().and_then(|name| name.to_str()) else {
         return;
     };
@@ -1422,14 +1427,20 @@ fn project_warm_keys(root: &Path, inventory: &mut Inventory, project: &Path, adm
         if !is_hex_key(toolchain) {
             continue;
         }
+        if let Some(measurements) = &mut inventory.admission {
+            measurements.push(AdmissionMeasurement::Whole {
+                path: key,
+                kind: Kind::WarmKey,
+                canonical: true,
+            });
+            continue;
+        }
         let lock = key.join(af_sandbox::KEY_LOCK);
         let last_use_unix_ms = modified_ms(&lock)
             .or_else(|| modified_ms(&key))
             .unwrap_or(0);
         let in_use = lock_held(&lock).then(|| "a check holds its warm.lock".to_string());
-        let recorded = (!admission)
-            .then(|| af_sandbox::recorded_key_size(root, project_name, toolchain))
-            .flatten();
+        let recorded = af_sandbox::recorded_key_size(root, project_name, toolchain);
         let bytes = match recorded {
             Some(bytes) => Ok(bytes),
             None => af_sandbox::storage::allocated_bytes(&key),
@@ -3833,6 +3844,138 @@ pub(crate) fn check_observation_storage(
     Ok(())
 }
 
+#[derive(Debug)]
+enum AdmissionMeasurement {
+    Whole {
+        path: PathBuf,
+        kind: Kind,
+        canonical: bool,
+    },
+    ExternalStore(PathBuf),
+    Telemetry(PathBuf),
+}
+
+enum AdmissionBytes<'a> {
+    Whole {
+        listed: &'a Path,
+        path: PathBuf,
+        bytes: u64,
+    },
+    StoreEntries(Vec<(PathBuf, u64)>),
+    Telemetry {
+        path: &'a Path,
+        bytes: Result<u64, String>,
+        structure: Result<(), String>,
+    },
+}
+
+impl AdmissionMeasurement {
+    fn measure(&self, roots: &Roots) -> Result<AdmissionBytes<'_>, Problem> {
+        let problem = |path: &Path, error| Problem {
+            path: path.to_path_buf(),
+            reason: format!("cannot be measured: {error}"),
+        };
+        match self {
+            Self::Whole {
+                path,
+                kind,
+                canonical,
+            } => {
+                let (bytes, _) =
+                    entry_bytes(roots, *kind, path).map_err(|error| problem(path, error))?;
+                let resolved = if *canonical {
+                    path.clone()
+                } else {
+                    config::canonical_root(path)
+                };
+                Ok(AdmissionBytes::Whole {
+                    listed: path,
+                    path: resolved,
+                    bytes,
+                })
+            }
+            Self::ExternalStore(path) => {
+                // Keep the listed child spelling. Resolving a leaf symlink would
+                // make the Store appear to own its target.
+                let entries = owned::af_entries(path)
+                    .and_then(|entries| {
+                        entries
+                            .map(|entry| {
+                                let entry = entry?.path();
+                                let bytes = af_sandbox::storage::allocated_bytes(&entry)?;
+                                Ok((entry, bytes))
+                            })
+                            .collect::<std::io::Result<Vec<_>>>()
+                    })
+                    .map_err(|error| problem(path, error))?;
+                Ok(AdmissionBytes::StoreEntries(entries))
+            }
+            Self::Telemetry(path) => {
+                let bytes = af_sandbox::open_anchor(path)
+                    .and_then(|directory| af_sandbox::removal::checked_allocated_bytes(&directory))
+                    .map_err(|error| observation_measurement_error(path, &error.to_string()));
+                // Preserve structural errors even when another entry covers this tree.
+                let structure = if bytes.is_ok() {
+                    match budget::Directory::measure(path, false) {
+                        Ok(Some(directory)) => {
+                            directory.problems.into_iter().next().map_or(Ok(()), Err)
+                        }
+                        Ok(None) => Err("directory disappeared".into()),
+                        Err(error) => Err(error),
+                    }
+                    .map_err(|error| observation_measurement_error(path, &error))
+                } else {
+                    Ok(())
+                };
+                Ok(AdmissionBytes::Telemetry {
+                    path,
+                    bytes,
+                    structure,
+                })
+            }
+        }
+    }
+}
+
+fn measure_admission<'a>(
+    roots: &Roots,
+    measurements: &'a [AdmissionMeasurement],
+) -> Vec<Result<AdmissionBytes<'a>, Problem>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Every walk retains its own depth and hard-link accounting. Workers finish
+    // under the caller's admission lock, including when a cache caller stops waiting.
+    const MAX_WORKERS: usize = 4;
+    let next = AtomicUsize::new(0);
+    let measure = || {
+        let mut results = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(measurement) = measurements.get(index) else {
+                break;
+            };
+            results.push((index, measurement.measure(roots)));
+        }
+        results
+    };
+    let mut results = std::thread::scope(|scope| {
+        let workers: Vec<_> = (1..measurements.len().min(MAX_WORKERS))
+            .map_while(|_| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, measure)
+                    .ok()
+            })
+            .collect();
+        let mut results = measure();
+        for worker in workers {
+            results.extend(worker.join().expect("admission measurement worker"));
+        }
+        results
+    });
+    results.sort_unstable_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, measured)| measured).collect()
+}
+
 pub(crate) fn observation_storage_used(origin_state_home: &Path) -> Result<u64, String> {
     let roots = Roots::current_for(true)?;
     let mut stock = inventory(&roots, Detail::Admission { origin_state_home });
@@ -3854,61 +3997,77 @@ pub(crate) fn observation_storage_used(origin_state_home: &Path) -> Result<u64, 
             ));
         }
     }
-    if let Some(problem) = stock.problems.first() {
+    let mut measurements = stock.admission.take().expect("admission inventory");
+    measurements.extend(telemetry.into_iter().map(AdmissionMeasurement::Telemetry));
+    let mut whole_paths = BTreeSet::new();
+    let mut whole = BTreeMap::new();
+    let mut store_entries = BTreeMap::new();
+    let mut telemetry_bytes = Vec::new();
+    for measured in measure_admission(&roots, &measurements) {
+        match measured {
+            Ok(AdmissionBytes::Whole {
+                listed,
+                path,
+                bytes,
+            }) => {
+                whole_paths.insert(listed);
+                whole.insert(path, bytes);
+            }
+            Ok(AdmissionBytes::StoreEntries(entries)) => store_entries.extend(entries),
+            Ok(AdmissionBytes::Telemetry {
+                path,
+                bytes,
+                structure,
+            }) => {
+                telemetry_bytes.push((path, bytes, structure));
+            }
+            Err(problem) => stock.problems.push(problem),
+        }
+    }
+    if let Some(problem) = stock
+        .problems
+        .iter()
+        .min_by_key(|problem| (&problem.path, &problem.reason))
+    {
         return Err(format!(
             "cannot determine the observation storage budget: {}: {}",
             problem.path.display(),
             problem.reason
         ));
     }
-    if let Some(claim) = stock
-        .counted_claims()
-        .find(|claim| claim.unmeasurable.is_some() || claim.too_deep)
-    {
-        return Err(format!(
-            "cannot determine the observation storage budget: cannot measure {}",
-            claim.path.display()
-        ));
-    }
-    // The Store root was canonicalized before listing its owned entries. Keep those child
-    // paths as listed so the accounting never treats a symlink target as an owned tree.
-    let mut whole = std::mem::take(&mut stock.admission_store_entries);
-    for entry in stock.entries.iter().chain(stock.counted_claims()) {
-        let path = config::canonical_root(&entry.path);
-        whole.insert(path, entry.bytes);
-    }
-    for path in &telemetry {
-        let bytes = af_sandbox::open_anchor(path)
-            .and_then(|directory| af_sandbox::removal::checked_allocated_bytes(&directory))
-            .map_err(|error| observation_measurement_error(path, &error.to_string()))?;
-        whole.insert(path.clone(), bytes);
-    }
-    for path in telemetry {
-        // The strict byte walk above catches failures in arbitrary descendants. Check
-        // telemetry's structural inventory too, including errors on an overlapping root.
-        match budget::Directory::measure(&path, false) {
-            Ok(Some(directory)) => {
-                if let Some(problem) = directory.problems.first() {
-                    return Err(observation_measurement_error(&path, problem));
-                }
-            }
-            Ok(None) => {
-                return Err(observation_measurement_error(
-                    &path,
-                    "directory disappeared",
-                ));
-            }
-            Err(error) => return Err(observation_measurement_error(&path, &error)),
+    store_entries.extend(whole);
+    stock.claims.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    for claim in stock.claims.iter().filter(|claim| {
+        !claim
+            .path
+            .ancestors()
+            .skip(1)
+            .any(|parent| whole_paths.contains(parent))
+    }) {
+        if claim.unmeasurable.is_some() || claim.too_deep {
+            return Err(format!(
+                "cannot determine the observation storage budget: cannot measure {}",
+                claim.path.display()
+            ));
         }
+        store_entries.insert(config::canonical_root(&claim.path), claim.bytes);
+    }
+    let mut structural_checks = Vec::new();
+    for (path, bytes, structure) in telemetry_bytes {
+        store_entries.insert(path.to_path_buf(), bytes?);
+        structural_checks.push(structure);
+    }
+    for structure in structural_checks {
+        structure?;
     }
     // Each entry covers a whole tree or a single file. Charge only the outermost roots.
-    whole
+    store_entries
         .iter()
         .filter_map(|(path, bytes)| {
             (!path
                 .ancestors()
                 .skip(1)
-                .any(|parent| whole.contains_key(parent)))
+                .any(|parent| store_entries.contains_key(parent)))
             .then_some(*bytes)
         })
         .try_fold(0_u64, u64::checked_add)
