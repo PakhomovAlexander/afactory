@@ -45,7 +45,18 @@ pub fn profile() -> PathBuf {
 /// The coordination directory of `profile`, created if it is missing.
 pub fn directory(profile: &Path) -> PathBuf {
     let owned = profile.join(DIRECTORY);
-    std::fs::create_dir_all(&owned).unwrap();
+    if !owned.is_dir() {
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "umask 077; exec /bin/mkdir -p \"$1\"",
+                "fixture-mkdir",
+            ])
+            .arg(&owned)
+            .status()
+            .unwrap();
+        assert!(status.success(), "creating {}: {status}", owned.display());
+    }
     owned
 }
 
@@ -166,12 +177,20 @@ pub fn shared(path: &Path) -> nix::fcntl::Flock<std::fs::File> {
 }
 
 fn lock(path: &Path, kind: nix::fcntl::FlockArg) -> nix::fcntl::Flock<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .unwrap();
+    // Initialize lock files with owner access even under a restrictive test umask.
+    if !path.exists() {
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "umask 077; exec /usr/bin/touch \"$1\"",
+                "fixture-lock",
+            ])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "creating {}: {status}", path.display());
+    }
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
     nix::fcntl::Flock::lock(file, kind)
         .map_err(|(_, errno)| errno)
         .unwrap()

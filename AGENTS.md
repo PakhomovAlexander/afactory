@@ -100,8 +100,9 @@ review corpora belong in consuming repositories, not here.
   private `HOME` and XDG directories in check scratch (`AF_CHECK_SCRATCH`) or the system temp
   location (`TMPDIR` when set). Reusable Cargo targets must stay free of the registry links
   AF creates in test homes. Check-runtime cleanup removes these homes after the gate finishes,
-  including after interruption. Standalone test homes use the existing PID-scoped check-runtime
-  naming so AF's runtime recovery can remove them after their process ends. For standalone
+  including after interruption. Standalone test homes use PID-scoped check-runtime naming
+  and a lease inherited by child processes. AF's runtime recovery can remove a home once its
+  test process has exited and its children have released the lease. For standalone
   tests that run Tasks, place scratch on a volume with room for the production disk floor.
   A run ends with a sweep of what af keeps on the machine (ADR-0144), so always isolate the
   binary from the developer's Stores and campaigns.

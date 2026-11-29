@@ -1225,7 +1225,13 @@ fn an_explicit_state_directory_must_be_new_empty_or_afs_and_a_new_store_is_priva
 fn shared_store(machine: &Machine, repo: &Path, name: &str) -> PathBuf {
     let state = machine.root.join(name);
     let opened = review_run(machine, repo, &state, &[]);
-    assert!(state.join(".af-store").is_file(), "{}", text(&opened).1);
+    let (stdout, stderr) = text(&opened);
+    assert!(
+        state.join(".af-store").is_file(),
+        "missing Store marker at {} ({}):\n{stdout}\n{stderr}",
+        state.display(),
+        opened.status
+    );
     std::fs::write(state.join("important.txt"), b"mine").unwrap();
     std::fs::create_dir_all(state.join("photos")).unwrap();
     std::fs::write(state.join("photos/1.jpg"), vec![9_u8; 2 << 20]).unwrap();

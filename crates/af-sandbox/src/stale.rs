@@ -54,6 +54,13 @@ const PREFIX: &str = "af-sandbox-";
 /// The name prefix of a check's runtime directory (see [`crate::CheckRuntime`]).
 pub(crate) const CHECK_PREFIX: &str = "af-check-";
 
+/// Standalone integration-test homes share check-runtime recovery. Their lease survives
+/// the test parent through descriptors inherited by its children.
+#[doc(hidden)]
+pub const TEST_HOME_TAG: &str = "test-home-";
+#[doc(hidden)]
+pub const TEST_HOME_LEASE: &str = ".test-home-lease";
+
 /// The name prefix of the directory a Tree Digest spills its manifest runs into.
 const TREE_DIGEST_PREFIX: &str = af_source_git::digest::SPILL_PREFIX;
 
@@ -321,6 +328,18 @@ fn sweep_owned(
             report.preserved += 1;
             continue;
         }
+        #[cfg(unix)]
+        let _test_home_lease = match test_home_removal_lease(root, &entry.file_name()) {
+            Ok(lease) => lease,
+            Err(nix::errno::Errno::EWOULDBLOCK) => {
+                report.live += 1;
+                continue;
+            }
+            Err(_) => {
+                report.failed += 1;
+                continue;
+            }
+        };
         if !observation && crate::container::recover_worker_storage(&path).is_err() {
             // Keep the intent; an unconfirmed cleanup is preserved for the operator.
             report.failed += 1;
@@ -332,6 +351,43 @@ fn sweep_owned(
             report.failed += 1;
         }
     }
+}
+
+#[cfg(unix)]
+fn test_home_removal_lease(
+    root: &Path,
+    name: &std::ffi::OsStr,
+) -> nix::Result<Option<nix::fcntl::Flock<std::os::fd::OwnedFd>>> {
+    use nix::fcntl::{Flock, FlockArg, OFlag, openat};
+    use nix::sys::stat::Mode;
+
+    let is_test_home = name
+        .to_str()
+        .and_then(|name| name.strip_prefix(CHECK_PREFIX))
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(_, suffix)| suffix.starts_with(TEST_HOME_TAG));
+    if !is_test_home {
+        return Ok(None);
+    }
+    let anchor = crate::open_anchor(root)
+        .and_then(|anchor| crate::open_beneath(&anchor, Path::new(name)))
+        .map_err(|error| {
+            nix::errno::Errno::from_raw(error.raw_os_error().unwrap_or(nix::libc::EIO))
+        })?;
+    let lease = match openat(
+        &anchor,
+        TEST_HOME_LEASE,
+        OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(lease) => lease,
+        // The test process can die before it creates the lease or starts any children.
+        Err(nix::errno::Errno::ENOENT) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Flock::lock(lease, FlockArg::LockExclusiveNonblock)
+        .map(Some)
+        .map_err(|(_, error)| error)
 }
 
 /// Remove the directory a sweep listed, only while its name still holds that directory: the
