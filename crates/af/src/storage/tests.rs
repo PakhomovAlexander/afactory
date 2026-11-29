@@ -47,6 +47,78 @@ fn layout() -> Layout {
 }
 
 #[test]
+fn admission_counts_warm_key_aliased_into_a_registered_project_store_once() {
+    let layout = layout();
+    let store = layout.root.join("registered-project");
+    let warm_project = layout.roots.warm.join("a".repeat(64));
+    let key_name = "b".repeat(64);
+    private_dir(&store.join(&key_name));
+    std::fs::write(store.join("events.sqlite"), b"project database").unwrap();
+    std::fs::write(store.join(&key_name).join("build"), vec![1_u8; CHUNK]).unwrap();
+    private_dir(layout.roots.registry.parent().unwrap());
+    std::fs::write(
+        &layout.roots.registry,
+        format!(
+            "version = 2\n\
+             [[store]]\n\
+             path = {store:?}\n\
+             kind = \"project\"\n\
+             first_use_unix_ms = 0\n\
+             last_use_unix_ms = 0\n"
+        ),
+    )
+    .unwrap();
+    let warm_key = warm_project.join(&key_name);
+    private_dir(&warm_key);
+    let stock = inventory(
+        &layout.roots,
+        Detail::Admission {
+            origin_state_home: &layout.root.join("state"),
+        },
+    );
+    assert!(
+        stock.admission.as_ref().unwrap().iter().any(
+            |measurement| matches!(measurement, AdmissionMeasurement::WarmKey(path) if *path == warm_key)
+        )
+    );
+
+    // Swap the project directory after listing, before any measurement worker runs.
+    std::fs::remove_dir(&warm_key).unwrap();
+    std::fs::remove_dir(&warm_project).unwrap();
+    std::os::unix::fs::symlink(&store, &warm_project).unwrap();
+    assert!(af_sandbox::storage::allocated_bytes(&warm_key).unwrap() > 0);
+    let store_bytes = af_sandbox::storage::allocated_bytes(&store).unwrap();
+    assert_eq!(
+        measure_observation_storage(&layout.roots, stock).unwrap(),
+        store_bytes
+    );
+}
+
+#[test]
+fn admission_warm_key_measurement_does_not_follow_a_leaf_symlink() {
+    let layout = layout();
+    let target = layout.root.join("target");
+    private_dir(&target);
+    std::fs::write(target.join("build"), vec![1_u8; CHUNK]).unwrap();
+    let project = layout.root.join("project");
+    private_dir(&project);
+    let alias = layout.roots.warm.join("a".repeat(64));
+    private_dir(&layout.roots.warm);
+    std::os::unix::fs::symlink(&project, &alias).unwrap();
+    let key_name = "b".repeat(64);
+    let leaf = project.join(&key_name);
+    std::os::unix::fs::symlink(&target, &leaf).unwrap();
+
+    let measurement = AdmissionMeasurement::WarmKey(alias.join(&key_name));
+    let AdmissionBytes::Whole { path, bytes, .. } = measurement.measure(&layout.roots).unwrap()
+    else {
+        panic!("expected a whole warm key measurement");
+    };
+    assert_eq!(path, leaf);
+    assert_eq!(bytes, 0);
+}
+
+#[test]
 fn inventory_and_sweep_use_only_the_layouts_producer_registry() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 

@@ -121,6 +121,9 @@ A cache write declines persistence while a Task or another AF storage producer h
 account's shared producer lock. When a cache writer already holds the exclusive lock,
 a producer waits through the staging and publication interval. Admission checks retained
 warm keys across registered cache roots, including when a Task has already exited.
+Admission resolves warm-key parent paths before measurement so a key reached through an
+intermediate symlink into a counted Project Store is charged once. The walk leaves symlinks
+at the key itself or within its tree unfollowed.
 If a writer dies before publication, `af storage` counts the staged bytes. The next cache
 write or `af storage prune --apply` can reclaim them.
 

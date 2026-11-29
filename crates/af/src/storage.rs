@@ -1428,11 +1428,7 @@ fn project_warm_keys(root: &Path, inventory: &mut Inventory, project: &Path) {
             continue;
         }
         if let Some(measurements) = &mut inventory.admission {
-            measurements.push(AdmissionMeasurement::Whole {
-                path: key,
-                kind: Kind::WarmKey,
-                canonical: true,
-            });
+            measurements.push(AdmissionMeasurement::WarmKey(key));
             continue;
         }
         let lock = key.join(af_sandbox::KEY_LOCK);
@@ -3851,6 +3847,7 @@ enum AdmissionMeasurement {
         kind: Kind,
         canonical: bool,
     },
+    WarmKey(PathBuf),
     ExternalStore(PathBuf),
     Telemetry(PathBuf),
 }
@@ -3876,6 +3873,23 @@ impl AdmissionMeasurement {
             reason: format!("cannot be measured: {error}"),
         };
         match self {
+            Self::WarmKey(path) => {
+                // A listed project directory can become a symlink before the walk.
+                // Resolve its spelling for overlap accounting, leaving the key leaf
+                // for the no-follow walk to inspect.
+                let (project, key) = (
+                    path.parent().expect("warm key project directory"),
+                    path.file_name().expect("warm key name"),
+                );
+                let resolved = config::canonical_root(project).join(key);
+                let bytes = af_sandbox::storage::allocated_bytes(&resolved)
+                    .map_err(|error| problem(path, error))?;
+                Ok(AdmissionBytes::Whole {
+                    listed: path,
+                    path: resolved,
+                    bytes,
+                })
+            }
             Self::Whole {
                 path,
                 kind,
@@ -3978,11 +3992,15 @@ fn measure_admission<'a>(
 
 pub(crate) fn observation_storage_used(origin_state_home: &Path) -> Result<u64, String> {
     let roots = Roots::current_for(true)?;
-    let mut stock = inventory(&roots, Detail::Admission { origin_state_home });
-    let mut telemetry: BTreeSet<_> = telemetry_roots(&roots, &mut stock, true)
+    let stock = inventory(&roots, Detail::Admission { origin_state_home });
+    measure_observation_storage(&roots, stock)
+}
+
+fn measure_observation_storage(roots: &Roots, mut stock: Inventory) -> Result<u64, String> {
+    let mut telemetry: BTreeSet<_> = telemetry_roots(roots, &mut stock, true)
         .into_iter()
         .collect();
-    for home in registered_producer_roots(&roots, &mut stock, STATE_HOMES) {
+    for home in registered_producer_roots(roots, &mut stock, STATE_HOMES) {
         let state = home.join("af");
         if state != roots.telemetry.state_root {
             telemetry.extend(telemetry_roots_for(
@@ -4003,7 +4021,7 @@ pub(crate) fn observation_storage_used(origin_state_home: &Path) -> Result<u64, 
     let mut whole = BTreeMap::new();
     let mut store_entries = BTreeMap::new();
     let mut telemetry_bytes = Vec::new();
-    for measured in measure_admission(&roots, &measurements) {
+    for measured in measure_admission(roots, &measurements) {
         match measured {
             Ok(AdmissionBytes::Whole {
                 listed,
