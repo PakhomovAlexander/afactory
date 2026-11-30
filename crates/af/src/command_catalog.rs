@@ -159,7 +159,7 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
         "af infra plan",
         writes(&[(
             Remote,
-            Some("records allocation consent in the management journal"),
+            Some("records per-VM and aggregate allocation consent in the management journal"),
         )]),
     ),
     (
@@ -171,7 +171,10 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
                     Remote,
                     Some("records allocation or release in the management journal"),
                 ),
-                (Remote, Some("an approved allocation plan can create a VM")),
+                (
+                    Remote,
+                    Some("an approved allocation plan can create the declared VMs"),
+                ),
                 (
                     Remote,
                     Some("an approved release plan can stop the owned VM and retain its disk"),

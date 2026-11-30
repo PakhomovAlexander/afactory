@@ -685,8 +685,8 @@ beside af, not an af command, prints and reads:
 Fleet visibility:
 
   af infra [status|allocations] --json  af/fleet-briefing@3 (schemas/fleet-briefing-v3.json)
-  the same with --credential-ref REF   af/infra-observation@1 (schemas/infra-observation-v1.json)
-  af infra inspect --json               af/infra-lifecycle@2 (schemas/infra-lifecycle-v2.json)
+  the same with --credential-ref REF   af/infra-observation@2 (schemas/infra-observation-v2.json)
+  af infra inspect --json               af/infra-lifecycle@3 (schemas/infra-lifecycle-v3.json)
   af cluster [inbox] --json              the same briefing for authorized Project origins
 
 The command catalog, the help pages and the schemas:

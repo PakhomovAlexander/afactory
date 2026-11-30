@@ -1,5 +1,7 @@
 //! An owner-installed management host owns the journal and sends all provider mutations.
 
+mod legacy;
+
 use std::fs::{self, File, OpenOptions, symlink_metadata};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -7,8 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use af_contracts::fleet::lifecycle::{
-    AllocationRecord, Authority, CONFIG, Consent, Effect, Footprint, JOURNAL, Journal, Manifest,
-    ObservedFootprint, Operation, Phase, REQUEST, ReleaseRecord, Request, STATUS, Status,
+    AllocationRecord, AllocationView, Authority, CONFIG, ChildPlan, Consent, Effect, Footprint,
+    JOURNAL, Journal, Manifest, ObservedFootprint, Operation, Phase, REQUEST, ReceiptVersion,
+    ReleaseRecord, Request, STATUS, Status,
 };
 use af_contracts::fleet::{Action, Readiness};
 use clap::{Args, ValueEnum};
@@ -24,6 +27,7 @@ use crate::fleet::{is_label, next, validate_label};
 const JOURNAL_FILE: &str = "journal.json";
 const JOURNAL_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PLANS: usize = 1024;
+const MAX_CHILDREN: u32 = 32;
 const WALL: Duration = Duration::from_secs(25);
 
 #[derive(Debug, Args)]
@@ -219,9 +223,16 @@ fn handle(args: &ServerArgs, command: Operation) -> Result<Status, String> {
     let path = args.journal.state.join(JOURNAL_FILE);
     let bytes = af_store::local_fs::read_bounded(&path, JOURNAL_BYTES)
         .map_err(|error| format!("Reading the initialized management journal: {error}"))?;
-    let journal: Journal = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("Invalid management journal: {error}"))?;
-    if journal.schema != JOURNAL || journal.scope != args.journal.scope {
+    let (journal, historical) = legacy::read(&bytes, &policy, &args.journal.scope)?;
+    let revision = if historical {
+        journal
+            .binding_revision
+            .clone()
+            .expect("verified historical binding")
+    } else {
+        revision
+    };
+    if (!historical && journal.schema != JOURNAL) || journal.scope != args.journal.scope {
         return Err("Invalid management journal version or scope".into());
     }
     if journal
@@ -237,6 +248,7 @@ fn handle(args: &ServerArgs, command: Operation) -> Result<Status, String> {
         journal,
         policy,
         revision,
+        historical,
         broker: Broker {
             program: &args.control_api,
             disk_probe: args.disk_probe.as_deref(),
@@ -299,6 +311,125 @@ fn metrics(footprint: Footprint) -> [u32; 4] {
     ]
 }
 
+fn total_footprint(footprint: Footprint) -> Result<Footprint, String> {
+    let count = footprint.instances;
+    if !(1..=MAX_CHILDREN).contains(&count) || metrics(footprint).contains(&0) {
+        return Err(format!(
+            "Request 1 to {MAX_CHILDREN} VMs with positive CPU, RAM and disk per VM"
+        ));
+    }
+    let scale = |value: u32| {
+        value
+            .checked_mul(count)
+            .ok_or("Aggregate VM footprint overflow")
+    };
+    Ok(Footprint {
+        instances: count,
+        vcpu: scale(footprint.vcpu)?,
+        ram_gib: scale(footprint.ram_gib)?,
+        disk_gib: scale(footprint.disk_gib)?,
+    })
+}
+
+fn accounted(record: &AllocationRecord) -> Footprint {
+    if record.phase == Phase::Refused {
+        return Footprint::default();
+    }
+    let mismatch = record.footprint_mismatch;
+    let disk_gib = record
+        .desired
+        .disk_gib
+        .max(mismatch.ssd_gib.unwrap_or(0))
+        .max(
+            record
+                .release
+                .as_ref()
+                .and_then(|release| release.retained_disk_gib)
+                .map_or(0, |gib| gib.ceil() as u32),
+        );
+    if record.phase == Phase::Released {
+        return Footprint {
+            disk_gib,
+            ..Footprint::default()
+        };
+    }
+    Footprint {
+        instances: record.desired.instances,
+        vcpu: record.desired.vcpu.max(mismatch.vcpus.unwrap_or(0)),
+        ram_gib: record.desired.ram_gib.max(mismatch.ram_gib.unwrap_or(0)),
+        disk_gib,
+    }
+}
+
+fn pending_plan(record: &AllocationRecord) -> Option<&str> {
+    match record.phase {
+        Phase::CreatePending | Phase::NeedsReview => Some(&record.allocation_plan_id),
+        Phase::ReleasePending | Phase::Released => record
+            .release
+            .as_ref()
+            .filter(|release| release.retained_disk_gib.is_none())
+            .map(|release| release.plan_id.as_str()),
+        Phase::Allocated | Phase::Refused => None,
+    }
+}
+
+fn child_action(
+    record: &AllocationRecord,
+    historical: bool,
+    mutation: bool,
+) -> af_contracts::fleet::NextAction {
+    if historical {
+        return next(
+            Action::AskOwner,
+            "Historical allocation receipt",
+            "Use the original controller for historical operations",
+        );
+    }
+    let action = if mutation {
+        Action::Run
+    } else {
+        Action::AskOwner
+    };
+    if let Some(plan) = pending_plan(record) {
+        if record.vm.is_some() && matches!(record.phase, Phase::CreatePending | Phase::NeedsReview)
+        {
+            return next(
+                action,
+                "Owned VM has unsettled create evidence",
+                &format!(
+                    "Apply {plan} or preview release with af infra release --plan {}",
+                    record.allocation_id
+                ),
+            );
+        }
+        return next(
+            action,
+            "Reconcile the recorded child",
+            &format!("Apply the original plan with af infra apply {plan}"),
+        );
+    }
+    if record.phase == Phase::Allocated {
+        return next(
+            action,
+            "VM identity was verified",
+            &format!(
+                "To stop it and retain its disk, run af infra release --plan {}",
+                record.allocation_id
+            ),
+        );
+    }
+    let reason = if record.phase == Phase::Refused {
+        CREATE_REFUSED
+    } else {
+        "Shutdown verified and retained disk accounted"
+    };
+    next(
+        Action::Wait,
+        reason,
+        "No further action is required for this child",
+    )
+}
+
 fn reconcile_dimension(
     desired: u32,
     previous: Option<u32>,
@@ -350,6 +481,7 @@ fn reconcile_footprint(
     }
 }
 
+const CREATE_REFUSED: &str = "Broker definitively refused this child";
 const FOOTPRINT_DIAGNOSTIC: &str =
     "Broker footprint differs from the approved footprint or the mismatch remains unverified";
 
@@ -358,6 +490,7 @@ struct Session<'a> {
     journal: Journal,
     policy: Manifest,
     revision: String,
+    historical: bool,
     broker: Broker<'a>,
 }
 
@@ -365,6 +498,11 @@ type Outcome = (Option<Consent>, Option<String>);
 
 impl Session<'_> {
     fn execute(&mut self, command: Operation) -> Result<Outcome, String> {
+        if self.historical {
+            return self
+                .inspect_historical(command)
+                .map(|consent| (consent, None));
+        }
         let consent = match command {
             Operation::Inspect { plan_id } => {
                 plan_id.map(|id| self.plan(&id).cloned()).transpose()?
@@ -386,25 +524,7 @@ impl Session<'_> {
             Operation::Plan { pool, footprint } => {
                 self.require_mutation()?;
                 self.require_setup()?;
-                self.check_capacity(&pool, footprint)?;
-                self.check_plan_budget(2)?;
-                let key = hash(&(
-                    REQUEST,
-                    &self.revision,
-                    self.journal.plans.len(),
-                    &pool,
-                    footprint,
-                ))?;
-                // The task marker is an opaque operation identifier that can be checked on GET.
-                let broker_key = key.trim_start_matches("sha256:").to_owned();
-                let advisory_node = self.broker.preview(&broker_key, footprint)?;
-                Some(self.remember(Effect::Allocate {
-                    pool,
-                    footprint,
-                    capacity_revision: self.journal.capacity_revision,
-                    advisory_node,
-                    broker_key,
-                })?)
+                Some(self.preview_allocation(pool, footprint)?)
             }
             Operation::Release { allocation_id } => {
                 self.require_mutation()?;
@@ -451,6 +571,129 @@ impl Session<'_> {
         Ok((consent, None))
     }
 
+    fn inspect_historical(&self, command: Operation) -> Result<Option<Consent>, String> {
+        const READ_ONLY: &str = "Historical journal is receipt-only. Use the original controller for pending operations";
+        match command {
+            Operation::Inspect { plan_id } => plan_id.map(|id| self.plan(&id).cloned()).transpose(),
+            Operation::Plan { pool, footprint } => {
+                self.require_mutation()?;
+                self.check_capacity(&pool, total_footprint(footprint)?)?;
+                Err(READ_ONLY.into())
+            }
+            Operation::Apply {
+                plan_id,
+                setup_only,
+            } => {
+                self.require_mutation()?;
+                let plan = self.plan(&plan_id)?;
+                let settled = match &plan.effect {
+                    Effect::Setup { .. } => {
+                        setup_only
+                            && self
+                                .journal
+                                .setup
+                                .as_ref()
+                                .is_some_and(|setup| setup.id == plan.id)
+                    }
+                    Effect::Release { allocation_id, .. } => {
+                        !setup_only
+                            && self
+                                .allocation(allocation_id)?
+                                .release
+                                .as_ref()
+                                .is_some_and(|release| {
+                                    release.plan_id == plan.id
+                                        && release.shutdown_verified
+                                        && release.retained_disk_gib.is_some()
+                                })
+                    }
+                    Effect::Allocate { .. } | Effect::AllocateBatch { .. } => false,
+                };
+                if settled {
+                    Ok(Some(plan.clone()))
+                } else {
+                    Err(READ_ONLY.into())
+                }
+            }
+            Operation::Setup { .. } | Operation::Release { .. } => Err(READ_ONLY.into()),
+        }
+    }
+
+    fn preview_allocation(
+        &mut self,
+        pool: String,
+        footprint: Footprint,
+    ) -> Result<Consent, String> {
+        let total = total_footprint(footprint)?;
+        self.check_capacity(&pool, total)?;
+        let revision = self.journal.capacity_revision;
+        let planned_by = &self.args.principal;
+        let existing = self.journal.plans.values().find(|plan| {
+            plan.planned_by == *planned_by
+                && match &plan.effect {
+                    Effect::Allocate {
+                        pool: name,
+                        footprint: desired,
+                        capacity_revision,
+                        ..
+                    } => name == &pool && *desired == footprint && *capacity_revision == revision,
+                    Effect::AllocateBatch {
+                        pool: name,
+                        total: desired,
+                        capacity_revision,
+                        ..
+                    } => name == &pool && *desired == total && *capacity_revision == revision,
+                    _ => false,
+                }
+        });
+        if let Some(plan) = existing {
+            return Ok(self.plan(&plan.id)?.clone());
+        }
+        self.check_plan_budget(1 + footprint.instances as usize)?;
+        let per_instance = Footprint {
+            instances: 1,
+            ..footprint
+        };
+        let mut children = Vec::with_capacity(footprint.instances as usize);
+        for ordinal in 0..footprint.instances {
+            let allocation_id = hash(&(
+                JOURNAL,
+                &self.revision,
+                revision,
+                planned_by,
+                &pool,
+                footprint,
+                ordinal,
+            ))?;
+            let broker_key = allocation_id.trim_start_matches("sha256:").to_owned();
+            let advisory_node = self.broker.preview(&broker_key, per_instance)?;
+            children.push(ChildPlan {
+                allocation_id,
+                broker_key,
+                advisory_node,
+            });
+        }
+        let effect = if footprint.instances == 1 {
+            let child = children.pop().expect("one child");
+            Effect::Allocate {
+                pool,
+                footprint,
+                capacity_revision: revision,
+                advisory_node: child.advisory_node,
+                broker_key: child.broker_key,
+            }
+        } else {
+            Effect::AllocateBatch {
+                pool,
+                per_instance,
+                total,
+                capacity_revision: revision,
+                children,
+            }
+        };
+        self.remember(effect)
+    }
+
     fn require_mutation(&self) -> Result<(), String> {
         if !matches!(self.args.grant, Grant::Mutation) {
             return Err("Management mutation grant required. Ask the owner for a separately authorized identity".into());
@@ -466,7 +709,7 @@ impl Session<'_> {
     }
 
     fn check_plan_budget(&self, requested: usize) -> Result<(), String> {
-        // Every allocation preview buys a slot for one release plan, even before apply.
+        // An allocation preview buys one release-plan slot for every child.
         // The controller retains earlier plans, so replay and broker keys stay stable.
         // A setup plan fits within 2 KiB, and a full allocation and release history
         // fits within 4 KiB under the journal's bounded labels and VM identities.
@@ -474,9 +717,10 @@ impl Session<'_> {
             .journal
             .plans
             .values()
-            .map(|plan| match plan.effect {
+            .map(|plan| match &plan.effect {
                 Effect::Setup { .. } => 1,
                 Effect::Allocate { .. } => 2,
+                Effect::AllocateBatch { children, .. } => 1 + children.len(),
                 Effect::Release { .. } => 0,
             })
             .sum();
@@ -493,9 +737,6 @@ impl Session<'_> {
         if pool != configured.name {
             return Err("Ask the owner which AF pool may be used".into());
         }
-        if desired.instances != 1 || metrics(desired).contains(&0) {
-            return Err("Step 2 requires one VM and a positive CPU, RAM and disk footprint".into());
-        }
         if self.journal.allocations.values().any(|allocation| {
             matches!(allocation.phase, Phase::ReleasePending | Phase::Released)
                 && allocation
@@ -510,7 +751,11 @@ impl Session<'_> {
             .into_iter()
             .zip(metrics(desired))
             .zip(metrics(configured.limits))
-            .all(|((reserved, desired), limit)| reserved.saturating_add(desired) <= limit);
+            .all(|((reserved, desired), limit)| {
+                reserved
+                    .checked_add(desired)
+                    .is_some_and(|total| total <= limit)
+            });
         if !fits {
             return Err(
                 "Pool quota exhausted, including pending operations and retained disks".into(),
@@ -520,7 +765,7 @@ impl Session<'_> {
             .journal
             .allocations
             .values()
-            .any(|allocation| allocation.phase == Phase::CreatePending)
+            .any(|allocation| matches!(allocation.phase, Phase::CreatePending | Phase::NeedsReview))
         {
             return Err("An unsettled create requires recovery with its original plan ID".into());
         }
@@ -528,38 +773,16 @@ impl Session<'_> {
     }
 
     fn reserved(&self) -> Footprint {
-        let mut reserved = Footprint::default();
-        for allocation in self.journal.allocations.values() {
-            let mismatch = allocation.footprint_mismatch;
-            reserved.disk_gib = reserved.disk_gib.saturating_add(
-                allocation
-                    .desired
-                    .disk_gib
-                    .max(mismatch.ssd_gib.unwrap_or(0))
-                    .max(
-                        allocation
-                            .release
-                            .as_ref()
-                            .and_then(|release| release.retained_disk_gib)
-                            .map_or(0, |gib| gib.ceil() as u32),
-                    ),
-            );
-            if allocation.phase != Phase::Released {
-                reserved.instances = reserved
-                    .instances
-                    .saturating_add(allocation.desired.instances);
-                reserved.vcpu = reserved
-                    .vcpu
-                    .saturating_add(allocation.desired.vcpu.max(mismatch.vcpus.unwrap_or(0)));
-                reserved.ram_gib = reserved.ram_gib.saturating_add(
-                    allocation
-                        .desired
-                        .ram_gib
-                        .max(mismatch.ram_gib.unwrap_or(0)),
-                );
-            }
-        }
-        reserved
+        self.journal
+            .allocations
+            .values()
+            .map(accounted)
+            .fold(Footprint::default(), |sum, child| Footprint {
+                instances: sum.instances.saturating_add(child.instances),
+                vcpu: sum.vcpu.saturating_add(child.vcpu),
+                ram_gib: sum.ram_gib.saturating_add(child.ram_gib),
+                disk_gib: sum.disk_gib.saturating_add(child.disk_gib),
+            })
     }
 
     fn remember(&mut self, effect: Effect) -> Result<Consent, String> {
@@ -569,9 +792,10 @@ impl Session<'_> {
         if let Some(plan) = self.journal.plans.get(&id) {
             return Ok(plan.clone());
         }
-        match effect {
+        match &effect {
             Effect::Setup { .. } => self.check_plan_budget(1)?,
             Effect::Allocate { .. } => self.check_plan_budget(2)?,
+            Effect::AllocateBatch { children, .. } => self.check_plan_budget(1 + children.len())?,
             Effect::Release { .. } => {}
         }
         let plan = Consent {
@@ -638,32 +862,45 @@ impl Session<'_> {
                 broker_key,
                 ..
             } => {
-                self.require_setup()?;
-                if !self.journal.allocations.contains_key(&consent.id) {
-                    // Compare and reserve under the same management lock. Persist before POST.
-                    if self.journal.capacity_revision != *capacity_revision {
-                        return Err("Capacity revision changed. Inspect reservations and preview a new plan".into());
-                    }
-                    self.check_capacity(pool, *footprint)?;
-                    self.journal.capacity_revision += 1;
-                    self.journal.allocations.insert(
-                        consent.id.clone(),
-                        AllocationRecord {
-                            allocation_id: consent.id.clone(),
-                            binding_revision: self.revision.clone(),
-                            lifecycle_owner: self.policy.providers[0].name.clone(),
-                            approved_by: self.args.principal.clone(),
-                            broker_key: broker_key.clone(),
-                            desired: *footprint,
-                            footprint_mismatch: ObservedFootprint::default(),
-                            phase: Phase::CreatePending,
-                            vm: None,
-                            release: None,
-                        },
-                    );
-                    self.commit()?;
+                if footprint.instances != 1 {
+                    return Err("Invalid single-allocation consent".into());
                 }
-                self.reconcile_create(&consent.id)
+                self.apply_allocation(
+                    consent,
+                    pool,
+                    *footprint,
+                    total_footprint(*footprint)?,
+                    *capacity_revision,
+                    [(consent.id.as_str(), broker_key.as_str())],
+                )
+            }
+            Effect::AllocateBatch {
+                pool,
+                per_instance,
+                total,
+                capacity_revision,
+                children,
+            } => {
+                if children.len() != total.instances as usize
+                    || total_footprint(Footprint {
+                        instances: total.instances,
+                        ..*per_instance
+                    })? != *total
+                    || per_instance.instances != 1
+                    || total.instances < 2
+                {
+                    return Err("Invalid batch consent footprint or children".into());
+                }
+                self.apply_allocation(
+                    consent,
+                    pool,
+                    *per_instance,
+                    *total,
+                    *capacity_revision,
+                    children
+                        .iter()
+                        .map(|child| (child.allocation_id.as_str(), child.broker_key.as_str())),
+                )
             }
             Effect::Release { allocation_id, vm } => {
                 self.require_setup()?;
@@ -695,9 +932,93 @@ impl Session<'_> {
         }
     }
 
-    fn reconcile_create(&mut self, id: &str) -> Result<Option<String>, String> {
+    fn apply_allocation<'a>(
+        &mut self,
+        consent: &Consent,
+        pool: &str,
+        per_instance: Footprint,
+        total: Footprint,
+        capacity_revision: u64,
+        children: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Option<String>, String> {
+        self.require_setup()?;
+        let children: Vec<_> = children.into_iter().collect();
+        let existing = children
+            .iter()
+            .filter(|(id, _)| self.journal.allocations.contains_key(*id))
+            .count();
+        if existing == 0 {
+            // Compare and reserve the entire batch under one lock before any provider POST.
+            if self.journal.capacity_revision != capacity_revision {
+                return Err(
+                    "Capacity revision changed. Inspect reservations and preview a new plan".into(),
+                );
+            }
+            self.check_capacity(pool, total)?;
+            self.advance_capacity()?;
+            for &(id, key) in &children {
+                let record = AllocationRecord {
+                    allocation_id: id.into(),
+                    allocation_plan_id: consent.id.clone(),
+                    binding_revision: self.revision.clone(),
+                    lifecycle_owner: self.policy.providers[0].name.clone(),
+                    approved_by: self.args.principal.clone(),
+                    broker_key: key.into(),
+                    desired: per_instance,
+                    footprint_mismatch: ObservedFootprint::default(),
+                    phase: Phase::CreatePending,
+                    vm: None,
+                    release: None,
+                };
+                if self.journal.allocations.insert(id.into(), record).is_some() {
+                    return Err("Duplicate allocation identity in batch consent".into());
+                }
+            }
+            self.commit()?;
+        } else if existing != children.len() {
+            return Err("Incomplete batch reservation in management journal".into());
+        }
+        let mut diagnostics = Vec::new();
+        let batch = children.len() > 1;
+        for &(id, key) in &children {
+            let child = self.allocation(id)?;
+            if child.allocation_plan_id != consent.id
+                || child.broker_key != key
+                || child.desired != per_instance
+            {
+                return Err("Allocation reservation differs from the approved plan".into());
+            }
+        }
+        for (id, _) in children {
+            if let Some(error) = self.reconcile_create(id, batch)? {
+                if !batch {
+                    return Ok(Some(error));
+                }
+                diagnostics.push(format!("{id}: {error}"));
+                let child = self.allocation(id)?;
+                if child.phase == Phase::CreatePending && child.vm.is_none() {
+                    break;
+                }
+            }
+        }
+        Ok((!diagnostics.is_empty()).then(|| diagnostics.join(" | ")))
+    }
+
+    fn advance_capacity(&mut self) -> Result<(), String> {
+        self.journal.capacity_revision = self
+            .journal
+            .capacity_revision
+            .checked_add(1)
+            .ok_or("Management capacity revision exhausted")?;
+        Ok(())
+    }
+
+    fn reconcile_create(&mut self, id: &str, batch: bool) -> Result<Option<String>, String> {
         let record = self.allocation(id)?;
-        if record.phase != Phase::CreatePending {
+        if record.phase == Phase::Refused {
+            return Ok(Some(CREATE_REFUSED.into()));
+        }
+        if !matches!(record.phase, Phase::CreatePending | Phase::NeedsReview) {
             return Ok(None);
         }
         let desired = record.desired;
@@ -732,6 +1053,34 @@ impl Session<'_> {
         };
         let record = self.allocation(id)?;
         let key = &record.broker_key;
+        if reply.definitively_refused(key)
+            && record.phase == Phase::CreatePending
+            && record.vm.is_none()
+            && provisional == ObservedFootprint::default()
+            && reply_resources == ObservedFootprint::default()
+        {
+            self.advance_capacity()?;
+            self.journal
+                .allocations
+                .get_mut(id)
+                .expect("checked allocation")
+                .phase = Phase::Refused;
+            self.commit()?;
+            return Ok(Some(CREATE_REFUSED.into()));
+        }
+        if batch && reply.needs_review(key) {
+            if record.phase != Phase::NeedsReview {
+                self.journal
+                    .allocations
+                    .get_mut(id)
+                    .expect("checked allocation")
+                    .phase = Phase::NeedsReview;
+                self.commit()?;
+            }
+            return Ok(Some(
+                "Broker reports needs-review. The reservation remains held".into(),
+            ));
+        }
         let mut observed_resources = ObservedFootprint::default();
         let result = (|| {
             match reply.state.as_deref() {
@@ -843,7 +1192,7 @@ impl Session<'_> {
                 .as_mut()
                 .expect("journaled release")
                 .shutdown_verified = true;
-            self.journal.capacity_revision += 1;
+            self.advance_capacity()?;
             self.commit()?;
         }
         let retained = self.broker.disk(vm, &observation);
@@ -866,7 +1215,7 @@ impl Session<'_> {
     }
 
     fn status(self, consent: Option<Consent>, diagnostic: Option<String>) -> Status {
-        let mutation = matches!(self.args.grant, Grant::Mutation);
+        let mutation = !self.historical && matches!(self.args.grant, Grant::Mutation);
         let configured = self.journal.binding_revision.is_some();
         let reserved = self.reserved();
         let plan_capacity = self.check_plan_budget(2).is_ok();
@@ -874,26 +1223,13 @@ impl Session<'_> {
             .into_iter()
             .zip(metrics(self.policy.pools[0].limits))
             .all(|(used, limit)| used < limit);
-        let pending = self
-            .journal
-            .allocations
-            .values()
-            .find_map(|record| match record.phase {
-                Phase::CreatePending => Some(record.allocation_id.as_str()),
-                Phase::ReleasePending => record
-                    .release
-                    .as_ref()
-                    .map(|release| release.plan_id.as_str()),
-                Phase::Released => record
-                    .release
-                    .as_ref()
-                    .filter(|release| release.retained_disk_gib.is_none())
-                    .map(|release| release.plan_id.as_str()),
-                Phase::Allocated => None,
-            });
+        let pending = self.journal.allocations.values().find_map(pending_plan);
         let awaiting_consent = consent.as_ref().filter(|plan| match &plan.effect {
             Effect::Setup { .. } => !configured,
             Effect::Allocate { .. } => !self.journal.allocations.contains_key(&plan.id),
+            Effect::AllocateBatch { children, .. } => children
+                .first()
+                .is_some_and(|child| !self.journal.allocations.contains_key(&child.allocation_id)),
             Effect::Release { allocation_id, .. } => self
                 .journal
                 .allocations
@@ -902,7 +1238,13 @@ impl Session<'_> {
         });
         let awaiting_release =
             awaiting_consent.is_some_and(|plan| matches!(plan.effect, Effect::Release { .. }));
-        let next_action = if !mutation && let Some(plan) = pending {
+        let next_action = if self.historical {
+            next(
+                Action::AskOwner,
+                "Historical consent is available for inspection",
+                "Use the original controller to service historical operations",
+            )
+        } else if !mutation && let Some(plan) = pending {
             next(
                 Action::AskOwner,
                 &format!("The durable operation {plan} requires reconciliation"),
@@ -916,7 +1258,14 @@ impl Session<'_> {
             )
         } else if let Some(plan) = consent
             .as_ref()
-            .filter(|_| diagnostic.is_some())
+            .filter(|plan| {
+                diagnostic.is_some()
+                    && self
+                        .journal
+                        .allocations
+                        .values()
+                        .any(|child| pending_plan(child) == Some(plan.id.as_str()))
+            })
             .map(|plan| plan.id.as_str())
             .or(pending.filter(|_| !awaiting_release))
         {
@@ -1003,7 +1352,24 @@ impl Session<'_> {
             setup: self.journal.setup,
             setup_approved_by: self.journal.setup_approved_by,
             consent,
-            allocations: self.journal.allocations.into_values().collect(),
+            receipt_version: if self.historical {
+                ReceiptVersion::HistoricalV1
+            } else {
+                ReceiptVersion::CurrentV2
+            },
+            allocations: self
+                .journal
+                .allocations
+                .into_values()
+                .map(|record| {
+                    let next_action = child_action(&record, self.historical, mutation);
+                    AllocationView {
+                        accounted: accounted(&record),
+                        record,
+                        next_action,
+                    }
+                })
+                .collect(),
             reserved,
             diagnostic,
             next_action,

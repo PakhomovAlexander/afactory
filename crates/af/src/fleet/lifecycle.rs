@@ -36,7 +36,9 @@ pub(super) struct ClientArgs {
 pub(super) struct InspectArgs {
     #[command(flatten)]
     client: ClientArgs,
-    /// Read an exact saved plan, including one that has yet to be applied
+    /// Read a saved plan by ID. Verified historical consent shows the original approved values.
+    ///
+    /// Current reservations are shown separately. Unverifiable historical consent is refused.
     plan_id: Option<String>,
 }
 
@@ -65,16 +67,16 @@ pub(super) struct PlanArgs {
     /// AF pool name from the active management binding
     #[arg(long)]
     pool: String,
-    /// Number of VMs to request (currently exactly 1)
+    /// Number of identical VMs to request (1 to 32)
     #[arg(long)]
     count: u32,
-    /// Number of virtual CPUs for the VM
+    /// Number of virtual CPUs per VM
     #[arg(long)]
     vcpu: u32,
-    /// VM memory as a positive whole number with the GiB suffix (for example, 4GiB)
+    /// Per-VM memory as a positive whole number with the GiB suffix (for example, 4GiB)
     #[arg(long, value_parser = gib)]
     ram: u32,
-    /// VM disk capacity as a positive whole number with the GiB suffix (for example, 80GiB)
+    /// Per-VM disk capacity as a positive whole number with the GiB suffix (for example, 80GiB)
     #[arg(long, value_parser = gib)]
     disk: u32,
 }

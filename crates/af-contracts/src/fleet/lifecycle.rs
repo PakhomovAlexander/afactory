@@ -8,8 +8,8 @@ use super::{NextAction, Readiness};
 
 pub const CONFIG: &str = "af/infra-config@1";
 pub const REQUEST: &str = "af/infra-request@1";
-pub const JOURNAL: &str = "af/infra-journal@2";
-pub const STATUS: &str = "af/infra-lifecycle@2";
+pub const JOURNAL: &str = "af/infra-journal@3";
+pub const STATUS: &str = "af/infra-lifecycle@3";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -111,10 +111,25 @@ pub enum Effect {
         advisory_node: String,
         broker_key: String,
     },
+    AllocateBatch {
+        pool: String,
+        per_instance: Footprint,
+        total: Footprint,
+        capacity_revision: u64,
+        children: Vec<ChildPlan>,
+    },
     Release {
         allocation_id: String,
         vm: Vm,
     },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChildPlan {
+    pub allocation_id: String,
+    pub broker_key: String,
+    pub advisory_node: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +155,7 @@ pub struct ObservedFootprint {
 #[serde(deny_unknown_fields)]
 pub struct AllocationRecord {
     pub allocation_id: String,
+    pub allocation_plan_id: String,
     pub binding_revision: String,
     pub lifecycle_owner: String,
     pub approved_by: String,
@@ -158,6 +174,8 @@ pub struct AllocationRecord {
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     CreatePending,
+    NeedsReview,
+    Refused,
     Allocated,
     ReleasePending,
     Released,
@@ -200,6 +218,22 @@ pub struct Authority {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct AllocationView {
+    #[serde(flatten)]
+    pub record: AllocationRecord,
+    pub accounted: Footprint,
+    pub next_action: NextAction,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptVersion {
+    HistoricalV1,
+    CurrentV2,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Status {
     pub schema: String,
     pub scope: String,
@@ -217,7 +251,8 @@ pub struct Status {
     pub setup_approved_by: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub consent: Option<Consent>,
-    pub allocations: Vec<AllocationRecord>,
+    pub receipt_version: ReceiptVersion,
+    pub allocations: Vec<AllocationView>,
     pub reserved: Footprint,
     #[serde(deserialize_with = "Option::deserialize")]
     pub diagnostic: Option<String>,

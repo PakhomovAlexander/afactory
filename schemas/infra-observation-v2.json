@@ -1,16 +1,16 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:infra-observation:1",
+  "$id": "urn:af:schema:infra-observation:2",
   "title": "Infrastructure inventory and lifecycle observations",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "inventory", "lifecycle", "lifecycle_unavailable"],
   "properties": {
-    "schema": {"const": "af/infra-observation@1"},
+    "schema": {"const": "af/infra-observation@2"},
     "inventory": {"$ref": "urn:af:schema:fleet-briefing:3"},
     "lifecycle": {
       "anyOf": [
-        {"$ref": "urn:af:schema:infra-lifecycle:2"},
+        {"$ref": "urn:af:schema:infra-lifecycle:3"},
         {"type": "null"}
       ]
     },

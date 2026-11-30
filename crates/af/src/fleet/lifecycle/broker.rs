@@ -66,8 +66,7 @@ pub(super) struct Observation {
     pub state: Option<String>,
     pub power: Option<String>,
     vcpus: Option<u32>,
-    #[serde(default, rename = "cpu_ids")]
-    _cpu_ids: Option<Vec<u32>>,
+    cpu_ids: Option<Vec<u32>>,
     ram_gib: Option<u32>,
     ssd_gib: Option<u32>,
     charged: Option<Capacity>,
@@ -126,6 +125,21 @@ fn resource_name(value: &str) -> bool {
 }
 
 impl Observation {
+    pub(super) fn definitively_refused(&self, task: &str) -> bool {
+        self.state.as_deref() == Some("refused")
+            && self.task.as_deref() == Some(task)
+            && self.vmid.is_none()
+            && self.name.is_none()
+            && self.node.is_none()
+            && self.power.is_none()
+            && self.charged.is_none()
+            && self.cpu_ids.is_none()
+    }
+
+    pub(super) fn needs_review(&self, task: &str) -> bool {
+        self.state.as_deref() == Some("needs-review") && self.task.as_deref() == Some(task)
+    }
+
     pub(super) fn resources(&self) -> ObservedFootprint {
         ObservedFootprint {
             vcpus: self.vcpus,

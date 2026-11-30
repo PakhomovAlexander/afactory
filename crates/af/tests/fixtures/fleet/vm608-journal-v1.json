@@ -1,0 +1,16 @@
+{
+  "schema":"af/infra-journal@1",
+  "scope":"dist-trial-fac42cca73f0",
+  "binding_revision":"sha256:617419f78ed7cc20a68002c93d39c8970f2245ebd031b8807a6ad581d04fd540",
+  "setup":{"id":"sha256:8e6e18d8b832769339a516ca843ab132c75db008af6ca697d8eccaca02f40f18","binding_revision":"sha256:617419f78ed7cc20a68002c93d39c8970f2245ebd031b8807a6ad581d04fd540","scope":"dist-trial-fac42cca73f0","planned_by":"first","effect":{"kind":"setup","manifest":{"schema":"af/infra-config@1","providers":[{"name":"pve-lab","kind":"proxmox","connectionRef":"homelab-control","credentialRef":"lab-trial","scope":{"providerPool":"dynamic","exclusive":true,"nodes":null}}],"pools":[{"name":"general","provider":"pve-lab","limits":{"instances":1,"vcpu":1,"ramGiB":2,"diskGiB":8}}]}}},
+  "setup_approved_by":"second",
+  "capacity_revision":2,
+  "plans":{
+    "sha256:8e6e18d8b832769339a516ca843ab132c75db008af6ca697d8eccaca02f40f18":{"id":"sha256:8e6e18d8b832769339a516ca843ab132c75db008af6ca697d8eccaca02f40f18","binding_revision":"sha256:617419f78ed7cc20a68002c93d39c8970f2245ebd031b8807a6ad581d04fd540","scope":"dist-trial-fac42cca73f0","planned_by":"first","effect":{"kind":"setup","manifest":{"schema":"af/infra-config@1","providers":[{"name":"pve-lab","kind":"proxmox","connectionRef":"homelab-control","credentialRef":"lab-trial","scope":{"providerPool":"dynamic","exclusive":true,"nodes":null}}],"pools":[{"name":"general","provider":"pve-lab","limits":{"instances":1,"vcpu":1,"ramGiB":2,"diskGiB":8}}]}}},
+    "sha256:bacd7e4638bade01d6542491dce6c83bb1c95e67382542f20dd76daf4579886c":{"id":"sha256:bacd7e4638bade01d6542491dce6c83bb1c95e67382542f20dd76daf4579886c","binding_revision":"sha256:617419f78ed7cc20a68002c93d39c8970f2245ebd031b8807a6ad581d04fd540","scope":"dist-trial-fac42cca73f0","planned_by":"first","effect":{"kind":"allocate","pool":"general","footprint":{"instances":1,"vcpu":1,"ramGiB":2,"diskGiB":8},"capacity_revision":0,"advisory_node":"d","broker_key":"8fc3097990ea151509c58107c6d7214a681395c75a3345efeb2dd03d44489177"}},
+    "sha256:6ac460477c0e8a53cc164d0b087a630e511b1f4dab90c5322d70cf7185e8a054":{"id":"sha256:6ac460477c0e8a53cc164d0b087a630e511b1f4dab90c5322d70cf7185e8a054","binding_revision":"sha256:617419f78ed7cc20a68002c93d39c8970f2245ebd031b8807a6ad581d04fd540","scope":"dist-trial-fac42cca73f0","planned_by":"second","effect":{"kind":"release","allocation_id":"sha256:bacd7e4638bade01d6542491dce6c83bb1c95e67382542f20dd76daf4579886c","vm":{"vmid":608,"name":"task-608","node":"d"}}}
+  },
+  "allocations":{
+    "sha256:bacd7e4638bade01d6542491dce6c83bb1c95e67382542f20dd76daf4579886c":{"allocation_id":"sha256:bacd7e4638bade01d6542491dce6c83bb1c95e67382542f20dd76daf4579886c","binding_revision":"sha256:617419f78ed7cc20a68002c93d39c8970f2245ebd031b8807a6ad581d04fd540","lifecycle_owner":"pve-lab","approved_by":"first","broker_key":"8fc3097990ea151509c58107c6d7214a681395c75a3345efeb2dd03d44489177","desired":{"instances":1,"vcpu":1,"ramGiB":2,"diskGiB":8},"phase":"released","vm":{"vmid":608,"name":"task-608","node":"d"},"release":{"plan_id":"sha256:6ac460477c0e8a53cc164d0b087a630e511b1f4dab90c5322d70cf7185e8a054","approved_by":"second","shutdown_verified":true,"retained_disk_gib":8.00390625}}
+  }
+}

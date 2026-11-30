@@ -2395,14 +2395,14 @@ fn help_json_prints_the_generated_command_catalog() {
         ),
         (
             "plan",
-            json!([{"state": "remote", "when": "records allocation consent in the management journal"}]),
+            json!([{"state": "remote", "when": "records per-VM and aggregate allocation consent in the management journal"}]),
             None,
         ),
         (
             "apply",
             json!([
                 {"state": "remote", "when": "records allocation or release in the management journal"},
-                {"state": "remote", "when": "an approved allocation plan can create a VM"},
+                {"state": "remote", "when": "an approved allocation plan can create the declared VMs"},
                 {"state": "remote", "when": "an approved release plan can stop the owned VM and retain its disk"}
             ]),
             Some("exact allocation or release plan ID"),
