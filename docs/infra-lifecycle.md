@@ -121,8 +121,10 @@ override, the linked briefing gives the error in `lifecycle_unavailable`.
 If a client exits or a create reply is lost, use a mutation
 identity on either machine to apply the same allocation plan ID. The controller reserves quota
 and saves the key and owner before POST, then checks the returned VM identity with a separate
-GET after the broker acknowledges an allocated VM. The controller saves conflicting vCPU, RAM
-and SSD dimensions from the create reply before validating the identity or sending the GET.
+GET after the broker acknowledges an allocated VM. The controller saves valid conflicting
+vCPU, RAM and SSD dimensions from a successful create reply even when malformed VM identity
+fields prevent it from confirming the allocation. A replay that omits a dimension preserves
+its recorded mismatch.
 A mismatch keeps create pending and reserves at least the largest conflicting observation per
 dimension until a new GET confirms the approved size and the create reply has no conflict.
 A broker reply in `needs-review` keeps the

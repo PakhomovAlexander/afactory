@@ -4065,7 +4065,7 @@ pools:
     if release_oversized {
         let incomplete = server.path("incomplete-create-identity");
         fs::write(&incomplete, "").unwrap();
-        server.write("create-response-dimensions.json", &json!({"ram_gib": 4}));
+        server.write("create-response-fields.json", &json!({"ram_gib": 3}));
         let before_incomplete = wire();
         let pending = failed_apply();
         assert_eq!(pending["diagnostic"], "Broker VM identity is incomplete");
@@ -4073,11 +4073,11 @@ pools:
         assert!(pending["allocations"][0]["vm"].is_null());
         assert_eq!(
             pending["allocations"][0]["footprint_mismatch"]["ram_gib"],
-            4
+            3
         );
         assert_eq!(
             pending["reserved"],
-            json!({"instances":1,"vcpu":1,"ramGiB":4,"diskGiB":8})
+            json!({"instances":1,"vcpu":1,"ramGiB":3,"diskGiB":8})
         );
         assert_eq!(
             wire()
@@ -4095,7 +4095,48 @@ pools:
         );
         fs::remove_file(incomplete).unwrap();
 
-        server.write("create-response-dimensions.json", &json!({"vcpus": 3}));
+        for (fields, vcpu) in [
+            (json!({"vmid": "123", "ram_gib": 4}), 1),
+            (json!({"vmid": -1, "vcpus": 2}), 2),
+            (json!({"ram_gib": 0}), 2),
+            (json!({"ssd_gib": -1}), 2),
+        ] {
+            server.write("create-response-fields.json", &fields);
+            let before = wire();
+            let pending = failed_apply();
+            assert_eq!(pending["diagnostic"], "Invalid broker response");
+            assert_eq!(pending["allocations"][0]["phase"], "create_pending");
+            assert!(pending["allocations"][0]["vm"].is_null());
+            assert_eq!(
+                pending["reserved"],
+                json!({"instances":1,"vcpu":vcpu,"ramGiB":4,"diskGiB":8})
+            );
+            let after = wire();
+            let requests = after.strip_prefix(&before).unwrap();
+            assert_eq!(requests.lines().count(), 1);
+            assert!(requests.starts_with("/dynamic/allocations --header Idempotency-Key:"));
+        }
+        fs::remove_file(server.path("create-response-fields.json")).unwrap();
+        let before = wire();
+        let replay = failed_apply();
+        assert!(
+            wire()
+                .strip_prefix(&before)
+                .unwrap()
+                .contains("/dynamic/allocations/600 ")
+        );
+        assert_eq!(replay["allocations"][0]["phase"], "create_pending");
+        assert_eq!(replay["allocations"][0]["vm"]["vmid"], 600);
+        assert_eq!(
+            replay["allocations"][0]["footprint_mismatch"],
+            json!({"vcpus":2,"ram_gib":4,"ssd_gib":null})
+        );
+        assert_eq!(
+            replay["reserved"],
+            json!({"instances":1,"vcpu":2,"ramGiB":4,"diskGiB":8})
+        );
+
+        server.write("create-response-fields.json", &json!({"vcpus": 3}));
         let hold = server.path("hold-observation");
         let marker = server.path("observing-controller.json");
         fs::write(&hold, "").unwrap();
@@ -4127,7 +4168,7 @@ pools:
         .unwrap();
         fs::remove_file(hold).unwrap();
         assert!(!interrupted.0.take().unwrap().wait().unwrap().success());
-        fs::remove_file(server.path("create-response-dimensions.json")).unwrap();
+        fs::remove_file(server.path("create-response-fields.json")).unwrap();
         let replay = failed_apply();
         assert_eq!(replay["allocations"][0]["phase"], "create_pending");
         assert_eq!(replay["allocations"][0]["vm"]["vmid"], 600);
@@ -4137,7 +4178,7 @@ pools:
             json!({"instances":1,"vcpu":3,"ramGiB":4,"diskGiB":8})
         );
     }
-    server.write("create-response-dimensions.json", &json!({"vcpus": 3}));
+    server.write("create-response-fields.json", &json!({"vcpus": 3}));
     server.write(
         "observed-dimensions.json",
         &json!({"vcpus": 1, "ram_gib": 4, "ssd_gib": 12}),
@@ -4154,7 +4195,7 @@ pools:
         mismatch["reserved"],
         json!({"instances":1,"vcpu":3,"ramGiB":4,"diskGiB":12})
     );
-    fs::remove_file(server.path("create-response-dimensions.json")).unwrap();
+    fs::remove_file(server.path("create-response-fields.json")).unwrap();
     fs::remove_file(server.path("observed-dimensions.json")).unwrap();
     assert_eq!(failed_apply()["reserved"], mismatch["reserved"]);
     let recovered = if release_oversized {
@@ -4305,7 +4346,7 @@ pools:
     assert_eq!(
         wire.matches("/dynamic/allocations --header Idempotency-Key:")
             .count(),
-        if release_oversized { 7 } else { 5 }
+        if release_oversized { 12 } else { 5 }
     );
     assert_eq!(wire.matches("/dynamic/allocations/600/release").count(), 1);
     let effects = fs::read_to_string(server.path("create-effects.log")).unwrap();

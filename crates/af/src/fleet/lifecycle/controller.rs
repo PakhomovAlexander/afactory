@@ -702,14 +702,14 @@ impl Session<'_> {
         }
         let desired = record.desired;
         let previous = record.footprint_mismatch;
-        let reply = match self
-            .broker
-            .create(&record.broker_key, &record.broker_key, desired)
-        {
-            Ok(reply) => reply,
-            Err(error) => return Ok(Some(error)),
-        };
-        let reply_resources = reply.resources();
+        let (reply_resources, reply) =
+            match self
+                .broker
+                .create(&record.broker_key, &record.broker_key, desired)
+            {
+                Ok(reply) => reply,
+                Err(error) => return Ok(Some(error)),
+            };
         let provisional = reconcile_footprint(
             desired,
             previous,
@@ -726,6 +726,10 @@ impl Session<'_> {
                 .footprint_mismatch = provisional;
             self.commit()?;
         }
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => return Ok(Some(error)),
+        };
         let record = self.allocation(id)?;
         let key = &record.broker_key;
         let mut observed_resources = ObservedFootprint::default();

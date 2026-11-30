@@ -70,9 +70,8 @@ def main():
                     write(root / "uncertain-reply.json", {"status": 200, "body": body})
                     reply(body)
                 else:
-                    dimensions = root / "create-response-dimensions.json"
-                    body = {**saved["vm"], **(json.loads(dimensions.read_text())
-                                             if dimensions.exists() else {})}
+                    fields = root / "create-response-fields.json"
+                    body = {**saved["vm"], **(json.loads(fields.read_text()) if fields.exists() else {})}
                     if (root / "incomplete-create-identity").exists():
                         del body["vmid"]
                     reply(body)

@@ -10,6 +10,7 @@ use af_contracts::fleet::{
 };
 use af_process::{ExitPolicy, run_supervised_captured_bounded_until};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 
 use super::super::{inventory, transport::MAX_REPLY_BYTES};
 
@@ -134,8 +135,37 @@ impl Broker<'_> {
         Ok(result.node)
     }
 
-    pub fn create(&self, key: &str, task: &str, desired: Footprint) -> Result<Observation, String> {
-        self.call(ALLOCATIONS, Some(self.body(task, desired)?), Some(key))
+    pub fn create(
+        &self,
+        key: &str,
+        task: &str,
+        desired: Footprint,
+    ) -> Result<(ObservedFootprint, Result<Observation, String>), String> {
+        let bytes = self.call_bytes(ALLOCATIONS, Some(self.body(task, desired)?), Some(key))?;
+        let fields: Value =
+            serde_json::from_slice(&bytes).map_err(|_| "Invalid broker response")?;
+        let positive = |field: &str| {
+            fields
+                .get(field)?
+                .as_u64()
+                .and_then(|number| u32::try_from(number).ok())
+                .filter(|&number| number > 0)
+        };
+        let resources = ObservedFootprint {
+            vcpus: positive("vcpus"),
+            ram_gib: positive("ram_gib"),
+            ssd_gib: positive("ssd_gib"),
+        };
+        // Decode the original bytes so strict validation still rejects duplicate fields.
+        let reply = serde_json::from_slice::<Observation>(&bytes)
+            .map_err(|_| "Invalid broker response".into())
+            .and_then(|reply| {
+                if [reply.vcpus, reply.ram_gib, reply.ssd_gib].contains(&Some(0)) {
+                    return Err("Invalid broker response".into());
+                }
+                Ok(reply)
+            });
+        Ok((resources, reply))
     }
 
     pub fn observe(&self, vmid: u64) -> Result<Observation, String> {
@@ -179,6 +209,16 @@ impl Broker<'_> {
         body: Option<Vec<u8>>,
         key: Option<&str>,
     ) -> Result<T, String> {
+        let bytes = self.call_bytes(path, body, key)?;
+        serde_json::from_slice(&bytes).map_err(|_| "Invalid broker response".into())
+    }
+
+    fn call_bytes(
+        &self,
+        path: &str,
+        body: Option<Vec<u8>>,
+        key: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
         let mut command = Command::new(self.program);
         command.args([
             &format!("{ROOT}{path}"),
@@ -206,7 +246,7 @@ impl Broker<'_> {
             }
             None => {}
         }
-        let bytes = self.run(&mut command, body)?;
+        let mut bytes = self.run(&mut command, body)?;
         let newline = bytes
             .iter()
             .rposition(|&byte| byte == b'\n')
@@ -219,7 +259,8 @@ impl Broker<'_> {
         if !(200..300).contains(&status) {
             return Err(format!("Broker returned HTTP {status} for {path}"));
         }
-        serde_json::from_slice(&bytes[..newline]).map_err(|_| "Invalid broker response".into())
+        bytes.truncate(newline);
+        Ok(bytes)
     }
 
     fn run(&self, command: &mut Command, body: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
