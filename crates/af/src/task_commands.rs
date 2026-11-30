@@ -3326,7 +3326,7 @@ fn validate_cluster_node(
     work: bool,
 ) -> Result<(), String> {
     use af_contracts::task::pipeline::TaskOperatorV1;
-    use af_contracts::task::plan::WorkerExecutionV3;
+    use af_contracts::task::plan::WorkerExecutionV4;
     use af_graph::task::CompiledOperator;
 
     let valid = graph
@@ -3339,7 +3339,7 @@ fn validate_cluster_node(
             } if work => plan
                 .bindings
                 .get(slot)
-                .is_some_and(|binding| matches!(binding.execution, WorkerExecutionV3::Command {})),
+                .is_some_and(|binding| matches!(binding.execution, WorkerExecutionV4::Command {})),
             CompiledOperator::Primitive {
                 operator:
                     TaskOperatorV1::Check {
@@ -3369,7 +3369,7 @@ pub(crate) fn cluster_claim(
         return Err("A finished Task has no new cluster dispatch".into());
     }
     let plan_id = opened.task.plan_id.ok_or("Task has no recorded plan")?;
-    let plan: ExecutionPlan = artifact(&opened.cas, &plan_id, EXECUTION_PLAN_V5)?;
+    let plan: ExecutionPlan = artifact(&opened.cas, &plan_id, EXECUTION_PLAN_V6)?;
     if plan.preparation.is_some() {
         return Err("Cluster artifact dispatch requires the reviewed execution plan".into());
     }
@@ -3388,7 +3388,7 @@ pub(crate) fn cluster_claim(
         .get(id)
         .and_then(|inputs| inputs.get(node))
         .ok_or("Task has no captured cluster input for this node")?;
-    let graph = artifact(&opened.cas, &plan.compiled_graph_id, COMPILED_TASK_V4)?;
+    let graph = artifact(&opened.cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
     validate_cluster_node(&graph, &plan, node, binding.is_work())?;
     let owner = domain::task_owner(&opened.state.join("events.sqlite"), id)?;
     Ok((binding.clone(), owner, plan_id))
