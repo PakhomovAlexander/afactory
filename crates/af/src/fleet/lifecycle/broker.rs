@@ -1,5 +1,7 @@
 //! The broker receives only its declared loopback API calls.
 
+use std::fmt;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -9,8 +11,11 @@ use af_contracts::fleet::{
     lifecycle::{Footprint, ObservedFootprint, Vm},
 };
 use af_process::{ExitPolicy, run_supervised_captured_bounded_until};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor},
+};
+use serde_json::value::RawValue;
 
 use super::super::{inventory, transport::MAX_REPLY_BYTES};
 
@@ -74,6 +79,43 @@ struct DiskProof {
     vmid: u64,
     name: String,
     retained_disk_gib: f64,
+}
+
+fn create_resources(bytes: &[u8]) -> ObservedFootprint {
+    struct ResourceEvidence<'a>(&'a mut ObservedFootprint);
+
+    impl<'de> Visitor<'de> for ResourceEvidence<'_> {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a broker create response object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            while let Some(field) = map.next_key::<String>()? {
+                let slot = match field.as_str() {
+                    "vcpus" => &mut self.0.vcpus,
+                    "ram_gib" => &mut self.0.ram_gib,
+                    "ssd_gib" => &mut self.0.ssd_gib,
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                        continue;
+                    }
+                };
+                let value: &RawValue = map.next_value()?;
+                if let Ok(value) = serde_json::from_str::<NonZeroU32>(value.get()) {
+                    *slot = (*slot).max(Some(value.get()));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut resources = ObservedFootprint::default();
+    // Keep evidence already read if later JSON is malformed. Strict decoding validates the reply.
+    let _ = serde_json::Deserializer::from_slice(bytes)
+        .deserialize_map(ResourceEvidence(&mut resources));
+    resources
 }
 
 fn resource_name(value: &str) -> bool {
@@ -142,21 +184,7 @@ impl Broker<'_> {
         desired: Footprint,
     ) -> Result<(ObservedFootprint, Result<Observation, String>), String> {
         let bytes = self.call_bytes(ALLOCATIONS, Some(self.body(task, desired)?), Some(key))?;
-        let fields: Value =
-            serde_json::from_slice(&bytes).map_err(|_| "Invalid broker response")?;
-        let positive = |field: &str| {
-            fields
-                .get(field)?
-                .as_u64()
-                .and_then(|number| u32::try_from(number).ok())
-                .filter(|&number| number > 0)
-        };
-        let resources = ObservedFootprint {
-            vcpus: positive("vcpus"),
-            ram_gib: positive("ram_gib"),
-            ssd_gib: positive("ssd_gib"),
-        };
-        // Decode the original bytes so strict validation still rejects duplicate fields.
+        let resources = create_resources(&bytes);
         let reply = serde_json::from_slice::<Observation>(&bytes)
             .map_err(|_| "Invalid broker response".into())
             .and_then(|reply| {
@@ -279,5 +307,40 @@ impl Broker<'_> {
             return Err("Management provider command failed or returned incomplete output".into());
         }
         Ok(output.stdout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_resources_keeps_largest_valid_top_level_occurrences() {
+        let bytes = br#"{
+            "vcpus": 1, "vcpus": 4, "vcpus": 2.0,
+            "ram_gib": 16, "ram_gib": 4294967296, "ram_gib": 0,
+            "ssd_gib": 1e9999, "ssd_gib": 12, "ssd_gib": "24", "ssd_gib": -1,
+            "nested": {"ram_gib": 64}
+        }"#;
+        assert_eq!(
+            create_resources(bytes),
+            ObservedFootprint {
+                vcpus: Some(4),
+                ram_gib: Some(16),
+                ssd_gib: Some(12),
+            }
+        );
+    }
+
+    #[test]
+    fn create_resources_keeps_evidence_from_rejected_replies() {
+        for bytes in [
+            br#"{"vmid":123,"ram_gib":16,"ram_gib":2}"#.as_slice(),
+            br#"{"ram_gib":16,"vmid":"#.as_slice(),
+            br#"{"ram_gib":16} trailing"#.as_slice(),
+        ] {
+            assert!(serde_json::from_slice::<Observation>(bytes).is_err());
+            assert_eq!(create_resources(bytes).ram_gib, Some(16));
+        }
     }
 }

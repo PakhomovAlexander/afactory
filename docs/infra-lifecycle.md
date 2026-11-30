@@ -123,8 +123,9 @@ identity on either machine to apply the same allocation plan ID. The controller 
 and saves the key and owner before POST, then checks the returned VM identity with a separate
 GET after the broker acknowledges an allocated VM. The controller saves valid conflicting
 vCPU, RAM and SSD dimensions from a successful create reply even when malformed VM identity
-fields prevent it from confirming the allocation. A replay that omits a dimension preserves
-its recorded mismatch.
+fields prevent it from confirming the allocation. The controller rejects replies with duplicate
+resource fields and retains the largest valid positive integer supplied for each dimension.
+A replay that omits a dimension preserves its recorded mismatch.
 A mismatch keeps create pending and reserves at least the largest conflicting observation per
 dimension until a new GET confirms the approved size and the create reply has no conflict.
 A broker reply in `needs-review` keeps the

@@ -4178,6 +4178,48 @@ pools:
             json!({"instances":1,"vcpu":3,"ramGiB":4,"diskGiB":8})
         );
     }
+    let raw_create = server.path("create-response.raw.json");
+    let raw_body = if release_oversized {
+        r#"{"vmid":-1,"ram_gib":16,"ram_gib":0}"#
+    } else {
+        r#"{"vmid":"123","ram_gib":16,"ram_gib":2}"#
+    };
+    fs::write(&raw_create, raw_body).unwrap();
+    let before_malformed = wire();
+    let malformed = failed_apply();
+    assert_eq!(malformed["diagnostic"], "Invalid broker response");
+    assert_eq!(malformed["allocations"][0]["phase"], "create_pending");
+    assert_eq!(
+        malformed["allocations"][0]["footprint_mismatch"]["ram_gib"],
+        16
+    );
+    assert_eq!(malformed["reserved"]["ramGiB"], 16);
+    let before_duplicate_replay = wire();
+    let post = before_duplicate_replay
+        .strip_prefix(&before_malformed)
+        .unwrap();
+    assert_eq!(post.lines().count(), 1);
+    assert!(post.starts_with("/dynamic/allocations --header Idempotency-Key:"));
+
+    // The fixture's default POST and GET replies both omit RAM.
+    fs::remove_file(raw_create).unwrap();
+    let duplicate_replay = failed_apply();
+    assert_eq!(
+        duplicate_replay["allocations"][0]["phase"],
+        "create_pending"
+    );
+    assert_eq!(duplicate_replay["allocations"][0]["vm"]["vmid"], 600);
+    assert_eq!(
+        duplicate_replay["allocations"][0]["footprint_mismatch"]["ram_gib"],
+        16
+    );
+    assert_eq!(duplicate_replay["reserved"]["ramGiB"], 16);
+    let after_duplicate_replay = wire();
+    let requests = after_duplicate_replay
+        .strip_prefix(&before_duplicate_replay)
+        .unwrap();
+    assert_eq!(requests, format!("{post}/dynamic/allocations/600 \n"));
+
     server.write("create-response-fields.json", &json!({"vcpus": 3}));
     server.write(
         "observed-dimensions.json",
@@ -4193,7 +4235,7 @@ pools:
     );
     assert_eq!(
         mismatch["reserved"],
-        json!({"instances":1,"vcpu":3,"ramGiB":4,"diskGiB":12})
+        json!({"instances":1,"vcpu":3,"ramGiB":16,"diskGiB":12})
     );
     fs::remove_file(server.path("create-response-fields.json")).unwrap();
     fs::remove_file(server.path("observed-dimensions.json")).unwrap();
@@ -4346,7 +4388,7 @@ pools:
     assert_eq!(
         wire.matches("/dynamic/allocations --header Idempotency-Key:")
             .count(),
-        if release_oversized { 12 } else { 5 }
+        if release_oversized { 14 } else { 7 }
     );
     assert_eq!(wire.matches("/dynamic/allocations/600/release").count(), 1);
     let effects = fs::read_to_string(server.path("create-effects.log")).unwrap();

@@ -7,7 +7,11 @@ import time
 
 
 def reply(body, status=200):
-    print(json.dumps(body))
+    reply_raw(json.dumps(body), status)
+
+
+def reply_raw(raw_body, status=200):
+    print(raw_body)
     print(status, end="")
 
 
@@ -69,6 +73,8 @@ def main():
                     body = {**saved["vm"], "state": "needs-review", "power": "running"}
                     write(root / "uncertain-reply.json", {"status": 200, "body": body})
                     reply(body)
+                elif (raw := root / "create-response.raw.json").exists():
+                    reply_raw(raw.read_text())
                 else:
                     fields = root / "create-response-fields.json"
                     body = {**saved["vm"], **(json.loads(fields.read_text()) if fields.exists() else {})}
