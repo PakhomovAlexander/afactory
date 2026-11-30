@@ -5,6 +5,8 @@
 //! nightly channel and its own key, and the next steps and PATH line an install ends with.
 //! Nothing here reaches the network.
 
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::process::Output;
 
@@ -150,6 +152,96 @@ BEGIN {
     fn installed(&self, version: &str) -> PathBuf {
         self.sandbox.path(&format!("data/af/versions/{version}/af"))
     }
+}
+
+const PRODUCER_REGISTRY: &str = "home/.af-fleet-cache-roots.v1";
+const VERSION_REGISTRY: &str = "home/.af-storage-version-roots.v1";
+
+#[test]
+fn install_sh_repairs_private_registries_in_place_and_can_run_again() {
+    let Some(host) = install_host() else {
+        return;
+    };
+    let installer = Installer::new();
+    let sandbox = &installer.sandbox;
+    sandbox.publish_for("0.8.2", host);
+
+    let registries = [PRODUCER_REGISTRY, VERSION_REGISTRY].map(|name| {
+        let path = sandbox.path(name);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let before = fs::metadata(&path).unwrap();
+        (path, before)
+    });
+
+    let env = &[("AF_INSTALL_ALLOW_UNSIGNED", "1")];
+    for message in ["af 0.8.2 installed at", "af 0.8.2 is already installed at"] {
+        let result = installer.run(installer.tools.as_os_str(), env);
+        assert!(result.status.success(), "{}", err(&result));
+        assert!(out(&result).contains(message), "{}", out(&result));
+        for (path, before) in &registries {
+            let after = fs::metadata(path).unwrap();
+            assert_eq!(after.mode() & 0o7777, 0o700, "{}", path.display());
+            assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        }
+    }
+    let links: Vec<_> = fs::read_dir(sandbox.path(VERSION_REGISTRY))
+        .unwrap()
+        .map(|entry| fs::read_link(entry.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(links, [fs::canonicalize(sandbox.versions()).unwrap()]);
+    assert!(installer.installed("0.8.2").is_file());
+}
+
+#[test]
+fn install_sh_refuses_untrusted_registries_before_repair() {
+    let Some(host) = install_host() else {
+        return;
+    };
+    let installer = Installer::new();
+    let sandbox = &installer.sandbox;
+    sandbox.publish_for("0.8.2", host);
+
+    let refused = |registry: &str| {
+        let result = installer.run(
+            installer.tools.as_os_str(),
+            &[("AF_INSTALL_ALLOW_UNSIGNED", "1")],
+        );
+        assert!(!result.status.success(), "{}", out(&result));
+        let path = fs::canonicalize(sandbox.path("")).unwrap().join(registry);
+        let diagnostic = format!("storage registry is not private: {}", path.display());
+        assert!(err(&result).contains(&diagnostic), "{}", err(&result));
+        assert!(!sandbox.versions().exists());
+    };
+
+    let version_roots = sandbox.path(VERSION_REGISTRY);
+    let target = sandbox.path("symlink-target");
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+    symlink(&target, &version_roots).unwrap();
+    refused(VERSION_REGISTRY);
+    assert_eq!(fs::read_link(&version_roots).unwrap(), target);
+    assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o000);
+    fs::remove_file(&version_roots).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+
+    write(&version_roots, "not a directory\n");
+    refused(VERSION_REGISTRY);
+    assert!(version_roots.is_file());
+    fs::remove_file(&version_roots).unwrap();
+
+    fs::create_dir(&version_roots).unwrap();
+    for mode in [0o770, 0o020] {
+        fs::set_permissions(&version_roots, fs::Permissions::from_mode(mode)).unwrap();
+        refused(VERSION_REGISTRY);
+        assert_eq!(fs::metadata(&version_roots).unwrap().mode() & 0o777, mode);
+    }
+
+    fs::set_permissions(&version_roots, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(sandbox.path("home"), fs::Permissions::from_mode(0o770)).unwrap();
+    refused(VERSION_REGISTRY);
+    assert_eq!(fs::metadata(&version_roots).unwrap().mode() & 0o777, 0o000);
+    fs::set_permissions(version_roots, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]

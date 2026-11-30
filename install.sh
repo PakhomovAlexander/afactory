@@ -354,11 +354,25 @@ die "af: storage account home is not owned by this user\n"
 sub registry {
     my ($name) = @_;
     mkdir($name, 0700) or $!{EEXIST} or die "af: creating $account/$name: $!\n";
+    my @parent = stat($home);
+    my @entry = lstat($name);
+    die "af: inspecting $account/$name: $!\n" unless @entry;
+    my $not_private = "af: storage registry is not private: $account/$name\n";
+    die $not_private unless S_ISDIR($entry[2]) && $entry[4] == $> && ($entry[2] & 0077) == 0;
+    my $repair = ($entry[2] & 0700) != 0700;
+    if ($repair) {
+        die $not_private unless @parent && $parent[4] == $> && ($parent[2] & 0022) == 0;
+        # The working directory is pinned by $home, and other users cannot replace
+        # the checked entry there. Repair in place to preserve the inode used for flock.
+        chmod(0700, $name) or die "af: repairing $account/$name: $!\n";
+    }
     sysopen(my $dir, $name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         or die "af: opening $account/$name: $!\n";
     my @stat = stat($dir);
-    die "af: storage registry is not private: $account/$name\n"
-        unless @stat && $stat[4] == $> && ($stat[2] & 0077) == 0;
+    die $not_private unless @stat && $stat[4] == $> && ($stat[2] & 0077) == 0;
+    die "af: storage registry changed while opening: $account/$name\n"
+        unless $stat[0] == $entry[0] && $stat[1] == $entry[1];
+    die $not_private if $repair && ($stat[2] & 07777) != 0700;
     return $dir;
 }
 
