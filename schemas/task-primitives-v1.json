@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:task-primitives:1",
+  "$defs": {
+    "name": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+    },
+    "github_destination": {
+      "type": "string",
+      "pattern": "^github:[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}$",
+      "not": {
+        "pattern": "^github:(\\.\\.?/|[^/]*/\\.\\.?$)"
+      },
+      "$comment": "The repository a plan with remote checks publishes its gate branches to (ADR-0140), recorded beside the effect publish-gate."
+    },
+    "package": {
+      "type": "string",
+      "maxLength": 256,
+      "pattern": "^(?!/)(?!arn:[^:]*:[^:]*:[^:]*:[^:]+(?::|$))(?!.*[.][.])[A-Za-z0-9._/:@+~-]+$"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "artifactType": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9.]*/[A-Za-z][A-Za-z0-9]*@[1-9][0-9]*$"
+    },
+    "text": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "cardinality": {
+      "enum": [
+        "one",
+        "many"
+      ]
+    },
+    "fact": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "maxLength": 4096
+        },
+        {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        }
+      ]
+    }
+  }
+}

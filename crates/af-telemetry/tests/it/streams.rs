@@ -11,6 +11,27 @@ use af_telemetry::stream::{Harness, Release, Released, Stream, Tap, TapOptions, 
 use af_telemetry::subscriber::{RecordedSpan, SpanIdentity};
 use serde_json::{Value, json};
 
+/// Exercise projection and release with an injected parser, independently of any runner.
+#[derive(Debug)]
+pub(super) struct FixtureParser(pub Harness);
+
+impl af_provider_api::HarnessStreamParser for FixtureParser {
+    fn parse(&self, line: &[u8]) -> Option<af_provider_api::DecodedStreamEvent> {
+        use af_provider_api::DecodedStreamEvent;
+        if self.0 != Harness::Antigravity {
+            return DecodedStreamEvent::decode(line, "type");
+        }
+        let frame = DecodedStreamEvent::decode(line, "event")?;
+        let body = match frame.kind() {
+            "init" => "init",
+            "step_update" => "step_update",
+            "result" => "result",
+            _ => return Some(frame),
+        };
+        Some(frame.with_body(body))
+    }
+}
+
 /// A writer with an open `af.harness` span, and the tap's options below it.
 fn harness(root: &std::path::Path, level: Level, kind: Harness) -> (Writer, TapOptions) {
     harness_with(root, level, kind, |_| {})
@@ -38,6 +59,11 @@ fn harness_with(
         .unwrap();
     let options = TapOptions {
         harness: kind,
+        parser: match kind {
+            Harness::Claude => &FixtureParser(Harness::Claude),
+            Harness::Codex => &FixtureParser(Harness::Codex),
+            Harness::Antigravity => &FixtureParser(Harness::Antigravity),
+        },
         parent: SpanIdentity {
             span: RecordedSpan {
                 span_id,

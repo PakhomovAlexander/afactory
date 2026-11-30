@@ -5,6 +5,7 @@
 //! tests.
 
 use super::*;
+use af_contracts::schema_versions::TASK_INSPECTION_FILE;
 use af_contracts::task::check_report::*;
 use af_contracts::task::gate_retry::*;
 use std::collections::BTreeMap;
@@ -280,7 +281,7 @@ fn a_gate_retry_event_names_its_lease_result_and_failed_gates() {
     }
 }
 
-/// `af task show --json` (`af/task-inspection@23`) carries a gate's evidence under `gate`
+/// `af task show --json` (`af/task-inspection@24`) carries a gate's evidence under `gate`
 /// beside its summary: each check node's latest check report, as recorded, and every gate
 /// retry of the Task's log (here a retry whose writer was lost before its check finished).
 /// Both are optional, never empty, and hold only those two shapes.
@@ -289,7 +290,7 @@ fn an_inspection_carries_its_gate_s_check_reports_and_retries() {
     let report = serde_json::to_value(report()).unwrap();
     let retry = serde_json::to_value(retry()).unwrap();
     let value = json!({
-        "schema":"af/task-inspection@23", "task_id":"pagination-cli", "revision_id":digest('1'),
+        "schema":af_contracts::schema_versions::TASK_INSPECTION, "task_id":"pagination-cli", "revision_id":digest('1'),
         "phase":{"kind":"running"},
         "state":{"phase":"abandoned","outcome":"cancelled","cause":"writer_lost",
             "next_action":"af task run pagination-cli"},
@@ -302,12 +303,12 @@ fn an_inspection_carries_its_gate_s_check_reports_and_retries() {
             "retries":[retry]},
         "history":[], "execution_records":[], "run_reports":[]
     });
-    assert_valid("task-inspection-v23.json", &value);
+    assert_valid(TASK_INSPECTION_FILE, &value);
     let mut summary_only = value.clone();
     let gate = summary_only["gate"].as_object_mut().unwrap();
     gate.remove("check_reports");
     gate.remove("retries");
-    assert_valid("task-inspection-v23.json", &summary_only);
+    assert_valid(TASK_INSPECTION_FILE, &summary_only);
     for (pointer, replacement, why) in [
         ("/gate/check_reports", json!([]), "an empty report list"),
         ("/gate/retries", json!([]), "an empty retry list"),
@@ -339,7 +340,7 @@ fn an_inspection_carries_its_gate_s_check_reports_and_retries() {
     ] {
         let mut changed = value.clone();
         *changed.pointer_mut(pointer).unwrap() = replacement;
-        assert_invalid("task-inspection-v23.json", &changed, why);
+        assert_invalid(TASK_INSPECTION_FILE, &changed, why);
     }
     for field in ["node", "record"] {
         let mut changed = value.clone();
@@ -347,12 +348,12 @@ fn an_inspection_carries_its_gate_s_check_reports_and_retries() {
             .as_object_mut()
             .unwrap()
             .remove(field);
-        assert_invalid("task-inspection-v23.json", &changed, field);
+        assert_invalid(TASK_INSPECTION_FILE, &changed, field);
     }
     let mut extra = value;
     extra["gate"]["receipts"] = json!([]);
     assert_invalid(
-        "task-inspection-v23.json",
+        TASK_INSPECTION_FILE,
         &extra,
         "a gate field the inspection does not declare",
     );

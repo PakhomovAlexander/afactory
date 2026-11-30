@@ -8,8 +8,8 @@ use af_contracts::Producer;
 use af_contracts::task::execution::{TaskInvocationV1, TaskOutputV1};
 use af_contracts::task::pipeline::{PortAffinityV1, TaskOperatorV1};
 use af_contracts::task::plan::{
-    EffectiveWorkerBindingV3, ExecutionPlan, GeneratedOriginV1, PlanDecisionKindV1, PlanDecisionV1,
-    WorkerExecutionV3,
+    EffectiveWorkerBindingV4, ExecutionPlan, GeneratedOriginV1, PlanDecisionKindV1, PlanDecisionV1,
+    WorkerExecutionV4,
 };
 use af_contracts::task::{ArtifactInputV1, TaskResultV1, TaskRevisionV1};
 use af_graph::task::{CompiledOperator, CompiledTask, OperatorSignature};
@@ -486,7 +486,7 @@ enum WorkerTransport<'a> {
 /// Installed by the host after Provider admission. The complete effective binding must equal
 /// the plan's captured slot; a local alias cannot substitute another principal or model.
 pub struct TaskModelBinding<'a> {
-    pub binding: EffectiveWorkerBindingV3,
+    pub binding: EffectiveWorkerBindingV4,
     pub adapter: &'a dyn af_runner::task::WorkerModelAdapter,
 }
 
@@ -728,7 +728,7 @@ impl<'a> CapturedTaskHost<'a> {
                         .get(slot)
                         .ok_or("Model Worker requires its admitted Provider adapter")?;
                     if plan.bindings.get(slot) != Some(&model.binding)
-                        || !matches!(&model.binding.execution, WorkerExecutionV3::Model {provider_kind:kind, model:model_id, effort, ..} if kind == provider_kind && kind == model.adapter.provider_kind() && model.adapter.model_settings().as_ref() == Some(&(model_id.clone(), effort.clone())))
+                        || !matches!(&model.binding.execution, WorkerExecutionV4::Model {provider_kind:kind, model:model_id, effort, ..} if kind == provider_kind && kind == model.adapter.provider_kind() && model.adapter.model_settings().as_ref() == Some(&(model_id.clone(), effort.clone())))
                     {
                         return Err(
                             "Model adapter differs from the exact admitted Worker binding".into(),

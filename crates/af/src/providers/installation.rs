@@ -108,7 +108,14 @@ impl CliInstallationFailure {
 
 /// The CLI's executable on PATH, or the installation failure that explains its absence.
 pub(super) fn locate_cli(spec: &ProviderSpec) -> Result<PathBuf, CliInstallationFailure> {
-    let command = spec.kind.command();
+    let Some(cli) = spec.kind.cli() else {
+        return Err(CliInstallationFailure::new(
+            spec,
+            spec.kind.name().to_string(),
+            StartFailure::Missing,
+        ));
+    };
+    let command = cli.invocation.program;
     if let Some(program) = resolve_program(command) {
         return Ok(program);
     }
@@ -133,20 +140,6 @@ pub(super) fn locate_cli(spec: &ProviderSpec) -> Result<PathBuf, CliInstallation
 /// and timeouts say nothing about installation, and a second bounded wait would only double one.
 pub(super) fn probe_gave_up(error: &str) -> bool {
     error.contains("timed out") || error.contains("cancelled") || error.contains("deadline elapsed")
-}
-
-/// Whether a status probe's captured output is an answer af recognizes, whatever its exit code.
-pub(super) fn status_answered(kind: ProviderKind, captured: &str) -> bool {
-    match kind {
-        ProviderKind::Pi | ProviderKind::Antigravity => false,
-        ProviderKind::Claude => serde_json::from_str::<serde_json::Value>(captured).is_ok(),
-        ProviderKind::Codex => {
-            captured
-                .lines()
-                .any(|line| line.trim().starts_with("Logged in using "))
-                || super::codex_reports_logged_out(captured)
-        }
-    }
 }
 
 /// Ask a CLI that answered nothing recognizable for its version. `None` means it starts, or that
@@ -494,25 +487,17 @@ mod tests {
 
     #[test]
     fn only_a_silent_status_probe_or_one_af_did_not_give_up_on_is_diagnosed() {
-        assert!(status_answered(
-            ProviderKind::Codex,
-            "Logged in using ChatGPT\n"
-        ));
-        assert!(status_answered(ProviderKind::Codex, "Not logged in\n"));
-        assert!(!status_answered(
-            ProviderKind::Codex,
+        assert!(codex::status_answered("Logged in using ChatGPT\n"));
+        assert!(codex::status_answered("Not logged in\n"));
+        assert!(!codex::status_answered(
             "Error: cannot determine whether user is not logged in\n"
         ));
-        assert!(!status_answered(
-            ProviderKind::Codex,
+        assert!(!codex::status_answered(
             "Not logged in\nError: status backend failed\n"
         ));
-        assert!(!status_answered(ProviderKind::Codex, NPM_ERROR));
-        assert!(status_answered(
-            ProviderKind::Claude,
-            "{\"loggedIn\":false}"
-        ));
-        assert!(!status_answered(ProviderKind::Claude, ""));
+        assert!(!codex::status_answered(NPM_ERROR));
+        assert!(claude::status_answered("{\"loggedIn\":false}"));
+        assert!(!claude::status_answered(""));
         assert!(probe_gave_up(
             "provider status probe timed out after 15 seconds"
         ));

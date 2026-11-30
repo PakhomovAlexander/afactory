@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:task-review-contracts:1",
+  "$defs": {
+    "reviewHistory": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "empty"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "lineage_id",
+            "subject_id",
+            "finding_set_id",
+            "demand_set_id",
+            "round_report_id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "recorded"
+            },
+            "lineage_id": {
+              "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+            },
+            "subject_id": {
+              "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+            },
+            "finding_set_id": {
+              "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+            },
+            "demand_set_id": {
+              "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+            },
+            "round_report_id": {
+              "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+            }
+          }
+        }
+      ]
+    },
+    "continuation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "task_revision_id",
+        "plan_id",
+        "prior_history_id",
+        "previous_subject_id",
+        "current_subject_id",
+        "current_snapshot_id",
+        "policy_id",
+        "claims"
+      ],
+      "properties": {
+        "task_revision_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "plan_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "prior_history_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "previous_subject_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "current_subject_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "current_snapshot_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "policy_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "claims": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "urn:af:schema:task-primitives:1#/$defs/text"
+          },
+          "additionalProperties": {
+            "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+          },
+          "minProperties": 1
+        }
+      }
+    },
+    "claimVerification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "expected_view_id",
+        "attestation_id",
+        "receipt_id",
+        "outcome"
+      ],
+      "properties": {
+        "expected_view_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "attestation_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "receipt_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "outcome": {
+          "enum": [
+            "positive",
+            "negative",
+            "inconclusive"
+          ]
+        }
+      }
+    },
+    "repairAssessment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "continuation_id",
+        "current_subject_id",
+        "current_snapshot_id",
+        "check_receipt_id",
+        "scope",
+        "claims"
+      ],
+      "properties": {
+        "continuation_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "current_subject_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "current_snapshot_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "check_receipt_id": {
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
+        },
+        "scope": {
+          "const": "targeted_fixes"
+        },
+        "claims": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "urn:af:schema:task-primitives:1#/$defs/text"
+          },
+          "additionalProperties": {
+            "$ref": "urn:af:schema:task-review-contracts:1#/$defs/claimVerification"
+          },
+          "minProperties": 1
+        }
+      }
+    }
+  }
+}

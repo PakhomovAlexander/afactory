@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from perflab import dev_flow
+from perflab import af_wire
 
 
 def document(root, treatment):
@@ -24,7 +25,7 @@ def document(root, treatment):
                 units.append({"package": crate, "target": crate.replace("-", "_"),
                               "test_profile": bool(target), "fresh": not is_dirty})
         result = {
-            "schema": "af/task-inspection@23",
+            "schema": af_wire.current_const("task-inspection"),
             "state": {"phase": "finished", "outcome": dev_flow.OUTCOMES[index]},
             "result": {"domain_conclusion": dev_flow.OUTCOMES[index]},
             "review_rounds": [{"conclusion": dev_flow.REVIEW_CONCLUSIONS[index]}],

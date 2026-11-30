@@ -1,5 +1,7 @@
 //! Private host lifecycle tests. All challenges and CLI processes are deterministic fixtures.
 #![cfg(target_os = "linux")]
+use af_contracts::schema_versions::PROVIDER_AUTH_FILE;
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -316,7 +318,8 @@ fn assert_matches_schema(value: &Value) {
     let path = std::env::var_os("AF_WORKSPACE_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .join("schemas/provider-auth-v1.json");
+        .join("schemas")
+        .join(PROVIDER_AUTH_FILE);
     let schema: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let validator = jsonschema::validator_for(&schema).unwrap();
     assert!(validator.is_valid(value), "{value}");
@@ -939,7 +942,7 @@ fn reauthentication_never_recreates_an_existing_binding_removed_during_login() {
     crate::common::provider_fixture_fs::write(
         &registry,
         format!(
-            "version = 5\n[[providers]]\nid = \"codex-main\"\nkind = \"codex\"\nauth_dir = {}\n",
+            "version = {PROVIDER_REGISTRY_VERSION}\n[[providers]]\nid = \"codex-main\"\nkind = \"codex\"\nauth_dir = {}\n",
             serde_json::to_string(auth.to_str().unwrap()).unwrap()
         ),
     )
@@ -957,7 +960,11 @@ fn reauthentication_never_recreates_an_existing_binding_removed_during_login() {
         .open(config.join("providers.toml.lock"))
         .unwrap();
     fs2::FileExt::lock_exclusive(&lock).unwrap();
-    crate::common::provider_fixture_fs::write(&registry, "version = 5\nproviders = []\n").unwrap();
+    crate::common::provider_fixture_fs::write(
+        &registry,
+        format!("version = {PROVIDER_REGISTRY_VERSION}\nproviders = []\n"),
+    )
+    .unwrap();
     drop(lock);
     fixture.complete();
     let output = fixture.result(child);
@@ -965,7 +972,7 @@ fn reauthentication_never_recreates_an_existing_binding_removed_during_login() {
     assert_eq!(state(&output)["registered"], false);
     assert_eq!(
         std::fs::read_to_string(registry).unwrap(),
-        "version = 5\nproviders = []\n"
+        format!("version = {PROVIDER_REGISTRY_VERSION}\nproviders = []\n")
     );
     fixture.no_secrets(&output);
 }

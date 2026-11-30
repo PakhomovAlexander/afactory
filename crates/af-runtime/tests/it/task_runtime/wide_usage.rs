@@ -27,7 +27,7 @@ pub(super) fn configured_fixture() -> Fixture {
     f.plan_id = f
         .cas
         .put_artifact(
-            EXECUTION_PLAN_V5,
+            EXECUTION_PLAN_V6,
             producer(),
             vec![],
             None,
@@ -51,7 +51,7 @@ fn failed_worker_and_provider_overruns_retain_exact_usage_in_the_common_runtime(
             "fixture"
         }
         fn model_settings(&self) -> Option<(String, String)> {
-            Some(("typed-model".into(), "high".into()))
+            Some(("typed-model-1".into(), "high".into()))
         }
         fn invoke(
             &self,

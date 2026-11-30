@@ -47,6 +47,7 @@
       "additionalProperties": {
         "enum": [
           "live-container",
+          "live-provider",
           "namespace-child",
           "manual-measurement",
           "subprocess-helper"

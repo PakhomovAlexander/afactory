@@ -13,7 +13,7 @@ use af_contracts::task::execution::{TASK_OUTPUT_V1, TaskAttemptResultV1, TaskOut
 use af_contracts::task::execution_summary::*;
 use af_contracts::task::feedback::{TASK_RETRY_FEEDBACK_V1, TaskRetryFeedbackV1};
 use af_contracts::task::pipeline::TaskOperatorV1;
-use af_contracts::task::plan::WorkerExecutionV3;
+use af_contracts::task::plan::WorkerExecutionV4;
 use af_contracts::task::runtime::{
     TASK_RUNTIME_EVIDENCE_V1, TaskRuntimeEvidenceV1, TaskRuntimeSpanKindV1,
 };
@@ -35,7 +35,8 @@ pub(crate) fn read(state: &Path, task_ids: &[String]) -> Result<TaskReportV3, St
     if !store_present(state)? {
         return Err(task_not_found(state, first));
     }
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     let mut pipelines: Vec<TaskReportPipelineV1> = Vec::new();
@@ -55,7 +56,8 @@ pub(crate) fn read(state: &Path, task_ids: &[String]) -> Result<TaskReportV3, St
 /// Unresolved findings in each Task's latest complete Finding Set, for the PR receipt.
 /// An incomplete or collected review has unknown counts rather than zero.
 pub(crate) fn unresolved(state: &Path, report: &TaskReportV3) -> Result<[Option<u64>; 3], String> {
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     let mut totals = [Some(0u64); 3];
@@ -607,8 +609,8 @@ fn bound_worker(plan: &ExecutionPlan, slot: &str) -> Option<TaskReportWorkerV1> 
     plan.bindings
         .get(slot)
         .map(|binding| match &binding.execution {
-            WorkerExecutionV3::Command {} => TaskReportWorkerV1::Command {},
-            WorkerExecutionV3::Model {
+            WorkerExecutionV4::Command {} => TaskReportWorkerV1::Command {},
+            WorkerExecutionV4::Model {
                 provider_kind,
                 model,
                 effort,
@@ -872,8 +874,8 @@ struct Plans(BTreeMap<String, (ExecutionPlan, CompiledTask)>);
 impl Plans {
     fn get(&mut self, cas: &Cas, id: &str) -> Result<(&ExecutionPlan, &CompiledTask), String> {
         if !self.0.contains_key(id) {
-            let plan: ExecutionPlan = artifact(cas, id, EXECUTION_PLAN_V5)?;
-            let graph: CompiledTask = artifact(cas, &plan.compiled_graph_id, COMPILED_TASK_V4)?;
+            let plan: ExecutionPlan = artifact(cas, id, EXECUTION_PLAN_V6)?;
+            let graph: CompiledTask = artifact(cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
             self.0.insert(id.to_owned(), (plan, graph));
         }
         let (plan, graph) = &self.0[id];

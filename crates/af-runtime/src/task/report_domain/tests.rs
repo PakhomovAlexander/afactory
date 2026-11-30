@@ -81,7 +81,7 @@ fn domain(cas: &Cas) -> ReportTaskDomain {
         .unwrap();
     let signatures = report_signatures(&policy_id, &policy).unwrap();
     let mut graph: CompiledTask = serde_json::from_value(json!({
-        "schema":"af.compiled-task/6","nodes":{},"order":[],"inputs":{},"outputs":{},
+        "schema":af_contracts::schema_versions::COMPILED_TASK_SCHEMA_V7,"nodes":{},"order":[],"inputs":{},"outputs":{},
         "coverage":{},"calls":{},"slots":{},"max_parallel":1,"allowances":{}
     }))
     .unwrap();

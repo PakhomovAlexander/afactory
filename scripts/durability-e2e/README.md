@@ -120,7 +120,12 @@ For journal exhaustion, use `native_recovery.py … green --fault disk-full` on 
 
 Use Python 3.11 or later on the controller and workers. Choose at least two distinct allocated,
 running AF-profile VMs and an exclusive operator window. Stage the same suite on the controller
-and each VM. On each VM, use a pinned executable, a fixture checkout and an existing private
+and each VM. Alongside `durability-e2e/`, stage `performance/perflab/` with `__init__.py`,
+`af_wire.py` and `af_wire_versions.tsv` from the same checkout. These files are part of the
+suite fingerprint and supply the Provider registry version for the native budget case.
+The suite directory may have a different name on each machine. The fingerprint uses its
+logical file paths and the adjacent `performance/perflab/` paths.
+On each VM, use a pinned executable, a fixture checkout and an existing private
 scratch directory owned by the broker job user (mode `0700`). Use canonical absolute paths.
 Keep scratch separate from the checkout, suite, binary and any live Store. The driver creates a
 new run directory and each concurrent case uses isolated repos, Stores, home and fixture services.

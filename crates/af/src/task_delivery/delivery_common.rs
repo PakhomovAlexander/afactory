@@ -36,8 +36,10 @@ impl CommonDelivery {
         let TaskPhaseV1::Finished { result_id } = &task.phase else {
             return Err("Task has no finished result".into());
         };
-        let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
-        let heartbeat_cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+        let cas = crate::providers::open_existing_task_cas(state.join("cas"))
+            .map_err(|e| e.to_string())?;
+        let heartbeat_cas = crate::providers::open_existing_task_cas(state.join("cas"))
+            .map_err(|e| e.to_string())?;
         let mut store = EventStore::open(state.join("events.sqlite")).map_err(|e| e.to_string())?;
         let lease = store
             .take_task_lease(

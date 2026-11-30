@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:task-provider-context:3",
-  "title": "task-provider-context@3",
+  "$id": "urn:af:schema:task-provider-context:4",
+  "title": "TaskProviderContext@4",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -26,10 +26,10 @@
       ]
     },
     "capability": {
-      "$ref": "urn:af:schema:task-provider-admission:5"
+      "$ref": "urn:af:schema:task-provider-admission:6"
     },
     "rendered_id": {
-      "$ref": "urn:af:schema:task-contracts:5#/$defs/digest"
+      "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
     },
     "manifest": {
       "type": "object",
@@ -62,25 +62,25 @@
                 "const": "installed Provider admission"
               },
               "artifact_id": {
-                "$ref": "urn:af:schema:task-contracts:5#/$defs/digest"
+                "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
               },
               "rendered_bytes": {
-                "const": 23
+                "const": 196
               },
               "estimated_tokens": {
-                "const": 6
+                "const": 49
               }
             }
           }
         },
         "rendered_bytes": {
-          "const": 23
+          "const": 196
         },
         "estimated_tokens": {
-          "const": 6
+          "const": 49
         }
       }
     }
   },
-  "$comment": "af/TaskProviderContext@3 readiness payload. The fixed request and manifest are rederived by Provider admission; Rust/domain checks require matching plan IDs and rendered digest/manifest artifact identity. Business inputs, feedback and ambient credentials are absent. The capability carries the invocation policy identity of the admitted bindings."
+  "$comment": "af/TaskProviderContext@4 readiness payload. The fixed request and manifest are rederived by Provider admission; Rust/domain checks require matching plan IDs and rendered digest/manifest artifact identity. Business inputs, feedback and ambient credentials are absent. The capability carries the invocation policy identity of the admitted bindings."
 }

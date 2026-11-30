@@ -10,6 +10,17 @@ Claude/Codex CLI or AF's embedded Pi SDK host owns them. The machine-local regis
 plus Pi's explicit backend and installed SDK entrypoint. Bootstrap runs in the invoking
 release rather than a repository's pinned one, with atomic registry publication.
 
+Run `af provider setup --help` for the Provider kinds compiled into this release. The same
+registered kind IDs drive `--kind` validation and shell completion. Each adapter declares its
+transport, discovery eligibility and login capabilities.
+
+Terminal setup requires both `--login` and an interactive terminal on all three standard streams.
+Claude, Codex and Antigravity support this path. The private host can request only the
+Claude browser or Codex device flow. Adding a new private handoff flow requires a versioned
+update to the [Provider auth contract](provider-auth-host.md).
+See [terminal login](adr/0112-refuse-agent-mediated-provider-logins.md) and
+[private host capabilities](adr/0137-permit-provider-logins-through-private-host-capabilities.md).
+
 Pi uses the official **1.4.0 SDK** on **Node >=22.19**. Its real provider/model runtime
 resolves every supported chat backend and explicitly admitted operator catalog, including
 stored OAuth, stored API keys, explicit environment/cloud credential contexts and compatible
@@ -97,8 +108,9 @@ text or the installation. This includes `.git` directories and worktree marker f
 working directories and absolute PATH entries. Failed Pi setup keeps its JSON (or
 human result) on stdout and prints an AF-authored detail and outcome on stderr.
 
-Pi setup does not start login; `--login` and `af provider auth` remain unavailable for Pi.
-`provider detect` scans Claude/Codex contexts; Pi registration is explicit. Writable Pi
+Register an existing Pi profile through `af provider setup`. Pi requires explicit SDK
+configuration and uses the SDK host for status, model catalogs, admission and invocation.
+`af provider detect` scans the CLI contexts of Claude, Codex and Antigravity. Writable Pi
 Workers get confined edit/write tools in addition to read/grep/find/ls, with no shell or MCP.
 Installed provider registration supplies no model-visible extension resources or tools. Worker packages name `provider_kind = "pi"`, an exact catalog model ID
 and supported thinking level. `af provider models pi-personal` lists those levels.
@@ -106,21 +118,22 @@ See the [Pi design and evidence](design/pi-provider.md) for the protocol, identi
 accounting and confinement details, supported matrix and limits. The official SDK creation
 and tool test is token-free; **paid live smoke was not run**.
 
-The registry format is version 5; versions 1–4 fail closed under ADR-0145. Recreate older
-registrations with this release. Codex, Claude, Pi, and Antigravity (`agy`) share this registry.
+The registry format is version 6. Versions 1–5 fail closed and their bytes are preserved.
+Use the pinned release that wrote a registry or Task Store for historical access. Start this
+release with a fresh Store and recreate registrations through the current CLI. Codex, Claude, Pi, and Antigravity (`agy`) share this registry.
 Antigravity uses `agy acp --stdio` (`initialize` and `session/new`) for token-free capability,
 status, and model catalog probes and `agy --input-format stream-json --output-format stream-json`
 with adapter-owned `--sandbox` and `--settings` confinement for Worker execution. Because `agy`
-does not expose an account principal ID over ACP, Antigravity Task bindings record
-`principal_id: null` and are refused under `distinct_principals = true` policy.
+does not expose an account principal ID over ACP, Antigravity Task bindings record a `principal_unavailable` authority
+with `principal_id: null` and are refused under `distinct_principals = true` policy.
 Pi setup emits a safe typed report for every internal refusal, including early
 validation/discovery failures. Invalid or reserved requested IDs and absent or malformed
 backend IDs appear as null, never as an invented supported identity or a raw invalid value.
 Failures repeat the AF-authored detail/outcome on stderr even with `--json`; early refusals
 exit 3 and registry conflicts exit 5. CLI parser errors remain usage errors before Pi setup.
 Pi setup JSON is `af/pi-provider-setup@4`; the shared status, setup, detect, and catalog
-versions are `af/provider-status@7`, `af/provider-setup@3`, `af/provider-detect@5`, and
-`af/provider-models@5`.
+versions are `af/provider-status@8`, `af/provider-setup@4`, `af/provider-detect@6`, and
+`af/provider-models@6`.
 
 ## In a first run
 
@@ -176,7 +189,7 @@ command that registers it; `--apply` runs those commands
 ```sh
 af provider detect              # what is here; writes nothing
 af provider detect --apply      # register every logged-in directory not registered yet
-af provider detect --json       # the same scan, as af/provider-detect@5
+af provider detect --json       # the same scan, as af/provider-detect@6
 ```
 
 On a machine whose `CLAUDE_CONFIG_DIR` is `~/.config/claude-personal`, with logins in
@@ -237,10 +250,10 @@ What it looks at:
 - **Markers, by name only.** A Claude directory holds `.claude.json`, `.credentials.json` or
   `settings.json`; the default `~/.claude` may instead have a regular file `~/.claude.json`
   beside it, where the CLI keeps that context's state, and its row's marker is then
-  `~/.claude.json` (`af provider status` asks the same predicate). A Codex directory holds
+  `.claude.json` (`af provider status` asks the same predicate). A Codex directory holds
   `auth.json` or `config.toml`. af examines those names
-  with `fstatat` below a descriptor opened with `O_NOFOLLOW` and never opens a file under the
-  directory. A directory that cannot be listed (one that grants search but not read) has each
+  with `fstatat` below a descriptor opened with `O_NOFOLLOW` and only counts regular files.
+  A directory that cannot be listed (one that grants search but not read) has each
   marker checked by its path instead and is probed; its row says `listing unreadable`, never
   `empty`. A directory with none is listed `empty` and not probed, because a CLI asked about a
   directory creates files there (`codex login status` creates its home on first contact);
@@ -261,13 +274,15 @@ What it looks at:
 
 `--apply` registers, in table order, every row whose LOGIN is authenticated and REGISTERED AS is
 `-`, through the same locked, atomic publication and safety checks as `af provider add`, and
-prints each line it ran. It never logs in, never creates a directory, and never touches a row
+prints each line it ran. It holds the authenticated directory open from before the probe through
+the locked recheck, processing at most four such bindings at a time. It never logs in, never
+creates a directory, and never touches a row
 that is not logged in: it prints that row's `af provider setup … --login` line instead. A row
-the scan read as registered is checked again under the registry lock: one whose entry was
-removed since is registered again, never reported `already registered`. A login whose CLI was
-found only off `PATH` is not registered, because `af provider status` and Tasks look on `PATH`
-only: its suggestion is the PATH line (`fix_path`), `--apply` leaves it `skipped_cli_off_path`
-and exits 4, and the closing line is that PATH line. A registry conflict stops it at that row
+the scan read as registered is checked again under the registry lock. If the entry was removed,
+`--apply` restores it only when the login is authenticated and the CLI is on `PATH`. When an
+authenticated login needs a registry entry and its CLI was found only off `PATH`, the suggestion
+and closing line give the PATH fix (`fix_path`). The row reports `skipped_cli_off_path` and
+`--apply` exits 4. A registry conflict stops it at that row
 with exit 5; the rows before it stay registered. The row names the ID it met
 (`applied.conflict_with`) and suggests the retry that works, `af provider detect --dir D --id
 OTHER --apply` with the first free ID (`retry_apply`), which the message and the closing `next:`
@@ -384,7 +399,7 @@ Each new lookup compares the current wall clock to the stored absolute Unix time
 nanoseconds: the Provider is available at the expiry instant, across restarts and downtime.
 Changing the system clock changes the remaining suspension. No background process is needed.
 Status shows a disabled row, the RFC3339 UTC expiry and `af provider enable ID` without probing
-that Provider, even with `--usage`. JSON is `af/provider-status@7`, with `disabled_until` and `enable_command`
+that Provider, even with `--usage`. JSON is `af/provider-status@8`, with `disabled_until` and `enable_command`
 (non-null only while disabled), `auth = "not_probed"` and `usability = "unusable"`.
 
 Review and model preflights, Task admission and every captured or resumed Task private send
@@ -481,7 +496,7 @@ Enter runs it.
 
 ```sh
 af provider status                 # fast: the registry, the CLI capability check and one authentication check per context
-af provider status --json          # the same, as af/provider-status@7
+af provider status --json          # the same, as af/provider-status@8
 af provider status --usage         # additionally probe subscription and quota windows
 af provider doctor TASK_ID --confirm-plan PLAN_ID
 ```
@@ -522,7 +537,7 @@ refusal that happens anyway is still `model_refused`
 
 ```sh
 af provider models                                        # every registered Provider's catalog
-af provider models claude-work --json                     # the same, as af/provider-models@5
+af provider models claude-work --json                     # the same, as af/provider-models@6
 af provider models claude-work --resolve 'Fable 5.1/xhigh'
 af provider models codex-main --resolve 'GPT-6.1 Sol/ultra'
 af provider models pi-personal --page 1 --json
@@ -578,7 +593,7 @@ configurations to copy. Each is a TOML document that parses on its own: the Task
                    "PACKAGE" = "claude-work"
 ```
 
-With `--json`, `af/provider-models@5` carries these texts in `configuration.worker_runner`
+With `--json`, `af/provider-models@6` carries these texts in `configuration.worker_runner`
 and `configuration.binding`. There is no Reviewer manifest or `reviewer_runner` template.
 An alias or an effort level the model does not list prints no configuration. Provider capability
 and recorded-evidence checks apply equally to implementation and Review Workers.
@@ -774,10 +789,10 @@ names the denied operation. Retry outside the agent sandbox or with host-approve
 reinstalling the CLI cannot grant a host permission. `af doctor` reports the detected agent
 harness, sandbox and network context without treating markers as proof of CLI compatibility.
 
-The versioned documents are [`provider-detect-v5.json`](../schemas/provider-detect-v5.json),
-[`provider-status-v7.json`](../schemas/provider-status-v7.json),
-[`provider-setup-v3.json`](../schemas/provider-setup-v3.json) and
-[`provider-models-v5.json`](../schemas/provider-models-v5.json). They are closed vocabularies; the
+The versioned documents are [`provider-detect-v6.json`](../schemas/provider-detect-v6.json),
+[`provider-status-v8.json`](../schemas/provider-status-v8.json),
+[`provider-setup-v4.json`](../schemas/provider-setup-v4.json) and
+[`provider-models-v6.json`](../schemas/provider-models-v6.json). They are closed vocabularies; the
 models document carries model IDs, aliases, effort levels and bounded display names only. None
 can represent an account email, an organization or account identity, a credential, OAuth material,
 or raw Provider output — quota windows carry only the numbers `af` derived itself, and the human

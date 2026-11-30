@@ -1,7 +1,9 @@
 //! `af provider models` against fake CLIs serving the two recorded catalogs (issue #258,
-//! ADR-0148): the table, the `af/provider-models@5` document, every `--resolve` case, and exits
+//! ADR-0148): the table, the `af/provider-models@6` document, every `--resolve` case, and exits
 //! 4 and 7. No catalog read starts a turn.
 
+use af_contracts::schema_versions::PROVIDER_MODELS_FILE;
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Output;
@@ -23,7 +25,7 @@ impl Machine {
         };
         fake_models::install("claude", &machine.bin(), &machine.auth("claude"));
         fake_models::install("codex", &machine.bin(), &machine.auth("codex"));
-        let registry = serde_json::json!({"version": 5, "providers": [
+        let registry = serde_json::json!({"version": PROVIDER_REGISTRY_VERSION, "providers": [
             {"id": "claude-work", "kind": "claude", "auth_dir": machine.auth("claude")},
             {"id": "codex-main", "kind": "codex", "auth_dir": machine.auth("codex")},
         ]});
@@ -84,10 +86,7 @@ fn document(output: &Output) -> Value {
     let stdout = out(output);
     let document: Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|error| panic!("stdout is not one document: {error}\n{stdout}"));
-    crate::schemas::valid(
-        &crate::schemas::validator("provider-models-v5.json"),
-        &document,
-    );
+    crate::schemas::valid(&crate::schemas::validator(PROVIDER_MODELS_FILE), &document);
     document
 }
 
@@ -161,7 +160,13 @@ fn assert_configuration(worker: &str, binding: &str, pair: &Pair) {
     // The worker.toml parser's own check, then the one validation authority's static rules.
     assert!(af_contracts::task::is_name(&provider_kind) && af_contracts::task::is_name(&effort));
     assert!(!model.trim().is_empty());
-    let kind = af_runner::models::Kind::parse(&provider_kind).unwrap();
+    let kind = match provider_kind.as_str() {
+        "claude" => af_runner_claude::PROVIDER.authority,
+        "codex" => af_runner_codex::PROVIDER.authority,
+        "antigravity" => af_runner_antigravity::PROVIDER.authority,
+        "pi" => af_runner_pi::PROVIDER.authority,
+        _ => panic!("unexpected Provider kind: {provider_kind}"),
+    };
     assert!(af_runner::models::check_static(kind, &model, Some(&effort)).is_ok());
     assert_eq!((model.as_str(), effort.as_str()), (pair.model, pair.effort));
 
@@ -248,7 +253,10 @@ fn the_document_validates_and_carries_every_row() {
     let output = machine.af(&["--json"]);
     assert_eq!(output.status.code(), Some(0), "{}", err(&output));
     let document = document(&output);
-    assert_eq!(document["schema"], "af/provider-models@5");
+    assert_eq!(
+        document["schema"],
+        af_contracts::schema_versions::PROVIDER_MODELS
+    );
     assert_eq!(document["exit_code"], 0);
     assert_eq!(document["token_free"], true);
     let providers = document["providers"].as_array().unwrap();

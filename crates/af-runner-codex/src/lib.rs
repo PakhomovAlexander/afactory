@@ -40,6 +40,10 @@ use std::time::Duration;
 use af_contracts::{Arg, Command};
 use af_runner::cli::{CliFlag, CliInvocation};
 use af_runner::models;
+use af_runner::provider::{
+    AmbientCli, CliTransport, Discovery, PrivateHandoff, ProviderDescriptor, TerminalContext,
+    TerminalLogin, TransportSpec,
+};
 use af_runner::{ModelRunner, RunnerError};
 use af_store::Cas;
 
@@ -83,15 +87,15 @@ fn codex_model_flags(runner: &Command) -> Result<Vec<String>, String> {
     // A package without a model leaves it to Codex; its effort level is still checked, and
     // refused through the same hint.
     let checked = match (&model, level) {
-        (Some(model), _) => models::check_static(models::Kind::Codex, model, level),
-        (None, Some(level)) => models::check_effort(models::Kind::Codex, level),
+        (Some(model), _) => models::check_static(PROVIDER.authority, model, level),
+        (None, Some(level)) => models::check_effort(PROVIDER.authority, level),
         (None, None) => Ok(()),
     };
     checked.map_err(|refusal| {
         refusal.hint(
             models::ProviderRef {
                 id: None,
-                kind: models::Kind::Codex,
+                kind: PROVIDER.authority,
             },
             model.as_deref().unwrap_or(""),
             level,
@@ -127,6 +131,33 @@ pub const CODEX_INVOCATION: CliInvocation = CliInvocation {
         CliFlag::short("-c", "--config"),
     ],
     upgrade: "npm install -g @openai/codex@latest",
+};
+
+const AUTH_SELECTOR: &str = "CODEX_HOME";
+
+pub static PROVIDER: ProviderDescriptor = ProviderDescriptor {
+    authority: af_runner::provider::CODEX_AUTHORITY,
+    catalog_source: "codex app-server model/list",
+    id: "codex",
+    display_name: "Codex",
+    transport: TransportSpec::Cli(CliTransport {
+        invocation: &CODEX_INVOCATION,
+    }),
+    discovery: Discovery::AmbientCli(AmbientCli {
+        reserved_id: "codex-ambient",
+        selector: Some(AUTH_SELECTOR),
+        default_home_dir: ".codex",
+        markers: &["auth.json", "config.toml"],
+        default_home_marker: None,
+    }),
+    terminal_login: TerminalLogin::Cli {
+        args: &["login"],
+        setup_args: &[],
+        context: TerminalContext::Selector(AUTH_SELECTOR),
+    },
+    private_handoff: PrivateHandoff::CodexDevice,
+    install_commands: ["npm install -g @openai/codex", "brew install codex"],
+    install_docs: "https://developers.openai.com/codex/cli",
 };
 
 /// The `codex exec` command of one Attempt. `schema` is the file holding the reply's strict

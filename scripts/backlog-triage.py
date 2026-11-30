@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts' / 'performance'))
 sys.path.insert(0, str(ROOT / 'scripts' / 'nightly'))
 from perflab import host_lock, contracts as kernel_contracts  # noqa: E402
+from perflab import af_wire  # noqa: E402
 from github_rest import GitHub as Rest, Refused as ApiRefused  # noqa: E402
 import publish as nightly_publish  # noqa: E402
 
@@ -1003,7 +1004,7 @@ class Task:
         journal.save()
         planned = strict_json(self.command('plan', '--file', str(directory / 'task.json'),
                                           '--authority', identity['main_commit'], '--json'))
-        require(planned.get('schema') == 'af/task-inspection@23', 'Task plan schema refused')
+        require(planned.get('schema') == af_wire.current_const("task-inspection"), 'Task plan schema refused')
         require(planned['task_id'] == generation['task_id'] and planned['attempts'] == 0, 'plan identity refused')
         plan = planned['plan']
         source = plan['inputs']['source']['snapshot_id']
@@ -1024,7 +1025,7 @@ class Task:
 
     def collect(self, generation, journal, key):
         show = strict_json(self.command('show', generation['task_id'], '--json'))
-        require(show.get('schema') == 'af/task-inspection@23', 'Task show schema refused')
+        require(show.get('schema') == af_wire.current_const("task-inspection"), 'Task show schema refused')
         require(show['task_id'] == generation['task_id'], 'Task show identity refused')
         journal.settle(key, show)
         require(show.get('phase', {}).get('kind') == 'finished', 'Task did not finish; no guessed triage')

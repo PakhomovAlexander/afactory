@@ -354,7 +354,8 @@ pub(super) fn deliver(options: DeliveryOptions) -> Result<(), String> {
     let worktree = resolve_delivery_path(&options.worktree, &repository, &state)?;
     let repository_text = utf8_path(&repository, "repository")?;
     let worktree_text = utf8_path(&worktree, "worktree")?;
-    let cas = Cas::open(state.join("cas")).map_err(|error| error.to_string())?;
+    let cas =
+        crate::providers::open_task_cas(state.join("cas")).map_err(|error| error.to_string())?;
     let task = delivery_common::projection(&state, &cas, &options.task_id)?
         .ok_or_else(|| super::task_commands::task_not_found(&state, &options.task_id))?;
     let events = delivery_common::events(&task);
@@ -527,7 +528,8 @@ pub(super) fn observe_adoption(
         .map_err(|error| format!("opening repository {}: {error}", repo.display()))?;
     let state = resolve_task_state(&explicit_state.cloned(), &repository)?;
     super::task_commands::require_store(&state)?;
-    let cas = Cas::open_existing(state.join("cas")).map_err(|error| error.to_string())?;
+    let cas = crate::providers::open_existing_task_cas(state.join("cas"))
+        .map_err(|error| error.to_string())?;
     let mut store = af_store::EventStore::open(state.join("events.sqlite"))
         .map_err(|error| error.to_string())?;
     let task = store

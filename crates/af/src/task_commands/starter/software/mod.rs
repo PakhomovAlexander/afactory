@@ -1,6 +1,7 @@
 //! Software starters are assembled from the same typed contracts used by admission.
 use super::*;
 use af_contracts::task::{repair::*, review::*, verification::*};
+use af_contracts::{include_current_schema, schema_versions::TASK_PRIMITIVES_RESOURCE_ID};
 use af_source_git::task::{CANDIDATE_TREE_V1, SOURCE_TREE_V1};
 use serde_json::Value;
 
@@ -822,10 +823,8 @@ pub(super) fn payload_schema(bytes: &[u8]) -> Result<Value, String> {
     }
     object.remove("$id");
     object.remove("$schema");
-    let contracts: Value = serde_json::from_slice(include_bytes!(
-        "../../../../../../schemas/task-contracts-v5.json"
-    ))
-    .map_err(|e| e.to_string())?;
+    let contracts: Value = serde_json::from_str(include_current_schema!("task-primitives"))
+        .map_err(|e| e.to_string())?;
     fn localize(
         value: &mut Value,
         digest: &Value,
@@ -834,7 +833,9 @@ pub(super) fn payload_schema(bytes: &[u8]) -> Result<Value, String> {
         match value {
             Value::Object(object) => {
                 if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
-                    if reference == "urn:af:schema:task-contracts:5#/$defs/digest" {
+                    if reference.split_once('#')
+                        == Some((TASK_PRIMITIVES_RESOURCE_ID, "/$defs/digest"))
+                    {
                         *value = digest.clone();
                         return Ok(());
                     }

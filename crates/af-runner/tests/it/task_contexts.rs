@@ -1,4 +1,5 @@
 //! Actual context capture must satisfy public payload schemas. No adapter is invoked.
+use af_contracts::schema_versions::{TASK_PRIMITIVES_FILE, TASK_REVISION_CONTRACTS_FILE};
 use af_contracts::task::ArtifactInputV1;
 use af_contracts::task::execution::TaskInvocationV1;
 use af_contracts::{PortCardinality, Producer};
@@ -16,7 +17,11 @@ fn validator(name: &str) -> jsonschema::Validator {
         serde_json::from_slice::<Value>(&std::fs::read(root.join(name)).unwrap()).unwrap()
     };
     let mut registry = jsonschema::Registry::new();
-    for name in ["task-contracts-v5.json", "task-invocation-v1.json"] {
+    for name in [
+        TASK_PRIMITIVES_FILE,
+        TASK_REVISION_CONTRACTS_FILE,
+        "task-invocation-v1.json",
+    ] {
         let schema = read(name);
         let id = schema["$id"].as_str().unwrap().to_owned();
         registry = registry

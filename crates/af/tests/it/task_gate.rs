@@ -2,6 +2,7 @@
 //! CPUs, the steps by stage, the flaky tests a gate reran alone, and `af task run ID
 //! --retry-gate`, which runs a failed gate again on the same sealed candidate.
 
+use af_contracts::schema_versions::TASK_INSPECTION_FILE;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -334,10 +335,7 @@ fn a_failed_gate_is_retried_on_the_same_candidate_and_continues_into_review() {
         "{shown}"
     );
     let before = fixture.show_json("gate-retry");
-    crate::schemas::valid(
-        &crate::schemas::validator("task-inspection-v23.json"),
-        &before,
-    );
+    crate::schemas::valid(&crate::schemas::validator(TASK_INSPECTION_FILE), &before);
     assert_eq!(before["result"]["domain_conclusion"], "changes_requested");
     assert_eq!(before["state"]["next_action"], retry.as_str());
     // The JSON carries the facts the text prints under `gate`: the check report, by stage and
@@ -415,10 +413,7 @@ fn a_failed_gate_is_retried_on_the_same_candidate_and_continues_into_review() {
     );
     assert!(!stdout.contains("--retry-gate"), "{stdout}");
     let after = fixture.show_json("gate-retry");
-    crate::schemas::valid(
-        &crate::schemas::validator("task-inspection-v23.json"),
-        &after,
-    );
+    crate::schemas::valid(&crate::schemas::validator(TASK_INSPECTION_FILE), &after);
     assert_eq!(after["result"]["domain_conclusion"], "verified");
     // The retry history and the passing gate's own report, under `gate`.
     let [retry] = after["gate"]["retries"].as_array().unwrap().as_slice() else {
@@ -1277,10 +1272,7 @@ fn a_passed_gate_s_evidence_is_its_report_s_not_its_preflight_fixtures() {
     let (code, stdout, stderr) = fixture.start();
     assert_eq!(code, 0, "{stderr}\n{stdout}");
     let shown = fixture.show_json("nested-pass");
-    crate::schemas::valid(
-        &crate::schemas::validator("task-inspection-v23.json"),
-        &shown,
-    );
+    crate::schemas::valid(&crate::schemas::validator(TASK_INSPECTION_FILE), &shown);
     let gate = &shown["gate"];
     assert_eq!(gate["status"], "passed", "{shown:#}");
     assert_eq!(gate["failed_tests"], json!([]), "{shown:#}");
@@ -1344,10 +1336,7 @@ fn a_failed_gate_names_the_tests_its_report_names_not_its_preflight_fixtures() {
     let (code, stdout, stderr) = fixture.start();
     assert_eq!(code, 5, "{stderr}\n{stdout}");
     let shown = fixture.show_json("nested-fail");
-    crate::schemas::valid(
-        &crate::schemas::validator("task-inspection-v23.json"),
-        &shown,
-    );
+    crate::schemas::valid(&crate::schemas::validator(TASK_INSPECTION_FILE), &shown);
     assert_eq!(shown["state"]["cause"], "check_failed", "{shown:#}");
     let gate = &shown["gate"];
     assert_eq!(gate["status"], "failed");

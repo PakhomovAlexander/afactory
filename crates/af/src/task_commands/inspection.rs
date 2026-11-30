@@ -48,16 +48,16 @@ pub(super) fn explain_plan(
     if recorded_event_ids.is_empty() {
         return Err("The requested plan is not recorded in this Task".into());
     }
-    let plan: ExecutionPlan = artifact(cas, plan_id, EXECUTION_PLAN_V5)?;
+    let plan: ExecutionPlan = artifact(cas, plan_id, EXECUTION_PLAN_V6)?;
     plan.validate()?;
     let revision: TaskRevisionV1 = artifact(cas, &plan.task_revision_id, TASK_REVISION_V1)?;
     revision.validate()?;
     if revision.task_id != task_id {
         return Err("The recorded plan belongs to another Task".into());
     }
-    let graph: CompiledTask = artifact(cas, &plan.compiled_graph_id, COMPILED_TASK_V4)?;
+    let graph: CompiledTask = artifact(cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
     let value = json!({
-        "schema":"af/task-plan-inspection@7", "task_id":task_id, "plan_id":plan_id,
+        "schema":af_contracts::schema_versions::TASK_PLAN_INSPECTION, "task_id":task_id, "plan_id":plan_id,
         "task_revision_id":plan.task_revision_id,
         "current_plan":state.plan_id.as_deref() == Some(plan_id),
         "recorded_event_ids":recorded_event_ids, "revision":revision, "plan":plan, "graph":graph,
