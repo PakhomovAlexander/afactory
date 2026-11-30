@@ -51,8 +51,9 @@
       "tests": ["crates/af/tests/it/fleet.rs"],
       "schemas": [
         "schemas/infra-config-v1.json",
-        "schemas/infra-journal-v1.json",
-        "schemas/infra-lifecycle-v1.json",
+        "schemas/infra-journal-v2.json",
+        "schemas/infra-lifecycle-v2.json",
+        "schemas/infra-observation-v1.json",
         "schemas/infra-request-v1.json"
       ]
     },

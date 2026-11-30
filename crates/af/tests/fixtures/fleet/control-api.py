@@ -69,7 +69,9 @@ def main():
                     write(root / "uncertain-reply.json", {"status": 200, "body": body})
                     reply(body)
                 else:
-                    reply(saved["vm"])
+                    dimensions = root / "create-response-dimensions.json"
+                    reply({**saved["vm"], **(json.loads(dimensions.read_text())
+                                            if dimensions.exists() else {})})
         else:
             # Actual placement may drift between the plan and create.
             vm = {"vmid": 600, "name": "task-600", "node": "d", "power": "running",
@@ -88,6 +90,9 @@ def main():
         vm = saved["vm"]
         if (root / "foreign-identity").exists():
             vm["task"] = "another-operation"
+        dimensions = root / "observed-dimensions.json"
+        if dimensions.exists():
+            vm.update(json.loads(dimensions.read_text()))
         reply(vm)
     elif route == "/dynamic/allocations/600/release":
         assert args == ["--request", "POST"]

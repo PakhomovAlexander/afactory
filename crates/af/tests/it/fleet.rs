@@ -172,6 +172,16 @@ fn pin_planned_database(database: &Path) -> rusqlite::Connection {
 fn fresh_install_and_offline_standalone() {
     let machine = Machine::new();
     let validator = schemas::validator("fleet-briefing-v3.json");
+    let linked = machine.json(&["infra", "status", "--credential-ref", "inspector", "--json"]);
+    schemas::valid(&schemas::validator("infra-observation-v1.json"), &linked);
+    assert!(linked["lifecycle"].is_null());
+    assert!(
+        linked["lifecycle_unavailable"]
+            .as_str()
+            .unwrap()
+            .contains("connected context")
+    );
+    assert_eq!(linked["inventory"]["discovery"], "unconfigured");
     let infra = machine.json(&["infra", "--json"]);
     schemas::valid(&validator, &infra);
     assert!(serde_json::from_value::<af_contracts::fleet::BriefingV3>(infra.clone()).is_ok());
@@ -3487,6 +3497,7 @@ fn lifecycle_recovers_cross_client_with_cas_and_verified_retained_disk() {
     let server = Machine::new();
     let first = Machine::new();
     let second = Machine::new();
+    let observer = Machine::new();
     let host_key = key(&server, "host-key");
     let reader_key = key(&server, "reader");
     let first_key = key(&server, "first");
@@ -3530,7 +3541,7 @@ fn lifecycle_recovers_cross_client_with_cas_and_verified_retained_disk() {
             "credentialRef": "broker-operator", "scope": {"providerPool": "dynamic", "exclusive": true}
         }],
         "pools": [{"name": "general", "provider": "pve-fixture",
-                   "limits": {"instances": 1, "vcpu": 1, "ramGiB": 2, "diskGiB": 8}}]
+                   "limits": {"instances": 1, "vcpu": 1, "ramGiB": 2, "diskGiB": 20}}]
     });
     schemas::valid(&schemas::validator("infra-config-v1.json"), &manifest);
     server.write("infra.json", &manifest);
@@ -3556,6 +3567,9 @@ fn lifecycle_recovers_cross_client_with_cas_and_verified_retained_disk() {
         ),
     );
     let reader = server.path("controller-reader");
+    server.write("inventory.json", &json!([
+        {"vmid": 700, "name": "unmanaged", "node": "b", "power": "running", "state": "allocated"}
+    ]));
     let forced = format!(
         "exec {} infra controller-v1 --state {} --scope fleet-fixture --policy {} --connection-ref management --provider-credential-ref broker-operator --control-api {} --disk-probe {}",
         quoted(common::af_binary()),
@@ -3570,11 +3584,12 @@ fn lifecycle_recovers_cross_client_with_cas_and_verified_retained_disk() {
             r#"#!/bin/sh
 case "$SSH_ORIGINAL_COMMAND" in
   'control-api http://localhost/pools')
-    echo '{{"static":[],"dynamic":[],"release":"explicit","available":[]}}' ;;
-  'control-api http://localhost/dynamic/allocations') echo '[]' ;;
+    echo '{{"static":[],"dynamic":[],"release":"explicit","available":[{{"node":"b","cpu_ids":[0],"ram_gib":2,"ssd_gib":20}}]}}' ;;
+  'control-api http://localhost/dynamic/allocations') cat {} ;;
   *) {forced} --principal reader --grant inventory ;;
 esac
-"#
+"#,
+            quoted(&server.path("inventory.json")),
         ),
     );
     let first_command = format!("{forced} --principal first --grant mutation");
@@ -3591,12 +3606,18 @@ esac
     );
     ssh_fixture(&server);
     let user = success(Command::new("id").arg("-un").output().unwrap());
-    for (client, keyname) in [(&first, "first"), (&second, "second")] {
+    for (client, keyname) in [
+        (&first, Some("first")),
+        (&second, Some("second")),
+        (&observer, None),
+    ] {
         symlink(server.path("bin/ssh"), client.path("bin/ssh")).unwrap();
         let credentials = client.path("config/af/fleet/credentials");
         fs::create_dir_all(&credentials).unwrap();
         symlink(server.path("reader"), credentials.join("reader")).unwrap();
-        symlink(server.path(keyname), credentials.join("operator")).unwrap();
+        if let Some(keyname) = keyname {
+            symlink(server.path(keyname), credentials.join("operator")).unwrap();
+        }
         client.write(
             "context.json",
             &json!({
@@ -3634,7 +3655,7 @@ esac
         command.args(args);
         command
     };
-    let validator = schemas::validator("infra-lifecycle-v1.json");
+    let validator = schemas::validator("infra-lifecycle-v2.json");
     let status_view = |view: Value| {
         schemas::valid(&validator, &view);
         let mut status = view.clone();
@@ -3646,6 +3667,86 @@ esac
         view
     };
     let reply = |output: Output| status_view(as_json(output));
+    let linked = schemas::validator("infra-observation-v1.json");
+    let lifecycle_views = |phase: &str, allocation_id: &str, retry: Option<&str>| {
+        let before = fs::read(journal.join("journal.json")).unwrap();
+        for verb in ["status", "allocations"] {
+            let read = || {
+                observer.af(&[
+                    "infra",
+                    verb,
+                    "--context",
+                    "lab",
+                    "--credential-ref",
+                    "reader",
+                ])
+            };
+            let briefing = as_json(read().arg("--json").output().unwrap());
+            schemas::valid(&linked, &briefing);
+            let lifecycle = status_view(briefing["lifecycle"].clone());
+            assert_eq!(lifecycle["allocations"][0]["phase"], phase);
+            assert_eq!(
+                lifecycle["allocations"][0]["lifecycle_owner"],
+                "pve-fixture"
+            );
+            assert_eq!(lifecycle["allocations"][0]["allocation_id"], allocation_id);
+            assert_eq!(lifecycle["cluster_workers"], 0);
+            assert_eq!(lifecycle["authority"]["mutation"], false);
+            assert_eq!(lifecycle["preparation"], "unsupported");
+            if let Some(plan) = retry {
+                assert_eq!(lifecycle["consent"]["id"], plan);
+                assert!(
+                    lifecycle["next_action"]["success_condition"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("af infra apply {plan}"))
+                );
+            }
+            if verb == "status" {
+                assert_eq!(
+                    briefing["inventory"]["inventory"]["observation"]["freshness"],
+                    "fresh"
+                );
+                assert_eq!(
+                    briefing["inventory"]["inventory"]["data"]["hosts"][0]["node"],
+                    "b"
+                );
+            } else {
+                assert_eq!(
+                    briefing["inventory"]["allocations"]["observation"]["freshness"],
+                    "fresh"
+                );
+                assert_eq!(briefing["inventory"]["allocations"]["data"][0]["vmid"], 700);
+            }
+            let text = success(read().output().unwrap());
+            for field in [
+                "pve-fixture",
+                allocation_id,
+                phase,
+                "Reserved",
+                "preparation unsupported",
+            ] {
+                assert!(text.contains(field), "{text}");
+            }
+            if let Some(plan) = retry {
+                assert!(text.contains(&format!("af infra apply {plan}")), "{text}");
+            }
+        }
+        assert_eq!(fs::read(journal.join("journal.json")).unwrap(), before);
+    };
+    let fallback = observer.json(&[
+        "infra",
+        "allocations",
+        "--context",
+        "lab",
+        "--credential-ref",
+        "missing",
+        "--json",
+    ]);
+    schemas::valid(&linked, &fallback);
+    assert!(fallback["lifecycle"].is_null());
+    assert!(fallback["lifecycle_unavailable"].is_string());
+    assert_eq!(fallback["inventory"]["allocations"]["data"][0]["vmid"], 700);
 
     let configured = reply(command(&first, "inspect", "reader", &[]).output().unwrap());
     assert_eq!(configured["target"]["host_key"], host_key);
@@ -3692,6 +3793,54 @@ esac
         .unwrap(),
     );
     let setup_id = setup["consent"]["id"].as_str().unwrap();
+    let yaml = r#"schema: af/infra-config@1
+providers:
+  - name: pve-fixture
+    kind: proxmox
+    connectionRef: management
+    credentialRef: broker-operator
+    scope:
+      providerPool: dynamic
+      exclusive: true
+pools:
+  - name: general
+    provider: pve-fixture
+    limits: {instances: 1, vcpu: 1, ramGiB: 2, diskGiB: 20}
+"#;
+    fs::write(first.path("lab.infra.yaml"), yaml).unwrap();
+    let yaml_preview = success(
+        first
+            .af(&[
+                "infra",
+                "setup",
+                "--context",
+                "lab",
+                "--credential-ref",
+                "reader",
+                "--file",
+                "lab.infra.yaml",
+                "--plan",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(serde_json::from_str::<Value>(&yaml_preview).unwrap(), setup);
+    fs::write(
+        first.path("invalid.yaml"),
+        format!("{yaml}unexpected: field\n"),
+    )
+    .unwrap();
+    require_failure(
+        command(
+            &first,
+            "setup",
+            "reader",
+            &["--plan", "--file", "invalid.yaml"],
+        )
+        .output()
+        .unwrap(),
+        "unknown field",
+    );
     assert_eq!(
         setup["consent"]["effect"]["manifest"]["providers"][0]["name"],
         "pve-fixture"
@@ -3725,7 +3874,16 @@ esac
     ];
     let first_plan = reply(command(&first, "plan", "operator", &args).output().unwrap());
     let second_plan = reply(
-        command(&second, "plan", "operator", &args)
+        second
+            .af(&[
+                "infra",
+                "plan",
+                "--context",
+                "lab",
+                "--credential-ref",
+                "operator",
+            ])
+            .args(args)
             .output()
             .unwrap(),
     );
@@ -3743,6 +3901,29 @@ esac
             .unwrap(),
     );
     assert_eq!(inspection["consent"], first_plan["consent"]);
+    // Fill the general plan budget with exact, unused setup plans, without 1,019 SSH round trips.
+    let journal_path = journal.join("journal.json");
+    let mut full: Value = serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    for index in 0..1019 {
+        let mut plan = setup["consent"].clone();
+        plan["planned_by"] = json!(format!("fixture-reader-{index}"));
+        let identity = serde_json::to_vec(&(
+            af_contracts::fleet::lifecycle::REQUEST,
+            &plan["binding_revision"],
+            &plan["scope"],
+            &plan["planned_by"],
+            &plan["effect"],
+        ))
+        .unwrap();
+        let filler_id = af_telemetry::trace::sha256_digest(&identity);
+        plan["id"] = json!(filler_id);
+        full["plans"][filler_id] = plan;
+    }
+    fs::write(&journal_path, serde_json::to_vec(&full).unwrap()).unwrap();
+    require_failure(
+        command(&first, "plan", "operator", &args).output().unwrap(),
+        "Management journal plan limit reached",
+    );
     let hold = server.path("hold-create");
     fs::write(&hold, "").unwrap();
     let mut client = command(&first, "apply", "operator", &[id]).spawn().unwrap();
@@ -3783,6 +3964,7 @@ esac
     assert_eq!(pending["allocations"][0]["phase"], "create_pending");
     assert_eq!(pending["reserved"]["instances"], 1);
     assert_eq!(pending["consent"]["id"], id);
+    lifecycle_views("create_pending", id, Some(id));
     assert!(
         pending["next_action"]["success_condition"]
             .as_str()
@@ -3796,7 +3978,6 @@ esac
         "Capacity revision changed",
     );
 
-    let journal_path = journal.join("journal.json");
     let pending_journal = fs::read(&journal_path).unwrap();
     let wire = || fs::read_to_string(server.path("wire.log")).unwrap();
     let before_replay = wire();
@@ -3866,14 +4047,56 @@ esac
     assert_eq!(fs::read(&journal_path).unwrap(), pending_journal);
 
     fs::remove_file(server.path("uncertain")).unwrap();
+    let failed_apply = || {
+        let output = command(&second, "apply", "operator", &[id])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        status_view(serde_json::from_slice(&output.stdout).unwrap())
+    };
+    server.write("create-response-dimensions.json", &json!({"vcpus": 3}));
+    server.write(
+        "observed-dimensions.json",
+        &json!({"vcpus": 1, "ram_gib": 4, "ssd_gib": 12}),
+    );
+    let mismatch = failed_apply();
+    assert_eq!(mismatch["allocations"][0]["phase"], "create_pending");
+    assert!(
+        mismatch["diagnostic"]
+            .as_str()
+            .unwrap()
+            .contains("Broker footprint differs")
+    );
+    assert_eq!(
+        mismatch["reserved"],
+        json!({"instances":1,"vcpu":3,"ramGiB":4,"diskGiB":12})
+    );
+    fs::remove_file(server.path("create-response-dimensions.json")).unwrap();
+    fs::remove_file(server.path("observed-dimensions.json")).unwrap();
+    assert_eq!(failed_apply()["reserved"], mismatch["reserved"]);
+    server.write(
+        "observed-dimensions.json",
+        &json!({"vcpus": 1, "ram_gib": 2, "ssd_gib": 8}),
+    );
     let recovered = reply(
-        command(&second, "apply", "operator", &[id])
+        second
+            .af(&[
+                "infra",
+                "apply",
+                "--context",
+                "lab",
+                "--credential-ref",
+                "operator",
+                id,
+            ])
             .output()
             .unwrap(),
     );
     assert_eq!(recovered["allocations"][0]["vm"]["vmid"], 600);
     assert_eq!(recovered["allocations"][0]["vm"]["node"], "d");
     assert_eq!(recovered["allocations"][0]["approved_by"], "first");
+    fs::remove_file(server.path("observed-dimensions.json")).unwrap();
+    lifecycle_views("allocated", id, None);
 
     let release = reply(
         command(&second, "release", "operator", &[id, "--plan"])
@@ -3881,6 +4104,25 @@ esac
             .unwrap(),
     );
     let release_id = release["consent"]["id"].as_str().unwrap();
+    let text_preview = success(
+        first
+            .af(&[
+                "infra",
+                "release",
+                "--context",
+                "lab",
+                "--credential-ref",
+                "operator",
+                id,
+                "--plan",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&text_preview).unwrap()["consent"],
+        release["consent"]
+    );
     require_failure(
         command(&second, "apply", "reader", &[release_id])
             .output()
@@ -3894,9 +4136,16 @@ esac
     };
     fs::write(server.path("foreign-identity"), "").unwrap();
     assert!(!retry_release().status.success());
+    lifecycle_views("release_pending", id, Some(release_id));
     assert!(!wire().contains("/release"));
     fs::remove_file(server.path("foreign-identity")).unwrap();
     assert!(!retry_release().status.success());
+    require_failure(
+        command(&second, "plan", "operator", &args)
+            .output()
+            .unwrap(),
+        "disk quota is unavailable until retained disk is observed",
+    );
     let unknown = retry_release();
     assert!(!unknown.status.success());
     let unknown: Value = serde_json::from_slice(&unknown.stdout).unwrap();
@@ -3909,18 +4158,44 @@ esac
         unknown["reserved"],
         json!({"instances":0,"vcpu":0,"ramGiB":0,"diskGiB":8})
     );
+    lifecycle_views("released", id, Some(release_id));
+    require_failure(
+        command(&second, "plan", "operator", &args)
+            .output()
+            .unwrap(),
+        "disk quota is unavailable until retained disk is observed",
+    );
+    server.write(
+        "backing-disk.json",
+        &json!({"vmid": 600, "name": "task-600", "retained_disk_gib": 20.25}),
+    );
     fs::write(server.path("disk-observable"), "").unwrap();
     let done = reply(retry_release());
     assert_eq!(done["allocations"][0]["phase"], "released");
     assert_eq!(
         done["allocations"][0]["release"]["retained_disk_gib"].as_f64(),
-        Some(8.0)
+        Some(20.25)
     );
+    assert_eq!(done["reserved"]["diskGiB"], 21);
     assert_eq!(done["allocation_readiness"], "partial");
     assert_eq!(done["cluster_workers"], 0);
     assert_eq!(done["preparation"], "unsupported");
     assert_eq!(done["authority"]["cluster_enrollment"], false);
-    reply(retry_release());
+    let released_text = reply(
+        second
+            .af(&[
+                "infra",
+                "apply",
+                "--context",
+                "lab",
+                "--credential-ref",
+                "operator",
+                release_id,
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(released_text, done);
     reply(
         command(&first, "apply", "operator", &[id])
             .output()
@@ -3936,7 +4211,7 @@ esac
     assert_eq!(
         wire.matches("/dynamic/allocations --header Idempotency-Key:")
             .count(),
-        3
+        5
     );
     assert_eq!(wire.matches("/dynamic/allocations/600/release").count(), 1);
     let effects = fs::read_to_string(server.path("create-effects.log")).unwrap();
@@ -3949,10 +4224,13 @@ esac
         first_plan["consent"]["effect"]["broker_key"]
     );
     let journal: Value = serde_json::from_slice(&fs::read(journal_path).unwrap()).unwrap();
-    schemas::valid(&schemas::validator("infra-journal-v1.json"), &journal);
+    schemas::valid(&schemas::validator("infra-journal-v2.json"), &journal);
     let mut invalid = journal;
+    invalid["schema"] = json!("af/infra-journal@1");
+    assert!(!schemas::validator("infra-journal-v2.json").is_valid(&invalid));
+    invalid["schema"] = json!(af_contracts::fleet::lifecycle::JOURNAL);
     invalid["allocations"][id]["obsolete"] = json!(true);
-    assert!(!schemas::validator("infra-journal-v1.json").is_valid(&invalid));
+    assert!(!schemas::validator("infra-journal-v2.json").is_valid(&invalid));
     assert!(serde_json::from_value::<af_contracts::fleet::lifecycle::Journal>(invalid).is_err());
 
     // The manual Durability E2E launcher retains these CLI receipts and the provider effect.

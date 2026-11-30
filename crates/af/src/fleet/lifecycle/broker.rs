@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use af_contracts::fleet::{
     Capacity,
-    lifecycle::{Footprint, Vm},
+    lifecycle::{Footprint, ObservedFootprint, Vm},
 };
 use af_process::{ExitPolicy, run_supervised_captured_bounded_until};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -59,14 +59,11 @@ pub(super) struct Observation {
     task: Option<String>,
     pub state: Option<String>,
     pub power: Option<String>,
-    #[serde(default, rename = "vcpus")]
-    _vcpus: Option<u32>,
+    vcpus: Option<u32>,
     #[serde(default, rename = "cpu_ids")]
     _cpu_ids: Option<Vec<u32>>,
-    #[serde(default, rename = "ram_gib")]
-    _ram_gib: Option<u32>,
-    #[serde(default, rename = "ssd_gib")]
-    _ssd_gib: Option<u32>,
+    ram_gib: Option<u32>,
+    ssd_gib: Option<u32>,
     charged: Option<Capacity>,
 }
 
@@ -86,6 +83,14 @@ fn resource_name(value: &str) -> bool {
 }
 
 impl Observation {
+    pub(super) fn resources(&self) -> ObservedFootprint {
+        ObservedFootprint {
+            vcpus: self.vcpus,
+            ram_gib: self.ram_gib,
+            ssd_gib: self.ssd_gib,
+        }
+    }
+
     pub(super) fn identity(&self, task: &str) -> Result<Vm, String> {
         let (Some(name), Some(node)) = (&self.name, &self.node) else {
             return Err("Broker VM identity is incomplete".into());

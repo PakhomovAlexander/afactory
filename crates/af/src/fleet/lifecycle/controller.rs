@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use af_contracts::fleet::lifecycle::{
     AllocationRecord, Authority, CONFIG, Consent, Effect, Footprint, JOURNAL, Journal, Manifest,
-    Operation, Phase, REQUEST, ReleaseRecord, Request, STATUS, Status,
+    ObservedFootprint, Operation, Phase, REQUEST, ReleaseRecord, Request, STATUS, Status,
 };
 use af_contracts::fleet::{Action, Readiness};
 use clap::{Args, ValueEnum};
@@ -46,8 +46,10 @@ enum Grant {
 pub(in crate::fleet) struct ServerArgs {
     #[command(flatten)]
     journal: InitArgs,
+    /// Owner-assigned identity recorded on plans and approvals
     #[arg(long)]
     principal: String,
+    /// Controller authority granted to the SSH identity
     #[arg(long)]
     grant: Grant,
     /// Owner-approved policy on the management host
@@ -297,6 +299,28 @@ fn metrics(footprint: Footprint) -> [u32; 4] {
     ]
 }
 
+fn reconcile_dimension(
+    desired: u32,
+    previous: Option<u32>,
+    reply: Option<u32>,
+    observed: Option<u32>,
+    allocated: bool,
+) -> Option<u32> {
+    let mismatch = reply
+        .into_iter()
+        .chain(observed)
+        .filter(|&actual| actual != desired)
+        .max();
+    match mismatch {
+        Some(actual) => Some(actual.max(previous.unwrap_or(0))),
+        None if allocated && observed == Some(desired) => None,
+        None => previous,
+    }
+}
+
+const FOOTPRINT_DIAGNOSTIC: &str =
+    "Broker footprint differs from the approved footprint or the mismatch remains unverified";
+
 struct Session<'a> {
     args: &'a ServerArgs,
     journal: Journal,
@@ -331,7 +355,7 @@ impl Session<'_> {
                 self.require_mutation()?;
                 self.require_setup()?;
                 self.check_capacity(&pool, footprint)?;
-                self.check_plan_budget()?;
+                self.check_plan_budget(2)?;
                 let key = hash(&(
                     REQUEST,
                     &self.revision,
@@ -354,8 +378,23 @@ impl Session<'_> {
                 self.require_mutation()?;
                 self.require_setup()?;
                 let record = self.allocation(&allocation_id)?;
-                if let Some(release) = &record.release {
-                    Some(self.plan(&release.plan_id)?.clone())
+                let plan_id = record
+                    .release
+                    .as_ref()
+                    .map(|release| release.plan_id.as_str())
+                    .or_else(|| {
+                        self.journal
+                            .plans
+                            .values()
+                            .find_map(|plan| match &plan.effect {
+                                Effect::Release {
+                                    allocation_id: id, ..
+                                } if id == &allocation_id => Some(plan.id.as_str()),
+                                _ => None,
+                            })
+                    });
+                if let Some(plan_id) = plan_id {
+                    Some(self.plan(plan_id)?.clone())
                 } else {
                     let vm = record
                         .vm
@@ -394,8 +433,22 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn check_plan_budget(&self) -> Result<(), String> {
-        if self.journal.plans.len() >= MAX_PLANS {
+    fn check_plan_budget(&self, requested: usize) -> Result<(), String> {
+        // Every allocation preview buys a slot for one release plan, even before apply.
+        // The controller retains earlier plans, so replay and broker keys stay stable.
+        // A setup plan fits within 2 KiB, and a full allocation and release history
+        // fits within 4 KiB under the journal's bounded labels and VM identities.
+        let used: usize = self
+            .journal
+            .plans
+            .values()
+            .map(|plan| match plan.effect {
+                Effect::Setup { .. } => 1,
+                Effect::Allocate { .. } => 2,
+                Effect::Release { .. } => 0,
+            })
+            .sum();
+        if used.saturating_add(requested) > MAX_PLANS {
             return Err(
                 "Management journal plan limit reached. Ask the owner to review the journal".into(),
             );
@@ -410,6 +463,16 @@ impl Session<'_> {
         }
         if desired.instances != 1 || metrics(desired).contains(&0) {
             return Err("Step 2 requires one VM and a positive CPU, RAM and disk footprint".into());
+        }
+        if self.journal.allocations.values().any(|allocation| {
+            matches!(allocation.phase, Phase::ReleasePending | Phase::Released)
+                && allocation
+                    .release
+                    .as_ref()
+                    .and_then(|release| release.retained_disk_gib)
+                    .is_none()
+        }) {
+            return Err("Pool disk quota is unavailable until retained disk is observed. Apply the original release plan ID".into());
         }
         let fits = metrics(self.reserved())
             .into_iter()
@@ -435,21 +498,33 @@ impl Session<'_> {
     fn reserved(&self) -> Footprint {
         let mut reserved = Footprint::default();
         for allocation in self.journal.allocations.values() {
+            let mismatch = allocation.footprint_mismatch;
             reserved.disk_gib = reserved.disk_gib.saturating_add(
-                allocation.desired.disk_gib.max(
-                    allocation
-                        .release
-                        .as_ref()
-                        .and_then(|release| release.retained_disk_gib)
-                        .map_or(0, |gib| gib.ceil() as u32),
-                ),
+                allocation
+                    .desired
+                    .disk_gib
+                    .max(mismatch.ssd_gib.unwrap_or(0))
+                    .max(
+                        allocation
+                            .release
+                            .as_ref()
+                            .and_then(|release| release.retained_disk_gib)
+                            .map_or(0, |gib| gib.ceil() as u32),
+                    ),
             );
             if allocation.phase != Phase::Released {
                 reserved.instances = reserved
                     .instances
                     .saturating_add(allocation.desired.instances);
-                reserved.vcpu = reserved.vcpu.saturating_add(allocation.desired.vcpu);
-                reserved.ram_gib = reserved.ram_gib.saturating_add(allocation.desired.ram_gib);
+                reserved.vcpu = reserved
+                    .vcpu
+                    .saturating_add(allocation.desired.vcpu.max(mismatch.vcpus.unwrap_or(0)));
+                reserved.ram_gib = reserved.ram_gib.saturating_add(
+                    allocation
+                        .desired
+                        .ram_gib
+                        .max(mismatch.ram_gib.unwrap_or(0)),
+                );
             }
         }
         reserved
@@ -462,7 +537,11 @@ impl Session<'_> {
         if let Some(plan) = self.journal.plans.get(&id) {
             return Ok(plan.clone());
         }
-        self.check_plan_budget()?;
+        match effect {
+            Effect::Setup { .. } => self.check_plan_budget(1)?,
+            Effect::Allocate { .. } => self.check_plan_budget(2)?,
+            Effect::Release { .. } => {}
+        }
         let plan = Consent {
             id: id.clone(),
             binding_revision: self.revision.clone(),
@@ -544,6 +623,7 @@ impl Session<'_> {
                             approved_by: self.args.principal.clone(),
                             broker_key: broker_key.clone(),
                             desired: *footprint,
+                            footprint_mismatch: ObservedFootprint::default(),
                             phase: Phase::CreatePending,
                             vm: None,
                             release: None,
@@ -589,8 +669,14 @@ impl Session<'_> {
             return Ok(None);
         }
         let key = &record.broker_key;
+        let mut reply_resources = ObservedFootprint::default();
+        let mut observed_resources = ObservedFootprint::default();
         let result = (|| {
             let reply = self.broker.create(key, key, record.desired)?;
+            let identity = reply.identity(key);
+            if identity.is_ok() {
+                reply_resources = reply.resources();
+            }
             match reply.state.as_deref() {
                 Some("allocated") => {}
                 Some("needs-review") => {
@@ -600,14 +686,54 @@ impl Session<'_> {
                     return Err("Broker did not acknowledge an allocated VM".into());
                 }
             }
-            let vm = reply.identity(key)?;
+            let vm = identity?;
             let observation = self.broker.observe(vm.vmid)?;
-            if observation.identity(key)? != vm || observation.state.as_deref() != Some("allocated")
-            {
+            if observation.identity(key)? != vm {
                 return Err("Broker observation did not confirm the allocated VM identity".into());
+            }
+            observed_resources = observation.resources();
+            if observation.state.as_deref() != Some("allocated") {
+                return Err("Broker observation did not confirm the allocated VM state".into());
             }
             Ok(vm)
         })();
+        let previous = record.footprint_mismatch;
+        let desired = record.desired;
+        let allocated = result.is_ok();
+        let resources = ObservedFootprint {
+            vcpus: reconcile_dimension(
+                desired.vcpu,
+                previous.vcpus,
+                reply_resources.vcpus,
+                observed_resources.vcpus,
+                allocated,
+            ),
+            ram_gib: reconcile_dimension(
+                desired.ram_gib,
+                previous.ram_gib,
+                reply_resources.ram_gib,
+                observed_resources.ram_gib,
+                allocated,
+            ),
+            ssd_gib: reconcile_dimension(
+                desired.disk_gib,
+                previous.ssd_gib,
+                reply_resources.ssd_gib,
+                observed_resources.ssd_gib,
+                allocated,
+            ),
+        };
+        if resources != previous {
+            self.journal
+                .allocations
+                .get_mut(id)
+                .expect("checked allocation")
+                .footprint_mismatch = resources;
+            self.commit()?;
+        }
+        if resources != ObservedFootprint::default() {
+            return Ok(Some(FOOTPRINT_DIAGNOSTIC.into()));
+        }
         match result {
             Ok(vm) => {
                 if self.journal.allocations.values().any(|record| {
@@ -708,6 +834,7 @@ impl Session<'_> {
         let mutation = matches!(self.args.grant, Grant::Mutation);
         let configured = self.journal.binding_revision.is_some();
         let reserved = self.reserved();
+        let plan_capacity = self.check_plan_budget(2).is_ok();
         let quota_available = metrics(reserved)
             .into_iter()
             .zip(metrics(self.policy.pools[0].limits))
@@ -738,7 +865,13 @@ impl Session<'_> {
                 .get(allocation_id)
                 .is_some_and(|allocation| allocation.release.is_none()),
         });
-        let next_action = if !mutation {
+        let next_action = if !mutation && let Some(plan) = pending {
+            next(
+                Action::AskOwner,
+                &format!("The durable operation {plan} requires reconciliation"),
+                &format!("Ask an owner-authorized operator to run af infra apply {plan}"),
+            )
+        } else if !mutation {
             next(
                 Action::AskOwner,
                 "This identity has inventory access",
@@ -753,7 +886,9 @@ impl Session<'_> {
             next(
                 Action::Run,
                 &format!("Reconcile the durable operation {plan}"),
-                &format!("Run af infra apply with the same plan ID {plan}"),
+                &format!(
+                    "Run af infra apply {plan} with the original context and a mutation identity"
+                ),
             )
         } else if let Some(plan) = awaiting_consent {
             let command = if matches!(plan.effect, Effect::Setup { .. }) {
@@ -778,6 +913,12 @@ impl Session<'_> {
                 "At least one pool quota is exhausted",
                 "Inspect current reservations and retained disks or preview release of an owned VM",
             )
+        } else if !plan_capacity {
+            next(
+                Action::AskOwner,
+                "The general consent plan budget is exhausted",
+                "Ask the owner to review the journal. Owned VMs can still be released",
+            )
         } else {
             next(
                 Action::Run,
@@ -801,7 +942,7 @@ impl Session<'_> {
             },
             allocation_readiness: if !configured {
                 Readiness::Unconfigured
-            } else if pending.is_some() || !mutation || !quota_available {
+            } else if pending.is_some() || !mutation || !quota_available || !plan_capacity {
                 Readiness::Partial
             } else {
                 Readiness::Ready

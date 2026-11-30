@@ -81,10 +81,10 @@ enum InfraCommand {
         #[arg(long)]
         credential_ref: String,
     },
-    /// Read host headroom and pool availability
-    Status(ReadArgs),
-    /// Read provider allocation placement and power
-    Allocations(ReadArgs),
+    /// Read host headroom and optionally the lifecycle controller's status
+    Status(LifecycleReadArgs),
+    /// Read provider allocations and optionally the controller's ownership receipts
+    Allocations(LifecycleReadArgs),
     /// Discover or approve the controller's exact management scope
     Setup(lifecycle::SetupArgs),
     /// Preview a one-VM allocation
@@ -109,6 +109,15 @@ struct ReadArgs {
     /// Print the versioned briefing
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+struct LifecycleReadArgs {
+    #[command(flatten)]
+    read: ReadArgs,
+    /// Include the lifecycle journal using this local controller SSH identity reference
+    #[arg(long)]
+    credential_ref: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -140,7 +149,7 @@ pub(crate) fn infra(args: InfraArgs) -> Result<i32, String> {
         command => command,
     };
     let config = Config::open()?;
-    let (view, read) = match command {
+    let (view, read, credential_ref) = match command {
         Some(InfraCommand::Connect {
             context,
             from,
@@ -154,11 +163,13 @@ pub(crate) fn infra(args: InfraArgs) -> Result<i32, String> {
         Some(InfraCommand::Release(args)) => return lifecycle::release(&config, args),
         Some(InfraCommand::Inspect(args)) => return lifecycle::inspect(&config, args),
         Some(InfraCommand::Controller(_) | InfraCommand::ControllerInit(_)) => unreachable!(),
-        Some(InfraCommand::Status(read)) => (View::Status, read),
-        Some(InfraCommand::Allocations(read)) => (View::Allocations, read),
-        None => (View::Infra, args.read),
+        Some(InfraCommand::Status(args)) => (View::Status, args.read, args.credential_ref),
+        Some(InfraCommand::Allocations(args)) => {
+            (View::Allocations, args.read, args.credential_ref)
+        }
+        None => (View::Infra, args.read, None),
     };
-    brief(config, view, read)
+    brief(config, view, read, credential_ref.as_deref())
 }
 
 pub(crate) fn cluster(args: ClusterArgs) -> Result<i32, String> {
@@ -173,7 +184,7 @@ pub(crate) fn cluster(args: ClusterArgs) -> Result<i32, String> {
             },
         ),
     };
-    brief(Config::open()?, view, read)
+    brief(Config::open()?, view, read, None)
 }
 
 fn connect(
@@ -217,7 +228,7 @@ fn connect(
         "The pinned management reader is authenticated",
         "Read host headroom with af infra status",
     );
-    print(&briefing, false)
+    print(&briefing, false, None)
 }
 
 fn initial(view: View, context: Option<String>, configured_contexts: Vec<String>) -> BriefingV3 {
@@ -242,10 +253,18 @@ fn initial(view: View, context: Option<String>, configured_contexts: Vec<String>
     }
 }
 
-fn brief(config: Config, view: View, read: ReadArgs) -> Result<i32, String> {
+fn brief(
+    config: Config,
+    view: View,
+    read: ReadArgs,
+    credential_ref: Option<&str>,
+) -> Result<i32, String> {
     let aliases = config.aliases()?;
     if let Some(alias) = &read.context {
         validate_label(alias)?;
+    }
+    if let Some(credential_ref) = credential_ref {
+        validate_label(credential_ref)?;
     }
     let selected = read
         .context
@@ -259,13 +278,23 @@ fn brief(config: Config, view: View, read: ReadArgs) -> Result<i32, String> {
                 "Select a context explicitly",
             );
         }
-        return print(&briefing, read.json);
+        return print(
+            &briefing,
+            read.json,
+            credential_ref
+                .map(|_| Err("Select a connected context to read the lifecycle journal".into())),
+        );
     };
     let Some(binding) = config.binding(&alias)? else {
         briefing.next_action.reason = format!(
             "Context {alias} is missing. Obtain an owner-provided descriptor and a local credential reference"
         );
-        return print(&briefing, read.json);
+        return print(
+            &briefing,
+            read.json,
+            credential_ref
+                .map(|_| Err("Connect the selected context to read the lifecycle journal".into())),
+        );
     };
 
     let descriptor = &binding.descriptor;
@@ -273,6 +302,7 @@ fn brief(config: Config, view: View, read: ReadArgs) -> Result<i32, String> {
     briefing.cluster = descriptor.cluster;
     let deadline = Instant::now() + COMMAND_WALL;
     let mut readings = Vec::new();
+    let mut journal = None;
     if matches!(view, View::Infra | View::Status | View::Allocations) {
         let cache = Cache::new(&alias, &binding);
         let reader = ManagementReader {
@@ -310,8 +340,27 @@ fn brief(config: Config, view: View, read: ReadArgs) -> Result<i32, String> {
                     .map_err(|_| "Management allocations reader terminated");
                 Ok::<_, String>((Some(pools??), Some(allocations??)))
             })?,
-            View::Status => (Some(pools()?), None),
-            View::Allocations => (None, Some(allocations()?)),
+            View::Status | View::Allocations => std::thread::scope(|threads| {
+                let config = &config;
+                let alias = &alias;
+                let binding = &binding;
+                let lifecycle = credential_ref.map(|credential_ref| {
+                    threads.spawn(move || {
+                        lifecycle::read(config, alias, binding, credential_ref, deadline)
+                    })
+                });
+                let observations = if matches!(view, View::Status) {
+                    (Some(pools()?), None)
+                } else {
+                    (None, Some(allocations()?))
+                };
+                journal = lifecycle.map(|result| {
+                    result
+                        .join()
+                        .unwrap_or_else(|_| Err("Management controller reader terminated".into()))
+                });
+                Ok::<_, String>(observations)
+            })?,
             _ => unreachable!(),
         };
         if let Some(reading) = pools {
@@ -364,7 +413,7 @@ fn brief(config: Config, view: View, read: ReadArgs) -> Result<i32, String> {
     {
         briefing.next_action.reason = "A management reader exceeded the command deadline".into();
     }
-    print(&briefing, read.json)
+    print(&briefing, read.json, journal)
 }
 
 fn readiness(readings: &[Freshness], view: View) -> (Readiness, NextAction) {
@@ -532,16 +581,101 @@ fn validate_label(label: &str) -> Result<(), String> {
     }
 }
 
-fn print(briefing: &BriefingV3, json: bool) -> Result<i32, String> {
+#[derive(Serialize)]
+struct InfrastructureObservation<'a> {
+    schema: &'static str,
+    inventory: &'a BriefingV3,
+    lifecycle: Option<&'a lifecycle::View>,
+    lifecycle_unavailable: Option<&'a str>,
+}
+
+fn print(
+    briefing: &BriefingV3,
+    json: bool,
+    journal: Option<Result<lifecycle::View, String>>,
+) -> Result<i32, String> {
     if json {
-        println!(
-            "{}",
-            serde_json::to_string(briefing).map_err(|e| e.to_string())?
-        );
+        let output = match &journal {
+            Some(result) => serde_json::to_string(&InfrastructureObservation {
+                schema: "af/infra-observation@1",
+                inventory: briefing,
+                lifecycle: result.as_ref().ok(),
+                lifecycle_unavailable: result.as_ref().err().map(String::as_str),
+            }),
+            None => serde_json::to_string(briefing),
+        };
+        println!("{}", output.map_err(|e| e.to_string())?);
     } else {
         render(briefing);
+        match journal {
+            Some(Ok(view)) => render_lifecycle(&view.status),
+            Some(Err(reason)) => {
+                println!("Lifecycle unavailable · {}", crate::terminal_text(&reason))
+            }
+            None => {}
+        }
     }
     Ok(0)
+}
+
+fn render_lifecycle(status: &af_contracts::fleet::lifecycle::Status) {
+    println!(
+        "Lifecycle · principal {} · allocation readiness {} · mutation {} · preparation {} · enrollment {}",
+        crate::terminal_text(&status.principal),
+        word(status.allocation_readiness),
+        status.authority.mutation,
+        crate::terminal_text(&status.preparation),
+        crate::terminal_text(&status.cluster_enrollment),
+    );
+    let reserved = status.reserved;
+    println!(
+        "  Reserved · {} VMs · {} vCPUs · {} GiB RAM · {} GiB SSD",
+        reserved.instances, reserved.vcpu, reserved.ram_gib, reserved.disk_gib
+    );
+    for allocation in &status.allocations {
+        println!(
+            "  Allocation {} · {} · owner {} · approved by {}",
+            crate::terminal_text(&allocation.allocation_id),
+            word(allocation.phase),
+            crate::terminal_text(&allocation.lifecycle_owner),
+            crate::terminal_text(&allocation.approved_by),
+        );
+        let mismatch = allocation.footprint_mismatch;
+        for (dimension, observed, approved) in [
+            ("vCPUs", mismatch.vcpus, allocation.desired.vcpu),
+            ("GiB RAM", mismatch.ram_gib, allocation.desired.ram_gib),
+            ("GiB SSD", mismatch.ssd_gib, allocation.desired.disk_gib),
+        ] {
+            if let Some(observed) = observed {
+                println!(
+                    "    Footprint mismatch · {observed} {dimension} observed · {approved} approved"
+                );
+            }
+        }
+        if let Some(release) = &allocation.release {
+            let disk = release
+                .retained_disk_gib
+                .map_or_else(|| "unknown".into(), |gib| format!("{gib} GiB"));
+            println!(
+                "    Release {} · approved by {} · shutdown verified {} · retained disk {disk}",
+                crate::terminal_text(&release.plan_id),
+                crate::terminal_text(&release.approved_by),
+                release.shutdown_verified
+            );
+        }
+    }
+    if let Some(consent) = &status.consent {
+        println!(
+            "  Consent {} · planned by {}",
+            crate::terminal_text(&consent.id),
+            crate::terminal_text(&consent.planned_by)
+        );
+    }
+    println!(
+        "  Lifecycle next action · {} · {}",
+        crate::terminal_text(&status.next_action.reason),
+        crate::terminal_text(&status.next_action.success_condition)
+    );
 }
 
 fn word(value: impl Serialize) -> String {

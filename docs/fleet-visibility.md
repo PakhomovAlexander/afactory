@@ -104,14 +104,15 @@ af infra inspect --context lab "$setup_plan_id" --json
 af infra setup --context lab --apply "$setup_plan_id"
 af infra plan --context lab --pool general --count 1 --vcpu 2 --ram 4GiB --disk 80GiB
 af infra apply --context lab "$allocation_plan_id"
-af infra inspect --context lab --json
+af infra status --context lab --credential-ref inspector
+af infra allocations --context lab --credential-ref inspector --json
 af infra release --context lab "$allocation_id" --plan
 af infra apply --context lab "$release_plan_id"
 ```
 
 Use the exact plan IDs from the corresponding previews and the AF-owned allocation ID from
 inspection. The pool name must match the active binding. Setup also accepts `--file` with a
-versioned JSON manifest matching the controller's approved policy. Allocation and release
+versioned JSON or YAML manifest matching the controller's approved policy. Allocation and release
 previews record consent in the management journal. Applying a release stops the VM and
 retains its disk. If an apply reply is lost, inspect the plan and retry with the same ID.
 The lifecycle response reports the pinned target, readiness and next action even with zero
@@ -119,6 +120,10 @@ enrolled workers. Guest preparation, cluster enrollment, fixed placement and pro
 than Proxmox are outside this controller's capabilities.
 
 ## Reading the briefing
+
+With a controller `--credential-ref`, `status` and `allocations` also show a live lifecycle
+read, including the next action for pending operations. The
+[linked JSON briefing](../schemas/infra-observation-v1.json) includes both authorities.
 
 Text and JSON render the same [briefing](../schemas/fleet-briefing-v3.json), including the next
 action, its reason and its success condition. JSON reports unknown storage pool inventory as

@@ -1,12 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:infra-lifecycle:1",
+  "$id": "urn:af:schema:infra-lifecycle:2",
   "title": "Infrastructure lifecycle briefing and consent",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "context", "target", "cluster_workers", "scope", "principal", "binding_revision", "manifest", "authority", "allocation_readiness", "preparation", "cluster_enrollment", "unsupported", "setup", "setup_approved_by", "consent", "allocations", "reserved", "diagnostic", "next_action"],
   "properties": {
-    "schema": {"const": "af/infra-lifecycle@1"},
+    "schema": {"const": "af/infra-lifecycle@2"},
     "context": {
       "type": "string",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
@@ -54,7 +54,7 @@
     },
     "setup": {
       "anyOf": [
-        {"$ref": "urn:af:schema:infra-journal:1#/$defs/consent"},
+        {"$ref": "urn:af:schema:infra-journal:2#/$defs/consent"},
         {"type": "null"}
       ]
     },
@@ -69,13 +69,13 @@
     },
     "consent": {
       "anyOf": [
-        {"$ref": "urn:af:schema:infra-journal:1#/$defs/consent"},
+        {"$ref": "urn:af:schema:infra-journal:2#/$defs/consent"},
         {"type": "null"}
       ]
     },
     "allocations": {
       "type": "array",
-      "items": {"$ref": "urn:af:schema:infra-journal:1#/$defs/allocation"}
+      "items": {"$ref": "urn:af:schema:infra-journal:2#/$defs/allocation"}
     },
     "reserved": {"$ref": "urn:af:schema:infra-config:1#/$defs/footprint"},
     "diagnostic": {

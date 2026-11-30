@@ -1,12 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:infra-journal:1",
+  "$id": "urn:af:schema:infra-journal:2",
   "title": "Private management lifecycle journal",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "scope", "binding_revision", "setup", "setup_approved_by", "capacity_revision", "plans", "allocations"],
   "properties": {
-    "schema": {"const": "af/infra-journal@1"},
+    "schema": {"const": "af/infra-journal@2"},
     "scope": {
       "type": "string",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
@@ -54,6 +54,11 @@
     }
   },
   "$defs": {
+    "observed-dimension": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "maximum": 4294967295
+    },
     "vm": {
       "type": "object",
       "additionalProperties": false,
@@ -135,7 +140,7 @@
     "allocation": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["allocation_id", "binding_revision", "lifecycle_owner", "approved_by", "broker_key", "desired", "phase", "vm", "release"],
+      "required": ["allocation_id", "binding_revision", "lifecycle_owner", "approved_by", "broker_key", "desired", "footprint_mismatch", "phase", "vm", "release"],
       "properties": {
         "allocation_id": {
           "type": "string",
@@ -158,6 +163,16 @@
           "pattern": "^[a-f0-9]{64}$"
         },
         "desired": {"$ref": "urn:af:schema:infra-config:1#/$defs/footprint"},
+        "footprint_mismatch": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["vcpus", "ram_gib", "ssd_gib"],
+          "properties": {
+            "vcpus": {"$ref": "#/$defs/observed-dimension"},
+            "ram_gib": {"$ref": "#/$defs/observed-dimension"},
+            "ssd_gib": {"$ref": "#/$defs/observed-dimension"}
+          }
+        },
         "phase": {
           "enum": ["create_pending", "allocated", "release_pending", "released"]
         },

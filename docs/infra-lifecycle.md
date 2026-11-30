@@ -24,10 +24,13 @@ Keep the directory and journal together across restarts. Initialize it once for 
 scope and use the same directory on every authorized key. Initialization refuses an existing
 journal. A missing journal causes the controller to refuse requests. Restore the authoritative
 journal before attempting recovery. Use the release that wrote the journal for in-flight
-operations. The journal holds up to 1,024 consent plans and refuses additional plans at its
-limit. Account for persistent journal storage on the management host.
+operations. The journal has a 1,024-slot consent budget. An allocation preview uses two
+slots and reserves one of them for its eventual release plan. Repeated release previews
+return the same saved consent, including across authorized clients. Account for persistent
+journal storage on the management host.
 
-Install the owner-reviewed policy as a [versioned JSON manifest](../schemas/infra-config-v1.json).
+Install the owner-reviewed policy as a [versioned manifest](../schemas/infra-config-v1.json)
+in JSON or YAML (`.yaml` or `.yml`).
 This example uses an illustrative scope and quota:
 
 ```json
@@ -86,17 +89,18 @@ controller identities in the same local fleet credentials directory. These examp
 
 ```sh
 af infra connect --context lab --from ./lab.afcontext --credential-ref reader
-af infra setup --context lab --credential-ref inspector --provider proxmox --plan
+af infra setup --context lab --credential-ref inspector --file ./lab.infra.yaml --plan
 af infra setup --context lab --credential-ref operator --apply "$setup_plan_id"
 af infra plan --context lab --credential-ref operator \
   --pool general --count 1 --vcpu 2 --ram 4GiB --disk 80GiB
 af infra inspect --context lab --credential-ref inspector "$allocation_plan_id"
 af infra apply --context lab --credential-ref operator "$allocation_plan_id"
-af infra allocations --context lab --json
+af infra status --context lab --credential-ref inspector
+af infra allocations --context lab --credential-ref inspector --json
 ```
 
-Use the exact IDs printed in `consent.id`. To check the reviewed local manifest against management
-policy, supply `--file ./lab.infra.json` on setup preview. The briefing shows the pinned SSH
+Use the exact IDs printed in `consent.id`. The reviewed YAML file has the same fields and
+version as the JSON example above. The briefing shows the pinned SSH
 target, provider binding, quota, grants, advisory placement, current readiness and next action.
 An applied binding pins the owner policy and selected provider route. If the host's policy
 or route changes, restore the approved configuration before applying outstanding plans.
@@ -107,10 +111,18 @@ Allocation and release apply can change VM state. Inspect reads the management j
 `controller-init` creates it on the machine where the command runs.
 
 Every client sees the same management receipts through `af infra inspect --json --context lab
---credential-ref inspector`. If a client exits or a create reply is lost, use a mutation
+--credential-ref inspector`. In `status` and `allocations`, `--credential-ref` adds a live
+read of the journal using that controller identity. The linked JSON output exposes the
+controller's readiness, grants, AF allocation IDs, owners, reservations and recovery action
+under `lifecycle`. The context's inventory reader supplies the separate `inventory` briefing.
+If the controller is unavailable, the command still returns the inventory briefing and gives
+the reason in `lifecycle_unavailable`. If a client exits or a create reply is lost, use a mutation
 identity on either machine to apply the same allocation plan ID. The controller reserves quota
 and saves the key and owner before POST, then checks the returned VM identity with a separate
-GET after the broker acknowledges an allocated VM. A broker reply in `needs-review` keeps the
+GET after the broker acknowledges an allocated VM. Every supplied vCPU, RAM and SSD dimension
+must agree with the approved footprint. A mismatch keeps create pending and reserves at least
+the largest conflicting observation per dimension until a new GET confirms the approved size.
+A broker reply in `needs-review` keeps the
 operation pending and its full quota reserved, even if the reply includes the VM identity and
 reports running power. Apply the same plan ID again after the broker settles the operation.
 Preview a competing plan for the same capacity revision again after the first reservation.
@@ -133,8 +145,10 @@ configure `--disk-probe /path/to/verifier` on every controller key before setup.
 read-only verifier receives VM ID, VM name and node as three arguments and returns a JSON
 object with `vmid`, `name` and positive `retained_disk_gib` only after it has observed the exact
 VM's backing disk. With missing evidence, the release receipt still shows verified shutdown
-and disk retention stays unknown. Repeat the release plan to refresh evidence without sending
-another shutdown.
+and disk retention stays unknown. New allocations are blocked from the time release is applied
+until its retained disk charge is known. The disk reservation is the larger of the requested
+size and the observed charge rounded up to GiB. Replay the release plan to refresh evidence
+after shutdown.
 
 ## Contract checks
 
@@ -142,6 +156,7 @@ The [fleet integration suite](../crates/af/tests/it/fleet.rs) uses distinct SSH 
 client homes, one private management journal and a [local broker fixture](../crates/af/tests/fixtures/fleet/control-api.py).
 It checks exact approval and policy drift, refusal of fixed placement, intent before provider
 effects, a killed client, an uncertain broker replay, capacity contention, identity-checked
-release, lost release reply and independent disk evidence. The
+release even at the consent budget limit, cold text and JSON reads from both inventory and
+lifecycle authorities, footprint mismatches, lost release replies and retained disk quota. The
 [Durability E2E launcher](../scripts/durability-e2e/README.md#lost-infrastructure-create-acknowledgement)
 retains the broker reply, provider effect and CLI receipts. The fixture runs locally.

@@ -117,9 +117,17 @@ fn infra_lifecycle_help_describes_credentials_units_and_consent() {
                 ("--credential-ref", "Local SSH identity reference"),
                 ("--plan", "record a setup plan ID"),
                 ("--apply", "Approve the exact saved setup plan ID"),
-                ("--file", "versioned JSON infra manifest"),
+                ("--file", "JSON or YAML infra manifest"),
                 ("--provider", "provider kind (proxmox)"),
             ][..],
+        ),
+        (
+            "status",
+            &[("--credential-ref", "Include the lifecycle journal")][..],
+        ),
+        (
+            "allocations",
+            &[("--credential-ref", "Include the lifecycle journal")][..],
         ),
         (
             "plan",

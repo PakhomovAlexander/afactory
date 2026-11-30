@@ -14,7 +14,7 @@ use af_contracts::fleet::lifecycle::{
 use clap::Args;
 use serde::Serialize;
 
-use super::{Config, transport::Target, validate_label};
+use super::{Binding, Config, transport::Target, validate_label};
 
 const SSH_COMMAND: &str = "af infra controller-v1";
 const MANIFEST_BYTES: u64 = 128 * 1024;
@@ -50,7 +50,7 @@ pub(super) struct SetupArgs {
     /// Approve the exact saved setup plan ID and activate its management binding
     #[arg(long, conflicts_with_all = ["plan", "file", "provider"])]
     apply: Option<String>,
-    /// Preview a versioned JSON infra manifest that matches the controller's approved policy
+    /// Preview a JSON or YAML infra manifest that matches the controller's approved policy
     #[arg(long)]
     file: Option<PathBuf>,
     /// Preview the controller's configured binding for this provider kind (proxmox)
@@ -109,7 +109,12 @@ fn gib(value: &str) -> Result<u32, String> {
 fn manifest(path: &Path) -> Result<Manifest, String> {
     let bytes = af_store::local_fs::read_bounded(path, MANIFEST_BYTES)
         .map_err(|error| format!("Reading infra manifest: {error}"))?;
-    serde_json::from_slice(&bytes).map_err(|error| format!("Invalid infra manifest: {error}"))
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some("yaml" | "yml") => yaml_serde::from_slice(&bytes)
+            .map_err(|error| format!("Invalid infra manifest: {error}")),
+        _ => serde_json::from_slice(&bytes)
+            .map_err(|error| format!("Invalid infra manifest: {error}")),
+    }
 }
 
 pub(super) fn setup(config: &Config, args: SetupArgs) -> Result<i32, String> {
@@ -174,12 +179,12 @@ pub(super) fn inspect(config: &Config, args: InspectArgs) -> Result<i32, String>
 }
 
 #[derive(Serialize)]
-struct View<'a> {
-    context: &'a str,
-    target: &'a Target,
+pub(super) struct View {
+    context: String,
+    target: Target,
     cluster_workers: Option<u32>,
     #[serde(flatten)]
-    status: Status,
+    pub(super) status: Status,
 }
 
 fn run(config: &Config, args: ClientArgs, command: Operation) -> Result<i32, String> {
@@ -192,36 +197,15 @@ fn run(config: &Config, args: ClientArgs, command: Operation) -> Result<i32, Str
         .as_deref()
         .unwrap_or(&binding.credential_ref);
     validate_label(credential_ref)?;
-    let target = &binding.descriptor.management;
-    let scope = binding.descriptor.scope;
-    let request = Request {
-        schema: REQUEST.into(),
-        scope: scope.clone(),
+    let view = request(
+        config,
+        &args.context,
+        &binding,
+        credential_ref,
         command,
-    };
-    let response: Result<Status, String> = target
-        .request(
-            &config.management_key(credential_ref),
-            SSH_COMMAND,
-            Some(serde_json::to_vec(&request).map_err(|error| error.to_string())?),
-            Instant::now() + super::CONNECT_WALL,
-        )
-        .map_err(|error| format!("Management controller: {}. Inspect or retry the same approved plan if its result is unknown", error.reason()))?;
-    let status = response?;
-    if status.schema != STATUS || status.scope != scope {
-        return Err("Invalid lifecycle response version or scope".into());
-    }
-    let code = i32::from(status.diagnostic.is_some());
-    let view = View {
-        context: &args.context,
-        target,
-        cluster_workers: matches!(
-            binding.descriptor.cluster,
-            af_contracts::fleet::ClusterState::Absent
-        )
-        .then_some(0),
-        status,
-    };
+        Instant::now() + super::CONNECT_WALL,
+    )?;
+    let code = i32::from(view.status.diagnostic.is_some());
     // Print the exact plan and target in both modes so text-mode approvals have the same evidence.
     println!(
         "{}",
@@ -233,4 +217,60 @@ fn run(config: &Config, args: ClientArgs, command: Operation) -> Result<i32, Str
         .map_err(|error| error.to_string())?
     );
     Ok(code)
+}
+
+pub(super) fn read(
+    config: &Config,
+    context: &str,
+    binding: &Binding,
+    credential_ref: &str,
+    deadline: Instant,
+) -> Result<View, String> {
+    request(
+        config,
+        context,
+        binding,
+        credential_ref,
+        Operation::Inspect { plan_id: None },
+        deadline,
+    )
+}
+
+fn request(
+    config: &Config,
+    context: &str,
+    binding: &Binding,
+    credential_ref: &str,
+    command: Operation,
+    deadline: Instant,
+) -> Result<View, String> {
+    let target = &binding.descriptor.management;
+    let scope = &binding.descriptor.scope;
+    let request = Request {
+        schema: REQUEST.into(),
+        scope: scope.clone(),
+        command,
+    };
+    let response: Result<Status, String> = target
+        .request(
+            &config.management_key(credential_ref),
+            SSH_COMMAND,
+            Some(serde_json::to_vec(&request).map_err(|error| error.to_string())?),
+            deadline,
+        )
+        .map_err(|error| format!("Management controller: {}. Inspect or retry the same approved plan if its result is unknown", error.reason()))?;
+    let status = response?;
+    if status.schema != STATUS || status.scope != *scope {
+        return Err("Invalid lifecycle response version or scope".into());
+    }
+    Ok(View {
+        context: context.into(),
+        target: target.clone(),
+        cluster_workers: matches!(
+            binding.descriptor.cluster,
+            af_contracts::fleet::ClusterState::Absent
+        )
+        .then_some(0),
+        status,
+    })
 }

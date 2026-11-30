@@ -1,4 +1,7 @@
 - Add opt-in Proxmox setup, allocation and release through a pinned management controller.
+- Reserve release consent capacity for each allocation, verify observed footprints and hold
+  disk admission until retained charges are known. Accept YAML setup manifests and expose
+  lifecycle recovery in linked status and allocation views.
   Recover interrupted operations from a second client and inspect shutdown and retained disk
   evidence independently of cluster enrollment. Keep quota reserved when the broker reports
   `needs-review`, even if it reports that the VM is running.

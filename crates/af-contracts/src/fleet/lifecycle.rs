@@ -8,8 +8,8 @@ use super::{NextAction, Readiness};
 
 pub const CONFIG: &str = "af/infra-config@1";
 pub const REQUEST: &str = "af/infra-request@1";
-pub const JOURNAL: &str = "af/infra-journal@1";
-pub const STATUS: &str = "af/infra-lifecycle@1";
+pub const JOURNAL: &str = "af/infra-journal@2";
+pub const STATUS: &str = "af/infra-lifecycle@2";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,6 +125,17 @@ pub struct Vm {
     pub node: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedFootprint {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub vcpus: Option<u32>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub ram_gib: Option<u32>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub ssd_gib: Option<u32>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AllocationRecord {
@@ -134,6 +145,8 @@ pub struct AllocationRecord {
     pub approved_by: String,
     pub broker_key: String,
     pub desired: Footprint,
+    /// Per-dimension broker observations that disagree with the approved footprint.
+    pub footprint_mismatch: ObservedFootprint,
     pub phase: Phase,
     #[serde(deserialize_with = "Option::deserialize")]
     pub vm: Option<Vm>,
