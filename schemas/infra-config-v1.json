@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:infra-config:1",
+  "title": "Versioned management binding",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "providers", "pools"],
+  "properties": {
+    "schema": {"const": "af/infra-config@1"},
+    "providers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "kind", "connectionRef", "credentialRef", "scope"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+          },
+          "kind": {"const": "proxmox"},
+          "connectionRef": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+          },
+          "credentialRef": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+          },
+          "scope": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["providerPool", "exclusive"],
+            "properties": {
+              "providerPool": {"const": "dynamic"},
+              "exclusive": {"const": true},
+              "nodes": {"type": "null"}
+            }
+          }
+        }
+      },
+      "minItems": 1,
+      "maxItems": 1
+    },
+    "pools": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "provider", "limits"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+          },
+          "provider": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+          },
+          "limits": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["instances", "vcpu", "ramGiB", "diskGiB"],
+            "properties": {
+              "instances": {"type": "integer", "minimum": 1, "maximum": 1000000},
+              "vcpu": {"type": "integer", "minimum": 1, "maximum": 1000000},
+              "ramGiB": {"type": "integer", "minimum": 1, "maximum": 1000000},
+              "diskGiB": {"type": "integer", "minimum": 1, "maximum": 1000000}
+            }
+          }
+        }
+      },
+      "minItems": 1,
+      "maxItems": 1
+    }
+  },
+  "$defs": {
+    "footprint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["instances", "vcpu", "ramGiB", "diskGiB"],
+      "properties": {
+        "instances": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "vcpu": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "ramGiB": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "diskGiB": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+      }
+    }
+  }
+}

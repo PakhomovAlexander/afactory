@@ -3481,3 +3481,492 @@ if [ -e {} ]; then exec /bin/cat {}; fi
         "control-api http://localhost/pools" | "control-api http://localhost/dynamic/allocations"
     )));
 }
+
+#[test]
+fn lifecycle_recovers_cross_client_with_cas_and_verified_retained_disk() {
+    let server = Machine::new();
+    let first = Machine::new();
+    let second = Machine::new();
+    let host_key = key(&server, "host-key");
+    let reader_key = key(&server, "reader");
+    let first_key = key(&server, "first");
+    let second_key = key(&server, "second");
+
+    let journal = server.path("journal");
+    fs::create_dir(&journal).unwrap();
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o700)).unwrap();
+    success(
+        server
+            .af(&[
+                "infra",
+                "controller-init",
+                "--state",
+                path(&journal),
+                "--scope",
+                "fleet-fixture",
+            ])
+            .output()
+            .unwrap(),
+    );
+    require_failure(
+        server
+            .af(&[
+                "infra",
+                "controller-init",
+                "--state",
+                path(&journal),
+                "--scope",
+                "fleet-fixture",
+            ])
+            .output()
+            .unwrap(),
+        "Initializing infra journal",
+    );
+
+    let manifest = json!({
+        "schema": "af/infra-config@1",
+        "providers": [{
+            "name": "pve-fixture", "kind": "proxmox", "connectionRef": "management",
+            "credentialRef": "broker-operator", "scope": {"providerPool": "dynamic", "exclusive": true}
+        }],
+        "pools": [{"name": "general", "provider": "pve-fixture",
+                   "limits": {"instances": 1, "vcpu": 1, "ramGiB": 2, "diskGiB": 8}}]
+    });
+    schemas::valid(&schemas::validator("infra-config-v1.json"), &manifest);
+    server.write("infra.json", &manifest);
+    let fixture = server.path("control-api.py");
+    fs::write(&fixture, include_str!("../fixtures/fleet/control-api.py")).unwrap();
+    let broker = server.path("control-api");
+    executable(
+        &broker,
+        &format!(
+            "#!/bin/sh\nexec /usr/bin/python3 {} {} \"$@\"\n",
+            quoted(&fixture),
+            quoted(server.root.path())
+        ),
+    );
+
+    let disk_probe = server.path("disk-probe");
+    executable(
+        &disk_probe,
+        &format!(
+            "#!/bin/sh\nexec /usr/bin/python3 {} {} --disk-proof \"$@\"\n",
+            quoted(&fixture),
+            quoted(server.root.path())
+        ),
+    );
+    let reader = server.path("controller-reader");
+    let forced = format!(
+        "exec {} infra controller-v1 --state {} --scope fleet-fixture --policy {} --connection-ref management --provider-credential-ref broker-operator --control-api {} --disk-probe {}",
+        quoted(common::af_binary()),
+        quoted(&journal),
+        quoted(&server.path("infra.json")),
+        quoted(&broker),
+        quoted(&disk_probe),
+    );
+    executable(
+        &reader,
+        &format!(
+            r#"#!/bin/sh
+case "$SSH_ORIGINAL_COMMAND" in
+  'control-api http://localhost/pools')
+    echo '{{"static":[],"dynamic":[],"release":"explicit","available":[]}}' ;;
+  'control-api http://localhost/dynamic/allocations') echo '[]' ;;
+  *) {forced} --principal reader --grant inventory ;;
+esac
+"#
+        ),
+    );
+    let first_command = format!("{forced} --principal first --grant mutation");
+    let second_command = format!("{forced} --principal second --grant mutation");
+    let endpoint = endpoint(
+        &server,
+        Path::new("/usr/sbin/sshd"),
+        "broker",
+        &[
+            (&reader_key, &quoted(&reader)),
+            (&first_key, &first_command),
+            (&second_key, &second_command),
+        ],
+    );
+    ssh_fixture(&server);
+    let user = success(Command::new("id").arg("-un").output().unwrap());
+    for (client, keyname) in [(&first, "first"), (&second, "second")] {
+        symlink(server.path("bin/ssh"), client.path("bin/ssh")).unwrap();
+        let credentials = client.path("config/af/fleet/credentials");
+        fs::create_dir_all(&credentials).unwrap();
+        symlink(server.path("reader"), credentials.join("reader")).unwrap();
+        symlink(server.path(keyname), credentials.join("operator")).unwrap();
+        client.write(
+            "context.json",
+            &json!({
+                "schema": "af/fleet-context@1", "scope": "fleet-fixture", "cluster": "absent",
+                "management": {"host": endpoint.address.0, "port": endpoint.address.1,
+                               "user": user.trim(), "host_key": host_key}
+            }),
+        );
+        success(
+            client
+                .af(&[
+                    "infra",
+                    "connect",
+                    "--context",
+                    "lab",
+                    "--from",
+                    "context.json",
+                    "--credential-ref",
+                    "reader",
+                ])
+                .output()
+                .unwrap(),
+        );
+    }
+    let command = |client: &Machine, verb: &str, credential: &str, args: &[&str]| {
+        let mut command = client.af(&[
+            "infra",
+            verb,
+            "--context",
+            "lab",
+            "--credential-ref",
+            credential,
+            "--json",
+        ]);
+        command.args(args);
+        command
+    };
+    let validator = schemas::validator("infra-lifecycle-v1.json");
+    let status_view = |view: Value| {
+        schemas::valid(&validator, &view);
+        let mut status = view.clone();
+        let fields = status.as_object_mut().unwrap();
+        for key in ["context", "target", "cluster_workers"] {
+            fields.remove(key);
+        }
+        assert!(serde_json::from_value::<af_contracts::fleet::lifecycle::Status>(status).is_ok());
+        view
+    };
+    let reply = |output: Output| status_view(as_json(output));
+
+    let configured = reply(command(&first, "inspect", "reader", &[]).output().unwrap());
+    assert_eq!(configured["target"]["host_key"], host_key);
+    assert_eq!(configured["cluster_workers"], 0);
+    assert_eq!(
+        configured["authority"],
+        json!({
+            "inventory": true, "mutation": false, "preparation": false, "cluster_enrollment": false
+        })
+    );
+    assert_eq!(configured["allocation_readiness"], "unconfigured");
+    assert_eq!(configured["next_action"]["action"], "ask_owner");
+
+    let mut restricted = manifest.clone();
+    restricted["providers"][0]["scope"]["nodes"] = json!(["a"]);
+    server.write("infra.json", &restricted);
+    require_failure(
+        command(&first, "setup", "operator", &["--plan"])
+            .output()
+            .unwrap(),
+        "cannot atomically enforce",
+    );
+    assert!(!server.path("wire.log").exists());
+    let mut overlapping = manifest.clone();
+    overlapping["providers"][0]["scope"]["exclusive"] = json!(false);
+    server.write("infra.json", &overlapping);
+    require_failure(
+        command(&first, "setup", "operator", &["--plan"])
+            .output()
+            .unwrap(),
+        "exclusive AF lifecycle ownership",
+    );
+    assert!(!server.path("wire.log").exists());
+    server.write("infra.json", &manifest);
+    first.write("proposal.json", &manifest);
+    let setup = reply(
+        command(
+            &first,
+            "setup",
+            "reader",
+            &["--file", "proposal.json", "--plan"],
+        )
+        .output()
+        .unwrap(),
+    );
+    let setup_id = setup["consent"]["id"].as_str().unwrap();
+    assert_eq!(
+        setup["consent"]["effect"]["manifest"]["providers"][0]["name"],
+        "pve-fixture"
+    );
+    require_failure(
+        command(&first, "setup", "reader", &["--apply", setup_id])
+            .output()
+            .unwrap(),
+        "mutation grant required",
+    );
+    let mut changed = manifest.clone();
+    changed["pools"][0]["limits"]["diskGiB"] = json!(10);
+    server.write("infra.json", &changed);
+    require_failure(
+        command(&second, "setup", "operator", &["--apply", setup_id])
+            .output()
+            .unwrap(),
+        "exact binding revision",
+    );
+    server.write("infra.json", &manifest);
+    let applied = reply(
+        command(&second, "setup", "operator", &["--apply", setup_id])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(applied["setup_approved_by"], "second");
+    assert_eq!(applied["allocation_readiness"], "ready");
+
+    let args = [
+        "--pool", "general", "--count", "1", "--vcpu", "1", "--ram", "2GiB", "--disk", "8GiB",
+    ];
+    let first_plan = reply(command(&first, "plan", "operator", &args).output().unwrap());
+    let second_plan = reply(
+        command(&second, "plan", "operator", &args)
+            .output()
+            .unwrap(),
+    );
+    let id = first_plan["consent"]["id"].as_str().unwrap();
+    let competing = second_plan["consent"]["id"].as_str().unwrap();
+    assert_ne!(id, competing);
+    assert_eq!(first_plan["consent"]["effect"]["advisory_node"], "a");
+    assert_eq!(
+        first_plan["consent"]["effect"]["capacity_revision"],
+        second_plan["consent"]["effect"]["capacity_revision"]
+    );
+    let inspection = reply(
+        command(&second, "inspect", "reader", &[id])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(inspection["consent"], first_plan["consent"]);
+    let hold = server.path("hold-create");
+    fs::write(&hold, "").unwrap();
+    let mut client = command(&first, "apply", "operator", &[id]).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !server.path("create-committed").exists() {
+        assert!(
+            client.try_wait().unwrap().is_none(),
+            "client exited before broker create"
+        );
+        assert!(Instant::now() < deadline, "broker never received create");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    require_failure(
+        command(&second, "apply", "operator", &[competing])
+            .output()
+            .unwrap(),
+        "journal is busy",
+    );
+    client.kill().unwrap();
+    assert!(!client.wait().unwrap().success());
+    fs::remove_file(hold).unwrap();
+
+    let inspect = || {
+        command(&second, "inspect", "operator", &[])
+            .output()
+            .unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pending = loop {
+        let output = inspect();
+        if output.status.success() {
+            break reply(output);
+        }
+        require_failure(output, "journal is busy");
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(pending["allocations"][0]["phase"], "create_pending");
+    assert_eq!(pending["reserved"]["instances"], 1);
+    assert_eq!(pending["consent"]["id"], id);
+    assert!(
+        pending["next_action"]["success_condition"]
+            .as_str()
+            .unwrap()
+            .contains(id)
+    );
+    require_failure(
+        command(&second, "apply", "operator", &[competing])
+            .output()
+            .unwrap(),
+        "Capacity revision changed",
+    );
+
+    let journal_path = journal.join("journal.json");
+    let pending_journal = fs::read(&journal_path).unwrap();
+    let wire = || fs::read_to_string(server.path("wire.log")).unwrap();
+    let before_replay = wire();
+    fs::write(server.path("uncertain"), "").unwrap();
+    let uncertain_output = command(&second, "apply", "operator", &[id])
+        .output()
+        .unwrap();
+    assert_eq!(
+        uncertain_output.status.code(),
+        Some(1),
+        "{uncertain_output:?}"
+    );
+    let uncertain = status_view(serde_json::from_slice(&uncertain_output.stdout).unwrap());
+    assert_eq!(
+        uncertain["diagnostic"],
+        "Broker reports needs-review. The reservation remains held"
+    );
+    assert_eq!(uncertain["principal"], "second");
+    assert_eq!(uncertain["consent"], first_plan["consent"]);
+    assert_eq!(uncertain["allocations"][0]["phase"], "create_pending");
+    assert!(uncertain["allocations"][0]["vm"].is_null());
+    assert_eq!(
+        uncertain["reserved"],
+        first_plan["consent"]["effect"]["footprint"]
+    );
+    assert_eq!(uncertain["allocation_readiness"], "partial");
+    assert_eq!(uncertain["next_action"], pending["next_action"]);
+    assert_eq!(uncertain["cluster_workers"], 0);
+    assert_eq!(uncertain["authority"]["cluster_enrollment"], false);
+    assert_eq!(fs::read(&journal_path).unwrap(), pending_journal);
+    let uncertain_reply: Value =
+        serde_json::from_slice(&fs::read(server.path("uncertain-reply.json")).unwrap()).unwrap();
+    assert_eq!(
+        uncertain_reply,
+        json!({
+            "status": 200,
+            "body": {
+                "vmid": 600, "name": "task-600", "node": "d", "power": "running",
+                "state": "needs-review", "task": first_plan["consent"]["effect"]["broker_key"],
+            }
+        })
+    );
+    let after_replay = wire();
+    let replay = after_replay.strip_prefix(&before_replay).unwrap();
+    assert_eq!(replay.lines().count(), 1);
+    assert!(replay.starts_with("/dynamic/allocations --header Idempotency-Key:"));
+    let still_pending = reply(
+        command(&second, "inspect", "reader", &[id])
+            .output()
+            .unwrap(),
+    );
+    for field in [
+        "target",
+        "consent",
+        "allocations",
+        "reserved",
+        "allocation_readiness",
+        "cluster_workers",
+    ] {
+        assert_eq!(still_pending[field], uncertain[field], "{field}");
+    }
+    assert_eq!(still_pending["next_action"]["action"], "ask_owner");
+    assert_eq!(still_pending["authority"]["mutation"], false);
+    assert_eq!(still_pending["authority"]["preparation"], false);
+    assert_eq!(still_pending["authority"]["cluster_enrollment"], false);
+    assert_eq!(wire(), after_replay);
+    assert_eq!(fs::read(&journal_path).unwrap(), pending_journal);
+
+    fs::remove_file(server.path("uncertain")).unwrap();
+    let recovered = reply(
+        command(&second, "apply", "operator", &[id])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(recovered["allocations"][0]["vm"]["vmid"], 600);
+    assert_eq!(recovered["allocations"][0]["vm"]["node"], "d");
+    assert_eq!(recovered["allocations"][0]["approved_by"], "first");
+
+    let release = reply(
+        command(&second, "release", "operator", &[id, "--plan"])
+            .output()
+            .unwrap(),
+    );
+    let release_id = release["consent"]["id"].as_str().unwrap();
+    require_failure(
+        command(&second, "apply", "reader", &[release_id])
+            .output()
+            .unwrap(),
+        "mutation grant required",
+    );
+    let retry_release = || {
+        command(&second, "apply", "operator", &[release_id])
+            .output()
+            .unwrap()
+    };
+    fs::write(server.path("foreign-identity"), "").unwrap();
+    assert!(!retry_release().status.success());
+    assert!(!wire().contains("/release"));
+    fs::remove_file(server.path("foreign-identity")).unwrap();
+    assert!(!retry_release().status.success());
+    let unknown = retry_release();
+    assert!(!unknown.status.success());
+    let unknown: Value = serde_json::from_slice(&unknown.stdout).unwrap();
+    assert_eq!(
+        unknown["allocations"][0]["release"]["shutdown_verified"],
+        true
+    );
+    assert!(unknown["allocations"][0]["release"]["retained_disk_gib"].is_null());
+    assert_eq!(
+        unknown["reserved"],
+        json!({"instances":0,"vcpu":0,"ramGiB":0,"diskGiB":8})
+    );
+    fs::write(server.path("disk-observable"), "").unwrap();
+    let done = reply(retry_release());
+    assert_eq!(done["allocations"][0]["phase"], "released");
+    assert_eq!(
+        done["allocations"][0]["release"]["retained_disk_gib"].as_f64(),
+        Some(8.0)
+    );
+    assert_eq!(done["allocation_readiness"], "partial");
+    assert_eq!(done["cluster_workers"], 0);
+    assert_eq!(done["preparation"], "unsupported");
+    assert_eq!(done["authority"]["cluster_enrollment"], false);
+    reply(retry_release());
+    reply(
+        command(&first, "apply", "operator", &[id])
+            .output()
+            .unwrap(),
+    );
+    require_failure(
+        command(&second, "plan", "operator", &args)
+            .output()
+            .unwrap(),
+        "retained disks",
+    );
+    let wire = wire();
+    assert_eq!(
+        wire.matches("/dynamic/allocations --header Idempotency-Key:")
+            .count(),
+        3
+    );
+    assert_eq!(wire.matches("/dynamic/allocations/600/release").count(), 1);
+    let effects = fs::read_to_string(server.path("create-effects.log")).unwrap();
+    let mut effects = effects.lines();
+    let effect: Value = serde_json::from_str(effects.next().unwrap()).unwrap();
+    assert!(effects.next().is_none());
+    assert_eq!(effect["vmid"], recovered["allocations"][0]["vm"]["vmid"]);
+    assert_eq!(
+        effect["task"],
+        first_plan["consent"]["effect"]["broker_key"]
+    );
+    let journal: Value = serde_json::from_slice(&fs::read(journal_path).unwrap()).unwrap();
+    schemas::valid(&schemas::validator("infra-journal-v1.json"), &journal);
+    let mut invalid = journal;
+    invalid["allocations"][id]["obsolete"] = json!(true);
+    assert!(!schemas::validator("infra-journal-v1.json").is_valid(&invalid));
+    assert!(serde_json::from_value::<af_contracts::fleet::lifecycle::Journal>(invalid).is_err());
+
+    // The manual Durability E2E launcher retains these CLI receipts and the provider effect.
+    println!(
+        "infra-recovery-evidence {}",
+        json!({
+            "case": "infra-lost-create-acknowledgement",
+            "pending": pending,
+            "uncertain": uncertain,
+            "recovered": recovered,
+            "released": done,
+            "uncertain_replay": replay.trim_end(),
+            "uncertain_provider_reply": uncertain_reply,
+            "provider_create_effects": [effect],
+        })
+    );
+}

@@ -90,6 +90,34 @@ read access cannot be established. Project observations are never cached by the 
 origin that returns a timestamp more than five minutes old under live read authority is marked
 stale and its Decisions are withheld. Discovery readiness does not indicate execution readiness.
 
+## Proxmox lifecycle
+
+With a connected context and an owner-configured management controller, preview the binding
+and inspect the saved consent before approving it. The controller resolves the provider
+credential itself. To select a different local SSH identity for the controller, use
+`--credential-ref` with a reference from the fleet credentials directory. The controller
+grant determines whether that identity may read inventory or apply changes.
+
+```sh
+af infra setup --context lab --provider proxmox --plan
+af infra inspect --context lab "$setup_plan_id" --json
+af infra setup --context lab --apply "$setup_plan_id"
+af infra plan --context lab --pool general --count 1 --vcpu 2 --ram 4GiB --disk 80GiB
+af infra apply --context lab "$allocation_plan_id"
+af infra inspect --context lab --json
+af infra release --context lab "$allocation_id" --plan
+af infra apply --context lab "$release_plan_id"
+```
+
+Use the exact plan IDs from the corresponding previews and the AF-owned allocation ID from
+inspection. The pool name must match the active binding. Setup also accepts `--file` with a
+versioned JSON manifest matching the controller's approved policy. Allocation and release
+previews record consent in the management journal. Applying a release stops the VM and
+retains its disk. If an apply reply is lost, inspect the plan and retry with the same ID.
+The lifecycle response reports the pinned target, readiness and next action even with zero
+enrolled workers. Guest preparation, cluster enrollment, fixed placement and providers other
+than Proxmox are outside this controller's capabilities.
+
 ## Reading the briefing
 
 Text and JSON render the same [briefing](../schemas/fleet-briefing-v3.json), including the next
@@ -189,3 +217,6 @@ reads can proceed concurrently and create audit sessions for their forced comman
 a shell where the daemon can initialize its own sandbox.
 The Linux fixture uses stdio so it can authenticate in gates that
 forbid TCP listeners. Both use isolated per-test configuration and require no running SSH service.
+
+For an owner-authorized Proxmox VM lifecycle with a management-side operation journal, see
+[Proxmox allocation lifecycle](infra-lifecycle.md).

@@ -235,3 +235,5 @@ pub struct BriefingV3 {
     pub origins: Vec<Reading<ProjectOrigin>>,
     pub next_action: NextAction,
 }
+
+pub mod lifecycle;

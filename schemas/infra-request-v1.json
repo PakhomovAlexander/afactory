@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:infra-request:1",
+  "title": "Forced SSH lifecycle request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "scope", "command"],
+  "properties": {
+    "schema": {"const": "af/infra-request@1"},
+    "scope": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "command": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "plan_id"],
+          "properties": {
+            "kind": {"const": "inspect"},
+            "plan_id": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^sha256:[a-f0-9]{64}$"
+                },
+                {"type": "null"}
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "manifest", "provider"],
+          "properties": {
+            "kind": {"const": "setup"},
+            "manifest": {
+              "anyOf": [
+                {"$ref": "urn:af:schema:infra-config:1"},
+                {"type": "null"}
+              ]
+            },
+            "provider": {
+              "anyOf": [
+                {"const": "proxmox"},
+                {"type": "null"}
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "pool", "footprint"],
+          "properties": {
+            "kind": {"const": "plan"},
+            "pool": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+            },
+            "footprint": {"$ref": "urn:af:schema:infra-config:1#/$defs/footprint"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "allocation_id"],
+          "properties": {
+            "kind": {"const": "release"},
+            "allocation_id": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "plan_id", "setup_only"],
+          "properties": {
+            "kind": {"const": "apply"},
+            "plan_id": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            "setup_only": {"type": "boolean"}
+          }
+        }
+      ]
+    }
+  }
+}

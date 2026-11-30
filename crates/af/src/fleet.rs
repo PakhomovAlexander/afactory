@@ -1,8 +1,9 @@
-//! Machine-local clients for read-only infrastructure and Project discovery.
+//! Fleet clients for infrastructure management and Project discovery.
 
 pub(crate) mod cache;
 mod context;
 mod inventory;
+mod lifecycle;
 pub(crate) mod origin;
 mod transport;
 
@@ -84,6 +85,20 @@ enum InfraCommand {
     Status(ReadArgs),
     /// Read provider allocation placement and power
     Allocations(ReadArgs),
+    /// Discover or approve the controller's exact management scope
+    Setup(lifecycle::SetupArgs),
+    /// Preview a one-VM allocation
+    Plan(lifecycle::PlanArgs),
+    /// Apply an exact allocation or release plan
+    Apply(lifecycle::ApplyArgs),
+    /// Preview shutdown of an AF-owned allocation
+    Release(lifecycle::ReleaseArgs),
+    /// Read lifecycle authority, readiness and operation receipts from the controller
+    Inspect(lifecycle::InspectArgs),
+    /// Initialize an empty management-side journal
+    ControllerInit(lifecycle::InitArgs),
+    #[command(name = "controller-v1", hide = true)]
+    Controller(lifecycle::ServerArgs),
 }
 
 #[derive(Debug, Args)]
@@ -119,8 +134,13 @@ enum ClusterCommand {
 }
 
 pub(crate) fn infra(args: InfraArgs) -> Result<i32, String> {
+    let command = match args.command {
+        Some(InfraCommand::Controller(args)) => return lifecycle::serve(args),
+        Some(InfraCommand::ControllerInit(args)) => return lifecycle::init(args),
+        command => command,
+    };
     let config = Config::open()?;
-    let (view, read) = match args.command {
+    let (view, read) = match command {
         Some(InfraCommand::Connect {
             context,
             from,
@@ -128,6 +148,12 @@ pub(crate) fn infra(args: InfraArgs) -> Result<i32, String> {
         }) => {
             return connect(config, context, from, credential_ref);
         }
+        Some(InfraCommand::Setup(args)) => return lifecycle::setup(&config, args),
+        Some(InfraCommand::Plan(args)) => return lifecycle::plan(&config, args),
+        Some(InfraCommand::Apply(args)) => return lifecycle::apply(&config, args),
+        Some(InfraCommand::Release(args)) => return lifecycle::release(&config, args),
+        Some(InfraCommand::Inspect(args)) => return lifecycle::inspect(&config, args),
+        Some(InfraCommand::Controller(_) | InfraCommand::ControllerInit(_)) => unreachable!(),
         Some(InfraCommand::Status(read)) => (View::Status, read),
         Some(InfraCommand::Allocations(read)) => (View::Allocations, read),
         None => (View::Infra, args.read),
