@@ -2354,6 +2354,8 @@ fn workspace_schemas() -> std::path::PathBuf {
 /// `af/help-topic@1`, `help_json_prints_a_page_the_text_form_prints`).
 #[test]
 fn help_json_prints_the_generated_command_catalog() {
+    use serde_json::json;
+
     let catalog = crate::schemas::validator("command-catalog-v1.json");
     let whole = af(&["help", "--json"]);
     assert!(whole.status.success(), "{}", err(&whole));
@@ -2382,6 +2384,65 @@ fn help_json_prints_the_generated_command_catalog() {
     ] {
         assert!(!named(name)["effects"].is_null(), "{name}");
     }
+    for (verb, writes, approval) in [
+        (
+            "setup",
+            json!([
+                {"state": "remote", "when": "--plan records setup consent in the management journal"},
+                {"state": "remote", "when": "--apply records the approved management binding"}
+            ]),
+            Some("exact setup plan ID with --apply"),
+        ),
+        (
+            "plan",
+            json!([{"state": "remote", "when": "records allocation consent in the management journal"}]),
+            None,
+        ),
+        (
+            "apply",
+            json!([
+                {"state": "remote", "when": "records allocation or release in the management journal"},
+                {"state": "remote", "when": "an approved allocation plan can create a VM"},
+                {"state": "remote", "when": "an approved release plan can stop the owned VM and retain its disk"}
+            ]),
+            Some("exact allocation or release plan ID"),
+        ),
+        (
+            "release",
+            json!([{"state": "remote", "when": "--plan records release consent in the management journal"}]),
+            None,
+        ),
+        ("inspect", json!([]), None),
+        (
+            "controller-init",
+            json!([{"state": "machine", "when": null}]),
+            None,
+        ),
+    ] {
+        let command = named(&format!("af infra {verb}"));
+        assert_eq!(
+            command["effects"],
+            json!({
+                "tokens": "free",
+                "charges_when": null,
+                "writes": writes,
+                "human": approval.map(|when| json!({"need": "approval", "when": when}))
+                    .into_iter().collect::<Vec<_>>(),
+            }),
+            "{verb}"
+        );
+    }
+    assert!(
+        !commands
+            .iter()
+            .any(|entry| entry["command"] == "af infra controller-v1")
+    );
+    assert!(
+        !named("af infra")["subcommands"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("controller-v1"))
+    );
     assert!(named("af task")["effects"].is_null());
     assert_eq!(named("af task")["runnable"], false);
     let backlog = named("af ant backlog");

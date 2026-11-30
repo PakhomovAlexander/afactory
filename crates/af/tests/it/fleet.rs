@@ -172,6 +172,16 @@ fn pin_planned_database(database: &Path) -> rusqlite::Connection {
 fn fresh_install_and_offline_standalone() {
     let machine = Machine::new();
     let validator = schemas::validator("fleet-briefing-v3.json");
+    let linked = machine.json(&["infra", "status", "--credential-ref", "inspector", "--json"]);
+    schemas::valid(&schemas::validator("infra-observation-v1.json"), &linked);
+    assert!(linked["lifecycle"].is_null());
+    assert!(
+        linked["lifecycle_unavailable"]
+            .as_str()
+            .unwrap()
+            .contains("connected context")
+    );
+    assert_eq!(linked["inventory"]["discovery"], "unconfigured");
     let infra = machine.json(&["infra", "--json"]);
     schemas::valid(&validator, &infra);
     assert!(serde_json::from_value::<af_contracts::fleet::BriefingV3>(infra.clone()).is_ok());
@@ -3224,6 +3234,12 @@ if [ -e {} ]; then exec /bin/cat {}; fi
     let status = machine.json(&["infra", "status", "--context", "lab", "--json"]);
     schemas::valid(&validator, &status);
     assert_eq!(status["next_action"]["action"], "run");
+    assert!(
+        status["next_action"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("af infra inspect --context lab --credential-ref <ref>")
+    );
     let inventory = &status["inventory"]["data"];
     assert_eq!(inventory["hosts"].as_array().unwrap().len(), 1);
     let host = &inventory["hosts"][0];
@@ -3478,6 +3494,946 @@ if [ -e {} ]; then exec /bin/cat {}; fi
     );
     assert!(requests.lines().all(|line| matches!(
         line,
-        "control-api http://localhost/pools" | "control-api http://localhost/dynamic/allocations"
+        "control-api http://localhost/pools"
+            | "control-api http://localhost/dynamic/allocations"
+            | "af infra controller-v1"
     )));
+}
+
+#[test]
+fn lifecycle_recovers_cross_client_with_cas_and_verified_retained_disk() {
+    lifecycle_recovery(false);
+}
+
+#[test]
+fn lifecycle_holds_create_evidence_across_controller_restart_and_releases_oversized_vm() {
+    lifecycle_recovery(true);
+}
+
+fn lifecycle_recovery(release_oversized: bool) {
+    let server = Machine::new();
+    let first = Machine::new();
+    let second = Machine::new();
+    let observer = Machine::new();
+    let host_key = key(&server, "host-key");
+    let reader_key = key(&server, "reader");
+    let first_key = key(&server, "first");
+    let second_key = key(&server, "second");
+
+    let journal = server.path("journal");
+    fs::create_dir(&journal).unwrap();
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o700)).unwrap();
+    success(
+        server
+            .af(&[
+                "infra",
+                "controller-init",
+                "--state",
+                path(&journal),
+                "--scope",
+                "fleet-fixture",
+            ])
+            .output()
+            .unwrap(),
+    );
+    require_failure(
+        server
+            .af(&[
+                "infra",
+                "controller-init",
+                "--state",
+                path(&journal),
+                "--scope",
+                "fleet-fixture",
+            ])
+            .output()
+            .unwrap(),
+        "Initializing infra journal",
+    );
+
+    let manifest = json!({
+        "schema": "af/infra-config@1",
+        "providers": [{
+            "name": "pve-fixture", "kind": "proxmox", "connectionRef": "management",
+            "credentialRef": "broker-operator", "scope": {"providerPool": "dynamic", "exclusive": true}
+        }],
+        "pools": [{"name": "general", "provider": "pve-fixture",
+                   "limits": {"instances": 1, "vcpu": 1, "ramGiB": 2, "diskGiB": 20}}]
+    });
+    schemas::valid(&schemas::validator("infra-config-v1.json"), &manifest);
+    server.write("infra.json", &manifest);
+    let fixture = server.path("control-api.py");
+    fs::write(&fixture, include_str!("../fixtures/fleet/control-api.py")).unwrap();
+    let broker = server.path("control-api");
+    executable(
+        &broker,
+        &format!(
+            "#!/bin/sh\nexec /usr/bin/python3 {} {} \"$@\"\n",
+            quoted(&fixture),
+            quoted(server.root.path())
+        ),
+    );
+
+    let disk_probe = server.path("disk-probe");
+    executable(
+        &disk_probe,
+        &format!(
+            "#!/bin/sh\nexec /usr/bin/python3 {} {} --disk-proof \"$@\"\n",
+            quoted(&fixture),
+            quoted(server.root.path())
+        ),
+    );
+    let reader = server.path("controller-reader");
+    server.write("inventory.json", &json!([
+        {"vmid": 700, "name": "unmanaged", "node": "b", "power": "running", "state": "allocated"}
+    ]));
+    let forced = format!(
+        "exec {} infra controller-v1 --state {} --scope fleet-fixture --policy {} --connection-ref management --provider-credential-ref broker-operator --control-api {} --disk-probe {}",
+        quoted(common::af_binary()),
+        quoted(&journal),
+        quoted(&server.path("infra.json")),
+        quoted(&broker),
+        quoted(&disk_probe),
+    );
+    executable(
+        &reader,
+        &format!(
+            r#"#!/bin/sh
+case "$SSH_ORIGINAL_COMMAND" in
+  'control-api http://localhost/pools')
+    echo '{{"static":[],"dynamic":[],"release":"explicit","available":[{{"node":"b","cpu_ids":[0],"ram_gib":2,"ssd_gib":20}}]}}' ;;
+  'control-api http://localhost/dynamic/allocations') cat {} ;;
+  *) {forced} --principal reader --grant inventory ;;
+esac
+"#,
+            quoted(&server.path("inventory.json")),
+        ),
+    );
+    let first_command = format!("{forced} --principal first --grant mutation");
+    let second_command = format!("{forced} --principal second --grant mutation");
+    let endpoint = endpoint(
+        &server,
+        Path::new("/usr/sbin/sshd"),
+        "broker",
+        &[
+            (&reader_key, &quoted(&reader)),
+            (&first_key, &first_command),
+            (&second_key, &second_command),
+        ],
+    );
+    ssh_fixture(&server);
+    let user = success(Command::new("id").arg("-un").output().unwrap());
+    for (client, keyname) in [
+        (&first, Some("first")),
+        (&second, Some("second")),
+        (&observer, None),
+    ] {
+        symlink(server.path("bin/ssh"), client.path("bin/ssh")).unwrap();
+        let credentials = client.path("config/af/fleet/credentials");
+        fs::create_dir_all(&credentials).unwrap();
+        symlink(server.path("reader"), credentials.join("reader")).unwrap();
+        if let Some(keyname) = keyname {
+            symlink(server.path(keyname), credentials.join("operator")).unwrap();
+        }
+        client.write(
+            "context.json",
+            &json!({
+                "schema": "af/fleet-context@1", "scope": "fleet-fixture", "cluster": "absent",
+                "management": {"host": endpoint.address.0, "port": endpoint.address.1,
+                               "user": user.trim(), "host_key": host_key}
+            }),
+        );
+        success(
+            client
+                .af(&[
+                    "infra",
+                    "connect",
+                    "--context",
+                    "lab",
+                    "--from",
+                    "context.json",
+                    "--credential-ref",
+                    "reader",
+                ])
+                .output()
+                .unwrap(),
+        );
+    }
+    let command = |client: &Machine, verb: &str, credential: &str, args: &[&str]| {
+        let mut command = client.af(&[
+            "infra",
+            verb,
+            "--context",
+            "lab",
+            "--credential-ref",
+            credential,
+            "--json",
+        ]);
+        command.args(args);
+        command
+    };
+    let validator = schemas::validator("infra-lifecycle-v2.json");
+    let status_view = |view: Value| {
+        schemas::valid(&validator, &view);
+        let mut status = view.clone();
+        let fields = status.as_object_mut().unwrap();
+        for key in ["context", "target", "cluster_workers"] {
+            fields.remove(key);
+        }
+        assert!(serde_json::from_value::<af_contracts::fleet::lifecycle::Status>(status).is_ok());
+        view
+    };
+    let reply = |output: Output| status_view(as_json(output));
+    let linked = schemas::validator("infra-observation-v1.json");
+    let lifecycle_views = |phase: &str, allocation_id: &str, retry: Option<&str>| {
+        let before = fs::read(journal.join("journal.json")).unwrap();
+        for verb in ["status", "allocations"] {
+            let read = || observer.af(&["infra", verb, "--context", "lab"]);
+            let briefing = as_json(read().arg("--json").output().unwrap());
+            schemas::valid(&linked, &briefing);
+            let lifecycle = status_view(briefing["lifecycle"].clone());
+            assert_eq!(lifecycle["allocations"][0]["phase"], phase);
+            assert_eq!(
+                lifecycle["allocations"][0]["lifecycle_owner"],
+                "pve-fixture"
+            );
+            assert_eq!(lifecycle["allocations"][0]["allocation_id"], allocation_id);
+            assert_eq!(lifecycle["cluster_workers"], 0);
+            assert_eq!(lifecycle["authority"]["mutation"], false);
+            assert_eq!(lifecycle["preparation"], "unsupported");
+            if let Some(plan) = retry {
+                assert_eq!(lifecycle["consent"]["id"], plan);
+                assert!(
+                    lifecycle["next_action"]["success_condition"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("af infra apply {plan}"))
+                );
+            }
+            if verb == "status" {
+                assert_eq!(
+                    briefing["inventory"]["inventory"]["observation"]["freshness"],
+                    "fresh"
+                );
+                assert_eq!(
+                    briefing["inventory"]["inventory"]["data"]["hosts"][0]["node"],
+                    "b"
+                );
+            } else {
+                assert_eq!(
+                    briefing["inventory"]["allocations"]["observation"]["freshness"],
+                    "fresh"
+                );
+                assert_eq!(briefing["inventory"]["allocations"]["data"][0]["vmid"], 700);
+            }
+            let text = success(read().output().unwrap());
+            for field in [
+                "pve-fixture",
+                allocation_id,
+                phase,
+                "Reserved",
+                "preparation unsupported",
+            ] {
+                assert!(text.contains(field), "{text}");
+            }
+            if let Some(plan) = retry {
+                assert!(text.contains(&format!("af infra apply {plan}")), "{text}");
+            }
+        }
+        assert_eq!(fs::read(journal.join("journal.json")).unwrap(), before);
+    };
+    let fallback = observer.json(&[
+        "infra",
+        "allocations",
+        "--context",
+        "lab",
+        "--credential-ref",
+        "missing",
+        "--json",
+    ]);
+    schemas::valid(&linked, &fallback);
+    assert!(fallback["lifecycle"].is_null());
+    assert!(fallback["lifecycle_unavailable"].is_string());
+    assert_eq!(fallback["inventory"]["allocations"]["data"][0]["vmid"], 700);
+
+    let configured = reply(command(&first, "inspect", "reader", &[]).output().unwrap());
+    assert_eq!(configured["target"]["host_key"], host_key);
+    assert_eq!(configured["cluster_workers"], 0);
+    assert_eq!(
+        configured["authority"],
+        json!({
+            "inventory": true, "mutation": false, "preparation": false, "cluster_enrollment": false
+        })
+    );
+    assert_eq!(configured["allocation_readiness"], "unconfigured");
+    assert_eq!(configured["next_action"]["action"], "ask_owner");
+
+    let mut restricted = manifest.clone();
+    restricted["providers"][0]["scope"]["nodes"] = json!(["a"]);
+    server.write("infra.json", &restricted);
+    require_failure(
+        command(&first, "setup", "operator", &["--plan"])
+            .output()
+            .unwrap(),
+        "cannot atomically enforce",
+    );
+    assert!(!server.path("wire.log").exists());
+    let mut overlapping = manifest.clone();
+    overlapping["providers"][0]["scope"]["exclusive"] = json!(false);
+    server.write("infra.json", &overlapping);
+    require_failure(
+        command(&first, "setup", "operator", &["--plan"])
+            .output()
+            .unwrap(),
+        "exclusive AF lifecycle ownership",
+    );
+    assert!(!server.path("wire.log").exists());
+    server.write("infra.json", &manifest);
+    first.write("proposal.json", &manifest);
+    let setup = reply(
+        command(
+            &first,
+            "setup",
+            "reader",
+            &["--file", "proposal.json", "--plan"],
+        )
+        .output()
+        .unwrap(),
+    );
+    let setup_id = setup["consent"]["id"].as_str().unwrap();
+    let yaml = r#"schema: af/infra-config@1
+providers:
+  - name: pve-fixture
+    kind: proxmox
+    connectionRef: management
+    credentialRef: broker-operator
+    scope:
+      providerPool: dynamic
+      exclusive: true
+pools:
+  - name: general
+    provider: pve-fixture
+    limits: {instances: 1, vcpu: 1, ramGiB: 2, diskGiB: 20}
+"#;
+    fs::write(first.path("lab.infra.yaml"), yaml).unwrap();
+    let yaml_preview = success(
+        first
+            .af(&[
+                "infra",
+                "setup",
+                "--context",
+                "lab",
+                "--credential-ref",
+                "reader",
+                "--file",
+                "lab.infra.yaml",
+                "--plan",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(serde_json::from_str::<Value>(&yaml_preview).unwrap(), setup);
+    fs::write(
+        first.path("invalid.yaml"),
+        format!("{yaml}unexpected: field\n"),
+    )
+    .unwrap();
+    require_failure(
+        command(
+            &first,
+            "setup",
+            "reader",
+            &["--plan", "--file", "invalid.yaml"],
+        )
+        .output()
+        .unwrap(),
+        "unknown field",
+    );
+    assert_eq!(
+        setup["consent"]["effect"]["manifest"]["providers"][0]["name"],
+        "pve-fixture"
+    );
+    require_failure(
+        command(&first, "setup", "reader", &["--apply", setup_id])
+            .output()
+            .unwrap(),
+        "mutation grant required",
+    );
+    let mut changed = manifest.clone();
+    changed["pools"][0]["limits"]["diskGiB"] = json!(10);
+    server.write("infra.json", &changed);
+    require_failure(
+        command(&second, "setup", "operator", &["--apply", setup_id])
+            .output()
+            .unwrap(),
+        "exact binding revision",
+    );
+    server.write("infra.json", &manifest);
+    let applied = reply(
+        command(&second, "setup", "operator", &["--apply", setup_id])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(applied["setup_approved_by"], "second");
+    assert_eq!(applied["allocation_readiness"], "ready");
+
+    let args = [
+        "--pool", "general", "--count", "1", "--vcpu", "1", "--ram", "2GiB", "--disk", "8GiB",
+    ];
+    let first_plan = reply(command(&first, "plan", "operator", &args).output().unwrap());
+    let second_plan = reply(
+        second
+            .af(&[
+                "infra",
+                "plan",
+                "--context",
+                "lab",
+                "--credential-ref",
+                "operator",
+            ])
+            .args(args)
+            .output()
+            .unwrap(),
+    );
+    let id = first_plan["consent"]["id"].as_str().unwrap();
+    let competing = second_plan["consent"]["id"].as_str().unwrap();
+    assert_ne!(id, competing);
+    assert_eq!(first_plan["consent"]["effect"]["advisory_node"], "a");
+    assert_eq!(
+        first_plan["consent"]["effect"]["capacity_revision"],
+        second_plan["consent"]["effect"]["capacity_revision"]
+    );
+    let inspection = reply(
+        command(&second, "inspect", "reader", &[id])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(inspection["consent"], first_plan["consent"]);
+    // Fill the general plan budget with exact, unused setup plans, without 1,019 SSH round trips.
+    let journal_path = journal.join("journal.json");
+    let mut full: Value = serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    for index in 0..1019 {
+        let mut plan = setup["consent"].clone();
+        plan["planned_by"] = json!(format!("fixture-reader-{index}"));
+        let identity = serde_json::to_vec(&(
+            af_contracts::fleet::lifecycle::REQUEST,
+            &plan["binding_revision"],
+            &plan["scope"],
+            &plan["planned_by"],
+            &plan["effect"],
+        ))
+        .unwrap();
+        let filler_id = af_telemetry::trace::sha256_digest(&identity);
+        plan["id"] = json!(filler_id);
+        full["plans"][filler_id] = plan;
+    }
+    fs::write(&journal_path, serde_json::to_vec(&full).unwrap()).unwrap();
+    require_failure(
+        command(&first, "plan", "operator", &args).output().unwrap(),
+        "Management journal plan limit reached",
+    );
+    let hold = server.path("hold-create");
+    fs::write(&hold, "").unwrap();
+    let mut client = command(&first, "apply", "operator", &[id]).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !server.path("create-committed").exists() {
+        assert!(
+            client.try_wait().unwrap().is_none(),
+            "client exited before broker create"
+        );
+        assert!(Instant::now() < deadline, "broker never received create");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    require_failure(
+        command(&second, "apply", "operator", &[competing])
+            .output()
+            .unwrap(),
+        "journal is busy",
+    );
+    client.kill().unwrap();
+    assert!(!client.wait().unwrap().success());
+    fs::remove_file(hold).unwrap();
+
+    let inspect = || {
+        command(&second, "inspect", "operator", &[])
+            .output()
+            .unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pending = loop {
+        let output = inspect();
+        if output.status.success() {
+            break reply(output);
+        }
+        require_failure(output, "journal is busy");
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(pending["allocations"][0]["phase"], "create_pending");
+    assert_eq!(pending["reserved"]["instances"], 1);
+    assert_eq!(pending["consent"]["id"], id);
+    lifecycle_views("create_pending", id, Some(id));
+    assert!(
+        pending["next_action"]["success_condition"]
+            .as_str()
+            .unwrap()
+            .contains(id)
+    );
+    require_failure(
+        command(&second, "apply", "operator", &[competing])
+            .output()
+            .unwrap(),
+        "Capacity revision changed",
+    );
+
+    let pending_journal = fs::read(&journal_path).unwrap();
+    let wire = || fs::read_to_string(server.path("wire.log")).unwrap();
+    let before_replay = wire();
+    fs::write(server.path("uncertain"), "").unwrap();
+    let uncertain_output = command(&second, "apply", "operator", &[id])
+        .output()
+        .unwrap();
+    assert_eq!(
+        uncertain_output.status.code(),
+        Some(1),
+        "{uncertain_output:?}"
+    );
+    let uncertain = status_view(serde_json::from_slice(&uncertain_output.stdout).unwrap());
+    assert_eq!(
+        uncertain["diagnostic"],
+        "Broker reports needs-review. The reservation remains held"
+    );
+    assert_eq!(uncertain["principal"], "second");
+    assert_eq!(uncertain["consent"], first_plan["consent"]);
+    assert_eq!(uncertain["allocations"][0]["phase"], "create_pending");
+    assert!(uncertain["allocations"][0]["vm"].is_null());
+    assert_eq!(
+        uncertain["reserved"],
+        first_plan["consent"]["effect"]["footprint"]
+    );
+    assert_eq!(uncertain["allocation_readiness"], "partial");
+    assert_eq!(uncertain["next_action"], pending["next_action"]);
+    assert_eq!(uncertain["cluster_workers"], 0);
+    assert_eq!(uncertain["authority"]["cluster_enrollment"], false);
+    assert_eq!(fs::read(&journal_path).unwrap(), pending_journal);
+    let uncertain_reply: Value =
+        serde_json::from_slice(&fs::read(server.path("uncertain-reply.json")).unwrap()).unwrap();
+    assert_eq!(
+        uncertain_reply,
+        json!({
+            "status": 200,
+            "body": {
+                "vmid": 600, "name": "task-600", "node": "d", "power": "running",
+                "state": "needs-review", "task": first_plan["consent"]["effect"]["broker_key"],
+            }
+        })
+    );
+    let after_replay = wire();
+    let replay = after_replay.strip_prefix(&before_replay).unwrap();
+    assert_eq!(replay.lines().count(), 1);
+    assert!(replay.starts_with("/dynamic/allocations --header Idempotency-Key:"));
+    let still_pending = reply(
+        command(&second, "inspect", "reader", &[id])
+            .output()
+            .unwrap(),
+    );
+    for field in [
+        "target",
+        "consent",
+        "allocations",
+        "reserved",
+        "allocation_readiness",
+        "cluster_workers",
+    ] {
+        assert_eq!(still_pending[field], uncertain[field], "{field}");
+    }
+    assert_eq!(still_pending["next_action"]["action"], "ask_owner");
+    assert_eq!(still_pending["authority"]["mutation"], false);
+    assert_eq!(still_pending["authority"]["preparation"], false);
+    assert_eq!(still_pending["authority"]["cluster_enrollment"], false);
+    assert_eq!(wire(), after_replay);
+    assert_eq!(fs::read(&journal_path).unwrap(), pending_journal);
+
+    fs::remove_file(server.path("uncertain")).unwrap();
+    let failed_apply = || {
+        let output = command(&second, "apply", "operator", &[id])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        status_view(serde_json::from_slice(&output.stdout).unwrap())
+    };
+    if release_oversized {
+        let incomplete = server.path("incomplete-create-identity");
+        fs::write(&incomplete, "").unwrap();
+        server.write("create-response-fields.json", &json!({"ram_gib": 3}));
+        let before_incomplete = wire();
+        let pending = failed_apply();
+        assert_eq!(pending["diagnostic"], "Broker VM identity is incomplete");
+        assert_eq!(pending["allocations"][0]["phase"], "create_pending");
+        assert!(pending["allocations"][0]["vm"].is_null());
+        assert_eq!(
+            pending["allocations"][0]["footprint_mismatch"]["ram_gib"],
+            3
+        );
+        assert_eq!(
+            pending["reserved"],
+            json!({"instances":1,"vcpu":1,"ramGiB":3,"diskGiB":8})
+        );
+        assert_eq!(
+            wire()
+                .strip_prefix(&before_incomplete)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        require_failure(
+            command(&second, "release", "operator", &[id, "--plan"])
+                .output()
+                .unwrap(),
+            "Reconcile create before planning release",
+        );
+        fs::remove_file(incomplete).unwrap();
+
+        for (fields, vcpu) in [
+            (json!({"vmid": "123", "ram_gib": 4}), 1),
+            (json!({"vmid": -1, "vcpus": 2}), 2),
+            (json!({"ram_gib": 0}), 2),
+            (json!({"ssd_gib": -1}), 2),
+        ] {
+            server.write("create-response-fields.json", &fields);
+            let before = wire();
+            let pending = failed_apply();
+            assert_eq!(pending["diagnostic"], "Invalid broker response");
+            assert_eq!(pending["allocations"][0]["phase"], "create_pending");
+            assert!(pending["allocations"][0]["vm"].is_null());
+            assert_eq!(
+                pending["reserved"],
+                json!({"instances":1,"vcpu":vcpu,"ramGiB":4,"diskGiB":8})
+            );
+            let after = wire();
+            let requests = after.strip_prefix(&before).unwrap();
+            assert_eq!(requests.lines().count(), 1);
+            assert!(requests.starts_with("/dynamic/allocations --header Idempotency-Key:"));
+        }
+        fs::remove_file(server.path("create-response-fields.json")).unwrap();
+        let before = wire();
+        let replay = failed_apply();
+        assert!(
+            wire()
+                .strip_prefix(&before)
+                .unwrap()
+                .contains("/dynamic/allocations/600 ")
+        );
+        assert_eq!(replay["allocations"][0]["phase"], "create_pending");
+        assert_eq!(replay["allocations"][0]["vm"]["vmid"], 600);
+        assert_eq!(
+            replay["allocations"][0]["footprint_mismatch"],
+            json!({"vcpus":2,"ram_gib":4,"ssd_gib":null})
+        );
+        assert_eq!(
+            replay["reserved"],
+            json!({"instances":1,"vcpu":2,"ramGiB":4,"diskGiB":8})
+        );
+
+        server.write("create-response-fields.json", &json!({"vcpus": 3}));
+        let hold = server.path("hold-observation");
+        let marker = server.path("observing-controller.json");
+        fs::write(&hold, "").unwrap();
+        let mut interrupted = crate::task_interrupt::ChildGuard(Some(
+            command(&second, "apply", "operator", &[id])
+                .spawn()
+                .unwrap(),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(
+                interrupted
+                    .0
+                    .as_mut()
+                    .unwrap()
+                    .try_wait()
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(Instant::now() < deadline, "broker GET did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let controller: i32 = serde_json::from_slice(&fs::read(marker).unwrap()).unwrap();
+        assert!(controller > 1);
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(controller),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .unwrap();
+        fs::remove_file(hold).unwrap();
+        assert!(!interrupted.0.take().unwrap().wait().unwrap().success());
+        fs::remove_file(server.path("create-response-fields.json")).unwrap();
+        let replay = failed_apply();
+        assert_eq!(replay["allocations"][0]["phase"], "create_pending");
+        assert_eq!(replay["allocations"][0]["vm"]["vmid"], 600);
+        assert_eq!(replay["allocations"][0]["footprint_mismatch"]["vcpus"], 3);
+        assert_eq!(
+            replay["reserved"],
+            json!({"instances":1,"vcpu":3,"ramGiB":4,"diskGiB":8})
+        );
+    }
+    let raw_create = server.path("create-response.raw.json");
+    let raw_body = if release_oversized {
+        r#"{"vmid":-1,"ram_gib":16,"ram_gib":0,"vcpus":3,"vcpus":1,"ssd_gib":1e9999,"ssd_gib":12}"#
+    } else {
+        r#"{"vmid":"123","ram_gib":16,"ram_gib":2}"#
+    };
+    fs::write(&raw_create, raw_body).unwrap();
+    let before_malformed = wire();
+    let malformed = failed_apply();
+    assert_eq!(malformed["diagnostic"], "Invalid broker response");
+    assert_eq!(malformed["allocations"][0]["phase"], "create_pending");
+    assert_eq!(
+        malformed["allocations"][0]["footprint_mismatch"]["ram_gib"],
+        16
+    );
+    assert_eq!(malformed["reserved"]["ramGiB"], 16);
+    if release_oversized {
+        assert_eq!(
+            malformed["allocations"][0]["footprint_mismatch"],
+            json!({"vcpus":3,"ram_gib":16,"ssd_gib":12})
+        );
+        assert_eq!(
+            malformed["reserved"],
+            json!({"instances":1,"vcpu":3,"ramGiB":16,"diskGiB":12})
+        );
+    }
+    let before_duplicate_replay = wire();
+    let post = before_duplicate_replay
+        .strip_prefix(&before_malformed)
+        .unwrap();
+    assert_eq!(post.lines().count(), 1);
+    assert!(post.starts_with("/dynamic/allocations --header Idempotency-Key:"));
+
+    // The fixture's default POST and GET replies both omit RAM.
+    fs::remove_file(raw_create).unwrap();
+    let duplicate_replay = failed_apply();
+    assert_eq!(
+        duplicate_replay["allocations"][0]["phase"],
+        "create_pending"
+    );
+    assert_eq!(duplicate_replay["allocations"][0]["vm"]["vmid"], 600);
+    assert_eq!(
+        duplicate_replay["allocations"][0]["footprint_mismatch"]["ram_gib"],
+        16
+    );
+    assert_eq!(duplicate_replay["reserved"]["ramGiB"], 16);
+    let after_duplicate_replay = wire();
+    let requests = after_duplicate_replay
+        .strip_prefix(&before_duplicate_replay)
+        .unwrap();
+    assert_eq!(requests, format!("{post}/dynamic/allocations/600 \n"));
+
+    server.write("create-response-fields.json", &json!({"vcpus": 3}));
+    server.write(
+        "observed-dimensions.json",
+        &json!({"vcpus": 1, "ram_gib": 4, "ssd_gib": 12}),
+    );
+    let mismatch = failed_apply();
+    assert_eq!(mismatch["allocations"][0]["phase"], "create_pending");
+    assert!(
+        mismatch["diagnostic"]
+            .as_str()
+            .unwrap()
+            .contains("Broker footprint differs")
+    );
+    assert_eq!(
+        mismatch["reserved"],
+        json!({"instances":1,"vcpu":3,"ramGiB":16,"diskGiB":12})
+    );
+    fs::remove_file(server.path("create-response-fields.json")).unwrap();
+    fs::remove_file(server.path("observed-dimensions.json")).unwrap();
+    assert_eq!(failed_apply()["reserved"], mismatch["reserved"]);
+    let recovered = if release_oversized {
+        // The broker never reports the approved footprint in this case.
+        server.write(
+            "observed-dimensions.json",
+            &json!({"vcpus": 3, "ram_gib": 4, "ssd_gib": 12}),
+        );
+        lifecycle_views("create_pending", id, Some(id));
+        mismatch
+    } else {
+        server.write(
+            "observed-dimensions.json",
+            &json!({"vcpus": 1, "ram_gib": 2, "ssd_gib": 8}),
+        );
+        let recovered = reply(
+            command(&second, "apply", "operator", &[id])
+                .output()
+                .unwrap(),
+        );
+        fs::remove_file(server.path("observed-dimensions.json")).unwrap();
+        lifecycle_views("allocated", id, None);
+        recovered
+    };
+    assert_eq!(recovered["allocations"][0]["vm"]["vmid"], 600);
+    assert_eq!(recovered["allocations"][0]["vm"]["node"], "d");
+    assert_eq!(recovered["allocations"][0]["approved_by"], "first");
+
+    let release = reply(
+        command(&second, "release", "operator", &[id, "--plan"])
+            .output()
+            .unwrap(),
+    );
+    let release_id = release["consent"]["id"].as_str().unwrap();
+    assert_eq!(
+        release["consent"]["effect"]["vm"],
+        recovered["allocations"][0]["vm"]
+    );
+    assert_eq!(release["allocations"], recovered["allocations"]);
+    assert_eq!(
+        release["next_action"]["success_condition"],
+        format!("Approve with af infra apply {release_id}")
+    );
+    let text_preview = success(
+        first
+            .af(&[
+                "infra",
+                "release",
+                "--context",
+                "lab",
+                "--credential-ref",
+                "operator",
+                id,
+                "--plan",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&text_preview).unwrap()["consent"],
+        release["consent"]
+    );
+    require_failure(
+        command(&second, "apply", "reader", &[release_id])
+            .output()
+            .unwrap(),
+        "mutation grant required",
+    );
+    let retry_release = || {
+        command(&second, "apply", "operator", &[release_id])
+            .output()
+            .unwrap()
+    };
+    fs::write(server.path("foreign-identity"), "").unwrap();
+    assert!(!retry_release().status.success());
+    lifecycle_views("release_pending", id, Some(release_id));
+    assert!(!wire().contains("/release"));
+    fs::remove_file(server.path("foreign-identity")).unwrap();
+    assert!(!retry_release().status.success());
+    require_failure(
+        command(&second, "plan", "operator", &args)
+            .output()
+            .unwrap(),
+        "disk quota is unavailable until retained disk is observed",
+    );
+    let unknown = retry_release();
+    assert!(!unknown.status.success());
+    let unknown: Value = serde_json::from_slice(&unknown.stdout).unwrap();
+    assert_eq!(
+        unknown["allocations"][0]["release"]["shutdown_verified"],
+        true
+    );
+    assert!(unknown["allocations"][0]["release"]["retained_disk_gib"].is_null());
+    assert_eq!(
+        unknown["reserved"],
+        json!({"instances":0,"vcpu":0,"ramGiB":0,"diskGiB":if release_oversized {12} else {8}})
+    );
+    lifecycle_views("released", id, Some(release_id));
+    require_failure(
+        command(&second, "plan", "operator", &args)
+            .output()
+            .unwrap(),
+        "disk quota is unavailable until retained disk is observed",
+    );
+    server.write(
+        "backing-disk.json",
+        &json!({"vmid": 600, "name": "task-600", "retained_disk_gib": 20.25}),
+    );
+    fs::write(server.path("disk-observable"), "").unwrap();
+    let done = reply(retry_release());
+    assert_eq!(done["allocations"][0]["phase"], "released");
+    assert_eq!(
+        done["allocations"][0]["release"]["retained_disk_gib"].as_f64(),
+        Some(20.25)
+    );
+    assert_eq!(done["reserved"]["diskGiB"], 21);
+    assert_eq!(done["allocation_readiness"], "partial");
+    assert_eq!(done["cluster_workers"], 0);
+    assert_eq!(done["preparation"], "unsupported");
+    assert_eq!(done["authority"]["cluster_enrollment"], false);
+    let released_text = reply(
+        second
+            .af(&[
+                "infra",
+                "apply",
+                "--context",
+                "lab",
+                "--credential-ref",
+                "operator",
+                release_id,
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(released_text, done);
+    reply(
+        command(&first, "apply", "operator", &[id])
+            .output()
+            .unwrap(),
+    );
+    require_failure(
+        command(&second, "plan", "operator", &args)
+            .output()
+            .unwrap(),
+        "retained disks",
+    );
+    let wire = wire();
+    assert_eq!(
+        wire.matches("/dynamic/allocations --header Idempotency-Key:")
+            .count(),
+        if release_oversized { 14 } else { 7 }
+    );
+    assert_eq!(wire.matches("/dynamic/allocations/600/release").count(), 1);
+    let effects = fs::read_to_string(server.path("create-effects.log")).unwrap();
+    let mut effects = effects.lines();
+    let effect: Value = serde_json::from_str(effects.next().unwrap()).unwrap();
+    assert!(effects.next().is_none());
+    assert_eq!(effect["vmid"], recovered["allocations"][0]["vm"]["vmid"]);
+    assert_eq!(
+        effect["task"],
+        first_plan["consent"]["effect"]["broker_key"]
+    );
+    let journal: Value = serde_json::from_slice(&fs::read(journal_path).unwrap()).unwrap();
+    schemas::valid(&schemas::validator("infra-journal-v2.json"), &journal);
+    let mut invalid = journal;
+    invalid["schema"] = json!("af/infra-journal@1");
+    assert!(!schemas::validator("infra-journal-v2.json").is_valid(&invalid));
+    invalid["schema"] = json!(af_contracts::fleet::lifecycle::JOURNAL);
+    invalid["allocations"][id]["obsolete"] = json!(true);
+    assert!(!schemas::validator("infra-journal-v2.json").is_valid(&invalid));
+    assert!(serde_json::from_value::<af_contracts::fleet::lifecycle::Journal>(invalid).is_err());
+
+    if !release_oversized {
+        // The manual Durability E2E launcher retains these CLI receipts and the provider effect.
+        println!(
+            "infra-recovery-evidence {}",
+            json!({
+                "case": "infra-lost-create-acknowledgement",
+                "pending": pending,
+                "uncertain": uncertain,
+                "recovered": recovered,
+                "released": done,
+                "uncertain_replay": replay.trim_end(),
+                "uncertain_provider_reply": uncertain_reply,
+                "provider_create_effects": [effect],
+            })
+        );
+    }
 }

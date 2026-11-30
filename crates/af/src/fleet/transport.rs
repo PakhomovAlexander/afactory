@@ -57,6 +57,16 @@ impl Target {
         operation: &'static str,
         deadline: Instant,
     ) -> Result<T, ReadFailure> {
+        self.request(key, operation, None, deadline)
+    }
+
+    pub(super) fn request<T: DeserializeOwned>(
+        &self,
+        key: &Path,
+        operation: &'static str,
+        input: Option<Vec<u8>>,
+        deadline: Instant,
+    ) -> Result<T, ReadFailure> {
         // OpenSSH also expands these tokens in its IdentityFile paths.
         if !key.is_file()
             || key.to_str().is_none_or(|text| {
@@ -84,13 +94,14 @@ impl Target {
         }
         let port = self.port.to_string();
         let mut command = Command::new("ssh");
+        command.args(["-F", "/dev/null"]);
+        if input.is_none() {
+            command.arg("-n");
+        }
         command
             .env("PATH", af_process::sanitized_path())
             .env("LC_ALL", "C")
             .args([
-                "-F",
-                "/dev/null",
-                "-n",
                 "-T",
                 "-p",
                 &port,
@@ -128,7 +139,7 @@ impl Target {
             .args(["--", &self.host, operation]);
         let output = run_supervised_captured_bounded_until(
             &mut command,
-            None,
+            input,
             deadline,
             ExitPolicy::KillProcessGroup,
             None,

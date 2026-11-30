@@ -139,6 +139,55 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
         "af infra allocations",
         writes(&[(Machine, Some("when refreshing the infrastructure cache"))]),
     ),
+    (
+        "af infra setup",
+        Effects {
+            human: &[(Approval, Some("exact setup plan ID with --apply"))],
+            ..writes(&[
+                (
+                    Remote,
+                    Some("--plan records setup consent in the management journal"),
+                ),
+                (
+                    Remote,
+                    Some("--apply records the approved management binding"),
+                ),
+            ])
+        },
+    ),
+    (
+        "af infra plan",
+        writes(&[(
+            Remote,
+            Some("records allocation consent in the management journal"),
+        )]),
+    ),
+    (
+        "af infra apply",
+        Effects {
+            human: &[(Approval, Some("exact allocation or release plan ID"))],
+            ..writes(&[
+                (
+                    Remote,
+                    Some("records allocation or release in the management journal"),
+                ),
+                (Remote, Some("an approved allocation plan can create a VM")),
+                (
+                    Remote,
+                    Some("an approved release plan can stop the owned VM and retain its disk"),
+                ),
+            ])
+        },
+    ),
+    (
+        "af infra release",
+        writes(&[(
+            Remote,
+            Some("--plan records release consent in the management journal"),
+        )]),
+    ),
+    ("af infra inspect", READS),
+    ("af infra controller-init", writes(&[(Machine, None)])),
     ("af cluster", READS),
     ("af cluster inbox", READS),
     ("af provider detect", writes(&[(Machine, Some("--apply"))])),

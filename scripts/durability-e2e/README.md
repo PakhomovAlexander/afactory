@@ -116,6 +116,25 @@ The neutral comparison schema and fixture contract are exercised with `python3 s
 
 For journal exhaustion, use `native_recovery.py … green --fault disk-full` on Linux with user and mount namespaces. The job uses an unprivileged 4 MiB tmpfs and requires both a real ENOSPC from the pressure writer and AF's own full-Store diagnostic. The private mount disappears with the job. Preserve the already exported JSON and logs outside it.
 
+## Lost infrastructure create acknowledgement
+
+Use the private scratch directory above, the pinned Rust toolchain, cargo-nextest and OpenSSH
+client and server on the local Linux fixture machine. The launcher runs the focused fleet
+integration case, which builds and calls the real AF CLI against a disposable broker over a
+local authenticated SSH transport.
+
+```sh
+python3 -B "$suite/native_infra_recovery.py" "$PWD"
+```
+
+The case kills the first client after the broker creates the VM. A second client replays the
+same plan and receives HTTP 200 with state `needs-review` and power `running`. The case checks
+that the reservation and exact consent survive, that AF leaves the VM unverified, and that
+the broker records one create effect across retries. It also checks contention for the last
+capacity, verified shutdown, independent disk evidence and zero enrolled workers.
+`infra-recovery-summary.json` retains the broker reply, create effect and AF receipts.
+`nextest.log` records the test run.
+
 ## Bounded load on existing AF workers
 
 Use Python 3.11 or later on the controller and workers. Choose at least two distinct allocated,

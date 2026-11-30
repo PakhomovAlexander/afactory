@@ -108,6 +108,60 @@ fn self_help_leads_with_status_and_update() {
 }
 
 #[test]
+fn infra_lifecycle_help_describes_credentials_units_and_consent() {
+    for (command, arguments) in [
+        (
+            "setup",
+            &[
+                ("--context", "pinned management target"),
+                ("--credential-ref", "Local SSH identity reference"),
+                ("--plan", "record a setup plan ID"),
+                ("--apply", "Approve the exact saved setup plan ID"),
+                ("--file", "JSON or YAML infra manifest"),
+                ("--provider", "provider kind (proxmox)"),
+            ][..],
+        ),
+        (
+            "status",
+            &[("--credential-ref", "Override the context's SSH identity")][..],
+        ),
+        (
+            "allocations",
+            &[("--credential-ref", "Override the context's SSH identity")][..],
+        ),
+        (
+            "plan",
+            &[
+                ("--count", "currently exactly 1"),
+                ("--vcpu", "Number of virtual CPUs"),
+                ("--ram", "GiB suffix (for example, 4GiB)"),
+                ("--disk", "GiB suffix (for example, 80GiB)"),
+            ][..],
+        ),
+        (
+            "release",
+            &[
+                ("<ALLOCATION_ID>", "AF-owned allocation ID"),
+                ("--plan", "stop the VM and retain its disk"),
+            ][..],
+        ),
+    ] {
+        let help = out(&af(&["infra", command, "--help"]));
+        for (argument, description) in arguments {
+            // clap may put a description on an indented continuation line.
+            let entry = help
+                .lines()
+                .skip_while(|line| line.split_whitespace().next() != Some(argument))
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let entry = entry.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(entry.contains(description), "{command} {argument}:\n{help}");
+        }
+    }
+}
+
+#[test]
 fn review_help_describes_the_one_native_task_lifecycle() {
     let help = out(&af(&["review", "--help"]));
     let commands: Vec<_> = between(&help, "Commands:", "")

@@ -38,6 +38,26 @@
       ]
     },
     {
+      "name": "infra-lifecycle",
+      "reader_writer": [
+        "crates/af-contracts/src/fleet/lifecycle.rs",
+        "crates/af/src/fleet/lifecycle.rs",
+        "crates/af/src/fleet/lifecycle/controller.rs"
+      ],
+      "semantic_owner": [
+        "crates/af/src/fleet/lifecycle/broker.rs",
+        "crates/af/src/fleet/lifecycle/controller.rs"
+      ],
+      "tests": ["crates/af/tests/it/fleet.rs"],
+      "schemas": [
+        "schemas/infra-config-v1.json",
+        "schemas/infra-journal-v2.json",
+        "schemas/infra-lifecycle-v2.json",
+        "schemas/infra-observation-v1.json",
+        "schemas/infra-request-v1.json"
+      ]
+    },
+    {
       "name": "laboratory",
       "reader_writer": [
         "scripts/performance/perflab/contracts.py"
