@@ -194,6 +194,65 @@ fn install_sh_repairs_private_registries_in_place_and_can_run_again() {
 }
 
 #[test]
+fn install_sh_refuses_a_symlink_substituted_during_registry_repair() {
+    let Some(host) = install_host() else {
+        return;
+    };
+    let installer = Installer::new();
+    let sandbox = &installer.sandbox;
+    sandbox.publish_for("0.8.2", host);
+
+    let registry = sandbox.path(VERSION_REGISTRY);
+    fs::create_dir(&registry).unwrap();
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o000)).unwrap();
+    let target = sandbox.path("symlink-target");
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o750)).unwrap();
+    let target_mode = fs::metadata(&target).unwrap().mode();
+
+    // Return the original lstat result after replacing the fixture entry. This puts
+    // the substitution between inspection and repair without a production hook.
+    write(
+        &sandbox.path("SubstituteRegistry.pm"),
+        r#"package SubstituteRegistry;
+BEGIN {
+    *CORE::GLOBAL::lstat = sub (;$) {
+        my @entry = CORE::lstat($_[0]);
+        if (@entry && $_[0] eq '.af-storage-version-roots.v1') {
+            rename($_[0], "$_[0].inspected") or die "fixture rename: $!\n";
+            symlink('../symlink-target', $_[0]) or die "fixture symlink: $!\n";
+        }
+        return wantarray ? @entry : scalar @entry;
+    };
+}
+1;
+"#,
+    );
+    let result = installer.run(
+        installer.tools.as_os_str(),
+        &[
+            ("AF_INSTALL_ALLOW_UNSIGNED", "1"),
+            ("PERL5OPT", "-MInstallAccount -MSubstituteRegistry"),
+        ],
+    );
+    let inspected = sandbox.path(&format!("{VERSION_REGISTRY}.inspected"));
+    fs::set_permissions(inspected, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!result.status.success(), "{}", out(&result));
+    assert_eq!(
+        fs::read_link(registry).unwrap(),
+        PathBuf::from("../symlink-target")
+    );
+    assert_eq!(fs::metadata(&target).unwrap().mode(), target_mode);
+    assert!(!sandbox.versions().exists());
+    let stderr = err(&result);
+    assert!(
+        (stderr.contains("af: repairing ") || stderr.contains("af: opening "))
+            && stderr.contains("/.af-storage-version-roots.v1:"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn install_sh_refuses_untrusted_registries_before_repair() {
     let Some(host) = install_host() else {
         return;

@@ -360,18 +360,36 @@ sub registry {
     my $not_private = "af: storage registry is not private: $account/$name\n";
     die $not_private unless S_ISDIR($entry[2]) && $entry[4] == $> && ($entry[2] & 0077) == 0;
     my $repair = ($entry[2] & 0700) != 0700;
+    my $changed = "af: storage registry changed while opening: $account/$name\n";
+    my $repair_dir;
     if ($repair) {
         die $not_private unless @parent && $parent[4] == $> && ($parent[2] & 0022) == 0;
-        # The working directory is pinned by $home, and other users cannot replace
-        # the checked entry there. Repair in place to preserve the inode used for flock.
-        chmod(0700, $name) or die "af: repairing $account/$name: $!\n";
+        # Repair in place to preserve the inode used for flock. A concurrent process
+        # with the same UID can replace the name even in this private parent.
+        if ($^O eq "darwin") {
+            # Darwin fchmodat with AT_SYMLINK_NOFOLLOW, as in the native registry.
+            my ($fchmodat, $nofollow) = (467, 0x0020);
+            syscall($fchmodat, fileno($home), $name, 0700, $nofollow) == 0
+                or die "af: repairing $account/$name: $!\n";
+        } else {
+            # The working directory is pinned by $home. Linux O_PATH is usable even
+            # for a mode-000 directory. Keep the descriptor live through the final open.
+            my $o_path = 010000000;
+            sysopen($repair_dir, $name, $o_path | O_DIRECTORY | O_NOFOLLOW)
+                or die "af: repairing $account/$name: $!\n";
+            my @pinned = stat($repair_dir);
+            die $not_private unless @pinned && S_ISDIR($pinned[2]) &&
+                $pinned[4] == $> && ($pinned[2] & 0077) == 0;
+            die $changed unless $pinned[0] == $entry[0] && $pinned[1] == $entry[1];
+            chmod(0700, "/proc/self/fd/" . fileno($repair_dir))
+                or die "af: repairing $account/$name: $!\n";
+        }
     }
     sysopen(my $dir, $name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         or die "af: opening $account/$name: $!\n";
     my @stat = stat($dir);
     die $not_private unless @stat && $stat[4] == $> && ($stat[2] & 0077) == 0;
-    die "af: storage registry changed while opening: $account/$name\n"
-        unless $stat[0] == $entry[0] && $stat[1] == $entry[1];
+    die $changed unless $stat[0] == $entry[0] && $stat[1] == $entry[1];
     die $not_private if $repair && ($stat[2] & 07777) != 0700;
     return $dir;
 }
