@@ -268,7 +268,7 @@ fn main() {
         }
         return;
     }
-    let _storage_producer = match &parsed {
+    let storage_producer = match &parsed {
         Ok(cli::Af {
             version: false,
             command,
@@ -305,7 +305,7 @@ fn main() {
         }
         _ => None,
     };
-    self_management::maybe_dispatch(&argv);
+    self_management::maybe_dispatch(&argv, storage_producer.is_some());
     // `parse_from`, with the trace exported before help, usage and errors exit.
     let parsed = match parsed {
         Ok(parsed) => parsed,

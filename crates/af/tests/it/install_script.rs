@@ -12,7 +12,7 @@ use crate::common;
 use common::{FAKE_CURL, NIGHTLY_COMMIT, Sandbox, err, executable, out, tool_dir, write};
 
 /// The host name `install.sh` gives this machine, `None` where it builds no release.
-fn install_host() -> Option<&'static str> {
+pub(super) fn install_host() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => Some("aarch64-apple-darwin"),
         ("linux", "x86_64") => Some("x86_64-unknown-linux-musl"),
@@ -21,7 +21,7 @@ fn install_host() -> Option<&'static str> {
     }
 }
 
-fn install_script() -> PathBuf {
+pub(super) fn install_script() -> PathBuf {
     std::env::var_os("AF_WORKSPACE_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
@@ -62,16 +62,30 @@ while [ $# -gt 0 ]; do
 done
 "#;
 
-struct Installer {
-    sandbox: Sandbox,
-    tools: PathBuf,
+pub(super) struct Installer {
+    pub(super) sandbox: Sandbox,
+    pub(super) tools: PathBuf,
     with_minisign: std::ffi::OsString,
 }
 
 impl Installer {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let sandbox = Sandbox::new();
         std::fs::create_dir_all(sandbox.path("tmp")).unwrap();
+        // Exercise the system-account lookup without opening the developer's real registries.
+        write(
+            &sandbox.path("InstallAccount.pm"),
+            r#"package InstallAccount;
+BEGIN {
+    *CORE::GLOBAL::getpwuid = sub ($) {
+        my @entry = CORE::getpwuid($_[0]);
+        $entry[7] = $ENV{AF_INSTALLER_FIXTURE_ACCOUNT};
+        return wantarray ? @entry : $entry[0];
+    };
+}
+1;
+"#,
+        );
         let tools = tool_dir(&sandbox.path("fakes"), TOOLS);
         executable(&tools.join("curl"), FAKE_CURL);
         let minisign = sandbox.path("fakes/minisign");
@@ -99,6 +113,19 @@ impl Installer {
         args: &[&str],
         env: &[(&str, &str)],
     ) -> Output {
+        let mut command = self.command(script, path, args);
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        command.output().unwrap()
+    }
+
+    pub(super) fn command(
+        &self,
+        script: &std::path::Path,
+        path: &std::ffi::OsStr,
+        args: &[&str],
+    ) -> std::process::Command {
         let mut command = std::process::Command::new(self.tools.join("sh"));
         command
             .arg(script)
@@ -106,6 +133,9 @@ impl Installer {
             .env_clear()
             .env("PATH", path)
             .env("HOME", self.sandbox.path("home"))
+            .env("PERL5LIB", self.sandbox.path(""))
+            .env("PERL5OPT", "-MInstallAccount")
+            .env("AF_INSTALLER_FIXTURE_ACCOUNT", self.sandbox.path("home"))
             .env("TMPDIR", self.sandbox.path("tmp"))
             .env("XDG_DATA_HOME", self.sandbox.path("data"))
             .env("XDG_BIN_HOME", self.sandbox.path("bin"))
@@ -114,10 +144,7 @@ impl Installer {
             .env("FAKE_REPO", "owner/repo")
             .env("FAKE_CURL_LOG", self.sandbox.path("curl.log"))
             .env("FAKE_MINISIGN_LOG", self.sandbox.path("minisign.log"));
-        for (name, value) in env {
-            command.env(name, value);
-        }
-        command.output().unwrap()
+        command
     }
 
     fn installed(&self, version: &str) -> PathBuf {

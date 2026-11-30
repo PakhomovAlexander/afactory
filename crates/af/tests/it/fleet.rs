@@ -2087,6 +2087,199 @@ fn fleet_cache_recalls_a_small_record_under_a_sub_gib_budget() {
     assert_eq!(stale["inventory"]["data"], fresh["inventory"]["data"]);
 }
 
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn fleet_cache_recalls_after_inline_ext4_staging_with_power_of_two_free_blocks() {
+    let machine = Machine::new();
+    use nix::sys::statfs::{EXT4_SUPER_MAGIC, statfs};
+    if statfs(machine.path("state").as_path())
+        .unwrap()
+        .filesystem_type()
+        != EXT4_SUPER_MAGIC
+    {
+        return;
+    }
+    connect_cache_broker(&machine, None);
+    let status = || {
+        as_json(
+            machine
+                .af(&["infra", "status", "--context", "lab", "--json"])
+                .env("AF_STORAGE__MAX_BYTES", "128MiB")
+                .env("AF_TEST_FLEET_EXT4_INLINE_FREE_BLOCKS", "262144")
+                .output()
+                .unwrap(),
+        )
+    };
+    let fresh = status();
+    assert_eq!(fresh["inventory"]["observation"]["freshness"], "fresh");
+    assert!(
+        machine
+            .path("state/af/fleet-cache/lab/pools.json")
+            .is_file()
+    );
+    assert!(!machine.path("state/af/fleet-cache/.staging").exists());
+    fs::write(machine.path("offline"), []).unwrap();
+    let stale = status();
+    assert_eq!(stale["inventory"]["observation"]["freshness"], "stale");
+    assert_eq!(stale["inventory"]["data"], fresh["inventory"]["data"]);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn fleet_cache_counts_releases_installed_by_storage_dispatch_across_data_roots() {
+    let machine = Machine::new();
+    if !cache_can_stage(&machine.path("state")) {
+        return;
+    }
+    connect_cache_broker(&machine, None);
+    let keys = tempfile::tempdir().unwrap();
+    let signer = common::Signer::new(keys.path());
+    let releases = common::Sandbox::new().with_key(&signer);
+    releases.install_pins("\"always\"");
+    let baseline = machine.json(&["storage", "--json"])["total_bytes"]
+        .as_u64()
+        .unwrap();
+    let reserve = cache_admission_small_record(
+        &machine.path("state"),
+        destination_allocation_unit(&machine),
+    );
+    let record = machine.path("state/af/fleet-cache/lab/pools.json");
+    let status = |budget| {
+        let result = as_json(
+            machine
+                .af(&["infra", "status", "--context", "lab", "--json"])
+                .env("AF_STORAGE__MAX_BYTES", format!("{budget}B"))
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(result["inventory"]["observation"]["freshness"], "fresh");
+    };
+
+    status(baseline + reserve);
+    assert!(record.is_file());
+    fs::remove_file(&record).unwrap();
+    for (version, args) in [
+        ("0.8.1", &["storage", "--json"][..]),
+        ("0.8.2", &["storage", "prune", "--json"][..]),
+    ] {
+        let digest = releases.publish(version, false);
+        releases.sign(version, &signer, None);
+        let lock = common::Sandbox::lock(version, Some(&digest));
+        let repo = releases.pinned_repo(version, &lock);
+        let data = releases.path(&format!("data-{version}"));
+        let dispatch = success(
+            releases
+                .command(common::af_binary())
+                .current_dir(&repo)
+                .env("AF_TEST_WAKE_ACCOUNT_HOME", machine.path("home"))
+                .env("XDG_DATA_HOME", &data)
+                .args(args)
+                .output()
+                .unwrap(),
+        );
+        assert!(dispatch.contains(&format!("fake af {version} storage")));
+        assert!(data.join(format!("af/versions/{version}/af")).is_file());
+        let installed = data.join(format!("af/versions/{version}"));
+        let retained = af_sandbox::storage::allocated_bytes(&installed).unwrap();
+        assert!(retained > 0);
+        let total = machine.json(&["storage", "--json"])["total_bytes"]
+            .as_u64()
+            .unwrap();
+        assert!(total >= baseline + retained);
+        status(total - retained + reserve);
+        assert!(!record.exists());
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn fleet_cache_admission_excludes_a_concurrent_bootstrap_copy() {
+    use crate::install_script::{Installer, install_host, install_script};
+
+    let Some(host) = install_host() else {
+        return;
+    };
+    let machine = Machine::new();
+    if !cache_can_stage(&machine.path("state")) {
+        return;
+    }
+    connect_cache_broker(&machine, None);
+
+    let installer = Installer::new();
+    let version = "0.8.1";
+    installer.sandbox.publish_for(version, host);
+    let reached = installer.sandbox.path("copy-reached");
+    let resume = installer.sandbox.path("resume-copy");
+    let copy = installer.tools.join("cp");
+    fs::remove_file(&copy).unwrap();
+    common::executable(
+        &copy,
+        r#"#!/bin/sh
+set -eu
+/bin/cp "$@"
+case "$2" in
+  */versions/.*/*) ;;
+  *) exit 0 ;;
+esac
+: > "$COPY_REACHED"
+i=0
+while [ ! -e "$RESUME_COPY" ]; do
+    [ "$i" -lt 300 ] || exit 1
+    i=$((i + 1))
+    /bin/sleep 0.1
+done
+"#,
+    );
+    let child = installer
+        .command(&install_script(), installer.tools.as_os_str(), &[])
+        .env("AF_INSTALL_VERSION", version)
+        .env("AF_INSTALL_ALLOW_UNSIGNED", "1")
+        .env("AF_INSTALLER_FIXTURE_ACCOUNT", machine.path("home"))
+        .env("COPY_REACHED", &reached)
+        .env("RESUME_COPY", &resume)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child = crate::task_interrupt::ChildGuard(Some(child));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !reached.exists() {
+        assert!(
+            Instant::now() < deadline && child.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "bootstrap installer never reached release copy"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let versions = fs::canonicalize(installer.sandbox.versions()).unwrap();
+    let key = af_telemetry::trace::sha256_digest(std::os::unix::ffi::OsStrExt::as_bytes(
+        versions.as_os_str(),
+    ))
+    .replace(':', "-");
+    assert_eq!(
+        fs::read_link(machine.path(&format!("home/.af-storage-version-roots.v1/{key}"))).unwrap(),
+        versions
+    );
+    assert!(!versions.join(version).exists());
+    let status = || {
+        let result = as_json(
+            machine
+                .af(&["infra", "status", "--context", "lab", "--json"])
+                .env("AF_STORAGE__MAX_BYTES", "128MiB")
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(result["inventory"]["observation"]["freshness"], "fresh");
+    };
+    let record = machine.path("state/af/fleet-cache/lab/pools.json");
+    status();
+    assert!(!record.exists());
+    fs::write(resume, []).unwrap();
+    success(child.0.take().unwrap().wait_with_output().unwrap());
+    assert!(versions.join(version).join("af").is_file());
+    status();
+    assert!(record.is_file());
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn fleet_cache_admission_sees_alternate_xdg_roots_and_refuses_unreadable_receipts() {

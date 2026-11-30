@@ -2349,7 +2349,7 @@ pub(crate) fn undispatched_child() -> (&'static str, String) {
 
 /// Exec the version this project pins, when it is not the one running. Installs it on demand.
 /// Returns only when the running binary should continue.
-pub(crate) fn maybe_dispatch(argv: &[String]) {
+pub(crate) fn maybe_dispatch(argv: &[String], producer_held: bool) {
     if exempt_from_dispatch(argv) || std::env::var_os(DISPATCHED_ENV).is_some() {
         return;
     }
@@ -2453,21 +2453,23 @@ pub(crate) fn maybe_dispatch(argv: &[String]) {
                             "the lock records no digest for {TARGET}, and a pin without bytes is never installed on demand"
                         )))
                     }
-                    Ok(policy) => match &request.lock {
-                        Some(lock) if policy.install_pins == InstallPins::Ask => {
-                            confirm_pin_install(&request.version, lock, &policy)
-                                .map_err(InstallError::Other)
-                                .and_then(|()| {
-                                    install(
-                                        &paths,
-                                        &policy,
-                                        &request.version,
-                                        request.digest.as_deref(),
-                                    )
-                                })
+                    Ok(policy) => (|| {
+                        if let Some(lock) = &request.lock
+                            && policy.install_pins == InstallPins::Ask
+                        {
+                            confirm_pin_install(&request.version, lock, &policy)?;
                         }
-                        _ => install(&paths, &policy, &request.version, request.digest.as_deref()),
-                    },
+                        // Read-only commands can still install a pinned release during dispatch.
+                        let _producer = if producer_held {
+                            None
+                        } else {
+                            Some(crate::storage::hold_storage_producer()?.ok_or_else(|| {
+                                "Cannot determine the OS account home for release installation"
+                                    .to_string()
+                            })?)
+                        };
+                        install(&paths, &policy, &request.version, request.digest.as_deref())
+                    })(),
                 };
                 match attempt {
                     Ok(binary) => binary,

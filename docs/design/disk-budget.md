@@ -96,7 +96,9 @@ The budget counts entries. An entry is the unit af evicts whole; its size is the
 (`st_blocks * 512`, links not followed) of the regular files it holds, so APFS clones and sparse
 files are not over-counted, and directories and links count nothing, so the size is the same on
 a file system that charges a directory its blocks (ext4) and one that does not (APFS; ADR-0159
-clause 13).
+clause 13). Fleet observation staging on ext4 gets its allocation bound from the filesystem
+block size and the staging directory's allocated blocks. If the directory is inline, disposable
+symlink entries move it to a directory block before any record bytes are staged.
 
 | Kind | Path | Last use | In use when |
 | --- | --- | --- | --- |
