@@ -4180,7 +4180,7 @@ pools:
     }
     let raw_create = server.path("create-response.raw.json");
     let raw_body = if release_oversized {
-        r#"{"vmid":-1,"ram_gib":16,"ram_gib":0}"#
+        r#"{"vmid":-1,"ram_gib":16,"ram_gib":0,"vcpus":3,"vcpus":1,"ssd_gib":1e9999,"ssd_gib":12}"#
     } else {
         r#"{"vmid":"123","ram_gib":16,"ram_gib":2}"#
     };
@@ -4194,6 +4194,16 @@ pools:
         16
     );
     assert_eq!(malformed["reserved"]["ramGiB"], 16);
+    if release_oversized {
+        assert_eq!(
+            malformed["allocations"][0]["footprint_mismatch"],
+            json!({"vcpus":3,"ram_gib":16,"ssd_gib":12})
+        );
+        assert_eq!(
+            malformed["reserved"],
+            json!({"instances":1,"vcpu":3,"ramGiB":16,"diskGiB":12})
+        );
+    }
     let before_duplicate_replay = wire();
     let post = before_duplicate_replay
         .strip_prefix(&before_malformed)
