@@ -137,9 +137,9 @@ def main():
         assert set(spec) == {"task", "vcpus", "ram_gib", "ssd_gib"}
         assert spec["task"] == key
         journal = json.loads((root / "journal/journal.json").read_text())
-        record, = journal["allocations"].values()
-        assert record["broker_key"] == key and record["phase"] == "create_pending"
-        assert record["approved_by"] == "first" and record["lifecycle_owner"] == "pve-fixture"
+        allocation, = journal["allocations"].values()
+        assert allocation["broker_key"] == key and allocation["phase"] == "create_pending"
+        assert allocation["approved_by"] == "first" and allocation["lifecycle_owner"] == "pve-fixture"
         if saved:
             if key != saved["key"]:
                 reply({"error": "Unsettled provisioning operation requires inspection"}, 409)
@@ -192,9 +192,9 @@ def main():
     elif route == "/dynamic/allocations/600/release":
         assert args == ["--request", "POST"]
         journal = json.loads((root / "journal/journal.json").read_text())
-        record, = journal["allocations"].values()
-        assert record["phase"] == "release_pending"
-        assert record["release"]["approved_by"] == "second"
+        allocation, = journal["allocations"].values()
+        assert allocation["phase"] == "release_pending"
+        assert allocation["release"]["approved_by"] == "second"
         assert saved["vm"]["state"] == "allocated"
         saved["vm"].update(power="stopped", state="released")
         write(state, saved)

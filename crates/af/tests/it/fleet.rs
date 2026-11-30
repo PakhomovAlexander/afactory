@@ -4478,7 +4478,7 @@ pools:
         effect["task"],
         first_plan["consent"]["effect"]["broker_key"]
     );
-    let journal: Value = serde_json::from_slice(&fs::read(journal_path).unwrap()).unwrap();
+    let journal: Value = serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
     schemas::valid(&schemas::validator("infra-journal-v3.json"), &journal);
     let mut invalid = journal;
     invalid["schema"] = json!("af/infra-journal@2");
