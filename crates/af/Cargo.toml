@@ -12,8 +12,10 @@ name = "af"
 path = "src/main.rs"
 
 [dependencies]
+af-check = { path = "../af-check" }
 af-project = { path = "../af-project" }
 af-scenario = { path = "../af-scenario" }
+base64 = "0.23.1"
 fs2 = "0.4.3"
 af-pipeline-config = { path = "../af-pipeline-config" }
 af-attempt = { path = "../af-attempt" }

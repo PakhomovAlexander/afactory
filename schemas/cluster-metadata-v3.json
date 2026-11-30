@@ -1,0 +1,559 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Cluster metadata CLI result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "context", "command", "outcome"],
+  "properties": {
+    "schema": {"const": "af/cluster-metadata@3"},
+    "context": {"type": "string"},
+    "command": {
+      "enum": ["plan", "attach", "status", "probe", "apply", "snapshot", "reconcile"]
+    },
+    "outcome": {}
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "command": {"const": "plan"}
+        }
+      },
+      "then": {
+        "properties": {
+          "outcome": {
+            "oneOf": [
+              {"$ref": "#/$defs/failure"},
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["ok", "value"],
+                "properties": {
+                  "ok": {"const": true},
+                  "value": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["plan_id", "profile", "effect", "deployment"],
+                    "properties": {
+                      "plan_id": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+                      "profile": {"$ref": "#/$defs/profile"},
+                      "effect": {"const": "create AF metadata identity and initial capacity if absent"},
+                      "deployment": {"const": "explicit_attach"}
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "command": {"const": "attach"}
+        }
+      },
+      "then": {
+        "properties": {
+          "outcome": {
+            "oneOf": [
+              {"$ref": "#/$defs/failure"},
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["ok", "value"],
+                "properties": {
+                  "ok": {"const": true},
+                  "value": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["created", "readback"],
+                    "properties": {
+                      "created": {"type": "boolean"},
+                      "readback": {"$ref": "#/$defs/snapshot"}
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "command": {"const": "status"}
+        }
+      },
+      "then": {
+        "properties": {
+          "outcome": {
+            "oneOf": [
+              {"$ref": "#/$defs/failure"},
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["ok", "value"],
+                "properties": {
+                  "ok": {"const": true},
+                  "value": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["metadata", "distributed_tasks", "replicated_artifacts", "readback"],
+                    "properties": {
+                      "metadata": {"const": "ready"},
+                      "distributed_tasks": {"const": "unsupported"},
+                      "replicated_artifacts": {"const": "unsupported"},
+                      "readback": {"$ref": "#/$defs/snapshot"}
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "command": {"const": "probe"}
+        }
+      },
+      "then": {
+        "properties": {
+          "outcome": {
+            "oneOf": [
+              {"$ref": "#/$defs/failure"},
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["ok", "value"],
+                "properties": {
+                  "ok": {"const": true},
+                  "value": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["voter", "header", "leader", "build"],
+                    "properties": {
+                      "voter": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+                      "header": {"$ref": "#/$defs/header"},
+                      "leader": {
+                        "oneOf": [
+                          {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+                          {"type": "null"}
+                        ]
+                      },
+                      "build": {"const": "3.7.4"}
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "command": {"const": "apply"}
+        }
+      },
+      "then": {
+        "properties": {
+          "outcome": {
+            "oneOf": [
+              {"$ref": "#/$defs/failure"},
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["ok", "value"],
+                "properties": {
+                  "ok": {"const": true},
+                  "value": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "voter",
+                      "header",
+                      "generation",
+                      "operation",
+                      "creation_revision",
+                      "replayed"
+                    ],
+                    "properties": {
+                      "voter": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+                      "header": {"$ref": "#/$defs/header"},
+                      "generation": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+                      "operation": {"$ref": "#/$defs/operation"},
+                      "creation_revision": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+                      "replayed": {"type": "boolean"}
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "command": {"const": "snapshot"}
+        }
+      },
+      "then": {
+        "properties": {
+          "outcome": {
+            "oneOf": [
+              {"$ref": "#/$defs/failure"},
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["ok", "value"],
+                "properties": {
+                  "ok": {"const": true},
+                  "value": {"$ref": "#/$defs/snapshot"}
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "command": {"const": "reconcile"}
+        }
+      },
+      "then": {
+        "properties": {
+          "outcome": {
+            "oneOf": [
+              {"$ref": "#/$defs/failure"},
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["ok", "value"],
+                "properties": {
+                  "ok": {"const": true},
+                  "value": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "wake",
+                      "watch_start",
+                      "compact_revision",
+                      "next_watch_revision",
+                      "readback"
+                    ],
+                    "properties": {
+                      "wake": {
+                        "enum": ["idle", "changed", "compacted"]
+                      },
+                      "watch_start": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+                      "compact_revision": {
+                        "oneOf": [
+                          {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+                          {"type": "null"}
+                        ]
+                      },
+                      "next_watch_revision": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 18446744073709551615
+                      },
+                      "readback": {"$ref": "#/$defs/snapshot"}
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "etcd_version",
+        "cluster_id",
+        "generation",
+        "namespace",
+        "slots",
+        "budget",
+        "tls",
+        "recovery_ref",
+        "voters"
+      ],
+      "properties": {
+        "schema": {"const": "af/cluster-profile@1"},
+        "etcd_version": {"const": "3.7.4"},
+        "cluster_id": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+        "generation": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+        "namespace": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+        "slots": {"type": "integer", "minimum": 1, "maximum": 128},
+        "budget": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ca", "certificate", "private_key"],
+          "properties": {
+            "ca": {"type": "string", "pattern": "^/"},
+            "certificate": {"type": "string", "pattern": "^/"},
+            "private_key": {"type": "string", "pattern": "^/"},
+            "token_file": {
+              "oneOf": [
+                {"type": "string", "pattern": "^/"},
+                {"type": "null"}
+              ]
+            }
+          }
+        },
+        "recovery_ref": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+        "voters": {
+          "type": "object",
+          "propertyNames": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "member_id",
+              "endpoint",
+              "peer_endpoint",
+              "physical_host",
+              "failure_domain",
+              "storage_ref"
+            ],
+            "properties": {
+              "member_id": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+              "endpoint": {"type": "string", "pattern": "^https://[a-zA-Z0-9.-]{1,253}:[1-9][0-9]{0,4}$"},
+              "peer_endpoint": {
+                "type": "string",
+                "pattern": "^https://[a-zA-Z0-9.-]{1,253}:[1-9][0-9]{0,4}$"
+              },
+              "physical_host": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+              "failure_domain": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+              "storage_ref": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"}
+            }
+          },
+          "minProperties": 3,
+          "maxProperties": 3
+        }
+      }
+    },
+    "operation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "id", "generation", "action"],
+      "properties": {
+        "schema": {"const": "af/cluster-operation@1"},
+        "id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+        "generation": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+        "action": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "worker", "expected_epoch"],
+              "properties": {
+                "kind": {"const": "advance_epoch"},
+                "worker": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+                "expected_epoch": {"type": "integer", "minimum": 0, "maximum": 18446744073709551614}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "worker", "epoch", "assignment", "budget"],
+              "properties": {
+                "kind": {"const": "claim"},
+                "worker": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+                "epoch": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+                "assignment": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+                "budget": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "worker", "epoch", "assignment"],
+              "properties": {
+                "kind": {"const": "acknowledge"},
+                "worker": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+                "epoch": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+                "assignment": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "capacity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "slots", "budget", "epochs"],
+      "properties": {
+        "schema": {"const": "af/cluster-capacity@1"},
+        "slots": {"type": "integer", "minimum": 0, "maximum": 128},
+        "budget": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+        "epochs": {
+          "type": "object",
+          "propertyNames": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+          "maxProperties": 128
+        }
+      }
+    },
+    "label": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+    "id": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+    "digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "object": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cluster", "generation", "namespace", "version", "content_id", "length"],
+      "properties": {
+        "cluster": {"$ref": "#/$defs/id"},
+        "generation": {"$ref": "#/$defs/label"},
+        "namespace": {"$ref": "#/$defs/label"},
+        "version": {"$ref": "#/$defs/label"},
+        "content_id": {"$ref": "#/$defs/digest"},
+        "length": {"type": "integer", "minimum": 0, "maximum": 67108864}
+      }
+    },
+    "taskTarget": {
+      "type": "object", "additionalProperties": false,
+      "required": ["owner", "plan", "node", "acknowledge"],
+      "properties": {
+        "owner": {"$ref": "#/$defs/digest"},
+        "plan": {"$ref": "#/$defs/digest"},
+        "node": {"type": "string", "maxLength": 1024,
+                 "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}(\\.[A-Za-z0-9][A-Za-z0-9_-]{0,127})*$"},
+        "acknowledge": {"$ref": "#/$defs/label"}
+      }
+    },
+    "artifactInput": {
+      "type": "object", "additionalProperties": false, "required": ["kind", "object", "target"],
+      "properties": {
+        "kind": {"enum": ["work", "gate"]},
+        "object": {"$ref": "#/$defs/object"},
+        "target": {"$ref": "#/$defs/taskTarget"}
+      }
+    },
+    "dispatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "operation", "assignment", "worker", "epoch", "budget"],
+      "properties": {
+        "schema": {"const": "af/cluster-dispatch@3"},
+        "operation": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+        "assignment": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+        "worker": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+        "epoch": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+        "budget": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+        "artifact_input": {"$ref": "#/$defs/artifactInput"}
+      }
+    },
+    "header": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cluster_id", "member_id", "revision", "raft_term"],
+      "properties": {
+        "cluster_id": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+        "member_id": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+        "revision": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+        "raft_term": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"}
+      }
+    },
+    "snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["voter", "header", "generation", "capacity", "pending", "receipt"],
+      "properties": {
+        "voter": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+        "header": {"$ref": "#/$defs/header"},
+        "generation": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+        "capacity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["value", "mod_revision", "create_revision", "version"],
+          "properties": {
+            "value": {"$ref": "#/$defs/capacity"},
+            "mod_revision": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+            "create_revision": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+            "version": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"}
+          }
+        },
+        "pending": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["value", "mod_revision", "create_revision", "version"],
+            "properties": {
+              "value": {"$ref": "#/$defs/dispatch"},
+              "mod_revision": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+              "create_revision": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+              "version": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"}
+            }
+          },
+          "maxItems": 128
+        },
+        "receipt": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "mod_revision", "create_revision", "version"],
+              "properties": {
+                "value": {"$ref": "#/$defs/operation"},
+                "mod_revision": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+                "create_revision": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+                "version": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"}
+              }
+            },
+            {"type": "null"}
+          ]
+        }
+      }
+    },
+    "failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "error"],
+      "properties": {
+        "ok": {"const": false},
+        "error": {
+          "enum": [
+            "invalid_input",
+            "invalid_plan",
+            "unavailable",
+            "unauthorized",
+            "ambiguous",
+            "identity_mismatch",
+            "unsupported_build",
+            "invalid_response",
+            "not_attached",
+            "conflict",
+            "retry_mismatch",
+            "capacity_exhausted",
+            "budget_exhausted",
+            "stale_epoch",
+            "already_assigned",
+            "missing_dispatch",
+            "bounds_exceeded"
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1021,6 +1021,11 @@ fn measure_contract(
     })
 }
 
+pub(super) const CLUSTER_ARTIFACT_INPUT_ENV: &str = "AF_CLUSTER_ARTIFACT_INPUT";
+
+type ClusterInputLoader =
+    dyn Fn(&TaskInvocationV1) -> Result<Option<tempfile::NamedTempFile>, String> + Send + Sync;
+
 pub struct CodeTaskDomain {
     policy_id: String,
     policy: CodeTaskPolicy,
@@ -1028,6 +1033,8 @@ pub struct CodeTaskDomain {
     warm: WarmCheckHost,
     rust_toolchain_mapping: Option<PathBuf>,
     remote: RemoteCheckHost,
+    cluster_input_loader: Option<Box<ClusterInputLoader>>,
+    cluster_inputs: std::sync::Mutex<BTreeMap<String, tempfile::NamedTempFile>>,
 }
 
 impl CodeTaskDomain {
@@ -1091,7 +1098,29 @@ impl CodeTaskDomain {
             warm: WarmCheckHost::default(),
             rust_toolchain_mapping: None,
             remote: RemoteCheckHost::default(),
+            cluster_input_loader: None,
+            cluster_inputs: Default::default(),
         })
+    }
+
+    pub fn with_cluster_input_loader(
+        mut self,
+        load: impl Fn(&TaskInvocationV1) -> Result<Option<tempfile::NamedTempFile>, String>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.cluster_input_loader = Some(Box::new(load));
+        self
+    }
+
+    pub fn validate_cluster_input(&self, work: bool) -> Result<(), String> {
+        if self.policy.require_container || (!work && self.policy.warm.is_some()) {
+            return Err(
+                "Cluster artifact execution requires trusted-local isolation and cold Gates".into(),
+            );
+        }
+        Ok(())
     }
 
     /// Resolve a `[warm] caches` kind through the machine's cache policy, as a Gate resolves
@@ -1383,6 +1412,7 @@ impl CodeTaskDomain {
         cancellation: Option<&std::sync::atomic::AtomicBool>,
         observed: &mut GateObservation,
     ) -> Result<(ArtifactInputV1, Vec<String>), String> {
+        let cluster_input = self.take_cluster_input(input);
         let source = input.inputs.get("source").ok_or("Check needs source")?;
         let (snapshot_id, snapshot, manifest) = source_snapshot(cas, source)?;
         // The pipeline chose the remote checks (ADR-0140); their target is settled before any
@@ -1548,6 +1578,15 @@ impl CodeTaskDomain {
                 .iter()
                 .flat_map(RustupHome::environment)
                 .fold(runner, |runner, (key, value)| runner.with_env(key, value));
+            if let Some(file) = &cluster_input {
+                runner = runner.with_local_env(
+                    CLUSTER_ARTIFACT_INPUT_ENV,
+                    file.path()
+                        .to_str()
+                        .ok_or("Cluster artifact input path is not UTF-8")?,
+                );
+            }
+
             let mut toolchain_evidence = None;
             let mut native_digest = None;
             if let Some(request) = self
@@ -2954,6 +2993,18 @@ impl CodeTaskDomain {
 }
 
 impl TaskOperatorHost for CodeTaskDomain {
+    fn admit_execution(&self, input: &TaskInvocationV1) -> Result<(), String> {
+        if let Some(load) = &self.cluster_input_loader
+            && let Some(file) = load(input)?
+        {
+            self.cluster_inputs
+                .lock()
+                .map_err(|e| e.to_string())?
+                .insert(input.node.clone(), file);
+        }
+        Ok(())
+    }
+
     fn prepare_context(
         &self,
         cas: &Cas,
@@ -3159,6 +3210,14 @@ impl CodeTaskDomain {
 }
 
 impl TaskDomain for CodeTaskDomain {
+    fn take_cluster_input(&self, input: &TaskInvocationV1) -> Option<tempfile::NamedTempFile> {
+        self.cluster_input_loader.as_ref()?;
+        self.cluster_inputs
+            .lock()
+            .expect("cluster input files")
+            .remove(&input.node)
+    }
+
     fn admit_checks(&self, cas: &Cas, task: &TaskRevisionV1) -> Result<(), String> {
         self.admit_toolchains(cas, task)
     }

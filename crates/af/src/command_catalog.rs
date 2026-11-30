@@ -33,7 +33,7 @@ pub(crate) enum State {
     /// af's machine-local state: the Provider and Project registries and Project Stores,
     /// configuration, installed releases, shell completions and man pages, telemetry and caches.
     Machine,
-    /// Something off this machine: the gate branches and draft pull request of a Remote Check.
+    /// State off this machine, such as a Remote Check or a cluster artifact replica.
     Remote,
 }
 
@@ -193,6 +193,28 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ("af infra controller-init", writes(&[(Machine, None)])),
     ("af cluster", READS),
     ("af cluster inbox", READS),
+    ("af cluster init", writes(&[(Remote, Some("--apply"))])),
+    ("af cluster status", READS),
+    ("af cluster metadata apply", writes(&[(Remote, None)])),
+    ("af cluster metadata snapshot", READS),
+    ("af cluster metadata reconcile", READS),
+    ("af cluster metadata probe", READS),
+    ("af cluster artifacts publish", writes(&[(Remote, None)])),
+    (
+        "af cluster artifacts fetch",
+        writes(&[(Remote, Some("while pinning the read")), (Files, None)]),
+    ),
+    (
+        "af cluster artifacts admit-work",
+        writes(&[(Remote, None), (Files, None)]),
+    ),
+    (
+        "af cluster artifacts admit-gate",
+        writes(&[(Remote, None), (Files, None)]),
+    ),
+    ("af cluster artifacts repair", writes(&[(Remote, None)])),
+    ("af cluster artifacts release", writes(&[(Remote, None)])),
+    ("af cluster artifacts collect", writes(&[(Remote, None)])),
     ("af provider detect", writes(&[(Machine, Some("--apply"))])),
     ("af provider disable", writes(&[(Machine, None)])),
     ("af provider enable", writes(&[(Machine, None)])),
@@ -271,7 +293,10 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
             tokens: Tokens::Charges(Some("--execute")),
             ..writes(&[
                 (Store, None),
-                (Remote, Some("--execute, a pipeline with remote checks")),
+                (
+                    Remote,
+                    Some("--execute, a pipeline with remote checks or captured cluster inputs"),
+                ),
             ])
         },
     ),
@@ -297,7 +322,13 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
         "af task run",
         Effects {
             tokens: Tokens::Charges(None),
-            ..writes(&[(Store, None), (Remote, REMOTE_CHECKS)])
+            ..writes(&[
+                (Store, None),
+                (
+                    Remote,
+                    Some("a pipeline with remote checks or captured cluster inputs"),
+                ),
+            ])
         },
     ),
     ("af task wait", READS),

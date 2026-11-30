@@ -13,6 +13,7 @@ name = "af"
 version = "0.15.3-rc.4"
 dependencies = [
  "af-attempt",
+ "af-check",
  "af-contracts",
  "af-graph",
  "af-pipeline-config",
@@ -30,6 +31,7 @@ dependencies = [
  "af-source-issue",
  "af-store",
  "af-telemetry",
+ "base64",
  "clap",
  "clap_complete",
  "clap_mangen",

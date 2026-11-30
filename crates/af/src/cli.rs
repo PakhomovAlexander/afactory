@@ -125,7 +125,7 @@ pub(crate) enum Command {
     /// Connect to an infrastructure scope and observe hosts and allocations
     #[command(display_order = 33)]
     Infra(crate::fleet::InfraArgs),
-    /// Discover Project Task origins and inspect pending Decisions
+    /// Attach cluster metadata and discover Project Task origins
     #[command(display_order = 34)]
     Cluster(crate::fleet::ClusterArgs),
     /// Orchestrate Tasks, decisions, waits and bounded actions
@@ -3361,6 +3361,28 @@ mod tests {
             .collect();
         assert_eq!(names[..2], ["status", "update"]);
         assert_eq!(names.last(), Some(&"optimize"));
+    }
+
+    #[test]
+    fn cluster_artifact_subcommands_describe_their_operations() {
+        let root = super::Af::command();
+        let cluster = root.find_subcommand("cluster").unwrap();
+        let artifacts = cluster.find_subcommand("artifacts").unwrap();
+        for command in [
+            artifacts,
+            cluster.find_subcommand("artifact-serve").unwrap(),
+        ]
+        .into_iter()
+        .chain(artifacts.get_subcommands())
+        {
+            assert!(
+                command
+                    .get_about()
+                    .is_some_and(|help| !help.to_string().trim().is_empty()),
+                "missing description for {}",
+                command.get_name()
+            );
+        }
     }
 
     /// Every argument of every visible command says what it is: `--help` is a command's

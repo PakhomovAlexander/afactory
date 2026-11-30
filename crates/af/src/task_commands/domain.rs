@@ -154,7 +154,7 @@ pub(crate) fn remote_check_mapping() -> Result<Option<PathBuf>, String> {
 /// It survives every resume, since a log only grows, and differs between Stores, since the
 /// opening names a writer that carries 64 bits of operating-system randomness beside the PID
 /// and the Store's own clock (ADR-0140).
-fn task_owner(database: &Path, task_id: &str) -> Result<String, String> {
+pub(super) fn task_owner(database: &Path, task_id: &str) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let store = EventStore::open_read_only(database).map_err(|e| e.to_string())?;
     let run_id = af_store::store::task::task_run_id(task_id).map_err(|e| e.to_string())?;

@@ -178,6 +178,21 @@
     ],
     "schemas/implementation-startup-failure-v1.json": [
       "af/implementation-startup-failure@1"
+    ],
+    "schemas/cluster-artifacts-v4.json": [
+      "af/cluster-artifacts@4",
+      "admit-work",
+      "admit-gate",
+      "af/cluster-artifact-topology@1",
+      "af/cluster-artifact-version@1",
+      "af/cluster-artifact-index@1"
+    ],
+    "schemas/cluster-metadata-v3.json": [
+      "af/cluster-metadata@3",
+      "af/cluster-dispatch@3"
+    ],
+    "schemas/cluster-task-inputs-v1.json": [
+      "af/cluster-task-inputs@1"
     ]
   },
   "targets": [
@@ -205,7 +220,7 @@
       ".github/workflows/ci.yml": "27944b207fc1e97dcde3b3647647b0c6666f0ddaa21ae7c32ce895dba8bcbe6b",
       ".github/workflows/validate.yml": "7bed3a4f0ed7a56e6c924f19fc76571fe7f02576b2232aa7c4f33432133b5bd6",
       "scripts/test-classes.py": "499257255511c410e370f8779d69fa3134d796dc707a23d1ecbc35689e9ecaa0",
-      ".config/test-classes.json": "26e64985c500c747f46729266c70541941d9bcd7dedb1811747e1e98b5a4ddbe"
+      ".config/test-classes.json": "5ceacb853f851d92385d8f98c5148045ac36f76612f5e299bccb06a41efae557"
     }
   }
 }

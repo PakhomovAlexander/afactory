@@ -408,6 +408,8 @@ struct RunAuthority {
     kind_package: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     import_locks: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cluster_inputs: crate::cluster::artifacts::TaskInputs,
     /// What delivery does about `.af/` paths the declared layout does not name, as the project
     /// declared it at plan time. Part of the captured project policy identity, so editing
     /// `.af/af.toml` afterwards cannot change what an admitted plan agreed to. The default is
@@ -932,6 +934,7 @@ fn capture_authority_with_packages(
         slot_workers,
         kind_package: catalog.kinds.get(task_kind).cloned(),
         import_locks,
+        cluster_inputs: crate::cluster::artifacts::load_task_inputs(cas, manifest)?,
         delivery_undeclared_af_paths,
     };
     let id = cas
@@ -2806,6 +2809,7 @@ fn start_captured(
         now: deadline_base,
         wall_ms: wall,
     };
+    let cluster_bound = authority.cluster_inputs.contains_key(&revision.task_id);
     let prepared = match presentation {
         Presentation::Print => match selection::prepare(
             &cas,
@@ -2828,6 +2832,10 @@ fn start_captured(
     let Some(selected) = prepared else {
         return Ok(Started::Code(1));
     };
+    if cluster_bound && matches!(&selected, selection::PreparedSelection::Generation { .. }) {
+        return Err("Cluster artifact inputs require a captured implementation Pipeline".into());
+    }
+
     let selected = match selected {
         selection::PreparedSelection::Selected(selected) => selected,
         selection::PreparedSelection::Generation { .. } if presentation == Presentation::Silent => {
@@ -2900,6 +2908,7 @@ fn start_captured(
         &compiler,
         &state,
         &options.repo,
+        &revision.task_id,
     )?;
     let models = model_bindings(&plan, &graph, &adapters)?;
     let domain = ProviderTaskDomain {
@@ -3310,6 +3319,81 @@ pub(super) fn restore_experimental_slots(
     Ok(compiler)
 }
 
+fn validate_cluster_node(
+    graph: &CompiledTask,
+    plan: &ExecutionPlan,
+    node: &str,
+    work: bool,
+) -> Result<(), String> {
+    use af_contracts::task::pipeline::TaskOperatorV1;
+    use af_contracts::task::plan::WorkerExecutionV4;
+    use af_graph::task::CompiledOperator;
+
+    let valid = graph
+        .nodes
+        .get(node)
+        .is_some_and(|definition| match &definition.operator {
+            CompiledOperator::Primitive {
+                operator: TaskOperatorV1::Worker { slot },
+                ..
+            } if work => plan
+                .bindings
+                .get(slot)
+                .is_some_and(|binding| matches!(binding.execution, WorkerExecutionV4::Command {})),
+            CompiledOperator::Primitive {
+                operator:
+                    TaskOperatorV1::Check {
+                        checks,
+                        remote_checks,
+                    },
+                ..
+            } if !work => !checks.is_empty() && remote_checks.is_empty(),
+            _ => false,
+        });
+    if !valid {
+        return Err(format!(
+            "Cluster input for {node} requires a captured command Worker or local Gate of the declared kind"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn cluster_claim(
+    id: &str,
+    node: &str,
+    repo: &Path,
+    state: Option<&Path>,
+) -> Result<(crate::cluster::artifacts::TaskInput, String, String), String> {
+    let opened = open_task(id, repo, state)?;
+    if matches!(opened.task.phase, TaskPhaseV1::Finished { .. }) {
+        return Err("A finished Task has no new cluster dispatch".into());
+    }
+    let plan_id = opened.task.plan_id.ok_or("Task has no recorded plan")?;
+    let plan: ExecutionPlan = artifact(&opened.cas, &plan_id, EXECUTION_PLAN_V6)?;
+    if plan.preparation.is_some() {
+        return Err("Cluster artifact dispatch requires the reviewed execution plan".into());
+    }
+    let authority: RunAuthority = serde_json::from_value(
+        opened
+            .cas
+            .get_json(&plan.authority.policy_id)
+            .map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    if authority.schema != provider_admission::RUN_AUTHORITY_SCHEMA {
+        return Err("Task has an unsupported captured authority".into());
+    }
+    let binding = authority
+        .cluster_inputs
+        .get(id)
+        .and_then(|inputs| inputs.get(node))
+        .ok_or("Task has no captured cluster input for this node")?;
+    let graph = artifact(&opened.cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
+    validate_cluster_node(&graph, &plan, node, binding.is_work())?;
+    let owner = domain::task_owner(&opened.state.join("events.sqlite"), id)?;
+    Ok((binding.clone(), owner, plan_id))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn captured_domain(
     cas: &Cas,
@@ -3320,12 +3404,43 @@ fn captured_domain(
     compiler: &TaskPlanCompiler,
     state: &Path,
     repo: &Path,
+    task_id: &str,
 ) -> Result<Box<dyn TaskDomain>, String> {
+    let cluster_inputs = authority.cluster_inputs.get(task_id);
+    if let Some(inputs) = cluster_inputs {
+        if profile != TaskKindProfile::Implementation || authority.review_policy_id.is_some() {
+            return Err("Cluster artifact inputs require the native implementation domain".into());
+        }
+        for (node, input) in inputs {
+            validate_cluster_node(&graph, plan, node, input.is_work())?;
+        }
+    }
     match profile {
-        TaskKindProfile::Implementation if authority.review_policy_id.is_none() => Ok(Box::new(
-            domain::code_domain(cas, authority.code_policy_id()?, graph, state, repo)?
-                .with_cache_source_resolver(crate::caches::resolve_kind),
-        )),
+        TaskKindProfile::Implementation if authority.review_policy_id.is_none() => {
+            let mut domain =
+                domain::code_domain(cas, authority.code_policy_id()?, graph, state, repo)?
+                    .with_cache_source_resolver(crate::caches::resolve_kind);
+            if let Some(inputs) = cluster_inputs {
+                for input in inputs.values() {
+                    domain.validate_cluster_input(input.is_work())?;
+                }
+                let inputs = inputs.clone();
+                let database = state.join("events.sqlite");
+                let task_id = task_id.to_owned();
+                domain = domain.with_cluster_input_loader(move |invocation| {
+                    let Some(declared) = inputs.get(&invocation.node) else {
+                        return Ok(None);
+                    };
+                    let owner = domain::task_owner(&database, &task_id)?;
+                    let file =
+                        crate::cluster::artifacts::prepare_task_input(declared, owner, invocation)?;
+                    #[cfg(debug_assertions)]
+                    runs::observation_barrier("cluster-input-acknowledged")?;
+                    Ok(Some(file))
+                });
+            }
+            Ok(Box::new(domain))
+        }
         TaskKindProfile::Review
         | TaskKindProfile::Implementation
         | TaskKindProfile::ReviewedImplementation
@@ -3405,8 +3520,8 @@ fn execute(
         }
         crate::interrupt::check()?;
     }
-    // So is work the free-disk floor stopped before a Worker started (ADR-0144).
-    if let Some(refusal) = runtime.disk_refusal() {
+    // A host prerequisite may leave the Task resumable before the Attempt starts.
+    if let Some(refusal) = runtime.execution_refusal() {
         return Err(refusal);
     }
     let report = report?;
@@ -3699,6 +3814,11 @@ pub(super) fn run(
     let graph: CompiledTask = artifact(&cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
     compiler = restore_experimental_slots(compiler, &graph)?;
     if plan.preparation.is_some() {
+        if authority.cluster_inputs.contains_key(id) {
+            return Err(
+                "Cluster artifact inputs require a captured implementation Pipeline".into(),
+            );
+        }
         return planning::resume(
             cas, store, authority, compiler, projection, plan, graph, json,
         );
@@ -3747,6 +3867,7 @@ pub(super) fn run(
         &compiler,
         &state,
         repo,
+        id,
     )?;
     let models = model_bindings(&plan, &graph, &adapters)?;
     let domain = ProviderTaskDomain {

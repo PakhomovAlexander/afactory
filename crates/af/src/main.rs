@@ -7,6 +7,7 @@ mod agent_setup;
 mod backlog;
 mod caches;
 mod cli;
+mod cluster;
 mod command_catalog;
 mod config;
 mod doctor;
@@ -1316,6 +1317,13 @@ fn exit_interrupted(
                 "interrupted by {signal}; native login stopped. Inspect the non-secret recovery status; a new login requires a fresh private host permission"
             ),
             login_status(argv),
+        )
+    } else if prefix == "af cluster" {
+        (
+            format!(
+                "interrupted by {signal}; reconcile the acknowledgement and executor state before issuing a new dispatch"
+            ),
+            None,
         )
     } else {
         (

@@ -147,6 +147,7 @@
       "build_metadata": "functional",
       "catalog_digest": "functional",
       "cli_surface": "uix",
+      "cluster_metadata": "functional",
       "common": "e2e",
       "doctor": "e2e",
       "fake_models": "e2e",

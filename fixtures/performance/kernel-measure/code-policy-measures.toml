@@ -5,7 +5,7 @@
 # measured Snapshot against the digest below before any candidate import or build, then supplies
 # one judged probe-region sample per kernel repetition. `[warm]` must bind `cargo_target` (and a
 # Cargo home or Cache Snapshot holding the locked dependencies): the build is offline.
-# Protected harness digest: sha256:c67e5323b929a2a5e252a92e5bb080ee61015182dff95d1aa3a3be5cd8ecdec5 (866 files).
+# Protected harness digest: sha256:06b1469471d8d6d7b6817b217662219c76267e2ca0d3ce8eb6aa6d77f9ef64c8 (866 files).
 # The objectives compare the kernel's elapsed_ms. Inner metric: pending, because the inner wall_ms metric is recorded in every Measurement but no staged objective selects it until the guard's real kernel integration and tampered-candidate tests are accepted on the sealed source and a reviewed human change installs and selects it.
 
 [measures.perf_canonical_serialize_small]
@@ -37,7 +37,7 @@ value = "import sys\nsys.path[:] = [entry for entry in sys.path if entry not in 
 provenance = "literal"
 
 [[measures.perf_canonical_serialize_small.command.args]]
-value = "sha256:c67e5323b929a2a5e252a92e5bb080ee61015182dff95d1aa3a3be5cd8ecdec5"
+value = "sha256:06b1469471d8d6d7b6817b217662219c76267e2ca0d3ce8eb6aa6d77f9ef64c8"
 provenance = "literal"
 
 [[measures.perf_canonical_serialize_small.command.args]]
@@ -93,7 +93,7 @@ value = "import sys\nsys.path[:] = [entry for entry in sys.path if entry not in 
 provenance = "literal"
 
 [[measures.perf_canonical_validate_small.command.args]]
-value = "sha256:c67e5323b929a2a5e252a92e5bb080ee61015182dff95d1aa3a3be5cd8ecdec5"
+value = "sha256:06b1469471d8d6d7b6817b217662219c76267e2ca0d3ce8eb6aa6d77f9ef64c8"
 provenance = "literal"
 
 [[measures.perf_canonical_validate_small.command.args]]
@@ -149,7 +149,7 @@ value = "import sys\nsys.path[:] = [entry for entry in sys.path if entry not in 
 provenance = "literal"
 
 [[measures.perf_cas_raw_get_small.command.args]]
-value = "sha256:c67e5323b929a2a5e252a92e5bb080ee61015182dff95d1aa3a3be5cd8ecdec5"
+value = "sha256:06b1469471d8d6d7b6817b217662219c76267e2ca0d3ce8eb6aa6d77f9ef64c8"
 provenance = "literal"
 
 [[measures.perf_cas_raw_get_small.command.args]]
@@ -205,7 +205,7 @@ value = "import sys\nsys.path[:] = [entry for entry in sys.path if entry not in 
 provenance = "literal"
 
 [[measures.perf_cas_typed_get_small.command.args]]
-value = "sha256:c67e5323b929a2a5e252a92e5bb080ee61015182dff95d1aa3a3be5cd8ecdec5"
+value = "sha256:06b1469471d8d6d7b6817b217662219c76267e2ca0d3ce8eb6aa6d77f9ef64c8"
 provenance = "literal"
 
 [[measures.perf_cas_typed_get_small.command.args]]

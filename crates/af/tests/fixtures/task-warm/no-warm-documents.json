@@ -61,7 +61,7 @@
       "wall_ms": 45000
     },
     "providers": {},
-    "schema": "af.task-run-authority/2"
+    "schema": "af.task-run-authority/3"
   },
   "revision": {
     "artifact_id": "<run:1>",

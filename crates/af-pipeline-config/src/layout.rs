@@ -183,6 +183,12 @@ pub const LAYOUT: &[Entry] = &[
         "Task packages, kinds, selection, providers",
     ),
     file(
+        "cluster-task-inputs.json",
+        Writer::Human,
+        Versioning::Versioned,
+        "cluster artifact inputs for Task Work and Gates",
+    ),
+    file(
         "rules.md",
         Writer::Human,
         Versioning::Versioned,
