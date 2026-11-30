@@ -1106,9 +1106,34 @@
       ],
       "schemas": [
         "schemas/cluster-identity-v1.json",
-        "schemas/cluster-metadata-v1.json",
+        "schemas/cluster-metadata-v3.json",
         "schemas/cluster-operation-v1.json",
         "schemas/cluster-profile-v1.json"
+      ]
+    },
+    {
+      "name": "cluster-artifacts",
+      "reader_writer": [
+        "crates/af/src/cluster/artifacts.rs",
+        "crates/af/src/cluster/artifacts/native.rs",
+        "crates/af/src/cluster/etcd.rs",
+        "crates/af/src/cluster/etcd/artifact.rs"
+      ],
+      "semantic_owner": [
+        "crates/af/src/cluster/artifacts/replica.rs",
+        "crates/af/src/cluster/artifacts/transport.rs",
+        "crates/af/src/cluster/transitions.rs",
+        "crates/af/src/cluster/etcd/artifact.rs"
+      ],
+      "tests": [
+        "crates/af/src/cluster/artifacts.rs",
+        "crates/af/src/cluster/artifacts/replica.rs",
+        "crates/af/tests/it/cluster_metadata.rs",
+        "scripts/durability-e2e/test_cluster_artifacts.py"
+      ],
+      "schemas": [
+        "schemas/cluster-artifacts-v4.json",
+        "schemas/cluster-task-inputs-v1.json"
       ]
     }
   ],

@@ -141,6 +141,11 @@ enum ClusterCommand {
     Status(crate::cluster::ConnectionArgs),
     /// Apply or read bounded AF metadata transitions
     Metadata(crate::cluster::MetadataArgs),
+    /// Publish, fetch or claim Task inputs with verified bytes for a configured namespace
+    Artifacts(crate::cluster::artifacts::ArtifactArgs),
+    /// Serve the namespace and operation selected by a forced SSH command
+    #[command(hide = true)]
+    ArtifactServe(crate::cluster::artifacts::ServeArgs),
     /// Read waiting Tasks and Decisions from independently authorized Project origins
     Inbox(ReadArgs),
     /// Serve a single owner-authorized registered Workspace over a forced SSH command
@@ -189,6 +194,10 @@ pub(crate) fn cluster(args: ClusterArgs) -> Result<i32, String> {
         }
         Some(ClusterCommand::Metadata(args)) => {
             return Ok(crate::cluster::metadata(args));
+        }
+        Some(ClusterCommand::Artifacts(args)) => return Ok(crate::cluster::artifacts::run(args)),
+        Some(ClusterCommand::ArtifactServe(args)) => {
+            return Ok(crate::cluster::artifacts::serve(args));
         }
         Some(ClusterCommand::Inbox(read)) => (View::Inbox, read),
         None => (

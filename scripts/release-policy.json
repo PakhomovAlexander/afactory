@@ -178,6 +178,21 @@
     ],
     "schemas/implementation-startup-failure-v1.json": [
       "af/implementation-startup-failure@1"
+    ],
+    "schemas/cluster-artifacts-v4.json": [
+      "af/cluster-artifacts@4",
+      "admit-work",
+      "admit-gate",
+      "af/cluster-artifact-topology@1",
+      "af/cluster-artifact-version@1",
+      "af/cluster-artifact-index@1"
+    ],
+    "schemas/cluster-metadata-v3.json": [
+      "af/cluster-metadata@3",
+      "af/cluster-dispatch@3"
+    ],
+    "schemas/cluster-task-inputs-v1.json": [
+      "af/cluster-task-inputs@1"
     ]
   },
   "targets": [

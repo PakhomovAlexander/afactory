@@ -1,8 +1,8 @@
 # Cluster metadata attachment
 
 AF can attach a named profile to an existing three-voter etcd v3.7.4 deployment. The metadata
-capability has its own readiness result. Distributed Task execution, artifact replication,
-worker enrollment and drain require later integration. Existing standalone Tasks keep using their
+capability has its own readiness result. An optional [artifact topology](cluster-artifacts.md) enables filesystem replicas.
+Distributed Task execution, worker enrollment and drain require later integration. Existing standalone Tasks keep using their
 local Store and can start without a cluster profile. `af cluster` and `af cluster inbox` retain
 their Project discovery behavior.
 
@@ -102,7 +102,7 @@ in this slice. [etcd disaster recovery](https://etcd.io/docs/v3.6/op-guide/recov
 
 ## Readback and transitions
 
-Cluster metadata commands print `af/cluster-metadata@1` on stdout and return exit 1 for typed
+Cluster metadata commands print `af/cluster-metadata@3` on stdout and return exit 1 for typed
 refusals. `status` requires a linearizable read of the attached generation and checks the voter
 list. The readback revision comes from the KV transaction. `metadata probe` exposes the
 reporting member's local identity, term and leader view for fault evidence.
@@ -140,9 +140,11 @@ For example, a claim after worker epoch 1 has been established:
 - `acknowledge` compares the `worker`, `epoch` and `assignment` of an existing pending dispatch.
   The same transaction records the acknowledgement and removes the pending key. It retains the
   assignment and the capacity debit pending a future physical release protocol.
-- A matching retry returns the original creation revision and `replayed: true`. A changed request
-  with the same ID returns `retry_mismatch`. Treat historical receipts as reconciliation of past
-  authority. A current epoch is still needed for a new transition.
+- An [artifact-bound Work or Gate dispatch](cluster-artifacts.md#admit-work-and-gates)
+  carries the exact object and native Task execution intent in its `af/cluster-dispatch@3`
+  record. Claim it through the artifact entrypoints. The native Task acknowledges after a
+  fresh verified read. The immutable assignment survives acknowledgement for exact replay.
+  Profile generation, attachment, catalog revision and the read pin fence both operations.
 - An exhausted slot or budget, stale epoch, immutable assignment, missing dispatch or out-of-bounds
   transition produces a typed refusal. Compare conflicts retry from a fresh revision up to four
   attempts, then return `conflict`. Transport loss before a write returns `unavailable` when no

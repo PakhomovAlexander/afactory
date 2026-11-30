@@ -13,6 +13,7 @@ name = "af"
 version = "0.15.3-rc.4"
 dependencies = [
  "af-attempt",
+ "af-check",
  "af-contracts",
  "af-graph",
  "af-pipeline-config",

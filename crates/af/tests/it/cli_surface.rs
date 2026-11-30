@@ -2726,6 +2726,10 @@ fn schema_show_prints_every_id_af_help_json_lists() {
         listed.contains(&"af/command-catalog@1".to_owned()),
         "{listed:?}"
     );
+    assert!(
+        listed.iter().any(|id| id == "af/cluster-artifacts@4"),
+        "missing the cluster artifacts schema: {listed:?}"
+    );
     assert!(listed.len() >= 20, "{listed:?}");
     // Service contracts retain their established af.NAME/N identities. Check all ten,
     // even if a future edit accidentally drops one from both the topic and shipped table.

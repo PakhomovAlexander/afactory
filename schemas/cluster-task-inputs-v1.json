@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Captured cluster artifact inputs for native Task nodes",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "tasks"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/cluster-task-inputs@1"
+    },
+    "tasks": {
+      "type": "object",
+      "maxProperties": 128,
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "minProperties": 1,
+        "maxProperties": 128,
+        "propertyNames": {
+          "type": "string",
+          "maxLength": 1024,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}(\\.[A-Za-z0-9][A-Za-z0-9_-]{0,127})*$"
+        },
+        "additionalProperties": {
+          "$ref": "#/$defs/input"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "label": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,19}$"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "object": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cluster",
+        "generation",
+        "namespace",
+        "version",
+        "content_id",
+        "length"
+      ],
+      "properties": {
+        "cluster": {
+          "$ref": "#/$defs/id"
+        },
+        "generation": {
+          "$ref": "#/$defs/label"
+        },
+        "namespace": {
+          "$ref": "#/$defs/label"
+        },
+        "version": {
+          "$ref": "#/$defs/label"
+        },
+        "content_id": {
+          "$ref": "#/$defs/digest"
+        },
+        "length": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 67108864
+        }
+      }
+    },
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "context",
+        "kind",
+        "object",
+        "acknowledge",
+        "assignment",
+        "worker",
+        "epoch"
+      ],
+      "properties": {
+        "context": {
+          "$ref": "#/$defs/label"
+        },
+        "acknowledge": {
+          "$ref": "#/$defs/label"
+        },
+        "assignment": {
+          "$ref": "#/$defs/label"
+        },
+        "worker": {
+          "$ref": "#/$defs/label"
+        },
+        "kind": {
+          "enum": [
+            "work",
+            "gate"
+          ]
+        },
+        "object": {
+          "$ref": "#/$defs/object"
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      }
+    }
+  }
+}

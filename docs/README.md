@@ -61,6 +61,7 @@ any af command ([design](design/tui.md)).
 | [`task-execution/preflight.md`](task-execution/preflight.md) | Offline orchestration checklist for source lineage, declared budgets and evidence ordering; advisory only. |
 | [`scenarios.md`](scenarios.md) | Durable Scenarios, signed decisions, bounded adapters, owned-file cleanup, interval/daily Ant scheduling, named Markdown result observation, pinned fresh Tasks and complete-loop roadmap admission. |
 | [Cluster metadata](cluster-metadata.md) | Opt-in etcd attachment, metadata readiness, and durable dispatch readback. |
+| [Cluster artifacts](cluster-artifacts.md) | Pinned filesystem replicas, verified raw fetch, repair and version collection. |
 | [Manual durability E2E](../scripts/durability-e2e/README.md) | Linux qualification runbook for native Scenarios and Ants, independent fixtures and a sanitized comparison baseline. |
 | [`ci-health-maintenance.md`](ci-health-maintenance.md) | Inactive Phase 1 production and hermetic CI observation, diagnosis, native field projection, report-only Scenario routing and staged independent watchdog units; no live activation. |
 | [`scenario-github-adapter.md`](scenario-github-adapter.md) | Optional installed GitHub Scenario adapter: private authority, exact locked-head publication, durable recovery, CI/merge observations and inert examples. |

@@ -1,5 +1,6 @@
 //! Opt-in attachment to the metadata service. Ordinary local commands never open this profile.
 
+pub(crate) mod artifacts;
 mod etcd;
 mod profile;
 mod transitions;
@@ -14,7 +15,7 @@ use etcd::Client;
 use profile::{Profile, input, label};
 use transitions::Operation;
 
-const DOCUMENT: &str = "af/cluster-metadata@1";
+const DOCUMENT: &str = "af/cluster-metadata@3";
 
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -38,6 +39,8 @@ pub(crate) enum Failure {
     AlreadyAssigned,
     MissingDispatch,
     BoundsExceeded,
+    MissingReplicaQuorum,
+    UnreadableBytes,
 }
 
 #[derive(Debug, Args)]
@@ -113,11 +116,19 @@ fn emit(context: &str, command: &str, outcome: Result<Value>) -> i32 {
 
 pub(crate) fn init(args: InitArgs) -> i32 {
     let command = if args.plan { "plan" } else { "attach" };
+    let profile = match Profile::load(&args.infra) {
+        Ok(profile) => profile,
+        Err(error) => return emit(&args.infra, command, Err(error)),
+    };
+    match artifacts::Topology::load(&args.infra, &profile) {
+        Ok(Some(topology)) => return artifacts::init(&args, &profile, &topology),
+        Ok(None) => {}
+        Err(error) => return artifacts::emit(&args.infra, command, Err(error)),
+    }
     emit(
         &args.infra,
         command,
         (|| {
-            let profile = Profile::load(&args.infra)?;
             let plan_id = profile.plan_id(&args.infra);
             if args.plan {
                 return Ok(json!({
@@ -138,20 +149,26 @@ pub(crate) fn init(args: InitArgs) -> i32 {
 }
 
 pub(crate) fn status(args: ConnectionArgs) -> i32 {
+    let profile = match Profile::load(&args.context) {
+        Ok(profile) => profile,
+        Err(error) => return emit(&args.context, "status", Err(error)),
+    };
+    match artifacts::Topology::load(&args.context, &profile) {
+        Ok(Some(topology)) => return artifacts::status(&args, &profile, &topology),
+        Ok(None) => {}
+        Err(error) => return artifacts::emit(&args.context, "status", Err(error)),
+    }
     emit(
         &args.context,
         "status",
-        (|| {
-            let profile = Profile::load(&args.context)?;
-            Client::with(&profile, args.voter.as_deref(), |client| {
-                client.membership()?;
-                let state = client.snapshot(None)?;
-                Ok(
-                    json!({"metadata": "ready", "distributed_tasks": "unsupported",
-                          "replicated_artifacts": "unsupported", "readback": state}),
-                )
-            })
-        })(),
+        Client::with(&profile, args.voter.as_deref(), |client| {
+            client.membership()?;
+            let state = client.snapshot(None)?;
+            Ok(
+                json!({"metadata": "ready", "distributed_tasks": "unsupported",
+                      "replicated_artifacts": "unsupported", "readback": state}),
+            )
+        }),
     )
 }
 
@@ -192,11 +209,11 @@ pub(crate) fn metadata(args: MetadataArgs) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::transitions::{Capacity, Identity};
     use super::*;
 
-    fn profile() -> Value {
+    pub(super) fn profile() -> Value {
         let voters: serde_json::Map<String, Value> = ["a", "b", "c"].into_iter().zip(11..).map(
             |(name, id)| (name.into(), json!({
                 "member_id": id.to_string(), "endpoint": format!("https://{name}.invalid:2379"),
@@ -253,7 +270,7 @@ mod tests {
             }},
         });
         validate(
-            include_str!("../../../schemas/cluster-metadata-v1.json"),
+            include_str!("../../../schemas/cluster-metadata-v3.json"),
             &document,
         );
     }

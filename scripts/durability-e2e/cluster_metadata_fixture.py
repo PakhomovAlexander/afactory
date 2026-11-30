@@ -21,6 +21,28 @@ def field(body, key):
 def update(state, body, header):
     rows = state["rows"]
     mutating = any("request_range" not in r for r in body.get("success", []))
+    compared = [field(comparison, "key") for comparison in body.get("compare", [])]
+    if state.get("expire_read_pin") and any("/operations/" in key for key in compared):
+        for key in list(rows):
+            if "/artifact-reads/" in key:
+                del rows[key]
+        state.pop("expire_read_pin")
+        state["revision"] += 1
+        header["revision"] = str(state["revision"])
+    retire = state.get("retire_on_replay")
+    if retire and not mutating and any(
+        key.endswith("/operations/" + retire["operation"]) for key in compared
+    ):
+        for part in ("/artifact-index", "/artifact-topology", "/artifact-reads/"):
+            assert any(part in key for key in compared), (part, compared)
+        index = next(row for key, row in rows.items() if key.endswith("/artifact-index"))
+        value = json.loads(field(index, "value"))
+        value["versions"][retire["version"]]["state"] = {"kind": "retired"}
+        state["revision"] += 1
+        header["revision"] = str(state["revision"])
+        index.update(value=base64.b64encode(json.dumps(value).encode()).decode(),
+                     mod_revision=header["revision"], version=str(int(index["version"]) + 1))
+        del state["retire_on_replay"]
     matched = True
     for comparison in body.get("compare", []):
         row = rows.get(field(comparison, "key"), {})
@@ -29,7 +51,12 @@ def update(state, body, header):
     if not matched:
         return {"header": header}, False
 
-    fault = state.get("drop") if mutating else None
+    fault = state.get("drop")
+    if fault and not any(
+        field(request["request_put"], "key").endswith("/operations/" + fault["operation"])
+        for request in body.get("success", []) if "request_put" in request
+    ):
+        fault = None
     if fault and not fault["commit"]:
         state["fault"] = {"operation": fault["operation"], "forwarded": False}
         return {}, True
@@ -109,6 +136,16 @@ def client(state, argv, body):
             return {"result": {"header": identity, "canceled": True, "compact_revision": str(state["compact"])}}, False
         events = [{"kv": row} for row in state.get("events", []) if int(row["mod_revision"]) >= start]
         return {"result": {"header": header, "created": True, "events": events}}, False
+    if path == "/v3/lease/grant":
+        lease = state.get("last_lease", 0) + 1
+        state["last_lease"] = lease
+        return {"header": header, "ID": str(lease), "TTL": str(body["TTL"])}, False
+    if path == "/v3/lease/revoke":
+        for key, row in list(state["rows"].items()):
+            if row.get("lease") == body["ID"]:
+                del state["rows"][key]
+                state["revision"] += 1
+        return {"header": {**header, "revision": str(state["revision"])}}, False
     assert path == "/v3/kv/txn"
     return update(state, body, header)
 

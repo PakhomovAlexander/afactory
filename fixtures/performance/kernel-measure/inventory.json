@@ -2,8 +2,8 @@
  "files": [
   {
    "path": "Cargo.lock",
-   "sha256": "sha256:c3859a8ef477a9a1a981d17ee0b2a27d8d678988281722cffe7d7c865343b64e",
-   "size": 64166
+   "sha256": "sha256:d81e0c7e77ff6ed61ff6bdbdcd9872ca7e25ececf655f3e97185ffd78d208265",
+   "size": 64179
   },
   {
    "path": "Cargo.toml",
@@ -182,8 +182,8 @@
   },
   {
    "path": "crates/af/Cargo.toml",
-   "sha256": "sha256:952f910e70140236cedd22ddb64195bb3c633627fbae5a299b59b71152a342f5",
-   "size": 3608
+   "sha256": "sha256:a6da192a140325ce1511a499887fcfd82c9227ff7dba4276b334a8c7e76fcbc2",
+   "size": 3644
   },
   {
    "path": "crates/af/build.rs",
@@ -4331,7 +4331,7 @@
    "size": 6781
   }
  ],
- "harness_digest": "sha256:f7898cc2496e0a26a3f1d1274d839717ef1cd0497b3ddd871c4dcb6efcb2f42e",
+ "harness_digest": "sha256:06b1469471d8d6d7b6817b217662219c76267e2ca0d3ce8eb6aa6d77f9ef64c8",
  "inner_metric": "pending",
  "inner_metric_reason": "the inner wall_ms metric is recorded in every Measurement but no staged objective selects it until the guard's real kernel integration and tampered-candidate tests are accepted on the sealed source and a reviewed human change installs and selects it",
  "objective_metric": "elapsed_ms",

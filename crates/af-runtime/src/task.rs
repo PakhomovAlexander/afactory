@@ -181,6 +181,12 @@ pub trait TaskOperatorHost: Sync {
         attempt: &ReservedTaskAttempt,
     ) -> Result<String, String>;
 
+    /// Admit external input before starting a native Attempt. A refusal leaves the
+    /// invocation resumable and the unstarted reservation is released.
+    fn admit_execution(&self, _input: &TaskInvocationV1) -> Result<(), String> {
+        Ok(())
+    }
+
     /// A paid operation receives its durably started Attempt capability. Implementations must
     /// report failed usage too. Pure installed operators receive None and cannot launch Workers.
     /// An optional host interruption must be consumed explicitly: an operator either honors it
@@ -215,6 +221,7 @@ pub struct TaskRuntime<'store, 'host> {
     /// Set when the free-disk floor refused a Worker Attempt (ADR-0144): the run stops like an
     /// interrupted one, nothing is assembled or finished, and the Task stays resumable.
     disk_refusal: Mutex<Option<String>>,
+    input_refusal: Mutex<Option<String>>,
     /// The run's telemetry spans; recorded only, never read (ADR-0153).
     telemetry: crate::telemetry::RunTelemetry,
 }
@@ -388,12 +395,22 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
             failures: Mutex::new(BTreeMap::new()),
             publication_failures: Mutex::new(BTreeSet::new()),
             disk_refusal: Mutex::new(None),
+            input_refusal: Mutex::new(None),
             telemetry,
         })
     }
 
     /// The free-disk refusal that stopped this run, if one did. The caller then finishes
     /// nothing: the Task stays resumable once space is freed (ADR-0144).
+    pub fn execution_refusal(&self) -> Option<String> {
+        self.disk_refusal().or_else(|| {
+            self.input_refusal
+                .lock()
+                .expect("Task input refusal")
+                .clone()
+        })
+    }
+
     pub fn disk_refusal(&self) -> Option<String> {
         self.disk_refusal.lock().expect("Task disk refusal").clone()
     }
@@ -1053,6 +1070,30 @@ impl TaskRuntime<'_, '_> {
                         }
                         return Err(refusal);
                     }
+                    if let Err(refusal) = self
+                        .host
+                        .admit_execution(input)
+                        .and_then(|()| control::check(self.cancellation))
+                    {
+                        let released = self.store.lock().expect("Task Store").release_task_attempt(
+                            self.cas,
+                            &self.lease,
+                            attempt,
+                            &refusal,
+                        );
+                        let refusal = match released {
+                            Ok(_) => refusal,
+                            Err(error) => format!("{refusal}; reservation release failed: {error}"),
+                        };
+                        self.input_refusal
+                            .lock()
+                            .expect("Task input refusal")
+                            .get_or_insert_with(|| refusal.clone());
+                        if let Some(flag) = self.cancellation {
+                            flag.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        return Err(refusal);
+                    }
                     let start = self.store.lock().expect("Task Store").start_task_attempt(
                         self.cas,
                         &self.lease,
@@ -1674,7 +1715,8 @@ impl Dispatch for TaskRuntime<'_, '_> {
                 ));
             }
         }
-        let refused = self.disk_refusal().is_some() || control::check(self.cancellation).is_err();
+        let refused =
+            self.execution_refusal().is_some() || control::check(self.cancellation).is_err();
         crate::telemetry::outcome(
             &span,
             ran.as_ref()

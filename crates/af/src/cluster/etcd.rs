@@ -7,6 +7,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
+use super::artifacts::VerifiedInput;
 use super::profile::{BUILD, MAX_SLOTS, Profile, Voter};
 use super::transitions::{Action, Capacity, Dispatch, Identity, Operation, Pending};
 use super::{Failure, Result};
@@ -36,6 +37,7 @@ struct Kv {
     mod_revision: String,
     create_revision: String,
     version: String,
+    lease: Option<String>,
 }
 
 impl Kv {
@@ -402,6 +404,22 @@ impl<'a> Client<'a> {
     }
 
     pub fn apply(&self, operation: &Operation) -> Result<Value> {
+        self.apply_operation(operation, None)
+    }
+
+    pub fn apply_with_input(
+        &self,
+        operation: &Operation,
+        input: &VerifiedInput<'_>,
+    ) -> Result<Value> {
+        self.apply_operation(operation, Some(input))
+    }
+
+    fn apply_operation(
+        &self,
+        operation: &Operation,
+        input: Option<&VerifiedInput<'_>>,
+    ) -> Result<Value> {
         if operation.generation != self.profile.generation {
             return Err(Failure::IdentityMismatch);
         }
@@ -414,6 +432,10 @@ impl<'a> Client<'a> {
         let pending_key = operation
             .assignment()
             .map(|id| self.profile.key(&format!("pending/{id}")));
+        let unbound_topology_key = operation
+            .assignment()
+            .filter(|_| input.is_none())
+            .map(|_| self.profile.key("artifact-topology"));
         for _ in 0..4 {
             let mut requests = vec![
                 range(&identity_key),
@@ -423,19 +445,22 @@ impl<'a> Client<'a> {
             if let (Some(assignment), Some(pending)) = (&assignment_key, &pending_key) {
                 requests.extend([range(assignment), range(pending)]);
             }
+            if let Some(topology) = &unbound_topology_key {
+                requests.push(range(topology));
+            }
             let (header, rows) = self.read(requests)?;
             let capacity = self.authority(&rows)?;
-            if let Some(receipt) = one(&rows[2], &receipt_key)? {
+            let receipt = one(&rows[2], &receipt_key)?;
+            if let Some(receipt) = receipt {
                 receipt.immutable()?;
                 if receipt.decode::<Operation>()? != *operation {
                     return Err(Failure::RetryMismatch);
                 }
-                return Ok(self.applied(&header, operation, &receipt.create_revision, true));
             }
             let mut checks = vec![
                 compare(&identity_key, one(&rows[0], &identity_key)?),
                 compare(&capacity_key, one(&rows[1], &capacity_key)?),
-                compare(&receipt_key, None),
+                compare(&receipt_key, receipt),
             ];
             let mut dispatch = None;
             if let (Some(assignment), Some(pending)) = (&assignment_key, &pending_key) {
@@ -451,7 +476,7 @@ impl<'a> Client<'a> {
                         waiting.immutable()?;
                         Some(waiting.decode::<Dispatch>()?)
                     }
-                    (Some(assigned), None) if matches!(operation.action, Action::Claim { .. }) => {
+                    (Some(assigned), None) => {
                         assigned.immutable()?;
                         Some(assigned.decode::<Dispatch>()?)
                     }
@@ -459,10 +484,63 @@ impl<'a> Client<'a> {
                     _ => return Err(Failure::InvalidResponse),
                 };
                 if let (Some(dispatch), Some(assignment)) = (&dispatch, operation.assignment()) {
-                    dispatch.validate(assignment, &capacity)?;
+                    dispatch.validate(assignment, &capacity, self.profile)?;
+                    let stored = dispatch.artifact_input.as_ref();
+                    if stored != input.map(VerifiedInput::binding)
+                        && (receipt.is_some()
+                            || matches!(operation.action, Action::Acknowledge { .. }))
+                    {
+                        return Err(if receipt.is_some() {
+                            Failure::RetryMismatch
+                        } else {
+                            Failure::Unauthorized
+                        });
+                    }
+                }
+                if receipt.is_some() && dispatch.is_none() {
+                    return Err(Failure::InvalidResponse);
+                }
+                if waiting.is_none() && matches!(operation.action, Action::Acknowledge { .. }) {
+                    dispatch = None;
                 }
             }
-            let change = operation.transition(capacity, dispatch.as_ref())?;
+            if let Some(input) = input {
+                operation.check_epoch(&capacity)?;
+                if matches!(operation.action, Action::Acknowledge { .. })
+                    && input.binding().target.acknowledge != operation.id
+                {
+                    return Err(Failure::Unauthorized);
+                }
+                checks.extend(input.checks(self)?);
+            }
+            if let Some(receipt) = receipt {
+                if input.is_some() {
+                    // A historical settlement is not authority to hand out fresh bytes.
+                    // Linearize the replay against the receipt, dispatch and live artifact pin.
+                    if let Some(header) = self.write(checks, vec![range(&receipt_key)])? {
+                        return Ok(self.applied(
+                            &header,
+                            operation,
+                            &receipt.create_revision,
+                            true,
+                        ));
+                    }
+                    continue;
+                }
+                return Ok(self.applied(&header, operation, &receipt.create_revision, true));
+            }
+            if let Some(topology) = &unbound_topology_key {
+                if one(&rows[5], topology)?.is_some() {
+                    return Err(Failure::Unauthorized);
+                }
+                // An attachment that races this metadata-only operation closes unbound admission.
+                checks.push(compare(topology, None));
+            }
+            let change = operation.transition(
+                capacity,
+                dispatch.as_ref(),
+                input.map(VerifiedInput::binding),
+            )?;
             let mut writes = vec![put(&receipt_key, operation)];
             match change.pending {
                 Pending::Unchanged => writes.push(put(&capacity_key, &change.capacity)),
@@ -528,7 +606,7 @@ impl<'a> Client<'a> {
             }
             let id = key.strip_prefix(&prefix).ok_or(Failure::InvalidResponse)?;
             let dispatch = row.decode::<Dispatch>()?;
-            dispatch.validate(id, &capacity)?;
+            dispatch.validate(id, &capacity, self.profile)?;
             pending.push(row.record(dispatch));
             last = key;
         }
@@ -646,3 +724,6 @@ fn auth_header(path: &std::path::Path, scratch: &std::path::Path) -> Result<std:
     writeln!(file, "Authorization: {token}").map_err(|_| Failure::Unauthorized)?;
     Ok(header)
 }
+
+mod artifact;
+pub(super) use artifact::ReadPin;

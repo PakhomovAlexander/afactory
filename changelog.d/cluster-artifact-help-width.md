@@ -1,0 +1,1 @@
+- Wrap the Task artifact input schema entry in `af help json` to fit a 100-column terminal.
