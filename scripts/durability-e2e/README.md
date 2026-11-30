@@ -377,3 +377,56 @@ response after the plan proposal commits. A final resume must bind the original 
 settle the original intent within its original deadline, and record exactly one Task
 execution with zero model spend. The evidence directory contains the native history,
 Scenario observations, pressure witness and earlier accepted Task receipt.
+
+## Cluster metadata qualification
+
+The metadata driver executes the built AF binary through `cluster init`, `status` and
+`metadata`. It records AF replies with native voter IDs, Raft terms, revisions, exact request
+identity and durable dispatch readback. The separate checker evaluates that file and can reject a
+history even when all commands exit normally.
+
+Run the offline wire fixture with the built binary. This fixture uses a process-local simulated
+etcd gateway and checks AF's command and transaction behavior without network or provider effects.
+It covers a last-slot race and budget refusal, stale epoch, lost replies both before and after
+commit, loss of two voters, leader change, and compaction plus suffix recovery. It also refuses
+mutated histories and starts a standalone local Task command with the cluster profile absent.
+
+```sh
+AF_CLUSTER_TEST_BINARY="$PWD/target/debug/af" python3 -IB "$suite/test_cluster_metadata.py"
+```
+
+For lab qualification, use a separate preauthorized disposable namespace per case in the
+[pinned three-voter profile](../../docs/cluster-metadata.md). Provide explicit endpoint and TLS
+references through the profile under the supplied XDG config root. Keep the stdout history and
+the independent service witness files in private scratch. Supply the exact candidate binary.
+Start with `--case race`; the other cases require an explicit supervisor hook.
+
+```sh
+python3 -B "$suite/cluster_metadata.py" "$af_bin" lab "$lab_config" "$trial_directory" --case race
+python3 -B "$suite/cluster_metadata_judge.py" "$trial_directory/history.json"
+```
+
+The driver passes one step name as an argument to the supervisor hook and a JSON packet on stdin,
+and expects a JSON object on stdout. The hook belongs to the allocated disposable lab resources
+and should preserve its native evidence for independent inspection. The driver never invokes a
+provider lifecycle tool. For a missing hook or a failed/unsupported step the trial exits nonzero.
+
+| Case | Required live controls |
+|---|---|
+| `leader` | `isolate_leader` partitions the named voter's peer links while leaving its client endpoint reachable. `restore` heals the partition. Wait for the other two voters to elect a new leader before returning from isolation. |
+| `outage` | `stop_two` stops both voters except the named survivor. The `sample` step independently checks service state on each guest and returns `observed_ns` on the driver clock and a `voters` map with `host`, `boot_id`, `running` and `activation` for each voter. `restore` starts the voters and waits for quorum. The sample must bracket the AF requests on the same boot and service activations. |
+| `reply-loss` | `arm_reply_loss` targets the named operation's compare-and-write on the selected voter through the authorized lab fault path. When `commit` is true, forward the proposal, retain the etcd commit revision and drop the client reply. Otherwise drop the proposal before forwarding. `disarm_reply_loss` restores the path and returns `operation`, `forwarded`, and, for a committed proposal, the native `revision`. Run separate trials for each branch and use `--expect-replay` for the committed branch. |
+| `watch` | `compact` compacts the isolated etcd deployment at the supplied revision and waits for the compacted prefix to be observable by the next AF client. |
+
+Retry the original request ID after quorum recovers. The checker requires one durable dispatch
+and one debit, read through fresh AF processes on each pinned endpoint. The outage test accepts
+either a new commit or a replay after quorum recovers. The two-voter stop can refuse the
+pre-transaction linearizable read before sending any proposal. The separate reply-loss
+cases require a witnessed mutation boundary and exercise each ambiguous write outcome. A direct
+etcd probe only establishes a fault witness. It does not qualify AF product behavior. Sealed
+restore and artifact recovery are unsupported in this metadata slice.
+
+The checker reports `incomplete` when an outage service-state sample or a required cold
+endpoint readback is missing and the available evidence passes every check. A service restart
+during the outage, a reused guest boot ID or an invalid readback produces `rejected`, even when
+other evidence is missing. Both verdicts exit nonzero.

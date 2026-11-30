@@ -125,7 +125,7 @@ pub(crate) enum Command {
     /// Connect to an infrastructure scope and observe hosts and allocations
     #[command(display_order = 33)]
     Infra(crate::fleet::InfraArgs),
-    /// Discover Project Task origins and inspect pending Decisions
+    /// Attach cluster metadata and discover Project Task origins
     #[command(display_order = 34)]
     Cluster(crate::fleet::ClusterArgs),
     /// Orchestrate Tasks, decisions, waits and bounded actions

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Cluster metadata identity",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "cluster_id", "generation", "initial_slots", "initial_budget", "voters"],
+  "properties": {
+    "schema": {"const": "af/cluster-identity@1"},
+    "cluster_id": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+    "generation": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+    "initial_slots": {"type": "integer", "minimum": 1, "maximum": 128},
+    "initial_budget": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+    "voters": {
+      "type": "object",
+      "propertyNames": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+      "additionalProperties": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+      "minProperties": 3,
+      "maxProperties": 3
+    }
+  }
+}

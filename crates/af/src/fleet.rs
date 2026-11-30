@@ -135,6 +135,12 @@ pub(crate) struct ClusterArgs {
 
 #[derive(Debug, Subcommand)]
 enum ClusterCommand {
+    /// Plan or apply attachment to an explicitly configured etcd deployment
+    Init(crate::cluster::InitArgs),
+    /// Read capability-specific readiness for a configured cluster
+    Status(crate::cluster::ConnectionArgs),
+    /// Apply or read bounded AF metadata transitions
+    Metadata(crate::cluster::MetadataArgs),
     /// Read waiting Tasks and Decisions from independently authorized Project origins
     Inbox(ReadArgs),
     /// Serve a single owner-authorized registered Workspace over a forced SSH command
@@ -175,6 +181,15 @@ pub(crate) fn infra(args: InfraArgs) -> Result<i32, String> {
 pub(crate) fn cluster(args: ClusterArgs) -> Result<i32, String> {
     let (view, read) = match args.command {
         Some(ClusterCommand::OriginRead(args)) => return origin::serve(args),
+        Some(ClusterCommand::Init(args)) => {
+            return Ok(crate::cluster::init(args));
+        }
+        Some(ClusterCommand::Status(args)) => {
+            return Ok(crate::cluster::status(args));
+        }
+        Some(ClusterCommand::Metadata(args)) => {
+            return Ok(crate::cluster::metadata(args));
+        }
         Some(ClusterCommand::Inbox(read)) => (View::Inbox, read),
         None => (
             View::Cluster,
