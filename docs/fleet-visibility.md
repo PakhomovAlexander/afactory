@@ -122,7 +122,7 @@ than Proxmox are outside this controller's capabilities.
 ## Reading the briefing
 
 `status` and `allocations` use the context's SSH identity to read the lifecycle journal
-alongside inventory. The [linked JSON briefing](../schemas/infra-observation-v1.json) includes
+alongside inventory. The [linked JSON briefing](../schemas/infra-observation-v2.json) includes
 both authorities and the recovery action for pending operations. If the context identity
 cannot read the journal, the inventory briefing explains how to inspect it with an authorized
 controller identity. Use `--credential-ref` to override the identity for the journal read.

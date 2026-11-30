@@ -1,12 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:infra-journal:2",
+  "$id": "urn:af:schema:infra-journal:3",
   "title": "Private management lifecycle journal",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "scope", "binding_revision", "setup", "setup_approved_by", "capacity_revision", "plans", "allocations"],
   "properties": {
-    "schema": {"const": "af/infra-journal@2"},
+    "schema": {"const": "af/infra-journal@3"},
     "scope": {
       "type": "string",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
@@ -123,6 +123,66 @@
             {
               "type": "object",
               "additionalProperties": false,
+              "required": [
+                "kind",
+                "pool",
+                "per_instance",
+                "total",
+                "capacity_revision",
+                "children"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "allocate_batch"
+                },
+                "pool": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                },
+                "per_instance": {
+                  "$ref": "urn:af:schema:infra-config:1#/$defs/footprint"
+                },
+                "total": {
+                  "$ref": "urn:af:schema:infra-config:1#/$defs/footprint"
+                },
+                "capacity_revision": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "children": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 32,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "allocation_id",
+                      "broker_key",
+                      "advisory_node"
+                    ],
+                    "properties": {
+                      "allocation_id": {
+                        "type": "string",
+                        "pattern": "^sha256:[a-f0-9]{64}$"
+                      },
+                      "broker_key": {
+                        "type": "string",
+                        "pattern": "^[a-f0-9]{64}$"
+                      },
+                      "advisory_node": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
               "required": ["kind", "allocation_id", "vm"],
               "properties": {
                 "kind": {"const": "release"},
@@ -138,15 +198,22 @@
       }
     },
     "allocation": {
+      "$ref": "#/$defs/allocation-record",
+      "unevaluatedProperties": false
+    },
+    "allocation-record": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["allocation_id", "binding_revision", "lifecycle_owner", "approved_by", "broker_key", "desired", "footprint_mismatch", "phase", "vm", "release"],
+      "required": ["allocation_id", "allocation_plan_id", "binding_revision", "lifecycle_owner", "approved_by", "broker_key", "desired", "footprint_mismatch", "phase", "vm", "release"],
       "properties": {
         "allocation_id": {
           "type": "string",
           "pattern": "^sha256:[a-f0-9]{64}$"
         },
         "binding_revision": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "allocation_plan_id": {
           "type": "string",
           "pattern": "^sha256:[a-f0-9]{64}$"
         },
@@ -174,7 +241,7 @@
           }
         },
         "phase": {
-          "enum": ["create_pending", "allocated", "release_pending", "released"]
+          "enum": ["create_pending", "needs_review", "refused", "allocated", "release_pending", "released"]
         },
         "vm": {
           "anyOf": [

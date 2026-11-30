@@ -119,20 +119,23 @@ For journal exhaustion, use `native_recovery.py … green --fault disk-full` on 
 ## Lost infrastructure create acknowledgement
 
 Use the private scratch directory above, the pinned Rust toolchain, cargo-nextest and OpenSSH
-client and server on the local Linux fixture machine. The launcher runs the focused fleet
-integration case, which builds and calls the real AF CLI against a disposable broker over a
-local authenticated SSH transport.
+client and server on the local Linux fixture machine. The launcher runs focused fleet cases
+against the same source and calls the real AF CLI through authenticated local SSH.
 
 ```sh
 python3 -B "$suite/native_infra_recovery.py" "$PWD"
 ```
 
-The case kills the first client after the broker creates the VM. A second client replays the
-same plan and receives HTTP 200 with state `needs-review` and power `running`. The case checks
-that the reservation and exact consent survive, that AF leaves the VM unverified, and that
-the broker records one create effect across retries. It also checks contention for the last
-capacity, verified shutdown, independent disk evidence and zero enrolled workers.
-`infra-recovery-summary.json` retains the broker reply, create effect and AF receipts.
+The count-one case loses the create acknowledgement and recovers from another client.
+The batch case loses the acknowledgement after the second create. It checks competing consent,
+the settled and pending reservations and release of the first child while a second remains
+unconfirmed and a third was definitively refused. The VM608 case authenticates the original
+historical setup, allocation and release receipts with zero provider effects.
+
+The history checker compares broker VM ID, name and node with CLI identity. It checks that
+release affects only the owned child, that an independent observation proves shutdown and
+that retained disks remain charged. It runs four falsified histories and one with missing
+shutdown evidence. `infra-recovery-summary.json` records both histories and control results.
 `nextest.log` records the test run.
 
 ## Bounded load on existing AF workers

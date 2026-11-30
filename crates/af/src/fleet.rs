@@ -633,7 +633,7 @@ fn print(
     if json {
         let output = match &journal {
             Some(result) => serde_json::to_string(&InfrastructureObservation {
-                schema: "af/infra-observation@1",
+                schema: "af/infra-observation@2",
                 inventory: briefing,
                 lifecycle: result.as_ref().ok(),
                 lifecycle_unavailable: result.as_ref().err().map(String::as_str),
@@ -668,7 +668,8 @@ fn render_lifecycle(status: &af_contracts::fleet::lifecycle::Status) {
         "  Reserved · {} VMs · {} vCPUs · {} GiB RAM · {} GiB SSD",
         reserved.instances, reserved.vcpu, reserved.ram_gib, reserved.disk_gib
     );
-    for allocation in &status.allocations {
+    for view in &status.allocations {
+        let allocation = &view.record;
         println!(
             "  Allocation {} · {} · owner {} · approved by {}",
             crate::terminal_text(&allocation.allocation_id),

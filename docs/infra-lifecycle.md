@@ -2,7 +2,7 @@
 
 AF infrastructure controls a physical allocation through the lab management host. Cluster
 membership and Task execution use their own authority. A lab configured with zero workers can
-plan, allocate, inspect and release a VM.
+plan, allocate, inspect and release physical VMs.
 
 ## Management host setup
 
@@ -24,8 +24,8 @@ Keep the directory and journal together across restarts. Initialize it once for 
 scope and use the same directory on every authorized key. Initialization refuses an existing
 journal. A missing journal causes the controller to refuse requests. Restore the authoritative
 journal before attempting recovery. Use the release that wrote the journal for in-flight
-operations. The journal has a 1,024-slot consent budget. An allocation preview uses two
-slots and reserves one of them for its eventual release plan. Repeated release previews
+operations. The journal has a 1,024-slot consent budget. An allocation preview uses one slot
+for the consent and reserves one more for each child’s eventual release plan. Repeated release previews
 return the same saved consent, including across authorized clients. Account for persistent
 journal storage on the management host.
 
@@ -92,7 +92,7 @@ af infra connect --context lab --from ./lab.afcontext --credential-ref reader
 af infra setup --context lab --credential-ref inspector --file ./lab.infra.yaml --plan
 af infra setup --context lab --credential-ref operator --apply "$setup_plan_id"
 af infra plan --context lab --credential-ref operator \
-  --pool general --count 1 --vcpu 2 --ram 4GiB --disk 80GiB
+  --pool general --count 3 --vcpu 2 --ram 4GiB --disk 80GiB
 af infra inspect --context lab --credential-ref inspector "$allocation_plan_id"
 af infra apply --context lab --credential-ref operator "$allocation_plan_id"
 af infra status --context lab --credential-ref inspector
@@ -102,6 +102,12 @@ af infra allocations --context lab --credential-ref inspector --json
 Use the exact IDs printed in `consent.id`. The reviewed YAML file has the same fields and
 version as the JSON example above. The briefing shows the pinned SSH
 target, provider binding, quota, grants, advisory placement, current readiness and next action.
+The count may range from 1 to 32 within pool quota. CPU, RAM and disk arguments specify
+one VM. Batch consent shows `per_instance`, `total` and the ordered child allocation IDs,
+broker keys and advisory placements. Count one keeps the single-allocation consent shape
+and uses the plan ID as the allocation ID. A preview repeated by the same principal for the
+same request and capacity revision returns the saved plan.
+
 An applied binding pins the owner policy and selected provider route. If the host's policy
 or route changes, restore the approved configuration before applying outstanding plans.
 
@@ -120,7 +126,8 @@ next action explains how to inspect the journal with an authorized identity. Wit
 override, the linked briefing gives the error in `lifecycle_unavailable`.
 If a client exits or a create reply is lost, use a mutation
 identity on either machine to apply the same allocation plan ID. The controller reserves quota
-and saves the key and owner before POST, then checks the returned VM identity with a separate
+and saves every child key and owner in one journal revision before any create POST. A stale
+competing plan fails before a create. The controller checks the returned VM identity with a separate
 GET after the broker acknowledges an allocated VM. The controller saves valid conflicting
 vCPU, RAM and SSD dimensions from a successful create reply even when malformed VM identity
 fields prevent it from confirming the allocation. The controller rejects replies with duplicate
@@ -131,7 +138,13 @@ A mismatch keeps create pending and reserves at least the largest conflicting ob
 dimension until a new GET confirms the approved size and the create reply has no conflict.
 A broker reply in `needs-review` keeps the
 operation pending and its full quota reserved, even if the reply includes the VM identity and
-reports running power. Apply the same plan ID again after the broker settles the operation.
+reports running power. A batch may continue to settle other children after recording
+`needs_review`. A terminal broker reply `{"state":"refused","task":"<original key>"}` with
+no VM or resource evidence and no conflicting evidence already recorded leaves that child
+`refused` with zero charge. An HTTP error, lost reply or unconfirmed VM holds the reservation.
+Apply the same plan ID to reconcile pending children. Settled children keep their identities
+and are skipped on replay. Inspection shows each child’s identity, phase, accounted footprint
+and next action.
 Preview a competing plan for the same capacity revision again after the first reservation.
 A busy journal is retryable with the same plan ID.
 
@@ -157,7 +170,21 @@ VM's backing disk. With missing evidence, the release receipt still shows verifi
 and disk retention stays unknown. New allocations are blocked from the time release is applied
 until its retained disk charge is known. The disk reservation covers the largest of the requested
 size, any unresolved SSD mismatch and the observed charge rounded up to GiB. Replay the release
-plan to refresh evidence after shutdown.
+plan to refresh evidence after shutdown. For example, a measured charge of 8.00390625 GiB
+reserves 9 GiB and blocks a new positive-disk allocation against an 8 GiB quota.
+
+## Historical journals
+
+The [v1 trial exception](adr/2026-11-30-authenticate-historical-infra-consent.md) allows
+`af infra inspect --context lab PLAN_ID` to read the original setup, allocation or release
+approval. The output marks it as `historical_v1`. The original ID covers the recorded binding,
+scope, planner and effect. For an allocation, the approved effect includes the original
+footprint and broker key. Current resources and accounted quota appear separately in
+`allocations` and `reserved`. If the original representation or ID cannot be authenticated,
+text reports a journal error and `--json` returns an `af/error@2` without consent fields.
+The current controller leaves the historical journal on disk as supplied and can return
+completed setup and release receipts. Use the original controller for pending v1 mutations.
+Other unsupported journal versions are refused.
 
 ## Contract checks
 
@@ -168,4 +195,5 @@ effects, a killed client, an uncertain broker replay, capacity contention, ident
 release even at the consent budget limit, cold text and JSON reads from both inventory and
 lifecycle authorities, footprint mismatches, lost release replies and retained disk quota. The
 [Durability E2E launcher](../scripts/durability-e2e/README.md#lost-infrastructure-create-acknowledgement)
-retains the broker reply, provider effect and CLI receipts. The fixture runs locally.
+compares the broker create and release effects with the CLI receipts for one VM and a batch.
+It also runs the v1 journal upgrade case. The fixtures use a disposable local broker.

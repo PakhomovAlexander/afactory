@@ -132,7 +132,7 @@ fn infra_lifecycle_help_describes_credentials_units_and_consent() {
         (
             "plan",
             &[
-                ("--count", "currently exactly 1"),
+                ("--count", "identical VMs"),
                 ("--vcpu", "Number of virtual CPUs"),
                 ("--ram", "GiB suffix (for example, 4GiB)"),
                 ("--disk", "GiB suffix (for example, 80GiB)"),
