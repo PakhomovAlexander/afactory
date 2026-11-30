@@ -30,6 +30,7 @@ dependencies = [
  "af-source-issue",
  "af-store",
  "af-telemetry",
+ "base64",
  "clap",
  "clap_complete",
  "clap_mangen",

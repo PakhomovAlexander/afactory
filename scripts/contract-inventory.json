@@ -7,9 +7,15 @@
         "scripts/backlog-open-issues.py",
         "crates/af-contracts/src/backlog/batch/provider_index.rs"
       ],
-      "semantic_owner": ["scripts/backlog-open-issues.py"],
-      "tests": ["scripts/test-backlog-open-issues.py"],
-      "schemas": ["schemas/backlog-open-issues-v1.json"]
+      "semantic_owner": [
+        "scripts/backlog-open-issues.py"
+      ],
+      "tests": [
+        "scripts/test-backlog-open-issues.py"
+      ],
+      "schemas": [
+        "schemas/backlog-open-issues-v1.json"
+      ]
     },
     {
       "name": "fleet-visibility",
@@ -28,7 +34,9 @@
         "crates/af/src/fleet/origin.rs",
         "crates/af/src/fleet/transport.rs"
       ],
-      "tests": ["crates/af/tests/it/fleet.rs"],
+      "tests": [
+        "crates/af/tests/it/fleet.rs"
+      ],
       "schemas": [
         "schemas/fleet-binding-v1.json",
         "schemas/fleet-briefing-v3.json",
@@ -48,7 +56,9 @@
         "crates/af/src/fleet/lifecycle/broker.rs",
         "crates/af/src/fleet/lifecycle/controller.rs"
       ],
-      "tests": ["crates/af/tests/it/fleet.rs"],
+      "tests": [
+        "crates/af/tests/it/fleet.rs"
+      ],
       "schemas": [
         "schemas/infra-config-v1.json",
         "schemas/infra-journal-v2.json",
@@ -1075,6 +1085,30 @@
         "schemas/scenario-ci-diagnosis-v2.json",
         "schemas/scenario-ci-notification-evidence-v2.json",
         "schemas/scenario-task-output-field-v1.json"
+      ]
+    },
+    {
+      "name": "cluster-metadata",
+      "reader_writer": [
+        "crates/af/src/cluster.rs",
+        "crates/af/src/cluster/profile.rs",
+        "crates/af/src/cluster/etcd.rs",
+        "crates/af/src/cluster/transitions.rs"
+      ],
+      "semantic_owner": [
+        "crates/af/src/cluster/profile.rs",
+        "crates/af/src/cluster/etcd.rs",
+        "crates/af/src/cluster/transitions.rs"
+      ],
+      "tests": [
+        "crates/af/src/cluster.rs",
+        "crates/af/tests/it/cluster_metadata.rs"
+      ],
+      "schemas": [
+        "schemas/cluster-identity-v1.json",
+        "schemas/cluster-metadata-v1.json",
+        "schemas/cluster-operation-v1.json",
+        "schemas/cluster-profile-v1.json"
       ]
     }
   ],

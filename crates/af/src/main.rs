@@ -7,6 +7,7 @@ mod agent_setup;
 mod backlog;
 mod caches;
 mod cli;
+mod cluster;
 mod command_catalog;
 mod config;
 mod doctor;

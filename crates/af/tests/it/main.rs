@@ -24,6 +24,7 @@ mod aliases;
 mod build_metadata;
 mod catalog_digest;
 mod cli_surface;
+mod cluster_metadata;
 mod doctor;
 mod fleet;
 mod help_examples;
