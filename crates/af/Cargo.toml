@@ -12,6 +12,7 @@ name = "af"
 path = "src/main.rs"
 
 [dependencies]
+af-check = { path = "../af-check" }
 af-project = { path = "../af-project" }
 af-scenario = { path = "../af-scenario" }
 base64 = "0.23.1"

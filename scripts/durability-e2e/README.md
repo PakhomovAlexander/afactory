@@ -430,3 +430,66 @@ The checker reports `incomplete` when an outage service-state sample or a requir
 endpoint readback is missing and the available evidence passes every check. A service restart
 during the outage, a reused guest boot ID or an invalid readback produces `rejected`, even when
 other evidence is missing. Both verdicts exit nonzero.
+
+## Cluster artifact qualification
+
+Run the offline receipt judge tests:
+
+```sh
+python3 -IB "$suite/test_cluster_artifacts.py"
+```
+
+To include native Work and Gate execution, set `AF_CLUSTER_TEST_BINARY` to the built AF binary.
+The driver edits a writable copy of the pagination fixture, including when AF supplies it
+from a read-only check Snapshot.
+The native artifact fixture uses `AF_CHECK_SCRATCH`, then `TMPDIR`, then the checkout's ignored
+`.scratch/` directory. That volume must meet AF's production free-disk floor.
+
+For live cases, use a fresh separately authorized namespace on each run, three independent
+persistent mounts and the pinned candidate binary. Follow the
+[artifact attach instructions](../../docs/cluster-artifacts.md). The driver launches each AF
+command in a new session directory, checks the native receipts with the pinned public keys, and
+checks the cluster, generation, namespace, physical version, length and domain-separated content
+ID of each cold download. A zero exit from a catalog command is insufficient to satisfy the read
+checks.
+
+For `baseline`, `host_loss` and `missing_bytes`, the driver plans native implementation Tasks
+with captured Work and Gate input declarations, claims each dispatch and invokes `af task run`.
+The assigned commands write witnesses from their verified inputs. The driver independently
+hashes those bytes, reads the exact acknowledgement from the catalog, and checks the native
+Task result and Gate verdict. An unreadable version must leave the affected command unstarted.
+Use at least two slots and budget units for `baseline`, six for `host_loss` and four for
+`missing_bytes`. The profile holds the slots until the end of the trial. The component fixture
+also drops an acknowledgement reply after commit, kills a writer before launch and verifies
+exact Task retry and result replay. Real volume persistence, crash boundaries on the replicas, and physical failure
+tolerance require the live trial.
+
+```sh
+python3 -B "$suite/cluster_artifacts.py" --binary "$af_bin" --config "$lab_config" \
+  --context lab --case baseline --evidence "$trial_directory/artifacts.json"
+```
+
+Fault cases take an explicit `--hook` from the supervisor of the disposable resources. The
+hook receives a JSON request on stdin with `case`, `action` (`arm`, `checkpoint` or `restore`), `context`
+and version or replica selectors. It returns that exact `request`, `confirmed: true`
+and its independent witness. The driver retains native command results and hook responses.
+Preserve the independently observed host, guest and disk mappings and any operator proof of
+the boundary where each fault took effect.
+
+| Case | Required evidence from the supervisor |
+|---|---|
+| `before_sync`, `after_sync_before_ack` | Interrupt enough replica calls to suppress quorum at the respective native CAS boundary. Record the version and whether the directory sync finished before the interruption. |
+| `after_ack_before_commit`, `after_commit_before_reply` | Suppress the catalog proposal or the response respectively. Record the two acknowledged versions and, for a lost successful reply, the actual commit revision. The retry after a lost successful reply must return a replay receipt. |
+| `publisher_partition`, `catalog_loss` | Isolate the publisher from the metadata quorum, or stop enough metadata voters to lose quorum. Preserve the resulting transport and quorum read evidence. |
+| `host_loss` | Remove the selected host's metadata voter and artifact endpoint through the fetch and both Work and Gate executions. Record physical host identity and the outage interval. |
+| `corruption`, `missing_bytes` | Corrupt the named replica, or hide every acknowledged replica's bytes while retaining the committed catalog entry. Record the affected versions and independent raw reads. The repair must return a receipt from the replica whose bytes were corrupted. During `missing_bytes` the driver requires a claim and a pending execution for each kind to refuse, with no local handoff, child launch, debit or dispatch change. |
+| `publish_gc_race` | Pause publication while its staging lease is live. Confirm that boundary at `checkpoint` so collection must refuse before publication resumes. |
+| `delayed_delete` | Prevent acknowledgement on at least one replica after the deleting mark. Restore it after publication of a new physical version of the same content. |
+| `cross_project` | Pass `--other-context` for a distinct foreign namespace. The driver checks attachment before attempting the foreign fetch. The foreign client lacks the original namespace's credentials and endpoint grants. |
+
+The offline native wire fixture uses signed synthetic placements and replaces the two transport
+programs. It checks cold Work and Gate execution, failover, missing and malformed bytes,
+failed commands, replay refusal at execution, read-pin expiry and catalog retirement during
+admission replay. Live disk persistence and
+physical host loss require the independently witnessed live cases. Provider failover and backup
+restore are outside this driver.

@@ -5,7 +5,7 @@
   "additionalProperties": false,
   "required": ["schema", "context", "command", "outcome"],
   "properties": {
-    "schema": {"const": "af/cluster-metadata@1"},
+    "schema": {"const": "af/cluster-metadata@3"},
     "context": {"type": "string"},
     "command": {
       "enum": ["plan", "attach", "status", "probe", "apply", "snapshot", "reconcile"]
@@ -414,17 +414,53 @@
         }
       }
     },
+    "label": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+    "id": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+    "digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "object": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cluster", "generation", "namespace", "version", "content_id", "length"],
+      "properties": {
+        "cluster": {"$ref": "#/$defs/id"},
+        "generation": {"$ref": "#/$defs/label"},
+        "namespace": {"$ref": "#/$defs/label"},
+        "version": {"$ref": "#/$defs/label"},
+        "content_id": {"$ref": "#/$defs/digest"},
+        "length": {"type": "integer", "minimum": 0, "maximum": 67108864}
+      }
+    },
+    "taskTarget": {
+      "type": "object", "additionalProperties": false,
+      "required": ["owner", "plan", "node", "acknowledge"],
+      "properties": {
+        "owner": {"$ref": "#/$defs/digest"},
+        "plan": {"$ref": "#/$defs/digest"},
+        "node": {"type": "string", "maxLength": 1024,
+                 "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}(\\.[A-Za-z0-9][A-Za-z0-9_-]{0,127})*$"},
+        "acknowledge": {"$ref": "#/$defs/label"}
+      }
+    },
+    "artifactInput": {
+      "type": "object", "additionalProperties": false, "required": ["kind", "object", "target"],
+      "properties": {
+        "kind": {"enum": ["work", "gate"]},
+        "object": {"$ref": "#/$defs/object"},
+        "target": {"$ref": "#/$defs/taskTarget"}
+      }
+    },
     "dispatch": {
       "type": "object",
       "additionalProperties": false,
       "required": ["schema", "operation", "assignment", "worker", "epoch", "budget"],
       "properties": {
-        "schema": {"const": "af/cluster-dispatch@1"},
+        "schema": {"const": "af/cluster-dispatch@3"},
         "operation": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
         "assignment": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
         "worker": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
         "epoch": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
-        "budget": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615}
+        "budget": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+        "artifact_input": {"$ref": "#/$defs/artifactInput"}
       }
     },
     "header": {

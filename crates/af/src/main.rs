@@ -1318,6 +1318,13 @@ fn exit_interrupted(
             ),
             login_status(argv),
         )
+    } else if prefix == "af cluster" {
+        (
+            format!(
+                "interrupted by {signal}; reconcile the acknowledgement and executor state before issuing a new dispatch"
+            ),
+            None,
+        )
     } else {
         (
             format!(

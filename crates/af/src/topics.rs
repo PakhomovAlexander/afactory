@@ -688,7 +688,10 @@ Fleet visibility:
   the same with --credential-ref REF   af/infra-observation@1 (schemas/infra-observation-v1.json)
   af infra inspect --json               af/infra-lifecycle@2 (schemas/infra-lifecycle-v2.json)
   af cluster [inbox] --json              the same briefing for authorized Project origins
-  af cluster init|status|metadata        af/cluster-metadata@1 (schemas/cluster-metadata-v1.json)
+  af cluster init|status|metadata        af/cluster-metadata@3 (schemas/cluster-metadata-v3.json)
+  af cluster artifacts                   af/cluster-artifacts@4 (schemas/cluster-artifacts-v4.json)
+  captured Task artifact inputs         af/cluster-task-inputs@1
+                                         (schemas/cluster-task-inputs-v1.json)
   machine-local attach profile          af/cluster-profile@1 (schemas/cluster-profile-v1.json)
   metadata apply --request FILE         af/cluster-operation@1 (schemas/cluster-operation-v1.json)
   persisted etcd attachment identity    af/cluster-identity@1 (schemas/cluster-identity-v1.json)

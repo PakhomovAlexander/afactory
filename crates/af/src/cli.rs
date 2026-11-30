@@ -3363,6 +3363,28 @@ mod tests {
         assert_eq!(names.last(), Some(&"optimize"));
     }
 
+    #[test]
+    fn cluster_artifact_subcommands_describe_their_operations() {
+        let root = super::Af::command();
+        let cluster = root.find_subcommand("cluster").unwrap();
+        let artifacts = cluster.find_subcommand("artifacts").unwrap();
+        for command in [
+            artifacts,
+            cluster.find_subcommand("artifact-serve").unwrap(),
+        ]
+        .into_iter()
+        .chain(artifacts.get_subcommands())
+        {
+            assert!(
+                command
+                    .get_about()
+                    .is_some_and(|help| !help.to_string().trim().is_empty()),
+                "missing description for {}",
+                command.get_name()
+            );
+        }
+    }
+
     /// Every argument of every visible command says what it is: `--help` is a command's
     /// contract (ADR-0146), and a blank line in it is a flag nobody can use safely.
     #[test]

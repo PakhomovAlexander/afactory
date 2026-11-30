@@ -20,7 +20,7 @@ def require(condition, message):
 
 
 def success(receipt, command):
-    require(receipt["schema"] == "af/cluster-metadata@1", "wrong AF reply schema")
+    require(receipt["schema"] == "af/cluster-metadata@3", "wrong AF reply schema")
     require(receipt["command"] == command, "wrong AF command")
     outcome = receipt["outcome"]
     require(outcome["ok"] is True, f"{command} was refused")
@@ -43,7 +43,7 @@ def value(profile, receipt, command, voter=None):
 
 
 def refused(receipt, command, *codes):
-    require(receipt["schema"] == "af/cluster-metadata@1" and receipt["command"] == command,
+    require(receipt["schema"] == "af/cluster-metadata@3" and receipt["command"] == command,
             "wrong refusal command")
     outcome = receipt["outcome"]
     require(outcome["ok"] is False and outcome["error"] in codes, "unexpected authority or refusal")
@@ -74,7 +74,7 @@ def claim_state(profile, snapshot, expected, creation, floor):
     pending = snapshot["pending"][0]
     immutable(pending, creation, "pending")
     require(pending["value"] == {
-        "schema": "af/cluster-dispatch@1", "operation": expected["id"],
+        "schema": "af/cluster-dispatch@3", "operation": expected["id"],
         "assignment": action["assignment"], "worker": action["worker"],
         "epoch": action["epoch"], "budget": action["budget"],
     }, "wrong durable dispatch")

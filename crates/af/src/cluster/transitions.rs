@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::artifacts::ArtifactInput;
 use super::profile::{MAX_SLOTS, Profile, label};
 use super::{Failure, Result};
 
@@ -19,7 +20,7 @@ macro_rules! version {
 version!(OperationVersion, "af/cluster-operation@1");
 version!(IdentityVersion, "af/cluster-identity@1");
 version!(CapacityVersion, "af/cluster-capacity@1");
-version!(DispatchVersion, "af/cluster-dispatch@1");
+version!(DispatchVersion, "af/cluster-dispatch@3");
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +52,41 @@ pub(super) enum Action {
 }
 
 impl Operation {
+    pub fn acknowledge(
+        id: String,
+        generation: String,
+        worker: String,
+        epoch: u64,
+        assignment: String,
+    ) -> Self {
+        Self {
+            schema: OperationVersion::V1,
+            id,
+            generation,
+            action: Action::Acknowledge {
+                worker,
+                epoch,
+                assignment,
+            },
+        }
+    }
+
+    pub fn check_epoch(&self, capacity: &Capacity) -> Result<()> {
+        let (worker, epoch) = match &self.action {
+            Action::AdvanceEpoch {
+                worker,
+                expected_epoch,
+            } => (worker, *expected_epoch),
+            Action::Claim { worker, epoch, .. } | Action::Acknowledge { worker, epoch, .. } => {
+                (worker, *epoch)
+            }
+        };
+        if capacity.epochs.get(worker).copied().unwrap_or(0) != epoch {
+            return Err(Failure::StaleEpoch);
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         let valid = label(&self.id)
             && label(&self.generation)
@@ -91,29 +127,25 @@ impl Operation {
         &self,
         mut capacity: Capacity,
         dispatch: Option<&Dispatch>,
+        artifact_input: Option<&ArtifactInput>,
     ) -> Result<Change> {
-        let (worker, epoch) = match &self.action {
+        self.check_epoch(&capacity)?;
+        let pending = match &self.action {
             Action::AdvanceEpoch {
                 worker,
                 expected_epoch,
-            } => (worker, *expected_epoch),
-            Action::Claim { worker, epoch, .. } | Action::Acknowledge { worker, epoch, .. } => {
-                (worker, *epoch)
-            }
-        };
-        if capacity.epochs.get(worker).copied().unwrap_or(0) != epoch {
-            return Err(Failure::StaleEpoch);
-        }
-        let pending = match &self.action {
-            Action::AdvanceEpoch { .. } => {
-                if epoch == 0 && capacity.epochs.len() as u64 >= MAX_SLOTS {
+            } => {
+                if *expected_epoch == 0 && capacity.epochs.len() as u64 >= MAX_SLOTS {
                     return Err(Failure::BoundsExceeded);
                 }
-                capacity.epochs.insert(worker.clone(), epoch + 1);
+                capacity.epochs.insert(worker.clone(), expected_epoch + 1);
                 Pending::Unchanged
             }
             Action::Claim {
-                assignment, budget, ..
+                assignment,
+                budget,
+                worker,
+                epoch,
             } => {
                 if dispatch.is_some() {
                     return Err(Failure::AlreadyAssigned);
@@ -126,18 +158,19 @@ impl Operation {
                     .budget
                     .checked_sub(*budget)
                     .ok_or(Failure::BudgetExhausted)?;
-                Pending::Create(Dispatch {
+                Pending::Create(Box::new(Dispatch {
                     schema: DispatchVersion::V1,
                     operation: self.id.clone(),
                     assignment: assignment.clone(),
                     worker: worker.clone(),
-                    epoch,
+                    epoch: *epoch,
                     budget: *budget,
-                })
+                    artifact_input: artifact_input.cloned(),
+                }))
             }
-            Action::Acknowledge { .. } => {
+            Action::Acknowledge { worker, epoch, .. } => {
                 let dispatch = dispatch.ok_or(Failure::MissingDispatch)?;
-                if dispatch.worker != *worker || dispatch.epoch != epoch {
+                if dispatch.worker != *worker || dispatch.epoch != *epoch {
                     return Err(Failure::StaleEpoch);
                 }
                 Pending::Remove
@@ -220,15 +253,20 @@ pub(super) struct Dispatch {
     pub worker: String,
     pub epoch: u64,
     pub budget: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_input: Option<ArtifactInput>,
 }
 
 impl Dispatch {
-    pub fn validate(&self, assignment: &str, capacity: &Capacity) -> Result<()> {
+    pub fn validate(&self, assignment: &str, capacity: &Capacity, profile: &Profile) -> Result<()> {
         if self.assignment != assignment
             || !label(assignment)
             || !label(&self.operation)
             || self.epoch == 0
             || self.budget == 0
+            || self.artifact_input.as_ref().is_some_and(|input| {
+                !input.object.matches(profile, &input.object.version) || !input.target.valid()
+            })
             || capacity
                 .epochs
                 .get(&self.worker)
@@ -242,7 +280,7 @@ impl Dispatch {
 
 pub(super) enum Pending {
     Unchanged,
-    Create(Dispatch),
+    Create(Box<Dispatch>),
     Remove,
 }
 

@@ -181,7 +181,7 @@ fn captured_admission_cost_survives_checkout_changes_and_fresh_store_replay() {
         let authority = cas
             .get_json(planned["plan"]["authority"]["policy_id"].as_str().unwrap())
             .unwrap();
-        assert_eq!(authority["schema"], "af.task-run-authority/2");
+        assert_eq!(authority["schema"], "af.task-run-authority/3");
         assert_eq!(
             authority["provider_admission"],
             json!({"tokens":allowance,"wall_ms":45000})

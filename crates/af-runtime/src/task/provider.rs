@@ -404,6 +404,10 @@ impl TaskOperatorHost for ProviderTaskDomain<'_> {
         }
         self.render_probe_context(cas, input, attempt.feedback_ids())
     }
+    fn admit_execution(&self, input: &TaskInvocationV1) -> Result<(), String> {
+        self.inner.admit_execution(input)
+    }
+
     fn execute(
         &self,
         cas: &Cas,
@@ -464,6 +468,10 @@ impl ProviderTaskDomain<'_> {
     }
 }
 impl TaskDomain for ProviderTaskDomain<'_> {
+    fn take_cluster_input(&self, input: &TaskInvocationV1) -> Option<tempfile::NamedTempFile> {
+        self.inner.take_cluster_input(input)
+    }
+
     fn admit_worker_signature(
         &self,
         signature: &af_graph::task::OperatorSignature,

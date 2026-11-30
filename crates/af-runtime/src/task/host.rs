@@ -170,6 +170,10 @@ impl TaskEnvironment for EmptyTaskEnvironment {
 /// Domain operators retain their own receipt semantics. This interface cannot create an
 /// Attempt, execute a child graph, authorize a plan, or change the parent's allowance.
 pub trait TaskDomain: TaskOperatorHost {
+    fn take_cluster_input(&self, _input: &TaskInvocationV1) -> Option<tempfile::NamedTempFile> {
+        None
+    }
+
     /// Check a captured Worker's retention authority before admitting any invocation.
     fn admit_worker_signature(&self, _signature: &OperatorSignature) -> Result<(), String> {
         Ok(())
@@ -919,7 +923,22 @@ impl<'a> CapturedTaskHost<'a> {
                 &worker.signature,
                 matches!(worker.transport, WorkerTransport::Command(_)),
             )?;
-            let command_environment = self.environment.command_environment(input, &sandbox)?;
+            let mut command_environment = self.environment.command_environment(input, &sandbox)?;
+            let cluster_input = self.domain.take_cluster_input(input);
+            if let Some(file) = &cluster_input {
+                if !matches!(worker.transport, WorkerTransport::Command(_))
+                    || worker.development.is_some()
+                {
+                    return Err("Cluster artifact inputs require a native command Worker without a development layout".into());
+                }
+                command_environment.push((
+                    super::code::CLUSTER_ARTIFACT_INPUT_ENV.into(),
+                    file.path()
+                        .to_str()
+                        .ok_or("Cluster artifact input path is not UTF-8")?
+                        .into(),
+                ));
+            }
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|e| e.to_string())?
@@ -1350,6 +1369,10 @@ impl TaskOperatorHost for CapturedTaskHost<'_> {
             return Err("Resolved Task context changed for one reservation".into());
         }
         Ok(context_id)
+    }
+
+    fn admit_execution(&self, input: &TaskInvocationV1) -> Result<(), String> {
+        self.domain.admit_execution(input)
     }
 
     fn execute(
