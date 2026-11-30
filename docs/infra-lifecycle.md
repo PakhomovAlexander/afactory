@@ -111,17 +111,20 @@ Allocation and release apply can change VM state. Inspect reads the management j
 `controller-init` creates it on the machine where the command runs.
 
 Every client sees the same management receipts through `af infra inspect --json --context lab
---credential-ref inspector`. In `status` and `allocations`, `--credential-ref` adds a live
-read of the journal using that controller identity. The linked JSON output exposes the
-controller's readiness, grants, AF allocation IDs, owners, reservations and recovery action
-under `lifecycle`. The context's inventory reader supplies the separate `inventory` briefing.
-If the controller is unavailable, the command still returns the inventory briefing and gives
-the reason in `lifecycle_unavailable`. If a client exits or a create reply is lost, use a mutation
+--credential-ref inspector`. Both `status` and `allocations` try the context's SSH identity for
+the journal. Use `--credential-ref` to select a different identity for that read. The linked JSON
+output exposes the controller's readiness, grants, AF allocation IDs, owners, reservations and
+recovery action under `lifecycle`. The context's inventory reader supplies the separate
+`inventory` briefing. If the default journal read fails, the ordinary inventory briefing's
+next action explains how to inspect the journal with an authorized identity. With an explicit
+override, the linked briefing gives the error in `lifecycle_unavailable`.
+If a client exits or a create reply is lost, use a mutation
 identity on either machine to apply the same allocation plan ID. The controller reserves quota
 and saves the key and owner before POST, then checks the returned VM identity with a separate
-GET after the broker acknowledges an allocated VM. Every supplied vCPU, RAM and SSD dimension
-must agree with the approved footprint. A mismatch keeps create pending and reserves at least
-the largest conflicting observation per dimension until a new GET confirms the approved size.
+GET after the broker acknowledges an allocated VM. The controller saves conflicting vCPU, RAM
+and SSD dimensions from the create reply before validating the identity or sending the GET.
+A mismatch keeps create pending and reserves at least the largest conflicting observation per
+dimension until a new GET confirms the approved size and the create reply has no conflict.
 A broker reply in `needs-review` keeps the
 operation pending and its full quota reserved, even if the reply includes the VM identity and
 reports running power. Apply the same plan ID again after the broker settles the operation.
@@ -136,6 +139,8 @@ af infra apply --context lab --credential-ref operator "$release_plan_id"
 af infra inspect --context lab --credential-ref inspector "$release_plan_id"
 ```
 
+If the create reply and the separate GET agree on the allocated VM's identity, the controller
+can plan release of that exact VM even while a footprint mismatch keeps create pending.
 Release checks the owned VM identity, then uses the broker's shutdown-and-retain operation.
 Retry with the same release plan ID after an interrupted reply. The controller records
 `shutdown_verified` after observing both released state and stopped power. This returns the
@@ -146,9 +151,9 @@ read-only verifier receives VM ID, VM name and node as three arguments and retur
 object with `vmid`, `name` and positive `retained_disk_gib` only after it has observed the exact
 VM's backing disk. With missing evidence, the release receipt still shows verified shutdown
 and disk retention stays unknown. New allocations are blocked from the time release is applied
-until its retained disk charge is known. The disk reservation is the larger of the requested
-size and the observed charge rounded up to GiB. Replay the release plan to refresh evidence
-after shutdown.
+until its retained disk charge is known. The disk reservation covers the largest of the requested
+size, any unresolved SSD mismatch and the observed charge rounded up to GiB. Replay the release
+plan to refresh evidence after shutdown.
 
 ## Contract checks
 

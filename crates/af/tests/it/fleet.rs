@@ -3234,6 +3234,12 @@ if [ -e {} ]; then exec /bin/cat {}; fi
     let status = machine.json(&["infra", "status", "--context", "lab", "--json"]);
     schemas::valid(&validator, &status);
     assert_eq!(status["next_action"]["action"], "run");
+    assert!(
+        status["next_action"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("af infra inspect --context lab --credential-ref <ref>")
+    );
     let inventory = &status["inventory"]["data"];
     assert_eq!(inventory["hosts"].as_array().unwrap().len(), 1);
     let host = &inventory["hosts"][0];
@@ -3488,12 +3494,23 @@ if [ -e {} ]; then exec /bin/cat {}; fi
     );
     assert!(requests.lines().all(|line| matches!(
         line,
-        "control-api http://localhost/pools" | "control-api http://localhost/dynamic/allocations"
+        "control-api http://localhost/pools"
+            | "control-api http://localhost/dynamic/allocations"
+            | "af infra controller-v1"
     )));
 }
 
 #[test]
 fn lifecycle_recovers_cross_client_with_cas_and_verified_retained_disk() {
+    lifecycle_recovery(false);
+}
+
+#[test]
+fn lifecycle_holds_create_evidence_across_controller_restart_and_releases_oversized_vm() {
+    lifecycle_recovery(true);
+}
+
+fn lifecycle_recovery(release_oversized: bool) {
     let server = Machine::new();
     let first = Machine::new();
     let second = Machine::new();
@@ -3671,16 +3688,7 @@ esac
     let lifecycle_views = |phase: &str, allocation_id: &str, retry: Option<&str>| {
         let before = fs::read(journal.join("journal.json")).unwrap();
         for verb in ["status", "allocations"] {
-            let read = || {
-                observer.af(&[
-                    "infra",
-                    verb,
-                    "--context",
-                    "lab",
-                    "--credential-ref",
-                    "reader",
-                ])
-            };
+            let read = || observer.af(&["infra", verb, "--context", "lab"]);
             let briefing = as_json(read().arg("--json").output().unwrap());
             schemas::valid(&linked, &briefing);
             let lifecycle = status_view(briefing["lifecycle"].clone());
@@ -4054,6 +4062,81 @@ pools:
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         status_view(serde_json::from_slice(&output.stdout).unwrap())
     };
+    if release_oversized {
+        let incomplete = server.path("incomplete-create-identity");
+        fs::write(&incomplete, "").unwrap();
+        server.write("create-response-dimensions.json", &json!({"ram_gib": 4}));
+        let before_incomplete = wire();
+        let pending = failed_apply();
+        assert_eq!(pending["diagnostic"], "Broker VM identity is incomplete");
+        assert_eq!(pending["allocations"][0]["phase"], "create_pending");
+        assert!(pending["allocations"][0]["vm"].is_null());
+        assert_eq!(
+            pending["allocations"][0]["footprint_mismatch"]["ram_gib"],
+            4
+        );
+        assert_eq!(
+            pending["reserved"],
+            json!({"instances":1,"vcpu":1,"ramGiB":4,"diskGiB":8})
+        );
+        assert_eq!(
+            wire()
+                .strip_prefix(&before_incomplete)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        require_failure(
+            command(&second, "release", "operator", &[id, "--plan"])
+                .output()
+                .unwrap(),
+            "Reconcile create before planning release",
+        );
+        fs::remove_file(incomplete).unwrap();
+
+        server.write("create-response-dimensions.json", &json!({"vcpus": 3}));
+        let hold = server.path("hold-observation");
+        let marker = server.path("observing-controller.json");
+        fs::write(&hold, "").unwrap();
+        let mut interrupted = crate::task_interrupt::ChildGuard(Some(
+            command(&second, "apply", "operator", &[id])
+                .spawn()
+                .unwrap(),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(
+                interrupted
+                    .0
+                    .as_mut()
+                    .unwrap()
+                    .try_wait()
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(Instant::now() < deadline, "broker GET did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let controller: i32 = serde_json::from_slice(&fs::read(marker).unwrap()).unwrap();
+        assert!(controller > 1);
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(controller),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .unwrap();
+        fs::remove_file(hold).unwrap();
+        assert!(!interrupted.0.take().unwrap().wait().unwrap().success());
+        fs::remove_file(server.path("create-response-dimensions.json")).unwrap();
+        let replay = failed_apply();
+        assert_eq!(replay["allocations"][0]["phase"], "create_pending");
+        assert_eq!(replay["allocations"][0]["vm"]["vmid"], 600);
+        assert_eq!(replay["allocations"][0]["footprint_mismatch"]["vcpus"], 3);
+        assert_eq!(
+            replay["reserved"],
+            json!({"instances":1,"vcpu":3,"ramGiB":4,"diskGiB":8})
+        );
+    }
     server.write("create-response-dimensions.json", &json!({"vcpus": 3}));
     server.write(
         "observed-dimensions.json",
@@ -4074,29 +4157,31 @@ pools:
     fs::remove_file(server.path("create-response-dimensions.json")).unwrap();
     fs::remove_file(server.path("observed-dimensions.json")).unwrap();
     assert_eq!(failed_apply()["reserved"], mismatch["reserved"]);
-    server.write(
-        "observed-dimensions.json",
-        &json!({"vcpus": 1, "ram_gib": 2, "ssd_gib": 8}),
-    );
-    let recovered = reply(
-        second
-            .af(&[
-                "infra",
-                "apply",
-                "--context",
-                "lab",
-                "--credential-ref",
-                "operator",
-                id,
-            ])
-            .output()
-            .unwrap(),
-    );
+    let recovered = if release_oversized {
+        // The broker never reports the approved footprint in this case.
+        server.write(
+            "observed-dimensions.json",
+            &json!({"vcpus": 3, "ram_gib": 4, "ssd_gib": 12}),
+        );
+        lifecycle_views("create_pending", id, Some(id));
+        mismatch
+    } else {
+        server.write(
+            "observed-dimensions.json",
+            &json!({"vcpus": 1, "ram_gib": 2, "ssd_gib": 8}),
+        );
+        let recovered = reply(
+            command(&second, "apply", "operator", &[id])
+                .output()
+                .unwrap(),
+        );
+        fs::remove_file(server.path("observed-dimensions.json")).unwrap();
+        lifecycle_views("allocated", id, None);
+        recovered
+    };
     assert_eq!(recovered["allocations"][0]["vm"]["vmid"], 600);
     assert_eq!(recovered["allocations"][0]["vm"]["node"], "d");
     assert_eq!(recovered["allocations"][0]["approved_by"], "first");
-    fs::remove_file(server.path("observed-dimensions.json")).unwrap();
-    lifecycle_views("allocated", id, None);
 
     let release = reply(
         command(&second, "release", "operator", &[id, "--plan"])
@@ -4104,6 +4189,15 @@ pools:
             .unwrap(),
     );
     let release_id = release["consent"]["id"].as_str().unwrap();
+    assert_eq!(
+        release["consent"]["effect"]["vm"],
+        recovered["allocations"][0]["vm"]
+    );
+    assert_eq!(release["allocations"], recovered["allocations"]);
+    assert_eq!(
+        release["next_action"]["success_condition"],
+        format!("Approve with af infra apply {release_id}")
+    );
     let text_preview = success(
         first
             .af(&[
@@ -4156,7 +4250,7 @@ pools:
     assert!(unknown["allocations"][0]["release"]["retained_disk_gib"].is_null());
     assert_eq!(
         unknown["reserved"],
-        json!({"instances":0,"vcpu":0,"ramGiB":0,"diskGiB":8})
+        json!({"instances":0,"vcpu":0,"ramGiB":0,"diskGiB":if release_oversized {12} else {8}})
     );
     lifecycle_views("released", id, Some(release_id));
     require_failure(
@@ -4211,7 +4305,7 @@ pools:
     assert_eq!(
         wire.matches("/dynamic/allocations --header Idempotency-Key:")
             .count(),
-        5
+        if release_oversized { 7 } else { 5 }
     );
     assert_eq!(wire.matches("/dynamic/allocations/600/release").count(), 1);
     let effects = fs::read_to_string(server.path("create-effects.log")).unwrap();
@@ -4233,18 +4327,20 @@ pools:
     assert!(!schemas::validator("infra-journal-v2.json").is_valid(&invalid));
     assert!(serde_json::from_value::<af_contracts::fleet::lifecycle::Journal>(invalid).is_err());
 
-    // The manual Durability E2E launcher retains these CLI receipts and the provider effect.
-    println!(
-        "infra-recovery-evidence {}",
-        json!({
-            "case": "infra-lost-create-acknowledgement",
-            "pending": pending,
-            "uncertain": uncertain,
-            "recovered": recovered,
-            "released": done,
-            "uncertain_replay": replay.trim_end(),
-            "uncertain_provider_reply": uncertain_reply,
-            "provider_create_effects": [effect],
-        })
-    );
+    if !release_oversized {
+        // The manual Durability E2E launcher retains these CLI receipts and the provider effect.
+        println!(
+            "infra-recovery-evidence {}",
+            json!({
+                "case": "infra-lost-create-acknowledgement",
+                "pending": pending,
+                "uncertain": uncertain,
+                "recovered": recovered,
+                "released": done,
+                "uncertain_replay": replay.trim_end(),
+                "uncertain_provider_reply": uncertain_reply,
+                "provider_create_effects": [effect],
+            })
+        );
+    }
 }

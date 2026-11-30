@@ -1,5 +1,6 @@
 """A local control-api transport fixture with the broker's observed JSON wire shapes."""
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -70,8 +71,11 @@ def main():
                     reply(body)
                 else:
                     dimensions = root / "create-response-dimensions.json"
-                    reply({**saved["vm"], **(json.loads(dimensions.read_text())
-                                            if dimensions.exists() else {})})
+                    body = {**saved["vm"], **(json.loads(dimensions.read_text())
+                                             if dimensions.exists() else {})}
+                    if (root / "incomplete-create-identity").exists():
+                        del body["vmid"]
+                    reply(body)
         else:
             # Actual placement may drift between the plan and create.
             vm = {"vmid": 600, "name": "task-600", "node": "d", "power": "running",
@@ -87,6 +91,13 @@ def main():
             raise SystemExit(75)  # First create reply is lost.
     elif route == "/dynamic/allocations/600":
         assert not args
+        hold = root / "hold-observation"
+        if hold.exists():
+            write(root / "observing-controller.json", os.getppid())
+            limit = time.monotonic() + 8
+            while hold.exists() and time.monotonic() < limit:
+                time.sleep(0.02)
+            raise SystemExit(75)
         vm = saved["vm"]
         if (root / "foreign-identity").exists():
             vm["task"] = "another-operation"

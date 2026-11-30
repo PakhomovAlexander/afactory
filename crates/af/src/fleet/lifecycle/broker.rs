@@ -53,7 +53,7 @@ struct Preview {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Observation {
-    vmid: u64,
+    vmid: Option<u64>,
     name: Option<String>,
     node: Option<String>,
     task: Option<String>,
@@ -92,10 +92,10 @@ impl Observation {
     }
 
     pub(super) fn identity(&self, task: &str) -> Result<Vm, String> {
-        let (Some(name), Some(node)) = (&self.name, &self.node) else {
+        let (Some(vmid), Some(name), Some(node)) = (self.vmid, &self.name, &self.node) else {
             return Err("Broker VM identity is incomplete".into());
         };
-        if self.vmid == 0
+        if vmid == 0
             || !resource_name(name)
             || !resource_name(node)
             || self.task.as_deref() != Some(task)
@@ -103,7 +103,7 @@ impl Observation {
             return Err("Broker VM identity does not match the recorded operation".into());
         }
         Ok(Vm {
-            vmid: self.vmid,
+            vmid,
             name: name.clone(),
             node: node.clone(),
         })
@@ -143,11 +143,14 @@ impl Broker<'_> {
     }
 
     pub fn release(&self, vmid: u64) -> Result<(), String> {
-        self.call::<Observation>(
+        let reply: Observation = self.call(
             &format!("{ALLOCATIONS}/{vmid}/release"),
             Some(Vec::new()),
             None,
         )?;
+        if reply.vmid.is_none() {
+            return Err("Invalid broker response".into());
+        }
         Ok(())
     }
 

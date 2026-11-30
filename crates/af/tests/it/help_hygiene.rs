@@ -123,11 +123,11 @@ fn infra_lifecycle_help_describes_credentials_units_and_consent() {
         ),
         (
             "status",
-            &[("--credential-ref", "Include the lifecycle journal")][..],
+            &[("--credential-ref", "Override the context's SSH identity")][..],
         ),
         (
             "allocations",
-            &[("--credential-ref", "Include the lifecycle journal")][..],
+            &[("--credential-ref", "Override the context's SSH identity")][..],
         ),
         (
             "plan",

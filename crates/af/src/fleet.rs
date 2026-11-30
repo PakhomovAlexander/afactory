@@ -81,9 +81,9 @@ enum InfraCommand {
         #[arg(long)]
         credential_ref: String,
     },
-    /// Read host headroom and optionally the lifecycle controller's status
+    /// Read host headroom and lifecycle status
     Status(LifecycleReadArgs),
-    /// Read provider allocations and optionally the controller's ownership receipts
+    /// Read provider allocations and lifecycle ownership receipts
     Allocations(LifecycleReadArgs),
     /// Discover or approve the controller's exact management scope
     Setup(lifecycle::SetupArgs),
@@ -115,7 +115,7 @@ struct ReadArgs {
 struct LifecycleReadArgs {
     #[command(flatten)]
     read: ReadArgs,
-    /// Include the lifecycle journal using this local controller SSH identity reference
+    /// Override the context's SSH identity for the lifecycle journal read
     #[arg(long)]
     credential_ref: Option<String>,
 }
@@ -344,21 +344,25 @@ fn brief(
                 let config = &config;
                 let alias = &alias;
                 let binding = &binding;
-                let lifecycle = credential_ref.map(|credential_ref| {
-                    threads.spawn(move || {
-                        lifecycle::read(config, alias, binding, credential_ref, deadline)
-                    })
+                let lifecycle = threads.spawn(move || {
+                    lifecycle::read(
+                        config,
+                        alias,
+                        binding,
+                        credential_ref.unwrap_or(&binding.credential_ref),
+                        deadline,
+                    )
                 });
                 let observations = if matches!(view, View::Status) {
                     (Some(pools()?), None)
                 } else {
                     (None, Some(allocations()?))
                 };
-                journal = lifecycle.map(|result| {
-                    result
+                journal = Some(
+                    lifecycle
                         .join()
-                        .unwrap_or_else(|_| Err("Management controller reader terminated".into()))
-                });
+                        .unwrap_or_else(|_| Err("Management controller reader terminated".into())),
+                );
                 Ok::<_, String>(observations)
             })?,
             _ => unreachable!(),
@@ -412,6 +416,14 @@ fn brief(
                 .is_some_and(|read| read.timed_out))
     {
         briefing.next_action.reason = "A management reader exceeded the command deadline".into();
+    }
+    if credential_ref.is_none()
+        && let Some(Err(reason)) = &journal
+    {
+        briefing.next_action.reason.push_str(&format!(
+            ". Lifecycle journal unavailable with the context identity: {reason}. See af infra inspect --context {alias} --credential-ref <ref> using an owner-authorized controller identity"
+        ));
+        journal = None;
     }
     print(&briefing, read.json, journal)
 }

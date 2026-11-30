@@ -318,6 +318,38 @@ fn reconcile_dimension(
     }
 }
 
+fn reconcile_footprint(
+    desired: Footprint,
+    previous: ObservedFootprint,
+    reply: ObservedFootprint,
+    observed: ObservedFootprint,
+    verified: bool,
+) -> ObservedFootprint {
+    ObservedFootprint {
+        vcpus: reconcile_dimension(
+            desired.vcpu,
+            previous.vcpus,
+            reply.vcpus,
+            observed.vcpus,
+            verified,
+        ),
+        ram_gib: reconcile_dimension(
+            desired.ram_gib,
+            previous.ram_gib,
+            reply.ram_gib,
+            observed.ram_gib,
+            verified,
+        ),
+        ssd_gib: reconcile_dimension(
+            desired.disk_gib,
+            previous.ssd_gib,
+            reply.ssd_gib,
+            observed.ssd_gib,
+            verified,
+        ),
+    }
+}
+
 const FOOTPRINT_DIAGNOSTIC: &str =
     "Broker footprint differs from the approved footprint or the mismatch remains unverified";
 
@@ -668,15 +700,36 @@ impl Session<'_> {
         if record.phase != Phase::CreatePending {
             return Ok(None);
         }
+        let desired = record.desired;
+        let previous = record.footprint_mismatch;
+        let reply = match self
+            .broker
+            .create(&record.broker_key, &record.broker_key, desired)
+        {
+            Ok(reply) => reply,
+            Err(error) => return Ok(Some(error)),
+        };
+        let reply_resources = reply.resources();
+        let provisional = reconcile_footprint(
+            desired,
+            previous,
+            reply_resources,
+            ObservedFootprint::default(),
+            false,
+        );
+        if provisional != previous {
+            // Preserve POST evidence before identity validation or another broker call.
+            self.journal
+                .allocations
+                .get_mut(id)
+                .expect("checked allocation")
+                .footprint_mismatch = provisional;
+            self.commit()?;
+        }
+        let record = self.allocation(id)?;
         let key = &record.broker_key;
-        let mut reply_resources = ObservedFootprint::default();
         let mut observed_resources = ObservedFootprint::default();
         let result = (|| {
-            let reply = self.broker.create(key, key, record.desired)?;
-            let identity = reply.identity(key);
-            if identity.is_ok() {
-                reply_resources = reply.resources();
-            }
             match reply.state.as_deref() {
                 Some("allocated") => {}
                 Some("needs-review") => {
@@ -686,7 +739,10 @@ impl Session<'_> {
                     return Err("Broker did not acknowledge an allocated VM".into());
                 }
             }
-            let vm = identity?;
+            let vm = reply.identity(key)?;
+            if record.vm.as_ref().is_some_and(|owned| *owned != vm) {
+                return Err("Broker create reply differs from the recorded VM identity".into());
+            }
             let observation = self.broker.observe(vm.vmid)?;
             if observation.identity(key)? != vm {
                 return Err("Broker observation did not confirm the allocated VM identity".into());
@@ -695,69 +751,44 @@ impl Session<'_> {
             if observation.state.as_deref() != Some("allocated") {
                 return Err("Broker observation did not confirm the allocated VM state".into());
             }
+            if self.journal.allocations.values().any(|other| {
+                other.allocation_id != id
+                    && other.vm.as_ref().is_some_and(|owned| owned.vmid == vm.vmid)
+            }) {
+                return Err("Broker VM ID already has a recorded lifecycle owner".into());
+            }
             Ok(vm)
         })();
-        let previous = record.footprint_mismatch;
-        let desired = record.desired;
-        let allocated = result.is_ok();
-        let resources = ObservedFootprint {
-            vcpus: reconcile_dimension(
-                desired.vcpu,
-                previous.vcpus,
-                reply_resources.vcpus,
-                observed_resources.vcpus,
-                allocated,
-            ),
-            ram_gib: reconcile_dimension(
-                desired.ram_gib,
-                previous.ram_gib,
-                reply_resources.ram_gib,
-                observed_resources.ram_gib,
-                allocated,
-            ),
-            ssd_gib: reconcile_dimension(
-                desired.disk_gib,
-                previous.ssd_gib,
-                reply_resources.ssd_gib,
-                observed_resources.ssd_gib,
-                allocated,
-            ),
+        let resources = reconcile_footprint(
+            desired,
+            previous,
+            reply_resources,
+            observed_resources,
+            result.is_ok(),
+        );
+        let mismatch = resources != ObservedFootprint::default();
+        let record = self
+            .journal
+            .allocations
+            .get_mut(id)
+            .expect("checked allocation");
+        let mut changed = resources != provisional;
+        record.footprint_mismatch = resources;
+        let diagnostic = match result {
+            Ok(vm) => {
+                changed |= record.vm.as_ref() != Some(&vm) || !mismatch;
+                record.vm = Some(vm);
+                if !mismatch {
+                    record.phase = Phase::Allocated;
+                }
+                mismatch.then(|| FOOTPRINT_DIAGNOSTIC.into())
+            }
+            Err(error) => Some(error),
         };
-        if resources != previous {
-            self.journal
-                .allocations
-                .get_mut(id)
-                .expect("checked allocation")
-                .footprint_mismatch = resources;
+        if changed {
             self.commit()?;
         }
-        if resources != ObservedFootprint::default() {
-            return Ok(Some(FOOTPRINT_DIAGNOSTIC.into()));
-        }
-        match result {
-            Ok(vm) => {
-                if self.journal.allocations.values().any(|record| {
-                    record
-                        .vm
-                        .as_ref()
-                        .is_some_and(|other| other.vmid == vm.vmid)
-                }) {
-                    return Ok(Some(
-                        "Broker VM ID already has a recorded lifecycle owner".into(),
-                    ));
-                }
-                let record = self
-                    .journal
-                    .allocations
-                    .get_mut(id)
-                    .expect("checked allocation");
-                record.vm = Some(vm);
-                record.phase = Phase::Allocated;
-                self.commit()?;
-                Ok(None)
-            }
-            Err(error) => Ok(Some(error)),
-        }
+        Ok(diagnostic)
     }
 
     fn reconcile_release(
@@ -865,6 +896,8 @@ impl Session<'_> {
                 .get(allocation_id)
                 .is_some_and(|allocation| allocation.release.is_none()),
         });
+        let awaiting_release =
+            awaiting_consent.is_some_and(|plan| matches!(plan.effect, Effect::Release { .. }));
         let next_action = if !mutation && let Some(plan) = pending {
             next(
                 Action::AskOwner,
@@ -881,7 +914,7 @@ impl Session<'_> {
             .as_ref()
             .filter(|_| diagnostic.is_some())
             .map(|plan| plan.id.as_str())
-            .or(pending)
+            .or(pending.filter(|_| !awaiting_release))
         {
             next(
                 Action::Run,
