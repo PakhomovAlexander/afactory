@@ -122,6 +122,12 @@ pub(crate) fn usage_error(error: clap::Error) -> clap::Error {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Command {
+    /// Connect to an infrastructure scope and observe hosts and allocations
+    #[command(display_order = 33)]
+    Infra(crate::fleet::InfraArgs),
+    /// Discover Project Task origins and inspect pending Decisions
+    #[command(display_order = 34)]
+    Cluster(crate::fleet::ClusterArgs),
     /// Orchestrate Tasks, decisions, waits and bounded actions
     #[command(display_order = 30)]
     Scenario {
@@ -382,14 +388,15 @@ Workspaces, review campaign Stores, Task Stores (in the state root and registere
 Project Stores (counted, never evicted), each Survey a Project Store holds (collected one at a time behind a tombstone, never the newest complete one) and installed versions. `af storage` prints, per kind, the entries, their bytes and their oldest and \
 newest use; the Stores this release cannot read, with the reason; the total against the budget; \
 and the free bytes against `[storage] min_free_bytes`, the floor below which af refuses to start a \
-check or a Worker Attempt. It reads only; `af storage prune` previews the sweep that runs after \
-every `af task run` and `af review run`, and `af storage prune --apply` performs it.\n\n\
+check or a Worker Attempt. `af storage` and `af storage prune` read only and report unreadable \
+registrations. `af storage prune` previews the sweep that runs after every `af task run` and \
+every `af review run`. `af storage prune --apply` performs it.\n\n\
 `[storage]` is read only from machine layers (built-in, system, user, environment); a \
 repository's `.af/af.toml` cannot change it. See `af help storage`.",
         after_long_help = "Examples:\n  af storage\n  af storage --verbose\n  af storage --json | jq .total_bytes\n  af storage prune\n  af storage prune --apply\n  AF_STORAGE__MAX_BYTES=10GiB af storage prune --apply"
     )]
     Storage {
-        /// Machine-readable af/storage@5
+        /// Machine-readable af/storage@6
         #[arg(long)]
         json: bool,
         /// Also name every path that could not be measured and every Store left alone, and why
@@ -2461,7 +2468,7 @@ Finished Tasks go through the Store's own collection, so each keeps its tombston
         /// Remove what the preview names (default: preview only)
         #[arg(long)]
         apply: bool,
-        /// Machine-readable af/storage-prune@4
+        /// Machine-readable af/storage-prune@5
         #[arg(long)]
         json: bool,
     },

@@ -11,6 +11,7 @@ mod command_catalog;
 mod config;
 mod doctor;
 mod error_document;
+mod fleet;
 mod human;
 mod interrupt;
 mod model_check;
@@ -216,6 +217,21 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Standalone test fixtures may be shared with an independently launched AF client.
+    // Admit that client before self-management or any command can use the private home.
+    let _test_home = match config::home() {
+        Ok(home) => match af_sandbox::stale::hold_test_home(&home) {
+            Ok(lease) => lease,
+            Err(error) => {
+                eprintln!(
+                    "af: cannot hold test home {}: {error}",
+                    terminal_text(&home.to_string_lossy())
+                );
+                std::process::exit(1);
+            }
+        },
+        Err(_) => None,
+    };
     // The calibration loop of a laboratory slowdown trial runs inside this process, before
     // anything else (ADR-0181); a build without `perf-calibration` refuses its control.
     if let Err(error) = af_contracts::perf_calibration::configure_from_env() {
@@ -252,7 +268,44 @@ fn main() {
         }
         return;
     }
-    self_management::maybe_dispatch(&argv);
+    let storage_producer = match &parsed {
+        Ok(cli::Af {
+            version: false,
+            command,
+            ..
+        }) if !matches!(
+            command,
+            Some(
+                cli::Command::Infra(_)
+                    | cli::Command::Cluster(_)
+                    | cli::Command::Help { .. }
+                    | cli::Command::Schema { .. }
+                    | cli::Command::Config { .. }
+                    | cli::Command::Doctor(_)
+                    | cli::Command::Completions { .. }
+                    | cli::Command::Storage {
+                        command: None | Some(cli::StorageCommand::Prune { apply: false, .. }),
+                        ..
+                    }
+            )
+        ) =>
+        {
+            match storage::hold_storage_producer() {
+                Ok(guard) => guard,
+                Err(error) => {
+                    let chain = telemetry::command_chain(&argv).join(" ");
+                    let prefix = format!("af {chain}");
+                    if argv.iter().skip(1).any(|word| word == "--json") {
+                        println!("{}", error_document::document(&prefix, &error, 1, None));
+                    }
+                    eprintln!("{}", error_text(&prefix, &error, None));
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => None,
+    };
+    self_management::maybe_dispatch(&argv, storage_producer.is_some());
     // `parse_from`, with the trace exported before help, usage and errors exit.
     let parsed = match parsed {
         Ok(parsed) => parsed,
@@ -375,6 +428,8 @@ fn main() {
     drop(startup);
     let dispatched = perf_trace::span(Phase::CliCommand);
     let (prefix, outcome): (&str, Result<i32, String>) = match command {
+        cli::Command::Infra(args) => ("af infra", fleet::infra(args)),
+        cli::Command::Cluster(args) => ("af cluster", fleet::cluster(args)),
         cli::Command::Review(namespace) => ("af review", review_task::run(namespace.command)),
         cli::Command::Provider { command } => ("af provider", provider_command(command)),
         cli::Command::Onboard(args) => ("af onboard", onboard::run_cli(args).map(|()| 0)),

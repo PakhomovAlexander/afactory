@@ -314,34 +314,86 @@ pub(crate) struct InstalledVersion {
     pub(crate) protected: Option<&'static str>,
 }
 
-pub(crate) fn installed_for_storage(paths: &Paths) -> Result<Vec<InstalledVersion>, String> {
-    let default = default_version(paths);
-    let pinned = pinned_everywhere(paths);
-    let mut versions: Vec<InstalledVersion> = installed_versions(paths)
-        .into_iter()
-        .map(|version| {
-            let version = version.to_string();
-            let directory = version_dir(paths, &version);
-            let installed_unix_ms = modified_unix_ms(&directory.join("receipt.toml"));
-            let protected = protection(paths, default.as_deref(), &pinned, &version);
-            InstalledVersion {
-                directory,
-                installed_unix_ms,
-                protected,
+pub(crate) fn installed_for_storage(
+    paths: &Paths,
+    root: &Path,
+    admission: bool,
+) -> Result<Vec<InstalledVersion>, String> {
+    use std::io::ErrorKind::NotFound;
+
+    let reading = |error| format!("reading {}: {error}", root.display());
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(reading(error)),
+    };
+    let current = root == paths.versions;
+    let protection_context =
+        (current && !admission).then(|| (default_version(paths), pinned_everywhere(paths)));
+    let mut versions = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(reading)?;
+        let name = entry.file_name();
+        let Some(version) = name.to_str() else {
+            continue;
+        };
+        let staging = staging_name(version);
+        if (!staging && Version::parse(version).is_err())
+            || !entry.file_type().map_err(reading)?.is_dir()
+        {
+            continue;
+        }
+        let directory = entry.path();
+        // A staging directory's bytes count until it is gone. It need not have a receipt yet.
+        let installed_unix_ms = if staging {
+            if admission {
+                0
+            } else {
+                modified_unix_ms(&directory)
             }
-        })
-        .collect();
-    // A staging directory's bytes count until it is gone: an installer's, kept while it runs,
-    // or one a killed installer left, which the budget may remove like an unprotected version.
-    versions.extend(staging_dirs(paths).into_iter().map(|directory| {
-        let installed_unix_ms = modified_unix_ms(&directory);
-        let protected = staging_in_use(&directory).then_some(STAGING_IN_USE);
-        InstalledVersion {
+        } else {
+            let receipt_path = directory.join("receipt.toml");
+            let bytes = match af_store::local_fs::read_bounded(&receipt_path, 64 * 1024) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == NotFound => continue,
+                Err(error) => return Err(format!("reading {}: {error}", receipt_path.display())),
+            };
+            let receipt = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|text| toml::from_str::<Receipt>(text).ok())
+                .ok_or_else(|| format!("invalid install receipt at {}", receipt_path.display()))?;
+            if receipt.version != version || receipt.target != TARGET {
+                continue;
+            }
+            let binary = directory.join("af");
+            match std::fs::metadata(&binary) {
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => continue,
+                Err(error) if error.kind() == NotFound => continue,
+                Err(error) => return Err(format!("inspecting {}: {error}", binary.display())),
+            }
+            if admission {
+                0
+            } else {
+                modified_unix_ms(&receipt_path)
+            }
+        };
+        let protected = if !current {
+            // The alternate XDG data root does not identify its activation link or pin state.
+            Some("an installation under another data root")
+        } else if staging {
+            (!admission && staging_in_use(&directory)).then_some(STAGING_IN_USE)
+        } else {
+            protection_context.as_ref().and_then(|(default, pinned)| {
+                protection(paths, default.as_deref(), pinned, version)
+            })
+        };
+        versions.push(InstalledVersion {
             directory,
             installed_unix_ms,
             protected,
-        }
-    }));
+        });
+    }
     Ok(versions)
 }
 
@@ -2168,7 +2220,7 @@ fn exempt_from_dispatch(argv: &[String]) -> bool {
     // `schema` prints the schemas of the running af, as `help` lists them, and writes nothing.
     matches!(
         first,
-        None | Some("help" | "schema" | "completions" | "config" | "doctor")
+        None | Some("help" | "schema" | "completions" | "config" | "doctor" | "infra" | "cluster")
     ) || binary_management_self
         || matches!(
             (first, argv.get(command_index + 1).map(String::as_str)),
@@ -2297,7 +2349,7 @@ pub(crate) fn undispatched_child() -> (&'static str, String) {
 
 /// Exec the version this project pins, when it is not the one running. Installs it on demand.
 /// Returns only when the running binary should continue.
-pub(crate) fn maybe_dispatch(argv: &[String]) {
+pub(crate) fn maybe_dispatch(argv: &[String], producer_held: bool) {
     if exempt_from_dispatch(argv) || std::env::var_os(DISPATCHED_ENV).is_some() {
         return;
     }
@@ -2401,21 +2453,23 @@ pub(crate) fn maybe_dispatch(argv: &[String]) {
                             "the lock records no digest for {TARGET}, and a pin without bytes is never installed on demand"
                         )))
                     }
-                    Ok(policy) => match &request.lock {
-                        Some(lock) if policy.install_pins == InstallPins::Ask => {
-                            confirm_pin_install(&request.version, lock, &policy)
-                                .map_err(InstallError::Other)
-                                .and_then(|()| {
-                                    install(
-                                        &paths,
-                                        &policy,
-                                        &request.version,
-                                        request.digest.as_deref(),
-                                    )
-                                })
+                    Ok(policy) => (|| {
+                        if let Some(lock) = &request.lock
+                            && policy.install_pins == InstallPins::Ask
+                        {
+                            confirm_pin_install(&request.version, lock, &policy)?;
                         }
-                        _ => install(&paths, &policy, &request.version, request.digest.as_deref()),
-                    },
+                        // Read-only commands can still install a pinned release during dispatch.
+                        let _producer = if producer_held {
+                            None
+                        } else {
+                            Some(crate::storage::hold_storage_producer()?.ok_or_else(|| {
+                                "Cannot determine the OS account home for release installation"
+                                    .to_string()
+                            })?)
+                        };
+                        install(&paths, &policy, &request.version, request.digest.as_deref())
+                    })(),
                 };
                 match attempt {
                     Ok(binary) => binary,
@@ -5173,7 +5227,7 @@ mod tests {
             staging_dirs(&paths),
             vec![abandoned.clone(), held.clone(), live.clone()]
         );
-        let inventory = installed_for_storage(&paths).unwrap();
+        let inventory = installed_for_storage(&paths, &paths.versions, false).unwrap();
         let protected = |dir: &Path| {
             inventory
                 .iter()

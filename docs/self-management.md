@@ -18,7 +18,10 @@ pre-release instead, the installer's form of `[self] channel = "rc"`, and
 `AF_INSTALL_CHANNEL=nightly` (or `sh -s -- --nightly`) the newest nightly by its date, the form of
 `[self] channel = "nightly"` ([Channels](#channels)); `AF_INSTALL_VERSION=X.Y.Z` installs one
 release. A re-run is idempotent and verifies the installed binary again against the release, never
-on the strength of its receipt.
+on the strength of its receipt. The installer uses Perl with its standard modules to take the
+machine-wide storage producer lock and register the versions root before it writes the release.
+Dispatch uses the same lock and registration for on-demand installs, including installs triggered
+by `af storage` or a dry-run prune. Observation cache admission sees releases across data homes.
 
 It ends with at most six lines: the installed version and its path, the next steps of a first
 run (`af provider detect`, `af onboard`, `af self setup-shell --write`), and, when the bin

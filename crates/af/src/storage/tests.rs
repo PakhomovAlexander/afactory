@@ -14,8 +14,12 @@ struct Layout {
 fn layout() -> Layout {
     let root = tempfile::tempdir().unwrap();
     let base = root.path().canonicalize().unwrap();
+    let account = base.join("account");
+    private_dir(&account);
     let roots = Roots {
+        account: StorageAccount::Fixture(account),
         warm: base.join("cache/af/task-build-cache"),
+        fleet_cache: base.join("state/af/fleet-cache"),
         workspaces: base.join("cache/af/workspaces"),
         campaigns: base.join("state/af/review/campaigns"),
         local_reviews: base.join("state/af/review/local"),
@@ -40,6 +44,148 @@ fn layout() -> Layout {
         root: base,
         roots,
     }
+}
+
+#[test]
+fn admission_counts_warm_key_aliased_into_a_registered_project_store_once() {
+    let layout = layout();
+    let store = layout.root.join("registered-project");
+    let warm_project = layout.roots.warm.join("a".repeat(64));
+    let key_name = "b".repeat(64);
+    private_dir(&store.join(&key_name));
+    std::fs::write(store.join("events.sqlite"), b"project database").unwrap();
+    std::fs::write(store.join(&key_name).join("build"), vec![1_u8; CHUNK]).unwrap();
+    private_dir(layout.roots.registry.parent().unwrap());
+    std::fs::write(
+        &layout.roots.registry,
+        format!(
+            "version = 2\n\
+             [[store]]\n\
+             path = {store:?}\n\
+             kind = \"project\"\n\
+             first_use_unix_ms = 0\n\
+             last_use_unix_ms = 0\n"
+        ),
+    )
+    .unwrap();
+    let warm_key = warm_project.join(&key_name);
+    private_dir(&warm_key);
+    let stock = inventory(
+        &layout.roots,
+        Detail::Admission {
+            origin_state_home: &layout.root.join("state"),
+        },
+    );
+    assert!(
+        stock.admission.as_ref().unwrap().iter().any(
+            |measurement| matches!(measurement, AdmissionMeasurement::WarmKey(path) if *path == warm_key)
+        )
+    );
+
+    // Swap the project directory after listing, before any measurement worker runs.
+    std::fs::remove_dir(&warm_key).unwrap();
+    std::fs::remove_dir(&warm_project).unwrap();
+    std::os::unix::fs::symlink(&store, &warm_project).unwrap();
+    assert!(af_sandbox::storage::allocated_bytes(&warm_key).unwrap() > 0);
+    let store_bytes = af_sandbox::storage::allocated_bytes(&store).unwrap();
+    assert_eq!(
+        measure_observation_storage(&layout.roots, stock).unwrap(),
+        store_bytes
+    );
+}
+
+#[test]
+fn admission_warm_key_measurement_does_not_follow_a_leaf_symlink() {
+    let layout = layout();
+    let target = layout.root.join("target");
+    private_dir(&target);
+    std::fs::write(target.join("build"), vec![1_u8; CHUNK]).unwrap();
+    let project = layout.root.join("project");
+    private_dir(&project);
+    let alias = layout.roots.warm.join("a".repeat(64));
+    private_dir(&layout.roots.warm);
+    std::os::unix::fs::symlink(&project, &alias).unwrap();
+    let key_name = "b".repeat(64);
+    let leaf = project.join(&key_name);
+    std::os::unix::fs::symlink(&target, &leaf).unwrap();
+
+    let measurement = AdmissionMeasurement::WarmKey(alias.join(&key_name));
+    let AdmissionBytes::Whole { path, bytes, .. } = measurement.measure(&layout.roots).unwrap()
+    else {
+        panic!("expected a whole warm key measurement");
+    };
+    assert_eq!(path, leaf);
+    assert_eq!(bytes, 0);
+}
+
+#[test]
+fn inventory_and_sweep_use_only_the_layouts_producer_registry() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    const REGISTRY: &str = ".af-fleet-cache-roots.v1";
+    let left = layout();
+    let right = layout();
+    let register = |layout: &Layout| {
+        let root = layout.root.join("alternate/af/fleet-cache");
+        let entry = root.join("lab");
+        private_dir(&entry);
+        std::fs::write(entry.join("pools.json"), "cached observation").unwrap();
+        age(&entry, DAY);
+        crate::fleet::cache::register_producer_root(
+            &layout.roots.account.open().unwrap().unwrap(),
+            REGISTRY,
+            &root,
+        )
+        .unwrap();
+        entry
+    };
+    let left_entry = register(&left);
+    let right_entry = register(&right);
+    for (layout, entry) in [(&left, &left_entry), (&right, &right_entry)] {
+        let stock = inventory(&layout.roots, Detail::Tasks);
+        assert!(stock.problems.is_empty(), "{:?}", stock.problems);
+        assert_eq!(stock.entries.len(), 1);
+        assert_eq!(stock.entries[0].path, *entry);
+    }
+
+    let unreadable = right.root.join("account").join(REGISTRY);
+    // The owner cannot open this registry, and even a privileged reader must refuse it.
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o044)).unwrap();
+    let before = unreadable.symlink_metadata().unwrap();
+    let (clean, incomplete) = std::thread::scope(|scope| {
+        let clean = scope.spawn(|| {
+            assert!(accounted(&left.roots).1.is_none());
+            sweep(&left.roots, &policy(0), false, true)
+        });
+        let incomplete = scope.spawn(|| {
+            let stock = inventory(&right.roots, Detail::Tasks);
+            assert_eq!(stock.problems.len(), 1);
+            assert_eq!(stock.problems[0].path, right.roots.fleet_cache);
+            assert!(accounted(&right.roots).1.is_some());
+            sweep(&right.roots, &policy(0), false, true)
+        });
+        (clean.join().unwrap(), incomplete.join().unwrap())
+    });
+    let after = unreadable.symlink_metadata().unwrap();
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        (before.dev(), before.ino(), before.mode()),
+        (after.dev(), after.ino(), after.mode())
+    );
+    assert!(clean.failures.is_empty(), "{clean:?}");
+    assert_eq!(removed_paths(&clean), [left_entry.clone()]);
+    assert!(!left_entry.exists());
+    assert!(removed_paths(&incomplete).is_empty(), "{incomplete:?}");
+    assert!(
+        incomplete
+            .failures
+            .iter()
+            .any(|failure| { failure.contains(right.roots.fleet_cache.to_str().unwrap()) })
+    );
+    assert_eq!(
+        std::fs::read_to_string(right_entry.join("pools.json")).unwrap(),
+        "cached observation"
+    );
 }
 
 #[test]
@@ -1950,12 +2096,12 @@ fn a_failure_at_the_final_rmdir_is_a_partial_removal_with_what_it_freed() {
     std::fs::remove_dir_all(claim).unwrap();
 }
 
-/// The applied document of `report`, `af/storage-prune@4`, validated against its schema.
+/// The applied document of `report`, `af/storage-prune@5`, validated against its schema.
 fn prune_document(report: &SweepReport) -> serde_json::Value {
     let mut document = serde_json::to_value(report).unwrap();
-    document["schema"] = serde_json::json!("af/storage-prune@4");
+    document["schema"] = serde_json::json!("af/storage-prune@5");
     let schema: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../schemas/storage-prune-v4.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../schemas/storage-prune-v5.json")).unwrap();
     let validator = jsonschema::validator_for(&schema).unwrap();
     let errors: Vec<String> = validator
         .iter_errors(&document)

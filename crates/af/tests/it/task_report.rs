@@ -49,7 +49,13 @@ pub(crate) fn git(repo: &Path, args: &[&str]) {
         .args(args)
         .output()
         .unwrap();
-    assert!(output.status.success(), "git {args:?}: {}", text(&output));
+    assert!(
+        output.status.success(),
+        "git {args:?} in {} ({}): {}",
+        repo.display(),
+        output.status,
+        text(&output)
+    );
 }
 
 /// The starter, initialized as a repository and committed. Returns the repository and a state

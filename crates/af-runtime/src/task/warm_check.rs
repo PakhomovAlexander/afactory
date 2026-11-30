@@ -800,6 +800,8 @@ pub(crate) struct PreparedCheck {
     /// as a Gate does not dispatch its command.
     pub(crate) refusal: Option<String>,
     pub(crate) layer: LayerFacts,
+    // Remains held across command execution and warm key finalization.
+    pub(crate) _storage_admission: Option<Box<dyn Send>>,
 }
 
 impl PreparedCheck {
@@ -998,6 +1000,7 @@ impl<'a> WarmSession<'a> {
             observations: Vec::new(),
             refusal: None,
             layer: LayerFacts::unresolved(),
+            _storage_admission: None,
         };
         let mut settled = BTreeMap::new();
         let mut kinds = self.policy.build_cache.clone();
@@ -1072,6 +1075,7 @@ impl<'a> WarmSession<'a> {
                     let waiting = Instant::now();
                     let mut met: Option<Option<WarmHolderV1>> = None;
                     let key = root.clone().and_then(|root| {
+                        prepared._storage_admission = crate::storage::hold_warm_writes()?;
                         // A key that does not exist yet is new bytes on the machine: the
                         // Storage Budget evicts what it must before it is made (ADR-0144).
                         let path = root.join(&self.project).join(&toolchain_hex);

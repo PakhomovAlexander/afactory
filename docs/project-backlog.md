@@ -1119,9 +1119,13 @@ the discrepancy without replacing text or reopening an issue.
 
 This command exercises the CLI and portable Ant with isolated Stores and deterministic
 Providers. The fake GitHub and Jira transports exercise delayed visibility, ambiguous matches
-and recovery after losing the receipt on attempt 16. The Markdown fixture runs with a disposable
-Project Store. It publishes two items, verifies changed fields for one item under the same
-remote identity, and recovers both initial and later appends after lost receipts. It checks
+and recovery after losing the receipt on attempt 16. The Jira recovery fixture advances the
+Scenario clock by one millisecond per CLI resume and still runs the native adapter under its
+real per-dispatch timeout. A separate Jira fixture reaches the original 15-second Scenario step
+deadline and verifies that resume adds no dispatch, Project publication state or Jira requests.
+The Markdown fixture runs with a disposable Project Store. It publishes two items, verifies
+changed fields for one item under the same remote identity, and recovers both initial and
+later appends after lost receipts. It checks
 that existing prose is preserved and damaged markers, duplicates and a stale revision leave
 delivery pending. The Scenario also covers archive rotation at capacity, receipt loss on the
 final attempt, and read-only recovery of an exhausted intent after operator repair.
