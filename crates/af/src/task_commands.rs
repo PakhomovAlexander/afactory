@@ -570,7 +570,15 @@ pub(super) fn engine(cas: &Cas) -> Result<String, String> {
         })
         .as_ref()
         .map_err(Clone::clone)?;
-    cas.put_json(&json!({"schema":"af.task-engine/4","binary_digest":digest,"version":env!("CARGO_PKG_VERSION"),"graph":"af.compiled-task/6"})).map_err(|e|e.to_string())
+    let record = af_graph::task::TaskEngineV5 {
+        schema: af_graph::task::TASK_ENGINE_SCHEMA_V5.into(),
+        binary_digest: digest.clone(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        graph: af_graph::task::COMPILED_TASK_SCHEMA_V7.into(),
+    };
+    record.validate()?;
+    cas.put_json(&serde_json::to_value(record).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())
 }
 
 /// Where every repository's default Task state lives under an XDG state root.
@@ -738,7 +746,8 @@ fn capture_authority_with_packages(
         BTreeMap::new(),
         BTreeMap::new(),
         catalog.independence,
-    )?;
+    )?
+    .with_provider_catalog(crate::providers::provider_catalog()?);
     let mut packages = BTreeMap::new();
     let mut total = 0usize;
     for (name, pin) in &catalog.packages {
@@ -1015,7 +1024,8 @@ fn restore_compiler(
         signatures,
         coverage,
         authority.independence,
-    )?;
+    )?
+    .with_provider_catalog(crate::providers::provider_catalog()?);
     if authority.document_policy_id.is_some() {
         compiler = compiler.with_authored_artifacts(BTreeSet::from([
             af_contracts::task::document::DOCUMENT_DRAFT_V3.into(),
@@ -1044,7 +1054,7 @@ fn restore_compiler(
             compiler.bind_worker(
                 name,
                 AdmittedWorkerSettings {
-                    execution: WorkerExecutionV3::Command {},
+                    execution: WorkerExecutionV4::Command {},
                     invocation_policy_id: authority.invocation_policy_id()?.into(),
                 },
             )?;
@@ -1135,7 +1145,7 @@ fn bind_named_models(
         }
         let identity = &identities[&alias];
         let execution = identity.execution(&model, &effort)?;
-        if !matches!(&execution,WorkerExecutionV3::Model {provider_kind:kind,..} if *kind==provider_kind)
+        if !matches!(&execution,WorkerExecutionV4::Model {provider_kind:kind,..} if *kind==provider_kind)
         {
             return Err("Worker and Provider implementation families differ".into());
         }
@@ -1158,7 +1168,7 @@ fn model_bindings<'a>(
 ) -> Result<BTreeMap<String, TaskModelBinding<'a>>, String> {
     plan.bindings
         .iter()
-        .filter(|(_, binding)| matches!(binding.execution, WorkerExecutionV3::Model { .. }))
+        .filter(|(_, binding)| matches!(binding.execution, WorkerExecutionV4::Model { .. }))
         .map(|(slot, binding)| {
             let name = &graph
                 .slots
@@ -1236,7 +1246,8 @@ pub(crate) fn plan_tree_preview_at(
         replace: false,
     };
     start_kind(options, None, Presentation::Silent)?;
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     let projection = store
@@ -1745,7 +1756,7 @@ fn start_bytes(
     }
     let (repo, state) = state_path(&options.repo, options.state.as_deref())?;
     crate::storage::owned::prepare(&state, options.state.is_some())?;
-    let cas = Cas::open(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas = crate::providers::open_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let mut store =
         EventStore::open(state.join("events.sqlite")).map_err(scenario_template::journal_error)?;
     let replace = match existing_task(
@@ -3033,7 +3044,7 @@ fn capture_execution_plan(
     plan: &ExecutionPlan,
 ) -> Result<String, String> {
     cas.put_artifact(
-        EXECUTION_PLAN_V5,
+        EXECUTION_PLAN_V6,
         producer(),
         vec![revision_id.to_owned()],
         None,
@@ -3215,8 +3226,8 @@ fn install_candidate_experiment(
             .get(slot)
             .ok_or("Optimization experiment Worker has no exact binding")?;
         efforts.insert(match &binding.execution {
-            WorkerExecutionV3::Command {} => "command".into(),
-            WorkerExecutionV3::Model { effort, .. } => effort.clone(),
+            WorkerExecutionV4::Command {} => "command".into(),
+            WorkerExecutionV4::Model { effort, .. } => effort.clone(),
         });
         packages.insert(package.clone());
         package_ids.insert(binding.package_artifact_id.clone());
@@ -3541,7 +3552,8 @@ pub(super) fn run_from(options: ContinueOptions) -> Result<i32, String> {
         })
         .transpose()?;
     let bytes = {
-        let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+        let cas = crate::providers::open_existing_task_cas(state.join("cas"))
+            .map_err(|e| e.to_string())?;
         let store =
             EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
         if store
@@ -3603,7 +3615,8 @@ pub(super) fn run(
     let started = clock()?;
     let (_, state) = state_path(repo, state)?;
     require_store(&state)?;
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let mut store = EventStore::open(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     let projection = store
         .task_projection(&cas, id)
@@ -3681,9 +3694,9 @@ pub(super) fn run(
             .plan_id
             .as_deref()
             .ok_or("Task has no captured plan")?,
-        EXECUTION_PLAN_V5,
+        EXECUTION_PLAN_V6,
     )?;
-    let graph: CompiledTask = artifact(&cas, &plan.compiled_graph_id, COMPILED_TASK_V4)?;
+    let graph: CompiledTask = artifact(&cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
     compiler = restore_experimental_slots(compiler, &graph)?;
     if plan.preparation.is_some() {
         return planning::resume(
@@ -3979,7 +3992,8 @@ pub(super) fn explain(
 ) -> Result<i32, String> {
     let (_, state) = state_path(repo, state)?;
     require_store(&state)?;
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     if store
@@ -4006,7 +4020,8 @@ pub(super) fn show_if_common(
     if !state.join("events.sqlite").is_file() {
         return Ok(false);
     }
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     // A collected Task shows its retained summary; its projection stops at the tombstone.
@@ -4121,12 +4136,15 @@ pub(super) fn open_task_at(id: &str, state: PathBuf) -> Result<OpenedTask, TaskR
     if !task_store_present(&state)? {
         return Err(TaskReadError::Unavailable(store_not_found(&state)));
     }
-    let cas = Cas::open_existing(state.join("cas")).map_err(|error| match &error {
-        af_store::CasError::Io(io) if io.kind() != std::io::ErrorKind::InvalidInput => {
-            TaskReadError::Unavailable(error.to_string())
-        }
-        _ => TaskReadError::Refused(error.to_string()),
-    })?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(
+            |error| match &error {
+                af_store::CasError::Io(io) if io.kind() != std::io::ErrorKind::InvalidInput => {
+                    TaskReadError::Unavailable(error.to_string())
+                }
+                _ => TaskReadError::Refused(error.to_string()),
+            },
+        )?;
     let store = EventStore::open_read_only(state.join("events.sqlite"))
         .map_err(|e| TaskReadError::from_store(&state, e))?;
     if store
@@ -4410,7 +4428,8 @@ pub(crate) fn task_not_found(state: &Path, id: &str) -> String {
         if !store_present(state)? {
             return Ok(None);
         }
-        let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+        let cas = crate::providers::open_existing_task_cas(state.join("cas"))
+            .map_err(|e| e.to_string())?;
         let store =
             EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
         let mut ids = store.task_ids(&cas).map_err(|e| e.to_string())?;
@@ -4502,7 +4521,8 @@ pub(super) fn list_common(state: &Path) -> Result<Vec<serde_json::Value>, String
     if !store_present(state)? {
         return Ok(vec![]);
     }
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     // Uncollected Tasks are projected first and the tombstones read after: a Task that
@@ -4660,7 +4680,8 @@ pub(super) fn list_sizes(
             BTreeMap::new(),
         ));
     }
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     let inventory = store.store_inventory(&cas).map_err(|e| e.to_string())?;
@@ -4761,7 +4782,8 @@ pub(crate) fn inspection_document(
     if !store_present(state)? {
         return Ok(None);
     }
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     if store
@@ -4780,7 +4802,8 @@ pub(crate) fn recorded_artifact(state: &Path, id: &str) -> Result<serde_json::Va
     if !af_contracts::is_digest(id) {
         return Err(format!("{id} is not an artifact ID"));
     }
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     cas.get_json(id).map_err(|e| e.to_string())
 }
 
@@ -4818,7 +4841,7 @@ struct Inspection {
 }
 
 /// The document `af task show --json` and `af task explain --json` print.
-pub(crate) const TASK_INSPECTION_V22: &str = "af/task-inspection@23";
+pub(crate) use af_contracts::schema_versions::TASK_INSPECTION as TASK_INSPECTION_V24;
 
 #[allow(clippy::too_many_arguments)]
 fn present_with_format(
@@ -5785,7 +5808,7 @@ fn inspection(
     let store_dir = store.database_path();
     let cancelled = runs::cancelled_epoch(store_dir.as_deref().and_then(Path::parent), &state);
     let view = selected_view(cas, &state, result.as_ref(), clock()?, cancelled)?;
-    let mut value = json!({"schema":TASK_INSPECTION_V22,"task_id":state.task_id,"revision_id":state.revision_id,"phase":state.phase,"state":view.state,"plan_id":state.plan_id,
+    let mut value = json!({"schema":TASK_INSPECTION_V24,"task_id":state.task_id,"revision_id":state.revision_id,"phase":state.phase,"state":view.state,"plan_id":state.plan_id,
         "chargeable_tokens":state.execution.as_ref().map_or(0,|e|e.budget.committed_tokens()).to_string(),"attempts":state.execution.as_ref().map_or(0,|e|e.budget.begun_attempts())});
     // The wall clock starts at the first admission: the wall the Task has, when its clock
     // started, and the deadline it has since.
@@ -6137,8 +6160,8 @@ fn inspection(
         value["undeclared_af_paths"] = serde_json::to_value(group).map_err(|e| e.to_string())?;
     }
     if explain && let Some(id) = &state.plan_id {
-        let plan: ExecutionPlan = artifact(cas, id, EXECUTION_PLAN_V5)?;
-        let graph = artifact::<CompiledTask>(cas, &plan.compiled_graph_id, COMPILED_TASK_V4)?;
+        let plan: ExecutionPlan = artifact(cas, id, EXECUTION_PLAN_V6)?;
+        let graph = artifact::<CompiledTask>(cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
         // Each Worker slot's binding beside its Attempt wall (ADR-0257).
         value["slots"] = preview::slots_value(cas, &plan, &graph);
         value["graph"] = serde_json::to_value(graph).map_err(|e| e.to_string())?;
@@ -6240,7 +6263,7 @@ mod tree_preview_tests {
             replace: false,
         };
         start(options).unwrap();
-        let cas = Cas::open_existing(state.join("cas")).unwrap();
+        let cas = crate::providers::open_existing_task_cas(state.join("cas")).unwrap();
         let store = EventStore::open_read_only(state.join("events.sqlite")).unwrap();
         let projection = store.task_projection(&cas, PREVIEW_TASK_ID).unwrap();
         let printed = preview::current(&cas, &projection.unwrap(), true).unwrap();
@@ -6323,6 +6346,7 @@ mod check_cache_line_tests {
 #[cfg(test)]
 mod engine_tests {
     use super::*;
+    use af_contracts::include_current_schema;
 
     #[test]
     fn captured_engine_names_the_current_graph_and_matches_its_schema() {
@@ -6331,7 +6355,7 @@ mod engine_tests {
         let id = engine(&cas).unwrap();
         let record = cas.get_json(&id).unwrap();
         let schema: serde_json::Value =
-            serde_json::from_str(include_str!("../../../schemas/task-engine-v4.json")).unwrap();
+            serde_json::from_str(include_current_schema!("task-engine")).unwrap();
         let validator = jsonschema::validator_for(&schema).unwrap();
         assert!(validator.is_valid(&record));
         assert_eq!(engine(&cas).unwrap(), id);
@@ -6340,19 +6364,25 @@ mod engine_tests {
             "af.compiled-task/2",
             "af.compiled-task/3",
             "af.compiled-task/4",
+            "af.compiled-task/6",
         ] {
             let mut old = record.clone();
             old["graph"] = json!(retired);
             assert!(!validator.is_valid(&old));
         }
-        for retired in ["af.task-engine/1", "af.task-engine/2", "af.task-engine/3"] {
+        for retired in [
+            "af.task-engine/1",
+            "af.task-engine/2",
+            "af.task-engine/3",
+            "af.task-engine/4",
+        ] {
             let mut old = record.clone();
             old["schema"] = json!(retired);
             assert!(!validator.is_valid(&old));
         }
         let mut retired = record.clone();
-        retired["schema"] = json!("af.task-engine/3");
-        retired["graph"] = json!("af.compiled-task/5");
+        retired["schema"] = json!("af.task-engine/4");
+        retired["graph"] = json!("af.compiled-task/6");
         let retired_id = cas.put_json(&retired).unwrap();
         // Reuse an actual captured authority's shape, then bind the retired engine record.
         // Restoration must refuse the engine before it can read any captured catalog state.
@@ -6613,7 +6643,7 @@ mod presentation_tests {
         let root = tempfile::tempdir().unwrap();
         let (_repo, state) = crate::tui::tests::hub_with_tasks(root.path());
         let id = "pagination-unfinished";
-        let cas = Cas::open_existing(state.join("cas")).unwrap();
+        let cas = crate::providers::open_existing_task_cas(state.join("cas")).unwrap();
         let store = EventStore::open_read_only(state.join("events.sqlite")).unwrap();
         let expected = state_line(id, &inspection(&cas, &store, id, false, None).unwrap().view);
         let presented = present(&cas, &store, id, true, false).unwrap();
@@ -6650,7 +6680,8 @@ pub(crate) fn provider_doctor(args: crate::cli::DoctorArgs) -> Result<i32, Strin
 /// Native Findings for the browser, using the CLI's exact read-only projection and renderer.
 /// This takes an already-discovered Store; it neither registers it nor resolves live authority.
 pub(crate) fn recorded_findings_lines(state: &Path, id: &str) -> Result<Vec<String>, String> {
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     let task = store

@@ -114,9 +114,10 @@ fn task_prerequisites_keep_signature_and_checksum_only_installs_apart() {
 #[test]
 fn preflight_guide_separates_empty_plan_inspection_from_the_run_guard() {
     let guide = collapsed(&workspace_file("docs/task-execution/preflight.md"));
+    let inspection = af_contracts::schema_versions::TASK_INSPECTION;
     for statement in [
         "af task explain TASK_ID --repo /path/to/repository --json > /tmp/task-explain.json",
-        "`af/task-inspection@23` with `plan` and `graph` present",
+        &format!("`{inspection}` with `plan` and `graph` present"),
         "An export can be edited or stale",
         "None means accepted, approved or safe to dispatch",
         "Native Review planning and execution refuse an empty Diff before Gates, Provider admission or Workers",

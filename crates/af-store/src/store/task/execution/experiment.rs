@@ -347,8 +347,12 @@ fn validate_child_plan(
     prepared: &ExperimentPreparedV1,
     value: &ExperimentExecutionPlanV3,
 ) -> Result<(), StoreError> {
-    let outer: ExecutionPlan = payload(cas, outer_plan_id, task::EXECUTION_PLAN_V5)?;
-    let graph: CompiledTask = payload(cas, &outer.compiled_graph_id, "af/CompiledTask@4")?;
+    let outer: ExecutionPlan = payload(cas, outer_plan_id, task::EXECUTION_PLAN_V6)?;
+    let graph: CompiledTask = payload(
+        cas,
+        &outer.compiled_graph_id,
+        af_graph::task::COMPILED_TASK_V5,
+    )?;
     if value.schema != "af.experiment-execution-plan/3"
         || value.children.len() != prepared.children.len()
     {
@@ -384,8 +388,8 @@ fn validate_child_plan(
             .get(slot_name)
             .ok_or_else(|| conflict("Experimental child has no exact outer Worker binding"))?;
         let effort = match &binding.execution {
-            task::plan::WorkerExecutionV3::Command {} => "command",
-            task::plan::WorkerExecutionV3::Model { effort, .. } => effort.as_str(),
+            task::plan::WorkerExecutionV4::Command {} => "command",
+            task::plan::WorkerExecutionV4::Model { effort, .. } => effort.as_str(),
         };
         if child.invocation.plan_id != outer_plan_id || child.invocation.node != closure.node {
             return Err(conflict(
@@ -838,7 +842,7 @@ mod derived_package_tests {
     use af_contracts::task::ArtifactInputV1;
     use af_contracts::task::optimization_experiment::ExperimentChildClosureV1;
     use af_contracts::task::pipeline::{PipelineContractV1, TaskOperatorV1, WorkerSlotV1};
-    use af_contracts::task::plan::{EffectiveWorkerBindingV3, WorkerExecutionV3};
+    use af_contracts::task::plan::{EffectiveWorkerBindingV4, WorkerExecutionV4};
     use af_graph::task::{CompiledNode, CompiledOperator, CompiledTask};
 
     fn producer() -> af_contracts::Producer {
@@ -982,7 +986,7 @@ mod derived_package_tests {
                 conditions: vec![],
             };
             let graph = CompiledTask {
-                schema: "af.compiled-task/6".into(),
+                schema: af_graph::task::COMPILED_TASK_SCHEMA_V7.into(),
                 nodes: BTreeMap::new(),
                 order: vec![],
                 inputs: BTreeMap::new(),
@@ -1012,7 +1016,7 @@ mod derived_package_tests {
             };
             let compiled_graph_id = cas
                 .put_artifact(
-                    "af/CompiledTask@4",
+                    af_graph::task::COMPILED_TASK_V5,
                     producer(),
                     vec![],
                     None,
@@ -1035,16 +1039,16 @@ mod derived_package_tests {
             outer.compiled_graph_id = compiled_graph_id;
             outer.bindings = BTreeMap::from([(
                 slot.into(),
-                EffectiveWorkerBindingV3 {
+                EffectiveWorkerBindingV4 {
                     package_digest: original_digest.clone(),
                     package_artifact_id: original_id.clone(),
-                    execution: WorkerExecutionV3::Command {},
+                    execution: WorkerExecutionV4::Command {},
                     invocation_policy_id: digest("invocation-policy"),
                 },
             )]);
             let outer_plan_id = cas
                 .put_artifact(
-                    task::EXECUTION_PLAN_V5,
+                    task::EXECUTION_PLAN_V6,
                     producer(),
                     vec![],
                     None,

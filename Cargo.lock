@@ -84,6 +84,7 @@ dependencies = [
 name = "af-contracts"
 version = "0.15.3-rc.4"
 dependencies = [
+ "af-provider-api",
  "base64",
  "jsonschema",
  "num-bigint 0.5.1",
@@ -116,6 +117,7 @@ version = "0.15.3-rc.4"
 dependencies = [
  "af-contracts",
  "af-graph",
+ "af-provider-api",
  "af-runner",
  "af-source-git",
  "af-store",
@@ -162,11 +164,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "af-provider-api"
+version = "0.15.3-rc.4"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "af-runner"
 version = "0.15.3-rc.4"
 dependencies = [
  "af-contracts",
  "af-process",
+ "af-provider-api",
  "af-store",
  "af-telemetry",
  "jsonschema",
@@ -181,6 +191,7 @@ name = "af-runner-antigravity"
 version = "0.15.3-rc.4"
 dependencies = [
  "af-contracts",
+ "af-provider-api",
  "af-runner",
  "af-sandbox",
  "af-store",
@@ -195,6 +206,7 @@ name = "af-runner-claude"
 version = "0.15.3-rc.4"
 dependencies = [
  "af-contracts",
+ "af-provider-api",
  "af-runner",
  "af-sandbox",
  "af-store",
@@ -211,6 +223,7 @@ name = "af-runner-codex"
 version = "0.15.3-rc.4"
 dependencies = [
  "af-contracts",
+ "af-provider-api",
  "af-runner",
  "af-store",
  "af-telemetry",
@@ -364,6 +377,7 @@ dependencies = [
 name = "af-telemetry"
 version = "0.15.3-rc.4"
 dependencies = [
+ "af-provider-api",
  "flate2",
  "jsonschema",
  "nix 0.31.3",

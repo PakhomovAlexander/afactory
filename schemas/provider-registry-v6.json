@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:provider-registry:5",
+  "$id": "urn:af:schema:provider-registry:6",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -8,7 +8,7 @@
   ],
   "properties": {
     "version": {
-      "const": 5
+      "const": 6
     },
     "providers": {
       "type": "array",
@@ -29,11 +29,7 @@
                 "minLength": 1
               },
               "kind": {
-                "enum": [
-                  "claude",
-                  "codex",
-                  "antigravity"
-                ]
+                "$ref": "urn:af:schema:task-provider-contracts:1#/$defs/providerKind"
               },
               "auth_dir": {
                 "type": "string",
@@ -57,7 +53,7 @@
                 "minLength": 1
               },
               "kind": {
-                "const": "pi"
+                "$ref": "urn:af:schema:task-provider-contracts:1#/$defs/providerKind"
               },
               "auth_dir": {
                 "type": "string",

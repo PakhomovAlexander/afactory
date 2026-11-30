@@ -1,4 +1,7 @@
 use super::*;
+use af_contracts::schema_versions::{
+    TASK_PIPELINE_CONTRACTS_FILE, TASK_PRIMITIVES_FILE, TASK_REVISION_CONTRACTS_FILE,
+};
 use af_contracts::task::pipeline::{PipelineContractV1, PipelinePortV1, PortAffinityV1};
 use serde_json::json;
 
@@ -370,7 +373,8 @@ fn export_uses_shared_defaults_and_checked_renaming_without_local_authority() {
     };
     let mut registry = jsonschema::Registry::new();
     for name in [
-        "task-contracts-v5.json",
+        TASK_PRIMITIVES_FILE,
+        TASK_PIPELINE_CONTRACTS_FILE,
         "task-operator-signature-v1.json",
         "task-kind-v3.json",
     ] {
@@ -576,7 +580,7 @@ impl Fixture {
             .bind_worker(
                 "local/author",
                 AdmittedWorkerSettings {
-                    execution: WorkerExecutionV3::Command {},
+                    execution: WorkerExecutionV4::Command {},
                     invocation_policy_id: self.task.authority.policy_id.clone(),
                 },
             )
@@ -699,7 +703,16 @@ impl Fixture {
             BTreeMap::from([("checked".into(), "document".into())]),
             IndependencePolicyV1::default(),
         )
-        .unwrap();
+        .unwrap()
+        .with_provider_catalog(
+            &ProviderCatalogView::new([
+                af_provider_api::CLAUDE_AUTHORITY,
+                af_provider_api::CODEX_AUTHORITY,
+                af_provider_api::ANTIGRAVITY_AUTHORITY,
+                af_provider_api::PI_AUTHORITY,
+            ])
+            .unwrap(),
+        );
         for (name, pin) in &pins {
             compiler.capture_package(&cas, name, pin, &project).unwrap();
         }
@@ -707,7 +720,7 @@ impl Fixture {
             .bind_worker(
                 "builtin/document-author",
                 AdmittedWorkerSettings {
-                    execution: WorkerExecutionV3::Command {},
+                    execution: WorkerExecutionV4::Command {},
                     invocation_policy_id: policy,
                 },
             )
@@ -1119,7 +1132,7 @@ fn exact_captured_plan_recompiles_without_registry_reads_and_changed_authority_f
         old_plan.compiled_graph_id = f
             .cas
             .put_artifact(
-                COMPILED_TASK_V4,
+                COMPILED_TASK_V5,
                 capture_producer(),
                 vec![f.revision_id.clone(), plan.engine_id.clone()],
                 None,
@@ -1172,7 +1185,7 @@ fn exact_captured_plan_recompiles_without_registry_reads_and_changed_authority_f
                 modified.compiled_graph_id = f
                     .cas
                     .put_artifact(
-                        COMPILED_TASK_V4,
+                        COMPILED_TASK_V5,
                         capture_producer(),
                         vec![f.revision_id.clone(), plan.engine_id.clone()],
                         None,
@@ -1413,7 +1426,7 @@ fn installed_planner_bootstrap_is_exact_fixed_and_cannot_be_reclassified_by_wire
             worker.signature.attempt.as_mut().unwrap().tokens = 100;
             worker.runner = TaskWorkerRunner::Model {
                 provider_kind: "claude".into(),
-                model: "fixture-model".into(),
+                model: "fixture-model-1".into(),
                 effort: "high".into(),
             };
             f.compiler = f
@@ -1443,16 +1456,17 @@ fn installed_planner_bootstrap_is_exact_fixed_and_cannot_be_reclassified_by_wire
                 "builtin/planner",
                 AdmittedWorkerSettings {
                     execution: if native {
-                        WorkerExecutionV3::Model {
+                        WorkerExecutionV4::Model {
                             provider: "personal".into(),
                             provider_kind: "claude".into(),
-                            principal_id: Some(f.task.authority.policy_id.clone()),
-                            model: "fixture-model".into(),
-                            pi: None,
+                            authority: af_contracts::task::plan::ModelAuthorityV1::principal(Some(
+                                f.task.authority.policy_id.clone(),
+                            )),
+                            model: "fixture-model-1".into(),
                             effort: "high".into(),
                         }
                     } else {
-                        WorkerExecutionV3::Command {}
+                        WorkerExecutionV4::Command {}
                     },
                     invocation_policy_id: f.task.authority.policy_id.clone(),
                 },
@@ -1527,7 +1541,12 @@ fn installed_planner_bootstrap_is_exact_fixed_and_cannot_be_reclassified_by_wire
             serde_json::from_slice(&std::fs::read(root.join("schemas").join(name)).unwrap())
                 .unwrap()
         };
-        for name in ["task-contracts-v5.json", "task-operator-signature-v1.json"] {
+        for name in [
+            TASK_PRIMITIVES_FILE,
+            TASK_PIPELINE_CONTRACTS_FILE,
+            TASK_REVISION_CONTRACTS_FILE,
+            "task-operator-signature-v1.json",
+        ] {
             let value = schema(name);
             let id = value["$id"].as_str().unwrap().to_owned();
             registry = registry
@@ -1870,42 +1889,127 @@ fn worker_cache_toml_ports_are_kernel_constructed_and_cannot_claim_acceptance_au
 
 #[test]
 fn provider_schema_preflight_covers_document_workers_before_account_admission() {
-    for (schema, valid) in [
-        (json!({"type":"string","const":4}), true),
-        (json!({"type":"bogus"}), false),
-        (json!({"type":"array","items":{"type":"bogus"}}), false),
-        (json!({"const":"document"}), true),
-        (
-            json!({"type":"object","additionalProperties":{"type":"string"}}),
-            true,
-        ),
+    for (kind, strict) in [
+        ("codex", true),
+        ("antigravity", true),
+        ("claude", false),
+        ("pi", false),
     ] {
+        for (schema, valid) in [
+            (json!({"type":"string","const":4}), true),
+            (json!({"type":"bogus"}), false),
+            (json!({"type":"array","items":{"type":"bogus"}}), false),
+            (json!({"const":"document"}), true),
+            (
+                json!({"type":"object","additionalProperties":{"type":"string"}}),
+                true,
+            ),
+        ] {
+            let mut f = Fixture::new();
+            f.compiler
+                .workers
+                .get_mut("builtin/document-author")
+                .unwrap()
+                .runner = TaskWorkerRunner::Model {
+                provider_kind: kind.into(),
+                model: "fixture-1".into(),
+                effort: "high".into(),
+            };
+            f.compiler
+                .packages
+                .get_mut("builtin/document-author")
+                .unwrap()
+                .bytes
+                .files
+                .insert(
+                    "outputs/output.schema.json".into(),
+                    serde_json::to_vec(&schema).unwrap(),
+                );
+            let result =
+                f.compiler
+                    .required_worker_packages(&f.cas, &f.revision_id, "builtin/document");
+            assert_eq!(
+                result.is_ok(),
+                valid || !strict,
+                "{kind} {schema}: {result:?}"
+            );
+            if let Err(error) = result {
+                assert!(error.contains("Worker builtin/document-author"), "{error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn planning_refuses_malformed_and_unregistered_provider_kinds_before_admission() {
+    for provider_kind in ["unknown-provider9", "codex\n"] {
         let mut f = Fixture::new();
         f.compiler
             .workers
             .get_mut("builtin/document-author")
             .unwrap()
             .runner = TaskWorkerRunner::Model {
-            provider_kind: "codex".into(),
-            model: "fixture".into(),
+            provider_kind: provider_kind.into(),
+            model: "gpt-6-sol".into(),
             effort: "high".into(),
         };
-        f.compiler
-            .packages
-            .get_mut("builtin/document-author")
-            .unwrap()
-            .bytes
-            .files
-            .insert(
-                "outputs/output.schema.json".into(),
-                serde_json::to_vec(&schema).unwrap(),
-            );
-        let result =
-            f.compiler
-                .required_worker_packages(&f.cas, &f.revision_id, "builtin/document");
-        assert_eq!(result.is_ok(), valid, "{schema}: {result:?}");
-        if let Err(error) = result {
-            assert!(error.contains("Worker builtin/document-author"), "{error}");
-        }
+        let refusal = f
+            .compiler
+            .required_worker_packages(&f.cas, &f.revision_id, "builtin/document")
+            .unwrap_err();
+        assert!(refusal.contains("provider kind"), "{refusal}");
     }
+}
+
+#[test]
+fn planning_admits_an_injected_kind_with_an_existing_authority_shape() {
+    use af_contracts::task::plan::ModelAuthorityV1;
+
+    let mut f = Fixture::new();
+    let descriptor = af_provider_api::ProviderAuthorityDescriptor {
+        id: "fixture-cli9",
+        display_name: "Fixture CLI",
+        ..af_provider_api::CLAUDE_AUTHORITY
+    };
+    f.compiler = f
+        .compiler
+        .with_provider_catalog(&ProviderCatalogView::new([descriptor]).unwrap());
+    let worker = "builtin/document-author";
+    f.compiler.workers.get_mut(worker).unwrap().runner = TaskWorkerRunner::Model {
+        provider_kind: descriptor.id.into(),
+        model: "fixture-model-1".into(),
+        effort: "high".into(),
+    };
+    let policy = f.compiler.settings[worker].invocation_policy_id.clone();
+    let mut settings = AdmittedWorkerSettings {
+        execution: WorkerExecutionV4::Model {
+            provider: "fixture-account".into(),
+            provider_kind: descriptor.id.into(),
+            model: "fixture-model-1".into(),
+            effort: "high".into(),
+            authority: ModelAuthorityV1::PrincipalUnavailable { principal_id: () },
+        },
+        invocation_policy_id: policy,
+    };
+    let error = f
+        .compiler
+        .bind_worker(worker, settings.clone())
+        .unwrap_err();
+    assert!(error.contains("compiled Provider descriptor"), "{error}");
+    let WorkerExecutionV4::Model { authority, .. } = &mut settings.execution else {
+        unreachable!();
+    };
+    *authority = ModelAuthorityV1::PrincipalPresent {
+        principal_id: "fixture-principal".into(),
+    };
+    f.compiler.bind_worker(worker, settings.clone()).unwrap();
+    let (plan, _) = f
+        .compiler
+        .compile(&f.cas, &f.revision_id, "builtin/document")
+        .unwrap();
+    assert_eq!(
+        plan.bindings["root.slots.author"].execution,
+        settings.execution
+    );
+    f.compiler.validate_plan(&f.cas, &f.task, &plan).unwrap();
 }

@@ -2,13 +2,13 @@
  "files": [
   {
    "path": "Cargo.lock",
-   "sha256": "sha256:45f0fb8c1215469f7f1cc28d6740b85e972d43ce68169b2a7c4e905909697e85",
-   "size": 63919
+   "sha256": "sha256:1513dbe2cb591276a4f19bd9930930a3fcf15540dbb9c64fb92f695d6e93a737",
+   "size": 64155
   },
   {
    "path": "Cargo.toml",
-   "sha256": "sha256:957d57226756144ecb65baac6a38982b883d381ae2fd13bec1a7134c8fc32e77",
-   "size": 2078
+   "sha256": "sha256:2fbb04f3301ad4bedeb1077b56c031bc234db1bcc5b6c178efe72d4bc0327dc4",
+   "size": 2104
   },
   {
    "path": "crates/af-attempt/Cargo.toml",
@@ -22,8 +22,13 @@
   },
   {
    "path": "crates/af-contracts/Cargo.toml",
-   "sha256": "sha256:42d969a8afb0cdeb9bcb67e5015cfd2799376533491a5e9e71407272c78cee66",
-   "size": 1203
+   "sha256": "sha256:bf41a656f4bbe92c684384a78ad67d8aeeaaea8ae995f1879fff6b085a4199d9",
+   "size": 1253
+  },
+  {
+   "path": "crates/af-contracts/build.rs",
+   "sha256": "sha256:be6a515f5b4f6cc84fb0b52ca5eeb22fabe5ed07068a3b2f6492e9ee754d30e4",
+   "size": 4233
   },
   {
    "path": "crates/af-contracts/src/perf_calibration.rs",
@@ -47,8 +52,8 @@
   },
   {
    "path": "crates/af-pipeline-config/Cargo.toml",
-   "sha256": "sha256:452f339d759d03cbf33e9b45adcecad9ed39bc7308bc4d8427e24128f6ccb103",
-   "size": 1107
+   "sha256": "sha256:a2ab791a647c6e931b62d9c971a95d711f78c0390d6887db3b3ce956cad7e4fe",
+   "size": 1157
   },
   {
    "path": "crates/af-process/Cargo.toml",
@@ -76,19 +81,24 @@
    "size": 1109
   },
   {
+   "path": "crates/af-provider-api/Cargo.toml",
+   "sha256": "sha256:a254704749240edc3bc702590dd6e1ec6721a1cbf5ef3dda3baceed6b215aa12",
+   "size": 392
+  },
+  {
    "path": "crates/af-runner-antigravity/Cargo.toml",
-   "sha256": "sha256:624a981ead33f6d9051b12dd18e9fcce28ec233e45606ad96dec810f4ce79f97",
-   "size": 890
+   "sha256": "sha256:919fb618dac7116a997be7dc3174e1c2f904c9606217ece10c2acf9684fb3f65",
+   "size": 940
   },
   {
    "path": "crates/af-runner-claude/Cargo.toml",
-   "sha256": "sha256:6294c9d0fae0ea5b6e794af08d045edace06694e35416fb0be9f520edff0a988",
-   "size": 1463
+   "sha256": "sha256:5ae44ea36c043dff8ccf93e1346b1e7d0f2c52e36a7c6eb7342ecd72176ecb37",
+   "size": 1513
   },
   {
    "path": "crates/af-runner-codex/Cargo.toml",
-   "sha256": "sha256:bfe7667f65cc23d303b2e65b07afff3e16e9282b553713500548d3e890715ee7",
-   "size": 984
+   "sha256": "sha256:533367a4411cda79be4960ed4054e7815952b31afd2c5acffcf2c5cb6ba4ae51",
+   "size": 1034
   },
   {
    "path": "crates/af-runner-pi/Cargo.toml",
@@ -97,8 +107,8 @@
   },
   {
    "path": "crates/af-runner/Cargo.toml",
-   "sha256": "sha256:2058beb164f0d58089bf8ca88eaa8bd613e09dca6ca27487c2e526a291281431",
-   "size": 970
+   "sha256": "sha256:22c7412a955e199d8c868df0c9cf81ee42e6538dc5fc8cf37da1664dccfaa13d",
+   "size": 1020
   },
   {
    "path": "crates/af-runtime/Cargo.toml",
@@ -117,7 +127,7 @@
   },
   {
    "path": "crates/af-runtime/examples/perf-probe/authority.rs",
-   "sha256": "sha256:0d4c1396362e5cda31c40f5f995002e889ad26499e4157b4c74950546cbb73c6",
+   "sha256": "sha256:1897efffda5b8bff43499420d7a3846b511399ce488fab366d66a20dc67a2567",
    "size": 36157
   },
   {
@@ -167,8 +177,8 @@
   },
   {
    "path": "crates/af-telemetry/Cargo.toml",
-   "sha256": "sha256:5bce5c0628fdc6aad7a2cef748425e34252ee743063dad5c78b571181f44fe6a",
-   "size": 1260
+   "sha256": "sha256:bdf906d94190a988310da7e25423c104791471fede48a338944f6276a511d0fb",
+   "size": 1342
   },
   {
    "path": "crates/af/Cargo.toml",
@@ -222,8 +232,8 @@
   },
   {
    "path": "fixtures/performance/cli/default-light-smoke/driver.py",
-   "sha256": "sha256:cba836ca31a58e2749c6302554eb13e9fd9a0a258fed525c5982b3908c775ff8",
-   "size": 24428
+   "sha256": "sha256:4f70fdf2a70fe46ef066260524a88f284f762315164918b5964b80496693b82f",
+   "size": 24464
   },
   {
    "path": "fixtures/performance/cli/default-light-smoke/expected/contract.json",
@@ -3436,6 +3446,16 @@
    "size": 19261
   },
   {
+   "path": "scripts/performance/perflab/af_wire.py",
+   "sha256": "sha256:d21371b9af4cb90efe917f4367a5bda941cbf3ac8955530f34a7ca6ccb13c513",
+   "size": 1280
+  },
+  {
+   "path": "scripts/performance/perflab/af_wire_versions.tsv",
+   "sha256": "sha256:e6fe9c193d7950973d17e747a42224ac42ed42cf803cc1052bc4e312c84a6c90",
+   "size": 1337
+  },
+  {
    "path": "scripts/performance/perflab/archive.py",
    "sha256": "sha256:b21be5d7f08c5a3862d4533c796475640dd72ba2a361f69ca2a768605269a920",
    "size": 36407
@@ -3507,8 +3527,8 @@
   },
   {
    "path": "scripts/performance/perflab/dev_flow.py",
-   "sha256": "sha256:9ed73565478f32c85fc4e9ed42b3f7822f2968893b65e9c93a287d92b74ecec0",
-   "size": 21259
+   "sha256": "sha256:220d7b5dd303bf4349b612cdd2cc5ad87ae7b1dc1ce12332dd81671fe95d409b",
+   "size": 21298
   },
   {
    "path": "scripts/performance/perflab/diag_contracts.py",
@@ -3927,8 +3947,8 @@
   },
   {
    "path": "scripts/performance/tests/dev_flow_fixture.py",
-   "sha256": "sha256:f09e743309ac0897efba3e097f888fd21e3aa104b85cf573dfb9864e8ef9f774",
-   "size": 5880
+   "sha256": "sha256:53c01aceb554c7edbee735359e4451e99ffb38ae12916ad75a5c5afb9e860dcd",
+   "size": 5925
   },
   {
    "path": "scripts/performance/tests/diagnostic-supervisor.lock",
@@ -4062,8 +4082,8 @@
   },
   {
    "path": "scripts/performance/tests/test_executor.py",
-   "sha256": "sha256:0f6623cb09b14010460fc3be6d41509c277212e7d3969e8f02d26dd8eb0e09a9",
-   "size": 147004
+   "sha256": "sha256:b996515912c7d458c5b41de3f9a618b676312439871bb99b4a5d1c45b5da7140",
+   "size": 147043
   },
   {
    "path": "scripts/performance/tests/test_fixtures.py",
@@ -4202,8 +4222,8 @@
   },
   {
    "path": "scripts/performance/tests/test_telemetry_bench_contracts.py",
-   "sha256": "sha256:b102ea59f75b3a1f623efddd25781febc2482eab38311aa4028679fe7d06d838",
-   "size": 40433
+   "sha256": "sha256:4060314da806faf3abac77e301da6bace2ff1182506f55b963fbe805733c6436",
+   "size": 40478
   },
   {
    "path": "scripts/performance/tests/test_telemetry_build_bounds.py",
@@ -4311,7 +4331,7 @@
    "size": 6781
   }
  ],
- "harness_digest": "sha256:999f685df0bac4b3f56956c79bae955330386f7391109a9ad71a9cb521816410",
+ "harness_digest": "sha256:c67e5323b929a2a5e252a92e5bb080ee61015182dff95d1aa3a3be5cd8ecdec5",
  "inner_metric": "pending",
  "inner_metric_reason": "the inner wall_ms metric is recorded in every Measurement but no staged objective selects it until the guard's real kernel integration and tampered-candidate tests are accepted on the sealed source and a reviewed human change installs and selects it",
  "objective_metric": "elapsed_ms",

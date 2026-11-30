@@ -313,7 +313,8 @@ pub(crate) fn sync(
         BTreeMap::new(),
         BTreeMap::new(),
         IndependencePolicyV1::default(),
-    )?;
+    )?
+    .with_provider_catalog(crate::providers::provider_catalog()?);
     let mut captured = SyncCapture {
         repo: &repo,
         commit: commit.clone(),
@@ -454,7 +455,8 @@ pub(crate) fn test(
         BTreeMap::new(),
         BTreeMap::new(),
         IndependencePolicyV1::default(),
-    )?;
+    )?
+    .with_provider_catalog(crate::providers::provider_catalog()?);
     let mut captured = SyncCapture {
         repo: &repo,
         commit: commit.clone(),

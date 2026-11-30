@@ -1054,7 +1054,13 @@ fn runner_rows(
     let program = command.get("program").and_then(Value::as_str);
     let provider = runner.get("provider_kind").and_then(Value::as_str);
     let (model, effort) = (field(&runner, &["model"]), field(&runner, &["effort"]));
-    let judged = provider.and_then(rules::Kind::parse);
+    let judged = provider.and_then(|kind| {
+        crate::providers::provider_catalog()
+            .ok()?
+            .resolve(kind)
+            .ok()
+            .copied()
+    });
     let verdict = judged
         .map(|kind| {
             let label = |verdict: rules::Verdict| verdict.label(kind, &model, Some(&effort));

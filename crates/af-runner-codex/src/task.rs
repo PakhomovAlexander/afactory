@@ -1,9 +1,12 @@
 //! Codex framing for generic typed Task Workers, preserving failed and malformed usage.
+
 use super::*;
+use af_provider_api::{DecodedStreamEvent, HarnessStreamParser};
+use af_runner::cli::CliProtocol;
 use af_runner::cli::{
-    WorkerStderr, classify_without_result, ended_without_result, startup_failure,
-    strongest_native_failure, transient_ending,
+    WorkerStderr, ended_without_result, startup_failure, strongest_native_failure, transient_ending,
 };
+use af_runner::model::CliStreamWorker;
 use af_runner::native_failure::{NativeFailureKind, classify_native_failure, native_auth_seen};
 use af_runner::task::reply_schema::ReplyContract;
 use af_runner::task::{
@@ -20,6 +23,19 @@ pub fn task_sandbox_mode(access: WorkerAccess) -> &'static str {
     } else {
         "read-only"
     }
+}
+
+#[derive(Debug)]
+pub struct CodexProtocol;
+
+impl HarnessStreamParser for CodexProtocol {
+    fn parse(&self, line: &[u8]) -> Option<DecodedStreamEvent> {
+        DecodedStreamEvent::decode(line, "type")
+    }
+}
+
+impl CliProtocol for CodexProtocol {
+    const HARNESS: af_runner::cli::Harness = af_runner::cli::Harness::Codex;
 }
 
 pub struct CodexTaskAdapter {
@@ -279,12 +295,16 @@ impl CodexTaskAdapter {
         // The `-o` final message as a reply, only for a process that exited 0 with no `error`
         // or `turn.failed` event; `None` for every other ending.
         let mut reply: Option<Result<Option<Vec<u8>>, String>> = None;
-        let mut capture = runner.capture_observed_with_output(
+        let worker = CliStreamWorker::new(
+            runner,
+            &CodexProtocol,
+            vec!["command_execution".into(), "mcp_tool_call".into()],
+        );
+        let mut capture = worker.capture_observed_with_output(
             cas,
             &command,
             input,
             cancellation,
-            &af_runner::stream::HarnessStream::codex(),
             |failed, stdout, stderr, further| {
                 'classify: {
                     stdout_blank = stdout.iter().all(u8::is_ascii_whitespace);
@@ -335,7 +355,7 @@ impl CodexTaskAdapter {
                     let kind = if events.schema_rejected {
                         NativeFailureKind::UnsupportedInvocation
                     } else {
-                        classify_without_result(stderr, &native_stdout, &candidates)
+                        worker.classify_without_result(stderr, &native_stdout, &candidates)
                     };
                     failure = (kind != NativeFailureKind::Unknown).then_some(kind);
                     // Any recognized auth error makes both streams sensitive, even if an earlier
@@ -575,15 +595,16 @@ impl TaskEvents {
     fn parse(stdout: &[u8]) -> TaskEvents {
         let mut events = TaskEvents::default();
         for line in stdout.split(|b| *b == b'\n') {
-            let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+            let Some(event) = CodexProtocol.parse(line) else {
                 continue;
             };
-            events.framed |= value.get("type").is_some_and(serde_json::Value::is_string);
-            match value.get("type").and_then(|t| t.as_str()) {
-                Some("turn.completed") => {
+            let value = event.frame();
+            events.framed = true;
+            match event.kind() {
+                "turn.completed" => {
                     events.add_usage(value.get("usage"));
                 }
-                Some("error") | Some("turn.failed") => {
+                "error" | "turn.failed" => {
                     let message = value
                         .get("message")
                         .or_else(|| value.get("error").and_then(|e| e.get("message")))
@@ -627,18 +648,10 @@ impl TaskEvents {
 /// outside the event framing except recognized native schema-rejection diagnostics. Those
 /// bounded lines preserve deterministic rejection evidence after whole-capture privacy filtering.
 pub fn kept_output(stdout: &[u8]) -> Vec<u8> {
-    use af_runner::stream::{lines, message_type};
-    lines(stdout)
-        .filter(|line| {
-            message_type(line).map_or_else(
-                || {
-                    // A JSONL model event never becomes native diagnostic evidence.
-                    !serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|value| {
-                        value.get("type").is_some_and(serde_json::Value::is_string)
-                    }) && String::from_utf8_lossy(line).contains("invalid_json_schema")
-                },
-                |kind| matches!(kind.as_str(), "turn.completed" | "turn.failed" | "error"),
-            )
+    af_runner::stream::lines(stdout)
+        .filter(|line| match CodexProtocol.parse(line) {
+            Some(event) => matches!(event.kind(), "turn.completed" | "turn.failed" | "error"),
+            None => String::from_utf8_lossy(line).contains("invalid_json_schema"),
         })
         .flatten()
         .copied()
@@ -650,9 +663,7 @@ pub fn kept_output(stdout: &[u8]) -> Vec<u8> {
 fn unframed(stdout: &[u8]) -> String {
     let mut text = String::new();
     for line in stdout.split(|b| *b == b'\n') {
-        let framed = serde_json::from_slice::<serde_json::Value>(line)
-            .is_ok_and(|value| value.get("type").is_some_and(serde_json::Value::is_string));
-        if !framed {
+        if CodexProtocol.parse(line).is_none() {
             text.push_str(&String::from_utf8_lossy(line));
             text.push('\n');
         }

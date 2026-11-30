@@ -136,7 +136,7 @@ fn compilation_is_deterministic_and_root_business_inputs_are_explicit_nodes() {
             max_depth: context.max_depth,
         };
         let graph = compile_task(&task, "builtin/document", &context).unwrap();
-        assert_eq!(graph.schema, af_graph::task::COMPILED_TASK_SCHEMA_V6);
+        assert_eq!(graph.schema, af_graph::task::COMPILED_TASK_SCHEMA_V7);
         assert_eq!(
             graph,
             compile_task(&task, "builtin/document", &context).unwrap()
@@ -169,7 +169,7 @@ fn compilation_is_deterministic_and_root_business_inputs_are_explicit_nodes() {
 
 #[test]
 fn native_worker_is_guarded_by_the_same_compiled_provider_admission() {
-    use af_contracts::task::plan::{EffectiveWorkerBindingV3, WorkerExecutionV3};
+    use af_contracts::task::plan::{EffectiveWorkerBindingV4, WorkerExecutionV4};
     use af_graph::task::{CompiledOperator, OperatorAttemptCost};
     let (task, pipelines, signatures) = fixture();
     let mut graph = compile_task(
@@ -195,16 +195,17 @@ fn native_worker_is_guarded_by_the_same_compiled_provider_admission() {
     let slot = slot.clone();
     let bindings = BTreeMap::from([(
         slot.clone(),
-        EffectiveWorkerBindingV3 {
+        EffectiveWorkerBindingV4 {
             package_digest: "a".repeat(64),
             package_artifact_id: "b".repeat(64),
             invocation_policy_id: "c".repeat(64),
-            execution: WorkerExecutionV3::Model {
+            execution: WorkerExecutionV4::Model {
                 provider: "personal".into(),
                 provider_kind: "fixture".into(),
-                principal_id: Some("fixture-principal".into()),
+                authority: af_contracts::task::plan::ModelAuthorityV1::principal(Some(
+                    "fixture-principal".into(),
+                )),
                 model: "fixture-model".into(),
-                pi: None,
                 effort: "high".into(),
             },
         },
@@ -326,7 +327,7 @@ fn declarations_cannot_invent_worker_contracts_evidence_or_effect_authority() {
 
 #[test]
 fn provider_admission_groups_exact_executions_and_preserves_reservations() {
-    use af_contracts::task::plan::{EffectiveWorkerBindingV3, WorkerExecutionV3};
+    use af_contracts::task::plan::{EffectiveWorkerBindingV4, WorkerExecutionV4};
     use af_graph::task::{CompiledOperator, OperatorAttemptCost};
     let (task, pipelines, signatures) = fixture();
     let mut base = compile_task(
@@ -368,16 +369,17 @@ fn provider_admission_groups_exact_executions_and_preserves_reservations() {
         base.allowances["root.nodes.write"].clone(),
     );
     let digest = |c: char| format!("sha256:{}", c.to_string().repeat(64));
-    let binding = EffectiveWorkerBindingV3 {
+    let binding = EffectiveWorkerBindingV4 {
         package_digest: digest('a'),
         package_artifact_id: digest('b'),
         invocation_policy_id: digest('c'),
-        execution: WorkerExecutionV3::Model {
+        execution: WorkerExecutionV4::Model {
             provider: "personal".into(),
             provider_kind: "fixture".into(),
-            principal_id: Some("account".into()),
+            authority: af_contracts::task::plan::ModelAuthorityV1::principal(Some(
+                "account".into(),
+            )),
             model: "resolved".into(),
-            pi: None,
             effort: "high".into(),
         },
     };
@@ -391,7 +393,7 @@ fn provider_admission_groups_exact_executions_and_preserves_reservations() {
         match split {
             1 => bindings.get_mut(&second).unwrap().invocation_policy_id = digest('f'),
             2 => {
-                let WorkerExecutionV3::Model { provider, .. } =
+                let WorkerExecutionV4::Model { provider, .. } =
                     &mut bindings.get_mut(&second).unwrap().execution
                 else {
                     unreachable!()
@@ -420,7 +422,7 @@ fn provider_admission_groups_exact_executions_and_preserves_reservations() {
         for (name, node) in admissions {
             assert_eq!(
                 node.contract.outputs["result"].artifact_type,
-                "af/TaskProviderAdmission@5"
+                af_contracts::task::provider::TASK_PROVIDER_ADMISSION_V6
             );
             let allowance = &graph.allowances[name];
             assert_eq!(

@@ -54,7 +54,7 @@
   "schemas": {
     "assessment": {
       "path": "assessment.schema.json",
-      "digest": "sha256:47488512194c3f8a1cc8e90050fde79c598741b2fe17b8482300a7204f2614bb"
+      "digest": "sha256:400066f5d1edb8efebf280eba7dac5a054c29b9340efd53e6d9a12b408281076"
     }
   }
 }

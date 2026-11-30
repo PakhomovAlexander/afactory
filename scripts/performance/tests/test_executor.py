@@ -15,7 +15,7 @@ import time
 from types import SimpleNamespace
 from unittest import mock
 
-from perflab import (archive, budget, builds, bundle, calibration, contracts, diagnostics, executor, git_refs,
+from perflab import (af_wire, archive, budget, builds, bundle, calibration, contracts, diagnostics, executor, git_refs,
                      host_lock, local_calibration, planning, runner, synthetic, telemetry_lab,
                      toml_file, telemetry_exec)
 from perflab.values import ContractError, canonical_digest, document_bytes, sha256_bytes
@@ -1810,7 +1810,7 @@ class WorkloadAdmission(ExecutorFixture):
                                     'the ' + side + ' source is af 0.11.9: no declared CLI adapter')
 
     def test_descriptive_annotations_are_not_capability_but_resource_identity_and_constraints_are(self):
-        name = 'schemas/compiled-task-v6.json'
+        name = 'schemas/' + af_wire.current_schema_filename('compiled-task')
         schema = json.loads(read(os.path.join(ROOT, name)))
         annotated = dict(schema, title='A descriptive title', description='Different prose')
         self.head = self.repo.commit('same wire constraints, different annotation',

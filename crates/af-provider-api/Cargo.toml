@@ -1,0 +1,17 @@
+[package]
+name = "af-provider-api"
+description = "Provider identities, capabilities and pure harness stream decoding interfaces"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+serde_json = { version = "1.0.149", features = ["preserve_order"] }
+
+[lints]
+workspace = true

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:compiled-task:6",
-  "title": "CompiledTask@4 (af.compiled-task/6)",
+  "$id": "urn:af:schema:compiled-task:7",
+  "title": "CompiledTask@5 (af.compiled-task/7)",
   "$comment": "Captured compiler output. Admission recompiles exact captured artifacts and compares the complete graph, including typed ports, coverage, authority and bounded resources. Optional default fields remain absent when unused.",
   "type": "object",
   "additionalProperties": false,
@@ -19,12 +19,60 @@
   ],
   "properties": {
     "schema": {
-      "const": "af.compiled-task/6"
+      "const": "af.compiled-task/7"
     },
     "nodes": {
       "type": "object",
       "additionalProperties": {
-        "$ref": "#/$defs/node"
+        "$ref": "#/$defs/node",
+        "if": {
+          "properties": {
+            "operator": {
+              "properties": {
+                "kind": {
+                  "const": "provider_admission"
+                }
+              }
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "inputs": {
+              "maxProperties": 0
+            },
+            "conditions": {
+              "maxItems": 0
+            },
+            "contract": {
+              "properties": {
+                "inputs": {
+                  "maxProperties": 0
+                },
+                "outputs": {
+                  "minProperties": 1,
+                  "maxProperties": 1,
+                  "required": [
+                    "result"
+                  ],
+                  "properties": {
+                    "result": {
+                      "const": {
+                        "artifact_type": "af/TaskProviderAdmission@6",
+                        "cardinality": "one",
+                        "optional": false,
+                        "affinity": {
+                          "kind": "unbound"
+                        },
+                        "covers": []
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "order": {
@@ -36,7 +84,7 @@
     "inputs": {
       "type": "object",
       "additionalProperties": {
-        "$ref": "urn:af:schema:task-contracts:5#/$defs/artifactInput"
+        "$ref": "urn:af:schema:task-revision-contracts:1#/$defs/artifactInput"
       }
     },
     "outputs": {
@@ -123,7 +171,7 @@
         ],
         "properties": {
           "slot_id": {
-            "$ref": "urn:af:schema:task-contracts:5#/$defs/digest"
+            "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
           },
           "max_concurrency": {
             "type": "integer",
@@ -281,7 +329,7 @@
           "else": {
             "properties": {
               "contract": {
-                "$ref": "urn:af:schema:task-contracts:5#/$defs/contract"
+                "$ref": "urn:af:schema:task-pipeline-contracts:1#/$defs/contract"
               }
             }
           }
@@ -403,16 +451,16 @@
       ],
       "properties": {
         "worker": {
-          "$ref": "urn:af:schema:task-contracts:5#/$defs/package"
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/package"
         },
         "role": {
-          "$ref": "urn:af:schema:task-contracts:5#/$defs/name"
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
         },
         "input_type": {
-          "$ref": "urn:af:schema:task-contracts:5#/$defs/artifactType"
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/artifactType"
         },
         "output_type": {
-          "$ref": "urn:af:schema:task-contracts:5#/$defs/artifactType"
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/artifactType"
         },
         "min_attempts": {
           "type": "integer",
@@ -449,7 +497,7 @@
         {
           "allOf": [
             {
-              "$ref": "urn:af:schema:task-contracts:5#/$defs/operator"
+              "$ref": "urn:af:schema:task-pipeline-contracts:1#/$defs/operator"
             },
             {
               "not": {
@@ -537,20 +585,20 @@
         "inputs": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:task-contracts:5#/$defs/name"
+            "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:task-contracts:5#/$defs/inputPort"
+            "$ref": "urn:af:schema:task-pipeline-contracts:1#/$defs/inputPort"
           },
           "minProperties": 0
         },
         "outputs": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:task-contracts:5#/$defs/name"
+            "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:task-contracts:5#/$defs/outputPort"
+            "$ref": "urn:af:schema:task-pipeline-contracts:1#/$defs/outputPort"
           },
           "minProperties": 0
         }
@@ -584,18 +632,18 @@
           "maximum": 4294967295
         },
         "source_input": {
-          "$ref": "urn:af:schema:task-contracts:5#/$defs/name"
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
         },
         "item_input": {
-          "$ref": "urn:af:schema:task-contracts:5#/$defs/name"
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
         },
         "inherited_inputs": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:task-contracts:5#/$defs/name"
+            "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:task-contracts:5#/$defs/name"
+            "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
           }
         }
       }

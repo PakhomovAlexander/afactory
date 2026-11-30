@@ -7,10 +7,12 @@
 //! the lines added block a description also carries, ADR-0195), and
 //! neither carries a Provider label, a path or an account the Store or the machine holds.
 
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
+use af_contracts::schema_versions::TASK_INSPECTION_FILE;
 use af_contracts::task::execution_summary::{
     TASK_REPORT_BEGIN, TASK_REPORT_UNKNOWN_PIPELINE, is_model_identity,
 };
-use af_store::{Cas, EventStore};
+use af_store::EventStore;
 use nix::sys::signal::Signal;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -264,7 +266,7 @@ fn a_task_resumed_once_reports_two_runs_and_active_time_below_its_wall_time() {
 
     // The interrupted Attempt is the one failure, of the implementer, with its recorded charge:
     // abandoned, since its host cancelled it (ADR-0209).
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let store = EventStore::open_read_only(state.join("events.sqlite")).unwrap();
     let projection = store
         .task_projection(&cas, task_interrupt::TASK)
@@ -488,7 +490,7 @@ fn a_provider_failure_is_counted_with_its_class_and_charge_and_the_provider_stay
     assert_eq!(task["chargeable_tokens"], done["chargeable_tokens"]);
     assert_eq!(task["state"], unselected(&done["state"], &f.state));
 
-    let cas = Cas::open_existing(f.state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
     let store = EventStore::open_read_only(f.state.join("events.sqlite")).unwrap();
     let accounting = store
         .task_projection(&cas, "release-notes")
@@ -619,7 +621,7 @@ fn a_capacity_failure_without_usage_is_charged_zero_and_reported_as_unknown() {
     // Only the admission call reported usage, and it is charged exactly that.
     assert_eq!(done["chargeable_tokens"], "5712", "{done:#}");
 
-    let cas = Cas::open_existing(f.state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
     let store = EventStore::open_read_only(f.state.join("events.sqlite")).unwrap();
     let execution = store
         .task_projection(&cas, "release-notes")
@@ -646,7 +648,7 @@ fn a_capacity_failure_without_usage_is_charged_zero_and_reported_as_unknown() {
     // `af task show --json`: the settlement carries the marker and a closed diagnostic.
     let shown = f.cli(&["task", "show", "release-notes"]);
     let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
-    schemas::valid(&schemas::validator("task-inspection-v23.json"), &shown);
+    schemas::valid(&schemas::validator(TASK_INSPECTION_FILE), &shown);
     assert_eq!(shown["unknown_usage_attempts"], 1, "{shown:#}");
     let settled = shown["execution_records"]
         .as_array()
@@ -1072,7 +1074,7 @@ fn a_refresh_that_recovers_a_pending_attempt_is_neither_a_run_nor_active_time() 
 
     // The log has three writer leases: the start, the refresh that recovered the pending
     // Attempt and refreshed the source, and the run.
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let store = EventStore::open_read_only(state.join("events.sqlite")).unwrap();
     let epochs = writer_leases(&store);
     assert_eq!(epochs.len(), 3, "{epochs:?}");
@@ -1200,8 +1202,10 @@ fn a_refresh_that_binds_a_node_to_another_worker_charges_each_attempt_to_its_own
     let providers = home.join("providers.toml");
     std::fs::write(
         &providers,
-        toml::to_string(&serde_json::json!({"version": 5, "providers": [
-            {"id": "codex-personal", "kind": "codex", "auth_dir": home}]}))
+        toml::to_string(
+            &serde_json::json!({"version": PROVIDER_REGISTRY_VERSION, "providers": [
+            {"id": "codex-personal", "kind": "codex", "auth_dir": home}]}),
+        )
         .unwrap(),
     )
     .unwrap();
@@ -1312,7 +1316,10 @@ fn a_refresh_that_binds_a_node_to_another_worker_charges_each_attempt_to_its_own
     // The Provider is gone from this machine, and the issue changed.
     std::fs::write(
         &providers,
-        toml::to_string(&serde_json::json!({"version": 5, "providers": []})).unwrap(),
+        toml::to_string(
+            &serde_json::json!({"version": PROVIDER_REGISTRY_VERSION, "providers": []}),
+        )
+        .unwrap(),
     )
     .unwrap();
     std::fs::write(
@@ -1327,7 +1334,7 @@ fn a_refresh_that_binds_a_node_to_another_worker_charges_each_attempt_to_its_own
             .unwrap(),
     );
 
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let store = EventStore::open_read_only(state.join("events.sqlite")).unwrap();
     let epochs = writer_leases(&store);
     assert_eq!(epochs.len(), 3, "start, refresh and run: {epochs:?}");
@@ -1593,7 +1600,7 @@ fn several_tasks_give_one_row_each_in_order_and_an_unknown_id_prints_nothing() {
 /// The findings a Task's recorded rounds wrote, read straight from the Store: each round's
 /// `FindingSet@1` entries that round saw itself, counted once per finding, by severity.
 fn recorded_findings(state: &Path, task_id: &str) -> (u64, [u64; 3]) {
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let store = EventStore::open_read_only(state.join("events.sqlite")).unwrap();
     let run_id = af_store::store::task::task_run_id(task_id).unwrap();
     let mut rounds = Vec::new();
@@ -1747,7 +1754,7 @@ fn a_round_recorded_before_a_source_refresh_still_counts() {
         external.to_str().unwrap(),
     ]));
     // The refresh cleared the outputs: the round is no longer among them.
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let store = EventStore::open_read_only(state.join("events.sqlite")).unwrap();
     let execution = store
         .task_projection(&cas, "issue-refresh")

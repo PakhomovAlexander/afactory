@@ -599,8 +599,44 @@ fn plan_for_revision(
     revision_id: &str,
     revision: &TaskRevisionV1,
 ) -> Result<ExecutionPlan, StoreError> {
-    let plan: ExecutionPlan = payload(cas, id, task::EXECUTION_PLAN_V5)?;
+    let plan: ExecutionPlan = payload(cas, id, task::EXECUTION_PLAN_V6)?;
     plan.validate().map_err(conflict)?;
+    for binding in plan.bindings.values() {
+        if matches!(
+            binding.execution,
+            task::plan::WorkerExecutionV4::Model { .. }
+        ) {
+            binding
+                .execution
+                .validate_provider(
+                    cas.provider_catalog()
+                        .ok_or_else(|| conflict("Task Store lacks compiled Provider authority"))?,
+                )
+                .map_err(conflict)?;
+        }
+    }
+    if cas.provider_catalog().is_some() {
+        let engine: af_graph::task::TaskEngineV5 = serde_json::from_value(
+            cas.get_json(&plan.engine_id)
+                .map_err(|error| artifact_read_error(&plan.engine_id, error))?,
+        )?;
+        engine.validate().map_err(conflict)?;
+        let recorded = envelope(
+            cas,
+            &plan.compiled_graph_id,
+            af_graph::task::COMPILED_TASK_V5,
+        )?;
+        if recorded.input_artifacts != [revision_id.to_owned(), plan.engine_id.clone()]
+            || recorded.subject_snapshot_id.is_some()
+            || recorded.producer != af_graph::task::compiled_task_producer()
+        {
+            return Err(conflict(
+                "Compiled Task graph has incorrect engine or revision lineage",
+            ));
+        }
+        let graph: af_graph::task::CompiledTask = serde_json::from_value(recorded.payload)?;
+        graph.validate_schema().map_err(conflict)?;
+    }
     if plan.task_revision_id != revision_id
         || plan.authority != revision.authority
         || plan.limits != revision.limits

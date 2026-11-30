@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-from load_cases import CASES, DIGEST_PATTERN, FIXTURES, MARKER, SUITE_FILES, file_sha, files_identity
+from load_cases import CASES, DIGEST_PATTERN, FIXTURES, MARKER, file_sha, files_identity, suite_identity
 from native_artifact_fault import native_fault
 from native_budget import ADMISSION
 from native_smoke import private_scratch
@@ -82,7 +82,7 @@ def verify(binding):
         raise ValueError("bound source must name the root of its Git checkout")
     observed = {"binary_sha256": file_sha(paths["binary"]), "source_commit": head,
                 "source_workload": files_identity(paths["source"], FIXTURES),
-                "suite_workload": files_identity(SUITE, SUITE_FILES)}
+                "suite_workload": suite_identity(SUITE)}
     for key, value in observed.items():
         if binding[key] != value:
             raise ValueError(f"{key} pin mismatch: expected {binding[key]}, observed {value}")

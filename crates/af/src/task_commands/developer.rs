@@ -148,7 +148,7 @@ impl SignedTaskDeveloper<'_> {
             .map_err(|_| "Developer signature does not authorize these exact bytes")?;
         let revision: TaskRevisionV1 =
             artifact(self.cas, &request.task_revision_id, TASK_REVISION_V1)?;
-        let plan: ExecutionPlan = artifact(self.cas, &request.plan_id, EXECUTION_PLAN_V5)?;
+        let plan: ExecutionPlan = artifact(self.cas, &request.plan_id, EXECUTION_PLAN_V6)?;
         revision.validate()?;
         plan.validate()?;
         let authority: RunAuthority = serde_json::from_value(
@@ -364,9 +364,9 @@ fn captured(
             .plan_id
             .as_deref()
             .ok_or("Task has no captured plan")?,
-        EXECUTION_PLAN_V5,
+        EXECUTION_PLAN_V6,
     )?;
-    let graph: CompiledTask = artifact(cas, &plan.compiled_graph_id, COMPILED_TASK_V4)?;
+    let graph: CompiledTask = artifact(cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
     compiler = super::restore_experimental_slots(compiler, &graph)?;
     let _ = bind_models(
         cas,
@@ -398,7 +398,8 @@ pub(crate) fn payload_file(
 ) -> Result<i32, String> {
     use std::io::Write;
     let (_, state) = state_path(&inspect.repo, inspect.state.as_deref())?;
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     if let Some((prepared_id, prepared)) = store
@@ -559,7 +560,8 @@ pub(crate) fn apply(
         }
         let signature_bytes = bounded_read(signature, 8192)?;
         let (_, state) = state_path(&inspect.repo, inspect.state.as_deref())?;
-        let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+        let cas = crate::providers::open_existing_task_cas(state.join("cas"))
+            .map_err(|e| e.to_string())?;
         let mut store = EventStore::open(state.join("events.sqlite")).map_err(|e| e.to_string())?;
         let (projection, authority, compiler) = captured(&cas, &store, task_id, true)?;
         if projection.revision_id != request.task_revision_id
@@ -689,7 +691,8 @@ pub(crate) fn apply(
         signature: String::from_utf8(bounded_read(signature, 8192)?).map_err(|e| e.to_string())?,
     };
     let (_, state) = state_path(&inspect.repo, inspect.state.as_deref())?;
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let mut store = EventStore::open(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     let (projection, authority, compiler) = captured(
         &cas,

@@ -382,6 +382,7 @@ fn tap(run: &Run, harness: &str, reasoning: bool, tool_io: bool) -> Tap {
         &run.writer,
         TapOptions {
             harness: Harness::Claude,
+            parser: &super::streams::FixtureParser(Harness::Claude),
             parent: SpanIdentity {
                 span: RecordedSpan {
                     span_id: harness.to_string(),

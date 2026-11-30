@@ -7,12 +7,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use af_contracts::task::execution::*;
 use af_contracts::task::pipeline::*;
 use af_contracts::task::plan::*;
+use af_contracts::task::provider::{PROBE_INPUT, TASK_PROVIDER_CONTEXT_V4, TaskProviderAdmission};
 use af_contracts::task::usage::{
     TASK_TOKEN_USAGE_V3, TASK_USAGE_OBSERVATION_V1, TaskTokenUsageV3, TaskUsageObservationV1,
 };
-use af_contracts::task::{self, EXECUTION_PLAN_V5, TaskResultV1, TaskRevisionV1};
+use af_contracts::task::{self, EXECUTION_PLAN_V6, TaskResultV1, TaskRevisionV1};
 use af_graph::task::{
-    CompileContext, CompiledOperator, OperatorAttemptCost, OperatorSignature, compile_task,
+    COMPILED_TASK_SCHEMA_V7, COMPILED_TASK_V5, CompileContext, CompiledOperator,
+    OperatorAttemptCost, OperatorSignature, TASK_ENGINE_SCHEMA_V5, TaskEngineV5, compile_task,
+    compiled_task_producer,
 };
 use af_store::store::task::execution::PreparedTaskAttempt;
 use af_store::store::task::{DeveloperGrant, TaskAuthority, TaskLease, task_run_id};
@@ -178,6 +181,7 @@ pub struct TaskFixture {
     pub task_id: String,
     pub run_id: String,
     pub lease: TaskLease,
+    probe_context: String,
 }
 
 impl TaskFixture {
@@ -192,7 +196,12 @@ impl TaskFixture {
         observe: impl FnOnce(&mut EventStore),
         step: impl Fn(),
     ) -> Self {
-        let cas = Cas::open(directory.path().join("cas")).unwrap();
+        let providers =
+            af_runner::provider::ProviderCatalogView::new([af_runner_codex::PROVIDER.authority])
+                .unwrap();
+        let cas = Cas::open(directory.path().join("cas"))
+            .unwrap()
+            .with_provider_catalog(&providers);
         let mut store = EventStore::open(directory.path().join("events.sqlite")).unwrap();
         observe(&mut store);
         let policy = cas
@@ -290,10 +299,25 @@ impl TaskFixture {
                 signature: "fixture/author".into(),
             };
         }
-        graph.nodes.get_mut("root.nodes.probe").unwrap().operator =
-            CompiledOperator::ProviderAdmission {
-                bindings: BTreeSet::from(["first".into(), "second".into()]),
-            };
+        let probe_bindings = BTreeSet::from(["first".into(), "second".into()]);
+        let probe = graph.nodes.get_mut("root.nodes.probe").unwrap();
+        probe.operator = CompiledOperator::ProviderAdmission {
+            bindings: probe_bindings.clone(),
+        };
+        probe.inputs.clear();
+        probe.contract.inputs.clear();
+        probe.contract.outputs = BTreeMap::from([(
+            "result".into(),
+            PipelinePortV1 {
+                artifact_type: task::provider::TASK_PROVIDER_ADMISSION_V6.into(),
+                cardinality: af_contracts::PortCardinality::One,
+                optional: false,
+                affinity: PortAffinityV1::Unbound {},
+                root_default: None,
+                brief: None,
+                covers: BTreeSet::new(),
+            },
+        )]);
         let mut plan: ExecutionPlan = serde_json::from_str(include_str!(
             "../../../../../fixtures/task-contracts/v1/execution-plan.json"
         ))
@@ -302,10 +326,44 @@ impl TaskFixture {
         plan.authority = task.authority.clone();
         plan.limits = task.limits.clone();
         plan.inputs = task.inputs.clone();
-        plan.engine_id = policy;
+        plan.engine_id = cas
+            .put_json(
+                &serde_json::to_value(TaskEngineV5 {
+                    schema: TASK_ENGINE_SCHEMA_V5.into(),
+                    binary_digest: policy.clone(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    graph: COMPILED_TASK_SCHEMA_V7.into(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
         plan.pipeline_id = pipeline_id.clone();
-        plan.compiled_graph_id = put(&cas, "af/CompiledTask@4", graph);
-        plan.bindings.clear();
+        plan.compiled_graph_id = cas
+            .put_artifact(
+                COMPILED_TASK_V5,
+                compiled_task_producer(),
+                vec![revision_id.clone(), plan.engine_id.clone()],
+                None,
+                serde_json::to_value(graph).unwrap(),
+            )
+            .unwrap()
+            .0;
+        let binding = EffectiveWorkerBindingV4 {
+            package_digest: af_pipeline_config::lock::package_digest_from_files(&files),
+            package_artifact_id: pipeline_id.clone(),
+            invocation_policy_id: policy,
+            execution: WorkerExecutionV4::Model {
+                provider: "codex-fixture".into(),
+                provider_kind: "codex".into(),
+                model: "gpt-6-sol".into(),
+                effort: "high".into(),
+                authority: ModelAuthorityV1::principal(Some("fixture-account".into())),
+            },
+        };
+        plan.bindings = probe_bindings
+            .iter()
+            .map(|slot| (slot.clone(), binding.clone()))
+            .collect();
         plan.generated_origins.clear();
         plan.dependencies = BTreeMap::from([(
             "builtin/document".into(),
@@ -315,7 +373,29 @@ impl TaskFixture {
                 artifact_id: pipeline_id,
             },
         )]);
-        let plan_id = put(&cas, EXECUTION_PLAN_V5, &plan);
+        let plan_id = put(&cas, EXECUTION_PLAN_V6, &plan);
+        let probe = TaskInvocationV1 {
+            plan_id: plan_id.clone(),
+            node: "root.nodes.probe".into(),
+            inputs: BTreeMap::new(),
+        };
+        let run_id = task_run_id(&task.task_id).unwrap();
+        let rendered = cas.put(PROBE_INPUT).unwrap();
+        let receipt = TaskProviderAdmission::from_plan(&plan, &plan_id, &probe_bindings).unwrap();
+        let probe_context = cas
+            .put_artifact(
+                TASK_PROVIDER_CONTEXT_V4,
+                af_contracts::Producer::KernelOperation {
+                    run_id: run_id.clone(),
+                    node_id: Some(probe.node.clone()),
+                    operation_id: "task-builtin@1".into(),
+                },
+                vec![plan_id.clone(), rendered.clone()],
+                None,
+                receipt.context_payload(&probe, &rendered),
+            )
+            .unwrap()
+            .0;
         let lease = store
             .open_task(&cas, &revision_id, "fixture", LEASE_MS)
             .unwrap();
@@ -359,15 +439,16 @@ impl TaskFixture {
             .publish_task_output(&cas, &lease, &output, None, &Authority)
             .unwrap();
         for node in ["write", "second", "probe"] {
-            let invocation = put(
-                &cas,
-                TASK_INVOCATION_V1,
+            let invocation = if node == "probe" {
+                probe.clone()
+            } else {
                 TaskInvocationV1 {
                     plan_id: plan_id.clone(),
                     node: format!("root.nodes.{node}"),
                     inputs: BTreeMap::from([("input".into(), task.inputs["requirements"].clone())]),
-                },
-            );
+                }
+            };
+            let invocation = put(&cas, TASK_INVOCATION_V1, invocation);
             step();
             std::thread::sleep(std::time::Duration::from_millis(2));
             store.renew_task_lease(&cas, &lease, LEASE_MS).unwrap();
@@ -375,7 +456,6 @@ impl TaskFixture {
                 .record_task_invocation(&cas, &lease, &invocation, &Authority)
                 .unwrap();
         }
-        let run_id = task_run_id(&task.task_id).unwrap();
         Self {
             directory,
             cas,
@@ -383,6 +463,7 @@ impl TaskFixture {
             task_id: task.task_id,
             run_id,
             lease,
+            probe_context,
         }
     }
 
@@ -397,7 +478,11 @@ impl TaskFixture {
     /// Reserve an Attempt of `node` and bind its context, without starting it.
     pub fn prepare(&mut self, node: &str) -> PreparedTaskAttempt {
         self.renew();
-        let context = self.cas.put_json(&json!({ "context": node })).unwrap();
+        let context = if node == "probe" {
+            self.probe_context.clone()
+        } else {
+            self.cas.put_json(&json!({ "context": node })).unwrap()
+        };
         let reserved = self
             .store
             .reserve_task_attempt(

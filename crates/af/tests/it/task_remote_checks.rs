@@ -5,6 +5,7 @@
 //! `git` pushes to a local bare repository, and the fake `gh` of `fixtures/remote-checks/` serves
 //! the recorded GitHub documents. Credential-free and offline.
 
+use af_contracts::schema_versions::TASK_INSPECTION_FILE;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -453,10 +454,7 @@ fn a_finished_remote_check_task_closes_its_gate_pull_request_and_deletes_its_bra
     let fixture = fixture();
     fixture.map("");
     let done = run_remote_task(&fixture, TASK);
-    crate::schemas::valid(
-        &crate::schemas::validator("task-inspection-v23.json"),
-        &done,
-    );
+    crate::schemas::valid(&crate::schemas::validator(TASK_INSPECTION_FILE), &done);
     let [cleanup] = done["gate_cleanups"].as_array().unwrap().as_slice() else {
         panic!("one gate cleanup: {done}");
     };

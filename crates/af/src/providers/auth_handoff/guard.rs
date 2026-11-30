@@ -11,6 +11,8 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use af_runner::provider::PrivateHandoff;
+
 use super::super::{
     ProviderKind, ProviderSpec, bind_directory, bound_directory_is_current, locate_cli,
     sanitized_path, set_nonblocking, stop_probe, validate_private_auth_directory,
@@ -64,7 +66,11 @@ impl AuthenticationFailure {
 /// a response body, credential, URL or log line for a familiar substring. Uncharacterized or
 /// multiple diagnostic lines fail closed. Dynamic suffixes are not inspected or returned.
 fn classify_stderr(kind: ProviderKind, bytes: &[u8]) -> Option<AuthenticationFailure> {
-    if kind != ProviderKind::Codex || bytes.len() > MAX_STDERR {
+    if !matches!(
+        kind.descriptor().private_handoff,
+        PrivateHandoff::CodexDevice
+    ) || bytes.len() > MAX_STDERR
+    {
         return None;
     }
     let line = bytes.strip_suffix(b"\n")?;
@@ -172,15 +178,10 @@ pub(crate) fn supervise_early(argv: &[String]) -> Option<i32> {
         let mut command = Command::new(program);
         super::configure_private_login_environment(&mut command, &spec, &sanitized_path());
         command.env("NO_COLOR", "1").env("TERM", "dumb");
-        match kind {
-            ProviderKind::Pi | ProviderKind::Antigravity => return Ok(PROVIDER_CLI_MISSING),
-            ProviderKind::Codex => {
-                command.args(["login", "--device-auth"]);
-            }
-            ProviderKind::Claude => {
-                command.args(["auth", "login", "--claudeai"]);
-            }
-        }
+        let Some(args) = kind.descriptor().private_handoff.args() else {
+            return Ok(PROVIDER_CLI_MISSING);
+        };
+        command.args(args);
         relay(&mut command, kind, &mut input, &mut output, || {
             bound_directory_is_current(auth_dir, &directory).unwrap_or(false)
         })

@@ -42,23 +42,52 @@ use std::os::unix::process::CommandExt;
 mod antigravity;
 pub mod auth_handoff;
 pub mod availability;
+mod claude;
+mod codex;
 pub(crate) mod compatibility;
 pub mod detect;
+mod driver;
+pub(crate) use driver::catalog as provider_catalog;
+
+pub(crate) fn open_task_cas(
+    path: impl AsRef<std::path::Path>,
+) -> Result<af_store::Cas, af_store::CasError> {
+    let catalog = provider_catalog().map_err(std::io::Error::other)?;
+    Ok(af_store::Cas::open(path)?.with_provider_catalog(catalog))
+}
+
+pub(crate) fn open_existing_task_cas(
+    path: impl AsRef<std::path::Path>,
+) -> Result<af_store::Cas, af_store::CasError> {
+    let catalog = provider_catalog().map_err(std::io::Error::other)?;
+    Ok(af_store::Cas::open_existing(path)?.with_provider_catalog(catalog))
+}
 #[cfg(test)]
 mod fixture_fs;
 mod installation;
+mod login_probe;
 pub mod models;
 mod pi;
-pub use pi::setup as setup_pi;
 pub mod task;
+mod terminal_login;
+
+#[cfg(test)]
+pub(crate) use driver::registered_kind_names;
+use driver::{NativeProtocol, ambient_kinds, reserved_ambient_kind};
+pub(crate) use driver::{ProviderKind, kind_parser};
+use login_probe::{
+    AuthenticationProbe, CommandLogin, LoginAnswer, authentication_ready, probe_login,
+};
+use terminal_login::{login_command, run_interactive_login};
+#[cfg(test)]
+use {claude::parse_claude_status, codex::parse_codex_status};
 
 use compatibility::{CliIncompatibility, CliRefusal, DeniedProbe, check_invocation};
-use installation::{
-    CliInstallationFailure, diagnose_cli, locate_cli, probe_gave_up, status_answered,
-};
+use installation::{CliInstallationFailure, diagnose_cli, locate_cli, probe_gave_up};
 
 const MAX_PROVIDERS: usize = 32;
 const MAX_PROBE_OUTPUT: usize = 64 * 1024;
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION as REGISTRY_VERSION;
 const MAX_REGISTRY_BYTES: u64 = 64 * 1024;
 const MAX_CONCURRENT_PROBES: usize = 4;
 const MAX_PROVIDER_LIMITS: usize = 16;
@@ -184,43 +213,6 @@ impl UsageState {
             Self::Unsupported => "unsupported",
             Self::Available => "available",
             Self::Unavailable => "unavailable",
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum ProviderKind {
-    Pi,
-    Claude,
-    Codex,
-    Antigravity,
-}
-
-impl ProviderKind {
-    fn parse(value: &str) -> Result<Self, String> {
-        match value {
-            "pi" => Ok(Self::Pi),
-            "claude" => Ok(Self::Claude),
-            "codex" => Ok(Self::Codex),
-            "antigravity" => Ok(Self::Antigravity),
-            _ => Err(format!("unsupported provider kind `{value}`")),
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Pi => "pi",
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Antigravity => "antigravity",
-        }
-    }
-
-    fn command(self) -> &'static str {
-        match self {
-            Self::Pi => "node",
-            Self::Antigravity => "agy",
-            Self::Claude | Self::Codex => self.name(),
         }
     }
 }
@@ -463,12 +455,10 @@ pub(crate) fn status_table_row(provider: &ProviderStatus) -> String {
 
 /// An ambient CLI context `af` discovered but cannot bind: it needs `af provider setup` first.
 pub(crate) fn is_ambient_candidate(provider: &ProviderStatus) -> bool {
-    matches!(
-        provider.id.as_str(),
-        "claude-ambient" | "codex-ambient" | "antigravity-ambient"
-    ) && provider
-        .source
-        .starts_with("ambient CLI candidate; unstable local context label")
+    reserved_ambient_kind(&provider.id).is_some()
+        && provider
+            .source
+            .starts_with("ambient CLI candidate; unstable local context label")
 }
 
 /// The setup line printed for an ambient `kind`, naming the first free `<kind>-main` ID.
@@ -477,38 +467,39 @@ pub(crate) fn setup_hint(kind: &str, ids: &BTreeSet<String>) -> String {
     format!("set up {kind}: af provider setup {id} --kind {kind} --login")
 }
 
-/// The variable that points a kind's CLI at its directory, and the directory it uses without it.
-pub(crate) fn ambient_selector(kind: &str) -> (&'static str, &'static str) {
-    match kind {
-        "claude" => ("CLAUDE_CONFIG_DIR", "~/.claude"),
-        "antigravity" => (
-            "AF_ANTIGRAVITY_AUTH_DIR_NOT_AMBIENT",
-            "~/.gemini/antigravity-cli",
-        ),
-        _ => ("CODEX_HOME", "~/.codex"),
-    }
+/// The selector variables declared by ambient CLI providers.
+pub(crate) fn ambient_selector_vars() -> impl Iterator<Item = &'static str> {
+    ambient_kinds().filter_map(|kind| kind.ambient()?.selector)
 }
 
-/// How an ambient candidate of `kind` came to be listed and how to make it go, as the browser
-/// shows it under the candidate's row: found through the variable that points the CLI at its
-/// directory when `selector_set`, else in the CLI's default directory. The row is listed while
-/// the CLI is on `PATH` and its directory is not registered, so `af provider add` is what makes
-/// it go; unsetting the variable only lists the default directory instead (ADR-0141).
+/// Explain where an ambient context came from and how to register it.
 pub(crate) fn ambient_explanation(
     kind: &str,
-    selector_set: bool,
+    selectors: &BTreeSet<&'static str>,
     ids: &BTreeSet<String>,
 ) -> Vec<String> {
-    let (selector, default) = ambient_selector(kind);
+    let Some(ambient) = ProviderKind::parse(kind)
+        .ok()
+        .and_then(ProviderKind::ambient)
+    else {
+        return Vec::new();
+    };
+    let default = ambient.default_home_dir;
+    let selector = ambient
+        .selector
+        .filter(|selector| selectors.contains(selector));
     let id = available_provider_id(kind, ids);
-    let mut lines = vec![if selector_set {
-        format!("ambient ({selector}): found through {selector}, not in the registry")
-    } else {
-        format!("ambient ({default}): the {kind} CLI's default directory, not in the registry")
+    let mut lines = vec![match selector {
+        Some(selector) => {
+            format!("ambient ({selector}): found through {selector}, not in the registry")
+        }
+        None => format!(
+            "ambient (~/{default}): the {kind} CLI's default directory, not in the registry"
+        ),
     }];
     lines.push(format!("  register it: af provider add {id} --kind {kind}"));
-    if selector_set {
-        lines.push(format!("  unsetting {selector} lists {default} instead"));
+    if let Some(selector) = selector {
+        lines.push(format!("  unsetting {selector} lists ~/{default} instead"));
     }
     lines
 }
@@ -538,11 +529,11 @@ pub(crate) fn telemetry_registry() -> (Result<Vec<NamedValue>, String>, Vec<Name
         None => Ok(specs
             .iter()
             .map(|spec| {
-                let grant = match spec.kind {
-                    ProviderKind::Pi => "<grant:Pi AuthStorage>",
-                    ProviderKind::Claude => "<grant:CLAUDE_CONFIG_DIR>",
-                    ProviderKind::Codex => "<grant:CODEX_HOME>",
-                    ProviderKind::Antigravity => "<grant:ANTIGRAVITY_DIR>",
+                let grant = match spec.kind.protocol() {
+                    NativeProtocol::Pi => "<grant:Pi AuthStorage>",
+                    NativeProtocol::Claude => "<grant:CLAUDE_CONFIG_DIR>",
+                    NativeProtocol::Codex => "<grant:CODEX_HOME>",
+                    NativeProtocol::Antigravity => "<grant:ANTIGRAVITY_DIR>",
                 };
                 (
                     spec.id.clone(),
@@ -753,23 +744,10 @@ fn print_found_but_not_registered(found: &[PathBuf]) {
 /// The official CLI's own login command for exactly the context a row names, as `--verbose`
 /// shows it: what `af provider setup … --login` runs, with the selector spelled out.
 fn harness_login_command(provider: &ProviderStatus) -> String {
-    if provider.kind == "antigravity" {
-        return match provider.auth_context.as_str() {
-            "CLI default" => "agy acp --login".to_string(),
-            context => format!(
-                "agy acp --login --gemini-dir {} --app-data-dir .",
-                shell_words::quote(context)
-            ),
-        };
-    }
-    let (selector, login) = match provider.kind.as_str() {
-        "claude" => ("CLAUDE_CONFIG_DIR", "claude auth login"),
-        _ => ("CODEX_HOME", "codex login"),
-    };
-    match provider.auth_context.as_str() {
-        "CLI default" => login.to_string(),
-        context => format!("{selector}={} {login}", shell_words::quote(context)),
-    }
+    let kind = ProviderKind::parse(&provider.kind).expect("status has a registered kind");
+    let auth_dir =
+        (provider.auth_context != "CLI default").then_some(provider.auth_context.as_str());
+    terminal_login::format_login_command(kind, auth_dir.map(Path::new))
 }
 
 /// The versioned status document: stable states only.
@@ -793,7 +771,7 @@ fn status_document(
         .map(|dir| dir.display().to_string())
         .collect();
     serde_json::json!({
-        "schema": "af/provider-status@7",
+        "schema": af_contracts::schema_versions::PROVIDER_STATUS,
         "exit_code": exit_code,
         "usage_requested": usage == UsageProbe::Probe,
         "registry": {
@@ -895,18 +873,23 @@ pub(crate) fn available_provider_id(kind: &str, ids: &BTreeSet<String>) -> Strin
 /// The context is probed first, exactly as `af provider setup` probes it, and a context the
 /// Provider CLI does not report authenticated is refused: a registry entry nobody can use only
 /// moves the failure to the first Task. `unverified` skips that probe and says so (ADR-0206).
-pub fn add(id: &str, kind: &str, auth_dir: Option<&Path>, unverified: bool) -> Result<i32, String> {
+pub fn add(
+    id: &str,
+    kind: ProviderKind,
+    auth_dir: Option<&Path>,
+    unverified: bool,
+) -> Result<i32, String> {
     validate_explicit_id(id)?;
-    let kind = ProviderKind::parse(kind)?;
-    if kind == ProviderKind::Pi {
+    if kind.is_sdk() {
         return Err("Pi registration requires `af provider setup --kind pi` with explicit --backend, --auth-dir and installed SDK authority".into());
     }
-    let auth_dir = resolve_auth_dir(kind, auth_dir, MissingAuthDir::Inspect)?;
+    let context = RegistrationContext::bind(kind, auth_dir)?;
+    let auth_dir = &context.path;
     let path = registry_path()?.ok_or("no provider registry path is available")?;
-    if !unverified && let Some(code) = refuse_unauthenticated_add(id, kind, &auth_dir) {
+    if !unverified && let Some(code) = refuse_unauthenticated_add(id, kind, auth_dir) {
         return Ok(code);
     }
-    let preserved = match add_to_registry_inner(&path, id, kind, &auth_dir, false)? {
+    let preserved = match add_to_registry_inner(&path, id, kind, &context, false)? {
         RegistryAdd::Added(preserved) => preserved,
         RegistryAdd::AlreadyPresent => {
             unreachable!("plain add never reports an exact entry as success")
@@ -1142,17 +1125,31 @@ impl SetupOutcome {
 /// human-action-required result instead of leaking an OAuth exchange into a pipe.
 pub fn setup(
     id: &str,
-    kind: &str,
+    kind: ProviderKind,
+    auth_dir: Option<&Path>,
+    backend: Option<&str>,
+    sdk_entrypoint: Option<&Path>,
+    login: bool,
+    json: bool,
+) -> Result<i32, String> {
+    if kind.is_sdk() {
+        return pi::setup(id, backend, auth_dir, sdk_entrypoint, login, json);
+    }
+    if backend.is_some() || sdk_entrypoint.is_some() {
+        return Err("--backend and --sdk-entrypoint apply only to Pi".into());
+    }
+    setup_cli(id, kind, auth_dir, login, json)
+}
+
+fn setup_cli(
+    id: &str,
+    kind: ProviderKind,
     auth_dir: Option<&Path>,
     login: bool,
     json: bool,
 ) -> Result<i32, String> {
     validate_explicit_id(id)?;
     availability::check_id(id)?;
-    let kind = ProviderKind::parse(kind)?;
-    if kind == ProviderKind::Pi {
-        return Err("Pi setup requires explicit backend and installed SDK authority".into());
-    }
     let path = registry_path()?.ok_or("no provider registry path is available")?;
     // A login needs a home, so only `--login` creates a missing directory; without it a typo
     // would leave an empty directory behind (ADR-0206).
@@ -1195,10 +1192,11 @@ pub fn setup(
 
     // The Provider CLI owns both the credential and the answer about it; without that binary
     // there is nothing to verify and nothing an interactive login could fix here.
-    if resolve_program(kind.command()).is_none() {
+    let command = kind.cli().expect("CLI setup").invocation.program;
+    if resolve_program(command).is_none() {
         let detail = format!(
             "{} is not on PATH; install the official {} CLI, then rerun",
-            kind.command(),
+            command,
             kind.name()
         );
         report.auth = "unknown";
@@ -1383,7 +1381,7 @@ impl SetupReport<'_> {
         };
         let auth_context = self.auth_dir.display().to_string();
         serde_json::json!({
-            "schema": "af/provider-setup@3",
+            "schema": af_contracts::schema_versions::PROVIDER_SETUP,
             "result": outcome.name(),
             "exit_code": code,
             "login_launched": false,
@@ -1544,10 +1542,7 @@ fn canonical_registry_location(path: &Path) -> Result<PathBuf, String> {
 
 fn validate_explicit_id(id: &str) -> Result<(), String> {
     safe_id(id)?;
-    if matches!(
-        id,
-        "claude-ambient" | "codex-ambient" | "antigravity-ambient"
-    ) {
+    if reserved_ambient_kind(id).is_some() {
         return Err(format!(
             "provider id `{id}` is reserved for ambient discovery"
         ));
@@ -1559,16 +1554,17 @@ fn validate_explicit_id(id: &str) -> Result<(), String> {
 /// entry stands behind it.
 fn validate_removable_id(id: &str) -> Result<(), String> {
     safe_id(id)?;
-    let (cli, selector, default) = match id {
-        "claude-ambient" => ("claude", "CLAUDE_CONFIG_DIR", "~/.claude"),
-        "codex-ambient" => ("codex", "CODEX_HOME", "~/.codex"),
-        "antigravity-ambient" => ("agy", "--gemini-dir", "~/.gemini/antigravity-cli"),
-        _ => return Ok(()),
+    let Some(kind) = reserved_ambient_kind(id) else {
+        return Ok(());
     };
+    let ambient = kind.ambient().expect("reserved ambient kind");
+    let cli = kind.cli().expect("ambient CLI").invocation.program;
+    let selector = ambient.selector.unwrap_or("--gemini-dir");
+    let default = ambient.default_home_dir;
     Err(format!(
         "`{id}` is an ambient discovery label, not a registry entry, so there is nothing to \
          remove; it is listed while the directory the {cli} CLI uses by default ({selector}, or \
-         {default}) is not the auth directory of a registered Provider, and, once a {cli} \
+         ~/{default}) is not the auth directory of a registered Provider, and, once a {cli} \
          Provider is registered, only while that directory holds a login"
     ))
 }
@@ -1968,21 +1964,41 @@ impl BoundDirectoryLock {
 }
 
 fn bind_directory(path: &Path, what: &str) -> Result<File, String> {
+    bind_directory_with_access(path, what, rustix::fs::OFlags::RDONLY)
+}
+
+fn bind_directory_with_access(
+    path: &Path,
+    what: &str,
+    access: rustix::fs::OFlags,
+) -> Result<File, String> {
     use rustix::fs::{Mode, OFlags, open};
 
     validate_secure_directory_chain(path, what)?;
-    let directory: File = open(
-        path,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|error| {
-        format!(
-            "opening {what} {} without following links: {error}",
-            path.display()
+    let open_directory = |access| {
+        open(
+            path,
+            access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
         )
-    })?
-    .into();
+    };
+    let directory = open_directory(access);
+    // On macOS a readable directory can deny search. Keep accepting it for unverified add.
+    #[cfg(target_os = "macos")]
+    let directory = match directory {
+        Err(rustix::io::Errno::ACCESS) if access != OFlags::RDONLY => {
+            open_directory(OFlags::RDONLY)
+        }
+        result => result,
+    };
+    let directory: File = directory
+        .map_err(|error| {
+            format!(
+                "opening {what} {} without following links: {error}",
+                path.display()
+            )
+        })?
+        .into();
     if !bound_directory_is_current(path, &directory).unwrap_or(false) {
         return Err(format!(
             "{what} {} changed while it was being secured; retry",
@@ -2220,214 +2236,10 @@ fn inspect_registration(
     Ok(Registration::Absent)
 }
 
-/// Why setup's authentication probe gave no usable answer.
-enum AuthenticationProbe {
-    Failed(String),
-    CliCannotStart(CliInstallationFailure),
-    CliIncompatible(CliIncompatibility),
-    Denied(DeniedProbe),
-}
-
-impl From<String> for AuthenticationProbe {
-    fn from(error: String) -> Self {
-        Self::Failed(error)
-    }
-}
-
-fn authentication_ready(spec: &ProviderSpec) -> Result<bool, AuthenticationProbe> {
-    availability::check(spec)?;
-    if let Some(auth_dir) = spec.auth_dir.as_deref() {
-        validate_private_auth_directory(auth_dir)?;
-    }
-    let program = locate_cli(spec).map_err(AuthenticationProbe::CliCannotStart)?;
-    let probe_path = sanitized_path();
-    let cancelled = AtomicBool::new(false);
-    // A CLI that cannot serve af's invocation is refused before its login is asked about.
-    check_invocation(&program, spec, &probe_path, &cancelled, None).map_err(
-        |refusal| match refusal {
-            CliRefusal::CannotStart(failure) => AuthenticationProbe::CliCannotStart(failure),
-            CliRefusal::Incompatible(incompatibility) => {
-                AuthenticationProbe::CliIncompatible(incompatibility)
-            }
-            CliRefusal::Denied(denied) => AuthenticationProbe::Denied(denied),
-            CliRefusal::Unchecked(reason) => AuthenticationProbe::Failed(reason),
-        },
-    )?;
-    if spec.kind == ProviderKind::Antigravity {
-        let mut observed = AppServerProbe::default();
-        let session = antigravity::probe_acp_session(
-            &program,
-            spec,
-            &probe_path,
-            &cancelled,
-            None,
-            None,
-            &mut observed,
-        )
-        .map_err(|error| {
-            if observed.lacks_protocol {
-                match compatibility::protocol_incompatibility(
-                    &program,
-                    spec,
-                    &probe_path,
-                    &cancelled,
-                    None,
-                    &error,
-                ) {
-                    CliRefusal::CannotStart(failure) => {
-                        AuthenticationProbe::CliCannotStart(failure)
-                    }
-                    CliRefusal::Incompatible(incompatibility) => {
-                        AuthenticationProbe::CliIncompatible(incompatibility)
-                    }
-                    CliRefusal::Denied(denied) => AuthenticationProbe::Denied(denied),
-                    CliRefusal::Unchecked(reason) => AuthenticationProbe::Failed(reason),
-                }
-            } else if !observed.answered
-                && !probe_gave_up(&error)
-                && let Some(failure) = diagnose_cli(&program, spec, &probe_path, &cancelled, None)
-            {
-                AuthenticationProbe::CliCannotStart(failure)
-            } else {
-                AuthenticationProbe::Failed(error)
-            }
-        })?;
-        return Ok(session.authenticated);
-    }
-    let output = match run_probe(&program, spec, &probe_path, &cancelled) {
-        Ok(output) => output,
-        Err(error) => {
-            if !probe_gave_up(&error)
-                && let Some(failure) = diagnose_cli(&program, spec, &probe_path, &cancelled, None)
-            {
-                return Err(AuthenticationProbe::CliCannotStart(failure));
-            }
-            return Err(error.into());
-        }
-    };
-    if !output.status.success()
-        && !status_answered(spec.kind, &output.stdout)
-        && let Some(failure) = diagnose_cli(&program, spec, &probe_path, &cancelled, None)
-    {
-        return Err(AuthenticationProbe::CliCannotStart(failure));
-    }
-    let (status, _, detail) = match spec.kind {
-        ProviderKind::Pi => (
-            "unknown".into(),
-            "unknown".into(),
-            "Pi uses the SDK host".into(),
-        ),
-        ProviderKind::Antigravity => unreachable!("Antigravity uses ACP session/new above"),
-        ProviderKind::Claude => parse_claude_status(output.status.success(), &output.stdout),
-        ProviderKind::Codex => parse_codex_status(output.status.success(), &output.stdout),
-    };
-    match status.as_str() {
-        "authenticated" if output.status.success() => Ok(true),
-        "authenticated" => Err(format!(
-            "{} authentication status reported a login but exited unsuccessfully",
-            spec.kind.name()
-        )
-        .into()),
-        "not authenticated" => Ok(false),
-        _ => Err(if detail.is_empty() {
-            format!("{} authentication status is {status}", spec.kind.name())
-        } else {
-            detail
-        }
-        .into()),
-    }
-}
-
-/// Hand this terminal to the official CLI, having first said what that terminal will show.
-///
-/// The warning precedes the handover deliberately: afterwards the Provider owns the screen. `af`
-/// neither reads, parses, stores nor re-emits anything that login prints — the child inherits
-/// these standard streams, which the caller has already proven are an interactive terminal.
-fn run_interactive_login(spec: &ProviderSpec) -> Result<(), String> {
-    availability::check(spec)?;
-    let program = resolve_program(spec.kind.command())
-        .ok_or_else(|| format!("{} is not on PATH", spec.kind.command()))?;
-    let auth_dir = spec
-        .auth_dir
-        .as_deref()
-        .ok_or("provider setup requires an explicit auth directory")?;
-    validate_private_auth_directory(auth_dir)?;
-    protect_login_memory()?;
-    eprintln!("{LOGIN_SECURITY_WARNING}");
-    eprintln!(
-        "starting interactive {} login for {}",
-        spec.kind.name(),
-        auth_dir.display()
-    );
-    let mut command = Command::new(program);
-    command
-        .env_clear()
-        .current_dir(Path::new("/"))
-        .env("PATH", sanitized_path());
-    for name in [
-        "HOME",
-        "USER",
-        "TERM",
-        "COLORTERM",
-        "DISPLAY",
-        "WAYLAND_DISPLAY",
-        "XDG_RUNTIME_DIR",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "no_proxy",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-        "REQUESTS_CA_BUNDLE",
-        "CURL_CA_BUNDLE",
-    ] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
-    match spec.kind {
-        ProviderKind::Pi => {
-            return Err("Pi login must be completed with Pi at a private terminal".into());
-        }
-        ProviderKind::Claude => {
-            command.args(["auth", "login", "--claudeai"]);
-            command.env("CLAUDE_CONFIG_DIR", auth_dir);
-        }
-        ProviderKind::Codex => {
-            command.arg("login");
-            command.env("CODEX_HOME", auth_dir);
-        }
-        ProviderKind::Antigravity => {
-            command
-                .args(["acp", "--login", "--gemini-dir"])
-                .arg(auth_dir)
-                .args(["--app-data-dir", "."]);
-        }
-    }
-    let status = af_process::reap::status(&mut command)
-        .map_err(|error| format!("cannot start {} login: {error}", spec.kind.name()))?;
-    if !status.success() {
-        return Err(format!(
-            "{} login exited with {status}; no provider was registered",
-            spec.kind.name()
-        ));
-    }
-    Ok(())
-}
-
 fn default_auth_dir(kind: ProviderKind) -> Result<PathBuf, String> {
-    let variable = match kind {
-        ProviderKind::Pi => "AF_PI_AUTH_DIR_NOT_AMBIENT",
-        ProviderKind::Claude => "CLAUDE_CONFIG_DIR",
-        ProviderKind::Codex => "CODEX_HOME",
-        ProviderKind::Antigravity => "AF_ANTIGRAVITY_AUTH_DIR_NOT_AMBIENT",
-    };
-    if let Some(value) = std::env::var_os(variable)
+    let ambient = kind.ambient().ok_or("Pi requires explicit --auth-dir")?;
+    if let Some(variable) = ambient.selector
+        && let Some(value) = std::env::var_os(variable)
         && !value.is_empty()
     {
         let path = PathBuf::from(value);
@@ -2443,12 +2255,7 @@ fn default_auth_dir(kind: ProviderKind) -> Result<PathBuf, String> {
     if !home.is_absolute() {
         return Err("HOME must be absolute; pass --auth-dir".into());
     }
-    Ok(match kind {
-        ProviderKind::Pi => return Err("Pi requires explicit --auth-dir".into()),
-        ProviderKind::Claude => home.join(".claude"),
-        ProviderKind::Codex => home.join(".codex"),
-        ProviderKind::Antigravity => home.join(".gemini").join("antigravity-cli"),
-    })
+    Ok(home.join(ambient.default_home_dir))
 }
 
 #[derive(Debug)]
@@ -2460,15 +2267,46 @@ enum RegistryAdd {
     Conflict(String),
 }
 
+/// Keep the selected directory's inode alive from before authentication to the locked recheck.
+struct RegistrationContext {
+    path: PathBuf,
+    directory: File,
+}
+
+impl RegistrationContext {
+    fn bind(kind: ProviderKind, auth_dir: Option<&Path>) -> Result<Self, String> {
+        use rustix::fs::OFlags;
+
+        let path = resolve_auth_dir(kind, auth_dir, MissingAuthDir::Inspect)?;
+        // Authentication can look up known markers even if the directory cannot be listed.
+        #[cfg(target_os = "linux")]
+        let access = OFlags::PATH;
+        #[cfg(target_os = "macos")]
+        let access = OFlags::from_bits_retain(nix::libc::O_SEARCH as _);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let access = OFlags::RDONLY;
+        let directory = bind_directory_with_access(&path, "auth directory", access)?;
+        Ok(Self { path, directory })
+    }
+}
+
 fn add_to_registry_inner(
     path: &Path,
     id: &str,
     kind: ProviderKind,
-    auth_dir: &Path,
+    context: &RegistrationContext,
     exact_is_success: bool,
 ) -> Result<RegistryAdd, String> {
+    validate_explicit_id(id)?;
     let _lock = registry_lock(path)?;
-    add_to_registry_locked(path, id, kind, auth_dir, exact_is_success)
+    validate_private_auth_directory(&context.path)?;
+    if !bound_directory_is_current(&context.path, &context.directory).unwrap_or(false) {
+        return Err(format!(
+            "auth directory {} changed before registry publication; retry",
+            context.path.display()
+        ));
+    }
+    add_to_registry_locked(path, id, kind, &context.path, exact_is_success)
 }
 
 fn add_to_registry_locked(
@@ -2550,7 +2388,7 @@ fn add_to_registry_with_pi(
         }
         None => {
             let mut document = DocumentMut::new();
-            document["version"] = value(5);
+            document["version"] = value(REGISTRY_VERSION);
             document
         }
     };
@@ -2646,9 +2484,9 @@ fn remove_from_registry_locked(
     let mut document = existing
         .parse::<DocumentMut>()
         .map_err(|error| format!("provider registry {}: {error}", path.display()))?;
-    if document.get("version").and_then(Item::as_integer) != Some(5) {
+    if document.get("version").and_then(Item::as_integer) != Some(REGISTRY_VERSION) {
         return Err(format!(
-            "provider registry {} must declare version = 5",
+            "provider registry {} must declare version = {REGISTRY_VERSION}",
             path.display()
         ));
     }
@@ -3870,7 +3708,7 @@ fn load_specs() -> (Vec<ProviderSpec>, Option<PathBuf>, Option<String>) {
                 Err(_) => (
                     Vec::new(),
                     Some(format!(
-                        "provider registry {} is invalid; expected version 5 and [[providers]] entries with id, kind, and auth_dir",
+                        "provider registry {} is invalid; expected version {REGISTRY_VERSION} and [[providers]] entries with id, kind, and auth_dir",
                         path.display()
                     )),
                 ),
@@ -4100,53 +3938,30 @@ fn implicit_defaults() -> Vec<ProviderSpec> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute());
-    let mut defaults = Vec::new();
-    if resolve_program("claude").is_some() {
-        let configured_home = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
-        defaults.push(ProviderSpec {
-            pi: None,
-            id: "claude-ambient".to_string(),
-            kind: ProviderKind::Claude,
-            auth_dir: canonical_if_present(
-                configured_home
-                    .clone()
-                    .or_else(|| home.as_ref().map(|home| home.join(".claude"))),
-            ),
-            explicit_selector: configured_home.is_some(),
-            registry_declared: false,
-            source: "ambient CLI candidate; unstable local context label".to_string(),
-        });
-    }
-    if resolve_program("codex").is_some() {
-        let configured_home = std::env::var_os("CODEX_HOME").map(PathBuf::from);
-        defaults.push(ProviderSpec {
-            pi: None,
-            id: "codex-ambient".to_string(),
-            kind: ProviderKind::Codex,
-            auth_dir: canonical_if_present(
-                configured_home
-                    .clone()
-                    .or_else(|| home.as_ref().map(|home| home.join(".codex"))),
-            ),
-            explicit_selector: configured_home.is_some(),
-            registry_declared: false,
-            source: "ambient CLI candidate; unstable local context label".to_string(),
-        });
-    }
-    if resolve_program("agy").is_some() {
-        defaults.push(ProviderSpec {
-            pi: None,
-            id: "antigravity-ambient".to_string(),
-            kind: ProviderKind::Antigravity,
-            auth_dir: canonical_if_present(
-                home.map(|home| home.join(".gemini").join("antigravity-cli")),
-            ),
-            explicit_selector: false,
-            registry_declared: false,
-            source: "ambient CLI candidate; unstable local context label".to_string(),
-        });
-    }
-    defaults
+    ambient_kinds()
+        .filter_map(|kind| {
+            let cli = kind.cli()?;
+            resolve_program(cli.invocation.program)?;
+            let discovery = kind.ambient()?;
+            let selected = discovery
+                .selector
+                .and_then(std::env::var_os)
+                .map(PathBuf::from);
+            let auth_dir = selected.clone().or_else(|| {
+                home.as_ref()
+                    .map(|home| home.join(discovery.default_home_dir))
+            });
+            Some(ProviderSpec {
+                pi: None,
+                id: discovery.reserved_id.to_string(),
+                kind,
+                auth_dir: canonical_if_present(auth_dir),
+                explicit_selector: selected.is_some(),
+                registry_declared: false,
+                source: "ambient CLI candidate; unstable local context label".to_string(),
+            })
+        })
+        .collect()
 }
 
 fn canonical_if_present(path: Option<PathBuf>) -> Option<PathBuf> {
@@ -4171,6 +3986,7 @@ fn context_path(path: &Path) -> PathBuf {
 }
 
 fn parse_registry(text: &str, path: &Path) -> Result<Vec<ProviderSpec>, String> {
+    provider_catalog()?;
     // A document parses as a Table; toml parses a bare `Value` as one inline value.
     let root: toml::Table = text
         .parse()
@@ -4180,9 +3996,9 @@ fn parse_registry(text: &str, path: &Path) -> Result<Vec<ProviderSpec>, String> 
         &["version", "providers"],
         "registry",
     )?;
-    if root.get("version").and_then(toml::Value::as_integer) != Some(5) {
+    if root.get("version").and_then(toml::Value::as_integer) != Some(REGISTRY_VERSION) {
         return Err(format!(
-            "provider registry {} must declare version = 5",
+            "provider registry {} must declare version = {REGISTRY_VERSION}",
             path.display()
         ));
     }
@@ -4226,15 +4042,7 @@ fn parse_registry(text: &str, path: &Path) -> Result<Vec<ProviderSpec>, String> 
             .get("id")
             .and_then(toml::Value::as_str)
             .ok_or_else(|| format!("provider entry {} has no string `id`", index + 1))?;
-        safe_id(id)?;
-        if matches!(
-            id,
-            "claude-ambient" | "codex-ambient" | "antigravity-ambient"
-        ) {
-            return Err(format!(
-                "provider id `{id}` is reserved for ambient discovery"
-            ));
-        }
+        validate_explicit_id(id)?;
         if !ids.insert(id.to_string()) {
             return Err(format!("provider id `{id}` is duplicated"));
         }
@@ -4343,7 +4151,7 @@ fn probe_provider_answer(
     cancelled: &AtomicBool,
     usage: UsageProbe,
 ) -> (ProviderStatus, String) {
-    if spec.kind == ProviderKind::Pi {
+    if spec.kind.is_sdk() {
         return pi::status(&spec, cancelled, usage);
     }
     match availability::until(&spec.id) {
@@ -4416,112 +4224,82 @@ fn probe_checked(
     cap: Option<Duration>,
 ) -> (ProviderStatus, String) {
     let program = program.to_path_buf();
-    if spec.kind == ProviderKind::Antigravity {
-        let mut observed = AppServerProbe::default();
-        let session = match antigravity::probe_acp_session(
-            &program,
-            &spec,
-            probe_path,
-            cancelled,
-            None,
-            cap,
-            &mut observed,
-        ) {
-            Ok(session) => session,
-            Err(error) if observed.lacks_protocol => {
-                let refusal = compatibility::protocol_incompatibility(
-                    &program, &spec, probe_path, cancelled, None, &error,
-                );
-                return (refused_status(&spec, refusal), String::new());
-            }
-            Err(error) => {
-                if !observed.answered
-                    && !probe_gave_up(&error)
-                    && let Some(failure) =
-                        diagnose_cli(&program, &spec, probe_path, cancelled, None)
-                {
-                    return (installation_failed_status(&spec, &failure), String::new());
-                }
-                return (unavailable_status(&spec, &error), String::new());
-            }
-        };
-        let (status, auth_type, subscription, detail) = if session.authenticated {
-            (
-                "authenticated".to_string(),
-                "OAuth".to_string(),
-                session.tier.unwrap_or_else(|| "Google AI".to_string()),
-                String::new(),
-            )
-        } else {
-            (
-                "not authenticated".to_string(),
-                "-".to_string(),
-                "-".to_string(),
-                logged_out_detail(&spec, setup_id),
-            )
-        };
-        let usage_state = match (status.as_str(), usage) {
-            ("authenticated", UsageProbe::Skip) => UsageState::NotRequested,
-            ("authenticated", UsageProbe::Probe) => UsageState::Unsupported,
-            _ => UsageState::NotApplicable,
-        };
-        let status = ProviderStatus {
-            disabled_until: None,
-            id: spec.id,
-            kind: spec.kind.name().to_string(),
-            auth_context: spec
-                .auth_dir
-                .as_deref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "CLI default".to_string()),
-            source: spec.source,
-            status,
-            auth_type,
-            subscription,
-            limits: Vec::new(),
-            usage: usage_state,
-            detail,
-        };
-        return (status, String::new());
-    }
-    let output = match run_probe_capped(&program, &spec, probe_path, cancelled, None, cap) {
-        Ok(output) => output,
-        Err(error) => {
-            if !probe_gave_up(&error)
-                && let Some(failure) = diagnose_cli(&program, &spec, probe_path, cancelled, None)
-            {
-                return (installation_failed_status(&spec, &failure), String::new());
-            }
+    let answer = match probe_login(&program, &spec, probe_path, cancelled, cap) {
+        Ok(answer) => answer,
+        Err(AuthenticationProbe::CliCannotStart(failure)) => {
+            return (installation_failed_status(&spec, &failure), String::new());
+        }
+        Err(AuthenticationProbe::CliIncompatible(incompatibility)) => {
+            return (incompatible_status(&spec, &incompatibility), String::new());
+        }
+        Err(AuthenticationProbe::Denied(denied)) => {
+            return (denied_status(&spec, &denied), String::new());
+        }
+        Err(AuthenticationProbe::Failed(error)) => {
             return (unavailable_status(&spec, &error), String::new());
         }
     };
-    // A CLI that exited without any answer af recognizes may not start at all.
-    if !output.status.success()
-        && !status_answered(spec.kind, &output.stdout)
-        && let Some(failure) = diagnose_cli(&program, &spec, probe_path, cancelled, None)
-    {
-        return (installation_failed_status(&spec, &failure), output.stdout);
-    }
-    let (status, auth_type, mut detail) = match spec.kind {
-        ProviderKind::Pi => (
-            "unknown".into(),
-            "unknown".into(),
-            "Pi uses the SDK host".into(),
-        ),
-        ProviderKind::Antigravity => unreachable!("Antigravity uses ACP session/new above"),
-        ProviderKind::Claude => parse_claude_status(output.status.success(), &output.stdout),
-        ProviderKind::Codex => parse_codex_status(output.status.success(), &output.stdout),
+    let (output, status, auth_type, mut detail) = match answer {
+        LoginAnswer::Cli {
+            output,
+            status,
+            auth_type,
+            detail,
+        } => (output, status, auth_type, detail),
+        LoginAnswer::Session {
+            authenticated,
+            subscription,
+        } => {
+            let (status, auth_type, subscription, detail) = if authenticated {
+                (
+                    "authenticated".to_string(),
+                    "OAuth".to_string(),
+                    subscription,
+                    String::new(),
+                )
+            } else {
+                (
+                    "not authenticated".to_string(),
+                    "-".to_string(),
+                    "-".to_string(),
+                    logged_out_detail(&spec, setup_id),
+                )
+            };
+            let usage_state = match (status.as_str(), usage) {
+                ("authenticated", UsageProbe::Skip) => UsageState::NotRequested,
+                ("authenticated", UsageProbe::Probe) => UsageState::Unsupported,
+                _ => UsageState::NotApplicable,
+            };
+            let status = ProviderStatus {
+                disabled_until: None,
+                id: spec.id,
+                kind: spec.kind.name().to_string(),
+                auth_context: spec
+                    .auth_dir
+                    .as_deref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "CLI default".to_string()),
+                source: spec.source,
+                status,
+                auth_type,
+                subscription,
+                limits: Vec::new(),
+                usage: usage_state,
+                detail,
+            };
+            return (status, String::new());
+        }
     };
     if status == "not authenticated" {
         detail = logged_out_detail(&spec, setup_id);
     }
-    let mut subscription = match spec.kind {
-        ProviderKind::Pi => "unsupported".into(),
-        ProviderKind::Antigravity => unreachable!("Antigravity uses ACP session/new above"),
-        ProviderKind::Claude => claude_subscription(&output.stdout),
-        ProviderKind::Codex if auth_type == "API key" => "API billing".to_string(),
-        ProviderKind::Codex if auth_type == "ChatGPT" => "ChatGPT (plan unavailable)".to_string(),
-        ProviderKind::Codex => "-".to_string(),
+    let mut subscription = match spec.kind.protocol() {
+        NativeProtocol::Pi => "unsupported".into(),
+        NativeProtocol::Antigravity => "-".to_string(),
+        NativeProtocol::Claude => claude_subscription(&output.stdout),
+        NativeProtocol::Codex if auth_type == "API key" => "API billing".to_string(),
+        NativeProtocol::Codex if auth_type == "ChatGPT" => "ChatGPT (plan unavailable)".to_string(),
+        NativeProtocol::Codex => "-".to_string(),
     };
     let mut limits = Vec::new();
     // An authenticated Provider stays authenticated whatever the optional probe concludes: the
@@ -5195,15 +4973,9 @@ fn configure_probe_environment(
     }
     if spec.explicit_selector
         && let Some(auth_dir) = &spec.auth_dir
+        && let Some(selector) = spec.kind.ambient().and_then(|discovery| discovery.selector)
     {
-        if let Some(var) = match spec.kind {
-            ProviderKind::Pi => Some("AF_PI_AUTH_DIR_NOT_AMBIENT"),
-            ProviderKind::Claude => Some("CLAUDE_CONFIG_DIR"),
-            ProviderKind::Codex => Some("CODEX_HOME"),
-            ProviderKind::Antigravity => None,
-        } {
-            command.env(var, auth_dir);
-        }
+        command.env(selector, auth_dir);
     }
 }
 
@@ -5799,44 +5571,6 @@ fn setup_login_command(spec: &ProviderSpec) -> String {
     }
 }
 
-/// The harness login command that writes credentials into exactly the context `spec` probes.
-///
-/// The selector is repeated on the command line so a login started from another shell cannot
-/// land in a different directory than the one `af` reads for this Provider.
-fn login_command(spec: &ProviderSpec) -> String {
-    if spec.kind == ProviderKind::Antigravity {
-        return match spec.auth_dir.as_deref() {
-            Some(auth_dir) => auth_dir.to_str().map_or_else(
-                || "run `agy acp --login --gemini-dir <dir> --app-data-dir .`".to_string(),
-                |auth_dir| {
-                    format!(
-                        "agy acp --login --gemini-dir {} --app-data-dir .",
-                        shell_words::quote(auth_dir)
-                    )
-                },
-            ),
-            None => "agy acp --login".to_string(),
-        };
-    }
-    let (selector, login) = match spec.kind {
-        ProviderKind::Pi => return "Configure Pi credentials at a private terminal, then run af provider setup --kind pi with explicit --backend and --auth-dir".into(),
-        ProviderKind::Claude => ("CLAUDE_CONFIG_DIR", "claude auth login"),
-        ProviderKind::Codex => ("CODEX_HOME", "codex login"),
-        ProviderKind::Antigravity => unreachable!(),
-    };
-    match spec.auth_dir.as_deref() {
-        Some(auth_dir) => auth_dir.to_str().map_or_else(
-            || {
-                format!(
-                    "set {selector} to the displayed non-UTF-8 auth directory, then run `{login}`"
-                )
-            },
-            |auth_dir| format!("{selector}={} {login}", shell_words::quote(auth_dir)),
-        ),
-        None => login.to_string(),
-    }
-}
-
 /// Why a `not authenticated` row is not authenticated, and the one command that fixes it.
 ///
 /// The harness CLI is the authority on whether a directory holds a login; `af` never inspects
@@ -5844,12 +5578,7 @@ fn login_command(spec: &ProviderSpec) -> String {
 /// `af provider setup … --login` that logs in there and registers it under `setup_id`; the
 /// harness's own login command is shown only by `af provider status --verbose`.
 fn logged_out_detail(spec: &ProviderSpec, setup_id: &str) -> String {
-    let harness = match spec.kind {
-        ProviderKind::Pi => "Pi SDK",
-        ProviderKind::Claude => "Claude",
-        ProviderKind::Codex => "Codex",
-        ProviderKind::Antigravity => "Antigravity",
-    };
+    let harness = spec.kind.descriptor().display_name;
     let context = spec
         .auth_dir
         .as_deref()
@@ -5926,30 +5655,10 @@ pub fn format_window(minutes: u64) -> String {
     }
 }
 
-// Only Task identity checks bound the probe by an Attempt deadline; a status refresh bounds it by
-// its own cancellation flag.
-fn run_probe(
-    program: &Path,
-    spec: &ProviderSpec,
-    probe_path: &std::ffi::OsStr,
-    cancelled: &AtomicBool,
-) -> Result<ProbeOutput, String> {
-    run_probe_before(program, spec, probe_path, cancelled, None)
-}
-
-fn run_probe_before(
-    program: &Path,
-    spec: &ProviderSpec,
-    probe_path: &std::ffi::OsStr,
-    cancelled: &AtomicBool,
-    attempt_deadline: Option<Instant>,
-) -> Result<ProbeOutput, String> {
-    run_probe_capped(program, spec, probe_path, cancelled, attempt_deadline, None)
-}
-
 /// The authentication probe, bounded by its kind's timeout, by `cap` when that is shorter, and by
 /// an Attempt's deadline; a timeout names the bound that ended it.
 fn run_probe_capped(
+    login: &CommandLogin,
     program: &Path,
     spec: &ProviderSpec,
     probe_path: &std::ffi::OsStr,
@@ -5962,16 +5671,7 @@ fn run_probe_capped(
     // Removed, with what a Claude CLI kept for it, once the probe has exited (ADR-0144).
     let directory = ProbeDirectory::new(spec)?;
     let mut command = Command::new(program);
-    match spec.kind {
-        ProviderKind::Pi => return Err("Pi probes require the SDK host".into()),
-        ProviderKind::Antigravity => return Err("Antigravity probes use ACP".into()),
-        ProviderKind::Claude => {
-            command.args(["auth", "status", "--json"]);
-        }
-        ProviderKind::Codex => {
-            command.args(["login", "status"]);
-        }
-    }
+    command.args(login.args);
     configure_probe_environment(&mut command, spec, probe_path, directory.path());
     command
         .stdin(Stdio::null())
@@ -5990,17 +5690,13 @@ fn run_probe_capped(
     let mut captured = Vec::with_capacity(MAX_PROBE_OUTPUT.min(4096));
     let mut discarded = Vec::new();
     let mut exceeded = false;
-    let timeout = probe_timeout(match spec.kind {
-        ProviderKind::Pi => PROBE_TIMEOUT,
-        ProviderKind::Claude => CLAUDE_STRUCTURAL_TIMEOUT,
-        ProviderKind::Codex | ProviderKind::Antigravity => PROBE_TIMEOUT,
-    });
+    let timeout = probe_timeout(login.timeout);
     let timeout = cap.map_or(timeout, |cap| timeout.min(cap));
     let deadline = Instant::now() + timeout;
     let deadline = attempt_deadline.map_or(deadline, |limit| deadline.min(limit));
     let status = loop {
         if let Err(error) = drain_probe_streams(
-            spec.kind,
+            login.status_on_stderr,
             &mut stdout,
             &mut stderr,
             &mut captured,
@@ -6039,7 +5735,7 @@ fn run_probe_capped(
     };
     // The group was ended before the reap, inside `try_reap_killing_group`.
     while drain_probe_streams(
-        spec.kind,
+        login.status_on_stderr,
         &mut stdout,
         &mut stderr,
         &mut captured,
@@ -6108,24 +5804,20 @@ fn check_task_probe_control(
 }
 
 fn drain_probe_streams(
-    kind: ProviderKind,
+    status_on_stderr: bool,
     stdout: &mut impl Read,
     stderr: &mut impl Read,
     captured: &mut Vec<u8>,
     discarded: &mut Vec<u8>,
     exceeded: &mut bool,
 ) -> Result<bool, String> {
-    let (stdout_read, stderr_read) = match kind {
-        ProviderKind::Pi | ProviderKind::Claude | ProviderKind::Antigravity => (
-            drain_available(stdout, captured, exceeded)?,
-            drain_available(stderr, discarded, exceeded)?,
-        ),
-        ProviderKind::Codex => (
-            drain_available(stdout, discarded, exceeded)?,
-            // codex-cli 0.149.0 deliberately renders login status on stderr.
-            drain_available(stderr, captured, exceeded)?,
-        ),
+    let (stdout_target, stderr_target) = if status_on_stderr {
+        (discarded, captured)
+    } else {
+        (captured, discarded)
     };
+    let stdout_read = drain_available(stdout, stdout_target, exceeded)?;
+    let stderr_read = drain_available(stderr, stderr_target, exceeded)?;
     Ok(stdout_read || stderr_read)
 }
 
@@ -6179,67 +5871,6 @@ fn sanitized_path() -> std::ffi::OsString {
     std::env::join_paths(directories).unwrap_or_default()
 }
 
-fn parse_claude_status(success: bool, stdout: &str) -> (String, String, String) {
-    let parsed: serde_json::Value = match serde_json::from_str(stdout) {
-        Ok(value) => value,
-        Err(error) => {
-            if !success {
-                return (
-                    "unavailable".to_string(),
-                    "-".to_string(),
-                    "Claude auth status exited unsuccessfully".to_string(),
-                );
-            }
-            return (
-                "unknown".to_string(),
-                "-".to_string(),
-                format!("unrecognized Claude auth status shape: {error}"),
-            );
-        }
-    };
-    match parsed.get("loggedIn").and_then(serde_json::Value::as_bool) {
-        Some(true) if !success => {
-            return (
-                "unavailable".to_string(),
-                "-".to_string(),
-                "Claude auth status exited unsuccessfully".to_string(),
-            );
-        }
-        Some(true) => {}
-        Some(false) => {
-            return (
-                "not authenticated".to_string(),
-                "-".to_string(),
-                String::new(),
-            );
-        }
-        None => {
-            return (
-                "unknown".to_string(),
-                "-".to_string(),
-                "unrecognized Claude auth status shape: `loggedIn` is not boolean".to_string(),
-            );
-        }
-    }
-    let method = normalize_claude_method(
-        parsed
-            .get("authMethod")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown"),
-    );
-    let provider = normalize_claude_provider(
-        parsed
-            .get("apiProvider")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown"),
-    );
-    (
-        "authenticated".to_string(),
-        format!("{method} / {provider}"),
-        String::new(),
-    )
-}
-
 fn claude_subscription(stdout: &str) -> String {
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(stdout) else {
         return "-".to_string();
@@ -6279,78 +5910,6 @@ fn normalize_claude_plan(value: &str) -> Option<&'static str> {
         "team" => Some("Team"),
         "enterprise" => Some("Enterprise"),
         _ => None,
-    }
-}
-
-/// Whether `codex login status` said it has no login: its whole answer is the CLI's logged-out
-/// line, nothing more. A logged-out default context is left out of the listing once its kind is
-/// registered (ADR-0141), so any other output, including an error that mentions "not logged in"
-/// or prints that line beside a diagnostic, stays a failed probe, which is listed.
-fn codex_reports_logged_out(captured: &str) -> bool {
-    captured.trim().eq_ignore_ascii_case("not logged in")
-}
-
-fn parse_codex_status(success: bool, stdout: &str) -> (String, String, String) {
-    if let Some(auth_type) = stdout
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("Logged in using "))
-    {
-        if !success {
-            return (
-                "unavailable".to_string(),
-                "-".to_string(),
-                "Codex login status exited unsuccessfully".to_string(),
-            );
-        }
-        return (
-            "authenticated".to_string(),
-            normalize_codex_auth(auth_type).to_string(),
-            String::new(),
-        );
-    }
-    if codex_reports_logged_out(stdout) {
-        return (
-            "not authenticated".to_string(),
-            "-".to_string(),
-            String::new(),
-        );
-    }
-    if !success {
-        return (
-            "unavailable".to_string(),
-            "-".to_string(),
-            "Codex login status exited unsuccessfully".to_string(),
-        );
-    }
-    ("unknown".to_string(), "-".to_string(), String::new())
-}
-
-fn normalize_claude_method(value: &str) -> &'static str {
-    match value {
-        "api_key" => "api_key",
-        "claude.ai" => "claude.ai",
-        "oauth" => "oauth",
-        _ => "other",
-    }
-}
-
-fn normalize_claude_provider(value: &str) -> &'static str {
-    match value {
-        "firstParty" => "firstParty",
-        "bedrock" => "bedrock",
-        "vertex" => "vertex",
-        _ => "other",
-    }
-}
-
-fn normalize_codex_auth(value: &str) -> &'static str {
-    let normalized = value.trim().to_ascii_lowercase();
-    if normalized == "chatgpt" {
-        "ChatGPT"
-    } else if normalized.contains("api key") {
-        "API key"
-    } else {
-        "other"
     }
 }
 
@@ -6412,15 +5971,31 @@ mod tests {
             );
         }
         let registry = config.join("providers.toml");
-        fixture_fs::write(&registry, "version = 5\nproviders = []\n").unwrap();
+        fixture_fs::write(
+            &registry,
+            format!("version = {REGISTRY_VERSION}\nproviders = []\n"),
+        )
+        .unwrap();
         assert_eq!(
             fs::metadata(&registry).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        add_to_registry_inner(&registry, "codex-main", ProviderKind::Codex, &auth, false).unwrap();
+        let context = RegistrationContext::bind(ProviderKind::Codex, Some(&auth)).unwrap();
+        add_to_registry_inner(
+            &registry,
+            "codex-main",
+            ProviderKind::Codex,
+            &context,
+            false,
+        )
+        .unwrap();
         assert!(read_registry(&registry).unwrap().is_some());
         fs::set_permissions(&registry, fs::Permissions::from_mode(0o664)).unwrap();
-        fixture_fs::write(&registry, "version = 5\nproviders = []\n").unwrap();
+        fixture_fs::write(
+            &registry,
+            format!("version = {REGISTRY_VERSION}\nproviders = []\n"),
+        )
+        .unwrap();
         assert_eq!(
             fs::metadata(&registry).unwrap().permissions().mode() & 0o777,
             0o664
@@ -6447,7 +6022,7 @@ mod tests {
             "backend = \"openai-codex\"\n",
         ] {
             let text = format!(
-                "version = 5\n[[providers]]\nid = \"pi-personal\"\nkind = \"pi\"\nauth_dir = \"/nonexistent-pi-profile\"\n{backend}"
+                "version = {REGISTRY_VERSION}\n[[providers]]\nid = \"pi-personal\"\nkind = \"pi\"\nauth_dir = \"/nonexistent-pi-profile\"\n{backend}"
             );
             assert!(parse_registry(&text, Path::new("providers.toml")).is_err());
         }
@@ -6508,8 +6083,9 @@ mod tests {
     fn conditional_registry_replace_preserves_a_noncooperating_replacement() {
         let root = crate::providers::fixture_fs::tempdir().unwrap();
         let path = root.path().join("providers.toml");
-        let original = "version = 5\nproviders = []\n";
-        let external = "version = 5\n# external change\nproviders = []\n";
+        let original: &str = &format!("version = {REGISTRY_VERSION}\nproviders = []\n");
+        let external: &str =
+            &format!("version = {REGISTRY_VERSION}\n# external change\nproviders = []\n");
         crate::providers::fixture_fs::write(&path, external).unwrap();
         assert!(write_registry(&path, b"version = 1\n", Some(original)).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), external);
@@ -6545,7 +6121,11 @@ mod tests {
         let root = crate::providers::fixture_fs::tempdir().unwrap();
         let path = root.path().join("providers.toml");
         let transaction = registry_transaction_path(&path);
-        crate::providers::fixture_fs::write(&path, "version = 5\nproviders = []\n").unwrap();
+        crate::providers::fixture_fs::write(
+            &path,
+            format!("version = {REGISTRY_VERSION}\nproviders = []\n"),
+        )
+        .unwrap();
 
         ensure_no_registry_transaction(&path).unwrap();
         let tentative = read_registry_unchecked(&path).unwrap();
@@ -6563,7 +6143,11 @@ mod tests {
         let root = crate::providers::fixture_fs::tempdir().unwrap();
         let path = root.path().join("providers.toml");
         let alias = root.path().join("providers-alias.toml");
-        crate::providers::fixture_fs::write(&path, "version = 5\nproviders = []\n").unwrap();
+        crate::providers::fixture_fs::write(
+            &path,
+            format!("version = {REGISTRY_VERSION}\nproviders = []\n"),
+        )
+        .unwrap();
         symlink(&path, &alias).unwrap();
         crate::providers::fixture_fs::write(registry_transaction_path(&path), "version = 1\n")
             .unwrap();
@@ -6584,10 +6168,16 @@ mod tests {
         let first = root.path().join("providers-first.toml");
         let second = root.path().join("providers-second.toml");
         let alias = root.path().join("providers-alias.toml");
-        crate::providers::fixture_fs::write(&first, "version = 5\n# first\nproviders = []\n")
-            .unwrap();
-        crate::providers::fixture_fs::write(&second, "version = 5\n# second\nproviders = []\n")
-            .unwrap();
+        crate::providers::fixture_fs::write(
+            &first,
+            format!("version = {REGISTRY_VERSION}\n# first\nproviders = []\n"),
+        )
+        .unwrap();
+        crate::providers::fixture_fs::write(
+            &second,
+            format!("version = {REGISTRY_VERSION}\n# second\nproviders = []\n"),
+        )
+        .unwrap();
         symlink(&first, &alias).unwrap();
         let second_transaction = registry_transaction_path(&second);
         crate::providers::fixture_fs::write(&second_transaction, "version = 1\n").unwrap();
@@ -6618,10 +6208,16 @@ mod tests {
         let path = root.path().join("providers.toml");
         let stage = root.path().join("stage");
         let transaction = registry_transaction_path(&path);
-        crate::providers::fixture_fs::write(&path, "version = 5\n# original\nproviders = []\n")
-            .unwrap();
-        crate::providers::fixture_fs::write(&stage, "version = 5\n# candidate\nproviders = []\n")
-            .unwrap();
+        crate::providers::fixture_fs::write(
+            &path,
+            format!("version = {REGISTRY_VERSION}\n# original\nproviders = []\n"),
+        )
+        .unwrap();
+        crate::providers::fixture_fs::write(
+            &stage,
+            format!("version = {REGISTRY_VERSION}\n# candidate\nproviders = []\n"),
+        )
+        .unwrap();
 
         let result = read_registry_with_hooks(
             &path,
@@ -6679,8 +6275,9 @@ mod tests {
 
         let root = crate::providers::fixture_fs::tempdir().unwrap();
         let path = root.path().join("providers.toml");
-        let original = "version = 5\nproviders = []\n";
-        let candidate = "version = 5\n# candidate\nproviders = []\n";
+        let original: &str = &format!("version = {REGISTRY_VERSION}\nproviders = []\n");
+        let candidate: &str =
+            &format!("version = {REGISTRY_VERSION}\n# candidate\nproviders = []\n");
         crate::providers::fixture_fs::write(&path, original).unwrap();
         let mut displaced = OpenOptions::new()
             .read(true)
@@ -6696,7 +6293,8 @@ mod tests {
                 .unwrap();
 
         renameat_with(CWD, &stage_path, CWD, &path, RenameFlags::EXCHANGE).unwrap();
-        let external = "version = 5\n# second replacement\nproviders = []\n";
+        let external: &str =
+            &format!("version = {REGISTRY_VERSION}\n# second replacement\nproviders = []\n");
         let second = root.path().join("second");
         crate::providers::fixture_fs::write(&second, external).unwrap();
         fs::rename(&second, &stage_path).unwrap();
@@ -6713,8 +6311,9 @@ mod tests {
     fn successful_replace_records_and_preserves_recovery_versions() {
         let root = crate::providers::fixture_fs::tempdir().unwrap();
         let path = root.path().join("providers.toml");
-        let original = "version = 5\nproviders = []\n";
-        let candidate = "version = 5\n# candidate\nproviders = []\n";
+        let original: &str = &format!("version = {REGISTRY_VERSION}\nproviders = []\n");
+        let candidate: &str =
+            &format!("version = {REGISTRY_VERSION}\n# candidate\nproviders = []\n");
         crate::providers::fixture_fs::write(&path, original).unwrap();
 
         let preserved = write_registry(&path, candidate.as_bytes(), Some(original))
@@ -6738,8 +6337,9 @@ mod tests {
     fn recovery_archives_only_a_hash_validated_precommit_marker() {
         let root = crate::providers::fixture_fs::tempdir().unwrap();
         let path = root.path().join("providers.toml");
-        let original = "version = 5\nproviders = []\n";
-        let candidate = "version = 5\n# candidate\nproviders = []\n";
+        let original: &str = &format!("version = {REGISTRY_VERSION}\nproviders = []\n");
+        let candidate: &str =
+            &format!("version = {REGISTRY_VERSION}\n# candidate\nproviders = []\n");
         crate::providers::fixture_fs::write(&path, original).unwrap();
         let mut stage = tempfile::NamedTempFile::new_in(root.path()).unwrap();
         stage.write_all(candidate.as_bytes()).unwrap();
@@ -6773,8 +6373,9 @@ mod tests {
 
         let root = crate::providers::fixture_fs::tempdir().unwrap();
         let path = root.path().join("providers.toml");
-        let original = "version = 5\nproviders = []\n";
-        let candidate = "version = 5\n# candidate\nproviders = []\n";
+        let original: &str = &format!("version = {REGISTRY_VERSION}\nproviders = []\n");
+        let candidate: &str =
+            &format!("version = {REGISTRY_VERSION}\n# candidate\nproviders = []\n");
         crate::providers::fixture_fs::write(&path, original).unwrap();
         let mut stage = tempfile::NamedTempFile::new_in(root.path()).unwrap();
         stage.write_all(candidate.as_bytes()).unwrap();
@@ -6798,8 +6399,9 @@ mod tests {
     fn recovery_revalidates_held_files_immediately_before_archival() {
         let root = crate::providers::fixture_fs::tempdir().unwrap();
         let path = root.path().join("providers.toml");
-        let original = "version = 5\nproviders = []\n";
-        let candidate = "version = 5\n# candidate\nproviders = []\n";
+        let original: &str = &format!("version = {REGISTRY_VERSION}\nproviders = []\n");
+        let candidate: &str =
+            &format!("version = {REGISTRY_VERSION}\n# candidate\nproviders = []\n");
         crate::providers::fixture_fs::write(&path, original).unwrap();
         let mut stage = tempfile::NamedTempFile::new_in(root.path()).unwrap();
         stage.write_all(candidate.as_bytes()).unwrap();
@@ -6829,8 +6431,9 @@ mod tests {
     fn recovery_revalidates_marker_bytes_immediately_before_archival() {
         let root = crate::providers::fixture_fs::tempdir().unwrap();
         let path = root.path().join("providers.toml");
-        let original = "version = 5\nproviders = []\n";
-        let candidate = "version = 5\n# candidate\nproviders = []\n";
+        let original: &str = &format!("version = {REGISTRY_VERSION}\nproviders = []\n");
+        let candidate: &str =
+            &format!("version = {REGISTRY_VERSION}\n# candidate\nproviders = []\n");
         crate::providers::fixture_fs::write(&path, original).unwrap();
         let mut stage = tempfile::NamedTempFile::new_in(root.path()).unwrap();
         stage.write_all(candidate.as_bytes()).unwrap();
@@ -6862,8 +6465,9 @@ mod tests {
         let displaced_parent = root.path().join("registry-held");
         crate::providers::fixture_fs::create_dir(&parent).unwrap();
         let path = parent.join("providers.toml");
-        let original = "version = 5\nproviders = []\n";
-        let candidate = "version = 5\n# candidate\nproviders = []\n";
+        let original: &str = &format!("version = {REGISTRY_VERSION}\nproviders = []\n");
+        let candidate: &str =
+            &format!("version = {REGISTRY_VERSION}\n# candidate\nproviders = []\n");
         crate::providers::fixture_fs::write(&path, original).unwrap();
         let mut stage = tempfile::NamedTempFile::new_in(&parent).unwrap();
         stage.write_all(candidate.as_bytes()).unwrap();
@@ -6892,8 +6496,9 @@ mod tests {
         let root = crate::providers::fixture_fs::tempdir().unwrap();
         let path = root.path().join("providers.toml");
         let alias = root.path().join("providers-alias.toml");
-        let original = "version = 5\nproviders = []\n";
-        let candidate = "version = 5\n# candidate\nproviders = []\n";
+        let original: &str = &format!("version = {REGISTRY_VERSION}\nproviders = []\n");
+        let candidate: &str =
+            &format!("version = {REGISTRY_VERSION}\n# candidate\nproviders = []\n");
         crate::providers::fixture_fs::write(&path, original).unwrap();
         symlink(&path, &alias).unwrap();
         let mut stage = tempfile::NamedTempFile::new_in(root.path()).unwrap();
@@ -6926,8 +6531,9 @@ mod tests {
         symlink(&directory, &alias_directory).unwrap();
         let path = directory.join("providers.toml");
         let alias = alias_directory.join("providers.toml");
-        let original = "version = 5\nproviders = []\n";
-        let candidate = "version = 5\n# candidate\nproviders = []\n";
+        let original: &str = &format!("version = {REGISTRY_VERSION}\nproviders = []\n");
+        let candidate: &str =
+            &format!("version = {REGISTRY_VERSION}\n# candidate\nproviders = []\n");
         crate::providers::fixture_fs::write(&path, original).unwrap();
         let mut stage = tempfile::NamedTempFile::new_in(&directory).unwrap();
         stage.write_all(candidate.as_bytes()).unwrap();
@@ -6983,7 +6589,11 @@ mod tests {
         let root = crate::providers::fixture_fs::tempdir().unwrap();
         let path = root.path().join("providers.toml");
         let alias = root.path().join("providers-alias.toml");
-        crate::providers::fixture_fs::write(&path, "version = 5\nproviders = []\n").unwrap();
+        crate::providers::fixture_fs::write(
+            &path,
+            format!("version = {REGISTRY_VERSION}\nproviders = []\n"),
+        )
+        .unwrap();
         symlink(&path, &alias).unwrap();
         crate::providers::fixture_fs::write(registry_transaction_path(&path), "version = 1\n")
             .unwrap();
@@ -7003,8 +6613,9 @@ mod tests {
         for tamper in [false, true] {
             let root = crate::providers::fixture_fs::tempdir().unwrap();
             let path = root.path().join("providers.toml");
-            let original = "version = 5\nproviders = []\n";
-            let candidate = "version = 5\n# candidate\nproviders = []\n";
+            let original: &str = &format!("version = {REGISTRY_VERSION}\nproviders = []\n");
+            let candidate: &str =
+                &format!("version = {REGISTRY_VERSION}\n# candidate\nproviders = []\n");
             crate::providers::fixture_fs::write(&path, original).unwrap();
             let mut stage = tempfile::NamedTempFile::new_in(root.path()).unwrap();
             stage.write_all(candidate.as_bytes()).unwrap();
@@ -7026,7 +6637,7 @@ mod tests {
             if tamper {
                 crate::providers::fixture_fs::write(
                     &path,
-                    "version = 5\n# unknown\nproviders = []\n",
+                    format!("version = {REGISTRY_VERSION}\n# unknown\nproviders = []\n"),
                 )
                 .unwrap();
                 let error = recover_registry(&path).unwrap_err();
@@ -7065,8 +6676,9 @@ mod tests {
         crate::providers::fixture_fs::write(registry_transaction_path(&path), "version = 1\n")
             .unwrap();
 
+        let context = RegistrationContext::bind(ProviderKind::Codex, Some(root.path())).unwrap();
         let error =
-            add_to_registry_inner(&path, "codex-main", ProviderKind::Codex, root.path(), false)
+            add_to_registry_inner(&path, "codex-main", ProviderKind::Codex, &context, false)
                 .unwrap_err();
         assert!(
             error.contains("unfinished publication transaction"),
@@ -7080,7 +6692,8 @@ mod tests {
     fn first_registry_publication_never_clobbers_an_external_file() {
         let root = crate::providers::fixture_fs::tempdir().unwrap();
         let path = root.path().join("providers.toml");
-        let external = "version = 5\n# external creation\nproviders = []\n";
+        let external: &str =
+            &format!("version = {REGISTRY_VERSION}\n# external creation\nproviders = []\n");
         crate::providers::fixture_fs::write(&path, external).unwrap();
         assert!(write_registry(&path, b"version = 1\n", None).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), external);
@@ -7202,8 +6815,32 @@ mod tests {
     }
 
     #[test]
+    fn retired_registry_and_unregistered_kinds_are_refused_without_rewriting_bytes() {
+        let dir = fixture_fs::tempdir().unwrap();
+        let path = dir.path().join("providers.toml");
+        for (version, kind) in [
+            (5, "codex"),
+            (REGISTRY_VERSION, "future-cli9"),
+            (REGISTRY_VERSION, "codex\n"),
+        ] {
+            let text = format!(
+                "version = {version}\n[[providers]]\nid = \"personal\"\nkind = {kind:?}\nauth_dir = {:?}\n",
+                dir.path()
+            );
+            fixture_fs::write(&path, &text).unwrap();
+            let original = read_registry(&path).unwrap().unwrap();
+            assert!(parse_registry(&original, &path).is_err());
+            assert_eq!(
+                read_registry(&path).unwrap().as_deref(),
+                Some(text.as_str())
+            );
+        }
+    }
+
+    #[test]
     fn registry_allows_multiple_accounts_of_one_kind() {
-        let registry = r#"version = 5
+        let registry = format!(
+            r#"version = {REGISTRY_VERSION}
 [[providers]]
 id = "claude-work"
 kind = "claude"
@@ -7212,7 +6849,8 @@ auth_dir = "/profiles/claude-work"
 id = "claude-personal"
 kind = "claude"
 auth_dir = "/profiles/claude-personal"
-"#;
+"#
+        );
         let root = crate::providers::fixture_fs::tempdir().unwrap();
         let work = root.path().join("claude-work");
         let personal = root.path().join("claude-personal");
@@ -7235,7 +6873,7 @@ auth_dir = "/profiles/claude-personal"
         let root = crate::providers::fixture_fs::tempdir().unwrap();
         for (id, kind) in [("claude-ambient", "claude"), ("codex-ambient", "codex")] {
             let registry = format!(
-                "version = 5\n[[providers]]\nid = {id:?}\nkind = {kind:?}\nauth_dir = {:?}\n",
+                "version = {REGISTRY_VERSION}\n[[providers]]\nid = {id:?}\nkind = {kind:?}\nauth_dir = {:?}\n",
                 root.path().to_str().unwrap()
             );
             let error = match parse_registry(&registry, Path::new("/registry.toml")) {
@@ -7256,7 +6894,7 @@ auth_dir = "/profiles/claude-personal"
         crate::providers::fixture_fs::create_dir(&target).unwrap();
         symlink(&target, &linked).unwrap();
         let registry = format!(
-            "version = 5\n[[providers]]\nid = \"codex-main\"\nkind = \"codex\"\nauth_dir = {:?}\n",
+            "version = {REGISTRY_VERSION}\n[[providers]]\nid = \"codex-main\"\nkind = \"codex\"\nauth_dir = {:?}\n",
             linked.to_str().unwrap()
         );
 
@@ -7269,7 +6907,8 @@ auth_dir = "/profiles/claude-personal"
 
     #[test]
     fn registry_rejects_duplicate_ids_and_contexts() {
-        let duplicate_id = r#"version = 5
+        let duplicate_id = format!(
+            r#"version = {REGISTRY_VERSION}
 [[providers]]
 id = "work"
 kind = "claude"
@@ -7278,13 +6917,14 @@ auth_dir = "/profiles/one"
 id = "work"
 kind = "codex"
 auth_dir = "/profiles/two"
-"#;
-        assert!(parse_registry(duplicate_id, Path::new("/registry.toml")).is_err());
+"#
+        );
+        assert!(parse_registry(&duplicate_id, Path::new("/registry.toml")).is_err());
         let root = crate::providers::fixture_fs::tempdir().unwrap();
         let shared = root.path().join("shared");
         crate::providers::fixture_fs::create_dir_all(&shared).unwrap();
         let duplicate_context = format!(
-            r#"version = 5
+            r#"version = {REGISTRY_VERSION}
 [[providers]]
 id = "one"
 kind = "codex"

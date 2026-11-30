@@ -257,6 +257,138 @@ pub struct ModelRunner {
     activity: Option<crate::activity::Sink>,
 }
 
+/// Shared supervision for a staged CLI invocation. Settlement receives the complete execution
+/// capture after af-process has reaped the child, regardless of the observer's state.
+pub struct CliStreamWorker<P: crate::cli::CliProtocol + 'static> {
+    runner: ModelRunner,
+    protocol: &'static P,
+    stream: HarnessStream,
+}
+
+impl<P: crate::cli::CliProtocol + 'static> CliStreamWorker<P> {
+    pub fn new(runner: ModelRunner, protocol: &'static P, tools: Vec<String>) -> Self {
+        Self {
+            runner,
+            protocol,
+            stream: HarnessStream {
+                harness: P::HARNESS,
+                parser: protocol,
+                tools,
+            },
+        }
+    }
+
+    pub fn classify_without_result(
+        &self,
+        stderr: &[u8],
+        native_stdout: &str,
+        native: &[NativeFailureKind],
+    ) -> NativeFailureKind {
+        crate::cli::classify_without_result(
+            |text| self.protocol.invocation_error(text),
+            stderr,
+            native_stdout,
+            native,
+        )
+    }
+
+    /// The native stream may omit a model report. A present, different model refuses a reply.
+    pub fn substituted_model<'a>(
+        &self,
+        expected: &str,
+        reported: Option<&'a str>,
+    ) -> Option<&'a str> {
+        reported.filter(|model| *model != expected)
+    }
+
+    /// [`ModelRunner::capture_filtered`] for a harness whose streams Telemetry taps (design §7.3): at
+    /// `spans` and above the supervisor's drains offer every chunk to Telemetry's bounded
+    /// observer as it is read, so its turns and tool calls are recorded live, timed by arrival.
+    /// The offer never blocks and a full queue drops the chunk, so the process, its streams,
+    /// its status, deadline and accounting, the filter and what the CAS keeps are the same as
+    /// [`ModelRunner::capture_filtered`]'s, at every level. Once the process has ended and before any
+    /// pending byte of it is published, Telemetry takes its own release decision over the
+    /// complete streams ([`af_telemetry::stream::Release`]): the streams are withheld when
+    /// either carries login-challenge material, when the filter replaced both (the adapter's
+    /// whole-capture privacy filter), when a failed process's stderr classifies as an
+    /// authentication failure, or when the output cap truncated a stream, so that the decision
+    /// holds a prefix where it needs the whole; `af.harness` records `af.stream.withheld`, and
+    /// with the observer's `dropped_chunks` and `gaps` it ends once the filter has read the
+    /// streams.
+    pub fn capture_observed(
+        &self,
+        cas: &Cas,
+        command: &Command,
+        input: Vec<u8>,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+        filter: impl FnOnce(bool, &mut Vec<u8>, &mut Vec<u8>),
+    ) -> SettledCapture {
+        self.capture_observed_with_output(
+            cas,
+            command,
+            input,
+            cancellation,
+            |failed, stdout, stderr, _| filter(failed, stdout, stderr),
+        )
+    }
+
+    /// [`Self::capture_observed`] for a harness that also leaves output outside its streams,
+    /// read by the filter once the process has ended (Codex's `-o` final-message file): every
+    /// byte the filter hands to [`FurtherOutput::include`] is part of Telemetry's release
+    /// decision, so login-challenge material there withholds the process's pending content as
+    /// it would in a stream, and so does a further output the filter could not read whole
+    /// ([`FurtherOutput::unjudgeable`]). The decision is taken before the harness tap ends;
+    /// nothing about the process, the filter, classification or accounting changes.
+    pub fn capture_observed_with_output(
+        &self,
+        cas: &Cas,
+        command: &Command,
+        input: Vec<u8>,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+        filter: impl FnOnce(bool, &mut Vec<u8>, &mut Vec<u8>, &mut FurtherOutput),
+    ) -> SettledCapture {
+        let (mut capture, harness) =
+            self.runner
+                .supervise(command, input, cancellation, Some(&self.stream));
+        let failed = !capture.status.as_ref().is_ok_and(|status| status.success());
+        // What the decision reads, over the complete streams, before the filter changes them;
+        // read only for a process Telemetry observed, so nothing is paid for it below `spans`.
+        // A stream the output cap truncated is not complete: the record says so, below.
+        let observed = harness.as_ref().is_some_and(HarnessRecord::observed);
+        let withheld_before = observed
+            && (af_telemetry::redact::carries_auth_material(&capture.stdout)
+                || af_telemetry::redact::carries_auth_material(&capture.stderr)
+                || failed && native_auth_seen(&String::from_utf8_lossy(&capture.stderr)));
+        let mut further = FurtherOutput {
+            observed,
+            auth: false,
+            unjudged: false,
+        };
+        filter(
+            failed,
+            &mut capture.stdout,
+            &mut capture.stderr,
+            &mut further,
+        );
+        if let Some(harness) = harness {
+            let replaced = NativeFailureKind::replaced_capture(&capture.stdout, &capture.stderr);
+            // The supervisor keeps a prefix of a stream the output cap truncated while the
+            // observer was offered it whole: the decision cannot judge the process's output, so
+            // its pending content is withheld, as for a further output not read whole.
+            let truncated = harness.truncated();
+            harness.finish(Some(Released {
+                withheld: withheld_before
+                    || further.auth
+                    || further.unjudged
+                    || replaced
+                    || truncated,
+            }));
+        }
+        self.runner.store_raw(cas, &mut capture);
+        capture
+    }
+}
+
 impl ModelRunner {
     pub fn new(workdir: impl AsRef<Path>, timeout: Duration) -> ModelRunner {
         ModelRunner {
@@ -378,94 +510,6 @@ impl ModelRunner {
             &mut capture.stdout,
             &mut capture.stderr,
         );
-        self.store_raw(cas, &mut capture);
-        capture
-    }
-
-    /// [`Self::capture_filtered`] for a harness whose streams Telemetry taps (design §7.3): at
-    /// `spans` and above the supervisor's drains offer every chunk to Telemetry's bounded
-    /// observer as it is read, so its turns and tool calls are recorded live, timed by arrival.
-    /// The offer never blocks and a full queue drops the chunk, so the process, its streams,
-    /// its status, deadline and accounting, the filter and what the CAS keeps are the same as
-    /// [`Self::capture_filtered`]'s, at every level. Once the process has ended and before any
-    /// pending byte of it is published, Telemetry takes its own release decision over the
-    /// complete streams ([`af_telemetry::stream::Release`]): the streams are withheld when
-    /// either carries login-challenge material, when the filter replaced both (the adapter's
-    /// whole-capture privacy filter), when a failed process's stderr classifies as an
-    /// authentication failure, or when the output cap truncated a stream, so that the decision
-    /// holds a prefix where it needs the whole; `af.harness` records `af.stream.withheld`, and
-    /// with the observer's `dropped_chunks` and `gaps` it ends once the filter has read the
-    /// streams.
-    pub fn capture_observed(
-        &self,
-        cas: &Cas,
-        command: &Command,
-        input: Vec<u8>,
-        cancellation: Option<&std::sync::atomic::AtomicBool>,
-        stream: &HarnessStream,
-        filter: impl FnOnce(bool, &mut Vec<u8>, &mut Vec<u8>),
-    ) -> SettledCapture {
-        self.capture_observed_with_output(
-            cas,
-            command,
-            input,
-            cancellation,
-            stream,
-            |failed, stdout, stderr, _| filter(failed, stdout, stderr),
-        )
-    }
-
-    /// [`Self::capture_observed`] for a harness that also leaves output outside its streams,
-    /// read by the filter once the process has ended (Codex's `-o` final-message file): every
-    /// byte the filter hands to [`FurtherOutput::include`] is part of Telemetry's release
-    /// decision, so login-challenge material there withholds the process's pending content as
-    /// it would in a stream, and so does a further output the filter could not read whole
-    /// ([`FurtherOutput::unjudgeable`]). The decision is taken before the harness tap ends;
-    /// nothing about the process, the filter, classification or accounting changes.
-    pub fn capture_observed_with_output(
-        &self,
-        cas: &Cas,
-        command: &Command,
-        input: Vec<u8>,
-        cancellation: Option<&std::sync::atomic::AtomicBool>,
-        stream: &HarnessStream,
-        filter: impl FnOnce(bool, &mut Vec<u8>, &mut Vec<u8>, &mut FurtherOutput),
-    ) -> SettledCapture {
-        let (mut capture, harness) = self.supervise(command, input, cancellation, Some(stream));
-        let failed = !capture.status.as_ref().is_ok_and(|status| status.success());
-        // What the decision reads, over the complete streams, before the filter changes them;
-        // read only for a process Telemetry observed, so nothing is paid for it below `spans`.
-        // A stream the output cap truncated is not complete: the record says so, below.
-        let observed = harness.as_ref().is_some_and(HarnessRecord::observed);
-        let withheld_before = observed
-            && (af_telemetry::redact::carries_auth_material(&capture.stdout)
-                || af_telemetry::redact::carries_auth_material(&capture.stderr)
-                || failed && native_auth_seen(&String::from_utf8_lossy(&capture.stderr)));
-        let mut further = FurtherOutput {
-            observed,
-            auth: false,
-            unjudged: false,
-        };
-        filter(
-            failed,
-            &mut capture.stdout,
-            &mut capture.stderr,
-            &mut further,
-        );
-        if let Some(harness) = harness {
-            let replaced = NativeFailureKind::replaced_capture(&capture.stdout, &capture.stderr);
-            // The supervisor keeps a prefix of a stream the output cap truncated while the
-            // observer was offered it whole: the decision cannot judge the process's output, so
-            // its pending content is withheld, as for a further output not read whole.
-            let truncated = harness.truncated();
-            harness.finish(Some(Released {
-                withheld: withheld_before
-                    || further.auth
-                    || further.unjudged
-                    || replaced
-                    || truncated,
-            }));
-        }
         self.store_raw(cas, &mut capture);
         capture
     }
@@ -686,7 +730,7 @@ impl ModelRunner {
 }
 
 /// Harness output outside the streams that Telemetry's release decision reads
-/// ([`ModelRunner::capture_observed_with_output`]).
+/// ([`CliStreamWorker::capture_observed_with_output`]).
 pub struct FurtherOutput {
     /// Whether Telemetry observed the process: nothing is read for one it did not.
     observed: bool,

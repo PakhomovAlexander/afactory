@@ -523,7 +523,11 @@ impl TaskExecutionProjection {
                 .ok_or_else(|| conflict("Task has no plan"))?,
             state,
         )?;
-        let graph: CompiledTask = payload(cas, &plan.compiled_graph_id, "af/CompiledTask@4")?;
+        let graph: CompiledTask = payload(
+            cas,
+            &plan.compiled_graph_id,
+            af_graph::task::COMPILED_TASK_V5,
+        )?;
         if graph.validate_schema().is_err() || graph.inputs != state.revision.inputs {
             return Err(conflict("Task execution requires its exact compiled graph"));
         }
@@ -877,6 +881,16 @@ impl TaskExecutionProjection {
         Ok(())
     }
 
+    fn provider_receipt(
+        cas: &Cas,
+        input: &TaskInvocationV1,
+        bindings: &BTreeSet<String>,
+    ) -> Result<task::provider::TaskProviderAdmission, StoreError> {
+        let plan: ExecutionPlan = payload(cas, &input.plan_id, task::EXECUTION_PLAN_V6)?;
+        task::provider::TaskProviderAdmission::from_plan(&plan, &input.plan_id, bindings)
+            .map_err(conflict)
+    }
+
     fn verify_output(
         &self,
         cas: &Cas,
@@ -974,6 +988,47 @@ impl TaskExecutionProjection {
             .any(|port| !node.contract.outputs.contains_key(port))
         {
             return Err(conflict("Task output has an undeclared port"));
+        }
+        if let CompiledOperator::ProviderAdmission { bindings } = &node.operator {
+            let result = &receipt.outputs["result"];
+            let id = result
+                .artifact_ids
+                .first()
+                .ok_or_else(|| conflict("Provider admission result is missing"))?;
+            let recorded = envelope(cas, id, task::provider::TASK_PROVIDER_ADMISSION_V6)?;
+            let expected = Self::provider_receipt(cas, &input, bindings)?;
+            let af_contracts::Producer::Attempt {
+                attempt_id,
+                node_id,
+                ..
+            } = &recorded.producer
+            else {
+                return Err(conflict("Provider receipt lacks its probe Attempt"));
+            };
+            let attempt = self
+                .attempts
+                .get(attempt_id)
+                .filter(|attempt| {
+                    attempt.reservation.node == input.node && attempt.plan_id == input.plan_id
+                })
+                .ok_or_else(|| conflict("Provider receipt names another probe Attempt"))?;
+            let context = attempt
+                .context_id
+                .as_ref()
+                .ok_or_else(|| conflict("Provider receipt lacks its probe context"))?;
+            if node_id != &input.node
+                || recorded.input_artifacts
+                    != [
+                        context.clone(),
+                        input.plan_id.clone(),
+                        expected.invocation_policy_id.clone(),
+                    ]
+                || result.snapshot_id.is_some()
+                || recorded.subject_snapshot_id.is_some()
+                || recorded.payload != serde_json::to_value(expected)?
+            {
+                return Err(conflict("Provider receipt changed its exact capability"));
+            }
         }
         Ok(input)
     }
@@ -1253,6 +1308,37 @@ impl TaskProjection {
                     .reservation
                     .node;
                 execution.check_owned_open(node)?;
+                if let CompiledOperator::ProviderAdmission { bindings } =
+                    &execution.resolve_node(node)?.definition.operator
+                {
+                    let (invocation_id, _) = execution
+                        .invocations
+                        .get(node)
+                        .ok_or_else(|| conflict("Provider context lacks its invocation"))?;
+                    let input = invocation(cas, invocation_id)?;
+                    let expected =
+                        TaskExecutionProjection::provider_receipt(cas, &input, bindings)?;
+                    let recorded =
+                        envelope(cas, context_id, task::provider::TASK_PROVIDER_CONTEXT_V4)?;
+                    let rendered_id =
+                        crate::canonical::blob_content_id(task::provider::PROBE_INPUT);
+                    cas.verify(&rendered_id)
+                        .map_err(|error| artifact_read_error(&rendered_id, error))?;
+                    if recorded.input_artifacts != [input.plan_id.clone(), rendered_id.clone()]
+                        || recorded.subject_snapshot_id.is_some()
+                        || recorded.producer
+                            != (af_contracts::Producer::KernelOperation {
+                                run_id: task_run_id(&self.task_id)?,
+                                node_id: Some(node.clone()),
+                                operation_id: "task-builtin@1".into(),
+                            })
+                        || recorded.payload != expected.context_payload(&input, &rendered_id)
+                    {
+                        return Err(conflict(
+                            "Provider context changed its admitted capability or input",
+                        ));
+                    }
+                }
                 let attempt = execution
                     .attempts
                     .get_mut(attempt_id)

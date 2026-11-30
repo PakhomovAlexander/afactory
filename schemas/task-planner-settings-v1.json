@@ -9,7 +9,7 @@
   ],
   "properties": {
     "worker": {
-      "$ref": "urn:af:schema:task-contracts:5#/$defs/package"
+      "$ref": "urn:af:schema:task-primitives:1#/$defs/package"
     },
     "max_attempts": {
       "type": "integer",
