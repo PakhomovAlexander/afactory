@@ -239,6 +239,12 @@
     ],
     "schemas/report-knowledge-item-v1.json": [
       "af/report-knowledge-item@1"
+    ],
+    "schemas/cluster-ant-occurrence-v1.json": [
+      "af/cluster-ant-occurrence@1"
+    ],
+    "schemas/cluster-ant-registration-v2.json": [
+      "af/cluster-ant-registration@2"
     ]
   },
   "targets": [

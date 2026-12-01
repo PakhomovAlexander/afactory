@@ -52,12 +52,17 @@ def update(state, body, header):
         return {"header": header}, False
 
     fault = state.get("drop")
-    suffix = fault and (fault.get("key_suffix") or "/operations/" + fault["operation"])
-    if fault and not any(
-        field(request["request_put"], "key").endswith(suffix)
-        for request in body.get("success", []) if "request_put" in request
-    ):
-        fault = None
+    if fault:
+        targets = [field(request["request_put"], "key") for request in body.get("success", [])
+                   if "request_put" in request]
+        if "key_prefix" in fault:
+            matches = [key for key in targets if key.startswith(fault["key_prefix"])]
+        elif "key_suffix" in fault:
+            matches = [key for key in targets if key.endswith(fault["key_suffix"])]
+        else:
+            matches = [key for key in targets if key.endswith("/operations/" + fault["operation"])]
+        if not matches:
+            fault = None
     if fault and not fault["commit"]:
         state["fault"] = {"operation": fault["operation"], "forwarded": False}
         return {}, True
@@ -76,6 +81,8 @@ def update(state, body, header):
                 candidates = [rows[k] for k in sorted(rows) if key <= k < end]
             else:
                 candidates = [rows[key]] if key in rows else []
+            if read.get("keys_only"):
+                candidates = [{**row, "value": ""} for row in candidates]
             limit = int(read.get("limit", 0)) or len(candidates)
             replies.append({"response_range": {"header": {"revision": revision},
                                                "kvs": candidates[:limit], "more": len(candidates) > limit}})
@@ -95,7 +102,8 @@ def update(state, body, header):
             state.setdefault("events", []).append({"key": delete["key"], "mod_revision": revision})
             replies.append({"response_delete_range": {"deleted": "1", "header": {"revision": revision}}})
     if fault:
-        assert any(key.endswith(suffix) for key in rows)
+        assert all(key in rows for key in matches)
+
         state["fault"] = {"operation": fault["operation"], "forwarded": True, "revision": revision}
         return {}, True
     return {"header": header, "succeeded": True, "responses": replies}, False

@@ -65,6 +65,7 @@ class ReportCollectionQuorum(unittest.TestCase):
             trial = run(str(binary.resolve(strict=True)), ROOT, work_base=scratch, quorum_only=True)
             self.assertTrue((trial / "quorum-witness.json").is_file())
             self.assertTrue((trial / "native-after-catch-up.json").is_file())
+            self.assertTrue((trial / "schedule-witness.json").is_file())
 
 
 if __name__ == "__main__":

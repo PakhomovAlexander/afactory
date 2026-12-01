@@ -334,6 +334,8 @@ class ReleaseContract(unittest.TestCase):
             'task-wake-status-v2.json': 'af/task-wake-status@2',
             'scenario-v12.json': 'af/scenario@12',
             'scenario-artifact-v1.json': 'af/scenario-artifact@1',
+            'cluster-ant-occurrence-v1.json': 'af/cluster-ant-occurrence@1',
+            'cluster-ant-registration-v2.json': 'af/cluster-ant-registration@2',
             'cluster-artifacts-v4.json': 'af/cluster-artifacts@4',
             'cluster-metadata-v3.json': 'af/cluster-metadata@3',
             'cluster-task-inputs-v1.json': 'af/cluster-task-inputs@1',
@@ -361,7 +363,9 @@ class ReleaseContract(unittest.TestCase):
             with self.subTest(schema=name):
                 self.assertEqual(document['properties']['schema']['const'], identity)
                 self.assertFalse(document['additionalProperties'])
-                if name in ('cluster-artifacts-v4.json', 'cluster-metadata-v3.json', 'cluster-task-inputs-v1.json',
+                if name in ('cluster-ant-registration-v2.json', 'cluster-ant-occurrence-v1.json',
+                            'cluster-artifacts-v4.json',
+                            'cluster-metadata-v3.json', 'cluster-task-inputs-v1.json',
                             'scenario-artifact-v1.json', 'backlog-scenario-artifact-v1.json',
                             'scenario-ci-diagnosis-v2.json', 'scenario-ci-notification-evidence-v2.json',
                             'performance-executor-v5.json', 'performance-history-v2.json',

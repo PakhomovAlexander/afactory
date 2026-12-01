@@ -59,6 +59,8 @@ pub(crate) const SCHEMAS: &[(&str, &str, &str)] = &[
     schema!("backlog-signed-receipt", 1),
     schema!("backlog-signed-submission", 1),
     schema!("backlog", 2),
+    schema!("cluster-ant-occurrence", 1),
+    schema!("cluster-ant-registration", 2),
     schema!("cluster-artifacts", 4),
     schema!("cluster-direct-bundle", 4),
     schema!("cluster-direct-decision", 1),

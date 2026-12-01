@@ -366,6 +366,10 @@ pub struct Collection<'a> {
 }
 
 impl<'a> Collection<'a> {
+    pub fn analysis_budget(&self) -> usize {
+        self.grant.grant.analysis_budget
+    }
+
     pub fn open(store: &'a ProjectStore, grant_id: &str) -> Result<Self, String> {
         let grant = PinnedGrant::load(store, grant_id)?;
         if store.directory.canonicalize().ok().as_ref() != Some(&grant.grant.destination) {
@@ -665,6 +669,10 @@ impl<'a> Collection<'a> {
         Ok((receipt, Some(row)))
     }
 
+    pub fn recorded_evidence(&self, intent: &str) -> Option<&str> {
+        self.state.runs.get(intent)?.evidence.as_deref()
+    }
+
     pub fn run(
         &mut self,
         intent: &str,
@@ -672,25 +680,25 @@ impl<'a> Collection<'a> {
         batch_id: Option<&str>,
         deadline: Instant,
         cancellation: &AtomicBool,
-        before_analysis: impl FnOnce() -> Result<(), String>,
+        authorize: impl Fn(bool) -> Result<(), String>,
     ) -> Result<String, String> {
         if !is_digest(intent) {
             return Err("invalid Report collection intent".into());
         }
-        if let Some(evidence) = self
-            .state
-            .runs
-            .get(intent)
-            .and_then(|run| run.evidence.as_ref())
-        {
-            return Ok(evidence.clone());
+        if let Some(evidence) = self.recorded_evidence(intent) {
+            return Ok(evidence.to_owned());
         }
         signing_key(&self.grant.authority, key)?;
-        let check = || {
+        let live = || {
             if cancellation.load(Ordering::Relaxed) || Instant::now() >= deadline {
                 return Err("Report collection cancelled or timed out".into());
             }
             Ok(())
+        };
+        let check = || {
+            live()?;
+            authorize(false)?;
+            live()
         };
         check()?;
         self.state.runs.entry(intent.into()).or_default();
@@ -730,16 +738,19 @@ impl<'a> Collection<'a> {
             if pending.is_some() {
                 coverage.last_contact_unix_ms = Some(self.now);
             }
+            check()?;
             self.persist()?;
         }
         check()?;
         if let Some(batch) = batch_id {
             self.freeze(batch)?;
+            check()?;
             self.prepare_analysis(batch, "initial", BTreeSet::new())?;
-            before_analysis()?;
+            authorize(true)?;
             check()?;
             self.analyze(batch, "initial", BTreeSet::new())?;
         }
+        check()?;
         let coverage: BTreeMap<_, _> = self
             .grant
             .origins
@@ -834,6 +845,7 @@ impl<'a> Collection<'a> {
                 .expect("admitted intent")
                 .windows
                 .insert(id.into(), window.clone());
+            check()?;
             self.persist()?;
             window
         };
@@ -846,12 +858,15 @@ impl<'a> Collection<'a> {
                 Ok(packet) => packet,
                 Err(_) => {
                     reject(coverage, report_id);
+                    check()?;
                     self.persist()?;
                     continue;
                 }
             };
             // The import and its cursor become durable before the producer sees the receipt.
+            check()?;
             if let Ok(receipt) = self.accept_with_diagnostic(packet, key, true)? {
+                check()?;
                 if producer.acknowledge_collection(&pinned, receipt).is_ok() {
                     lag -= 1;
                 } else {
@@ -859,6 +874,7 @@ impl<'a> Collection<'a> {
                         self.state.coverage.entry(id.to_owned()).or_default(),
                         report_id,
                     );
+                    check()?;
                     self.persist()?;
                 }
             }

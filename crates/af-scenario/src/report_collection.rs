@@ -69,6 +69,50 @@ pub fn id(destination: &str) -> Result<String> {
     hash(&bundle(destination))
 }
 
+/// Settle the native collection step using evidence from its data plane. The caller
+/// commits the prepared intent before contacting that data plane.
+pub fn settle(
+    host: &dyn crate::Host,
+    run: &mut crate::state::Run,
+    dispatch: &crate::state::Dispatch,
+    evidence: String,
+) -> Result<()> {
+    let Kind::Action { grant, .. } = &dispatch.definition.operation else {
+        return Err("Expected a Report Collection Action".into());
+    };
+    require(
+        grant.operation == Operation::ReportCollectV1
+            && run.cancellation.is_none()
+            && run.status.active(),
+        "Expected an active Report Collection Run",
+    )?;
+    let outputs = receipt(dispatch, grant, evidence)?;
+    run.complete(host, &dispatch.frame, &dispatch.step, outputs)?;
+    run.prepare(host, run.updated_unix_ms)?;
+    require(
+        run.status == crate::state::Status::Succeeded,
+        "Report Collection did not complete",
+    )
+}
+
+pub(crate) fn receipt(
+    dispatch: &crate::state::Dispatch,
+    grant: &Grant,
+    evidence: String,
+) -> Result<BTreeMap<String, Datum>> {
+    Ok(BTreeMap::from([(
+        "result".into(),
+        Datum::Action(ActionReceipt {
+            intent_id: dispatch.intent.id.clone(),
+            operation: grant.operation,
+            destination: grant.destination.clone(),
+            subject: dispatch.inputs["subject"].as_text()?.into(),
+            revision: dispatch.inputs["revision"].as_text()?.into(),
+            evidence,
+        }),
+    )]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

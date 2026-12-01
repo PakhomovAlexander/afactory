@@ -1182,6 +1182,24 @@
       ]
     },
     {
+      "name": "cluster-ant-registration",
+      "reader_writer": [
+        "crates/af/src/scenario.rs",
+        "crates/af/src/cluster/etcd/ant.rs"
+      ],
+      "semantic_owner": [
+        "crates/af/src/cluster/ant.rs"
+      ],
+      "tests": [
+        "crates/af/src/cluster/ant.rs",
+        "scripts/durability-e2e/native_report_collection.py"
+      ],
+      "schemas": [
+        "schemas/cluster-ant-occurrence-v1.json",
+        "schemas/cluster-ant-registration-v2.json"
+      ]
+    },
+    {
       "name": "cluster-artifacts",
       "reader_writer": [
         "crates/af/src/cluster/artifacts.rs",

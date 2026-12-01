@@ -75,7 +75,9 @@ pinned daily timezone or fixed-rate integral-second interval, notification route
 rolling spending limits. Every admitted occurrence starts one Scenario Run; every skipped
 occurrence has a durable reason. Pause and disable stop future launches, separately from Run
 cancellation. `af ant tick` admits occurrences locally; explicit `af ant scheduler run` drives them in the
-foreground under one Store lease, with stop/status controls and no installed service. Named native
+foreground under one Store lease, with stop/status controls and no installed service.
+A selected cluster profile admits the pinned Report Collection Scenario using a quorum
+transaction that binds the schedule cursor, child Run and reservation. Named native
 text outputs may carry author-defined Markdown/table documents; read-only watch never drives work.
 
 **Scenario Roadmap**:
