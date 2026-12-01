@@ -293,7 +293,7 @@ class ReleaseContract(unittest.TestCase):
         # declaration or the schemas being checked. Both can drift together.
         expected = {'scenario-store': 18, 'scenario-driver': 2,
                     'scenario-adapter-response': 3, 'github-adapter-state': 9,
-                    'git-candidate-source-request': 2, 'git-candidate-source': 2, 'scenario': 11, 'scenario-bundle': 11,
+                    'git-candidate-source-request': 2, 'git-candidate-source': 2, 'scenario': 12, 'scenario-bundle': 12,
                     'scenario-pin': 12, 'scenario-run': 12, 'scenario-list': 12,
                     'ant': 12, 'ant-pin': 13, 'ant-tick': 13, 'ant-state': 14,
                     'ant-inspection': 9, 'ant-list': 14,
@@ -316,8 +316,7 @@ class ReleaseContract(unittest.TestCase):
                     path.write_bytes(original)
                 retired = self.root / ('schemas/%s-v%s.json' % (name, version - 1))
                 self.assertFalse(retired.exists(), 'retired schema must not remain published')
-                # Adding the old filename also changes release capabilities, even if its
-                # bytes were copied from the current schema instead of using an old writer.
+                self.assertNotIn(retired.relative_to(self.root).as_posix(), policy['required_features'])
                 retired.write_bytes(original)
                 with self.assertRaisesRegex(ValueError, 'capabilities differ'):
                     PREFLIGHT.check(self.root)
@@ -333,7 +332,7 @@ class ReleaseContract(unittest.TestCase):
         expected = {
             'task-wake-route-v1.json': 'af/task-wake-route@1',
             'task-wake-status-v2.json': 'af/task-wake-status@2',
-            'scenario-v11.json': 'af/scenario@11',
+            'scenario-v12.json': 'af/scenario@12',
             'scenario-artifact-v1.json': 'af/scenario-artifact@1',
             'cluster-artifacts-v4.json': 'af/cluster-artifacts@4',
             'cluster-metadata-v3.json': 'af/cluster-metadata@3',

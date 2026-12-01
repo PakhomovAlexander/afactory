@@ -1,9 +1,9 @@
 {
-  "schema": "af/scenario-bundle@11",
+  "schema": "af/scenario-bundle@12",
   "root": "maintenance-ci-health",
   "definitions": {
     "maintenance-ci-health": {
-      "schema": "af/scenario@11",
+      "schema": "af/scenario@12",
       "admission": null,
       "inputs": {
         "repository": "text",

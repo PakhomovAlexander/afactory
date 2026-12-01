@@ -13,11 +13,11 @@
       "additionalProperties": false,
       "required": ["id", "step", "result", "task", "limits"],
       "properties": {
-        "id": { "$ref": "urn:af:schema:scenario:11#/$defs/name" },
-        "step": { "$ref": "urn:af:schema:scenario:11#/$defs/name" },
-        "result": { "$ref": "urn:af:schema:scenario:11#/$defs/name" },
+        "id": { "$ref": "urn:af:schema:scenario:12#/$defs/name" },
+        "step": { "$ref": "urn:af:schema:scenario:12#/$defs/name" },
+        "result": { "$ref": "urn:af:schema:scenario:12#/$defs/name" },
         "limits": {
-          "$ref": "urn:af:schema:scenario:11#/properties/limits",
+          "$ref": "urn:af:schema:scenario:12#/properties/limits",
           "properties": { "max_dispatches": { "minimum": 3 } }
         },
         "task": {
@@ -54,7 +54,7 @@
     "schemas": {
       "type": "object",
       "maxProperties": 16,
-      "propertyNames": { "$ref": "urn:af:schema:scenario:11#/$defs/name" },
+      "propertyNames": { "$ref": "urn:af:schema:scenario:12#/$defs/name" },
       "additionalProperties": {
         "type": "object",
         "additionalProperties": false,

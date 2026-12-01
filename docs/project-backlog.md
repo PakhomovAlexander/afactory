@@ -1138,3 +1138,97 @@ python3 -I scripts/test-project-backlog-jira.py
 ```
 
 [Markdown and Jira publication decision](adr/2026-11-21-bind-markdown-and-jira-backlog-destinations.md)
+
+## Collect private Reports
+
+Use `af report record --title "Observed fault" --observed "What happened" --json` in a
+checkout. This writes the same private inbox, evidence, and outbox as `af backlog record`
+and immediately returns its local receipt. A Project can capture before any authority or
+collector is configured. A stable `--report-id` lets the originating Workspace recover
+a lost local receipt.
+
+For manual collection, explicitly install a machine-owned
+`report-collection-grant-v1.json` in the destination Project Store and give each enrolled
+producer Store the same bytes. Pass their exact AF blob digest as `--grant-id`. The digest is
+`sha256:` followed by the SHA-256 of `review.kernel/content-id/v1`, a NUL byte, and the
+grant's exact bytes. See `af schema show af/report-collection-grant@1` for the format. Run
+`af report collection-scenario` from the destination checkout and set the grant's
+`scenario_id` to the identity it prints. The definition pins the canonical destination.
+Each origin's `backlog-intake-v1.json` supplies its native producer public key. The producer key
+identifies an incarnation. Provision a new key and update the grant when replacing that
+incarnation. The grant names the collection authority key independently of native intake.
+
+The grant pins one customer Project, the collection's Scenario identity, the destination's
+canonical Project Store path, producer keys, permitted fields of `af/BacklogReport@1`,
+central retention in milliseconds, and the maximum observations per analysis batch.
+Each origin has either a mounted state home and signing key or a null mount for file
+transfer. Keep the secret keys on the machines that need them. Evidence IDs refer to
+content in the originating Store. Keep that Store and its evidence on retained storage
+through the local delivery window.
+
+From the producer, export a projection. From the destination's checkout and state home,
+accept it. Carry the receipt back to that producer and acknowledge it.
+
+```sh
+af report collection --grant-id "$GRANT" export "$REPORT_ID" --key "$PRODUCER_KEY" >report.json
+af report collection --grant-id "$GRANT" accept report.json --key "$AUTHORITY_KEY" >receipt.json
+af report collection --grant-id "$GRANT" ack receipt.json
+af report collection --grant-id "$GRANT" outbox
+```
+
+Use a private channel for files. Each destination has a separate outbox over the locally
+retained Reports. Its receipt acknowledges the original Report and the accepted projection.
+Expanding the grant makes newly projected Reports pending again. The authority accepts
+the additional fields under the same original Report identity and retains both signed
+receipts. The current view shows one authorized projection per source, and frozen
+batches keep their original sequences. Expanding a projection leaves the original
+retention deadline in force. Native backlog intake has its own signed receipt and outbox. Each workflow can finish first.
+A scoped export signs the customer, destination, producer
+incarnation, native identity and revision, exact original Report digest, source revision,
+and projected fields. Raw evidence stays at the origin. The authority commits the import
+and its origin cursor before returning a receipt. Run `accept` again after receipt loss.
+
+For mounted sources, run the complete manual pass from the destination.
+
+```sh
+af report collection --grant-id "$GRANT" run --key "$AUTHORITY_KEY" \
+  --batch-id incident-window --run-id reports-manual
+af scenario show reports-manual --json
+af report collection --grant-id "$GRANT" show
+```
+
+The manual command admits a native Run and pins the installed grant, destination, key path and
+batch in its inputs. Reuse the same Run ID and inputs after an interruption. The Run's Action
+receipt records the grant, batch cutoff and budget, observation count, and per-origin
+coverage at completion. The command prints those recorded values and the Action receipt
+on every replay.
+Use `show` for the current ledger and analyses. It also lists rejected Report IDs for
+mounted origins. An unreachable origin
+remains pending with unknown lag while available origins advance. The import cursor is the latest
+central sequence committed for that origin. Each Run retains a window of up to 64 pending Reports
+per mounted origin. The next window starts after the last attempted ID and wraps so rejected
+entries cannot block later Reports. The signed file exchange can explicitly retry a Report and
+serves origins with a null mount.
+
+For recurring collection, use the `bundle` from `af report collection-scenario` as the Scenario in a
+native Ant. Authorize the exact destination in the machine policy's `file_roots`. The Ant's typed
+text inputs are `subject` (Project ID), `revision` (grant digest), `key` (absolute authority key
+path), and `body` (batch ID, `.` to collect only, or `*` for a batch per occurrence). The
+Scenario requires zero tokens and one dispatch. Review the Ant pin and use the usual
+`af ant add`, `enable`, `pause` and `tick` controls in the destination's state home.
+See [Scenarios and Ants](scenarios.md).
+
+`freeze BATCH_ID` can prepare a window separately. `analyze BATCH_ID REVISION` processes
+its recorded membership, cutoff and budget. Analysis reserves its revision and split before
+grouping. Repeating it after interruption resumes the same reservation and batch. The built-in policy groups exact equal observed facts, keeping each source
+and allowed evidence link, and consumes zero paid inference. Use a new revision and
+repeatable `--split SEQUENCE` options to dispute a match and keep the named observations
+separate. Each result carries its batch policy and revision.
+
+`withdraw SEQUENCE` removes every stored projection of the named source Report. Expiry, grant revocation and narrowed
+field access also suppress it and the derived groups that depended on it. Another analysis
+revision can use the remaining authorized members of the same batch. The next central
+write clears expired and revoked projections. The private ledger retains immutable
+identity, digest and receipt metadata for safe retry. This collection has its own checkpoint
+under the destination Project Store lock. Local capture and Task or Review history keep
+their original Stores.

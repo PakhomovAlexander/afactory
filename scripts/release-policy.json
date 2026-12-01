@@ -42,9 +42,6 @@
     "schemas/scenario-store-v18.json": [
       "af/scenario-store@18"
     ],
-    "schemas/scenario-v11.json": [
-      "af/scenario@11"
-    ],
     "schemas/scenario-artifact-v1.json": [
       "af/scenario-artifact@1"
     ],
@@ -60,9 +57,6 @@
     ],
     "schemas/scenario-ci-notification-evidence-v2.json": [
       "af/scenario-ci-notification-evidence@2"
-    ],
-    "schemas/scenario-bundle-v11.json": [
-      "af/scenario-bundle@11"
     ],
     "schemas/scenario-pin-v12.json": [
       "af/scenario-pin@12"
@@ -221,6 +215,30 @@
     ],
     "schemas/cluster-worker-presence-v1.json": [
       "af/cluster-worker-presence@1"
+    ],
+    "schemas/scenario-v12.json": [
+      "af/scenario@12"
+    ],
+    "schemas/scenario-bundle-v12.json": [
+      "af/scenario-bundle@12"
+    ],
+    "schemas/report-collection-export-v1.json": [
+      "af/report-collection-export@1"
+    ],
+    "schemas/report-collection-grant-v1.json": [
+      "af/report-collection-grant@1"
+    ],
+    "schemas/report-collection-receipt-v1.json": [
+      "af/report-collection-receipt@1"
+    ],
+    "schemas/report-collection-result-v2.json": [
+      "af/report-collection-result@2"
+    ],
+    "schemas/report-collection-store-v3.json": [
+      "af/report-collection-store@3"
+    ],
+    "schemas/report-knowledge-item-v1.json": [
+      "af/report-knowledge-item@1"
     ]
   },
   "targets": [
@@ -248,7 +266,7 @@
       ".github/workflows/ci.yml": "27944b207fc1e97dcde3b3647647b0c6666f0ddaa21ae7c32ce895dba8bcbe6b",
       ".github/workflows/validate.yml": "7bed3a4f0ed7a56e6c924f19fc76571fe7f02576b2232aa7c4f33432133b5bd6",
       "scripts/test-classes.py": "499257255511c410e370f8779d69fa3134d796dc707a23d1ecbc35689e9ecaa0",
-      ".config/test-classes.json": "5ceacb853f851d92385d8f98c5148045ac36f76612f5e299bccb06a41efae557"
+      ".config/test-classes.json": "b1935d69e90335ae8f55da84cac7704397d6c417fefedbfb4e5bf314b089bbfe"
     }
   }
 }

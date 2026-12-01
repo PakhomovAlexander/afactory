@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:report-collection-result:2",
+  "title": "Report collection result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "project_id",
+    "destination_id",
+    "grant_id",
+    "scenario_id",
+    "scenario_run_id",
+    "report_type",
+    "fields",
+    "retention_ms",
+    "analysis_budget",
+    "coverage",
+    "ledger",
+    "batches",
+    "analyses"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/report-collection-result@2"
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "destination_id": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "grant_id": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "scenario_id": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "report_type": {
+      "const": "af/BacklogReport@1"
+    },
+    "fields": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "title",
+          "observed",
+          "repro",
+          "evidence_ids"
+        ]
+      },
+      "uniqueItems": true,
+      "minItems": 1
+    },
+    "retention_ms": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "analysis_budget": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4096
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "urn:af:schema:report-collection-store:3#/$defs/coverage"
+      },
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^sha256:[a-f0-9]{64}$"
+      }
+    },
+    "ledger": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:af:schema:report-knowledge-item:1#/$defs/observation"
+      }
+    },
+    "batches": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:af:schema:report-collection-store:3#/$defs/frozen"
+      }
+    },
+    "analyses": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "batch_id",
+          "revision",
+          "disputed",
+          "items",
+          "paid_inference_calls"
+        ],
+        "properties": {
+          "batch_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+          },
+          "revision": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          },
+          "disputed": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "uniqueItems": true,
+            "maxItems": 4096
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "urn:af:schema:report-knowledge-item:1"
+            }
+          },
+          "paid_inference_calls": {
+            "const": 0
+          }
+        }
+      }
+    },
+    "scenario_run_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  }
+}

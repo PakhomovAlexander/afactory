@@ -22,6 +22,7 @@ mod power;
 mod project;
 mod project_policy;
 mod providers;
+mod report;
 mod review_task;
 mod sarif;
 mod scenario;
@@ -503,6 +504,9 @@ fn cli_main(args: impl Iterator<Item = std::ffi::OsString>) {
         cli::Command::Task { command } => ("af task", task_command(command)),
         cli::Command::Scenario { command } => ("af scenario", scenario::scenario(command)),
         cli::Command::Ant { command } => ("af ant", scenario::ant(command)),
+        cli::Command::Report { command } => {
+            ("af report", report::run(command, parsed.repo.as_deref()))
+        }
         cli::Command::Backlog { command } => {
             ("af backlog", backlog::run(command, parsed.repo.as_deref()))
         }

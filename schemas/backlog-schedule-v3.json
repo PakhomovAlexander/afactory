@@ -18,7 +18,7 @@
         "batch_policy", "intake_policy", "destination", "github_observer", "limits"
       ],
       "properties": {
-        "owner": {"$ref": "urn:af:schema:scenario:11#/$defs/name"},
+        "owner": {"$ref": "urn:af:schema:scenario:12#/$defs/name"},
         "project_id": {"$ref": "#/$defs/digest"},
         "scenario_state": {"$ref": "#/$defs/absolutePath"},
         "repo": {"$ref": "#/$defs/absolutePath"},
@@ -44,7 +44,7 @@
         "intake_policy": {"$ref": "#/$defs/digest"},
         "destination": {"type": "string", "minLength": 1},
         "github_observer": {"oneOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]},
-        "limits": {"$ref": "urn:af:schema:scenario:11#/$defs/Limits"}
+        "limits": {"$ref": "urn:af:schema:scenario:12#/$defs/Limits"}
       }
     }
   },

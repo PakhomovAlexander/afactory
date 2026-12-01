@@ -114,6 +114,8 @@ def client(state, argv, body):
     voter = next(name for name, v in endpoints.items() if v["endpoint"] == f"https://{endpoint.netloc}")
     header = {"cluster_id": state["cluster_id"], "member_id": endpoints[voter]["member_id"],
               "revision": str(state["revision"]), "raft_term": str(state["term"])}
+    if state.get("outage") and state["outage"] != voter:
+        return {}, True
     path = endpoint.path
     if path == "/v3/maintenance/status":
         outcome = {"header": header, "version": "3.7.4"}

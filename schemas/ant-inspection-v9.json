@@ -23,10 +23,10 @@
       "const": "af/ant-inspection@9"
     },
     "pin": {
-      "$ref": "urn:af:schema:scenario:11#/$defs/AntPin"
+      "$ref": "urn:af:schema:scenario:12#/$defs/AntPin"
     },
     "state": {
-      "$ref": "urn:af:schema:scenario:11#/$defs/Enabled"
+      "$ref": "urn:af:schema:scenario:12#/$defs/Enabled"
     },
     "changes": {
       "type": "array",
@@ -39,7 +39,7 @@
             "maximum": 9007199254740991
           },
           {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Enabled"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Enabled"
           }
         ],
         "items": false,
@@ -59,7 +59,7 @@
     "occurrences": {
       "type": "array",
       "items": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/Occurrence"
+        "$ref": "urn:af:schema:scenario:12#/$defs/Occurrence"
       }
     },
     "scheduler": {
@@ -134,7 +134,7 @@
     "active_run": {
       "anyOf": [
         {
-          "$ref": "urn:af:schema:scenario:11#/$defs/name"
+          "$ref": "urn:af:schema:scenario:12#/$defs/name"
         },
         {
           "type": "null"
@@ -159,7 +159,7 @@
       ]
     },
     "retention": {
-      "$ref": "urn:af:schema:scenario:11#/$defs/Retention"
+      "$ref": "urn:af:schema:scenario:12#/$defs/Retention"
     }
   },
   "title": "ant-inspection v9"

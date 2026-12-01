@@ -533,3 +533,31 @@ the dedicated builder session, and checks the accepted Gate result and the Gate 
 machine witness in its replicated receipt. It answers the exact Decision and finishes the
 original Task on the compute worker. Keep the resulting JSON with the host provisioning
 evidence. The wire fixture and the live Mac trial produce separate results.
+## Native Report Collection
+
+Run the cold-process qualification against a debug AF binary. The debug observation barrier lets
+the harness kill a real process after it durably reserves analysis and before it groups Reports.
+
+```sh
+export AF_DURABILITY_SCRATCH=/path/to/private/scratch
+python3 -I scripts/durability-e2e/native_report_collection.py target/debug/af "$PWD"
+```
+
+The trial retains independent producer receipts, the central checkpoint at analysis interruption,
+the replayed receipt, and cold observations of manual and Ant Runs. It checks both backlog and
+collection delivery orders, acknowledgement loss, producer disconnection, catch-up, an excluded
+Project, and grant revocation. The three-voter etcd wire fixture takes two endpoints offline.
+The native metadata CLI verifies that the survivor refuses a linearizable read and write.
+A local Report is captured while the quorum is unavailable and reaches the collection after
+restoration. An independent SQLite reader checks the native Task journal before, during, and
+after the faults, along with the Task's execution and spending records. Recovery retains the
+frozen batch budget and cutoff. Deduplication, split and reanalysis preserve origin and evidence
+identities, and manual Run replay preserves the original cursor after a later Run advances it.
+
+The functional gate also runs `scripts/test-durability-report-collection-quorum.py`. It uses
+the same quorum fault, checks Task history and spend independently, and catches up via signed
+file exchange. With no explicit scratch directory, it uses the external gate target's
+`af-report-quorum-scratch` directory when writable, then the system temporary directory.
+For a standalone run, set `AF_DURABILITY_SCRATCH` outside the checkout on a volume that meets
+the native Task's free-disk floor. The e2e case exercises mounted collection, interrupted
+analysis, and Ant runs.

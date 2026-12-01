@@ -456,3 +456,32 @@ fn task_help_separates_product_from_consuming_project_policy() {
         }
     }
 }
+
+#[test]
+fn report_help_fits_in_one_hundred_columns() {
+    for path in [
+        &["report"][..],
+        &["report", "record"],
+        &["report", "collection-scenario"],
+        &["report", "collection"],
+        &["report", "collection", "accept"],
+        &["report", "collection", "ack"],
+        &["report", "collection", "analyze"],
+        &["report", "collection", "export"],
+        &["report", "collection", "freeze"],
+        &["report", "collection", "outbox"],
+        &["report", "collection", "run"],
+        &["report", "collection", "show"],
+        &["report", "collection", "withdraw"],
+    ] {
+        let mut args = path.to_vec();
+        args.push("--help");
+        let help = out(&af(&args));
+        if *path == ["report", "collection", "run"] {
+            assert!(help.contains("recorded coverage"), "{help}");
+        }
+        for line in help.lines() {
+            assert!(line.chars().count() <= 100, "{args:?}: {line}");
+        }
+    }
+}

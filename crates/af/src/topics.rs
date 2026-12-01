@@ -597,6 +597,12 @@ report view. The previous Campaign Ledger document is retired and refused.
 Campaign selectors and their inspection documents are retired. Review plan captures a native
 Task plan; --authority selects trusted authority independently of source/base selectors.
 
+Report record uses the private capture receipt af/backlog@2.
+Report collection uses af/report-collection-grant@1 and af/report-collection-export@1.
+Collection accept returns af/report-collection-receipt@1.
+Collection views use af/report-collection-result@2 and af/report-knowledge-item@1.
+Collection run prints recorded coverage. Collection show reads the current authorized view.
+The private collection checkpoint is af/report-collection-store@3.
 Backlog record, inbox, list, show, outbox and ack: af/backlog@2.
 Backlog export: af/backlog-signed-submission@1. Backlog accept: af/backlog-signed-receipt@1.
 Portable backlog: af/backlog-scenario-artifact@1.
@@ -606,7 +612,7 @@ Independent backlog assessment: af/backlog-assessment@2.
   Inbox and show --private carry private Report data. List and ordinary show carry verified fields.
 
 Scenario and Ant documents (ADR-0274; `af help scenarios`):
-  scenario prepare: af/scenario-bundle@11 from af/scenario-artifact@1.
+  scenario prepare: af/scenario-bundle@12 from af/scenario-artifact@1.
   scenario validate: af/scenario-pin@12; start, show, resume, decide, cancel: af/scenario-run@12.
   scenario decision-payload: af/scenario-decision@1; list: af/scenario-list@12.
   ant validate: af/ant-pin@13; add, enable, pause, disable: af/ant-state@14;
@@ -619,7 +625,7 @@ Scenario and Ant documents (ADR-0274; `af help scenarios`):
   af.maintenance-watchdog-alert/1. Native diagnosis and notification records:
   af/scenario-ci-diagnosis@2, af/scenario-ci-notification-evidence@2 and
   af/scenario-task-output-field@1. Remedies are report-only; the watchdog is inactive.
-  Definitions and machine policy: af/scenario@11, af/scenario-bundle@11, af/scenario-policy@8,
+  Definitions and machine policy: af/scenario@12, af/scenario-bundle@12, af/scenario-policy@8,
   Scoped implementation publication: af/implementation-pr-proof@1, af/implementation-pr-live@1.
   Startup scope: af/implementation-startup-scope@2.
   af/ant@12; signed envelopes: af/scenario-signed-decision@1.

@@ -287,7 +287,7 @@ mod bundle_tests {
         let host = TestHost::default();
         definition.validate(&host).unwrap();
         valid("ant-v12.json", &definition);
-        valid("scenario-bundle-v11.json", &bundle);
+        valid("scenario-bundle-v12.json", &bundle);
         let (_, mut policy) = simple();
         let operations = [
             Operation::NightlyBuildV1,

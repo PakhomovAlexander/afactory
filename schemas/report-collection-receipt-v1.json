@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:report-collection-receipt:1",
+  "title": "Signed Report collection receipt",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "body",
+    "signature"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/report-collection-receipt@1"
+    },
+    "body": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "destination_id",
+        "source",
+        "projection_digest",
+        "sequence"
+      ],
+      "properties": {
+        "destination_id": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "source": {
+          "$ref": "urn:af:schema:report-collection-export:1#/$defs/source"
+        },
+        "projection_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "sequence": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,19}$"
+        }
+      }
+    },
+    "signature": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    }
+  }
+}

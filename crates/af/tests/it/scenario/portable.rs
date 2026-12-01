@@ -509,7 +509,7 @@ fn the_same_portable_triage_runs_in_two_clean_receivers_with_typed_issue_sources
             }}),
         );
         let bundle = ok(receiver.prepare(Some(&bindings)));
-        schemas::valid(&schemas::validator("scenario-bundle-v11.json"), &bundle);
+        schemas::valid(&schemas::validator("scenario-bundle-v12.json"), &bundle);
         let bundle_path = receiver.root.join("prepared.json");
         save(&bundle_path, &bundle);
         let root = &bundle["definitions"][bundle["root"].as_str().unwrap()];
@@ -1430,7 +1430,7 @@ fn portable_backlog_settles_and_dispatches_the_frozen_batch_in_two_receivers() {
 
         save(&receiver.input, &reference);
         let bundle = ok(receiver.prepare_artifact(BACKLOG, None));
-        schemas::valid(&schemas::validator("scenario-bundle-v11.json"), &bundle);
+        schemas::valid(&schemas::validator("scenario-bundle-v12.json"), &bundle);
         let bundle_path = receiver.root.join("prepared.json");
         save(&bundle_path, &bundle);
         let root = &bundle["definitions"]["daily-backlog"];

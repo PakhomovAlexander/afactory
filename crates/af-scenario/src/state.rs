@@ -1258,7 +1258,14 @@ impl Run {
         let polling_scoped_wait = self.pin.policy.implementation_startup.is_some()
             && matches!(step.operation, Kind::Wait { .. })
             && previous.is_some_and(|intent| intent.phase == Phase::Uncertain);
-        let spends_dispatch = !retrying_preparation && !polling_scoped_wait;
+        // Report Collection reconciles its windows and analysis by the already reserved intent.
+        let recovering_collection = matches!(
+            &step.operation,
+            Kind::Action { grant, .. } if grant.operation == Operation::ReportCollectV1
+        ) && previous
+            .is_some_and(|intent| matches!(intent.phase, Phase::Prepared | Phase::Uncertain));
+        let spends_dispatch =
+            !(retrying_preparation || polling_scoped_wait || recovering_collection);
         if spends_dispatch {
             self.check_dispatch(&full)?;
         }

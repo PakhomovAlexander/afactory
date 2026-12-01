@@ -318,6 +318,12 @@ af project workspace remove research   # needs: Workspace research\n  \
         #[command(subcommand)]
         command: ProjectCli,
     },
+    /// Capture private Project Reports and run authorized collection
+    #[command(display_order = 32)]
+    Report {
+        #[command(subcommand)]
+        command: crate::report::Command,
+    },
     /// Capture private observations and inspect the Project backlog
     #[command(display_order = 32)]
     Backlog {

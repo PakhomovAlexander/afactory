@@ -238,8 +238,8 @@ fn action_only_scenario_start_resume_and_ant_tick_install_and_sweep_the_storage_
     let literal =
         |kind: &str, data: Value| json!({"source":"literal","value":{"type":kind,"value":data}});
     let bundle = json!({
-        "schema":"af/scenario-bundle@11","root":"main","definitions":{"main":{
-            "schema":"af/scenario@11","inputs":{"file":"text"},"outputs":{"ok":"boolean"},
+        "schema":"af/scenario-bundle@12","root":"main","definitions":{"main":{
+            "schema":"af/scenario@12","inputs":{"file":"text"},"outputs":{"ok":"boolean"},
             "steps":[{"id":"write","operation":{"kind":"action","grant":grant,
                 "requires_decision":false,"required_condition":null},
                 "inputs":{"file":{"source":"input","port":"file"},

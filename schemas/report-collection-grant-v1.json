@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:report-collection-grant:1",
+  "title": "Report collection grant",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "project_id",
+    "destination",
+    "authority_key",
+    "scenario_id",
+    "report_type",
+    "fields",
+    "retention_ms",
+    "analysis_budget",
+    "origins"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/report-collection-grant@1"
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "destination": {
+      "type": "string",
+      "pattern": "^/"
+    },
+    "authority_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "scenario_id": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "report_type": {
+      "const": "af/BacklogReport@1"
+    },
+    "fields": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "title",
+          "observed",
+          "repro",
+          "evidence_ids"
+        ]
+      },
+      "uniqueItems": true,
+      "minItems": 1
+    },
+    "retention_ms": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "analysis_budget": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4096
+    },
+    "origins": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "producer_key",
+          "mount"
+        ],
+        "properties": {
+          "producer_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "mount": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "state_home",
+                  "signing_key"
+                ],
+                "properties": {
+                  "state_home": {
+                    "type": "string",
+                    "pattern": "^/"
+                  },
+                  "signing_key": {
+                    "type": "string",
+                    "pattern": "^/"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "minItems": 1,
+      "maxItems": 64
+    }
+  }
+}

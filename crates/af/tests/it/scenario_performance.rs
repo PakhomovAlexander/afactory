@@ -959,7 +959,7 @@ fn shipped_performance_loop_delivers_research_and_publishes_verified_improvement
     let history = &mut bundle["definitions"]["performance"]["steps"][0];
     history["inputs"]["subject"]["value"]["value"] = packet["index_digest"].clone();
     history["inputs"]["revision"]["value"]["value"] = packet["compatibility"].clone();
-    valid("scenario-bundle-v11.json", &bundle);
+    valid("scenario-bundle-v12.json", &bundle);
     write(&p.f.bundle, &bundle);
     let pin = p.cli(
         &p.f.state,
@@ -1783,8 +1783,8 @@ sys.exit(99)
     let template_id = template.id().unwrap();
     let limits =
         json!({"max_tokens":template.max_tokens,"max_wall_ms":604800000,"max_dispatches":64});
-    let bundle: af_scenario::contract::Bundle = serde_json::from_value(json!({"schema":"af/scenario-bundle@11","root":"startup","definitions":{"startup":{
-        "schema":"af/scenario@11","inputs":{},"outputs":{"ok":"boolean"},"steps":[step("implement",json!({"kind":"fresh_task","template":template,"bindings":{}}),json!({}),"task")],
+    let bundle: af_scenario::contract::Bundle = serde_json::from_value(json!({"schema":"af/scenario-bundle@12","root":"startup","definitions":{"startup":{
+        "schema":"af/scenario@12","inputs":{},"outputs":{"ok":"boolean"},"steps":[step("implement",json!({"kind":"fresh_task","template":template,"bindings":{}}),json!({}),"task")],
         "result":{"ok":literal("boolean",json!(true))},"completion":[literal("boolean",json!(true))],
         "authority":{"task_plans":[],"task_templates":[template_id],"grants":[],"decision_owners":[]},"limits":limits,"admission":null}}})).unwrap();
     let models: std::collections::BTreeMap<_, _> = [

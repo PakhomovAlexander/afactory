@@ -139,7 +139,7 @@ impl Fixture {
         ];
         write(
             &bundle,
-            &json!({"schema":"af/scenario-bundle@11","root":"main","definitions":{"main":{"schema":"af/scenario@11","inputs":{},"outputs":{"ok":"boolean"},"steps":steps,"result":{"ok":literal("boolean",json!(true))},"completion":[literal("boolean",json!(true))],"authority":{"task_plans":[],"task_templates":[],"grants":[g],"decision_owners":["owner"]},"limits":{"max_tokens":2000,"max_wall_ms":604800000,"max_dispatches":64}}}}),
+            &json!({"schema":"af/scenario-bundle@12","root":"main","definitions":{"main":{"schema":"af/scenario@12","inputs":{},"outputs":{"ok":"boolean"},"steps":steps,"result":{"ok":literal("boolean",json!(true))},"completion":[literal("boolean",json!(true))],"authority":{"task_plans":[],"task_templates":[],"grants":[g],"decision_owners":["owner"]},"limits":{"max_tokens":2000,"max_wall_ms":604800000,"max_dispatches":64}}}}),
         );
         Self {
             _root: root,
@@ -268,8 +268,8 @@ fn performance_scenario_native_task_submission_lost_response_wait_and_report_com
         json!({"adapter":"service","operation":"observe","destination":"fixture:repository"});
     let candidate = json!({"source":"step","step":"candidate","port":"result"});
     let report = json!({"source":"step","step":"comparison","port":"result"});
-    let bundle = json!({"schema":"af/scenario-bundle@11","root":"performance","definitions":{"performance":{
-        "schema":"af/scenario@11","admission":null,"inputs":{},"outputs":{"candidate":"task","report":"observation"},
+    let bundle = json!({"schema":"af/scenario-bundle@12","root":"performance","definitions":{"performance":{
+        "schema":"af/scenario@12","admission":null,"inputs":{},"outputs":{"candidate":"task","report":"observation"},
         "steps":[
             step("candidate", json!({"kind":"task","target":{"repo":f.repo,"state":task_state,
                 "task_id":"pagination-cli","plan_id":plan["plan_id"],"revision_id":plan["revision_id"],"max_tokens":1000}}),json!({}),"task"),
@@ -283,7 +283,7 @@ fn performance_scenario_native_task_submission_lost_response_wait_and_report_com
             "projection":{"kind":"observation_satisfied"}}],
         "authority":{"task_plans":[plan["plan_id"]],"task_templates":[],"grants":[submit,observe],"decision_owners":[]},
         "limits":{"max_tokens":1000,"max_wall_ms":3600000,"max_dispatches":8}}}});
-    valid("scenario-bundle-v11.json", &bundle);
+    valid("scenario-bundle-v12.json", &bundle);
     write(&f.bundle, &bundle);
     std::fs::write(
         f.machine.join("lose-response"),
@@ -3421,8 +3421,8 @@ fn ordinary_scenario_routes_completed_checks_into_one_fresh_repair_and_signed_sa
         let mut publish_repair = publish("publish-repair", "repaired", "approve-repair");
         publish_repair["when"] = repair_if.clone();
         let selected = json!({"source":"select","condition":repair_if,"when_true":binding("repaired"),"when_false":binding("prepare")});
-        let bundle = json!({"schema":"af/scenario-bundle@11","root":"documentation-maintenance","definitions":{"documentation-maintenance":{
-            "schema":"af/scenario@11","admission":null,"inputs":{},"outputs":{"selected":"action"},
+        let bundle = json!({"schema":"af/scenario-bundle@12","root":"documentation-maintenance","definitions":{"documentation-maintenance":{
+            "schema":"af/scenario@12","admission":null,"inputs":{},"outputs":{"selected":"action"},
             "steps":[step("edit",json!({"kind":"fresh_task","template":pinned["template"],"bindings":{}}),json!({}),"task"),
                 prepare("prepare","edit"),decision("approve","prepare"),publish("publish","prepare","approve"),
                 step("checks",json!({"kind":"wait","grant":grant("observe"),"condition":"checks_completed"}),
@@ -3432,7 +3432,7 @@ fn ordinary_scenario_routes_completed_checks_into_one_fresh_repair_and_signed_sa
             "authority":{"task_plans":[],"task_templates":[pinned["template_id"]],
                 "grants":[grant("prepare_candidate_v1"),grant("publish_pr"),grant("observe")],"decision_owners":["owner"]},
             "limits":{"max_tokens":2000,"max_wall_ms":3600000,"max_dispatches":16}}}});
-        valid("scenario-bundle-v11.json", &bundle);
+        valid("scenario-bundle-v12.json", &bundle);
         write(&f.bundle, &bundle);
         assert_eq!(f.start("documentation")["status"], "waiting");
         f.approve("documentation");
@@ -3685,7 +3685,7 @@ fn generated_impl_lifecycle(
     let bundle: Value =
         serde_json::from_slice(&std::fs::read(f.bundle.with_extension("generated.json")).unwrap())
             .unwrap();
-    valid("scenario-bundle-v11.json", &bundle);
+    valid("scenario-bundle-v12.json", &bundle);
     let mut tampered = bundle.clone();
     tampered["definitions"]["impl"]["steps"][0]["operation"]["template"]["document"]["goal"] =
         json!("unapproved goal");
@@ -4278,8 +4278,8 @@ fn recorded_observation_results_are_partial_then_final_and_new_occurrences_chang
         json!({"adapter":"service","operation":"observe","destination":"fixture:repository"});
     let result = json!({"source":"step","step":"sample","port":"result"});
     let inputs = json!({"subject":literal("text",json!("sensor")),"revision":literal("text",json!("head-1"))});
-    let bundle = json!({"schema":"af/scenario-bundle@11","root":"sensor","definitions":{"sensor":{
-        "schema":"af/scenario@11","inputs":{},"outputs":{"report":"observation"},
+    let bundle = json!({"schema":"af/scenario-bundle@12","root":"sensor","definitions":{"sensor":{
+        "schema":"af/scenario@12","inputs":{},"outputs":{"report":"observation"},
         "steps":[step("sample",json!({"kind":"wait","grant":observe,"condition":"sampled"}),inputs.clone(),"observation"),step("finish",json!({"kind":"wait","grant":observe,"condition":"finished"}),inputs,"observation")],
         "result":{"report":result},"completion":[literal("boolean",json!(true))],
         "authority":{"task_plans":[],"task_templates":[],"grants":[observe],"decision_owners":[]},

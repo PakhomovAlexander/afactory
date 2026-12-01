@@ -13,6 +13,7 @@ pub mod implementation;
 pub mod nightly;
 pub mod performance;
 pub mod presentation;
+pub mod report_collection;
 pub mod retention;
 pub mod roadmap;
 pub mod runtime;
