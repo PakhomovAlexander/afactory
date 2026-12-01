@@ -26,9 +26,13 @@ def copy_inputs(source, destination):
     (destination / 'scripts').mkdir()
     shutil.copyfile(source / 'scripts/telemetry-overhead.py',
                     destination / 'scripts/telemetry-overhead.py')
-    helper = Path('scripts/performance/perflab/account_isolation.py')
-    (destination / helper).parent.mkdir(parents=True)
-    shutil.copyfile(source / helper, destination / helper)
+    for helper in (
+        Path('scripts/performance/perflab/account_isolation.py'),
+        Path('scripts/performance/perflab/af_wire.py'),
+        Path('scripts/performance/perflab/af_wire_versions.tsv'),
+    ):
+        (destination / helper).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / helper, destination / helper)
     # copyfile does not preserve read-only file modes, unlike copy/copy2. copytree
     # still preserves the directory mode; schemas is a flat directory we also mutate.
     declaration = json.loads((source / 'scripts/release-contract.json').read_text())

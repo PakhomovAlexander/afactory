@@ -29,7 +29,7 @@
     "schemas/mac-workers-v1.json": [
       "af/mac-workers@1"
     ],
-    "schemas/placed-task-run-authority-v2.json": [
+    "crates/af/src/task_commands.rs": [
       "af.placed-task-run-authority/2"
     ],
     "schemas/task-eligibility-v1.json": [
@@ -213,14 +213,10 @@
       "af/cluster-artifacts@5",
       "admit-work",
       "admit-gate",
-      "bind-assignment",
-      "af/cluster-artifact-topology@1",
-      "af/cluster-artifact-version@1",
-      "af/cluster-artifact-index@1"
+      "bind-assignment"
     ],
     "schemas/cluster-metadata-v4.json": [
-      "af/cluster-metadata@4",
-      "af/cluster-dispatch@3"
+      "af/cluster-metadata@4"
     ],
     "schemas/cluster-identity-v2.json": [
       "af/cluster-identity@2"
@@ -247,10 +243,7 @@
       "af/cluster-scenario-child@1"
     ],
     "schemas/cluster-task-status-v7.json": [
-      "af/cluster-task-status@7",
-      "af/cluster-task-confirmation@3",
-      "af/cluster-direct-execution@3",
-      "af/cluster-direct-decision@1"
+      "af/cluster-task-status@7"
     ],
     "schemas/cluster-direct-bundle-v4.json": [
       "af/cluster-direct-bundle@4"
@@ -258,11 +251,8 @@
     "schemas/cluster-direct-decision-v1.json": [
       "af/cluster-direct-decision@1"
     ],
-    "schemas/run-event-v6.json": [
+    "crates/af-contracts/src/event.rs": [
       "review.kernel/RunEvent@6",
-      "TaskGateDecided@1"
-    ],
-    "schemas/task-gate-decided-v1.json": [
       "TaskGateDecided@1"
     ],
     "schemas/cluster-direct-inbox-v2.json": [
