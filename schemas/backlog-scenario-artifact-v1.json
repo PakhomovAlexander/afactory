@@ -13,11 +13,11 @@
       "additionalProperties": false,
       "required": ["id", "step", "result", "task", "limits"],
       "properties": {
-        "id": { "$ref": "urn:af:schema:scenario:11#/$defs/name" },
-        "step": { "$ref": "urn:af:schema:scenario:11#/$defs/name" },
-        "result": { "$ref": "urn:af:schema:scenario:11#/$defs/name" },
+        "id": { "$ref": "urn:af:schema:scenario:12#/$defs/name" },
+        "step": { "$ref": "urn:af:schema:scenario:12#/$defs/name" },
+        "result": { "$ref": "urn:af:schema:scenario:12#/$defs/name" },
         "limits": {
-          "$ref": "urn:af:schema:scenario:11#/properties/limits",
+          "$ref": "urn:af:schema:scenario:12#/properties/limits",
           "properties": { "max_dispatches": { "minimum": 3 } }
         },
         "task": {
@@ -25,9 +25,9 @@
           "additionalProperties": false,
           "required": ["kind", "kind_package", "pipeline", "goal", "limits"],
           "properties": {
-            "kind": { "$ref": "urn:af:schema:task-contracts:4#/$defs/package" },
-            "kind_package": { "$ref": "urn:af:schema:task-contracts:4#/$defs/package" },
-            "pipeline": { "$ref": "urn:af:schema:task-contracts:4#/$defs/package" },
+            "kind": { "$ref": "urn:af:schema:task-primitives:1#/$defs/package" },
+            "kind_package": { "$ref": "urn:af:schema:task-primitives:1#/$defs/package" },
+            "pipeline": { "$ref": "urn:af:schema:task-primitives:1#/$defs/package" },
             "goal": { "type": "string", "minLength": 1 },
             "limits": { "$ref": "urn:af:schema:task-file:1#/properties/limits" }
           }
@@ -39,14 +39,14 @@
       "type": "object",
       "minProperties": 1,
       "maxProperties": 128,
-      "propertyNames": { "$ref": "urn:af:schema:task-contracts:4#/$defs/package" },
+      "propertyNames": { "$ref": "urn:af:schema:task-primitives:1#/$defs/package" },
       "additionalProperties": {
         "type": "object",
         "additionalProperties": false,
         "required": ["path", "digest", "version"],
         "properties": {
           "path": { "$ref": "#/$defs/path" },
-          "digest": { "$ref": "urn:af:schema:task-contracts:4#/$defs/digest" },
+          "digest": { "$ref": "urn:af:schema:task-primitives:1#/$defs/digest" },
           "version": { "type": "string", "minLength": 1 }
         }
       }
@@ -54,14 +54,14 @@
     "schemas": {
       "type": "object",
       "maxProperties": 16,
-      "propertyNames": { "$ref": "urn:af:schema:scenario:11#/$defs/name" },
+      "propertyNames": { "$ref": "urn:af:schema:scenario:12#/$defs/name" },
       "additionalProperties": {
         "type": "object",
         "additionalProperties": false,
         "required": ["path", "digest"],
         "properties": {
           "path": { "$ref": "#/$defs/path" },
-          "digest": { "$ref": "urn:af:schema:task-contracts:4#/$defs/digest" }
+          "digest": { "$ref": "urn:af:schema:task-primitives:1#/$defs/digest" }
         }
       }
     }

@@ -289,6 +289,7 @@ pub fn derive_source_tree(
 #[cfg(test)]
 mod origin_tests {
     use super::*;
+    use af_contracts::schema_versions::TASK_PRIMITIVES_FILE;
     use serde_json::json;
 
     fn cas() -> (tempfile::TempDir, Cas) {
@@ -322,7 +323,7 @@ mod origin_tests {
         let mut builder = jsonschema::Registry::new();
         let mut origin = serde_json::Value::Null;
         for name in [
-            "task-contracts-v4.json",
+            TASK_PRIMITIVES_FILE,
             "task-input-bindings-v1.json",
             selected,
         ] {

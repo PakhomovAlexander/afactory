@@ -6,6 +6,9 @@
 //! installation error, a missing program, and a working CLI — and pin what `af provider status`
 //! and `af provider setup` say about each, on which stream, under which exit code.
 
+use af_contracts::schema_versions::{
+    PROVIDER_DETECT_FILE, PROVIDER_SETUP_FILE, PROVIDER_STATUS_FILE,
+};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Output;
@@ -119,10 +122,7 @@ fn document(output: &Output) -> Value {
     let stdout = out(output);
     let document: Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|error| panic!("stdout is not one document: {error}\n{stdout}"));
-    crate::schemas::valid(
-        &crate::schemas::validator("provider-status-v6.json"),
-        &document,
-    );
+    crate::schemas::valid(&crate::schemas::validator(PROVIDER_STATUS_FILE), &document);
     document
 }
 
@@ -276,10 +276,7 @@ fn setup_refuses_a_cli_that_cannot_start_as_a_missing_provider_cli() {
     assert_eq!(code(&setup), 4, "{}", err(&setup));
     let stdout = out(&setup);
     let reported: Value = serde_json::from_str(stdout.trim()).unwrap();
-    crate::schemas::valid(
-        &crate::schemas::validator("provider-setup-v2.json"),
-        &reported,
-    );
+    crate::schemas::valid(&crate::schemas::validator(PROVIDER_SETUP_FILE), &reported);
     assert_eq!(reported["result"], "provider_cli_missing");
     let diagnostic = reported["diagnostic"].as_str().unwrap();
     assert!(
@@ -597,10 +594,7 @@ fn a_codex_whose_app_server_exits_before_initialize_is_incompatible_on_status_an
     assert_eq!(code(&setup), 4, "{}", err(&setup));
     let stdout = out(&setup);
     let reported: Value = serde_json::from_str(stdout.trim()).unwrap();
-    crate::schemas::valid(
-        &crate::schemas::validator("provider-setup-v2.json"),
-        &reported,
-    );
+    crate::schemas::valid(&crate::schemas::validator(PROVIDER_SETUP_FILE), &reported);
     assert_eq!(reported["result"], "provider_cli_missing");
     assert_eq!(
         reported["diagnostic"],
@@ -648,16 +642,10 @@ fn denied_codex_probe_is_distinct_on_status_and_detect_with_or_without_sandbox_m
             assert_eq!(code(&output), 8, "{}", err(&output));
             let value: Value = serde_json::from_slice(&output.stdout).unwrap();
             if args[1] == "status" {
-                crate::schemas::valid(
-                    &crate::schemas::validator("provider-status-v6.json"),
-                    &value,
-                );
+                crate::schemas::valid(&crate::schemas::validator(PROVIDER_STATUS_FILE), &value);
                 assert_eq!(only_provider(&value)["auth"], "probe_denied");
             } else {
-                crate::schemas::valid(
-                    &crate::schemas::validator("provider-detect-v4.json"),
-                    &value,
-                );
+                crate::schemas::valid(&crate::schemas::validator(PROVIDER_DETECT_FILE), &value);
                 assert_eq!(value["binaries"][0]["probe"], "denied");
                 assert_eq!(value["binaries"][0]["compatible"], Value::Null);
                 assert!(
@@ -699,10 +687,7 @@ fn denied_codex_probe_is_distinct_on_status_and_detect_with_or_without_sandbox_m
     ]);
     assert_eq!(code(&setup), 8, "{}", err(&setup));
     let setup_doc: Value = serde_json::from_slice(&setup.stdout).unwrap();
-    crate::schemas::valid(
-        &crate::schemas::validator("provider-setup-v2.json"),
-        &setup_doc,
-    );
+    crate::schemas::valid(&crate::schemas::validator(PROVIDER_SETUP_FILE), &setup_doc);
     assert_eq!(setup_doc["result"], "probe_denied");
     assert_eq!(setup_doc["provider"]["auth"], "unknown");
     assert!(!out(&setup).contains("Operation not permitted"));
@@ -1091,10 +1076,7 @@ fn setup_refuses_an_incompatible_cli_before_any_login() {
     assert_eq!(code(&setup), 4, "{}", err(&setup));
     let stdout = out(&setup);
     let reported: Value = serde_json::from_str(stdout.trim()).unwrap();
-    crate::schemas::valid(
-        &crate::schemas::validator("provider-setup-v2.json"),
-        &reported,
-    );
+    crate::schemas::valid(&crate::schemas::validator(PROVIDER_SETUP_FILE), &reported);
     assert_eq!(reported["result"], "provider_cli_missing");
     assert_eq!(reported["provider"]["auth"], "unknown");
     let diagnostic = reported["diagnostic"].as_str().unwrap();

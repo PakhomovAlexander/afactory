@@ -1,5 +1,7 @@
 //! Custom data Tasks through capture, the standard model adapter, durable acceptance and Scenario projection.
 use crate::task_report::{git, text};
+use af_contracts::schema_versions::COMPILED_TASK_FILE;
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -128,7 +130,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':3,'cached_inpu
         )
         .unwrap();
         let registry = root.path().join("providers.toml");
-        std::fs::write(registry,toml::to_string(&json!({"version":4,"providers":[{"id":"codex-personal","kind":"codex","auth_dir":auth}]})).unwrap()).unwrap();
+        std::fs::write(registry,toml::to_string(&json!({"version":PROVIDER_REGISTRY_VERSION,"providers":[{"id":"codex-personal","kind":"codex","auth_dir":auth}]})).unwrap()).unwrap();
         let path = std::env::join_paths(
             std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
         )
@@ -182,7 +184,7 @@ fn two_custom_kinds_use_the_real_model_adapter_and_structural_acceptance() {
         let planned = f.plan(kind);
         assert_eq!(planned["attempts"], 0);
         assert_eq!(planned["plan"]["authority"]["allowed_effects"], json!([]));
-        let cas = af_store::Cas::open_existing(f.state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
         let authority = cas
             .get_json(planned["plan"]["authority"]["policy_id"].as_str().unwrap())
             .unwrap();
@@ -195,9 +197,12 @@ fn two_custom_kinds_use_the_real_model_adapter_and_structural_acceptance() {
             assert!(authority.get(name).is_none(), "{authority}");
         }
 
-        assert_eq!(planned["graph"]["schema"], "af.compiled-task/6");
+        assert_eq!(
+            planned["graph"]["schema"],
+            af_contracts::schema_versions::COMPILED_TASK_SCHEMA_V7
+        );
         crate::schemas::valid(
-            &crate::schemas::validator("compiled-task-v6.json"),
+            &crate::schemas::validator(COMPILED_TASK_FILE),
             &planned["graph"],
         );
         for retired in [
@@ -210,7 +215,7 @@ fn two_custom_kinds_use_the_real_model_adapter_and_structural_acceptance() {
             old_graph.schema = retired.into();
             assert!(old_graph.validate_schema().is_err());
             assert!(
-                !crate::schemas::validator("compiled-task-v6.json")
+                !crate::schemas::validator(COMPILED_TASK_FILE)
                     .is_valid(&serde_json::to_value(old_graph).unwrap())
             );
         }
@@ -266,7 +271,7 @@ fn two_custom_kinds_use_the_real_model_adapter_and_structural_acceptance() {
         )
         .unwrap();
         let binding = &planned["plan"]["bindings"];
-        assert!(binding.to_string().contains("gpt-6.1-sol"), "{binding}");
+        assert!(binding.to_string().contains("gpt-6.2-sol"), "{binding}");
         assert!(binding.to_string().contains("medium"), "{binding}");
         assert!(binding.to_string().contains("codex-personal"), "{binding}");
         assert_eq!(binding.as_object().unwrap().len(), 1);
@@ -322,7 +327,7 @@ fn two_custom_kinds_use_the_real_model_adapter_and_structural_acceptance() {
         assert!(!refused.status.success());
         assert!(text(&refused).contains("structural data validation only"));
         let validation = &done["result"]["outputs"]["validation"]["artifact_ids"][0];
-        let cas = af_store::Cas::open_existing(f.state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
         let receipt = cas.get_artifact(validation.as_str().unwrap()).unwrap();
         crate::schemas::valid(
             &crate::schemas::validator("structured-validation-v1.json"),
@@ -664,7 +669,7 @@ fn native_scenario_projects_the_exact_custom_output_without_an_extra_worker() {
     )
     .unwrap();
     crate::schemas::valid(
-        &crate::schemas::validator("scenario-bundle-v11.json"),
+        &crate::schemas::validator("scenario-bundle-v12.json"),
         &bundle,
     );
     bundle["definitions"]["triage"]["steps"][0]["operation"]["target"] = json!({"repo":f.repo,"state":f.state,"task_id":"triage-one","plan_id":planned["plan_id"],"revision_id":planned["revision_id"],"max_tokens":150000});
@@ -887,7 +892,7 @@ fn structured_single_attempt_makes_one_worker_call_and_fails_closed() {
         assert_eq!(done["attempts"], 2, "{done}");
         let rows = accounting(&f, mode);
         assert_eq!(rows.len(), 2);
-        let cas = af_store::Cas::open_existing(f.state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
         for row in rows {
             if mode != "good" && row.reservation.node.ends_with(".work") {
                 let Some(af_contracts::task::execution::TaskAttemptResultV1::Failed {
@@ -939,7 +944,7 @@ fn accounting(
     f: &Fixture,
     task: &str,
 ) -> Vec<af_store::store::task::execution::TaskAttemptAccounting> {
-    let cas = af_store::Cas::open_existing(f.state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
     af_store::EventStore::open_read_only(f.state.join("events.sqlite"))
         .unwrap()
         .task_projection(&cas, task)
@@ -1133,7 +1138,7 @@ print(json.dumps({'observation_service':service,'github_service':github}))
         let rendered: Value = serde_json::from_slice(&output.stdout).unwrap();
         let bundle = rendered["bundle"].clone();
         crate::schemas::valid(
-            &crate::schemas::validator("scenario-bundle-v11.json"),
+            &crate::schemas::validator("scenario-bundle-v12.json"),
             &bundle,
         );
         let path = self.root.path().join("ci-scenario.json");
@@ -1269,7 +1274,7 @@ fn ci_health_maximum_complete_snapshot_reaches_worker_and_returns_accepted_selec
         selected["occurrence_id"]
     );
     assert_eq!(serde_json::to_vec(&request).unwrap().len(), 67_614);
-    let cas = af_store::Cas::open_existing(f.state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
     let id = done["result"]["outputs"]["diagnosis"]["artifact_ids"][0]
         .as_str()
         .unwrap();
@@ -2164,7 +2169,7 @@ fn ci_health_refused_diagnosis_records_deterministic_unknown_and_notifies_withou
             assert_eq!(record["selection"][key], record["diagnosis"][key]);
         }
         assert_eq!(record["diagnosis"]["source_sha"], snapshot["source_sha"]);
-        let cas = af_store::Cas::open_existing(f.state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
         let native_result = cas
             .get_artifact(record["receipt"]["result_id"].as_str().unwrap())
             .unwrap();
@@ -2317,7 +2322,7 @@ fn ci_health_native_acceptance_refuses_foreign_diagnosis_evidence_and_identity()
         else {
             panic!("Foreign CI evidence must be refused at Worker admission: {mode}");
         };
-        let cas = af_store::Cas::open_existing(f.state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
         let diagnostic = cas.get_json(diagnostic_id).unwrap();
         assert!(
             diagnostic["error"].as_str().unwrap().contains(reason),
@@ -2426,6 +2431,8 @@ fn ci_health_malformed_snapshot_identity_is_refused_before_provider_admission() 
 
 #[test]
 fn ci_health_fixture_catalog_pins_the_exact_native_package_digest_output() {
+    use af_pipeline_config::task::catalog::{TaskWorkerManifest, TaskWorkerRunner};
+
     let root = crate::task_report::workspace();
     let fixture = root.join("fixtures/scenarios/maintenance-ci-health/task");
     let catalog: Value =
@@ -2452,6 +2459,23 @@ fn ci_health_fixture_catalog_pins_the_exact_native_package_digest_output() {
         );
     }
     assert_eq!(catalog["kinds"]["ci-diagnosis"], "ci/diagnosis-kind");
+    let worker_path = root
+        .join(
+            catalog["packages"]["ci/diagnosis-worker"]["path"]
+                .as_str()
+                .unwrap(),
+        )
+        .join("worker.toml");
+    let worker: TaskWorkerManifest =
+        toml::from_str(&std::fs::read_to_string(worker_path).unwrap()).unwrap();
+    assert_eq!(
+        worker.runner,
+        TaskWorkerRunner::Model {
+            provider_kind: "codex".into(),
+            model: "gpt-6.2-sol".into(),
+            effort: "medium".into(),
+        }
+    );
 }
 
 #[test]

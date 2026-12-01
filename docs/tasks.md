@@ -53,7 +53,7 @@ automatic Integration are outside this path.
   without writing. Default onboarding already emits this authority; use plain `af onboard`
   to validate it. Review the diff and commit `.af/` before planning; local, uncommitted files
   are not authority.
-  The generated implementer uses Codex `gpt-6.1-sol` at high effort; independent
+  The generated implementer uses Codex `gpt-6.2-sol` at high effort; independent
   evaluator uses `gpt-6.1-terra` at high effort, both on `codex-main`.
   Native Review Workers follow `--runner`; with Codex they use `gpt-6.1-terra` at high effort.
   Default `af onboard` emits the same common catalog and an explicit standalone Review example.
@@ -271,7 +271,7 @@ writer lease names: it finds the process by the lease's writer in the run record
 another host with its pid and host, records who asked in `runs/ID-N.cancel.json`, and signals that
 recorded pid only, which stops its Worker processes as Ctrl-C does. The Task is then
 `abandoned/cancelled/host_cancelled`, `af task show` names who cancelled it, and `af task run ID`
-resumes it. `af task events ID` follows the Task as JSON lines, one `af/task-event@4` document per
+resumes it. `af task events ID` follows the Task as JSON lines, one `af/task-event@5` document per
 event of its log with the Store's own gap-free `sequence`, and once the Task settles one terminal
 record with its state and exit code; `--after N` prints only the events after sequence N, so a
 follower that reconnects gets the rest, and the command takes no `--json`
@@ -593,7 +593,7 @@ round the selected Pipeline must declare `findings` (the installed
 [`bugfix/default-codex`](#the-default-pipeline) and
 [`bugfix/light-codex`](#the-light-default-pipeline) do), or the
 plan is refused with the reason. `af task show NEW` prints `continues TASK round N`, `--json`
-carries `continues` (`af/task-inspection@22`), and `af task report` names it in NEW's row.
+carries `continues` (`af/task-inspection@24`), and `af task report` names it in NEW's row.
 
 ### An Attempt wall keeps the edits
 
@@ -620,7 +620,7 @@ af task run pagination-3 --from pagination-cli --execute   # starts from the par
 
 `--from` binds the partial tree as the new Task's source when TASK recorded no review round; the
 new Task runs its whole pipeline on it, and its own result is what can be delivered. `af task
-plan` prints each Worker slot's Attempt wall beside its model (`implementer: gpt-6.1-sol/high
+plan` prints each Worker slot's Attempt wall beside its model (`implementer: gpt-6.2-sol/high
 via codex-main, Attempt wall 30 min`), and `--json` lists them as `slots`, so a wall too short for
 the goal is visible before the Task runs.
 
@@ -636,10 +636,10 @@ describes Sol-written default/research implementation, separate from the Kimi li
 
 | Slot | Package | Model | Effort |
 |---|---|---|---|
-| `implementer` | `issue-internal/implementer` | `gpt-6.1-sol` | `medium` |
+| `implementer` | `issue-internal/implementer` | `gpt-6.2-sol` | `medium` |
 | `bugs` | `issue-internal/bugs` | `gpt-6.1-terra` | `high` |
 | `correctness` | `issue-internal/correctness` | `gpt-6.1-terra` | `high` |
-| `evaluator` | `issue-internal/evaluator` | `gpt-6-astra` | `medium` |
+| `evaluator` | `issue-internal/evaluator` | `gpt-6.2-astra` | `medium` |
 
 Research selections use `issue-internal/researched-implementer`, with the same model and effort
 and a required accepted `research_report`. Every bound reviewer must return for closure. The
@@ -655,8 +655,8 @@ charges across manually authorized continuations; existing Tasks retain their ca
 ## The light default pipeline
 
 `bugfix/light-kimi-terra-sol` is the staged default: Pi `kimi-coding/k3.1-pro` high
-implements, Terra6.1 high reviews and Sol6.1 medium evaluates. `bugfix/light-codex` uses Sol6.1
-medium implementation, Terra6.1 high review and Astra6 medium evaluation. Both require known
+implements, Terra6.1 high reviews and Sol6.2 medium evaluates. `bugfix/light-codex` uses Sol6.2
+medium implementation, Terra6.1 high review and Astra6.2 medium evaluation. Both require known
 cause, deterministic regression and narrow non-authority scope. `impl/light-kimi-codex` uses the
 Kimi roles for a specified small implementation with deterministic acceptance checks; it does
 not require an existing bug. Sensitive or uncertain scope requires explicit escalation.
@@ -995,7 +995,7 @@ the lock `af self` holds while it changes the default or a pin, so one that beca
 stays.
 
 `af storage` prints what af holds, per kind, against the budget, and the free bytes against
-`[storage] min_free_bytes` (10 GiB by default); `--json` prints one `af/storage@5` document,
+`[storage] min_free_bytes` (10 GiB by default); `--json` prints one `af/storage@6` document,
 whose `volumes` name each root the floor measures (`sandbox`, `cache`, `build_cache`) with its
 volume, free bytes, `below_floor` and `next_action`, and whose `unreadable_store` entries carry
 the `writer_release` their markers name and the `next_action` that reads them. While a Project
@@ -1027,7 +1027,7 @@ segment it removed is counted there among the omitted removals, never listed und
 Telemetry is the kind `telemetry`: every registered telemetry directory, evicted segment by
 segment under the same rules and past its own `[telemetry] max_bytes`, with every applied sweep
 reclaiming its temporary files, unreferenced blobs and free index pages; `--json` of
-`af storage prune` (`af/storage-prune@4`) carries that part as `telemetry`
+`af storage prune` (`af/storage-prune@5`) carries that part as `telemetry`
 ([docs/telemetry.md](telemetry.md)).
 
 Below the free-disk floor af does not start a check, a measurement repetition or a Worker

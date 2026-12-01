@@ -296,10 +296,10 @@ fn task_states_topic_and_the_state_flags_describe_the_commands() {
     let json = out(&af(&["help", "json"]));
     for needle in [
         "af/task-findings@3",
-        "af/task-inspection@22",
+        af_contracts::schema_versions::TASK_INSPECTION,
         "af/task-report@4",
         "af/findings-sarif@1",
-        "af/task-inspection@22",
+        af_contracts::schema_versions::TASK_INSPECTION,
         "af/task-checks@4",
         "af/task-list@5",
         "af/task-list-entry@5",
@@ -546,7 +546,7 @@ fn provider_models_help_and_man_page_describe_the_command() {
             "Usage: af provider models [OPTIONS] [ID]...",
             "--json",
             "--resolve <SPELLING[/EFFORT]>",
-            "af/provider-models@4",
+            af_contracts::schema_versions::PROVIDER_MODELS,
             "`list_models` control request",
             "`model/list` on a bare `codex app-server`",
             "Pi's AF host reads the effective SDK/profile chat catalog without model networking.",
@@ -609,7 +609,7 @@ fn provider_detect_help_and_the_providers_topic_describe_the_commands() {
             "A registry conflict stops it at that row with exit 5; the rows before it stay registered",
             "~/.config/claude-work is claude-work, ~/.codex-gridgain is codex-gridgain",
             "*-ambient is never generated",
-            "af/provider-detect@4",
+            af_contracts::schema_versions::PROVIDER_DETECT,
             "its `install` names the install command and documentation of each kind whose CLI was not found",
             "`next_action` the scan to run again once one is installed",
             "the default ~/.claude may instead have a ~/.claude.json file beside it",
@@ -656,7 +656,7 @@ fn provider_detect_help_and_the_providers_topic_describe_the_commands() {
     ] {
         assert!(text.contains(needle), "`{needle}` missing:\n{text}");
     }
-    assert!(out(&af(&["help", "json"])).contains("af/provider-detect@4"));
+    assert!(out(&af(&["help", "json"])).contains(af_contracts::schema_versions::PROVIDER_DETECT));
     assert!(out(&af(&["help"])).contains("providers"));
 
     let add = out(&af(&["provider", "add", "--help"]))
@@ -1608,7 +1608,7 @@ fn the_agent_loop_verbs_and_the_agents_topic_describe_the_commands() {
             &[
                 "--after <N>",
                 "--timeout <S>",
-                "af/task-event@4",
+                "af/task-event@5",
                 "gap-free from 0",
                 "exactly once, last",
                 "--after N prints only the events after sequence N",
@@ -2354,6 +2354,8 @@ fn workspace_schemas() -> std::path::PathBuf {
 /// `af/help-topic@1`, `help_json_prints_a_page_the_text_form_prints`).
 #[test]
 fn help_json_prints_the_generated_command_catalog() {
+    use serde_json::json;
+
     let catalog = crate::schemas::validator("command-catalog-v1.json");
     let whole = af(&["help", "--json"]);
     assert!(whole.status.success(), "{}", err(&whole));
@@ -2382,6 +2384,65 @@ fn help_json_prints_the_generated_command_catalog() {
     ] {
         assert!(!named(name)["effects"].is_null(), "{name}");
     }
+    for (verb, writes, approval) in [
+        (
+            "setup",
+            json!([
+                {"state": "remote", "when": "--plan records setup consent in the management journal"},
+                {"state": "remote", "when": "--apply records the approved management binding"}
+            ]),
+            Some("exact setup plan ID with --apply"),
+        ),
+        (
+            "plan",
+            json!([{"state": "remote", "when": "records per-VM and aggregate allocation consent in the management journal"}]),
+            None,
+        ),
+        (
+            "apply",
+            json!([
+                {"state": "remote", "when": "records allocation or release in the management journal"},
+                {"state": "remote", "when": "an approved allocation plan can create the declared VMs"},
+                {"state": "remote", "when": "an approved release plan can stop the owned VM and retain its disk"}
+            ]),
+            Some("exact allocation or release plan ID"),
+        ),
+        (
+            "release",
+            json!([{"state": "remote", "when": "--plan records release consent in the management journal"}]),
+            None,
+        ),
+        ("inspect", json!([]), None),
+        (
+            "controller-init",
+            json!([{"state": "machine", "when": null}]),
+            None,
+        ),
+    ] {
+        let command = named(&format!("af infra {verb}"));
+        assert_eq!(
+            command["effects"],
+            json!({
+                "tokens": "free",
+                "charges_when": null,
+                "writes": writes,
+                "human": approval.map(|when| json!({"need": "approval", "when": when}))
+                    .into_iter().collect::<Vec<_>>(),
+            }),
+            "{verb}"
+        );
+    }
+    assert!(
+        !commands
+            .iter()
+            .any(|entry| entry["command"] == "af infra controller-v1")
+    );
+    assert!(
+        !named("af infra")["subcommands"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("controller-v1"))
+    );
     assert!(named("af task")["effects"].is_null());
     assert_eq!(named("af task")["runnable"], false);
     let backlog = named("af ant backlog");
@@ -2664,6 +2725,10 @@ fn schema_show_prints_every_id_af_help_json_lists() {
     assert!(
         listed.contains(&"af/command-catalog@1".to_owned()),
         "{listed:?}"
+    );
+    assert!(
+        listed.iter().any(|id| id == "af/cluster-artifacts@5"),
+        "missing the cluster artifacts schema: {listed:?}"
     );
     assert!(listed.len() >= 20, "{listed:?}");
     // Service contracts retain their established af.NAME/N identities. Check all ten,

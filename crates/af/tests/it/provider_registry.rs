@@ -1,6 +1,8 @@
 //! Provider registry bootstrap is owned by the CLI: a fresh installation should not require
 //! hand-authoring the machine-local TOML before an explicit Worker binding can be admitted.
 
+use af_contracts::schema_versions::PI_PROVIDER_SETUP_FILE;
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::{Arc, Barrier};
@@ -88,7 +90,7 @@ fn pi_registration_requires_explicit_authority_before_starting_or_changing_a_pro
         let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         if verb == "setup" {
             crate::schemas::valid(
-                &crate::schemas::validator("pi-provider-setup-v4.json"),
+                &crate::schemas::validator(PI_PROVIDER_SETUP_FILE),
                 &document,
             );
             assert_eq!(document["outcome"], "human_action_required");
@@ -148,6 +150,9 @@ fn in_terminal(
         command.arg(argument);
     }
     command.env_clear();
+    for (name, value) in crate::common::private_home_env() {
+        command.env(name, value);
+    }
     // Preserve the test runner's writable scratch root in a restricted Task sandbox.
     command.env("TMPDIR", std::env::temp_dir());
     command.cwd("/");
@@ -199,6 +204,9 @@ fn in_terminal_answering(
         command.arg(argument);
     }
     command.env_clear();
+    for (name, value) in crate::common::private_home_env() {
+        command.env(name, value);
+    }
     command.env("TMPDIR", std::env::temp_dir());
     command.cwd("/");
     // The parent's TMPDIR, unless the caller names its own: the system default is forbidden in
@@ -716,6 +724,7 @@ exit 64
 "#,
     );
     let config = root.path().join("config");
+    let state = root.path().join(".local/state");
     let (code, output) = in_terminal(
         OsStr::new("/bin/sh"),
         &[
@@ -731,6 +740,7 @@ exit 64
         &[
             ("HOME", root.path().as_os_str()),
             ("XDG_CONFIG_HOME", config.as_os_str()),
+            ("XDG_STATE_HOME", state.as_os_str()),
             ("AF_SELF_OFFLINE", OsStr::new("1")),
             (
                 crate::common::PROBE_TIMEOUT_SETTING,
@@ -743,10 +753,9 @@ exit 64
         std::fs::metadata(&auth).unwrap().permissions().mode() & 0o777,
         0o700
     );
-    // The auth-context lock lives in af's state, below the home's `.local/state`, never in the
-    // auth directory (ADR-0206).
+    // Setup keeps the auth-context lock under XDG_STATE_HOME (ADR-0206).
     assert!(!auth.join(".af-codex-setup.lock").exists());
-    let locks = root.path().join(".local/state/af/locks");
+    let locks = state.join("af/locks");
     assert_eq!(
         std::fs::metadata(&locks).unwrap().permissions().mode() & 0o777,
         0o700
@@ -1122,7 +1131,10 @@ fn add_creates_a_machine_local_registry_and_refuses_ambiguous_duplicates() {
     let path = root.path().join("config/af/providers.toml");
     let registry = std::fs::read_to_string(&path).unwrap();
     let value: toml::Value = toml::from_str(&registry).unwrap();
-    assert_eq!(value["version"].as_integer(), Some(4));
+    assert_eq!(
+        value["version"].as_integer(),
+        Some(PROVIDER_REGISTRY_VERSION)
+    );
     assert_eq!(value["providers"][0]["id"].as_str(), Some("codex-main"));
     assert_eq!(value["providers"][0]["kind"].as_str(), Some("codex"));
     assert_eq!(
@@ -1166,6 +1178,8 @@ fn add_creates_private_registry_state_even_with_a_wide_umask() {
             .args(["-c", &script, "sh"])
             .arg(crate::common::af_binary())
             .arg(&auth)
+            .envs(crate::common::private_home_env())
+            .env("AF_TEST_WAKE_ACCOUNT_HOME", root.path())
             .env("HOME", root.path())
             .env("XDG_CONFIG_HOME", root.path().join("config"))
             .env("AF_SELF_OFFLINE", "1")
@@ -1183,6 +1197,8 @@ fn add_creates_private_registry_state_even_with_a_wide_umask() {
             .args(["-c", &second_script, "sh"])
             .arg(crate::common::af_binary())
             .arg(&second_auth)
+            .envs(crate::common::private_home_env())
+            .env("AF_TEST_WAKE_ACCOUNT_HOME", root.path())
             .env("HOME", root.path())
             .env("XDG_CONFIG_HOME", root.path().join("config"))
             .env("AF_SELF_OFFLINE", "1")
@@ -1254,8 +1270,11 @@ fn add_rejects_registry_state_writable_by_other_users() {
         let registry = directory.join("providers.toml");
         crate::common::provider_fixture_fs::create_dir(&auth).unwrap();
         crate::common::provider_fixture_fs::create_dir_all(&directory).unwrap();
-        crate::common::provider_fixture_fs::write(&registry, "version = 4\nproviders = []\n")
-            .unwrap();
+        crate::common::provider_fixture_fs::write(
+            &registry,
+            format!("version = {PROVIDER_REGISTRY_VERSION}\nproviders = []\n"),
+        )
+        .unwrap();
         let target = if unsafe_target == "directory" {
             &directory
         } else {
@@ -1440,11 +1459,11 @@ fn add_normalizes_valid_inline_and_empty_provider_arrays() {
         crate::common::provider_fixture_fs::create_dir(&second).unwrap();
         let registry = if existing {
             format!(
-                "version = 4\nproviders = [{{ id = \"codex-first\", kind = \"codex\", auth_dir = {:?} }}]\n",
+                "version = {PROVIDER_REGISTRY_VERSION}\nproviders = [{{ id = \"codex-first\", kind = \"codex\", auth_dir = {:?} }}]\n",
                 first.canonicalize().unwrap().to_str().unwrap()
             )
         } else {
-            "version = 4\nproviders = []\n".to_string()
+            format!("version = {PROVIDER_REGISTRY_VERSION}\nproviders = []\n")
         };
         crate::common::provider_fixture_fs::write(config.join("providers.toml"), registry).unwrap();
         let output = af(
@@ -1483,7 +1502,7 @@ fn add_refuses_to_exceed_the_registry_entry_limit() {
     let root = crate::common::provider_fixture_fs::tempdir().unwrap();
     let config = root.path().join("config/af");
     crate::common::provider_fixture_fs::create_dir_all(&config).unwrap();
-    let mut registry = "version = 4\n".to_string();
+    let mut registry = format!("version = {PROVIDER_REGISTRY_VERSION}\n");
     for index in 0..LIMIT {
         let auth = root.path().join(format!("auth-{index}"));
         crate::common::provider_fixture_fs::create_dir(&auth).unwrap();
@@ -1519,7 +1538,7 @@ fn add_refuses_to_exceed_the_registry_entry_limit() {
 fn commented_registry(root: &Path, ids: &[&str]) -> (std::path::PathBuf, String) {
     let config = root.join("config/af");
     crate::common::provider_fixture_fs::create_dir_all(&config).unwrap();
-    let mut registry = "# machine-local\nversion = 4\n".to_string();
+    let mut registry = format!("# machine-local\nversion = {PROVIDER_REGISTRY_VERSION}\n");
     for id in ids {
         let auth = root.join(format!("{id}-auth"));
         crate::common::provider_fixture_fs::create_dir(&auth).unwrap();
@@ -1536,7 +1555,11 @@ fn commented_registry(root: &Path, ids: &[&str]) -> (std::path::PathBuf, String)
 fn registered_ids(path: &Path) -> Vec<String> {
     let registry = std::fs::read_to_string(path).unwrap();
     let value: toml::Value = toml::from_str(&registry).unwrap();
-    assert_eq!(value["version"].as_integer(), Some(4), "{registry}");
+    assert_eq!(
+        value["version"].as_integer(),
+        Some(PROVIDER_REGISTRY_VERSION),
+        "{registry}"
+    );
     let providers = value.get("providers").and_then(toml::Value::as_array);
     let ids = providers.into_iter().flatten();
     ids.map(|provider| provider["id"].as_str().unwrap().to_owned())

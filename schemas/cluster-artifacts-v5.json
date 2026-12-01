@@ -1,0 +1,267 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:cluster-artifacts:5",
+  "title": "Cluster artifact commands and records",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "command", "context", "outcome"],
+  "properties": {
+    "schema": {"const": "af/cluster-artifacts@5"},
+    "context": {"type": "string"},
+    "command": {"enum": ["plan", "attach", "status", "publish", "fetch", "repair", "release", "collect", "admit-work", "admit-gate", "bind-assignment"]},
+    "outcome": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ok", "error", "action"],
+          "properties": {
+            "ok": {"const": false},
+            "error": {"$ref": "#/$defs/error"},
+            "action": {"type": "string", "minLength": 1}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ok", "value"],
+          "properties": {
+            "ok": {"const": true},
+            "value": {
+              "oneOf": [
+                {"$ref": "#/$defs/plan"},
+                {"$ref": "#/$defs/attach"},
+                {"$ref": "#/$defs/status"},
+                {"$ref": "#/$defs/readback"},
+                {"$ref": "#/$defs/admission"},
+                {"$ref": "#/$defs/assignmentReceipt"},
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["object"],
+                  "properties": {"object": {"$ref": "#/$defs/object"}}
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"command": {"const": "bind-assignment"}}},
+      "then": {"properties": {"outcome": {"properties": {"value": {"$ref": "#/$defs/assignmentReceipt"}}}}},
+      "else": {"properties": {"outcome": {"properties": {"value": {"not": {"$ref": "#/$defs/assignmentReceipt"}}}}}}
+    },
+    {
+      "if": {"properties": {"command": {"enum": ["admit-work", "admit-gate"]}}},
+      "then": {"properties": {"outcome": {"properties": {"value": {"$ref": "#/$defs/admission"}}}}},
+      "else": {"properties": {"outcome": {"properties": {"value": {"not": {"$ref": "#/$defs/admission"}}}}}}
+    },
+    {
+      "if": {"properties": {"command": {"enum": ["admit-work"]}}},
+      "then": {"properties": {"outcome": {"properties": {"value": {"properties": {
+        "input": {"properties": {"kind": {"const": "work"}}}
+      }}}}}}
+    },
+    {
+      "if": {"properties": {"command": {"enum": ["admit-gate"]}}},
+      "then": {"properties": {"outcome": {"properties": {"value": {"properties": {
+        "input": {"properties": {"kind": {"const": "gate"}}}
+      }}}}}}
+    }
+  ],
+  "$defs": {
+    "label": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+    "id": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+    "digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "publicKey": {"type": "string", "pattern": "^ssh-ed25519 [A-Za-z0-9+/]{68}$"},
+    "signature": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[A-Za-z0-9+/]+={0,2}$"},
+    "error": {
+      "enum": ["invalid_input", "invalid_plan", "unavailable", "unauthorized", "ambiguous",
+        "identity_mismatch", "unsupported_build", "invalid_response", "not_attached",
+        "conflict", "retry_mismatch", "bounds_exceeded", "missing_replica_quorum",
+        "unreadable_bytes", "capacity_exhausted", "budget_exhausted", "stale_epoch",
+        "already_assigned", "missing_dispatch", "already_acknowledged", "execution_failed"]
+    },
+    "object": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cluster", "generation", "namespace", "version", "content_id", "length"],
+      "properties": {
+        "cluster": {"$ref": "#/$defs/id"},
+        "generation": {"$ref": "#/$defs/label"},
+        "namespace": {"$ref": "#/$defs/label"},
+        "version": {"$ref": "#/$defs/label"},
+        "content_id": {"$ref": "#/$defs/digest"},
+        "length": {"type": "integer", "minimum": 0, "maximum": 67108864}
+      }
+    },
+    "taskTarget": {
+      "type": "object", "additionalProperties": false,
+      "required": ["owner", "plan", "node", "acknowledge"],
+      "properties": {
+        "owner": {"$ref": "#/$defs/digest"},
+        "plan": {"$ref": "#/$defs/digest"},
+        "node": {"type": "string", "maxLength": 1024,
+                 "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}(\\.[A-Za-z0-9][A-Za-z0-9_-]{0,127})*$"},
+        "acknowledge": {"$ref": "#/$defs/label"}
+      }
+    },
+    "artifactInput": {
+      "type": "object", "additionalProperties": false, "required": ["kind", "object", "target"],
+      "properties": {
+        "kind": {"enum": ["work", "gate"]},
+        "object": {"$ref": "#/$defs/object"},
+        "target": {"$ref": "#/$defs/taskTarget"}
+      }
+    },
+    "assignmentReceipt": {
+      "type": "object", "additionalProperties": false,
+      "required": ["bound_assignment", "creation_revision"],
+      "properties": {
+        "bound_assignment": {"$ref": "#/$defs/label"},
+        "creation_revision": {"$ref": "#/$defs/id"}
+      }
+    },
+    "admission": {
+      "type": "object", "additionalProperties": false,
+      "required": ["input", "operation", "assignment", "creation_revision", "replayed"],
+      "properties": {
+        "input": {"$ref": "#/$defs/artifactInput"},
+        "operation": {"$ref": "#/$defs/label"},
+        "assignment": {"$ref": "#/$defs/label"},
+        "creation_revision": {"$ref": "#/$defs/id"},
+        "replayed": {"type": "boolean"}
+      }
+    },
+    "placement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["replica", "incarnation", "host", "domain", "provider_disk", "backing_uuid", "guest_device"],
+      "properties": {
+        "replica": {"$ref": "#/$defs/label"},
+        "incarnation": {"$ref": "#/$defs/label"},
+        "host": {"$ref": "#/$defs/label"},
+        "domain": {"$ref": "#/$defs/label"},
+        "provider_disk": {"type": "string", "maxLength": 128, "pattern": "^[A-Za-z0-9_-]{1,64}:[A-Za-z0-9_-]{1,64}$"},
+        "backing_uuid": {"$ref": "#/$defs/label"},
+        "guest_device": {"type": "string", "pattern": "^/dev/disk/by-path/[^/]+$"}
+      }
+    },
+    "endpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host", "port", "user", "host_key", "signing_key", "placement_proof", "placement"],
+      "properties": {
+        "host": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$"},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "user": {"$ref": "#/$defs/label"},
+        "host_key": {"$ref": "#/$defs/publicKey"},
+        "signing_key": {"$ref": "#/$defs/publicKey"},
+        "placement_proof": {"$ref": "#/$defs/signature"},
+        "placement": {"$ref": "#/$defs/placement"}
+      }
+    },
+    "topology": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "authority_key", "replicas"],
+      "properties": {
+        "schema": {"const": "af/cluster-artifact-topology@1"},
+        "authority_key": {"$ref": "#/$defs/publicKey"},
+        "replicas": {
+          "type": "object", "minProperties": 3, "maxProperties": 3,
+          "propertyNames": {"$ref": "#/$defs/label"}, "additionalProperties": {"$ref": "#/$defs/endpoint"}
+        }
+      }
+    },
+    "record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "object", "state"],
+      "properties": {
+        "schema": {"const": "af/cluster-artifact-version@1"},
+        "object": {"$ref": "#/$defs/object"},
+        "state": {
+          "oneOf": [
+            {
+              "type": "object", "additionalProperties": false, "required": ["kind"],
+              "properties": {"kind": {"enum": ["staging", "retired", "deleting", "deleted"]}}
+            },
+            {
+              "type": "object", "additionalProperties": false, "required": ["kind", "receipts"],
+              "properties": {
+                "kind": {"const": "committed"},
+                "receipts": {"type": "object", "minProperties": 2, "maxProperties": 3,
+                  "propertyNames": {"$ref": "#/$defs/label"},
+                  "additionalProperties": {"$ref": "#/$defs/signature"}}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "repairObservation": {"const": "af/cluster-artifact-repair@1"},
+    "index": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "versions"],
+      "properties": {
+        "schema": {"const": "af/cluster-artifact-index@1"},
+        "versions": {
+          "type": "object", "maxProperties": 128,
+          "propertyNames": {"$ref": "#/$defs/label"}, "additionalProperties": {"$ref": "#/$defs/record"}
+        }
+      }
+    },
+    "plan": {
+      "type": "object", "additionalProperties": false, "required": ["plan_id", "backend", "profile", "topology"],
+      "properties": {
+        "plan_id": {"$ref": "#/$defs/digest"},
+        "backend": {"const": "native-filesystem+etcd"},
+        "profile": {"type": "object"},
+        "topology": {"$ref": "#/$defs/topology"}
+      }
+    },
+    "attach": {
+      "type": "object", "additionalProperties": false, "required": ["backend", "topology"],
+      "properties": {
+        "backend": {"const": "native-filesystem+etcd"},
+        "topology": {"$ref": "#/$defs/topology"}
+      }
+    },
+    "readback": {
+      "type": "object", "additionalProperties": false, "required": ["record", "outstanding_repairs"],
+      "properties": {
+        "record": {"$ref": "#/$defs/record"},
+        "outstanding_repairs": {"type": "array", "maxItems": 3, "uniqueItems": true, "items": {"$ref": "#/$defs/label"}},
+        "replayed": {"const": true}
+      }
+    },
+    "status": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["backend", "metadata", "placement", "versions", "failure_tolerance"],
+      "properties": {
+        "backend": {"const": "native-filesystem+etcd"},
+        "metadata": {"type": "object"},
+        "placement": {
+          "type": "object", "minProperties": 3, "maxProperties": 3,
+          "propertyNames": {"$ref": "#/$defs/label"},
+          "additionalProperties": {
+            "type": "object", "additionalProperties": false, "required": ["verified", "endpoint"],
+            "properties": {
+              "verified": {"type": "boolean"},
+              "endpoint": {"$ref": "#/$defs/endpoint"},
+              "error": {"$ref": "#/$defs/error"}
+            }
+          }
+        },
+        "versions": {"type": "array", "maxItems": 128, "items": {"$ref": "#/$defs/readback"}},
+        "failure_tolerance": {"const": "unqualified"}
+      }
+    }
+  }
+}

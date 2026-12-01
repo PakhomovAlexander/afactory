@@ -38,11 +38,9 @@ pub(super) const APP_SERVER_PROTOCOL: &str =
 
 /// What af's invocation of this Provider kind requires of its installed CLI.
 pub(super) fn invocation(kind: ProviderKind) -> &'static CliInvocation {
-    match kind {
-        ProviderKind::Pi => unreachable!("Pi compatibility uses the SDK host"),
-        ProviderKind::Claude => &af_runner_claude::CLAUDE_INVOCATION,
-        ProviderKind::Codex => &af_runner_codex::CODEX_INVOCATION,
-    }
+    kind.cli()
+        .expect("CLI compatibility requires a CLI")
+        .invocation
 }
 
 /// A Provider whose installed CLI does not accept af's invocation.
@@ -60,7 +58,7 @@ pub(crate) struct DeniedProbe {
 }
 
 impl DeniedProbe {
-    fn new(spec: &ProviderSpec, operation: String) -> Self {
+    pub(super) fn new(spec: &ProviderSpec, operation: String) -> Self {
         Self {
             provider: spec.id.clone(),
             operation,
@@ -129,7 +127,7 @@ impl AgentEnvironment {
 /// Whether a CLI's own error text reports a host permission denial. An errno value matches only
 /// on a word boundary: `os error 1` (EPERM) never matches `os error 11` (EAGAIN) or `os error 111`
 /// (ECONNREFUSED).
-fn permission_denied(error: &str) -> bool {
+pub(super) fn permission_denied(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     [
         "operation not permitted",
@@ -239,19 +237,19 @@ pub(super) fn check_invocation(
     attempt_deadline: Option<Instant>,
 ) -> Result<(), CliRefusal> {
     availability::check(spec).map_err(CliRefusal::Unchecked)?;
-    if spec.kind == ProviderKind::Pi {
+    let Some(cli) = spec.kind.cli() else {
         let wall = attempt_deadline.map_or(PROBE_TIMEOUT, |d| {
             d.saturating_duration_since(Instant::now())
         });
         return super::pi::probe(spec, cancelled, wall)
             .map(|_| ())
             .map_err(CliRefusal::Unchecked);
-    }
-    let invocation = invocation(spec.kind);
-    let timeout = probe_timeout(match spec.kind {
-        ProviderKind::Pi => PROBE_TIMEOUT,
-        ProviderKind::Claude => CLAUDE_STRUCTURAL_TIMEOUT,
-        ProviderKind::Codex => PROBE_TIMEOUT,
+    };
+    let invocation = cli.invocation;
+    let timeout = probe_timeout(match spec.kind.protocol() {
+        NativeProtocol::Pi => PROBE_TIMEOUT,
+        NativeProtocol::Claude => CLAUDE_STRUCTURAL_TIMEOUT,
+        NativeProtocol::Codex | NativeProtocol::Antigravity | NativeProtocol::Kimi => PROBE_TIMEOUT,
     });
     let path = program.display().to_string();
     let run = run_bounded(
@@ -302,11 +300,18 @@ pub(super) fn check_invocation(
             page.push_str(&String::from_utf8_lossy(&stderr));
             let missing = invocation.missing_flags(&page);
             if missing.is_empty() {
-                return match spec.kind {
-                    ProviderKind::Pi | ProviderKind::Claude => Ok(()),
-                    ProviderKind::Codex => {
+                return match spec.kind.protocol() {
+                    NativeProtocol::Pi | NativeProtocol::Claude | NativeProtocol::Kimi => Ok(()),
+                    NativeProtocol::Codex => {
                         check_app_server(program, spec, probe_path, cancelled, attempt_deadline)
                     }
+                    NativeProtocol::Antigravity => super::antigravity::check_acp_server(
+                        program,
+                        spec,
+                        probe_path,
+                        cancelled,
+                        attempt_deadline,
+                    ),
                 };
             }
             (missing, None)
@@ -438,13 +443,17 @@ pub(super) fn protocol_incompatibility(
         VersionCheck::Reported(version) => version,
         VersionCheck::Undetermined => None,
     };
+    let protocol = match spec.kind.protocol() {
+        NativeProtocol::Antigravity => super::antigravity::ACP_PROTOCOL,
+        _ => APP_SERVER_PROTOCOL,
+    };
     CliRefusal::Incompatible(CliIncompatibility {
         provider: spec.id.clone(),
         kind: spec.kind,
         program: program.display().to_string(),
         lacks: Box::new(Lacks {
             version,
-            missing: vec![APP_SERVER_PROTOCOL.to_string()],
+            missing: vec![protocol.to_string()],
             observed: Some(observed.to_string()),
             fix: format!("upgrade it with `{}`", invocation(spec.kind).upgrade),
         }),

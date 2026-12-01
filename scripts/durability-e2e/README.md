@@ -116,11 +116,65 @@ The neutral comparison schema and fixture contract are exercised with `python3 s
 
 For journal exhaustion, use `native_recovery.py … green --fault disk-full` on Linux with user and mount namespaces. The job uses an unprivileged 4 MiB tmpfs and requires both a real ENOSPC from the pressure writer and AF's own full-Store diagnostic. The private mount disappears with the job. Preserve the already exported JSON and logs outside it.
 
+## Lost infrastructure create acknowledgement
+
+Use the private scratch directory above, the pinned Rust toolchain, cargo-nextest and OpenSSH
+client and server on the local Linux fixture machine. The launcher runs focused fleet cases
+against the same source and calls the real AF CLI through authenticated local SSH.
+
+```sh
+python3 -B "$suite/native_infra_recovery.py" "$PWD"
+```
+
+The count-one case loses the create acknowledgement and recovers from another client.
+The batch case loses the acknowledgement after the second create. It checks competing consent,
+the settled and pending reservations and release of the first child while a second remains
+unconfirmed and a third was definitively refused. The VM608 case authenticates the original
+historical setup, allocation and release receipts with zero provider effects.
+
+The history checker compares broker VM ID, name and node with CLI identity. It checks that
+release affects only the owned child, that an independent observation proves shutdown and
+that retained disks remain charged. It runs four falsified histories and one with missing
+shutdown evidence. `infra-recovery-summary.json` records both histories and control results.
+`nextest.log` records the test run.
+
+## Mac infrastructure lifecycle protocol
+
+On Apple silicon macOS, set `AF_DURABILITY_SCRATCH` to an existing private scratch directory
+and run the real CLI against a disposable supervisor fixture.
+
+```sh
+python3 -B "$suite/native_infra_recovery.py" "$PWD" --mac-fixture
+```
+
+The report retains exact image and disk refusals, lost create and release acknowledgements,
+single-slot capacity, separate worker enrollment, a host-constrained native Task run, stale and
+released session refusals, retained disk charges, and slot reuse after release. The fixture reports
+native qualification as not run.
+
+### Physical Mac qualification
+
+Native qualification needs the owner-authorized allocation host, signed helper, pinned IPSW,
+bounded backing image, and pinned guest runtime described in the
+[Mac lifecycle instructions](../../docs/infra-lifecycle.md#bounded-macos-host-allocations).
+Retain the exact source and binary pins, refusal receipts, the independent in-guest and
+host resource observations, and the create and release operation receipts. Record host
+unavailability or sleep only with an independent witness. Recheck Task eligibility from a cold
+client using the native Task file, pinned context and physical host selector. Run the planned
+Task from the enrolled guest with the pinned AF executable, and retain its execution evidence
+separately. A missing prerequisite or unwitnessed fault is inconclusive and belongs in a separate
+evidence record.
+
 ## Bounded load on existing AF workers
 
 Use Python 3.11 or later on the controller and workers. Choose at least two distinct allocated,
 running AF-profile VMs and an exclusive operator window. Stage the same suite on the controller
-and each VM. On each VM, use a pinned executable, a fixture checkout and an existing private
+and each VM. Alongside `durability-e2e/`, stage `performance/perflab/` with `__init__.py`,
+`af_wire.py` and `af_wire_versions.tsv` from the same checkout. These files are part of the
+suite fingerprint and supply the Provider registry version for the native budget case.
+The suite directory may have a different name on each machine. The fingerprint uses its
+logical file paths and the adjacent `performance/perflab/` paths.
+On each VM, use a pinned executable, a fixture checkout and an existing private
 scratch directory owned by the broker job user (mode `0700`). Use canonical absolute paths.
 Keep scratch separate from the checkout, suite, binary and any live Store. The driver creates a
 new run directory and each concurrent case uses isolated repos, Stores, home and fixture services.
@@ -353,3 +407,218 @@ response after the plan proposal commits. A final resume must bind the original 
 settle the original intent within its original deadline, and record exactly one Task
 execution with zero model spend. The evidence directory contains the native history,
 Scenario observations, pressure witness and earlier accepted Task receipt.
+
+## Cluster metadata qualification
+
+The metadata driver executes the built AF binary through `cluster init`, `status` and
+`metadata`. It records AF replies with native voter IDs, Raft terms, revisions, exact request
+identity and durable dispatch readback. The separate checker evaluates that file and can reject a
+history even when all commands exit normally.
+
+Run the offline wire fixture with the built binary. This fixture uses a process-local simulated
+etcd gateway and checks AF's command and transaction behavior without network or provider effects.
+It covers a last-slot race and budget refusal, stale epoch, lost replies both before and after
+commit, loss of two voters, leader change, and compaction plus suffix recovery. It also refuses
+mutated histories and starts a standalone local Task command with the cluster profile absent.
+
+```sh
+AF_CLUSTER_TEST_BINARY="$PWD/target/debug/af" python3 -IB "$suite/test_cluster_metadata.py"
+```
+
+For lab qualification, use a separate preauthorized disposable namespace per case in the
+[pinned three-voter profile](../../docs/cluster-metadata.md). Provide explicit endpoint and TLS
+references through the profile under the supplied XDG config root. Keep the stdout history and
+the independent service witness files in private scratch. Supply the exact candidate binary.
+Start with `--case race`; the other cases require an explicit supervisor hook.
+
+```sh
+python3 -B "$suite/cluster_metadata.py" "$af_bin" lab "$lab_config" "$trial_directory" --case race
+python3 -B "$suite/cluster_metadata_judge.py" "$trial_directory/history.json"
+```
+
+The driver passes one step name as an argument to the supervisor hook and a JSON packet on stdin,
+and expects a JSON object on stdout. The hook belongs to the allocated disposable lab resources
+and should preserve its native evidence for independent inspection. The driver never invokes a
+provider lifecycle tool. For a missing hook or a failed/unsupported step the trial exits nonzero.
+
+| Case | Required live controls |
+|---|---|
+| `leader` | `isolate_leader` partitions the named voter's peer links while leaving its client endpoint reachable. `restore` heals the partition. Wait for the other two voters to elect a new leader before returning from isolation. |
+| `outage` | `stop_two` stops both voters except the named survivor. The `sample` step independently checks service state on each guest and returns `observed_ns` on the driver clock and a `voters` map with `host`, `boot_id`, `running` and `activation` for each voter. `restore` starts the voters and waits for quorum. The sample must bracket the AF requests on the same boot and service activations. |
+| `reply-loss` | `arm_reply_loss` targets the named operation's compare-and-write on the selected voter through the authorized lab fault path. When `commit` is true, forward the proposal, retain the etcd commit revision and drop the client reply. Otherwise drop the proposal before forwarding. `disarm_reply_loss` restores the path and returns `operation`, `forwarded`, and, for a committed proposal, the native `revision`. Run separate trials for each branch and use `--expect-replay` for the committed branch. |
+| `watch` | `compact` compacts the isolated etcd deployment at the supplied revision and waits for the compacted prefix to be observable by the next AF client. |
+
+Retry the original request ID after quorum recovers. The checker requires one durable dispatch
+and one debit, read through fresh AF processes on each pinned endpoint. The outage test accepts
+either a new commit or a replay after quorum recovers. The two-voter stop can refuse the
+pre-transaction linearizable read before sending any proposal. The separate reply-loss
+cases require a witnessed mutation boundary and exercise each ambiguous write outcome. A direct
+etcd probe only establishes a fault witness. It does not qualify AF product behavior. Sealed
+restore and artifact recovery are unsupported in this metadata slice.
+
+The checker reports `incomplete` when an outage service-state sample or a required cold
+endpoint readback is missing and the available evidence passes every check. A service restart
+during the outage, a reused guest boot ID or an invalid readback produces `rejected`, even when
+other evidence is missing. Both verdicts exit nonzero.
+
+## Cluster artifact qualification
+
+Run the offline receipt judge tests:
+
+```sh
+python3 -IB "$suite/test_cluster_artifacts.py"
+```
+
+To include native Work and Gate execution, set `AF_CLUSTER_TEST_BINARY` to the built AF binary.
+The fleet integration test also runs
+`NativeAdmission.check_mac_claim_requires_dispatch_binding_and_authenticated_epoch`.
+It covers two separately planned Task claimants, the protected-prefix permissions simulated by
+the gateway fixture, epoch tampering with an invalid signature, and successful execution by the intended Task.
+The driver edits a writable copy of the pagination fixture, including when AF supplies it
+from a read-only check Snapshot.
+The native artifact fixture uses `AF_CHECK_SCRATCH`, then `TMPDIR`, then the checkout's ignored
+`.scratch/` directory. That volume must meet AF's production free-disk floor.
+
+For live cases, use a fresh separately authorized namespace on each run, three independent
+persistent mounts and the pinned candidate binary. Follow the
+[artifact attach instructions](../../docs/cluster-artifacts.md). The driver launches each AF
+command in a new session directory, checks the native receipts with the pinned public keys, and
+checks the cluster, generation, namespace, physical version, length and domain-separated content
+ID of each cold download. A zero exit from a catalog command is insufficient to satisfy the read
+checks.
+
+For `baseline`, `host_loss` and `missing_bytes`, the driver plans native implementation Tasks
+with captured Work and Gate input declarations, claims each dispatch and invokes `af task run`.
+The assigned commands write witnesses from their verified inputs. The driver independently
+hashes those bytes, reads the exact acknowledgement from the catalog, and checks the native
+Task result and Gate verdict. An unreadable version must leave the affected command unstarted.
+Use at least two slots and budget units for `baseline`, six for `host_loss` and four for
+`missing_bytes`. The profile holds the slots until the end of the trial. The component fixture
+also drops an acknowledgement reply after commit, kills a writer before launch and verifies
+exact Task retry and result replay. Real volume persistence, crash boundaries on the replicas, and physical failure
+tolerance require the live trial.
+
+```sh
+python3 -B "$suite/cluster_artifacts.py" --binary "$af_bin" --config "$lab_config" \
+  --context lab --case baseline --evidence "$trial_directory/artifacts.json"
+```
+
+Fault cases take an explicit `--hook` from the supervisor of the disposable resources. The
+hook receives a JSON request on stdin with `case`, `action` (`arm`, `checkpoint` or `restore`), `context`
+and version or replica selectors. It returns that exact `request`, `confirmed: true`
+and its independent witness. The driver retains native command results and hook responses.
+Preserve the independently observed host, guest and disk mappings and any operator proof of
+the boundary where each fault took effect.
+
+| Case | Required evidence from the supervisor |
+|---|---|
+| `before_sync`, `after_sync_before_ack` | Interrupt enough replica calls to suppress quorum at the respective native CAS boundary. Record the version and whether the directory sync finished before the interruption. |
+| `after_ack_before_commit`, `after_commit_before_reply` | Suppress the catalog proposal or the response respectively. Record the two acknowledged versions and, for a lost successful reply, the actual commit revision. The retry after a lost successful reply must return a replay receipt. |
+| `publisher_partition`, `catalog_loss` | Isolate the publisher from the metadata quorum, or stop enough metadata voters to lose quorum. Preserve the resulting transport and quorum read evidence. |
+| `host_loss` | Remove the selected host's metadata voter and artifact endpoint through the fetch and both Work and Gate executions. Record physical host identity and the outage interval. |
+| `corruption`, `missing_bytes` | Corrupt the named replica, or hide every acknowledged replica's bytes while retaining the committed catalog entry. Record the affected versions and independent raw reads. The repair must return a receipt from the replica whose bytes were corrupted. During `missing_bytes` the driver requires a claim and a pending execution for each kind to refuse, with no local handoff, child launch, debit or dispatch change. |
+| `publish_gc_race` | Pause publication while its staging lease is live. Confirm that boundary at `checkpoint` so collection must refuse before publication resumes. |
+| `delayed_delete` | Prevent acknowledgement on at least one replica after the deleting mark. Restore it after publication of a new physical version of the same content. |
+| `cross_project` | Pass `--other-context` for a distinct foreign namespace. The driver checks attachment before attempting the foreign fetch. The foreign client lacks the original namespace's credentials and endpoint grants. |
+
+The offline native wire fixture uses signed synthetic placements and replaces the two transport
+programs. It checks cold Work and Gate execution, failover, missing and malformed bytes,
+failed commands, replay refusal at execution, read-pin expiry and catalog retirement during
+admission replay. Live disk persistence and
+physical host loss require the independently witnessed live cases. Provider failover and backup
+restore are outside this driver.
+
+### Required Mac placement for a direct Task
+
+The offline direct Task trial uses local processes and simulates the required host label.
+Use the separate live mode with an attached disposable cluster, a fresh namespace and a
+separately provisioned Mac running the candidate AF build. Pin its SSH host key and use a
+builder account with read and write grants for the cluster artifacts and no model credentials.
+Provision and advertise the compute session and provision the Mac epoch without advertising it.
+
+Confirm a direct Task using the pagination fixture with
+`--require-host root.nodes.check=macbook` and run its compute stage. In this copy of the
+fixture, make the pagination check print its machine witness before the existing assertion.
+Use the following Python statement in the check's `-c` argument:
+
+```python
+import os; print("cold-gate-host", os.uname().nodename, os.uname().sysname, os.uname().machine)
+```
+
+Start the live trial while Task show reports `placement_wait` for the published candidate on
+that Mac. Use absolute paths for binaries and config directories. The Mac config argument
+is the remote `XDG_CONFIG_HOME`.
+
+```sh
+python3 -IB "$suite/test_cluster_artifacts.py" --live-mac \
+  --binary "$af_bin" --config "$lab_config" --context lab --scratch "$scratch" \
+  --evidence "$trial_directory/direct-mac.json" --task "$task_id" \
+  --compute-worker compute --compute-epoch 1 --mac-worker builder --mac-epoch 1 \
+  --mac-label macbook --mac-hostname "$mac_hostname" --mac-arch arm64 \
+  --mac-binary "$mac_af_bin" --mac-config "$mac_config" \
+  --ssh-config "$ssh_config" --ssh-host "$mac_ssh_alias"
+```
+
+The trial independently reads the pinned SSH peer's hostname, OS and architecture, starts
+the dedicated builder session, and checks the accepted Gate result and the Gate process's
+machine witness in its replicated receipt. It answers the exact Decision and finishes the
+original Task on the compute worker. Keep the resulting JSON with the host provisioning
+evidence. The wire fixture and the live Mac trial produce separate results.
+
+## Native Report Collection
+
+Run the cold-process qualification against a debug AF binary. The debug observation barrier lets
+the harness kill a real process after it durably reserves analysis and before it groups Reports.
+
+```sh
+export AF_DURABILITY_SCRATCH=/path/to/private/scratch
+python3 -I scripts/durability-e2e/native_report_collection.py target/debug/af "$PWD"
+```
+
+The trial retains independent producer receipts, the central checkpoint at analysis interruption,
+the replayed receipt, and cold observations of manual and Ant Runs. It checks both backlog and
+collection delivery orders, acknowledgement loss, producer disconnection, catch-up, an excluded
+Project, and grant revocation. The three-voter etcd wire fixture takes two endpoints offline.
+The native metadata CLI verifies that the survivor refuses a linearizable read and write.
+A local Report is captured while the quorum is unavailable and reaches the collection after
+restoration. An independent SQLite reader checks the native Task journal before, during, and
+after the faults, along with the Task's execution and spending records. Recovery retains the
+frozen batch budget and cutoff. Deduplication, split and reanalysis preserve origin and evidence
+identities, and manual Run replay preserves the original cursor after a later Run advances it.
+
+The functional gate also runs `scripts/test-durability-report-collection-quorum.py`. It uses
+the same quorum fault, checks Task history and spend independently, and catches up via signed
+file exchange. With no explicit scratch directory, it uses the external gate target's
+`af-report-quorum-scratch` directory when writable, then the system temporary directory.
+For a standalone run, set `AF_DURABILITY_SCRATCH` outside the checkout on a volume that meets
+the native Task's free-disk floor. The e2e case exercises mounted collection, interrupted
+analysis, and Ant runs.
+
+### Cluster Scenario qualification
+
+The `NativeScenario` cases in `test_cluster_artifacts.py` use the existing metadata and
+artifact wire fixtures with cold AF processes. They drop Run admission and child confirmation
+replies after commit, remove the original controller's checkout and Store, and kill a
+replacement controller during the Gate Decision wait. The judge checks the original
+confirmation revision, immutable child identity, one reservation, native Decision and
+content-addressed Task result. A second case cancels the parent while its evaluator process is
+unsettled and checks the quorum receipt and refused completion. The offline case removes all
+cluster profile files and checks local Scenario execution and an untouched wire journal.
+
+```sh
+AF_CLUSTER_TEST_BINARY="$af_bin" AF_DURABILITY_SCRATCH="$scratch" \
+  python3 -IB "$suite/test_cluster_artifacts.py" NativeScenario
+```
+
+Set `AF_CLUSTER_SCENARIO_EVIDENCE` to an existing directory to retain `succeeded.json` and
+`cancelled.json`. The Rust integration test validates those records and their child bindings
+against the shipped cluster Scenario schemas. The cancellation case uses a private fixture
+copy and refreshes the evaluator pin with `af catalog digest` before planning the child Task.
+
+Live Scenario qualification requires a successful direct Task qualification receipt from the
+same attached cluster profile, including its namespace and generation, using the candidate
+binary. Check the retained direct confirmation, native passed Gate receipt and accepted
+completion before starting live Scenario work. An offline wire-fixture result cannot satisfy
+that prerequisite. Keep the live controller and Worker process evidence, the original
+confirmation and child binding, the Decision and acceptance receipts, and the acknowledged
+cancellation fence with the corresponding quorum revisions.

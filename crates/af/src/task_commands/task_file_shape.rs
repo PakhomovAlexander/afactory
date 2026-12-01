@@ -15,11 +15,12 @@ use serde_json::Value;
 const SAFE: u64 = af_contracts::json::SAFE_INTEGER_MAX as u64;
 
 /// Every field of `af.task-file/1`, in the order the schema declares them.
-const FIELDS: [&str; 19] = [
+const FIELDS: [&str; 20] = [
     "schema",
     "task_id",
     "kind",
     "goal",
+    "placement",
     "context",
     "continue",
     "base",
@@ -122,6 +123,7 @@ pub(super) fn diagnose(document: &Value) -> Option<String> {
             "requirements" => table(path, value),
             "continue" => typed::<super::continuation::ContinueRefV1>(path, value),
             "base" => typed::<super::context::BaseRefV1>(path, value),
+            "placement" => typed::<crate::cluster::placement::Requirement>(path, value),
             "context" => match value.as_array() {
                 None => Some(format!(
                     "context must be a list of repository paths, got {}",

@@ -7,10 +7,12 @@ mod agent_setup;
 mod backlog;
 mod caches;
 mod cli;
+mod cluster;
 mod command_catalog;
 mod config;
 mod doctor;
 mod error_document;
+mod fleet;
 mod human;
 mod interrupt;
 mod model_check;
@@ -20,6 +22,7 @@ mod power;
 mod project;
 mod project_policy;
 mod providers;
+mod report;
 mod review_task;
 mod sarif;
 mod scenario;
@@ -198,15 +201,16 @@ fn help_refusal(error: &str) -> i32 {
 }
 
 fn main() {
+    cli_main(std::env::args_os());
+}
+
+fn cli_main(args: impl Iterator<Item = std::ffi::OsString>) {
     use af_contracts::perf_trace::{self, Phase};
     use clap::{CommandFactory as _, Parser as _};
     // Inert outside a `perf-trace` diagnostic build (ADR-0174): startup composition, then the
     // dispatched command, exported when the command returns through here.
     let startup = perf_trace::span(Phase::CliStartup);
-    let argv: Vec<String> = match std::env::args_os()
-        .map(|argument| argument.into_string())
-        .collect()
-    {
+    let argv: Vec<String> = match args.map(|argument| argument.into_string()).collect() {
         Ok(argv) => argv,
         Err(argument) => {
             eprintln!(
@@ -215,6 +219,21 @@ fn main() {
             );
             std::process::exit(2);
         }
+    };
+    // Standalone test fixtures may be shared with an independently launched AF client.
+    // Admit that client before self-management or any command can use the private home.
+    let _test_home = match config::home() {
+        Ok(home) => match af_sandbox::stale::hold_test_home(&home) {
+            Ok(lease) => lease,
+            Err(error) => {
+                eprintln!(
+                    "af: cannot hold test home {}: {error}",
+                    terminal_text(&home.to_string_lossy())
+                );
+                std::process::exit(1);
+            }
+        },
+        Err(_) => None,
     };
     // The calibration loop of a laboratory slowdown trial runs inside this process, before
     // anything else (ADR-0181); a build without `perf-calibration` refuses its control.
@@ -252,7 +271,44 @@ fn main() {
         }
         return;
     }
-    self_management::maybe_dispatch(&argv);
+    let storage_producer = match &parsed {
+        Ok(cli::Af {
+            version: false,
+            command,
+            ..
+        }) if !matches!(
+            command,
+            Some(
+                cli::Command::Infra(_)
+                    | cli::Command::Cluster(_)
+                    | cli::Command::Help { .. }
+                    | cli::Command::Schema { .. }
+                    | cli::Command::Config { .. }
+                    | cli::Command::Doctor(_)
+                    | cli::Command::Completions { .. }
+                    | cli::Command::Storage {
+                        command: None | Some(cli::StorageCommand::Prune { apply: false, .. }),
+                        ..
+                    }
+            )
+        ) =>
+        {
+            match storage::hold_storage_producer() {
+                Ok(guard) => guard,
+                Err(error) => {
+                    let chain = telemetry::command_chain(&argv).join(" ");
+                    let prefix = format!("af {chain}");
+                    if argv.iter().skip(1).any(|word| word == "--json") {
+                        println!("{}", error_document::document(&prefix, &error, 1, None));
+                    }
+                    eprintln!("{}", error_text(&prefix, &error, None));
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => None,
+    };
+    self_management::maybe_dispatch(&argv, storage_producer.is_some());
     // `parse_from`, with the trace exported before help, usage and errors exit.
     let parsed = match parsed {
         Ok(parsed) => parsed,
@@ -375,6 +431,8 @@ fn main() {
     drop(startup);
     let dispatched = perf_trace::span(Phase::CliCommand);
     let (prefix, outcome): (&str, Result<i32, String>) = match command {
+        cli::Command::Infra(args) => ("af infra", fleet::infra(args)),
+        cli::Command::Cluster(args) => ("af cluster", fleet::cluster(args)),
         cli::Command::Review(namespace) => ("af review", review_task::run(namespace.command)),
         cli::Command::Provider { command } => ("af provider", provider_command(command)),
         cli::Command::Onboard(args) => ("af onboard", onboard::run_cli(args).map(|()| 0)),
@@ -446,6 +504,9 @@ fn main() {
         cli::Command::Task { command } => ("af task", task_command(command)),
         cli::Command::Scenario { command } => ("af scenario", scenario::scenario(command)),
         cli::Command::Ant { command } => ("af ant", scenario::ant(command)),
+        cli::Command::Report { command } => {
+            ("af report", report::run(command, parsed.repo.as_deref()))
+        }
         cli::Command::Backlog { command } => {
             ("af backlog", backlog::run(command, parsed.repo.as_deref()))
         }
@@ -748,6 +809,7 @@ fn main() {
 fn task_command(command: cli::TaskCommand) -> Result<i32, String> {
     let command = project::resolve_task_workspace(command)?;
     match command {
+        cli::TaskCommand::Eligibility(args) => task_commands::eligibility(args),
         cli::TaskCommand::Wake { command, inspect } => {
             task_commands::wake::execute(command, &inspect)
         }
@@ -766,6 +828,7 @@ fn task_command(command: cli::TaskCommand) -> Result<i32, String> {
             json,
             workspace: _,
         } => task_commands::start(task_commands::StartOptions {
+            cluster_context: None,
             review_inputs: None,
             review_selectors: None,
             file,
@@ -784,6 +847,8 @@ fn task_command(command: cli::TaskCommand) -> Result<i32, String> {
             replace: false,
         }),
         cli::TaskCommand::Plan {
+            context,
+            require_host,
             file,
             bindings,
             source_bindings,
@@ -801,6 +866,10 @@ fn task_command(command: cli::TaskCommand) -> Result<i32, String> {
             // Model binding's verdict (ADR-0148).
             model_check::enable_plan_time();
             task_commands::start(task_commands::StartOptions {
+                cluster_context: context.map(|context| crate::cluster::placement::Selection {
+                    context,
+                    required_hosts: require_host,
+                }),
                 review_inputs: None,
                 review_selectors: None,
                 file,
@@ -904,6 +973,7 @@ fn task_command(command: cli::TaskCommand) -> Result<i32, String> {
         }),
         cli::TaskCommand::Run {
             task_id,
+            context,
             confirm_plan,
             execute,
             retry_gate,
@@ -918,6 +988,7 @@ fn task_command(command: cli::TaskCommand) -> Result<i32, String> {
             inspect.state.as_deref(),
             inspect.json,
             confirm_plan.as_deref(),
+            context.as_deref(),
             execute,
             retry_gate,
             quiet,
@@ -1074,6 +1145,7 @@ fn task_command(command: cli::TaskCommand) -> Result<i32, String> {
         ),
         cli::TaskCommand::Show {
             task_id,
+            context,
             checks,
             inspect,
         } => task_delivery::inspect_from_cli(
@@ -1082,7 +1154,7 @@ fn task_command(command: cli::TaskCommand) -> Result<i32, String> {
             inspect.state,
             inspect.json,
         )
-        .and_then(|options| task_delivery::show(options, checks))
+        .and_then(|options| task_delivery::show(options, checks, context.as_deref()))
         .map(|()| 0),
         cli::TaskCommand::Report {
             task_ids,
@@ -1113,6 +1185,7 @@ fn runs_task_work(command: &cli::Command) -> bool {
                     | cli::ReviewCommand::Decide { execute: true, .. }
             )
         }
+        cli::Command::Cluster(args) => args.executes_task(),
         cli::Command::Provider { command } => matches!(command, cli::ProviderCommand::Doctor(_)),
         // `af task run --detach` only starts the run that does the work, in the background.
         cli::Command::Task { command } => matches!(
@@ -1130,7 +1203,7 @@ fn runs_task_work(command: &cli::Command) -> bool {
         ),
         cli::Command::Ant { command } => matches!(
             command,
-            scenario::AntCommand::Tick { .. }
+            scenario::AntCommand::Tick { context: None, .. }
                 | scenario::AntCommand::Scheduler {
                     command: scenario::SchedulerCommand::Run { .. }
                 }
@@ -1163,6 +1236,7 @@ fn recorded_run(command: &cli::Command) -> Option<af_runtime::telemetry::RunKind
         cli::Command::Provider {
             command: cli::ProviderCommand::Doctor(_),
         } => Some(RunKind::Review),
+        cli::Command::Cluster(args) if args.executes_task() => Some(RunKind::Task),
         cli::Command::Task {
             command:
                 cli::TaskCommand::Start { execute: true, .. }
@@ -1261,6 +1335,13 @@ fn exit_interrupted(
             ),
             login_status(argv),
         )
+    } else if prefix == "af cluster" {
+        (
+            format!(
+                "interrupted by {signal}; reconcile the acknowledgement and executor state before issuing a new dispatch"
+            ),
+            None,
+        )
     } else {
         (
             format!(
@@ -1307,7 +1388,7 @@ fn login_status(argv: &[String]) -> Option<String> {
     let command = format!(
         "af provider auth status {} --kind {} --auth-dir {}",
         shell_words::quote(&id),
-        provider_kind(kind),
+        kind.name(),
         shell_words::quote(auth_dir)
     );
     error_document::pasteable(&command).then_some(command)
@@ -1335,7 +1416,7 @@ fn provider_command(command: cli::ProviderCommand) -> Result<i32, String> {
         } => providers::detect::run(providers::detect::DetectOptions {
             dirs,
             ids,
-            kind: kind.map(|kind| provider_kind(kind).to_string()),
+            kind,
             all,
             apply,
             json,
@@ -1361,24 +1442,15 @@ fn provider_command(command: cli::ProviderCommand) -> Result<i32, String> {
             auth_dir,
             login,
             json,
-        } => {
-            let kind = provider_kind(kind);
-            if kind == "pi" {
-                providers::setup_pi(
-                    &id,
-                    backend.as_deref(),
-                    auth_dir.as_deref(),
-                    sdk_entrypoint.as_deref(),
-                    login,
-                    json,
-                )
-            } else {
-                if backend.is_some() || sdk_entrypoint.is_some() {
-                    return Err("--backend and --sdk-entrypoint apply only to Pi".into());
-                }
-                providers::setup(&id, kind, auth_dir.as_deref(), login, json)
-            }
-        }
+        } => providers::setup(
+            &id,
+            kind,
+            auth_dir.as_deref(),
+            backend.as_deref(),
+            sdk_entrypoint.as_deref(),
+            login,
+            json,
+        ),
         cli::ProviderCommand::Models {
             ids,
             json,
@@ -1390,10 +1462,7 @@ fn provider_command(command: cli::ProviderCommand) -> Result<i32, String> {
             kind,
             auth_dir,
             unverified,
-        } => {
-            let kind = provider_kind(kind);
-            providers::add(&id, kind, auth_dir.as_deref(), unverified)
-        }
+        } => providers::add(&id, kind, auth_dir.as_deref(), unverified),
         cli::ProviderCommand::Remove { ids } => providers::remove(&ids),
         cli::ProviderCommand::Disable { id, duration } => {
             providers::availability::disable(&id, &duration)
@@ -1409,32 +1478,24 @@ fn provider_command(command: cli::ProviderCommand) -> Result<i32, String> {
                 timeout_secs,
             } => providers::auth_handoff::begin(
                 &id,
-                provider_kind(kind),
+                kind,
                 &auth_dir,
                 host_read_fd,
                 host_write_fd,
                 timeout_secs,
             ),
             cli::ProviderAuthCommand::Status { id, kind, auth_dir } => {
-                providers::auth_handoff::status(&id, provider_kind(kind), &auth_dir)
+                providers::auth_handoff::status(&id, kind, &auth_dir)
             }
             cli::ProviderAuthCommand::Cancel {
                 id,
                 kind,
                 auth_dir,
                 recovery_id,
-            } => providers::auth_handoff::cancel(&id, provider_kind(kind), &auth_dir, &recovery_id),
+            } => providers::auth_handoff::cancel(&id, kind, &auth_dir, &recovery_id),
         },
         cli::ProviderCommand::Recover => providers::recover().map(|()| 0),
         cli::ProviderCommand::Doctor(args) => task_commands::provider_doctor(args),
-    }
-}
-
-fn provider_kind(kind: cli::ProviderKindArg) -> &'static str {
-    match kind {
-        cli::ProviderKindArg::Pi => "pi",
-        cli::ProviderKindArg::Claude => "claude",
-        cli::ProviderKindArg::Codex => "codex",
     }
 }
 

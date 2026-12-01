@@ -300,7 +300,7 @@ observation start/end and notification route as typed scalar inputs. Every step 
 condition checks these values against the exact compiled scope; changing an input cannot reinterpret
 the captured observation or dispatch an effect under another scope.
 
-The CI health fixture uses the explicit `af/scenario@11` Task specialization
+The CI health fixture uses the explicit `af/scenario@12` Task specialization
 `{"kind":"ci_diagnosis","target":{...}}`, with one attempt, the same native Task plan authority,
 reservation, cancellation lease and exact accounting as an ordinary Task. Its `result` port is
 an observation carrying `af/scenario-ci-diagnosis@2`. Accepted settlements retain the accepted
@@ -337,7 +337,7 @@ identity of each original diagnostic. `af/scenario-ci-diagnosis@2` replaces vers
 incorrectly required Attempt IDs to be artifact digests. Version 1 fails closed. Definitions,
 journals, Task receipts and the adapter protocol keep their current versions and shapes.
 
-The composed definitions and bundles use version 11; pins, Runs and Scenario lists use version 12.
+The current definitions, bundles, pins, Runs and Scenario lists use version 12.
 Ant definitions use version 12, Ant pins/ticks 13, state/list 14 and inspection 9. The journal uses
 `af/scenario-store@18`. Their previous versions fail closed. Current main's machine policy remains
 version 8 and its adapter request/response protocol remains version 8/3; CI Health adds no transport

@@ -5,6 +5,8 @@
 //! nightly channel and its own key, and the next steps and PATH line an install ends with.
 //! Nothing here reaches the network.
 
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::process::Output;
 
@@ -12,7 +14,7 @@ use crate::common;
 use common::{FAKE_CURL, NIGHTLY_COMMIT, Sandbox, err, executable, out, tool_dir, write};
 
 /// The host name `install.sh` gives this machine, `None` where it builds no release.
-fn install_host() -> Option<&'static str> {
+pub(super) fn install_host() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => Some("aarch64-apple-darwin"),
         ("linux", "x86_64") => Some("x86_64-unknown-linux-musl"),
@@ -21,7 +23,7 @@ fn install_host() -> Option<&'static str> {
     }
 }
 
-fn install_script() -> PathBuf {
+pub(super) fn install_script() -> PathBuf {
     std::env::var_os("AF_WORKSPACE_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
@@ -62,16 +64,30 @@ while [ $# -gt 0 ]; do
 done
 "#;
 
-struct Installer {
-    sandbox: Sandbox,
-    tools: PathBuf,
+pub(super) struct Installer {
+    pub(super) sandbox: Sandbox,
+    pub(super) tools: PathBuf,
     with_minisign: std::ffi::OsString,
 }
 
 impl Installer {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let sandbox = Sandbox::new();
         std::fs::create_dir_all(sandbox.path("tmp")).unwrap();
+        // Exercise the system-account lookup without opening the developer's real registries.
+        write(
+            &sandbox.path("InstallAccount.pm"),
+            r#"package InstallAccount;
+BEGIN {
+    *CORE::GLOBAL::getpwuid = sub ($) {
+        my @entry = CORE::getpwuid($_[0]);
+        $entry[7] = $ENV{AF_INSTALLER_FIXTURE_ACCOUNT};
+        return wantarray ? @entry : $entry[0];
+    };
+}
+1;
+"#,
+        );
         let tools = tool_dir(&sandbox.path("fakes"), TOOLS);
         executable(&tools.join("curl"), FAKE_CURL);
         let minisign = sandbox.path("fakes/minisign");
@@ -99,6 +115,19 @@ impl Installer {
         args: &[&str],
         env: &[(&str, &str)],
     ) -> Output {
+        let mut command = self.command(script, path, args);
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        command.output().unwrap()
+    }
+
+    pub(super) fn command(
+        &self,
+        script: &std::path::Path,
+        path: &std::ffi::OsStr,
+        args: &[&str],
+    ) -> std::process::Command {
         let mut command = std::process::Command::new(self.tools.join("sh"));
         command
             .arg(script)
@@ -106,6 +135,9 @@ impl Installer {
             .env_clear()
             .env("PATH", path)
             .env("HOME", self.sandbox.path("home"))
+            .env("PERL5LIB", self.sandbox.path(""))
+            .env("PERL5OPT", "-MInstallAccount")
+            .env("AF_INSTALLER_FIXTURE_ACCOUNT", self.sandbox.path("home"))
             .env("TMPDIR", self.sandbox.path("tmp"))
             .env("XDG_DATA_HOME", self.sandbox.path("data"))
             .env("XDG_BIN_HOME", self.sandbox.path("bin"))
@@ -114,15 +146,161 @@ impl Installer {
             .env("FAKE_REPO", "owner/repo")
             .env("FAKE_CURL_LOG", self.sandbox.path("curl.log"))
             .env("FAKE_MINISIGN_LOG", self.sandbox.path("minisign.log"));
-        for (name, value) in env {
-            command.env(name, value);
-        }
-        command.output().unwrap()
+        command
     }
 
     fn installed(&self, version: &str) -> PathBuf {
         self.sandbox.path(&format!("data/af/versions/{version}/af"))
     }
+}
+
+const PRODUCER_REGISTRY: &str = "home/.af-fleet-cache-roots.v1";
+const VERSION_REGISTRY: &str = "home/.af-storage-version-roots.v1";
+
+#[test]
+fn install_sh_repairs_private_registries_in_place_and_can_run_again() {
+    let Some(host) = install_host() else {
+        return;
+    };
+    let installer = Installer::new();
+    let sandbox = &installer.sandbox;
+    sandbox.publish_for("0.8.2", host);
+
+    let registries = [PRODUCER_REGISTRY, VERSION_REGISTRY].map(|name| {
+        let path = sandbox.path(name);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let before = fs::metadata(&path).unwrap();
+        (path, before)
+    });
+
+    let env = &[("AF_INSTALL_ALLOW_UNSIGNED", "1")];
+    for message in ["af 0.8.2 installed at", "af 0.8.2 is already installed at"] {
+        let result = installer.run(installer.tools.as_os_str(), env);
+        assert!(result.status.success(), "{}", err(&result));
+        assert!(out(&result).contains(message), "{}", out(&result));
+        for (path, before) in &registries {
+            let after = fs::metadata(path).unwrap();
+            assert_eq!(after.mode() & 0o7777, 0o700, "{}", path.display());
+            assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        }
+    }
+    let links: Vec<_> = fs::read_dir(sandbox.path(VERSION_REGISTRY))
+        .unwrap()
+        .map(|entry| fs::read_link(entry.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(links, [fs::canonicalize(sandbox.versions()).unwrap()]);
+    assert!(installer.installed("0.8.2").is_file());
+}
+
+#[test]
+fn install_sh_refuses_a_symlink_substituted_during_registry_repair() {
+    let Some(host) = install_host() else {
+        return;
+    };
+    let installer = Installer::new();
+    let sandbox = &installer.sandbox;
+    sandbox.publish_for("0.8.2", host);
+
+    let registry = sandbox.path(VERSION_REGISTRY);
+    fs::create_dir(&registry).unwrap();
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o000)).unwrap();
+    let target = sandbox.path("symlink-target");
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o750)).unwrap();
+    let target_mode = fs::metadata(&target).unwrap().mode();
+
+    // Return the original lstat result after replacing the fixture entry. This puts
+    // the substitution between inspection and repair without a production hook.
+    write(
+        &sandbox.path("SubstituteRegistry.pm"),
+        r#"package SubstituteRegistry;
+BEGIN {
+    *CORE::GLOBAL::lstat = sub (;$) {
+        my @entry = CORE::lstat($_[0]);
+        if (@entry && $_[0] eq '.af-storage-version-roots.v1') {
+            rename($_[0], "$_[0].inspected") or die "fixture rename: $!\n";
+            symlink('../symlink-target', $_[0]) or die "fixture symlink: $!\n";
+        }
+        return wantarray ? @entry : scalar @entry;
+    };
+}
+1;
+"#,
+    );
+    let result = installer.run(
+        installer.tools.as_os_str(),
+        &[
+            ("AF_INSTALL_ALLOW_UNSIGNED", "1"),
+            ("PERL5OPT", "-MInstallAccount -MSubstituteRegistry"),
+        ],
+    );
+    let inspected = sandbox.path(&format!("{VERSION_REGISTRY}.inspected"));
+    fs::set_permissions(inspected, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!result.status.success(), "{}", out(&result));
+    assert_eq!(
+        fs::read_link(registry).unwrap(),
+        PathBuf::from("../symlink-target")
+    );
+    assert_eq!(fs::metadata(&target).unwrap().mode(), target_mode);
+    assert!(!sandbox.versions().exists());
+    let stderr = err(&result);
+    assert!(
+        (stderr.contains("af: repairing ") || stderr.contains("af: opening "))
+            && stderr.contains("/.af-storage-version-roots.v1:"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn install_sh_refuses_untrusted_registries_before_repair() {
+    let Some(host) = install_host() else {
+        return;
+    };
+    let installer = Installer::new();
+    let sandbox = &installer.sandbox;
+    sandbox.publish_for("0.8.2", host);
+
+    let refused = |registry: &str| {
+        let result = installer.run(
+            installer.tools.as_os_str(),
+            &[("AF_INSTALL_ALLOW_UNSIGNED", "1")],
+        );
+        assert!(!result.status.success(), "{}", out(&result));
+        let path = fs::canonicalize(sandbox.path("")).unwrap().join(registry);
+        let diagnostic = format!("storage registry is not private: {}", path.display());
+        assert!(err(&result).contains(&diagnostic), "{}", err(&result));
+        assert!(!sandbox.versions().exists());
+    };
+
+    let version_roots = sandbox.path(VERSION_REGISTRY);
+    let target = sandbox.path("symlink-target");
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+    symlink(&target, &version_roots).unwrap();
+    refused(VERSION_REGISTRY);
+    assert_eq!(fs::read_link(&version_roots).unwrap(), target);
+    assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o000);
+    fs::remove_file(&version_roots).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+
+    write(&version_roots, "not a directory\n");
+    refused(VERSION_REGISTRY);
+    assert!(version_roots.is_file());
+    fs::remove_file(&version_roots).unwrap();
+
+    fs::create_dir(&version_roots).unwrap();
+    for mode in [0o770, 0o020] {
+        fs::set_permissions(&version_roots, fs::Permissions::from_mode(mode)).unwrap();
+        refused(VERSION_REGISTRY);
+        assert_eq!(fs::metadata(&version_roots).unwrap().mode() & 0o777, mode);
+    }
+
+    fs::set_permissions(&version_roots, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(sandbox.path("home"), fs::Permissions::from_mode(0o770)).unwrap();
+    refused(VERSION_REGISTRY);
+    assert_eq!(fs::metadata(&version_roots).unwrap().mode() & 0o777, 0o000);
+    fs::set_permissions(version_roots, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]

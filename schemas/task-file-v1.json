@@ -16,15 +16,19 @@
       "description": "Omitted, the file is read as af.task-file/1."
     },
     "task_id": {
-      "$ref": "urn:af:schema:task-contracts:4#/$defs/name"
+      "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
     },
     "kind": {
-      "$ref": "urn:af:schema:task-contracts:4#/$defs/package"
+      "$ref": "urn:af:schema:task-primitives:1#/$defs/package"
     },
     "goal": {
       "type": "string",
       "pattern": "\\S",
       "maxLength": 65536
+    },
+    "placement": {
+      "$ref": "#/$defs/placement",
+      "description": "Require an enrolled macOS compute worker on this physical host."
     },
     "context": {
       "description": "Files of the Task's source tree the Worker reads before the goal: each a repository path with an optional `#section` anchor, captured by its content digest in that tree into an af/TaskReadFirst@2 record, which names the tree, and listed at the end of the Worker's requirements, after the tree's `.af/rules.md`. A changed file is a changed plan.",
@@ -47,7 +51,7 @@
       ],
       "properties": {
         "task": {
-          "$ref": "urn:af:schema:task-contracts:4#/$defs/name"
+          "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
         },
         "round": {
           "type": "integer",
@@ -91,7 +95,7 @@
       "minProperties": 1,
       "maxProperties": 16,
       "propertyNames": {
-        "$ref": "urn:af:schema:task-contracts:4#/$defs/name"
+        "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
       },
       "additionalProperties": {
         "oneOf": [
@@ -104,10 +108,10 @@
             ],
             "properties": {
               "task": {
-                "$ref": "urn:af:schema:task-contracts:4#/$defs/name"
+                "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
               },
               "port": {
-                "$ref": "urn:af:schema:task-contracts:4#/$defs/name"
+                "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
               }
             }
           },
@@ -119,7 +123,7 @@
             ],
             "properties": {
               "artifact": {
-                "$ref": "urn:af:schema:task-contracts:4#/$defs/digest"
+                "$ref": "urn:af:schema:task-primitives:1#/$defs/digest"
               }
             }
           },
@@ -137,10 +141,10 @@
               ],
               "properties": {
                 "task": {
-                  "$ref": "urn:af:schema:task-contracts:4#/$defs/name"
+                  "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
                 },
                 "port": {
-                  "$ref": "urn:af:schema:task-contracts:4#/$defs/name"
+                  "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
                 }
               }
             }
@@ -200,7 +204,7 @@
               "const": "jira"
             },
             "binding": {
-              "$ref": "urn:af:schema:task-contracts:4#/$defs/name"
+              "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
             },
             "key": {
               "type": "string",
@@ -220,11 +224,11 @@
       ]
     },
     "pipeline": {
-      "$ref": "urn:af:schema:task-contracts:4#/$defs/choice"
+      "$ref": "urn:af:schema:task-revision-contracts:1#/$defs/choice"
     },
     "strategy": {
       "description": "Absent, the Task's kind fills it in, with `verification` and `facts.standard` unless the file names them: `implement` is `reviewed` with `verification` `review`, `verification` is `light` with `evaluation`, both with `facts.standard = true`, and `report` is `report`. A kind without a default needs `strategy`.",
-      "$ref": "urn:af:schema:task-contracts:4#/$defs/name"
+      "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
     },
     "verification": {
       "enum": [
@@ -236,10 +240,10 @@
     "facts": {
       "type": "object",
       "propertyNames": {
-        "$ref": "urn:af:schema:task-contracts:4#/$defs/name"
+        "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
       },
       "additionalProperties": {
-        "$ref": "urn:af:schema:task-contracts:4#/$defs/fact"
+        "$ref": "urn:af:schema:task-primitives:1#/$defs/fact"
       }
     },
     "limits": {
@@ -268,8 +272,20 @@
           "maximum": 18446744073709551615
         },
         "verification": {
-          "$ref": "urn:af:schema:task-contracts:4#/$defs/reserve"
+          "$ref": "urn:af:schema:task-revision-contracts:1#/$defs/reserve"
         }
+      }
+    }
+  },
+  "$defs": {
+    "placement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["context", "host", "os"],
+      "properties": {
+        "context": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},
+        "host": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},
+        "os": {"const": "macos"}
       }
     }
   }

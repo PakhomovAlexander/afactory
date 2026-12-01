@@ -4,7 +4,7 @@
 identified by `content-ids.json` using the existing canonical JSON content digest. The IDs inside
 these shape fixtures are synthetic references; they do not claim Store admission or execution.
 The unchanged baseline `execution-plan.json` payload is checked against the current
-`af/ExecutionPlan@4` schema; Pi's additional captured authority is exercised by the Pi schema
+`af/ExecutionPlan@6` schema; Pi's additional captured authority is exercised by the Pi schema
 parity cases. The corpus directory name is provenance, not an earlier-version reader.
 
 `negative.json` records forbidden cases as compact mutation recipes: the positive contract
@@ -27,7 +27,7 @@ All three Pipeline fixtures use `af.pipeline/6`. Their directory names retain co
 Project Brief port, and `v3/pipeline-definition.json` declares bounded `recovery_attempts`.
 Parity tests preserve the Brief authority and recovery bounds, combine the capabilities, and
 explicitly refuse every retired `/1` through `/5` identity. The current compiled graph is
-`af.compiled-task/6`; all installed kind profiles use `af.task-kind/3`.
+`af.compiled-task/7`; all installed kind profiles use `af.task-kind/3`.
 
 The existing synthetic review corpus remains unchanged. Later runtime packages must add their
 own durable admission, crash/replay, budget and compatibility evidence.

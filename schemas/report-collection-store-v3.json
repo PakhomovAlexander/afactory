@@ -1,0 +1,299 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:report-collection-store:3",
+  "title": "Report collection store",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "destination_id",
+    "imports",
+    "coverage",
+    "batches",
+    "runs"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/report-collection-store@3"
+    },
+    "destination_id": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "imports": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source",
+          "projection_digest",
+          "accepted_unix_ms",
+          "authorized_fields",
+          "fields",
+          "receipt"
+        ],
+        "properties": {
+          "source": {
+            "$ref": "urn:af:schema:report-collection-export:1#/$defs/source"
+          },
+          "projection_digest": {
+            "type": "string",
+            "pattern": "^sha256:[a-f0-9]{64}$"
+          },
+          "accepted_unix_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "authorized_fields": {
+            "$ref": "urn:af:schema:report-collection-grant:1#/properties/fields"
+          },
+          "fields": {
+            "anyOf": [
+              {
+                "$ref": "urn:af:schema:report-collection-export:1#/$defs/projection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "receipt": {
+            "$ref": "urn:af:schema:report-collection-receipt:1"
+          }
+        }
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "urn:af:schema:report-collection-store:3#/$defs/coverage"
+      },
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^sha256:[a-f0-9]{64}$"
+      }
+    },
+    "batches": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "frozen",
+          "revisions"
+        ],
+        "properties": {
+          "frozen": {
+            "$ref": "urn:af:schema:report-collection-store:3#/$defs/frozen"
+          },
+          "revisions": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "split",
+                "groups"
+              ],
+              "properties": {
+                "split": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "uniqueItems": true,
+                  "maxItems": 4096
+                },
+                "groups": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "array",
+                        "items": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "uniqueItems": true,
+                        "maxItems": 4096,
+                        "minItems": 1
+                      },
+                      "maxItems": 4096
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            },
+            "propertyNames": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            }
+          }
+        }
+      },
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{1,64}$"
+      }
+    },
+    "runs": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^sha256:[a-f0-9]{64}$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "windows",
+          "evidence"
+        ],
+        "properties": {
+          "windows": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            "maxProperties": 64,
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,64}$"
+              },
+              "uniqueItems": true,
+              "maxItems": 64
+            }
+          },
+          "evidence": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 65536
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cursor",
+        "last_contact_unix_ms",
+        "rejects",
+        "lag",
+        "pending",
+        "last_attempted",
+        "rejected_reports"
+      ],
+      "properties": {
+        "cursor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "last_contact_unix_ms": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rejects": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lag": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pending": {
+          "type": "boolean"
+        },
+        "last_attempted": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rejected_reports": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "frozen": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "batch_id",
+        "cutoff",
+        "grant_id",
+        "analysis_budget",
+        "members",
+        "policy"
+      ],
+      "properties": {
+        "batch_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "cutoff": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "grant_id": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "analysis_budget": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "uniqueItems": true,
+          "maxItems": 4096
+        },
+        "policy": {
+          "const": "af/report-match-exact-observed@1"
+        }
+      }
+    }
+  }
+}

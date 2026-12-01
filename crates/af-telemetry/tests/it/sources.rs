@@ -2,14 +2,73 @@
 //! module (`segment::reader`, `index`, `status`, `view`, `ledger`, `accounting`, `turns`,
 //! `content_view`, `budget`, `blob::reader`, `blob::collect`), no code that composes a prompt,
 //! a Warm Set, Worker Notes or an optimization source reads Telemetry in any form,
-//! `af-process` links nothing of Telemetry, and Telemetry links nothing in the workspace.
+//! `af-process` links nothing of Telemetry, and Telemetry's only workspace dependency is the
+//! dependency-neutral `af-provider-api` leaf.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn workspace_root() -> PathBuf {
     std::env::var_os("AF_WORKSPACE_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
+}
+
+fn workspace_cargo(root: &Path) -> Command {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
+    let mut command = Command::new(cargo);
+    command.current_dir(root);
+    command
+}
+
+/// Resolve all features and targets so Cargo exposes patched and renamed dependencies by
+/// package identity, even when their declarations have no path. The Cargo environment
+/// controls network access to locked dependencies, including those for other targets.
+fn workspace_metadata(cargo: &mut Command) -> serde_json::Value {
+    let output = cargo
+        .args([
+            "metadata",
+            "--format-version=1",
+            "--all-features",
+            "--locked",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn workspace_package<'a>(metadata: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    let members = metadata["workspace_members"].as_array().unwrap();
+    metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|package| package["name"] == name && members.contains(&package["id"]))
+        .unwrap_or_else(|| panic!("missing workspace package {name}"))
+}
+
+fn forbidden_workspace_dependencies(metadata: &serde_json::Value) -> Vec<(&str, &str)> {
+    let members = metadata["workspace_members"].as_array().unwrap();
+    let nodes = metadata["resolve"]["nodes"].as_array().unwrap();
+    let provider_api = &workspace_package(metadata, "af-provider-api")["id"];
+    let mut forbidden = Vec::new();
+    for name in ["af-telemetry", "af-provider-api"] {
+        let id = &workspace_package(metadata, name)["id"];
+        let node = nodes.iter().find(|node| node["id"] == *id).unwrap();
+        for dependency in node["dependencies"].as_array().unwrap() {
+            if members.contains(dependency)
+                && !(name == "af-telemetry" && dependency == provider_api)
+            {
+                forbidden.push((name, dependency.as_str().unwrap()));
+            }
+        }
+    }
+    forbidden
 }
 
 fn rust_files(root: &Path, out: &mut Vec<PathBuf>) {
@@ -94,7 +153,8 @@ fn names_reader(text: &str) -> Option<String> {
 
 #[test]
 fn only_af_links_the_reader_module_and_af_process_links_nothing() {
-    let crates = workspace_root().join("crates");
+    let root = workspace_root().canonicalize().unwrap();
+    let crates = root.join("crates");
     for entry in std::fs::read_dir(&crates).unwrap().filter_map(Result::ok) {
         let name = entry.file_name().to_string_lossy().to_string();
         if matches!(name.as_str(), "af" | "af-telemetry") {
@@ -126,14 +186,91 @@ fn only_af_links_the_reader_module_and_af_process_links_nothing() {
                 .contains("af_telemetry")
         );
     }
-    let telemetry = std::fs::read_to_string(crates.join("af-telemetry/Cargo.toml")).unwrap();
+    let metadata = workspace_metadata(&mut workspace_cargo(&root));
+    let forbidden = forbidden_workspace_dependencies(&metadata);
     assert!(
-        !telemetry.contains("path ="),
-        "the telemetry crate is a leaf"
+        forbidden.is_empty(),
+        "unexpected workspace dependencies (dependent, resolved package): {forbidden:?}"
     );
+    // Keep the manifest check for path dependencies outside the workspace as well.
+    let provider_api = crates.join("af-provider-api");
+    for name in ["af-telemetry", "af-provider-api"] {
+        let package = workspace_package(&metadata, name);
+        for dep in package["dependencies"].as_array().unwrap() {
+            if let Some(path) = dep["path"].as_str() {
+                assert!(
+                    name == "af-telemetry" && Path::new(path) == provider_api,
+                    "{name} has an unexpected path dependency: {dep}"
+                );
+            }
+        }
+    }
     assert_eq!(names_reader("use af_telemetry::redact::WITHHELD;"), None);
     assert!(names_reader("use af_telemetry::{redact, index::Index};").is_some());
     assert!(names_reader("af_telemetry::segment::reader::list").is_some());
+}
+
+#[test]
+fn provider_dependency_guard_detects_patched_workspace_packages() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        r#"[workspace]
+resolver = "3"
+members = ["af-telemetry", "af-provider-api", "af-dependency-guard-fixture"]
+
+[patch.crates-io]
+af-dependency-guard-fixture = { path = "af-dependency-guard-fixture" }
+"#,
+    )
+    .unwrap();
+    for (name, dependencies) in [
+        (
+            "af-telemetry",
+            r#"[dependencies]
+af-provider-api = { path = "../af-provider-api" }
+
+[target.'cfg(target_os = "linux")'.build-dependencies]
+renamed = { package = "af-dependency-guard-fixture", version = "1", optional = true }
+"#,
+        ),
+        (
+            "af-provider-api",
+            "[dev-dependencies]\naf-dependency-guard-fixture = \"1\"\n",
+        ),
+        ("af-dependency-guard-fixture", ""),
+    ] {
+        let package = root.join(name);
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::write(package.join("src/lib.rs"), "").unwrap();
+        std::fs::write(
+            package.join("Cargo.toml"),
+            format!("[package]\nname = {name:?}\nversion = \"1.0.0\"\n{dependencies}"),
+        )
+        .unwrap();
+    }
+    let lock = workspace_cargo(root)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(
+        lock.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lock.stderr)
+    );
+
+    let metadata = workspace_metadata(workspace_cargo(root).env("CARGO_NET_OFFLINE", "true"));
+    let patched_id = workspace_package(&metadata, "af-dependency-guard-fixture")["id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        forbidden_workspace_dependencies(&metadata),
+        [
+            ("af-telemetry", patched_id),
+            ("af-provider-api", patched_id)
+        ]
+    );
 }
 
 /// The code that composes what a Worker receives, in every crate, `af` included: the Worker

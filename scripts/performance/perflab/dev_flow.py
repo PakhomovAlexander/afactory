@@ -13,6 +13,7 @@ import re
 import statistics
 
 from . import admission
+from . import af_wire
 
 
 TASKS = ("smoke-0", "smoke-1", "smoke-2")
@@ -260,7 +261,7 @@ def validate(document, treatment=None, evidence=None):
         require(isinstance(round_.get("wall_ns"), int) and round_["wall_ns"] >= 0,
                 f"round {index}: invalid wall time")
         result = round_.get("result", {})
-        require(result.get("schema") == "af/task-inspection@22",
+        require(result.get("schema") == af_wire.current_const("task-inspection"),
                 f"round {index}: unsupported inspection schema")
         require(result.get("state", {}).get("phase") == "finished",
                 f"round {index}: Task is not finished")
@@ -313,7 +314,7 @@ def validate(document, treatment=None, evidence=None):
                   if entry.get("role") == "admission"]
     require(len(admissions) == 6 and mock.get("admission_count") == 6,
             "expected exactly six Provider admissions")
-    for model in ("gpt-6.1-sol", "gpt-6.1-terra"):
+    for model in ("gpt-6.2-sol", "gpt-6.1-terra"):
         selected = [entry for entry in admissions if entry.get("model") == model]
         require(len(selected) == 3, f"expected three {model} admissions")
         for entry in selected:

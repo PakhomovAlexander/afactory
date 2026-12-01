@@ -453,7 +453,7 @@ mod tests {
         StructuredTaskDomain {
             contract_id: format!("sha256:{}","a".repeat(64)),
             contract: serde_json::from_value(json!({"schema":"af.structured-contract/2","require_container":false,"inputs":{"note":{"artifact_type":"custom/Note@1","schema":{"type":"object"}}},"outputs":{"value":{"artifact_type":"custom/Value@1","schema":{"type":"object"}}}})).unwrap(),
-            graph: serde_json::from_value(json!({"schema":"af.compiled-task/6","nodes":{},"order":[],"inputs":{},"outputs":{},"coverage":{},"calls":{},"slots":{},"max_parallel":1,"allowances":{}})).unwrap(),
+            graph: serde_json::from_value(json!({"schema":af_contracts::schema_versions::COMPILED_TASK_SCHEMA_V7,"nodes":{},"order":[],"inputs":{},"outputs":{},"coverage":{},"calls":{},"slots":{},"max_parallel":1,"allowances":{}})).unwrap(),
         }
     }
     #[test]

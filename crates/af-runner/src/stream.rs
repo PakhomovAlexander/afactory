@@ -14,35 +14,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use af_process::{ObservedOutput, ObservedStream, OutputObserver};
+use af_provider_api::HarnessStreamParser;
 use af_telemetry::segment::writer::{StreamQueue, Writer};
 use af_telemetry::stream::{Harness, Release, Stream, Tap, TapOptions};
 
 /// What a harness's stdout is, for the tap: which harness writes it and the invocation's own
 /// tool set, the only tool names Telemetry records.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HarnessStream {
+#[derive(Debug, Clone)]
+pub(crate) struct HarnessStream {
     pub harness: Harness,
+    pub parser: &'static dyn HarnessStreamParser,
     pub tools: Vec<String>,
-}
-
-impl HarnessStream {
-    /// `claude -p --output-format stream-json --verbose` with `--tools` granting `tools`
-    /// (comma-separated, as the adapter passes them).
-    pub fn claude(tools: &str) -> Self {
-        Self {
-            harness: Harness::Claude,
-            tools: tools.split(',').map(str::to_string).collect(),
-        }
-    }
-
-    /// `codex exec --json`: its tool calls are the `command_execution` and `mcp_tool_call`
-    /// items.
-    pub fn codex() -> Self {
-        Self {
-            harness: Harness::Codex,
-            tools: vec!["command_execution".into(), "mcp_tool_call".into()],
-        }
-    }
 }
 
 /// Whether Telemetry records harness streams in this process now: a writer at `spans` or
@@ -55,24 +37,6 @@ pub fn records_streams() -> bool {
 /// Split `bytes` into its lines, each with its newline when it has one.
 pub fn lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     bytes.split_inclusive(|byte| *byte == b'\n')
-}
-
-/// The `type` of a line that is one JSON object naming a string `type` (a stream message);
-/// `None` for any other line.
-pub fn message_type(line: &[u8]) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Message<'a> {
-        #[serde(rename = "type", borrow)]
-        kind: Option<std::borrow::Cow<'a, str>>,
-    }
-    let trimmed = line.trim_ascii();
-    if !trimmed.starts_with(b"{") {
-        return None;
-    }
-    serde_json::from_slice::<Message<'_>>(trimmed)
-        .ok()
-        .and_then(|message| message.kind)
-        .map(std::borrow::Cow::into_owned)
 }
 
 /// The most chunks one drain takes before the consumer writes and looks again.
@@ -170,6 +134,7 @@ impl Observation {
             &writer,
             TapOptions {
                 harness: stream.harness,
+                parser: stream.parser,
                 parent,
                 provider,
                 bound_model,

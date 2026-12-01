@@ -25,6 +25,8 @@ use af_runner::models::{self as rules, Catalog, CatalogModel, Kind, Resolution};
 pub(crate) const CLAUDE_SOURCE: &str = "claude list_models";
 /// The source a Codex catalog is read from.
 pub(crate) const CODEX_SOURCE: &str = "codex app-server model/list";
+/// The source an Antigravity catalog is read from.
+pub(crate) const ANTIGRAVITY_SOURCE: &str = "agy acp session/new";
 
 /// What a listed catalog proves, printed under every one.
 pub(crate) const PROOF: &str = "af recognises these spellings for this Provider: they are what \
@@ -46,7 +48,7 @@ const MODELS_REQUEST: &str = "af-list-models";
 const VERSION_REQUEST: &str = "af-binary-version";
 
 /// The most models a catalog keeps; the rest are dropped and the catalog says so.
-const MAX_CATALOG_MODELS: usize = 64;
+pub(super) const MAX_CATALOG_MODELS: usize = 64;
 /// The largest `models_cache.json` af reads for its `fetched_at`.
 const MAX_MODELS_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 /// How long a closed catalog session may take to exit before af stops it.
@@ -116,17 +118,16 @@ pub(crate) struct ProviderCatalog {
 }
 
 fn rule_kind(kind: ProviderKind) -> Kind {
-    match kind {
-        ProviderKind::Pi => Kind::Pi,
-        ProviderKind::Claude => Kind::Claude,
-        ProviderKind::Codex => Kind::Codex,
-    }
+    kind.descriptor().authority
 }
 
 /// The catalog of one registered Provider, without the capability check: what plan time reads,
 /// once per Provider, and treats as unverified when the harness cannot answer.
-pub(crate) fn catalog_for(provider_id: &str) -> Option<CatalogReport> {
+pub(crate) fn catalog_for(provider_id: &str, kind: Kind) -> Option<CatalogReport> {
     let spec = configured_spec(provider_id).ok()?;
+    if spec.kind.name() != kind.name() {
+        return None;
+    }
     let cancelled = AtomicBool::new(false);
     match probe_spec(&spec, &cancelled, false) {
         CatalogOutcome::Listed(report) => Some(report),
@@ -179,10 +180,10 @@ fn probe_spec(spec: &ProviderSpec, cancelled: &AtomicBool, check_cli: bool) -> C
     if let Err(error) = availability::check(spec) {
         return CatalogOutcome::Unavailable(error);
     }
-    if spec.kind == ProviderKind::Pi {
+    if spec.kind.is_sdk() {
         return match super::pi::probe(spec, cancelled, PROBE_TIMEOUT) {
             Ok((_, ready)) => CatalogOutcome::Listed(CatalogReport {
-                source: "AF Pi SDK host catalog",
+                source: spec.kind.descriptor().catalog_source,
                 version: Some("1.4.0".into()),
                 fetched_at: None,
                 catalog: Catalog {
@@ -217,20 +218,63 @@ fn probe_spec(spec: &ProviderSpec, cancelled: &AtomicBool, check_cli: bool) -> C
             Err(refusal) => return CatalogOutcome::CliRefused(refusal.message()),
         }
     }
-    let listed = match spec.kind {
-        ProviderKind::Pi => unreachable!("Pi catalog uses the SDK host"),
-        ProviderKind::Claude => claude_catalog(&program, spec, &probe_path, cancelled),
-        ProviderKind::Codex => codex_catalog(&program, spec, &probe_path, cancelled),
+    let Some(probe) = spec.kind.cli_catalog_probe() else {
+        return CatalogOutcome::Unavailable("Provider has no CLI catalog probe".into());
     };
+    let listed = probe(&program, spec, &probe_path, cancelled);
     match listed {
-        Ok(report) => CatalogOutcome::Listed(report),
+        Ok(report) if report.source == spec.kind.descriptor().catalog_source => {
+            CatalogOutcome::Listed(report)
+        }
+        Ok(_) => CatalogOutcome::Unavailable(
+            "Catalog source disagrees with the compiled Provider descriptor".into(),
+        ),
         Err(reason) => CatalogOutcome::Unavailable(reason),
     }
 }
 
+/// The Antigravity catalog: `session/new` over `agy acp --stdio` after `initialize`.
+pub(super) fn antigravity_catalog(
+    program: &Path,
+    spec: &ProviderSpec,
+    probe_path: &std::ffi::OsStr,
+    cancelled: &AtomicBool,
+) -> Result<CatalogReport, String> {
+    let mut observed = AppServerProbe::default();
+    let session = super::antigravity::probe_acp_session(
+        program,
+        spec,
+        probe_path,
+        cancelled,
+        None,
+        None,
+        &mut observed,
+    )?;
+    if !session.authenticated {
+        return Err("antigravity ACP `session/new` requires authentication; log in first".into());
+    }
+    let result = session
+        .models_result
+        .ok_or("agy acp answered `session/new` without a result object")?;
+    let (catalog, skipped) = super::antigravity::parse_acp_models(&result)?;
+    let version = session.version.or_else(|| {
+        match version_check(program, spec, probe_path, cancelled, None) {
+            VersionCheck::Reported(Some(line)) => version_word(&line),
+            _ => None,
+        }
+    });
+    Ok(CatalogReport {
+        source: ANTIGRAVITY_SOURCE,
+        version,
+        fetched_at: None,
+        catalog,
+        skipped,
+    })
+}
+
 /// The Codex catalog: `model/list` on a bare app-server, the CLI's version, and the cache's
 /// `fetched_at`.
-fn codex_catalog(
+pub(super) fn codex_catalog(
     program: &Path,
     spec: &ProviderSpec,
     probe_path: &std::ffi::OsStr,
@@ -468,7 +512,10 @@ pub(crate) fn parse_claude_list_models(
             };
         }
     }
-    Ok((catalog.with_documented_aliases(Kind::Claude), skipped))
+    Ok((
+        catalog.with_documented_aliases(af_runner_claude::PROVIDER.authority),
+        skipped,
+    ))
 }
 
 /// Effort levels in grammar G, in the harness's order, each once.
@@ -484,7 +531,7 @@ fn levels<'a>(values: impl Iterator<Item = &'a serde_json::Value>) -> Vec<String
 
 /// The Claude catalog: `list_models` and `get_binary_version` on a stream-json session that is
 /// closed once both are answered, before any turn.
-fn claude_catalog(
+pub(super) fn claude_catalog(
     program: &Path,
     spec: &ProviderSpec,
     probe_path: &std::ffi::OsStr,
@@ -744,7 +791,7 @@ fn catalog_request<'a>(
     catalog: &ProviderCatalog,
     request: &'a ResolveRequest,
 ) -> std::borrow::Cow<'a, ResolveRequest> {
-    if catalog.kind == Kind::Pi
+    if catalog.kind.capabilities.transport_kind == af_runner::provider::TransportKind::Sdk
         && let Some(effort) = &request.effort
     {
         let full = format!("{}/{effort}", request.spelling);
@@ -773,7 +820,7 @@ pub fn print_models(
 ) -> Result<i32, String> {
     let (specs, _, warning) = load_specs();
     let specs = selected_specs(specs, ids)?;
-    let has_pi = specs.iter().any(|spec| spec.kind == ProviderKind::Pi);
+    let has_pi = specs.iter().any(|spec| spec.kind.is_sdk());
     if page >= 64 || (page > 0 && !has_pi) {
         return Err("--page requires a Pi catalog and a page between 0 and 63".into());
     }
@@ -973,7 +1020,9 @@ pub(crate) fn table(
             CatalogOutcome::Listed(report) => {
                 lines.push(format!("{name}  {}", report.header()));
                 lines.push(rows_header());
-                let offset = if catalog.kind == Kind::Pi {
+                let offset = if catalog.kind.capabilities.transport_kind
+                    == af_runner::provider::TransportKind::Sdk
+                {
                     page * MAX_CATALOG_MODELS
                 } else {
                     0
@@ -987,7 +1036,9 @@ pub(crate) fn table(
                         .take(MAX_CATALOG_MODELS)
                         .map(model_row),
                 );
-                if catalog.kind == Kind::Pi {
+                if catalog.kind.capabilities.transport_kind
+                    == af_runner::provider::TransportKind::Sdk
+                {
                     let total = report.catalog.models.len();
                     lines.push(format!("  catalog page {page}; {total} models total"));
                     if offset + MAX_CATALOG_MODELS < total {
@@ -1246,7 +1297,7 @@ fn resolution_lines(catalog: &ProviderCatalog, request: &ResolveRequest) -> Vec<
     lines
 }
 
-/// The versioned `af/provider-models@4` document.
+/// The versioned `af/provider-models@6` document.
 pub(crate) fn document(
     catalogs: &[ProviderCatalog],
     resolve: Option<&ResolveRequest>,
@@ -1267,7 +1318,7 @@ pub(crate) fn document(
                         .catalog
                         .models
                         .iter()
-                        .skip(if catalog.kind == Kind::Pi {
+                        .skip(if catalog.kind.capabilities.transport_kind == af_runner::provider::TransportKind::Sdk {
                             page * MAX_CATALOG_MODELS
                         } else {
                             0
@@ -1281,14 +1332,12 @@ pub(crate) fn document(
                 "id": catalog.id,
                 "kind": catalog.kind.name(),
                 "state": state,
-                "source": match catalog.kind {
-                    Kind::Pi => "AF Pi SDK host catalog",
-                    Kind::Claude => CLAUDE_SOURCE,
-                    Kind::Codex => CODEX_SOURCE,
-                },
+                "source": ProviderKind::parse(catalog.kind.name())
+                    .expect("catalog kind came from a compiled Provider")
+                    .descriptor().catalog_source,
                 "harness_version": report.and_then(|report| report.version.clone()),
                 "freshness": {
-                    "source": if catalog.kind == Kind::Pi && report.is_some() {
+                    "source": if catalog.kind.capabilities.transport_kind == af_runner::provider::TransportKind::Sdk && report.is_some() {
                         "sdk_profile"
                     } else if report.is_some_and(|report| report.fetched_at.is_some()) {
                         "models_cache"
@@ -1310,7 +1359,7 @@ pub(crate) fn document(
                 },
                 "resolution": resolve.map(|request| resolution_document(catalog, request)),
             });
-            if catalog.kind == Kind::Pi {
+            if catalog.kind.capabilities.transport_kind == af_runner::provider::TransportKind::Sdk {
                 let total = report.map_or(0, |report| report.catalog.models.len());
                 let next = ((page + 1) * MAX_CATALOG_MODELS < total).then_some(page + 1);
                 row["catalog_page"] = serde_json::json!({"number":page,"next":next,"total":total});
@@ -1319,7 +1368,7 @@ pub(crate) fn document(
         })
         .collect();
     serde_json::json!({
-        "schema": "af/provider-models@4",
+        "schema": af_contracts::schema_versions::PROVIDER_MODELS,
         "exit_code": exit_code,
         "token_free": true,
         "proves": PROOF,

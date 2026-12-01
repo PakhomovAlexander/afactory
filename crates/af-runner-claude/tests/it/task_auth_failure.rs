@@ -496,6 +496,7 @@ fn json_that_is_not_an_envelope_is_no_parsable_result() {
         r#"{"is_error":"false","result":"OK"}"#,
         r#"{"is_error":false}"#,
         r#"{"result":"OK"}"#,
+        r#"{"type":"result","is_error":"false","result":"unknown option: invalid_json_schema"}"#,
     ] {
         let temp = tempfile::tempdir().unwrap();
         let cas = Cas::open(temp.path().join("cas")).unwrap();
@@ -758,7 +759,8 @@ fn schema_rejections_preserve_independent_auth_sensitivity_in_every_native_chann
 fn shared_capture_withholds_mixed_auth_stderr_before_adapter_filtering() {
     use crate::telemetry_levels::at_level;
     use af_runner::ModelRunner;
-    use af_runner::stream::HarnessStream;
+    use af_runner::model::CliStreamWorker;
+    use af_runner_claude::task::ClaudeProtocol;
     use af_telemetry::level::Level;
 
     // This path deliberately keeps the adapter filter empty: the shared capture must make
@@ -784,12 +786,11 @@ fn shared_capture_withholds_mixed_auth_stderr_before_adapter_filtering() {
         );
         let runner = ModelRunner::new(temp.path(), LOAD_SAFE_WALL);
         let (capture, recorded) = at_level(Level::Content, &temp.path().join("telemetry"), || {
-            runner.capture_observed(
+            CliStreamWorker::new(runner, &ClaudeProtocol, vec![]).capture_observed(
                 &cas,
                 &command,
                 vec![],
                 None,
-                &HarnessStream::claude(""),
                 |_, _, _| {},
             )
         });

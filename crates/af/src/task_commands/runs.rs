@@ -955,6 +955,7 @@ pub(crate) fn detach(
     wake_route: Option<&Path>,
 ) -> Result<i32, String> {
     let opened = open_task(id, &inspect.repo, inspect.state.as_deref())?;
+    crate::cluster::placement::refuse_local_execution(&opened.cas, &opened.task.revision)?;
     // Parent commits before creating any child. The child receives neither capability nor
     // registration flag. An interrupted launch remains intent only; no driver can respawn it.
     if let Some(grant) = wake_route {
@@ -1627,7 +1628,7 @@ impl Drop for Progress {
 
 fn watch(state: &Path, task_id: &str, run_started: u64, stop: &AtomicBool) {
     let (Ok(cas), Ok(store)) = (
-        Cas::open_existing(state.join("cas")),
+        crate::providers::open_existing_task_cas(state.join("cas")),
         EventStore::open_read_only(state.join("events.sqlite")),
     ) else {
         return;
@@ -1776,7 +1777,7 @@ mod tests {
     fn a_scenario_stop_remains_bound_to_the_recorded_epoch_after_a_manual_successor() {
         let directory = tempfile::tempdir().unwrap();
         let state = directory.path();
-        let cas = Cas::open(state.join("cas")).unwrap();
+        let cas = crate::providers::open_task_cas(state.join("cas")).unwrap();
         let mut store = EventStore::open(state.join("events.sqlite")).unwrap();
         let (_, opened) = super::super::gate_history::tests::task_with_identity(
             &cas,

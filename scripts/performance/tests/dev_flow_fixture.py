@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from perflab import dev_flow
+from perflab import af_wire
 
 
 def document(root, treatment):
@@ -24,7 +25,7 @@ def document(root, treatment):
                 units.append({"package": crate, "target": crate.replace("-", "_"),
                               "test_profile": bool(target), "fresh": not is_dirty})
         result = {
-            "schema": "af/task-inspection@22",
+            "schema": af_wire.current_const("task-inspection"),
             "state": {"phase": "finished", "outcome": dev_flow.OUTCOMES[index]},
             "result": {"domain_conclusion": dev_flow.OUTCOMES[index]},
             "review_rounds": [{"conclusion": dev_flow.REVIEW_CONCLUSIONS[index]}],
@@ -92,7 +93,7 @@ def document(root, treatment):
         "crates/smoke-app/src/lib.rs": "pub fn feature() -> i32 {\n    smoke_logic::calculate() + 1\n}\n",
     }
     invocations = []
-    for model in ("gpt-6.1-sol", "gpt-6.1-terra"):
+    for model in ("gpt-6.2-sol", "gpt-6.1-terra"):
         invocations.extend({
             "role": "admission", "model": model,
             "binding": f"codex-main:{model}:high", "effort": "high",

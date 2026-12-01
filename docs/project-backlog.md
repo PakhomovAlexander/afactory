@@ -1119,9 +1119,13 @@ the discrepancy without replacing text or reopening an issue.
 
 This command exercises the CLI and portable Ant with isolated Stores and deterministic
 Providers. The fake GitHub and Jira transports exercise delayed visibility, ambiguous matches
-and recovery after losing the receipt on attempt 16. The Markdown fixture runs with a disposable
-Project Store. It publishes two items, verifies changed fields for one item under the same
-remote identity, and recovers both initial and later appends after lost receipts. It checks
+and recovery after losing the receipt on attempt 16. The Jira recovery fixture advances the
+Scenario clock by one millisecond per CLI resume and still runs the native adapter under its
+real per-dispatch timeout. A separate Jira fixture reaches the original 15-second Scenario step
+deadline and verifies that resume adds no dispatch, Project publication state or Jira requests.
+The Markdown fixture runs with a disposable Project Store. It publishes two items, verifies
+changed fields for one item under the same remote identity, and recovers both initial and
+later appends after lost receipts. It checks
 that existing prose is preserved and damaged markers, duplicates and a stale revision leave
 delivery pending. The Scenario also covers archive rotation at capacity, receipt loss on the
 final attempt, and read-only recovery of an exhausted intent after operator repair.
@@ -1134,3 +1138,151 @@ python3 -I scripts/test-project-backlog-jira.py
 ```
 
 [Markdown and Jira publication decision](adr/2026-11-21-bind-markdown-and-jira-backlog-destinations.md)
+
+## Collect private Reports
+
+Use `af report record --title "Observed fault" --observed "What happened" --json` in a
+checkout. This writes the same private inbox, evidence, and outbox as `af backlog record`
+and immediately returns its local receipt. A Project can capture before any authority or
+collector is configured. A stable `--report-id` lets the originating Workspace recover
+a lost local receipt.
+
+For manual collection, explicitly install a machine-owned
+`report-collection-grant-v1.json` in the destination Project Store and give each enrolled
+producer Store the same bytes. Pass their exact AF blob digest as `--grant-id`. The digest is
+`sha256:` followed by the SHA-256 of `review.kernel/content-id/v1`, a NUL byte, and the
+grant's exact bytes. See `af schema show af/report-collection-grant@1` for the format. Run
+`af report collection-scenario` from the destination checkout and set the grant's
+`scenario_id` to the identity it prints. The definition pins the canonical destination.
+Each origin's `backlog-intake-v1.json` supplies its native producer public key. The producer key
+identifies an incarnation. Provision a new key and update the grant when replacing that
+incarnation. The grant names the collection authority key independently of native intake.
+
+The grant pins one customer Project, the collection's Scenario identity, the destination's
+canonical Project Store path, producer keys, permitted fields of `af/BacklogReport@1`,
+central retention in milliseconds, and the maximum observations per analysis batch.
+Each origin has either a mounted state home and signing key or a null mount for file
+transfer. Keep the secret keys on the machines that need them. Evidence IDs refer to
+content in the originating Store. Keep that Store and its evidence on retained storage
+through the local delivery window.
+
+From the producer, export a projection. From the destination's checkout and state home,
+accept it. Carry the receipt back to that producer and acknowledge it.
+
+```sh
+af report collection --grant-id "$GRANT" export "$REPORT_ID" --key "$PRODUCER_KEY" >report.json
+af report collection --grant-id "$GRANT" accept report.json --key "$AUTHORITY_KEY" >receipt.json
+af report collection --grant-id "$GRANT" ack receipt.json
+af report collection --grant-id "$GRANT" outbox
+```
+
+Use a private channel for files. Each destination has a separate outbox over the locally
+retained Reports. Its receipt acknowledges the original Report and the accepted projection.
+Expanding the grant makes newly projected Reports pending again. The authority accepts
+the additional fields under the same original Report identity and retains both signed
+receipts. The current view shows one authorized projection per source, and frozen
+batches keep their original sequences. Expanding a projection leaves the original
+retention deadline in force. Native backlog intake has its own signed receipt and outbox. Each workflow can finish first.
+A scoped export signs the customer, destination, producer
+incarnation, native identity and revision, exact original Report digest, source revision,
+and projected fields. Raw evidence stays at the origin. The authority commits the import
+and its origin cursor before returning a receipt. Run `accept` again after receipt loss.
+
+For mounted sources, run the complete manual pass from the destination.
+
+```sh
+af report collection --grant-id "$GRANT" run --key "$AUTHORITY_KEY" \
+  --batch-id incident-window --run-id reports-manual
+af scenario show reports-manual --json
+af report collection --grant-id "$GRANT" show
+```
+
+The manual command admits a native Run and pins the installed grant, destination, key path and
+batch in its inputs. Reuse the same Run ID and inputs after an interruption. The Run's Action
+receipt records the grant, batch cutoff and budget, observation count, and per-origin
+coverage at completion. The command prints those recorded values and the Action receipt
+on every replay.
+Use `show` for the current ledger and analyses. It also lists rejected Report IDs for
+mounted origins. An unreachable origin
+remains pending with unknown lag while available origins advance. The import cursor is the latest
+central sequence committed for that origin. Each Run retains a window of up to 64 pending Reports
+per mounted origin. The next window starts after the last attempted ID and wraps so rejected
+entries cannot block later Reports. The signed file exchange can explicitly retry a Report and
+serves origins with a null mount.
+
+For recurring collection, use the `bundle` from `af report collection-scenario` as the Scenario in a
+native Ant. Authorize the exact destination in the machine policy's `file_roots`. The Ant's typed
+text inputs are `subject` (Project ID), `revision` (grant digest), `key` (absolute authority key
+path), and `body` (batch ID, `.` to collect only, or `*` for a batch per occurrence). The
+Scenario requires zero tokens and one dispatch. Review the Ant pin and use the usual
+`af ant add`, `enable`, `pause` and `tick` controls in the destination's state home.
+See [Scenarios and Ants](scenarios.md).
+
+Attach a [metadata profile](cluster-metadata.md) to run the exact Report Collection Scenario
+through cluster Ants. Controllers must use the same pinned destination and authoritative Project
+Store, with working shared locking and the installed collection grant. Run a direct Task and the
+manual Report Collection Scenario before enabling the collector. Review the pinned Scenario,
+schedule, overlap policy, Run limits and per-batch analysis budget with the owner.
+For a cluster Ant use `*` for an occurrence-specific batch or `.` for collection only.
+
+```sh
+af ant validate --context lab --file collect.json --authority policy.json --json
+af ant add --context lab --file collect.json --authority policy.json --confirm-pin "$CONFIRMATION"
+af ant enable --context lab scheduled-reports --json
+af ant tick --context lab --ant scheduled-reports --json
+af ant show --context lab scheduled-reports --json
+```
+
+Use the `confirmation` from validation. Add registers the Ant disabled, and an exact retry
+recovers the registration after a lost reply. Use `tick --context lab` to drive up to 128
+registered Ants in the profile, or supply `--ant` to select one. Each tick can advance one schedule position per Ant and
+recover its active Run. `show` reports the incarnation, schedule generation, next cursor,
+active child and reservation, and recent outcomes. Use
+`af ant show --context lab scheduled-reports --occurrence "$OCCURRENCE_ID" --json`
+to read an exact older occurrence, including a missed or paused one.
+
+Pause with `af ant pause --context lab scheduled-reports --json`. Acknowledgement means the
+pause was committed and the destination Store lock drained. A concurrent tick can leave a
+previously reserved Run visible. Resume with `af ant enable --context lab scheduled-reports`.
+Repeated ticks record due instants suppressed by pause and the schedule's lateness limit. Local
+Report capture continues during pause and quorum loss. The next eligible Run delivers pending
+Reports with their original signed identities and per-origin cursors. To cancel a reserved
+child permanently, use
+`af ant cancel-active --context lab scheduled-reports --run-id "$RUN_ID" --reason "$REASON"`.
+Cancellation drains the collection fence and retains effects already recorded.
+
+The first instant of a repeated daily local time is eligible. A nonexistent local time is
+recorded as skipped at a marker just before the transition. Cluster validation and add accept
+`--overlap skip` (default), `forbid` or `queue`. Skip records a busy occurrence. Forbid records an explicit overlap refusal.
+Queue preserves the due position while a Run is active and reconsiders it under the same
+lateness bound.
+
+To replace a schedule or standing grant, finish any active Run and review the changed
+definition with the owner. Repeat validate and add above with `--replace` on both commands and
+use the new confirmation. The replacement retains the Ant incarnation and earlier receipts,
+records the cutover and old cursor, and installs the new generation paused. New-generation
+instants begin strictly after the cutover bound. Enable again once the new grant is installed.
+
+If quorum becomes unavailable, restore access to the pinned profile and inspect or retry the same
+operation. Keep the original destination Store so recovery can reconcile the exact signed
+collection intent. A restored metadata generation needs fresh owner-reviewed registrations.
+Check `chronyc tracking` on the controller if the clock is uncertain. Enable, schedule
+replacement and tick require a fresh normal chrony report from a trusted external time source.
+AF bounds uncertainty to 500 ms and waits until the earliest proven UTC time reaches the due
+instant. Repair synchronization before retrying. Pause can be recorded during clock uncertainty
+when quorum is available. See [cluster Ant admission](adr/2026-12-01-admit-cluster-report-collection-ants.md).
+
+`freeze BATCH_ID` can prepare a window separately. `analyze BATCH_ID REVISION` processes
+its recorded membership, cutoff and budget. Analysis reserves its revision and split before
+grouping. Repeating it after interruption resumes the same reservation and batch. The built-in policy groups exact equal observed facts, keeping each source
+and allowed evidence link, and consumes zero paid inference. Use a new revision and
+repeatable `--split SEQUENCE` options to dispute a match and keep the named observations
+separate. Each result carries its batch policy and revision.
+
+`withdraw SEQUENCE` removes every stored projection of the named source Report. Expiry, grant revocation and narrowed
+field access also suppress it and the derived groups that depended on it. Another analysis
+revision can use the remaining authorized members of the same batch. The next central
+write clears expired and revoked projections. The private ledger retains immutable
+identity, digest and receipt metadata for safe retry. This collection has its own checkpoint
+under the destination Project Store lock. Local capture and Task or Review history keep
+their original Stores.

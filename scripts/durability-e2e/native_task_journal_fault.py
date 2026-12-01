@@ -7,10 +7,14 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 
 from native_artifact_fault import full_volume, namespace, object_set
 from native_recovery import process, until
 from native_smoke import prepare, require_linux, write_json
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "performance"))
+from perflab import af_wire
 
 
 def journal_rows(db):
@@ -22,12 +26,13 @@ def journal_rows(db):
 
 def captured_plan(cas, task_id):
     plans = []
+    plan_type = af_wire.current_const("execution-plan", "artifact")
     for path in (cas / "objects").glob("*/*"):
         try:
             obj = json.loads(path.read_bytes())
         except (UnicodeError, ValueError):
             continue
-        if not isinstance(obj, dict) or obj.get("type") != "af/ExecutionPlan@4":
+        if not isinstance(obj, dict) or obj.get("type") != plan_type:
             continue
         revision_id = obj["payload"]["task_revision_id"]
         digest = revision_id.removeprefix("sha256:")

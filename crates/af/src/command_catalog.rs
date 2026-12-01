@@ -33,7 +33,7 @@ pub(crate) enum State {
     /// af's machine-local state: the Provider and Project registries and Project Stores,
     /// configuration, installed releases, shell completions and man pages, telemetry and caches.
     Machine,
-    /// Something off this machine: the gate branches and draft pull request of a Remote Check.
+    /// State off this machine, such as a Remote Check or a cluster artifact replica.
     Remote,
 }
 
@@ -126,6 +126,116 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
             ..READS
         },
     ),
+    (
+        "af infra",
+        writes(&[(Machine, Some("when refreshing the infrastructure cache"))]),
+    ),
+    ("af infra connect", writes(&[(Machine, None)])),
+    (
+        "af infra status",
+        writes(&[(Machine, Some("when refreshing the infrastructure cache"))]),
+    ),
+    (
+        "af infra allocations",
+        writes(&[(Machine, Some("when refreshing the infrastructure cache"))]),
+    ),
+    (
+        "af infra setup",
+        Effects {
+            human: &[(Approval, Some("exact setup plan ID with --apply"))],
+            ..writes(&[
+                (
+                    Remote,
+                    Some("--plan records setup consent in the management journal"),
+                ),
+                (
+                    Remote,
+                    Some("--apply records the approved management binding"),
+                ),
+            ])
+        },
+    ),
+    (
+        "af infra plan",
+        writes(&[(
+            Remote,
+            Some("records per-VM and aggregate allocation consent in the management journal"),
+        )]),
+    ),
+    (
+        "af infra apply",
+        Effects {
+            human: &[(Approval, Some("exact allocation or release plan ID"))],
+            ..writes(&[
+                (
+                    Remote,
+                    Some("records allocation or release in the management journal"),
+                ),
+                (
+                    Remote,
+                    Some("an approved allocation plan can create the declared VMs"),
+                ),
+                (
+                    Remote,
+                    Some("an approved release plan can stop the owned VM and retain its disk"),
+                ),
+            ])
+        },
+    ),
+    (
+        "af infra release",
+        writes(&[(
+            Remote,
+            Some("--plan records release consent in the management journal"),
+        )]),
+    ),
+    (
+        "af infra host offer",
+        writes(&[(
+            Remote,
+            Some("--plan can record an exact Mac allocation consent"),
+        )]),
+    ),
+    ("af infra inspect", READS),
+    ("af infra controller-init", writes(&[(Machine, None)])),
+    ("af cluster", READS),
+    ("af cluster inbox", READS),
+    ("af cluster init", writes(&[(Remote, Some("--apply"))])),
+    ("af cluster status", READS),
+    ("af cluster enroll", writes(&[(Remote, None)])),
+    ("af cluster metadata apply", writes(&[(Remote, None)])),
+    ("af cluster metadata snapshot", READS),
+    ("af cluster metadata reconcile", READS),
+    ("af cluster metadata probe", READS),
+    ("af cluster worker advertise", writes(&[(Remote, None)])),
+    (
+        "af cluster worker run",
+        Effects {
+            tokens: Tokens::Charges(Some("a compute stage with a model Worker")),
+            ..writes(&[(Remote, None)])
+        },
+    ),
+    ("af cluster decision answer", writes(&[(Remote, None)])),
+    ("af cluster artifacts publish", writes(&[(Remote, None)])),
+    (
+        "af cluster artifacts fetch",
+        writes(&[(Remote, Some("while pinning the read")), (Files, None)]),
+    ),
+    (
+        "af cluster artifacts admit-work",
+        writes(&[(Remote, None), (Files, None)]),
+    ),
+    (
+        "af cluster artifacts admit-gate",
+        writes(&[(Remote, None), (Files, None)]),
+    ),
+    (
+        "af cluster artifacts bind-assignment",
+        writes(&[(Remote, None)]),
+    ),
+    ("af cluster artifacts repair", writes(&[(Remote, None)])),
+    ("af cluster artifacts release", writes(&[(Remote, None)])),
+    ("af cluster artifacts collect", writes(&[(Remote, None)])),
     ("af provider detect", writes(&[(Machine, Some("--apply"))])),
     ("af provider disable", writes(&[(Machine, None)])),
     ("af provider enable", writes(&[(Machine, None)])),
@@ -204,10 +314,15 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
             tokens: Tokens::Charges(Some("--execute")),
             ..writes(&[
                 (Store, None),
-                (Remote, Some("--execute, a pipeline with remote checks")),
+                (
+                    Remote,
+                    Some("--execute, a pipeline with remote checks or captured cluster inputs"),
+                ),
             ])
         },
     ),
+    // Placement eligibility reads the captured selector and pinned fleet inventory.
+    ("af task eligibility", READS),
     ("af task plan", writes(&[(Store, None)])),
     ("af task refresh", writes(&[(Store, None)])),
     ("af task decision-payload", writes(&[(Files, None)])),
@@ -230,7 +345,13 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
         "af task run",
         Effects {
             tokens: Tokens::Charges(None),
-            ..writes(&[(Store, None), (Remote, REMOTE_CHECKS)])
+            ..writes(&[
+                (Store, None),
+                (
+                    Remote,
+                    Some("a pipeline with remote checks, cluster inputs, or cluster placement"),
+                ),
+            ])
         },
     ),
     ("af task wait", READS),
@@ -286,7 +407,7 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
             writes: &[
                 (Store, None),
                 (Files, Some("authorized file action")),
-                (Remote, Some("authorized publication adapter")),
+                (Remote, Some("--context or authorized publication adapter")),
             ],
             human: &[(Approval, Some("exact pin confirmation"))],
         },
@@ -301,7 +422,7 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
             writes: &[
                 (Store, None),
                 (Files, Some("authorized file action")),
-                (Remote, Some("authorized publication adapter")),
+                (Remote, Some("--context or authorized publication adapter")),
             ],
             human: &[],
         },
@@ -319,7 +440,10 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
         },
     ),
     ("af scenario driver-status", READS),
-    ("af scenario cancel", writes(&[(Store, None)])),
+    (
+        "af scenario cancel",
+        writes(&[(Store, None), (Remote, Some("--context"))]),
+    ),
     ("af scenario decision-payload", writes(&[(Files, None)])),
     (
         "af scenario decide",
@@ -365,6 +489,7 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ("af ant enable", writes(&[(Store, None)])),
     ("af ant pause", writes(&[(Store, None)])),
     ("af ant disable", writes(&[(Store, None)])),
+    ("af ant cancel-active", writes(&[(Remote, None)])),
     (
         "af ant tick",
         Effects {
@@ -421,6 +546,18 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ("af help", READS),
     ("af schema show", READS),
     ("af project show", READS),
+    ("af report record", writes(&[(Machine, None)])),
+    ("af report collection-scenario", READS),
+    ("af report collection accept", writes(&[(Machine, None)])),
+    ("af report collection ack", writes(&[(Machine, None)])),
+    ("af report collection analyze", writes(&[(Machine, None)])),
+    ("af report collection export", READS),
+    ("af report collection freeze", writes(&[(Machine, None)])),
+    ("af report collection outbox", READS),
+    // A new Run may import and acknowledge Reports and record its Action receipt.
+    ("af report collection run", writes(&[(Machine, None)])),
+    ("af report collection show", READS),
+    ("af report collection withdraw", writes(&[(Machine, None)])),
     ("af backlog accept", writes(&[(Machine, None)])),
     ("af backlog ack", writes(&[(Machine, None)])),
     ("af backlog batch audit", READS),
@@ -795,6 +932,16 @@ mod tests {
             .unwrap();
         assert_eq!(confirm["takes_value"], true);
         assert_eq!(confirm["value_names"], json!(["PLAN_ID"]));
+        let metadata_apply = commands
+            .iter()
+            .find(|command| command["command"] == "af cluster metadata apply")
+            .unwrap();
+        assert!(
+            metadata_apply["about"]
+                .as_str()
+                .unwrap()
+                .contains("Mac epochs require live guest proof")
+        );
         let hidden = commands
             .iter()
             .any(|command| command["command"] == "af self man");
@@ -837,13 +984,43 @@ mod tests {
             document(&["scenario".into(), command.into()]).unwrap()["commands"][0]["effects"]
                 .clone()
         };
-        let drive = effects("drive");
-        assert_eq!(drive, effects("resume"));
-        assert_eq!(drive["tokens"], "charges");
-        assert_eq!(drive["human"], json!([]));
+        for (command, remote_when) in [
+            ("drive", "authorized publication adapter"),
+            ("resume", "--context or authorized publication adapter"),
+        ] {
+            assert_eq!(
+                effects(command),
+                json!({
+                    "tokens": "charges", "charges_when": null, "human": [],
+                    "writes": [
+                        {"state": "store", "when": null},
+                        {"state": "files", "when": "authorized file action"},
+                        {"state": "remote", "when": remote_when},
+                    ],
+                }),
+                "{command}"
+            );
+        }
+        for command in ["driver-status", "show"] {
+            assert_eq!(
+                effects(command),
+                json!({"tokens": "free", "charges_when": null, "writes": [], "human": []}),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn ant_cancel_active_only_writes_cluster_state() {
+        let document = document(&["ant".into(), "cancel-active".into()]).unwrap();
         assert_eq!(
-            effects("driver-status"),
-            json!({"tokens": "free", "charges_when": null, "writes": [], "human": []})
+            document["commands"][0]["effects"],
+            json!({
+                "tokens": "free",
+                "charges_when": null,
+                "writes": [{"state": "remote", "when": null}],
+                "human": [],
+            })
         );
     }
 
@@ -956,5 +1133,34 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn task_cluster_context_selectors_preserve_the_existing_command_effects() {
+        for verb in ["plan", "run", "show"] {
+            let catalog = document(&["task".into(), verb.into()]).unwrap();
+            let command = &catalog["commands"][0];
+            assert_eq!(command["command"], format!("af task {verb}"));
+            assert!(
+                command["arguments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|argument| { argument["long"] == "--context" })
+            );
+            assert_eq!(
+                command["arguments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|argument| argument["long"] == "--require-host"),
+                verb == "plan"
+            );
+        }
+        assert_eq!(
+            printed_writes("af task plan"),
+            [("store".into(), Value::Null)]
+        );
+        assert!(printed_writes("af task show").is_empty());
     }
 }

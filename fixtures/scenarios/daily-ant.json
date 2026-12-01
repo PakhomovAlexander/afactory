@@ -2,11 +2,11 @@
   "schema": "af/ant@12",
   "id": "issue-fix-example",
   "scenario": {
-    "schema": "af/scenario-bundle@11",
+    "schema": "af/scenario-bundle@12",
     "root": "issue-fix",
     "definitions": {
       "issue-fix": {
-        "schema": "af/scenario@11",
+        "schema": "af/scenario@12",
         "inputs": {
           "file": "text",
           "content": "text",
@@ -301,7 +301,7 @@
         "admission": null
       },
       "owned-change": {
-        "schema": "af/scenario@11",
+        "schema": "af/scenario@12",
         "inputs": {
           "implementation": "task",
           "file": "text",

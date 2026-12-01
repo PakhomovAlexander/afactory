@@ -87,8 +87,9 @@ path = "junit.xml"
 #   keep every deadline, fault, cadence and accounting assertion intact.
 # - cancellation_wakes_idle_driver_without_refunding_its_due_reservation: observes
 #   cancellation inside three seconds while the dispatch reservation remains 30 s away.
-# - the three exhausted backlog publication fixtures share each affected dispatch's 15 s
-#   deadline across 16 attempts and the subsequent read-only CLI resumes.
+# - the exhausted GitHub and Markdown publication fixtures share each affected dispatch's 15 s
+#   deadline across 16 attempts and the subsequent read-only CLI resumes. The Jira recovery
+#   fixture controls the Scenario clock and keeps the real timeout on each native adapter call.
 # The guarded kernel measurement is manual (`make perf-kernel-measure`).
 # Its refusal half runs in the ordinary perf class without exclusivity (ADR-0252).
 [[profile.default.overrides]]

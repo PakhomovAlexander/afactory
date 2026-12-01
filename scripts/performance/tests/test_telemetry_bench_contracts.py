@@ -13,6 +13,7 @@ import sys
 import time
 
 from perflab import telemetry_lab, toml_file
+from perflab import af_wire
 from tests.support import TempDir
 
 overhead = telemetry_lab.script_module("scripts/telemetry-overhead.py")
@@ -168,7 +169,7 @@ class FixtureContracts(TempDir):
         from types import SimpleNamespace
         repo = pathlib.Path(self.path('fixture/pristine'))
         repo.mkdir(parents=True)
-        ready = {'schema':'af/task-inspection@22', 'attempts':0, 'phase':{'kind':'ready'},
+        ready = {'schema':af_wire.current_const("task-inspection"), 'attempts':0, 'phase':{'kind':'ready'},
                  'task_id':'telemetry-bench-concurrent', 'plan_id':'sha256:'+'1'*64}
         documents = [ready, {}, dict(ready, schema='af/task-inspection@18'),
                      dict(ready, attempts=1), dict(ready, attempts=False),

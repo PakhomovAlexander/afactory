@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:report-collection-export:1",
+  "title": "Report collection export",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "body",
+    "signature",
+    "projection_digest"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/report-collection-export@1"
+    },
+    "body": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "destination_id",
+        "source",
+        "fields"
+      ],
+      "properties": {
+        "destination_id": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "source": {
+          "$ref": "urn:af:schema:report-collection-export:1#/$defs/source"
+        },
+        "fields": {
+          "$ref": "urn:af:schema:report-collection-export:1#/$defs/projection"
+        }
+      }
+    },
+    "signature": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "projection_digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    }
+  },
+  "$defs": {
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project_id",
+        "producer_incarnation",
+        "report_id",
+        "revision",
+        "report_digest",
+        "source_revision",
+        "report_type"
+      ],
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "producer_incarnation": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "report_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "revision": {
+          "const": 1
+        },
+        "report_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "source_revision": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-f0-9]{40}$|^[a-f0-9]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "report_type": {
+          "const": "af/BacklogReport@1"
+        }
+      }
+    },
+    "projection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "observed": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192
+        },
+        "repro": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192
+        },
+        "evidence_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^sha256:[a-f0-9]{64}$"
+          },
+          "maxItems": 8
+        }
+      }
+    }
+  }
+}

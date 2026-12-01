@@ -33,7 +33,7 @@ The shared Review policy retains an optional bugs policy entry to allow light's 
 reviewer; default graphs bind both reviewers and require every bound result for closure.
 Do not describe this as per-Pipeline enforcement of required benchmark Demands.
 
-The native `kernel` check still runs `scripts/verify.sh --profile fast` locally, and Markdown
+The native `kernel` check runs `scripts/verify.sh --profile task` locally, and Markdown
 checks remain mandatory. No check node selects `remote_checks`. Independence is checked against
 the source writer. The final `issue-internal/verification` Task has no implementer and is shared
 by every selection; it is an internal capability, not nine extra selectable profiles.
@@ -71,13 +71,20 @@ exact authority bytes. Production `.af/` packages and captured authority stay as
 
 The shipped-worker audit queries the exact model and effort read from each installed Codex
 Worker. The product port uses the complete 2026-11-07 response after verifying its historical
-projection. Carry the two 2026-11-22 files under `crates/af/tests/fixtures/provider-models/` with
-the operator port. The product port needs neither file. The operator files contain the exact
-normalized `af/provider-models@4` response and its capture provenance from
-`af provider models codex-personal --json --page 0` on r-400, using AF 0.15.1-rc.3 and
-Codex 0.169.0. The audit checks the pinned raw SHA-256, capture metadata and complete
-`codex-personal` listing, including Sol 6.2 medium/high and Astra 6.2 medium. These observations
-establish harness-advertised support. Synthetic catalog rows are used for hermetic planning.
+projection. The operator port carries three 2026-11-23 files under
+`crates/af/tests/fixtures/provider-models/`.
+
+- `codex-provider-models-raw-20261123.json` holds the exact normalized `af/provider-models@4`
+  response.
+- `codex-provider-models-recorded-20261123.json` holds the projection to Sol 6.2 and Astra 6.2.
+- `codex-provider-models-recorded-20261123.provenance.json` records the capture command
+  `AF_PROVIDERS_FILE=<machine-local registry> af provider models codex-personal --json`
+  and Codex 0.171.0.
+
+The operator audit checks the pinned raw SHA-256, capture metadata and complete `codex-personal`
+listing, including Sol 6.2 medium/high and Astra 6.2 medium. The observations establish
+harness-advertised support. Inference access requires separate qualification. Synthetic catalog
+rows are used for hermetic planning.
 
 Verify either port with the focused commands below and the fast Task gate.
 
@@ -361,7 +368,7 @@ After that update, remove `.af/task-packages/{default,default-light,pi-light,war
 Generic digest and schema tests use supported staged packages and do not read those directories.
 
 Inspection validation compares the complete supplied plan and graph, with JSON types preserved,
-against their content-checked native `af/ExecutionPlan@4` and `af/CompiledTask@4` artifacts. It
+against their content-checked native `af/ExecutionPlan@6` and `af/CompiledTask@5` artifacts. It
 checks Task/revision linkage before approved roles, policies and package closure. Installed and
 captured template authority must also contain the exact staged `replacement-af.toml` settings,
 including the default selector and unchanged limits. Validation grants no execution authority.

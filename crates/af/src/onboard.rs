@@ -65,10 +65,10 @@ impl RunnerKind {
     /// The generated binding passes the static rules of the one validation authority: no
     /// alias, a versioned exact ID and an effort level the Provider kind accepts (ADR-0148).
     fn check_models(self) -> Result<(), String> {
-        use af_runner::models::{Kind, ProviderRef, check_static};
+        use af_runner::models::{ProviderRef, check_static};
         let kind = match self {
-            Self::Claude => Kind::Claude,
-            Self::Codex => Kind::Codex,
+            Self::Claude => af_runner_claude::PROVIDER.authority,
+            Self::Codex => af_runner_codex::PROVIDER.authority,
         };
         let (model, effort) = self.binding();
         check_static(kind, model, Some(effort))

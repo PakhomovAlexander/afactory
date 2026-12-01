@@ -2522,6 +2522,7 @@ fn hold(store: &Path) -> Result<Result<ProjectStore, String>, String> {
         project_id: format!("sha256:{name}"),
         cas,
         events,
+        writable: true,
         _lock: lock,
     }))
 }

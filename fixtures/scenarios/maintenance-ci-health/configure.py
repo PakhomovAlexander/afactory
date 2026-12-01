@@ -223,8 +223,8 @@ def bundle(snapshot, snapshot_id, target, run_id='ci-health-fixture', *, exhaust
     steps.append(step('watch', wait('merged'), inputs, 'observation', watch_condition))
     for declared_step in steps:
         declared_step['when'] = all_of([scope_guard, declared_step['when'] or lit(True)])
-    return {'schema': 'af/scenario-bundle@11', 'root': 'maintenance-ci-health', 'definitions': {
-        'maintenance-ci-health': {'schema': 'af/scenario@11', 'admission': None, 'inputs': {key: 'text' for key in concrete},
+    return {'schema': 'af/scenario-bundle@12', 'root': 'maintenance-ci-health', 'definitions': {
+        'maintenance-ci-health': {'schema': 'af/scenario@12', 'admission': None, 'inputs': {key: 'text' for key in concrete},
             'outputs': {'outcome': 'action'}, 'steps': steps, 'result': {'outcome': previous('report-outcome')},
             'completion': [scope_guard], 'authority': {'task_plans': [target['plan_id']] if diagnose else [],
                 'task_templates': [], 'grants': grants, 'decision_owners': []},

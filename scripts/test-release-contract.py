@@ -10,6 +10,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,9 +26,13 @@ def copy_inputs(source, destination):
     (destination / 'scripts').mkdir()
     shutil.copyfile(source / 'scripts/telemetry-overhead.py',
                     destination / 'scripts/telemetry-overhead.py')
-    helper = Path('scripts/performance/perflab/account_isolation.py')
-    (destination / helper).parent.mkdir(parents=True)
-    shutil.copyfile(source / helper, destination / helper)
+    for helper in (
+        Path('scripts/performance/perflab/account_isolation.py'),
+        Path('scripts/performance/perflab/af_wire.py'),
+        Path('scripts/performance/perflab/af_wire_versions.tsv'),
+    ):
+        (destination / helper).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / helper, destination / helper)
     # copyfile does not preserve read-only file modes, unlike copy/copy2. copytree
     # still preserves the directory mode; schemas is a flat directory we also mutate.
     declaration = json.loads((source / 'scripts/release-contract.json').read_text())
@@ -252,13 +257,47 @@ class ReleaseContract(unittest.TestCase):
             declaration = json.loads((self.root / 'scripts/release-contract.json').read_text())
             self.assertEqual(declaration['source'], 'a' * 40)
 
+    def test_current_graph_artifact_version_is_checked_independently_of_payload_schema(self):
+        path = self.root / 'schemas' / PREFLIGHT.af_wire.current_schema_filename('compiled-task')
+        document = json.loads(path.read_bytes())
+        payload_schema = PREFLIGHT.af_wire.current_const('compiled-task')
+        document['title'] = f'CompiledTask@4 ({payload_schema})'
+        path.write_text(json.dumps(document))
+        with self.assertRaisesRegex(ValueError, 'differs from the Python wire identity'):
+            PREFLIGHT.check(self.root)
+
+    def test_current_graph_filename_follows_the_payload_inventory(self):
+        family = 'compiled-task'
+        old = self.root / 'schemas' / PREFLIGHT.af_wire.current_schema_filename(family)
+        document = json.loads(old.read_bytes())
+        next_version = int(old.stem.rsplit('-v', 1)[1]) + 1
+        next_schema = f'af.{family}/{next_version}'
+        document['$id'] = f'urn:af:schema:{family}:{next_version}'
+        document['properties']['schema']['const'] = next_schema
+        new = old.with_name(f'{family}-v{next_version}.json')
+        new.write_text(json.dumps(document))
+
+        with self.assertRaisesRegex(ValueError, 'differs from the latest published schema'):
+            PREFLIGHT.check(self.root)
+        declaration = self.root / 'scripts/release-contract.json'
+        bound = json.loads(declaration.read_bytes())
+        old.write_text('{}')
+        bound['capabilities'] = PREFLIGHT.capabilities(self.root)
+        declaration.write_text(json.dumps(bound))
+        with patch.dict(PREFLIGHT.af_wire.CONSTANTS, {(family, 'schema'): next_schema}):
+            self.assertEqual(PREFLIGHT.af_wire.current_schema_filename(family), new.name)
+            self.assertEqual(PREFLIGHT.check(self.root), '0.15.1-rc.3')
+            new.unlink()
+            with self.assertRaisesRegex(ValueError, 'differs from the latest published schema'):
+                PREFLIGHT.check(self.root)
+
     def test_current_scenario_contracts_are_declared_and_drift_is_refused(self):
         policy = json.loads((ROOT / 'scripts/release-policy.json').read_text())
         # Independent expectations: do not infer the current generation from either the
         # declaration or the schemas being checked. Both can drift together.
         expected = {'scenario-store': 18, 'scenario-driver': 2,
                     'scenario-adapter-response': 3, 'github-adapter-state': 9,
-                    'git-candidate-source-request': 2, 'git-candidate-source': 2, 'scenario': 11, 'scenario-bundle': 11,
+                    'git-candidate-source-request': 2, 'git-candidate-source': 2, 'scenario': 12, 'scenario-bundle': 12,
                     'scenario-pin': 12, 'scenario-run': 12, 'scenario-list': 12,
                     'ant': 12, 'ant-pin': 13, 'ant-tick': 13, 'ant-state': 14,
                     'ant-inspection': 9, 'ant-list': 14,
@@ -281,8 +320,7 @@ class ReleaseContract(unittest.TestCase):
                     path.write_bytes(original)
                 retired = self.root / ('schemas/%s-v%s.json' % (name, version - 1))
                 self.assertFalse(retired.exists(), 'retired schema must not remain published')
-                # Adding the old filename also changes release capabilities, even if its
-                # bytes were copied from the current schema instead of using an old writer.
+                self.assertNotIn(retired.relative_to(self.root).as_posix(), policy['required_features'])
                 retired.write_bytes(original)
                 with self.assertRaisesRegex(ValueError, 'capabilities differ'):
                     PREFLIGHT.check(self.root)
@@ -298,8 +336,17 @@ class ReleaseContract(unittest.TestCase):
         expected = {
             'task-wake-route-v1.json': 'af/task-wake-route@1',
             'task-wake-status-v2.json': 'af/task-wake-status@2',
-            'scenario-v11.json': 'af/scenario@11',
+            'scenario-v12.json': 'af/scenario@12',
             'scenario-artifact-v1.json': 'af/scenario-artifact@1',
+            'cluster-ant-occurrence-v1.json': 'af/cluster-ant-occurrence@1',
+            'cluster-ant-registration-v2.json': 'af/cluster-ant-registration@2',
+            'cluster-artifacts-v5.json': 'af/cluster-artifacts@5',
+            'cluster-identity-v2.json': 'af/cluster-identity@2',
+            'cluster-mac-assignment-v1.json': 'af/cluster-mac-assignment@1',
+            'cluster-profile-v2.json': 'af/cluster-profile@2',
+            'cluster-mac-registration-v2.json': 'af/cluster-mac-registration@2',
+            'cluster-metadata-v4.json': 'af/cluster-metadata@4',
+            'cluster-task-inputs-v1.json': 'af/cluster-task-inputs@1',
             'backlog-scenario-artifact-v1.json': 'af/backlog-scenario-artifact@1',
             'ci-health-snapshot-v1.json': 'af.ci-health-snapshot/1',
             'ci-health-notification-v5.json': 'af.ci-health-notification/5',
@@ -324,7 +371,12 @@ class ReleaseContract(unittest.TestCase):
             with self.subTest(schema=name):
                 self.assertEqual(document['properties']['schema']['const'], identity)
                 self.assertFalse(document['additionalProperties'])
-                if name in ('scenario-artifact-v1.json', 'backlog-scenario-artifact-v1.json',
+                if name in ('cluster-ant-registration-v2.json', 'cluster-ant-occurrence-v1.json',
+                            'cluster-artifacts-v5.json', 'cluster-identity-v2.json',
+                            'cluster-mac-assignment-v1.json', 'cluster-profile-v2.json',
+                            'cluster-mac-registration-v2.json', 'cluster-metadata-v4.json',
+                            'cluster-task-inputs-v1.json',
+                            'scenario-artifact-v1.json', 'backlog-scenario-artifact-v1.json',
                             'scenario-ci-diagnosis-v2.json', 'scenario-ci-notification-evidence-v2.json',
                             'performance-executor-v5.json', 'performance-history-v2.json',
                             'performance-equivalence-v2.json', 'performance-schedule-v3.json'):
@@ -338,7 +390,7 @@ class ReleaseContract(unittest.TestCase):
 
     def test_project_backlog_schema_bytes_are_bound_by_the_release_contract(self):
         for name in ('backlog-v2.json', 'backlog-record-v2.json',
-                     'backlog-schedule-v3.json', 'backlog-batch-record-v6.json', 'run-event-v5.json'):
+                     'backlog-schedule-v3.json', 'backlog-batch-record-v6.json', 'run-event-v6.json'):
             with self.subTest(schema=name):
                 path = self.root / 'schemas' / name
                 original = path.read_bytes()

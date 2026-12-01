@@ -1,0 +1,282 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:infra-journal:3",
+  "title": "Private management lifecycle journal",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "scope", "binding_revision", "setup", "setup_approved_by", "capacity_revision", "plans", "allocations"],
+  "properties": {
+    "schema": {"const": "af/infra-journal@3"},
+    "scope": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "binding_revision": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        {"type": "null"}
+      ]
+    },
+    "setup": {
+      "anyOf": [
+        {"$ref": "#/$defs/consent"},
+        {"type": "null"}
+      ]
+    },
+    "setup_approved_by": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        {"type": "null"}
+      ]
+    },
+    "capacity_revision": {"type": "integer", "minimum": 0},
+    "plans": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^sha256:[a-f0-9]{64}$"
+      },
+      "additionalProperties": {"$ref": "#/$defs/consent"}
+    },
+    "allocations": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^sha256:[a-f0-9]{64}$"
+      },
+      "additionalProperties": {"$ref": "#/$defs/allocation"}
+    }
+  },
+  "$defs": {
+    "observed-dimension": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "vm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["vmid", "name", "node"],
+      "properties": {
+        "vmid": {"type": "integer", "minimum": 1},
+        "name": {"type": "string", "minLength": 1},
+        "node": {"type": "string", "minLength": 1}
+      }
+    },
+    "consent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "binding_revision", "scope", "planned_by", "effect"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "binding_revision": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "scope": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "planned_by": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "effect": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "manifest"],
+              "properties": {
+                "kind": {"const": "setup"},
+                "manifest": {"$ref": "urn:af:schema:infra-config:1"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "pool", "footprint", "capacity_revision", "advisory_node", "broker_key"],
+              "properties": {
+                "kind": {"const": "allocate"},
+                "pool": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                },
+                "footprint": {"$ref": "urn:af:schema:infra-config:1#/$defs/footprint"},
+                "capacity_revision": {"type": "integer", "minimum": 0},
+                "advisory_node": {"type": "string"},
+                "broker_key": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "pool",
+                "per_instance",
+                "total",
+                "capacity_revision",
+                "children"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "allocate_batch"
+                },
+                "pool": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                },
+                "per_instance": {
+                  "$ref": "urn:af:schema:infra-config:1#/$defs/footprint"
+                },
+                "total": {
+                  "$ref": "urn:af:schema:infra-config:1#/$defs/footprint"
+                },
+                "capacity_revision": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "children": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 32,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "allocation_id",
+                      "broker_key",
+                      "advisory_node"
+                    ],
+                    "properties": {
+                      "allocation_id": {
+                        "type": "string",
+                        "pattern": "^sha256:[a-f0-9]{64}$"
+                      },
+                      "broker_key": {
+                        "type": "string",
+                        "pattern": "^[a-f0-9]{64}$"
+                      },
+                      "advisory_node": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "allocation_id", "vm"],
+              "properties": {
+                "kind": {"const": "release"},
+                "allocation_id": {
+                  "type": "string",
+                  "pattern": "^sha256:[a-f0-9]{64}$"
+                },
+                "vm": {"$ref": "#/$defs/vm"}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "allocation": {
+      "$ref": "#/$defs/allocation-record",
+      "unevaluatedProperties": false
+    },
+    "allocation-record": {
+      "type": "object",
+      "required": ["allocation_id", "allocation_plan_id", "binding_revision", "lifecycle_owner", "approved_by", "broker_key", "desired", "footprint_mismatch", "phase", "vm", "release"],
+      "properties": {
+        "allocation_id": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "binding_revision": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "allocation_plan_id": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "lifecycle_owner": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "approved_by": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "broker_key": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "desired": {"$ref": "urn:af:schema:infra-config:1#/$defs/footprint"},
+        "footprint_mismatch": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["vcpus", "ram_gib", "ssd_gib"],
+          "properties": {
+            "vcpus": {"$ref": "#/$defs/observed-dimension"},
+            "ram_gib": {"$ref": "#/$defs/observed-dimension"},
+            "ssd_gib": {"$ref": "#/$defs/observed-dimension"}
+          }
+        },
+        "phase": {
+          "enum": ["create_pending", "needs_review", "refused", "allocated", "release_pending", "released"]
+        },
+        "vm": {
+          "anyOf": [
+            {"$ref": "#/$defs/vm"},
+            {"type": "null"}
+          ]
+        },
+        "release": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["plan_id", "approved_by", "shutdown_verified", "retained_disk_gib"],
+              "properties": {
+                "plan_id": {
+                  "type": "string",
+                  "pattern": "^sha256:[a-f0-9]{64}$"
+                },
+                "approved_by": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                },
+                "shutdown_verified": {"type": "boolean"},
+                "retained_disk_gib": {
+                  "anyOf": [
+                    {"type": "number", "exclusiveMinimum": 0},
+                    {"type": "null"}
+                  ]
+                }
+              }
+            },
+            {"type": "null"}
+          ]
+        }
+      }
+    }
+  }
+}

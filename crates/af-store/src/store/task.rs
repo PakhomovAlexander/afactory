@@ -29,6 +29,7 @@ pub mod collection;
 mod delivery;
 pub use delivery::validate_optimization_delivery;
 pub mod execution;
+mod gate_decision;
 pub mod gate_retry;
 mod lease;
 pub mod planning;
@@ -39,7 +40,7 @@ pub mod journal;
 pub mod review_integration;
 pub use journal::{
     is_beside_transitions, is_execution_started, is_provider_event, is_transition,
-    read_execution_started, read_provider_event, read_task_transition,
+    read_execution_started, read_gate_decision, read_provider_event, read_task_transition,
 };
 mod source;
 
@@ -107,6 +108,7 @@ pub fn revision_provenance_inputs(cas: &Cas, revision: &TaskRevisionV1) -> Vec<S
         let record = found.is_some_and(|e| {
             [
                 TASK_INPUT_BINDINGS_V1,
+                af_contracts::task::cluster_placement::CLUSTER_TASK_PLACEMENT_V1,
                 af_contracts::task::project_brief::PROJECT_BRIEF_CAPTURE_V1,
                 af_contracts::task::project_brief::PROJECT_BRIEF_RECEIPT_V1,
                 // A continuation's findings and a Task's read-first record (ADR-0212).
@@ -390,6 +392,7 @@ pub struct TaskProjection {
     /// was last seen alive, and the expiry of its lease (ADR-0209).
     previous_writer: (u64, u64),
     resume_phase: Option<TaskPhaseV1>,
+    pub gate_decision: Option<task::gate_decision::TaskGateDecidedV1>,
     recording_recovery: Option<recording::RecordingRecovery>,
     recording_report: Option<recording::RecordingRecovery>,
     decisions: BTreeMap<String, Decision>,
@@ -599,8 +602,44 @@ fn plan_for_revision(
     revision_id: &str,
     revision: &TaskRevisionV1,
 ) -> Result<ExecutionPlan, StoreError> {
-    let plan: ExecutionPlan = payload(cas, id, task::EXECUTION_PLAN_V4)?;
+    let plan: ExecutionPlan = payload(cas, id, task::EXECUTION_PLAN_V6)?;
     plan.validate().map_err(conflict)?;
+    for binding in plan.bindings.values() {
+        if matches!(
+            binding.execution,
+            task::plan::WorkerExecutionV4::Model { .. }
+        ) {
+            binding
+                .execution
+                .validate_provider(
+                    cas.provider_catalog()
+                        .ok_or_else(|| conflict("Task Store lacks compiled Provider authority"))?,
+                )
+                .map_err(conflict)?;
+        }
+    }
+    if cas.provider_catalog().is_some() {
+        let engine: af_graph::task::TaskEngineV5 = serde_json::from_value(
+            cas.get_json(&plan.engine_id)
+                .map_err(|error| artifact_read_error(&plan.engine_id, error))?,
+        )?;
+        engine.validate().map_err(conflict)?;
+        let recorded = envelope(
+            cas,
+            &plan.compiled_graph_id,
+            af_graph::task::COMPILED_TASK_V5,
+        )?;
+        if recorded.input_artifacts != [revision_id.to_owned(), plan.engine_id.clone()]
+            || recorded.subject_snapshot_id.is_some()
+            || recorded.producer != af_graph::task::compiled_task_producer()
+        {
+            return Err(conflict(
+                "Compiled Task graph has incorrect engine or revision lineage",
+            ));
+        }
+        let graph: af_graph::task::CompiledTask = serde_json::from_value(recorded.payload)?;
+        graph.validate_schema().map_err(conflict)?;
+    }
     if plan.task_revision_id != revision_id
         || plan.authority != revision.authority
         || plan.limits != revision.limits
@@ -1326,6 +1365,9 @@ impl TaskProjection {
                     self.phase = TaskPhaseV1::Waiting { reason: *reason };
                 }
                 TaskChangeV1::Resumed {} => {
+                    if self.gate_rejected() {
+                        return Err(conflict("A rejected Gate Decision cannot resume execution"));
+                    }
                     let prior = self
                         .resume_phase
                         .take()
@@ -1366,6 +1408,16 @@ impl TaskProjection {
                     }
                     let result: TaskResultV1 = payload(cas, result_id, task::TASK_RESULT_V1)?;
                     result.validate().map_err(conflict)?;
+                    if self.gate_rejected() != (result.domain_conclusion == "gate_rejected")
+                        || (self.gate_rejected()
+                            && (result.acceptance != TaskAcceptanceV1::Unsatisfied
+                                || result.execution == task::TaskExecutionV1::Completed
+                                || self.run_reports.is_empty()))
+                    {
+                        return Err(conflict(
+                            "Task result differs from the native Gate Decision",
+                        ));
+                    }
                     if result.acceptance == TaskAcceptanceV1::Satisfied
                         && matches!(self.phase, TaskPhaseV1::Waiting { .. })
                     {
@@ -1548,6 +1600,14 @@ fn fold_task_event(
             .apply_gate_retried(cas, event, &retry)?;
         return Ok(());
     }
+    if event.event_type == EventType::TaskGateDecidedV1 {
+        let value = journal::read_gate_decision(event)?;
+        state
+            .as_mut()
+            .ok_or_else(|| conflict("Task Gate Decision precedes genesis"))?
+            .apply_gate_decision(cas, event, &value)?;
+        return Ok(());
+    }
     if event.event_type == EventType::TaskProviderEventV1 {
         let value = read_provider_event(event)?;
         state
@@ -1604,6 +1664,7 @@ fn fold_task_event(
             last_time: transition.now_unix_ms,
             previous_writer: (transition.now_unix_ms, *lease_until_unix_ms),
             resume_phase: None,
+            gate_decision: None,
             recording_recovery: None,
             recording_report: None,
             decisions: BTreeMap::new(),

@@ -1,4 +1,5 @@
 //! Machine-local suspension never asks a disabled harness anything.
+use af_contracts::schema_versions::PROVIDER_STATUS_FILE;
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -99,10 +100,7 @@ fn disable_status_catalog_setup_and_enable_are_token_free_and_survive_processes(
     );
     let status = success(run(home, &["provider", "status", "--usage", "--json"]));
     let status: Value = serde_json::from_slice(&status.stdout).unwrap();
-    crate::schemas::valid(
-        &crate::schemas::validator("provider-status-v6.json"),
-        &status,
-    );
+    crate::schemas::valid(&crate::schemas::validator(PROVIDER_STATUS_FILE), &status);
     let row = status["providers"]
         .as_array()
         .unwrap()
@@ -163,10 +161,7 @@ fn long_registered_id_can_be_disabled_reported_and_enabled_across_processes() {
     );
     let output = success(run(home, &["provider", "status", "--usage", "--json"]));
     let status: Value = serde_json::from_slice(&output.stdout).unwrap();
-    crate::schemas::valid(
-        &crate::schemas::validator("provider-status-v6.json"),
-        &status,
-    );
+    crate::schemas::valid(&crate::schemas::validator(PROVIDER_STATUS_FILE), &status);
     assert_eq!(status["providers"][0]["id"], id);
     assert_eq!(status["providers"][0]["auth"], "not_probed");
     assert!(!run(home, &["provider", "models", &id]).status.success());

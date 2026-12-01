@@ -61,7 +61,7 @@
       "wall_ms": 45000
     },
     "providers": {},
-    "schema": "af.task-run-authority/2"
+    "schema": "af.task-run-authority/3"
   },
   "revision": {
     "artifact_id": "<run:1>",
@@ -239,10 +239,10 @@
       "operation_id": "capture@1",
       "run_id": "task-file-adapter-v1"
     },
-    "type": "af/ExecutionPlan@4"
+    "type": "af/ExecutionPlan@6"
   },
   "inspection": {
-    "schema": "af/task-inspection@22",
+    "schema": "af/task-inspection@24",
     "task_id": "cold-only",
     "revision_id": "<run:1>",
     "phase": {

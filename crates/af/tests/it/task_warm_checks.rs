@@ -7,6 +7,7 @@
 //! `RUSTUP_AUTO_INSTALL=0`, so a warm key here proves no toolchain download was needed. A Task
 //! without `[warm]` is compared with exact current-format documents from two independent runs.
 
+use af_contracts::schema_versions::TASK_INSPECTION_FILE;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -295,8 +296,33 @@ fn start_with(fixture: &Fixture, extra: &[(&str, &Path)], task_id: &str, expecte
     );
     assert_eq!(code, expected, "{stderr}\n{stdout}");
     let outcome: Value = serde_json::from_str(stdout.trim()).unwrap();
-    schemas::valid(&schemas::validator("task-inspection-v22.json"), &outcome);
+    schemas::valid(&schemas::validator(TASK_INSPECTION_FILE), &outcome);
     outcome
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn produce_warm_cache(
+    account: &Path,
+    cache: &Path,
+    state_home: &Path,
+    blocked: &Path,
+    store: &Path,
+) {
+    let mut fixture = fixture(code_policy(
+        BUILD,
+        60_000,
+        false,
+        Some("build_cache = [\"cargo_target\"]"),
+    ));
+    fixture.state = store.to_owned();
+    let extra = &[
+        ("AF_TEST_WAKE_ACCOUNT_HOME", account),
+        ("XDG_CACHE_HOME", cache),
+        ("XDG_STATE_HOME", state_home),
+        ("AF_TEST_STORAGE_PRODUCER_BLOCKED", blocked),
+    ];
+    let outcome = start_with(&fixture, extra, "fleet-stage-overlap", 0);
+    assert_eq!(observations(&outcome)[0]["eligible"], true);
 }
 
 fn cas(fixture: &Fixture) -> Cas {

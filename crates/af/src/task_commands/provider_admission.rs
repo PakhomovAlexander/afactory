@@ -4,7 +4,7 @@ use af_contracts::json::SAFE_INTEGER_MAX;
 use af_graph::task::OperatorAttemptCost;
 
 pub(super) const TASK_CATALOG_SCHEMA: &str = "af.task-catalog/2";
-pub(super) const RUN_AUTHORITY_SCHEMA: &str = "af.task-run-authority/2";
+pub(super) const RUN_AUTHORITY_SCHEMA: &str = "af.task-run-authority/3";
 
 /// The allowance a catalog that declares no explicit Provider admission cost receives.
 const DEFAULT_ADMISSION: OperatorAttemptCost = OperatorAttemptCost {
@@ -40,11 +40,7 @@ pub(super) fn restore_cost(
     cas: &Cas,
     authority: &RunAuthority,
 ) -> Result<OperatorAttemptCost, String> {
-    if authority.schema != RUN_AUTHORITY_SCHEMA {
-        return Err(format!(
-            "Task run authority requires schema {RUN_AUTHORITY_SCHEMA}"
-        ));
-    }
+    authority.validate_schema()?;
     validate(&authority.provider_admission)?;
     let bytes = cas.get(&authority.catalog_id).map_err(|e| e.to_string())?;
     let catalog: TaskCatalog = super::parse(std::path::Path::new("catalog.toml"), &bytes)?;
@@ -60,7 +56,8 @@ pub(super) fn doctor(args: crate::cli::DoctorArgs) -> Result<i32, String> {
     let (repo, state) = crate::project::resolve_inspect(&args.inspect)?;
     let (_, state) = state_path(&repo, state.as_deref())?;
     require_store(&state)?;
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let mut store = EventStore::open(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     let id = &args.task_id;
     let projection = store
@@ -75,17 +72,18 @@ pub(super) fn doctor(args: crate::cli::DoctorArgs) -> Result<i32, String> {
     if matches!(projection.phase, TaskPhaseV1::Finished { .. }) {
         return Err("A finished Task cannot run another admission".into());
     }
+    crate::cluster::placement::refuse_local_execution(&cas, &projection.revision)?;
     let authority: RunAuthority = serde_json::from_value(
         cas.get_json(&projection.revision.authority.policy_id)
             .map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
     let mut compiler = planning::restore(&cas, &projection, &authority)?;
-    let plan: ExecutionPlan = artifact(&cas, &args.confirm_plan, EXECUTION_PLAN_V4)?;
+    let plan: ExecutionPlan = artifact(&cas, &args.confirm_plan, EXECUTION_PLAN_V6)?;
     if plan.preparation.is_some() {
         return Err("Provider doctor requires an executable native Task plan".into());
     }
-    let graph: CompiledTask = artifact(&cas, &plan.compiled_graph_id, COMPILED_TASK_V4)?;
+    let graph: CompiledTask = artifact(&cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
     compiler = restore_experimental_slots(compiler, &graph)?;
     let root = &graph
         .calls
@@ -110,6 +108,7 @@ pub(super) fn doctor(args: crate::cli::DoctorArgs) -> Result<i32, String> {
         &compiler,
         &state,
         &repo,
+        id,
     )?;
     let models = model_bindings(&plan, &graph, &adapters)?;
     let domain = ProviderTaskDomain {
@@ -133,6 +132,7 @@ pub(super) fn doctor(args: crate::cli::DoctorArgs) -> Result<i32, String> {
     let lease = recovery::take_lease(&cas, &mut store, id, &format!("cli-{}", writer_pid()))?;
     let outcome: Result<bool, String> = (|| {
         confirm_current_plan(&cas, &store, id, Some(&args.confirm_plan))?;
+        authority.authorize_placement_execution()?;
         store
             .recover_task_attempts(&cas, &lease)
             .map_err(|e| e.to_string())?;
@@ -167,7 +167,7 @@ mod tests {
     use serde_json::{Value, json};
 
     const CATALOG: &str = r#"{"schema":"af.task-catalog/2","no_match":"refuse","packages":{},"independence":{"command_workers_by_package":true,"distinct_principals":true,"distinct_providers":false,"distinct_models":false},"providers":{}}"#;
-    const AUTHORITY: &str = r#"{"schema":"af.task-run-authority/2","provider_admission":{"tokens":4096,"wall_ms":45000},"engine_id":"engine","catalog_id":"catalog","no_match":"refuse","packages":{},"independence":{"command_workers_by_package":true,"distinct_principals":true,"distinct_providers":false,"distinct_models":false},"providers":{}}"#;
+    const AUTHORITY: &str = r#"{"schema":"af.task-run-authority/3","provider_admission":{"tokens":4096,"wall_ms":45000},"engine_id":"engine","catalog_id":"catalog","no_match":"refuse","packages":{},"independence":{"command_workers_by_package":true,"distinct_principals":true,"distinct_providers":false,"distinct_models":false},"providers":{}}"#;
 
     fn catalog(value: Value) -> Result<OperatorAttemptCost, String> {
         let catalog = serde_json::from_value(value).map_err(|e| e.to_string())?;
@@ -249,7 +249,7 @@ mod tests {
                 .unwrap_err()
                 .contains("captured catalog")
         );
-        authority.schema = "af.task-run-authority/1".into();
+        authority.schema = "af.task-run-authority/2".into();
         assert!(restore_cost(&cas, &authority).is_err());
     }
 }

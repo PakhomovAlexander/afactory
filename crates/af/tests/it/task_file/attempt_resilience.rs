@@ -3,6 +3,8 @@
 //! `TaskProviderEvent@1`, so `af task show` names it while it lasts and `af task show --json`
 //! lists it; a failure that outlasts three retries fails the node with its class, and `af task
 //! show` prints that class and the diagnostic's first line.
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
+use af_contracts::schema_versions::TASK_INSPECTION_FILE;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -103,7 +105,7 @@ sys.stdout.write(open(home+'/reviewed').read())
         std::fs::write(&installed, crate::provider_cli::with_probe(stub)).unwrap();
         std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
         let registry = home.join("providers.toml");
-        std::fs::write(&registry,toml::to_string(&serde_json::json!({"version":4,"providers":[{"id":"claude-personal","kind":"claude","auth_dir":home}]})).unwrap()).unwrap();
+        std::fs::write(&registry,toml::to_string(&serde_json::json!({"version":PROVIDER_REGISTRY_VERSION,"providers":[{"id":"claude-personal","kind":"claude","auth_dir":home}]})).unwrap()).unwrap();
         let catalog_path = repo.join(".af/task-catalog.toml");
         let mut catalog: toml::Value =
             toml::from_str(&std::fs::read_to_string(&catalog_path).unwrap()).unwrap();
@@ -251,10 +253,7 @@ fn a_model_at_capacity_is_waited_out_in_its_attempt_and_show_names_the_wait() {
     // The run's result: the retried call completed, and the wait is a recorded event.
     let shown = fixture.show(true);
     let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
-    crate::schemas::valid(
-        &crate::schemas::validator("task-inspection-v22.json"),
-        &shown,
-    );
+    crate::schemas::valid(&crate::schemas::validator(TASK_INSPECTION_FILE), &shown);
     let events = shown["provider_events"].as_array().unwrap();
     assert_eq!(events.len(), 1, "{shown}");
     let record = &events[0]["record"];

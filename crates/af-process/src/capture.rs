@@ -270,6 +270,27 @@ pub fn run_supervised_captured_bounded_observed(
     )
 }
 
+/// An observed capture with a caller-supplied check at the OS spawn boundary.
+pub fn run_supervised_captured_bounded_observed_at_admission(
+    command: &mut Command,
+    input: Option<Vec<u8>>,
+    admission: SpawnAdmission<'_>,
+    exit_policy: ExitPolicy,
+    observer: Option<&OutputObserver>,
+    cap: usize,
+) -> SupervisedCapture {
+    captured_until_with_admission(
+        command,
+        input,
+        admission.deadline,
+        exit_policy,
+        admission.cancellation,
+        observer,
+        Caps::both(cap),
+        admission,
+    )
+}
+
 /// A captured run whose stdin the caller streams, so a large input is never one buffer: the
 /// writer runs on the supervision's scoped thread and may borrow caller state. A writer that
 /// meets a closed pipe stops quietly, as a buffered input does; the exit status then speaks.
@@ -340,6 +361,7 @@ fn captured_until(
         SpawnAdmission {
             deadline,
             cancellation,
+            check: None,
         },
     )
 }
@@ -535,6 +557,7 @@ where
         SpawnAdmission {
             deadline,
             cancellation,
+            check: None,
         },
     )
 }
@@ -580,6 +603,7 @@ where
             admission.cancellation.unwrap_or(&no_cancellation),
             cancellation.unwrap_or(&no_cancellation),
         ],
+        admission.check,
     ) {
         Ok(child) => child,
         Err(error) => return StreamCapture::empty(error),
@@ -716,6 +740,7 @@ mod tests {
                 SpawnAdmission {
                     deadline,
                     cancellation: Some(&flag),
+                    check: None,
                 },
                 deadline + Duration::from_secs(10),
                 ExitPolicy::KillDescendants,

@@ -1,4 +1,4 @@
-//! `af task events ID` (ADR-0250): a Task's log as JSON lines, one `af/task-event@4` document per
+//! `af task events ID` (ADR-0250): a Task's log as JSON lines, one `af/task-event@5` document per
 //! event the Store recorded, followed until the Task settles and ended by one terminal record.
 //! Every line is read from the Task's own log and projection, never from a second record: an
 //! event's `sequence` is the Store's, so the stream is gap-free and `--after N` resumes it.
@@ -81,7 +81,7 @@ pub(crate) fn events(
             let state = view.state;
             let exit_code = TaskEventTerminalV1::exit_code_of(&state);
             write_line(&TaskEventV1::Terminal(TaskEventTerminalV1 {
-                schema: TASK_EVENT_V4.into(),
+                schema: TASK_EVENT_V5.into(),
                 task_id: id.into(),
                 last_sequence: through.saturating_sub(1),
                 state,
@@ -156,7 +156,7 @@ fn entry(
             .map_err(|e| format!("event {} of the Task's log: {e}", event.sequence))
     }
     let mut line = TaskEventEntryV1 {
-        schema: TASK_EVENT_V4.into(),
+        schema: TASK_EVENT_V5.into(),
         task_id: task_id.into(),
         sequence: event.sequence,
         event_id: event.event_id.clone(),
@@ -187,6 +187,12 @@ fn entry(
                 payload(event)?;
             line.at_unix_ms = marker.now_unix_ms;
             line.change = TaskEventChangeV1::ExecutionStarted;
+        }
+        EventType::TaskGateDecidedV1 => {
+            let decision: af_contracts::task::gate_decision::TaskGateDecidedV1 = payload(event)?;
+            line.at_unix_ms = decision.now_unix_ms;
+            line.change = TaskEventChangeV1::GateDecided;
+            line.detail = Some(kind_of(&decision.choice)?);
         }
         EventType::TaskGateRetriedV1 => {
             let retry: af_contracts::task::gate_retry::TaskGateRetriedV1 = payload(event)?;

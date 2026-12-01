@@ -433,6 +433,7 @@ fn capture(
                 &task.kind,
                 delivery,
                 Some(packages),
+                None,
             )?;
             validate_closure(
                 &compiler,
@@ -455,7 +456,7 @@ fn bundle(template: Template, definition: Definition, backlog: bool) -> Result<B
     let template_id = template.id()?;
     let assessment = step_result(&definition.step);
     let mut scenario = Scenario {
-        schema: "af/scenario@11".into(),
+        schema: "af/scenario@12".into(),
         inputs: BTreeMap::new(),
         outputs: BTreeMap::from([(definition.result.clone(), Port::Task)]),
         steps: vec![Step {
@@ -536,7 +537,7 @@ fn bundle(template: Template, definition: Definition, backlog: bool) -> Result<B
         }
     }
     let bundle = Bundle {
-        schema: "af/scenario-bundle@11".into(),
+        schema: "af/scenario-bundle@12".into(),
         root: definition.id.clone(),
         definitions: BTreeMap::from([(definition.id, scenario)]),
     };

@@ -139,7 +139,7 @@ impl Fixture {
         ];
         write(
             &bundle,
-            &json!({"schema":"af/scenario-bundle@11","root":"main","definitions":{"main":{"schema":"af/scenario@11","inputs":{},"outputs":{"ok":"boolean"},"steps":steps,"result":{"ok":literal("boolean",json!(true))},"completion":[literal("boolean",json!(true))],"authority":{"task_plans":[],"task_templates":[],"grants":[g],"decision_owners":["owner"]},"limits":{"max_tokens":2000,"max_wall_ms":604800000,"max_dispatches":64}}}}),
+            &json!({"schema":"af/scenario-bundle@12","root":"main","definitions":{"main":{"schema":"af/scenario@12","inputs":{},"outputs":{"ok":"boolean"},"steps":steps,"result":{"ok":literal("boolean",json!(true))},"completion":[literal("boolean",json!(true))],"authority":{"task_plans":[],"task_templates":[],"grants":[g],"decision_owners":["owner"]},"limits":{"max_tokens":2000,"max_wall_ms":604800000,"max_dispatches":64}}}}),
         );
         Self {
             _root: root,
@@ -268,8 +268,8 @@ fn performance_scenario_native_task_submission_lost_response_wait_and_report_com
         json!({"adapter":"service","operation":"observe","destination":"fixture:repository"});
     let candidate = json!({"source":"step","step":"candidate","port":"result"});
     let report = json!({"source":"step","step":"comparison","port":"result"});
-    let bundle = json!({"schema":"af/scenario-bundle@11","root":"performance","definitions":{"performance":{
-        "schema":"af/scenario@11","admission":null,"inputs":{},"outputs":{"candidate":"task","report":"observation"},
+    let bundle = json!({"schema":"af/scenario-bundle@12","root":"performance","definitions":{"performance":{
+        "schema":"af/scenario@12","admission":null,"inputs":{},"outputs":{"candidate":"task","report":"observation"},
         "steps":[
             step("candidate", json!({"kind":"task","target":{"repo":f.repo,"state":task_state,
                 "task_id":"pagination-cli","plan_id":plan["plan_id"],"revision_id":plan["revision_id"],"max_tokens":1000}}),json!({}),"task"),
@@ -283,7 +283,7 @@ fn performance_scenario_native_task_submission_lost_response_wait_and_report_com
             "projection":{"kind":"observation_satisfied"}}],
         "authority":{"task_plans":[plan["plan_id"]],"task_templates":[],"grants":[submit,observe],"decision_owners":[]},
         "limits":{"max_tokens":1000,"max_wall_ms":3600000,"max_dispatches":8}}}});
-    valid("scenario-bundle-v11.json", &bundle);
+    valid("scenario-bundle-v12.json", &bundle);
     write(&f.bundle, &bundle);
     std::fs::write(
         f.machine.join("lose-response"),
@@ -619,6 +619,74 @@ fn cli_rejects_unauthorized_actions_stale_pins_and_corrupt_state() {
         assert_eq!(journal(), corrupt);
     }
     assert!(!f.owned.join("note").exists());
+}
+
+#[test]
+fn show_and_list_read_current_validated_scenario_state() {
+    let f = Fixture::bare();
+    let show = ["scenario", "show", "inspect"];
+    let list = ["scenario", "list"];
+    let assert_refusal = |args: &[&str], expected: &str| {
+        let error = value(output(&f.repo, &f.state, args), 1);
+        assert!(
+            error["error"].as_str().unwrap().contains(expected),
+            "{error}"
+        );
+    };
+    for args in [&show[..], &list] {
+        assert_refusal(args, "Scenario Store does not exist");
+    }
+    assert!(!f.state.exists());
+
+    let started = f.start("inspect");
+    assert_eq!(cli(&f.repo, &f.state, &show), started);
+    let listed = cli(&f.repo, &f.state, &list);
+    valid("scenario-list-v12.json", &listed);
+    assert_eq!(listed["runs"]["inspect"], started);
+    assert_refusal(&["scenario", "show", "absent"], "Scenario Run not found");
+
+    let cancelled = cli(
+        &f.repo,
+        &f.state,
+        &[
+            "scenario",
+            "cancel",
+            "inspect",
+            "--reason",
+            "inspection test",
+        ],
+    );
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cli(&f.repo, &f.state, &show), cancelled);
+    assert_eq!(cli(&f.repo, &f.state, &list)["runs"]["inspect"], cancelled);
+
+    let c = rusqlite::Connection::open(f.state.join("runs/scenarios.sqlite")).unwrap();
+    c.execute("UPDATE journal SET digest='damaged'", [])
+        .unwrap();
+    for args in [&show[..], &list] {
+        assert_refusal(args, "Corrupt Scenario journal checksum or size");
+    }
+    let document: String = c
+        .query_row("SELECT document FROM journal", [], |r| r.get(0))
+        .unwrap();
+    let mut world: Value = serde_json::from_str(&document).unwrap();
+    world["writer_version"] = json!("invalid");
+    let document = serde_json::to_string(&world).unwrap();
+    c.execute(
+        "UPDATE journal SET document=?1, digest=?2",
+        rusqlite::params![document, af_scenario::contract::digest(document.as_bytes())],
+    )
+    .unwrap();
+    for args in [&show[..], &list] {
+        assert_refusal(
+            args,
+            "Scenario Store was written by another release or version",
+        );
+    }
+    c.execute("DELETE FROM journal", []).unwrap();
+    for args in [&show[..], &list] {
+        assert_refusal(args, "Missing Scenario journal record");
+    }
 }
 
 #[test]
@@ -1426,7 +1494,7 @@ fn child_task_cancellation_between_result_read_and_settlement_wins() {
     let publish = wait_at("cancel-published-1");
     std::fs::write(release_task, []).unwrap();
     let tasks = af_store::EventStore::open_read_only(task_state.join("events.sqlite")).unwrap();
-    let cas = af_store::Cas::open_existing(task_state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(task_state.join("cas")).unwrap();
     let start = Instant::now();
     while tasks
         .task_projection(&cas, "pagination-cli")
@@ -2757,7 +2825,7 @@ fn fresh_read_only_review_template_uses_native_acceptance_without_an_implementat
     assert_eq!(done["status"], "succeeded", "{done}");
     let receipt = &done["frames"]["root"]["steps"][1]["outputs"]["result"]["value"];
     assert_eq!(receipt["result"]["acceptance"], "satisfied");
-    let cas = af_store::Cas::open_existing(task_state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(task_state.join("cas")).unwrap();
     let revision = cas
         .get_artifact(receipt["revision_id"].as_str().unwrap())
         .unwrap();
@@ -2885,7 +2953,7 @@ fn replay_fresh_task_across_opening_handoff(writer_executes: bool) {
     let intent_id = intent["id"].as_str().unwrap();
     let id = format!("scenario-{}", intent_id.trim_start_matches("sha256:"));
     let run_id = task_run_id(&id).unwrap();
-    let cas = af_store::Cas::open_existing(task_state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(task_state.join("cas")).unwrap();
     let store = af_store::EventStore::open_read_only(task_state.join("events.sqlite")).unwrap();
     let opened = store.task_projection(&cas, &id).unwrap().unwrap();
     let plan_id = opened.prepared_plan_id.as_ref().unwrap();
@@ -3074,7 +3142,7 @@ fn fresh_task_recovers_interrupted_opening_with_the_captured_plan() {
         "scenario-{}",
         intent["id"].as_str().unwrap().trim_start_matches("sha256:")
     );
-    let cas = af_store::Cas::open_existing(task_state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(task_state.join("cas")).unwrap();
     let store = af_store::EventStore::open_read_only(task_state.join("events.sqlite")).unwrap();
     let opened = store.task_projection(&cas, &id).unwrap().unwrap();
     assert!(opened.plan_id.is_none());
@@ -3353,8 +3421,8 @@ fn ordinary_scenario_routes_completed_checks_into_one_fresh_repair_and_signed_sa
         let mut publish_repair = publish("publish-repair", "repaired", "approve-repair");
         publish_repair["when"] = repair_if.clone();
         let selected = json!({"source":"select","condition":repair_if,"when_true":binding("repaired"),"when_false":binding("prepare")});
-        let bundle = json!({"schema":"af/scenario-bundle@11","root":"documentation-maintenance","definitions":{"documentation-maintenance":{
-            "schema":"af/scenario@11","admission":null,"inputs":{},"outputs":{"selected":"action"},
+        let bundle = json!({"schema":"af/scenario-bundle@12","root":"documentation-maintenance","definitions":{"documentation-maintenance":{
+            "schema":"af/scenario@12","admission":null,"inputs":{},"outputs":{"selected":"action"},
             "steps":[step("edit",json!({"kind":"fresh_task","template":pinned["template"],"bindings":{}}),json!({}),"task"),
                 prepare("prepare","edit"),decision("approve","prepare"),publish("publish","prepare","approve"),
                 step("checks",json!({"kind":"wait","grant":grant("observe"),"condition":"checks_completed"}),
@@ -3364,7 +3432,7 @@ fn ordinary_scenario_routes_completed_checks_into_one_fresh_repair_and_signed_sa
             "authority":{"task_plans":[],"task_templates":[pinned["template_id"]],
                 "grants":[grant("prepare_candidate_v1"),grant("publish_pr"),grant("observe")],"decision_owners":["owner"]},
             "limits":{"max_tokens":2000,"max_wall_ms":3600000,"max_dispatches":16}}}});
-        valid("scenario-bundle-v11.json", &bundle);
+        valid("scenario-bundle-v12.json", &bundle);
         write(&f.bundle, &bundle);
         assert_eq!(f.start("documentation")["status"], "waiting");
         f.approve("documentation");
@@ -3617,7 +3685,7 @@ fn generated_impl_lifecycle(
     let bundle: Value =
         serde_json::from_slice(&std::fs::read(f.bundle.with_extension("generated.json")).unwrap())
             .unwrap();
-    valid("scenario-bundle-v11.json", &bundle);
+    valid("scenario-bundle-v12.json", &bundle);
     let mut tampered = bundle.clone();
     tampered["definitions"]["impl"]["steps"][0]["operation"]["template"]["document"]["goal"] =
         json!("unapproved goal");
@@ -3683,7 +3751,7 @@ fn generated_impl_lifecycle(
             let snapshot = outcome["candidate_snapshot_id"]
                 .as_str()
                 .expect("native partial candidate retained");
-            let cas = af_store::Cas::open_existing(task_state.join("cas")).unwrap();
+            let cas = crate::common::open_existing_task_cas(task_state.join("cas")).unwrap();
             let (_, manifest) = af_source_git::task::read_snapshot(&cas, snapshot).unwrap();
             assert!(manifest.get("repair-stage").is_some());
             assert!(
@@ -3869,7 +3937,7 @@ fn generated_impl_lifecycle(
         );
     }
     // Every repair has native captured completed-CI evidence and the predecessor source.
-    let cas = af_store::Cas::open_existing(task_state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(task_state.join("cas")).unwrap();
     let mut evidence_count = 0;
     for task in done["fresh_tasks"].as_object().unwrap().values() {
         let revision = cas
@@ -4210,8 +4278,8 @@ fn recorded_observation_results_are_partial_then_final_and_new_occurrences_chang
         json!({"adapter":"service","operation":"observe","destination":"fixture:repository"});
     let result = json!({"source":"step","step":"sample","port":"result"});
     let inputs = json!({"subject":literal("text",json!("sensor")),"revision":literal("text",json!("head-1"))});
-    let bundle = json!({"schema":"af/scenario-bundle@11","root":"sensor","definitions":{"sensor":{
-        "schema":"af/scenario@11","inputs":{},"outputs":{"report":"observation"},
+    let bundle = json!({"schema":"af/scenario-bundle@12","root":"sensor","definitions":{"sensor":{
+        "schema":"af/scenario@12","inputs":{},"outputs":{"report":"observation"},
         "steps":[step("sample",json!({"kind":"wait","grant":observe,"condition":"sampled"}),inputs.clone(),"observation"),step("finish",json!({"kind":"wait","grant":observe,"condition":"finished"}),inputs,"observation")],
         "result":{"report":result},"completion":[literal("boolean",json!(true))],
         "authority":{"task_plans":[],"task_templates":[],"grants":[observe],"decision_owners":[]},
@@ -4667,7 +4735,7 @@ fn template_local_workers_are_captured_once_retained_and_restored_after_deletion
             &task_state,
             &["task", "gc", "--older-than", "0", "--keep", "0", "--apply"],
         );
-        let cas = af_store::Cas::open_existing(task_state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(task_state.join("cas")).unwrap();
         let authority = cas
             .get_json(pinned["template"]["authority_id"].as_str().unwrap())
             .unwrap();
@@ -4918,7 +4986,7 @@ fn template_local_workers_are_captured_once_retained_and_restored_after_deletion
     assert_eq!(done["fresh_tasks"].as_object().unwrap().len(), 2);
     for (index, pin) in pins.iter().enumerate() {
         let receipt = &done["frames"]["root"]["steps"][index]["outputs"]["result"]["value"];
-        let cas = af_store::Cas::open_existing(task_state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(task_state.join("cas")).unwrap();
         let revision = cas
             .get_artifact(receipt["revision_id"].as_str().unwrap())
             .unwrap();
@@ -5240,7 +5308,7 @@ fn template_repin_refuses_conflicting_corrupt_and_duplicate_durable_records() {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    let cas = af_store::Cas::open_existing(task_state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(task_state.join("cas")).unwrap();
     let mut policy: Value = serde_json::from_slice(&std::fs::read(&f.policy).unwrap()).unwrap();
     policy["task_templates"] = json!([pinned["template_id"]]);
     write(&f.policy, &policy);
@@ -5345,7 +5413,7 @@ fn template_repin_refuses_conflicting_corrupt_and_duplicate_durable_records() {
         for sequence in &sequences {
             db.execute(
                 "INSERT INTO events (envelope, run_id,sequence,event_id,type,occurred_at,artifact_refs,payload)
-                 VALUES ('review.kernel/RunEvent@5', ?1,?2,?3,?4,'2026-11-13T00:00:00Z',?5,?6)",
+                 VALUES ('review.kernel/RunEvent@6', ?1,?2,?3,?4,'2026-11-13T00:00:00Z',?5,?6)",
                 rusqlite::params![run, sequence, format!("corrupt-{sequence}"), original.0, original.2, original.1],
             ).unwrap();
         }
@@ -5536,7 +5604,7 @@ fn scoped_startup_native_preflight_refuses_command_template_before_zero_task_dis
     let scope = json!({"schema":"af/implementation-startup-scope@2", "owner":"owner", "recipe_id":af_scenario::contract::hash(&typed).unwrap(),
         "repo":template["repo"], "task_state":template["state"], "repository_id":template["repository_id"], "source_commit":commit.trim(), "source_content_digest":template["source_content_digest"],
         "repository":"owner/project", "destination_repository_id":1,"actor_id":2,"actor_login":"owner", "branch_prefix":"implementation/", "base":"main", "grants":[],
-        "templates":{pinned["template_id"].as_str().unwrap():{"fixture/worker":{"provider":"codex-personal","provider_kind":"codex","model":"gpt-6.1-sol","effort":"medium"}}},
+        "templates":{pinned["template_id"].as_str().unwrap():{"fixture/worker":{"provider":"codex-personal","provider_kind":"codex","model":"gpt-6.2-sol","effort":"medium"}}},
         "limits":typed.definitions["main"].limits,"max_repairs":0,"expires_unix_ms":8_000_000_000_000_u64});
     let mut policy: Value = serde_json::from_slice(&std::fs::read(&f.policy).unwrap()).unwrap();
     policy["task_templates"] = json!([pinned["template_id"]]);

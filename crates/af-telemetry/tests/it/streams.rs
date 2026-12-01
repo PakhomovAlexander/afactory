@@ -11,6 +11,27 @@ use af_telemetry::stream::{Harness, Release, Released, Stream, Tap, TapOptions, 
 use af_telemetry::subscriber::{RecordedSpan, SpanIdentity};
 use serde_json::{Value, json};
 
+/// Exercise projection and release with an injected parser, independently of any runner.
+#[derive(Debug)]
+pub(super) struct FixtureParser(pub Harness);
+
+impl af_provider_api::HarnessStreamParser for FixtureParser {
+    fn parse(&self, line: &[u8]) -> Option<af_provider_api::DecodedStreamEvent> {
+        use af_provider_api::DecodedStreamEvent;
+        if self.0 != Harness::Antigravity {
+            return DecodedStreamEvent::decode(line, "type");
+        }
+        let frame = DecodedStreamEvent::decode(line, "event")?;
+        let body = match frame.kind() {
+            "init" => "init",
+            "step_update" => "step_update",
+            "result" => "result",
+            _ => return Some(frame),
+        };
+        Some(frame.with_body(body))
+    }
+}
+
 /// A writer with an open `af.harness` span, and the tap's options below it.
 fn harness(root: &std::path::Path, level: Level, kind: Harness) -> (Writer, TapOptions) {
     harness_with(root, level, kind, |_| {})
@@ -38,6 +59,11 @@ fn harness_with(
         .unwrap();
     let options = TapOptions {
         harness: kind,
+        parser: match kind {
+            Harness::Claude => &FixtureParser(Harness::Claude),
+            Harness::Codex => &FixtureParser(Harness::Codex),
+            Harness::Antigravity => &FixtureParser(Harness::Antigravity),
+        },
         parent: SpanIdentity {
             span: RecordedSpan {
                 span_id,
@@ -51,11 +77,13 @@ fn harness_with(
         provider: match kind {
             Harness::Claude => "anthropic",
             Harness::Codex => "openai",
+            Harness::Antigravity => "google",
         },
         bound_model: Some("claude-fixture-1".into()),
         tools: match kind {
             Harness::Claude => vec!["Read".into(), "Bash".into()],
             Harness::Codex => vec!["command_execution".into(), "mcp_tool_call".into()],
+            Harness::Antigravity => vec!["view_file".into(), "run_command".into()],
         },
         frame_max_bytes: 64 * 1024,
         content_allowance_bytes: 16 << 20,
@@ -709,7 +737,7 @@ fn telemetry_harness_ids_never_published_live() {
     let token = format!("sk-ant-{}", "Ab9".repeat(12));
     let challenge = "https://claude.ai/oauth/authorize?code=1".to_string();
     let plain = "msg_01PlainIdentifier".to_string();
-    for kind in [Harness::Claude, Harness::Codex] {
+    for kind in [Harness::Claude, Harness::Codex, Harness::Antigravity] {
         let dir = tempfile::tempdir().unwrap();
         let (writer, options) = harness(dir.path(), Level::Spans, kind);
         let mut tap = Tap::new(&writer, options);
@@ -732,6 +760,11 @@ fn telemetry_harness_ids_never_published_live() {
                 json!({"type":"item.completed","item":{"id":challenge,"type":"command_execution","exit_code":0,"status":"completed"}}),
                 json!({"type":"item.completed","item":{"id":plain,"type":"agent_message","text":"ok"}}),
                 json!({"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}),
+            ],
+            Harness::Antigravity => vec![
+                json!({"event":"init","conversation_id":token,"init":{"model":"claude-fixture-1"}}),
+                json!({"event":"step_update","step_update":{"conversation_id":challenge,"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"ok","usage":{"input_tokens":1,"output_tokens":1,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":2}}}),
+                json!({"event":"result","result":{"conversation_id":plain,"status":"SUCCESS","response":"ok","num_turns":1,"usage":{"input_tokens":1,"output_tokens":1,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":2}}}),
             ],
         }
         .iter()

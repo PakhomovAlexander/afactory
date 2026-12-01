@@ -3,6 +3,7 @@ use crate::{
     task_cli::copy_tree,
     task_report::{git, text, workspace},
 };
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
 use af_store::Cas;
 use serde_json::{Value, json};
 use std::{
@@ -394,7 +395,7 @@ distinct_models = true
         fs::set_permissions(codex, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(
             root.join("providers.toml"),
-            toml::to_string(&json!({"version":4,"providers":[
+            toml::to_string(&json!({"version":PROVIDER_REGISTRY_VERSION,"providers":[
                 {"id":format!("portable-{issue}"),"kind":"codex","auth_dir":provider_home}
             ]}))
             .unwrap(),
@@ -508,7 +509,7 @@ fn the_same_portable_triage_runs_in_two_clean_receivers_with_typed_issue_sources
             }}),
         );
         let bundle = ok(receiver.prepare(Some(&bindings)));
-        schemas::valid(&schemas::validator("scenario-bundle-v11.json"), &bundle);
+        schemas::valid(&schemas::validator("scenario-bundle-v12.json"), &bundle);
         let bundle_path = receiver.root.join("prepared.json");
         save(&bundle_path, &bundle);
         let root = &bundle["definitions"][bundle["root"].as_str().unwrap()];
@@ -1383,12 +1384,35 @@ fn portable_backlog_scheduler_enrolls_once_and_replays_two_daily_batches() {
 
 #[test]
 fn portable_backlog_settles_and_dispatches_the_frozen_batch_in_two_receivers() {
+    use af_pipeline_config::task::catalog::{TaskWorkerManifest, TaskWorkerRunner};
+
     let directory = tempfile::tempdir().unwrap();
     let parent = directory.path().canonicalize().unwrap();
     let mut receipts = Vec::new();
+    let artifact_path = workspace().join(BACKLOG);
+    let artifact = read(&artifact_path);
     schemas::valid(
         &schemas::validator("backlog-scenario-artifact-v1.json"),
-        &read(&workspace().join(BACKLOG)),
+        &artifact,
+    );
+    let author_path = artifact_path
+        .parent()
+        .unwrap()
+        .join(
+            artifact["packages"]["backlog/daily-author"]["path"]
+                .as_str()
+                .unwrap(),
+        )
+        .join("worker.toml");
+    let author: TaskWorkerManifest =
+        toml::from_str(&fs::read_to_string(author_path).unwrap()).unwrap();
+    assert_eq!(
+        author.runner,
+        TaskWorkerRunner::Model {
+            provider_kind: "codex".into(),
+            model: "gpt-6.2-sol".into(),
+            effort: "medium".into(),
+        }
     );
     for issue in [303, 404, 505] {
         let receiver = Receiver::for_artifact(parent.join(issue.to_string()), issue, BACKLOG);
@@ -1406,7 +1430,7 @@ fn portable_backlog_settles_and_dispatches_the_frozen_batch_in_two_receivers() {
 
         save(&receiver.input, &reference);
         let bundle = ok(receiver.prepare_artifact(BACKLOG, None));
-        schemas::valid(&schemas::validator("scenario-bundle-v11.json"), &bundle);
+        schemas::valid(&schemas::validator("scenario-bundle-v12.json"), &bundle);
         let bundle_path = receiver.root.join("prepared.json");
         save(&bundle_path, &bundle);
         let root = &bundle["definitions"]["daily-backlog"];
@@ -1873,6 +1897,15 @@ fn portable_backlog_bounds_distinct_citations_and_holds_an_omitted_duplicate() {
 }
 
 fn start_backlog_ant(receiver: &Receiver, id: &str, batch: &Value) -> (String, Value) {
+    start_backlog_ant_at(receiver, id, batch, None)
+}
+
+fn start_backlog_ant_at(
+    receiver: &Receiver,
+    id: &str,
+    batch: &Value,
+    clock: Option<u64>,
+) -> (String, Value) {
     let ant_path = receiver.root.join("ant.json");
     let policy_path = receiver.root.join("policy.json");
     if !policy_path.exists() {
@@ -1890,12 +1923,8 @@ fn start_backlog_ant(receiver: &Receiver, id: &str, batch: &Value) -> (String, V
     let bundle = ok(receiver.prepare_artifact(BACKLOG, None));
     let root = &bundle["definitions"]["daily-backlog"];
     let limits = root["limits"].clone();
-    let due = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        / 60
-        * 60_000;
+    let now = clock.unwrap_or_else(|| af_scenario::runtime::now().unwrap());
+    let due = now / 60_000 * 60_000;
     let hour = due / 3_600_000 % 24;
     let minute = due / 60_000 % 60;
     let before_due = (due - 1).to_string();
@@ -1930,8 +1959,10 @@ fn start_backlog_ant(receiver: &Receiver, id: &str, batch: &Value) -> (String, V
     ]
     .concat());
     ant(&["enable", id, "--now", &before_due]);
-    // Use the same real clock for the dispatch deadline on tick and on resume.
-    let tick = ant(&["tick"]);
+    let tick = match clock {
+        Some(now) => ant(&["tick", "--now", &now.to_string()]),
+        None => ant(&["tick"]),
+    };
     let shown = ant(&["show", id]);
     let occurrences = shown["occurrences"].as_array().unwrap();
     assert_eq!(occurrences.len(), 1);
@@ -3123,15 +3154,7 @@ fn configured_backlog_state(store: &Path) -> (Value, Value) {
     (publication, state)
 }
 
-#[test]
-fn portable_backlog_jira_reconciles_one_create_with_stable_id_and_human_edits() {
-    let directory = tempfile::tempdir().unwrap();
-    let receiver = Receiver::for_artifact(
-        directory.path().canonicalize().unwrap().join("receiver"),
-        509,
-        BACKLOG,
-    );
-    configure_backlog_receiver_fault_bounds(&receiver, 24);
+fn start_jira_backlog(receiver: &Receiver, now: u64) -> (PathBuf, String, Value) {
     let fake = receiver.root.join("fake-jira");
     fs::create_dir(&fake).unwrap();
     let script = include_str!("../../../../../scripts/project-backlog-jira.py");
@@ -3142,23 +3165,23 @@ fn portable_backlog_jira_reconciles_one_create_with_stable_id_and_human_edits() 
     let (implementation, entrypoint) = script.split_once("\nif __name__ == ").unwrap();
     let executable = format!("{implementation}\n{fixture}\nif __name__ == {entrypoint}");
     let reference = capture_backlog_intake(
-        &receiver,
+        receiver,
         Some(BacklogFixture::Jira(&executable)),
         true,
         false,
     );
     let project = ok(receiver.af(&["project", "show", "--json"]));
-    let store = Path::new(project["store"].as_str().unwrap());
+    let store = PathBuf::from(project["store"].as_str().unwrap());
     private_write(&store.join("backlog-jira-adapter"), executable);
     // Check the receiver refuses an unpinned executable before reserving a transport attempt.
     let adapter = store.join("backlog-jira-adapter");
     let original = fs::read(&adapter).unwrap();
     fs::write(&adapter, "changed").unwrap();
-    let (run, first) = start_backlog_ant(&receiver, "jira-backlog", &reference);
-    assert_eq!(first["status"], "waiting", "{}", first["failure"]);
+    let (run, first) = start_backlog_ant_at(receiver, "jira-backlog", &reference, Some(now));
+    assert_eq!(first["status"], "waiting", "unpinned adapter: {first}");
     assert!(!fake.join("requests").exists());
     assert!(
-        configured_backlog_state(store).0["attempt_ids"]
+        configured_backlog_state(&store).0["attempt_ids"]
             .as_array()
             .unwrap()
             .is_empty()
@@ -3168,17 +3191,70 @@ fn portable_backlog_jira_reconciles_one_create_with_stable_id_and_human_edits() 
         &store.join("backlog-jira-credential"),
         r#"{"email":"fixture@example.invalid","api_token":"fixture_token"}"#,
     );
-    let resume = || {
-        ok(receiver.af(&[
-            "scenario",
-            "resume",
-            &run,
-            "--state",
-            receiver.scenarios.to_str().unwrap(),
-            "--json",
-        ]))
+    (store, run, first)
+}
+
+fn jira_dispatch(run: &Value) -> &Value {
+    &run["frames"]["root"]["steps"][2]
+}
+
+#[track_caller]
+fn resume_jira_backlog(
+    receiver: &Receiver,
+    run: &str,
+    at: u64,
+    stage: &str,
+    status: &str,
+) -> Value {
+    let result = ok(receiver.af(&[
+        "scenario",
+        "resume",
+        run,
+        "--state",
+        receiver.scenarios.to_str().unwrap(),
+        "--now",
+        &at.to_string(),
+        "--json",
+    ]));
+    assert_eq!(
+        result["status"],
+        status,
+        "{stage} at {at}: failure={}, waiting={}, dispatch={}",
+        result["failure"],
+        result["waiting"],
+        jira_dispatch(&result)
+    );
+    result
+}
+
+#[test]
+fn portable_backlog_jira_reconciles_one_create_with_stable_id_and_human_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    let receiver = Receiver::for_artifact(
+        directory.path().canonicalize().unwrap().join("receiver"),
+        509,
+        BACKLOG,
+    );
+    configure_backlog_receiver_fault_bounds(&receiver, 24);
+    let now = af_scenario::runtime::now().unwrap();
+    let (store, run, first) = start_jira_backlog(&receiver, now);
+    let store = store.as_path();
+    let fake = receiver.root.join("fake-jira");
+    // Advance the Scenario clock by one millisecond per resume. The native adapter
+    // still runs against the real per-dispatch timeout with the remaining allowance.
+    let mut iteration = 0;
+    let mut resume = |stage: &str, status: &str| {
+        iteration += 1;
+        let result = resume_jira_backlog(&receiver, &run, now + iteration, stage, status);
+        assert_eq!(
+            jira_dispatch(&result)["deadline_unix_ms"],
+            jira_dispatch(&first)["deadline_unix_ms"],
+            "{stage}, resume {iteration}: {}",
+            result["failure"]
+        );
+        result
     };
-    assert_eq!(resume()["status"], "waiting");
+    resume("create with lost response", "waiting");
     assert!(fake.join("issue.json").is_file());
     for (mode, reason) in [
         ("delayed", "not_observed"),
@@ -3186,22 +3262,34 @@ fn portable_backlog_jira_reconciles_one_create_with_stable_id_and_human_edits() 
         ("wrong-publisher", "identity_conflict"),
     ] {
         fs::write(fake.join("mode"), mode).unwrap();
-        assert_eq!(resume()["status"], "waiting");
+        let resumed = resume(mode, "waiting");
         let (publication, state) = configured_backlog_state(store);
         assert!(publication["receipt_id"].is_null());
-        assert_eq!(state["outcome"]["kind"], reason);
+        assert_eq!(
+            state["outcome"]["kind"], reason,
+            "{mode}: failure={}, waiting={}",
+            resumed["failure"], resumed["waiting"]
+        );
     }
     fs::write(fake.join("mode"), "delayed").unwrap();
     for count in 5..=15 {
-        assert_eq!(resume()["status"], "waiting");
+        let resumed = resume(&format!("delayed visibility, attempt {count}"), "waiting");
         let (pending, _) = configured_backlog_state(store);
-        assert_eq!(pending["attempt_ids"].as_array().unwrap().len(), count);
+        assert_eq!(
+            pending["attempt_ids"].as_array().unwrap().len(),
+            count,
+            "delayed visibility, attempt {count}: failure={}, waiting={}",
+            resumed["failure"],
+            resumed["waiting"]
+        );
     }
     fs::remove_file(fake.join("mode")).unwrap();
     let before = http_requests(&fake).len();
     let exhausted = lose_ticket_receipt(
         store,
-        || assert_eq!(resume()["status"], "waiting"),
+        || {
+            resume("lost receipt on attempt 16", "waiting");
+        },
         || configured_backlog_state(store).0,
     );
     assert_read_only_ticket_check(&http_requests(&fake)[before..], 4);
@@ -3215,9 +3303,13 @@ fn portable_backlog_jira_reconciles_one_create_with_stable_id_and_human_edits() 
     ] {
         fs::write(fake.join("mode"), mode).unwrap();
         let before = http_requests(&fake).len();
-        assert_eq!(resume()["status"], "waiting");
+        let resumed = resume(&format!("exhausted intent, {mode}"), "waiting");
         let (pending, state) = configured_backlog_state(store);
-        assert_eq!(state["outcome"]["kind"], reason);
+        assert_eq!(
+            state["outcome"]["kind"], reason,
+            "exhausted intent, {mode}: failure={}, waiting={}",
+            resumed["failure"], resumed["waiting"]
+        );
         assert_eq!(pending["attempt_ids"], exhausted["attempt_ids"]);
         assert!(pending["receipt_id"].is_null());
         assert_read_only_ticket_check(&http_requests(&fake)[before..], 3);
@@ -3229,7 +3321,7 @@ fn portable_backlog_jira_reconciles_one_create_with_stable_id_and_human_edits() 
     save(&fake.join("issue.json"), &human);
     fs::remove_file(fake.join("mode")).unwrap();
     let before = http_requests(&fake).len();
-    assert_eq!(resume()["status"], "succeeded");
+    resume("reconcile after human edit", "succeeded");
     let (publication, state) = configured_backlog_state(store);
     assert_backlog_publication_conformance(&receiver, store, &publication);
     assert_eq!(publication["intent_id"], exhausted["intent_id"]);
@@ -3244,7 +3336,7 @@ fn portable_backlog_jira_reconciles_one_create_with_stable_id_and_human_edits() 
     assert_eq!(read(&fake.join("issue.json")), human);
     let requests = http_requests(&fake);
     assert_read_only_ticket_check(&requests[before..], 4);
-    assert_eq!(resume()["status"], "succeeded");
+    resume("replay completed dispatch", "succeeded");
     assert_eq!(configured_backlog_state(store), (publication, state));
     assert_eq!(http_requests(&fake), requests);
     let writes: Vec<_> = requests
@@ -3267,6 +3359,50 @@ fn portable_backlog_jira_reconciles_one_create_with_stable_id_and_human_edits() 
             .iter()
             .any(|call| call.to_string().contains("private-attachment"))
     );
+}
+
+#[test]
+fn portable_backlog_jira_dispatch_deadline_is_cumulative_across_resumes() {
+    let directory = tempfile::tempdir().unwrap();
+    let receiver = Receiver::for_artifact(
+        directory.path().canonicalize().unwrap().join("receiver"),
+        509,
+        BACKLOG,
+    );
+    let now = af_scenario::runtime::now().unwrap();
+    let (store, run, first) = start_jira_backlog(&receiver, now);
+    let dispatch = jira_dispatch(&first);
+    assert_eq!(dispatch["step"], "dispatch-backlog");
+    assert_eq!(dispatch["started_unix_ms"], now);
+    let deadline = dispatch["deadline_unix_ms"].as_u64().unwrap();
+    assert_eq!(deadline, now + 15_000);
+
+    let waiting = resume_jira_backlog(&receiver, &run, now + 1, "first create", "waiting");
+    let fake = receiver.root.join("fake-jira");
+    let requests = http_requests(&fake);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|call| call["method"] == "POST")
+            .count(),
+        1,
+        "{waiting}"
+    );
+    let pending = configured_backlog_state(&store);
+    assert_eq!(pending.0["attempt_ids"].as_array().unwrap().len(), 1);
+    assert!(pending.0["receipt_id"].is_null());
+
+    for at in [deadline, deadline + 1] {
+        let expired = resume_jira_backlog(&receiver, &run, at, "dispatch expiry", "failed");
+        assert_eq!(
+            expired["failure"],
+            "Step root/dispatch-backlog deadline reached; existing effects were not rolled back"
+        );
+        assert_eq!(jira_dispatch(&expired)["deadline_unix_ms"], deadline);
+        assert_eq!(expired["dispatches"], waiting["dispatches"]);
+        assert_eq!(configured_backlog_state(&store), pending);
+        assert_eq!(http_requests(&fake), requests);
+    }
 }
 
 #[test]
@@ -3674,7 +3810,7 @@ fn markdown_revision_round_trip(exhaust_revision: bool) {
     let event = events.last().unwrap();
     assert_eq!(event.payload, revised);
     let envelope = serde_json::to_value(event).unwrap();
-    assert_eq!(envelope["schema"], "review.kernel/RunEvent@5");
+    assert_eq!(envelope["schema"], "review.kernel/RunEvent@6");
     assert_eq!(
         serde_json::from_value::<af_contracts::RunEvent>(envelope).unwrap(),
         *event

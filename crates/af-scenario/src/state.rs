@@ -1258,7 +1258,14 @@ impl Run {
         let polling_scoped_wait = self.pin.policy.implementation_startup.is_some()
             && matches!(step.operation, Kind::Wait { .. })
             && previous.is_some_and(|intent| intent.phase == Phase::Uncertain);
-        let spends_dispatch = !retrying_preparation && !polling_scoped_wait;
+        // Report Collection reconciles its windows and analysis by the already reserved intent.
+        let recovering_collection = matches!(
+            &step.operation,
+            Kind::Action { grant, .. } if grant.operation == Operation::ReportCollectV1
+        ) && previous
+            .is_some_and(|intent| matches!(intent.phase, Phase::Prepared | Phase::Uncertain));
+        let spends_dispatch =
+            !(retrying_preparation || polling_scoped_wait || recovering_collection);
         if spends_dispatch {
             self.check_dispatch(&full)?;
         }
@@ -1441,6 +1448,19 @@ impl Run {
         step_id: &str,
         outputs: BTreeMap<String, Datum>,
     ) -> Result<()> {
+        self.complete_with_task_outputs(path, step_id, outputs, |target, receipt, port| {
+            host.task_output(target, receipt, port)
+        })
+    }
+
+    /// Settle a dispatch using the authenticated native Task output reader for its Store.
+    pub fn complete_with_task_outputs(
+        &mut self,
+        path: &str,
+        step_id: &str,
+        outputs: BTreeMap<String, Datum>,
+        mut read: impl FnMut(&TaskTarget, &TaskReceipt, &str) -> Result<af_contracts::ArtifactEnvelope>,
+    ) -> Result<()> {
         let frame = self.frames.get(path).ok_or("Unknown completion frame")?;
         let step = self.pin.bundle.definitions[&frame.scenario]
             .steps
@@ -1454,7 +1474,7 @@ impl Run {
         ) {
             for value in outputs.values() {
                 if let Some(receipt) = super::task_output::accepted_receipt(value)? {
-                    captured.extend(super::task_output::capture(host, self, receipt)?);
+                    captured.extend(super::task_output::capture(self, receipt, &mut read)?);
                 }
             }
         }

@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:task-eligibility:1",
+  "title": "AF native Task placement eligibility",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "task_id", "context", "host", "os", "worker"],
+  "properties": {
+    "schema": {"const": "af/task-eligibility@1"},
+    "task_id": {"$ref": "urn:af:schema:task-primitives:1#/$defs/name"},
+    "context": {"$ref": "#/$defs/label"},
+    "host": {"$ref": "#/$defs/label"},
+    "os": {"const": "macos"},
+    "worker": {
+      "oneOf": [
+        {"type": "null"},
+        {"$ref": "urn:af:schema:mac-workers:1#/$defs/worker"}
+      ]
+    }
+  },
+  "$defs": {
+    "label": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"}
+  }
+}

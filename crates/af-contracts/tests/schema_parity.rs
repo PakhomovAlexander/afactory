@@ -4,6 +4,14 @@
 //! schema, and an instance the schema should reject must actually be rejected. A schema that
 //! accepts everything passes the first check alone, which is why the negative cases are here.
 
+use af_contracts::schema_versions::{
+    COMPILED_TASK_FILE, EXECUTION_PLAN_FILE, PI_PROVIDER_SETUP_FILE, PROVIDER_DETECT_FILE,
+    PROVIDER_MODELS, PROVIDER_MODELS_FILE, PROVIDER_REGISTRY_FILE, PROVIDER_SETUP_FILE,
+    PROVIDER_STATUS_FILE, TASK_ENGINE_FILE, TASK_INSPECTION_FILE, TASK_PIPELINE_CONTRACTS_FILE,
+    TASK_PLAN_CONTRACTS_FILE, TASK_PLAN_INSPECTION_FILE, TASK_PRIMITIVES_FILE,
+    TASK_PROVIDER_ADMISSION_FILE, TASK_PROVIDER_CONTEXT_FILE, TASK_PROVIDER_CONTRACTS_FILE,
+    TASK_RESULT_CONTRACTS_FILE, TASK_REVIEW_CONTRACTS_FILE, TASK_REVISION_CONTRACTS_FILE,
+};
 use std::path::PathBuf;
 
 use af_contracts::{
@@ -22,7 +30,7 @@ use af_contracts::{
 };
 use serde_json::{Value, json};
 
-const SCHEMAS: [&str; 275] = [
+const SCHEMAS: [&str; 287] = [
     "task-wake-traversal-v1.json",
     "task-wake-route-traversal-v1.json",
     "task-wake-pi-config-v1.json",
@@ -65,8 +73,8 @@ const SCHEMAS: [&str; 275] = [
     "structured-validation-v1.json",
     "task-kind-v3.json",
     "pipeline-definition-v6.json",
-    "compiled-task-v6.json",
-    "task-engine-v4.json",
+    COMPILED_TASK_FILE,
+    TASK_ENGINE_FILE,
     "custom-issue-input-v1.json",
     "custom-issue-triage-v2.json",
     "pi-host-v7.json",
@@ -74,8 +82,8 @@ const SCHEMAS: [&str; 275] = [
     "pi-context-v1.json",
     "pi-inference-evidence-v2.json",
     "pi-validation-claim-v1.json",
-    "pi-provider-setup-v4.json",
-    "provider-registry-v4.json",
+    PI_PROVIDER_SETUP_FILE,
+    PROVIDER_REGISTRY_FILE,
     "error-v2.json",
     "findings-sarif-v1.json",
     "task-attempt-wall-end-v1.json",
@@ -86,7 +94,7 @@ const SCHEMAS: [&str; 275] = [
     "task-status-v3.json",
     "task-detached-v4.json",
     "task-cancelled-v3.json",
-    "task-event-v4.json",
+    "task-event-v5.json",
     "task-run-process-v1.json",
     "task-cancel-request-v1.json",
     "task-delivery-proof-v1.json",
@@ -110,7 +118,7 @@ const SCHEMAS: [&str; 275] = [
     "task-list-v5.json",
     "task-attention-v2.json",
     "task-checks-v4.json",
-    "provider-detect-v4.json",
+    PROVIDER_DETECT_FILE,
     "store-writer-v1.json",
     "doctor-v3.json",
     "project-registered-v1.json",
@@ -131,16 +139,16 @@ const SCHEMAS: [&str; 275] = [
     "project-policy-v2.json",
     "project-workspaces-v1.json",
     "task-report-v4.json",
-    "provider-models-v4.json",
+    PROVIDER_MODELS_FILE,
     "code-task-policy-v1.json",
     "remote-check-evidence-v1.json",
     "measurement-v1.json",
     "measurement-comparison-v1.json",
     "task-input-bindings-v1.json",
     "task-source-origin-v3.json",
-    "provider-status-v6.json",
+    PROVIDER_STATUS_FILE,
     "provider-disables-v1.json",
-    "provider-setup-v2.json",
+    PROVIDER_SETUP_FILE,
     "build-cache-v2.json",
     "worker-notes-v1.json",
     "head-delta-v1.json",
@@ -157,7 +165,7 @@ const SCHEMAS: [&str; 275] = [
     "optimization-adoption-task-evidence-v1.json",
     "optimization-evaluation-v1.json",
     "experimental-slot-v2.json",
-    "task-inspection-v22.json",
+    TASK_INSPECTION_FILE,
     "experiment-execution-plan-v3.json",
     "task-runtime-evidence-v1.json",
     "optimization-sources-v1.json",
@@ -175,10 +183,15 @@ const SCHEMAS: [&str; 275] = [
     "harness-materialization-v1.json",
     "task-context-v1.json",
     "task-builtin-context-v1.json",
-    "task-provider-context-v3.json",
+    TASK_PROVIDER_CONTEXT_FILE,
     "document-context-v1.json",
-    "task-plan-inspection-v7.json",
+    TASK_PLAN_INSPECTION_FILE,
     "task-file-v1.json",
+    "placed-task-run-authority-v2.json",
+    "mac-execution-request-v1.json",
+    "mac-workers-v1.json",
+    "mac-supervisor-request-v2.json",
+    "infra-mac-journal-v1.json",
     "task-catalog-v2.json",
     "task-list-entry-v5.json",
     "task-owned-child-set-v1.json",
@@ -206,7 +219,7 @@ const SCHEMAS: [&str; 275] = [
     "task-planner-settings-v1.json",
     "task-operator-signature-v1.json",
     "pipeline-proposal-v1.json",
-    "task-provider-admission-v4.json",
+    TASK_PROVIDER_ADMISSION_FILE,
     "task-review-subject-v3.json",
     "task-review-assignment-v1.json",
     "task-review-round-v1.json",
@@ -233,10 +246,17 @@ const SCHEMAS: [&str; 275] = [
     "task-retry-feedback-v1.json",
     "worker-reply-reask-v1.json",
     "artifact-envelope-v1.json",
-    "task-contracts-v4.json",
+    TASK_PRIMITIVES_FILE,
+    TASK_REVISION_CONTRACTS_FILE,
+    TASK_PIPELINE_CONTRACTS_FILE,
+    TASK_PROVIDER_CONTRACTS_FILE,
+    TASK_PLAN_CONTRACTS_FILE,
+    TASK_RESULT_CONTRACTS_FILE,
+    TASK_REVIEW_CONTRACTS_FILE,
     "task-transition-v7.json",
     "task-collected-v1.json",
     "task-gate-cleanup-v1.json",
+    "task-gate-decided-v1.json",
     "task-storage-sweep-v2.json",
     "task-execution-started-v1.json",
     "task-provider-event-v1.json",
@@ -249,7 +269,7 @@ const SCHEMAS: [&str; 275] = [
     "task-revision-v1.json",
     "task-result-v1.json",
     "task-phase-v1.json",
-    "execution-plan-v4.json",
+    EXECUTION_PLAN_FILE,
     "plan-decision-v1.json",
     "review-history-v1.json",
     "review-decisions-v1.json",
@@ -276,7 +296,7 @@ const SCHEMAS: [&str; 275] = [
     "review-slice-v1.json",
     "reviewer-result-v2.json",
     "resolution-challenge-v1.json",
-    "run-event-v5.json",
+    "run-event-v6.json",
     "backlog-batch-audit-v3.json",
     "backlog-assessment-v2.json",
     "backlog-collected-batch-v3.json",
@@ -748,8 +768,8 @@ fn provider_admission_contract_requires_exact_model_capability() {
     use af_contracts::task::provider::TaskProviderAdmission;
     let id = format!("sha256:{}", "b".repeat(64));
     let value = json!({"plan_id":id,"invocation_policy_id":id,"outcome":"passed","bindings":["root.slots.reviewer"],
-        "execution":{"kind":"model","provider":"personal","provider_kind":"claude","principal_id":id,"model":"claude-fixture-1","effort":"high"}});
-    assert_valid("task-provider-admission-v4.json", &value);
+        "execution":{"kind":"model","provider":"personal","provider_kind":"claude","authority":{"kind":"principal_present","principal_id":id},"model":"claude-fixture-1","effort":"high"}});
+    assert_valid(TASK_PROVIDER_ADMISSION_FILE, &value);
     serde_json::from_value::<TaskProviderAdmission>(value.clone())
         .unwrap()
         .validate()
@@ -762,7 +782,7 @@ fn provider_admission_contract_requires_exact_model_capability() {
         let mut changed = value.clone();
         changed[field] = replacement;
         assert_invalid(
-            "task-provider-admission-v4.json",
+            TASK_PROVIDER_ADMISSION_FILE,
             &changed,
             "invalid capability proof",
         );
@@ -795,7 +815,6 @@ fn validator(name: &str) -> &'static jsonschema::Validator {
                     .into_iter()
                     .chain([
                         "finding-report-v1.json",
-                        "task-contracts-v4.json",
                         "task-review-accounting-v1.json",
                         "task-operator-signature-v1.json",
                         "task-kind-v3.json",
@@ -1267,30 +1286,30 @@ fn current_contract_owners_and_retained_observation_schemas_are_explicit() {
         .map(Result::unwrap)
         .map(|entry| entry.file_name().into_string().unwrap())
         .collect();
-    for (family, version) in [
-        ("pipeline-definition", 6),
-        ("compiled-task", 6),
-        ("task-kind", 3),
-        ("document-draft", 3),
-        ("task-review-subject", 3),
-        ("telemetry-overhead", 3),
-        ("telemetry-invocation-cost", 3),
+    for expected in [
+        "pipeline-definition-v6.json",
+        COMPILED_TASK_FILE,
+        "task-kind-v3.json",
+        "document-draft-v3.json",
+        "task-review-subject-v3.json",
+        "telemetry-overhead-v3.json",
+        "telemetry-invocation-cost-v3.json",
     ] {
-        let expected = format!("{family}-v{version}.json");
+        let (family, _) = expected.rsplit_once("-v").unwrap();
         let actual: Vec<_> = inventory
             .iter()
             .filter(|name| name.starts_with(&format!("{family}-v")))
             .collect();
         assert_eq!(
             actual,
-            [&expected],
+            [expected],
             "{family}: only the current shape is published"
         );
         if family.starts_with("telemetry-") {
             let reader =
                 std::fs::read_to_string(root.join(format!("scripts/{family}.py"))).unwrap();
             let document: Value = serde_json::from_slice(
-                &std::fs::read(root.join("schemas").join(&expected)).unwrap(),
+                &std::fs::read(root.join("schemas").join(expected)).unwrap(),
             )
             .unwrap();
             let id = document["properties"]["schema"]["const"].as_str().unwrap();
@@ -1308,15 +1327,21 @@ fn current_contract_owners_and_retained_observation_schemas_are_explicit() {
             );
         } else {
             assert!(
-                SCHEMAS.contains(&expected.as_str()),
+                SCHEMAS.contains(&expected),
                 "{expected}: current Rust parity registry owns it"
             );
         }
     }
-    let compiled: Value =
-        serde_json::from_slice(&std::fs::read(root.join("schemas/compiled-task-v6.json")).unwrap())
-            .unwrap();
-    assert_eq!(compiled["title"], "CompiledTask@4 (af.compiled-task/6)");
+    let compiled: Value = serde_json::from_slice(
+        &std::fs::read(root.join("schemas").join(COMPILED_TASK_FILE)).unwrap(),
+    )
+    .unwrap();
+    use af_contracts::schema_versions::{COMPILED_TASK_SCHEMA_V7, COMPILED_TASK_V5};
+    let artifact_title = COMPILED_TASK_V5.strip_prefix("af/").unwrap();
+    assert_eq!(
+        compiled["title"],
+        format!("{artifact_title} ({COMPILED_TASK_SCHEMA_V7})")
+    );
     let mut versions = std::collections::BTreeMap::<&str, Vec<u32>>::new();
     for name in &inventory {
         if let Some((family, version)) = name
@@ -1331,12 +1356,14 @@ fn current_contract_owners_and_retained_observation_schemas_are_explicit() {
     for versions in versions.values_mut() {
         versions.sort();
     }
+    let (_, current_provider_models) = PROVIDER_MODELS.rsplit_once('@').unwrap();
+    let current_provider_models = current_provider_models.parse::<u32>().unwrap();
     assert_eq!(
         versions,
         std::collections::BTreeMap::from([
             ("performance-executor-request", vec![1, 2, 3]),
             ("performance-executor-result", vec![2, 3]),
-            ("provider-models", vec![2, 4]),
+            ("provider-models", vec![2, 4, current_provider_models]),
         ]),
         "additional coexisting schema versions need a concrete current owner and proof"
     );
@@ -2010,14 +2037,14 @@ fn run_event_roundtrips() {
         payload: json!({ "severity": "major" }),
     };
     let value = serde_json::to_value(&event).unwrap();
-    assert_valid("run-event-v5.json", &value);
+    assert_valid("run-event-v6.json", &value);
     assert_eq!(serde_json::from_value::<RunEvent>(value).unwrap(), event);
     assert_eq!(event.typed(), ("FindingReported", 1));
 }
 
 #[test]
 fn run_event_schema_and_rust_vocabulary_are_identical() {
-    let schema = schema("run-event-v5.json");
+    let schema = schema("run-event-v6.json");
     let declared = schema["properties"]["type"]["enum"].as_array().unwrap();
     let rust: Vec<Value> = EventType::ALL
         .into_iter()
@@ -2226,12 +2253,20 @@ fn finding_set_roundtrips_as_an_exact_reducer_projection() {
 
 #[path = "schema_parity/attempt_wall.rs"]
 mod attempt_wall;
+#[path = "schema_parity/provider_detect.rs"]
+mod provider_detect;
+#[path = "schema_parity/provider_models.rs"]
+mod provider_models;
+#[path = "schema_parity/provider_onboarding.rs"]
+mod provider_onboarding;
 #[path = "schema_parity/remote_check.rs"]
 mod remote_check;
 #[path = "schema_parity/task_agent_loop.rs"]
 mod task_agent_loop;
 #[path = "schema_parity/task_check_receipt.rs"]
 mod task_check_receipt;
+#[path = "schema_parity/task_contexts.rs"]
+mod task_contexts;
 #[path = "schema_parity/task_contracts.rs"]
 mod task_contracts;
 #[path = "schema_parity/task_owned.rs"]
@@ -2640,7 +2675,7 @@ fn an_execution_marker_is_its_own_task_log_event() {
     };
     let wire = serde_json::to_value(&event).unwrap();
     assert_eq!(wire["type"], "TaskExecutionStarted@1");
-    assert_valid("run-event-v5.json", &wire);
+    assert_valid("run-event-v6.json", &wire);
     assert_eq!(
         serde_json::from_value::<RunEvent>(wire.clone()).unwrap(),
         event
@@ -2680,7 +2715,7 @@ fn an_execution_marker_is_its_own_task_log_event() {
         assert_invalid("task-execution-started-v1.json", &forged, why);
         let mut wrapped = wire.clone();
         wrapped["payload"] = forged.clone();
-        assert_invalid("run-event-v5.json", &wrapped, why);
+        assert_invalid("run-event-v6.json", &wrapped, why);
         assert!(
             af_contracts::event::validate_event_payload(EventType::TaskExecutionStartedV1, &forged)
                 .is_err(),
@@ -3166,7 +3201,7 @@ fn retired_warm_set_and_session_contracts_are_refused() {
         );
         assert!(serde_json::from_value::<EventType>(json!(retired)).is_err());
         let event = json!({
-            "schema": "review.kernel/RunEvent@5", "event_id": "b".repeat(26),
+            "schema": "review.kernel/RunEvent@6", "event_id": "b".repeat(26),
             "run_id": "run",
             "sequence": 8,
             "type": retired,
@@ -3174,7 +3209,7 @@ fn retired_warm_set_and_session_contracts_are_refused() {
             "artifact_refs": [],
             "payload": {},
         });
-        assert_invalid("run-event-v5.json", &event, retired);
+        assert_invalid("run-event-v6.json", &event, retired);
     }
     assert_eq!(
         af_contracts::contract::WARM_SET_V3,
@@ -3734,7 +3769,7 @@ fn a_provider_event_is_its_own_task_log_event() {
         })
         .unwrap();
         assert_eq!(wire["type"], "TaskProviderEvent@1");
-        assert_valid("run-event-v5.json", &wire);
+        assert_valid("run-event-v6.json", &wire);
     }
     let base = serde_json::to_value(TaskProviderEventV1::new(
         "cli-4242",
@@ -3997,13 +4032,13 @@ fn implementation_evaluation_input_requires_testing_and_closed_typed_envelopes()
 
 #[test]
 fn retired_campaign_bootstrap_and_prior_event_envelopes_fail_closed() {
-    let current = json!({"schema":"review.kernel/RunEvent@5","event_id":"a".repeat(26),"run_id":"run","sequence":0,"type":"SourceCaptured@1","occurred_at":"2026-11-10T00:00:00Z","payload":{}});
-    assert_valid("run-event-v5.json", &current);
+    let current = json!({"schema":"review.kernel/RunEvent@6","event_id":"a".repeat(26),"run_id":"run","sequence":0,"type":"SourceCaptured@1","occurred_at":"2026-11-10T00:00:00Z","payload":{}});
+    assert_valid("run-event-v6.json", &current);
     serde_json::from_value::<RunEvent>(current.clone()).unwrap();
     let mut unversioned = current.clone();
     unversioned.as_object_mut().unwrap().remove("schema");
     assert_invalid(
-        "run-event-v5.json",
+        "run-event-v6.json",
         &unversioned,
         "retired unversioned envelope",
     );
@@ -4013,10 +4048,11 @@ fn retired_campaign_bootstrap_and_prior_event_envelopes_fail_closed() {
         "review.kernel/RunEvent@2",
         "review.kernel/RunEvent@3",
         "review.kernel/RunEvent@4",
+        "review.kernel/RunEvent@5",
     ] {
         let mut value = current.clone();
         value["schema"] = json!(old);
-        assert_invalid("run-event-v5.json", &value, old);
+        assert_invalid("run-event-v6.json", &value, old);
         assert!(serde_json::from_value::<RunEvent>(value).is_err());
     }
     for old in [
@@ -4026,7 +4062,7 @@ fn retired_campaign_bootstrap_and_prior_event_envelopes_fail_closed() {
     ] {
         let mut value = current.clone();
         value["type"] = json!(old);
-        assert_invalid("run-event-v5.json", &value, old);
+        assert_invalid("run-event-v6.json", &value, old);
         assert!(serde_json::from_value::<RunEvent>(value).is_err());
     }
 }
@@ -4076,8 +4112,8 @@ fn scenario_template_pin_event_has_exact_reference_schema_parity() {
             false,
         ),
     ] {
-        let wire = json!({"schema":"review.kernel/RunEvent@5","event_id":"01jd8m4qz9k7v3n2p6r8t0w1xy","run_id":"scenario-template-fixture","sequence":0,"type":"ScenarioTemplatePinned@1","occurred_at":"2026-11-13T00:00:00Z","payload":payload});
-        assert_eq!(validator("run-event-v5.json").is_valid(&wire), accepted);
+        let wire = json!({"schema":"review.kernel/RunEvent@6","event_id":"01jd8m4qz9k7v3n2p6r8t0w1xy","run_id":"scenario-template-fixture","sequence":0,"type":"ScenarioTemplatePinned@1","occurred_at":"2026-11-13T00:00:00Z","payload":payload});
+        assert_eq!(validator("run-event-v6.json").is_valid(&wire), accepted);
         assert_eq!(
             af_contracts::event::validate_event_payload(
                 EventType::ScenarioTemplatePinnedV1,
@@ -4090,3 +4126,55 @@ fn scenario_template_pin_event_has_exact_reference_schema_parity() {
 }
 #[path = "schema_parity/ci_health.rs"]
 mod ci_health;
+
+#[test]
+fn native_gate_decision_is_closed_in_the_task_journal() {
+    use af_contracts::task::gate_decision::{GateChoice, TaskGateDecidedV1};
+
+    let receipt = format!("sha256:{}", "a".repeat(64));
+    for choice in [GateChoice::Accept, GateChoice::Reject] {
+        let decision = TaskGateDecidedV1 {
+            writer: "cluster-10".into(),
+            epoch: 3,
+            now_unix_ms: 100,
+            decision_id: "original-task".into(),
+            receipt_id: receipt.clone(),
+            choice,
+        };
+        let payload = serde_json::to_value(&decision).unwrap();
+        assert_valid("task-gate-decided-v1.json", &payload);
+        let wire = serde_json::to_value(RunEvent {
+            event_id: "a".repeat(26),
+            run_id: "task:original-task".into(),
+            sequence: 4,
+            event_type: EventType::TaskGateDecidedV1,
+            occurred_at: "2026-11-30T00:00:00Z".into(),
+            node_id: None,
+            attempt_id: None,
+            causation_id: None,
+            correlation_id: None,
+            artifact_refs: vec![receipt.clone()],
+            payload,
+        })
+        .unwrap();
+        assert_valid("run-event-v6.json", &wire);
+        for (field, bad) in [
+            ("decision_id", json!("-bad")),
+            ("receipt_id", json!("unspecified")),
+            ("choice", json!("retry")),
+            ("epoch", json!(0)),
+            ("unexpected", json!(true)),
+        ] {
+            let mut invalid = wire.clone();
+            invalid["payload"][field] = bad;
+            assert_invalid("run-event-v6.json", &invalid, field);
+            assert!(
+                af_contracts::event::validate_event_payload(
+                    EventType::TaskGateDecidedV1,
+                    &invalid["payload"]
+                )
+                .is_err()
+            );
+        }
+    }
+}

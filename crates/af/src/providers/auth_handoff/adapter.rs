@@ -3,6 +3,8 @@
 //! No provider-owned bytes become diagnostics. Challenge material exists only in memory and
 //! is passed to the private presentation host, never to the invoking command's streams.
 
+use af_runner::provider::PrivateHandoff;
+
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
@@ -70,7 +72,10 @@ enum Protocol {
 
 impl NativeLogin {
     pub(super) fn start(spec: &ProviderSpec, lock: &BoundDirectoryLock) -> Result<Self, Failure> {
-        if spec.kind == ProviderKind::Pi {
+        if matches!(
+            spec.kind.descriptor().private_handoff,
+            PrivateHandoff::Unsupported
+        ) {
             return Err(Failure::Unsupported);
         }
         super::super::availability::check(spec).map_err(|_| Failure::Failed)?;
@@ -115,9 +120,11 @@ impl NativeLogin {
         kind: ProviderKind,
         guarded: bool,
     ) -> Result<Self, Failure> {
-        if kind == ProviderKind::Pi {
-            return Err(Failure::Unsupported);
-        }
+        let protocol = match kind.descriptor().private_handoff {
+            PrivateHandoff::Unsupported => return Err(Failure::Unsupported),
+            PrivateHandoff::CodexDevice => Protocol::Codex(Codex::default()),
+            PrivateHandoff::ClaudeBrowser => Protocol::Claude(Claude::default()),
+        };
         if !guarded {
             command.stderr(Stdio::null());
         }
@@ -147,11 +154,7 @@ impl NativeLogin {
             stdin: Some(stdin),
             guarded,
             stdout,
-            protocol: match kind {
-                ProviderKind::Pi => return Err(Failure::Failed),
-                ProviderKind::Codex => Protocol::Codex(Codex::default()),
-                ProviderKind::Claude => Protocol::Claude(Claude::default()),
-            },
+            protocol,
             input: Vec::new(),
             input_written: 0,
             output: Vec::new(),
@@ -463,10 +466,10 @@ fn validate_url(kind: ProviderKind, url: &str) -> Result<(), Failure> {
     let Some((host, path)) = rest.split_once('/') else {
         return Err(Failure::InvalidChallenge);
     };
-    let allowed = match kind {
-        ProviderKind::Pi => false,
-        ProviderKind::Codex => host == "auth.openai.com" && path == "codex/device",
-        ProviderKind::Claude => {
+    let allowed = match kind.descriptor().private_handoff {
+        PrivateHandoff::Unsupported => false,
+        PrivateHandoff::CodexDevice => host == "auth.openai.com" && path == "codex/device",
+        PrivateHandoff::ClaudeBrowser => {
             matches!(host, "claude.ai" | "claude.com" | "platform.claude.com") && !path.is_empty()
         }
     };
@@ -914,6 +917,17 @@ mod tests {
     // Exact 0.159.2 source-authored device_code_prompt fixture, with a synthetic code.
     // https://raw.githubusercontent.com/openai/codex/rust-v0.159.2/codex-rs/login/src/device_code_auth.rs
     const DEVICE: &str = "\nWelcome to Codex [v\x1b[90m0.159.2\x1b[0m]\n\x1b[90mOpenAI's command-line coding agent\x1b[0m\n\nFollow these steps to sign in with ChatGPT using device code authorization:\n\n1. Open this link in your browser and sign in to your account\n   \x1b[94mhttps://auth.openai.com/codex/device\x1b[0m\n\n2. Enter this one-time code \x1b[90m(expires in 15 minutes)\x1b[0m\n   \x1b[94mTEST-CODE\x1b[0m\n\n\x1b[90mContinue only if you started this login in Codex. If a website or another person gave you this code, cancel.\x1b[0m\n\n";
+
+    #[test]
+    fn terminal_only_and_sdk_drivers_refuse_private_handoff_before_spawn() {
+        for kind in [ProviderKind::Antigravity, ProviderKind::Pi] {
+            let mut command = Command::new("/no-such-native-login-program");
+            assert!(matches!(
+                NativeLogin::spawn(&mut command, kind),
+                Err(Failure::Unsupported)
+            ));
+        }
+    }
 
     #[test]
     fn codex_0159_2_exact_native_device_prompt_and_successful_exit() {

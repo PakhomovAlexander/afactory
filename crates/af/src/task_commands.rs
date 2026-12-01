@@ -40,6 +40,7 @@ pub(crate) mod attention;
 mod bindings;
 pub(super) mod candidate;
 pub(crate) mod catalog;
+pub(crate) mod cluster_execution;
 pub(crate) mod collection;
 mod context;
 mod continuation;
@@ -86,6 +87,7 @@ pub(crate) struct ReviewSelectors {
 
 #[derive(Clone)]
 pub(super) struct StartOptions {
+    pub cluster_context: Option<crate::cluster::placement::Selection>,
     pub(super) review_inputs: Option<BTreeMap<String, ArtifactInputV1>>,
     pub(crate) review_selectors: Option<ReviewSelectors>,
     pub input_json: Vec<String>,
@@ -117,6 +119,12 @@ struct TaskFile {
     task_id: String,
     kind: String,
     goal: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_option"
+    )]
+    placement: Option<crate::cluster::placement::Requirement>,
     /// Optional machine-readable business specification, captured as input data only.
     #[serde(
         default,
@@ -345,6 +353,12 @@ struct CapturedPackage {
 #[serde(deny_unknown_fields)]
 struct RunAuthority {
     schema: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_option"
+    )]
+    placement: Option<crate::cluster::placement::Captured>,
     provider_admission: af_graph::task::OperatorAttemptCost,
     engine_id: String,
     #[serde(
@@ -408,6 +422,8 @@ struct RunAuthority {
     kind_package: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     import_locks: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cluster_inputs: crate::cluster::artifacts::TaskInputs,
     /// What delivery does about `.af/` paths the declared layout does not name, as the project
     /// declared it at plan time. Part of the captured project policy identity, so editing
     /// `.af/af.toml` afterwards cannot change what an admitted plan agreed to. The default is
@@ -449,6 +465,29 @@ pub(crate) fn recorded_input_bindings(
 }
 
 impl RunAuthority {
+    const PLACED_SCHEMA: &str = "af.placed-task-run-authority/2";
+
+    fn validate_schema(&self) -> Result<(), String> {
+        let expected = if self.placement.is_some() {
+            Self::PLACED_SCHEMA
+        } else {
+            provider_admission::RUN_AUTHORITY_SCHEMA
+        };
+        if self.schema != expected {
+            return Err(format!("Task run authority requires schema {expected}"));
+        }
+        Ok(())
+    }
+
+    fn authorize_placement_execution(&self) -> Result<(), String> {
+        self.validate_schema()?;
+        if let Some(placement) = &self.placement {
+            placement.revalidate()?;
+            placement.authorize_execution()?;
+        }
+        Ok(())
+    }
+
     fn invocation_policy_id(&self) -> Result<&str, String> {
         match (
             &self.code_policy_id,
@@ -492,6 +531,16 @@ fn producer() -> Producer {
 /// A Task file, or the refusal that names the field path and the shape it takes.
 fn parse_task_file(path: &Path, bytes: &[u8]) -> Result<TaskFile, String> {
     parse(path, bytes).map_err(|parser| task_file_shape::refusal(path, bytes, &parser))
+}
+
+pub(crate) fn eligibility(args: crate::cluster::placement::EligibilityArgs) -> Result<i32, String> {
+    let bytes = af_store::local_fs::read_bounded(&args.file, 16 * 1024 * 1024)
+        .map_err(|error| format!("Reading Task file {}: {error}", args.file.display()))?;
+    let file = parse_task_file(&args.file, &bytes)?;
+    task_file_identity(&args.file, &file)?;
+    file.placement
+        .ok_or("Task file requires placement with context, host and os")?
+        .print_eligibility(&file.task_id)
 }
 
 /// The refusal of a Task file whose fields parse but do not name a Task: which field, what it
@@ -570,7 +619,15 @@ pub(super) fn engine(cas: &Cas) -> Result<String, String> {
         })
         .as_ref()
         .map_err(Clone::clone)?;
-    cas.put_json(&json!({"schema":"af.task-engine/4","binary_digest":digest,"version":env!("CARGO_PKG_VERSION"),"graph":"af.compiled-task/6"})).map_err(|e|e.to_string())
+    let record = af_graph::task::TaskEngineV5 {
+        schema: af_graph::task::TASK_ENGINE_SCHEMA_V5.into(),
+        binary_digest: digest.clone(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        graph: af_graph::task::COMPILED_TASK_SCHEMA_V7.into(),
+    };
+    record.validate()?;
+    cas.put_json(&serde_json::to_value(record).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())
 }
 
 /// Where every repository's default Task state lives under an XDG state root.
@@ -656,6 +713,7 @@ fn capture_authority(
     local: Option<&Path>,
     task_kind: &str,
     delivery_undeclared_af_paths: af_pipeline_config::layout::UndeclaredAfPathsPolicy,
+    placement: Option<crate::cluster::placement::Captured>,
 ) -> Result<(String, RunAuthority, TaskPlanCompiler), String> {
     capture_authority_with_packages(
         cas,
@@ -664,6 +722,7 @@ fn capture_authority(
         task_kind,
         delivery_undeclared_af_paths,
         None,
+        placement,
     )
 }
 
@@ -674,6 +733,7 @@ fn capture_authority_with_packages(
     task_kind: &str,
     delivery_undeclared_af_paths: af_pipeline_config::layout::UndeclaredAfPathsPolicy,
     portable: Option<scenario_portable::Packages>,
+    placement: Option<crate::cluster::placement::Captured>,
 ) -> Result<(String, RunAuthority, TaskPlanCompiler), String> {
     let portable_capture = portable.is_some();
     let bytes = captured_file(cas, manifest, ".af/task-catalog.toml").map_err(|message| {
@@ -738,7 +798,8 @@ fn capture_authority_with_packages(
         BTreeMap::new(),
         BTreeMap::new(),
         catalog.independence,
-    )?;
+    )?
+    .with_provider_catalog(crate::providers::provider_catalog()?);
     let mut packages = BTreeMap::new();
     let mut total = 0usize;
     for (name, pin) in &catalog.packages {
@@ -881,7 +942,13 @@ fn capture_authority_with_packages(
     };
     let data_only = is_document || is_report || structured.is_some();
     let authority = RunAuthority {
-        schema: provider_admission::RUN_AUTHORITY_SCHEMA.into(),
+        schema: if placement.is_some() {
+            RunAuthority::PLACED_SCHEMA
+        } else {
+            provider_admission::RUN_AUTHORITY_SCHEMA
+        }
+        .into(),
+        placement,
         provider_admission,
         engine_id,
         code_policy_id: code_policy_id.clone(),
@@ -923,6 +990,7 @@ fn capture_authority_with_packages(
         slot_workers,
         kind_package: catalog.kinds.get(task_kind).cloned(),
         import_locks,
+        cluster_inputs: crate::cluster::artifacts::load_task_inputs(cas, manifest)?,
         delivery_undeclared_af_paths,
     };
     let id = cas
@@ -1015,7 +1083,8 @@ fn restore_compiler(
         signatures,
         coverage,
         authority.independence,
-    )?;
+    )?
+    .with_provider_catalog(crate::providers::provider_catalog()?);
     if authority.document_policy_id.is_some() {
         compiler = compiler.with_authored_artifacts(BTreeSet::from([
             af_contracts::task::document::DOCUMENT_DRAFT_V3.into(),
@@ -1044,7 +1113,7 @@ fn restore_compiler(
             compiler.bind_worker(
                 name,
                 AdmittedWorkerSettings {
-                    execution: WorkerExecutionV3::Command {},
+                    execution: WorkerExecutionV4::Command {},
                     invocation_policy_id: authority.invocation_policy_id()?.into(),
                 },
             )?;
@@ -1135,7 +1204,7 @@ fn bind_named_models(
         }
         let identity = &identities[&alias];
         let execution = identity.execution(&model, &effort)?;
-        if !matches!(&execution,WorkerExecutionV3::Model {provider_kind:kind,..} if *kind==provider_kind)
+        if !matches!(&execution,WorkerExecutionV4::Model {provider_kind:kind,..} if *kind==provider_kind)
         {
             return Err("Worker and Provider implementation families differ".into());
         }
@@ -1158,7 +1227,7 @@ fn model_bindings<'a>(
 ) -> Result<BTreeMap<String, TaskModelBinding<'a>>, String> {
     plan.bindings
         .iter()
-        .filter(|(_, binding)| matches!(binding.execution, WorkerExecutionV3::Model { .. }))
+        .filter(|(_, binding)| matches!(binding.execution, WorkerExecutionV4::Model { .. }))
         .map(|(slot, binding)| {
             let name = &graph
                 .slots
@@ -1218,6 +1287,7 @@ pub(crate) fn plan_tree_preview_at(
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
     let state = scratch.path().join("state");
     let options = StartOptions {
+        cluster_context: None,
         review_inputs: None,
         review_selectors: None,
         input_json: Vec::new(),
@@ -1236,7 +1306,8 @@ pub(crate) fn plan_tree_preview_at(
         replace: false,
     };
     start_kind(options, None, Presentation::Silent)?;
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     let projection = store
@@ -1580,6 +1651,10 @@ fn existing_task(
             .map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    authority.validate_schema()?;
+    if same_file && let Some(placement) = &authority.placement {
+        placement.revalidate()?;
+    }
     if let Some(id) = captured_authority {
         if same_file && current.revision.authority.policy_id == id {
             if current.plan_id.is_none() {
@@ -1636,6 +1711,24 @@ fn existing_task(
         ).into());
     }
     if same_file && bindings == authority.local_bindings_id {
+        if let Some(recorded) = crate::cluster::placement::recorded(cas, &current.revision)? {
+            if let Some(selection) = &options.cluster_context
+                && crate::cluster::placement::capture(selection)? != recorded
+            {
+                return Err(
+                    "Task already captured different cluster placement; use a new Task ID".into(),
+                );
+            }
+        } else if let Some(selection) = &options.cluster_context {
+            crate::cluster::artifacts::select_context(
+                &selection.context,
+                authority.cluster_inputs.get(task_id),
+                true,
+            )?;
+            if !selection.required_hosts.is_empty() {
+                return Err("--require-host applies to direct cluster Tasks".into());
+            }
+        }
         return Ok(Some(Existing::Same));
     }
     if !options.replace {
@@ -1745,7 +1838,7 @@ fn start_bytes(
     }
     let (repo, state) = state_path(&options.repo, options.state.as_deref())?;
     crate::storage::owned::prepare(&state, options.state.is_some())?;
-    let cas = Cas::open(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas = crate::providers::open_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let mut store =
         EventStore::open(state.join("events.sqlite")).map_err(scenario_template::journal_error)?;
     let replace = match existing_task(
@@ -1813,6 +1906,12 @@ fn start_bytes(
         let settings: RunAuthority =
             serde_json::from_value(cas.get_json(id).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
+        if settings.placement.as_ref().map(|p| &p.requirement) != file.placement.as_ref() {
+            return Err("Task file placement differs from captured authority".into());
+        }
+        if let Some(placement) = &settings.placement {
+            placement.revalidate()?;
+        }
         let compiler = restore_compiler(&cas, id, &settings)?;
         (id.to_owned(), settings, compiler)
     } else {
@@ -1822,6 +1921,7 @@ fn start_bytes(
             options.bindings.as_deref(),
             &file.kind,
             delivery,
+            file.placement.as_ref().map(|p| p.capture()).transpose()?,
         )?
     };
     if expected_kind.is_some()
@@ -1930,6 +2030,25 @@ fn start_captured(
     scenario_started_unix_ms: Option<u64>,
 ) -> Result<Started, TemplatePlanError> {
     let profile = selected_profile(&compiler, &authority, &file.kind, file.verification)?;
+    let artifact_inputs = authority.cluster_inputs.get(&file.task_id);
+    let placement = match (&options.cluster_context, artifact_inputs) {
+        (Some(selection), Some(inputs)) => {
+            if !selection.required_hosts.is_empty() {
+                return Err("--require-host applies to direct cluster Tasks".into());
+            }
+            crate::cluster::artifacts::select_context(&selection.context, Some(inputs), true)?;
+            None
+        }
+        (Some(selection), None) => {
+            if profile != TaskKindProfile::Implementation || !options.plan_only {
+                return Err(
+                    "Direct cluster placement requires an implementation Task preview".into(),
+                );
+            }
+            Some(crate::cluster::placement::capture(selection)?)
+        }
+        (None, _) => None,
+    };
     if profile == TaskKindProfile::Structured
         && (file.issue.is_some()
             || file.document_sources.is_some()
@@ -2795,6 +2914,11 @@ fn start_captured(
         now: deadline_base,
         wall_ms: wall,
     };
+    if let Some(placement) = &placement {
+        let id = crate::cluster::placement::record(&cas, &revision, placement)?;
+        revision.provenance.input_artifact_ids.push(id);
+    }
+    let cluster_bound = authority.cluster_inputs.contains_key(&revision.task_id);
     let prepared = match presentation {
         Presentation::Print => match selection::prepare(
             &cas,
@@ -2817,6 +2941,16 @@ fn start_captured(
     let Some(selected) = prepared else {
         return Ok(Started::Code(1));
     };
+    if (cluster_bound || placement.is_some() || authority.placement.is_some())
+        && matches!(&selected, selection::PreparedSelection::Generation { .. })
+    {
+        return Err(if authority.placement.is_some() {
+            "Cluster inputs and Task placement require a captured implementation Pipeline".into()
+        } else {
+            "Cluster Tasks require a captured implementation Pipeline".into()
+        });
+    }
+
     let selected = match selected {
         selection::PreparedSelection::Selected(selected) => selected,
         selection::PreparedSelection::Generation { .. } if presentation == Presentation::Silent => {
@@ -2879,6 +3013,9 @@ fn start_captured(
     {
         return Err("Optimization plan recompilation changed captured Task authority".into());
     }
+    if let Some(placement) = &placement {
+        crate::cluster::placement::validate_steps(placement, &graph)?;
+    }
     let plan_id = capture_execution_plan(&cas, &revision_id, &plan)?;
     let inner = captured_domain(
         &cas,
@@ -2889,6 +3026,7 @@ fn start_captured(
         &compiler,
         &state,
         &options.repo,
+        &revision.task_id,
     )?;
     let models = model_bindings(&plan, &graph, &adapters)?;
     let domain = ProviderTaskDomain {
@@ -2971,13 +3109,22 @@ fn start_captured(
         if options.plan_only {
             return Ok(());
         }
+        authority.authorize_placement_execution()?;
         admit_checks(&cas, &authority, &domain, &revision)?;
         store
             .admit_task_plan(&cas, &lease, &trusted)
             .map_err(|e| e.to_string())?;
         // The sweep that ends this run records what it removed on this Task (ADR-0144).
         crate::storage::note_task_run(&state, lease.task_id());
-        execute(&cas, &mut store, &lease, &trusted, &host, &domain)?;
+        execute(
+            &cas,
+            &mut store,
+            &lease,
+            &trusted,
+            &host,
+            &domain,
+            authority.placement.as_ref(),
+        )?;
         Ok(())
     })();
     let released = release(&cas, &mut store, &lease, outcome);
@@ -3033,7 +3180,7 @@ fn capture_execution_plan(
     plan: &ExecutionPlan,
 ) -> Result<String, String> {
     cas.put_artifact(
-        EXECUTION_PLAN_V4,
+        EXECUTION_PLAN_V6,
         producer(),
         vec![revision_id.to_owned()],
         None,
@@ -3060,12 +3207,12 @@ fn silent_selection(
     }
 }
 
-fn release(
+fn release<T>(
     cas: &Cas,
     store: &mut EventStore,
     lease: &TaskLease,
-    outcome: Result<(), String>,
-) -> Result<(), String> {
+    outcome: Result<T, String>,
+) -> Result<T, String> {
     let released = store
         .release_task_lease(cas, lease)
         .map_err(|e| e.to_string());
@@ -3073,9 +3220,9 @@ fn release(
         // A writer that lost its lease cannot release it either: it says so, and how to
         // continue (ADR-0209).
         Err(error) => Err(recovery::writer_lost(lease.task_id(), &error).unwrap_or(error)),
-        Ok(()) => {
+        Ok(value) => {
             released?;
-            Ok(())
+            Ok(value)
         }
     }
 }
@@ -3215,8 +3362,8 @@ fn install_candidate_experiment(
             .get(slot)
             .ok_or("Optimization experiment Worker has no exact binding")?;
         efforts.insert(match &binding.execution {
-            WorkerExecutionV3::Command {} => "command".into(),
-            WorkerExecutionV3::Model { effort, .. } => effort.clone(),
+            WorkerExecutionV4::Command {} => "command".into(),
+            WorkerExecutionV4::Model { effort, .. } => effort.clone(),
         });
         packages.insert(package.clone());
         package_ids.insert(binding.package_artifact_id.clone());
@@ -3299,6 +3446,126 @@ pub(super) fn restore_experimental_slots(
     Ok(compiler)
 }
 
+fn validate_cluster_node(
+    graph: &CompiledTask,
+    plan: &ExecutionPlan,
+    node: &str,
+    work: bool,
+) -> Result<(), String> {
+    use af_contracts::task::pipeline::TaskOperatorV1;
+    use af_contracts::task::plan::WorkerExecutionV4;
+    use af_graph::task::CompiledOperator;
+
+    let valid = graph
+        .nodes
+        .get(node)
+        .is_some_and(|definition| match &definition.operator {
+            CompiledOperator::Primitive {
+                operator: TaskOperatorV1::Worker { slot },
+                ..
+            } if work => plan
+                .bindings
+                .get(slot)
+                .is_some_and(|binding| matches!(binding.execution, WorkerExecutionV4::Command {})),
+            CompiledOperator::Primitive {
+                operator:
+                    TaskOperatorV1::Check {
+                        checks,
+                        remote_checks,
+                    },
+                ..
+            } if !work => !checks.is_empty() && remote_checks.is_empty(),
+            _ => false,
+        });
+    if !valid {
+        return Err(format!(
+            "Cluster input for {node} requires a captured command Worker or local Gate of the declared kind"
+        ));
+    }
+    Ok(())
+}
+
+fn recorded_cluster_inputs(
+    cas: &Cas,
+    revision: &TaskRevisionV1,
+) -> Result<Option<crate::cluster::artifacts::NodeInputs>, String> {
+    let policy = cas
+        .get_json(&revision.authority.policy_id)
+        .map_err(|error| error.to_string())?;
+    if policy["cluster_inputs"].get(&revision.task_id).is_none() {
+        return Ok(None);
+    }
+    let mut authority: RunAuthority =
+        serde_json::from_value(policy).map_err(|error| error.to_string())?;
+    if authority.validate_schema().is_err() {
+        return Err("Task has an unsupported captured authority".into());
+    }
+    Ok(authority.cluster_inputs.remove(&revision.task_id))
+}
+
+fn cluster_input_lines(cas: &Cas, revision: &TaskRevisionV1) -> Result<Vec<String>, String> {
+    let Some(inputs) = recorded_cluster_inputs(cas, revision)? else {
+        return Ok(Vec::new());
+    };
+    let mut lines = Vec::new();
+    if let Some(snapshot) = revision
+        .inputs
+        .get("source")
+        .and_then(|source| source.snapshot_id.as_ref())
+    {
+        lines.push(format!("Task source Snapshot: {snapshot}"));
+    }
+    for (node, input) in inputs {
+        lines.extend(input.summary(&node));
+    }
+    Ok(lines)
+}
+
+pub(crate) fn cluster_claim(
+    id: &str,
+    node: &str,
+    repo: &Path,
+    state: Option<&Path>,
+) -> Result<
+    (
+        crate::cluster::artifacts::TaskInput,
+        String,
+        String,
+        Option<crate::cluster::placement::Captured>,
+    ),
+    String,
+> {
+    let opened = open_task(id, repo, state)?;
+    if matches!(opened.task.phase, TaskPhaseV1::Finished { .. }) {
+        return Err("A finished Task has no new cluster dispatch".into());
+    }
+    let plan_id = opened.task.plan_id.ok_or("Task has no recorded plan")?;
+    let plan: ExecutionPlan = artifact(&opened.cas, &plan_id, EXECUTION_PLAN_V6)?;
+    if plan.preparation.is_some() {
+        return Err("Cluster artifact dispatch requires the reviewed execution plan".into());
+    }
+    let authority: RunAuthority = serde_json::from_value(
+        opened
+            .cas
+            .get_json(&plan.authority.policy_id)
+            .map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    authority.validate_schema()?;
+    let binding = authority
+        .cluster_inputs
+        .get(id)
+        .and_then(|inputs| inputs.get(node))
+        .ok_or("Task has no captured cluster input for this node")?;
+    if let Some(placement) = &authority.placement {
+        binding.require_placement(placement)?;
+    }
+    let graph = artifact(&opened.cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
+    validate_cluster_node(&graph, &plan, node, binding.is_work())?;
+    let owner = domain::task_owner(&opened.state.join("events.sqlite"), id)?;
+    Ok((binding.clone(), owner, plan_id, authority.placement))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn captured_domain(
     cas: &Cas,
@@ -3309,12 +3576,52 @@ fn captured_domain(
     compiler: &TaskPlanCompiler,
     state: &Path,
     repo: &Path,
+    task_id: &str,
 ) -> Result<Box<dyn TaskDomain>, String> {
+    let cluster_inputs = authority.cluster_inputs.get(task_id);
+    if let Some(inputs) = cluster_inputs {
+        if profile != TaskKindProfile::Implementation || authority.review_policy_id.is_some() {
+            return Err("Cluster artifact inputs require the native implementation domain".into());
+        }
+        for (node, input) in inputs {
+            if let Some(placement) = &authority.placement {
+                input.require_placement(placement)?;
+            }
+            validate_cluster_node(&graph, plan, node, input.is_work())?;
+        }
+    }
     match profile {
-        TaskKindProfile::Implementation if authority.review_policy_id.is_none() => Ok(Box::new(
-            domain::code_domain(cas, authority.code_policy_id()?, graph, state, repo)?
-                .with_cache_source_resolver(crate::caches::resolve_kind),
-        )),
+        TaskKindProfile::Implementation if authority.review_policy_id.is_none() => {
+            let mut domain =
+                domain::code_domain(cas, authority.code_policy_id()?, graph, state, repo)?
+                    .with_cache_source_resolver(crate::caches::resolve_kind);
+            if let Some(inputs) = cluster_inputs {
+                for input in inputs.values() {
+                    domain.validate_cluster_input(input.is_work())?;
+                }
+                let inputs = inputs.clone();
+                let placement = authority.placement.clone();
+                let database = state.join("events.sqlite");
+                let task_id = task_id.to_owned();
+                domain = domain.with_cluster_input_loader(move |invocation| {
+                    let Some(declared) = inputs.get(&invocation.node) else {
+                        return Ok(None);
+                    };
+                    let owner = domain::task_owner(&database, &task_id)?;
+                    let file = crate::cluster::artifacts::prepare_task_input(
+                        declared,
+                        owner,
+                        invocation,
+                        &task_id,
+                        placement.as_ref(),
+                    )?;
+                    #[cfg(debug_assertions)]
+                    runs::observation_barrier("cluster-input-acknowledged")?;
+                    Ok(Some(file))
+                });
+            }
+            Ok(Box::new(domain))
+        }
         TaskKindProfile::Review
         | TaskKindProfile::Implementation
         | TaskKindProfile::ReviewedImplementation
@@ -3376,11 +3683,41 @@ fn execute(
     authority: &CapturedTaskAuthority<'_>,
     host: &CapturedTaskHost<'_>,
     domain: &dyn TaskDomain,
+    placement: Option<&crate::cluster::placement::Captured>,
+) -> Result<(), String> {
+    execute_with_stage(cas, store, lease, authority, host, domain, placement, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_with_stage(
+    cas: &Cas,
+    store: &mut EventStore,
+    lease: &TaskLease,
+    authority: &CapturedTaskAuthority<'_>,
+    host: &CapturedTaskHost<'_>,
+    domain: &dyn TaskDomain,
+    placement: Option<&crate::cluster::placement::Captured>,
+    direct: Option<(
+        af_runtime::task::DirectTaskStage<'_>,
+        af_runtime::task::EffectFence<'_>,
+    )>,
 ) -> Result<(), String> {
     let cancellation = std::sync::atomic::AtomicBool::new(false);
-    let runtime = TaskRuntime::new(store, cas, lease.clone(), authority, host)?
+    let verify_guest = || {
+        placement.map_or(
+            Ok(()),
+            crate::cluster::placement::Captured::authorize_execution,
+        )
+    };
+    let mut runtime = TaskRuntime::new(store, cas, lease.clone(), authority, host)?
         .with_cancellation(&cancellation)
         .with_lease_timing(recovery::timing());
+    if let Some((stage, fence)) = direct {
+        runtime = runtime.with_direct_stage(stage).with_effect_fence(fence);
+    }
+    if placement.is_some() {
+        runtime = runtime.with_dispatch_authority(&verify_guest);
+    }
     crate::interrupt::note_task(lease.task_id());
     let report = crate::interrupt::forwarding(&cancellation, || runtime.execute());
     // Interrupted work is neither assembled nor finished: the lease is released and the Task
@@ -3394,8 +3731,8 @@ fn execute(
         }
         crate::interrupt::check()?;
     }
-    // So is work the free-disk floor stopped before a Worker started (ADR-0144).
-    if let Some(refusal) = runtime.disk_refusal() {
+    // A host prerequisite may leave the Task resumable before the Attempt starts.
+    if let Some(refusal) = runtime.execution_refusal() {
         return Err(refusal);
     }
     let report = report?;
@@ -3404,7 +3741,16 @@ fn execute(
         return Ok(());
     }
     let result = domain.assemble_result(cas, &projection, &report)?;
-    let result_id = cas
+    runtime.finish(&capture_native_result(cas, result)?)?;
+    drop(runtime);
+    // The result is recorded; what the Task's remote checks left on GitHub goes now, under the
+    // same lease, and only ever as a warning when it cannot (ADR-0144).
+    crate::storage::gate::after_finish(cas, store, lease);
+    Ok(())
+}
+
+fn capture_native_result(cas: &Cas, result: TaskResultV1) -> Result<String, String> {
+    Ok(cas
         .put_artifact(
             TASK_RESULT_V1,
             producer(),
@@ -3413,13 +3759,7 @@ fn execute(
             serde_json::to_value(result).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?
-        .0;
-    runtime.finish(&result_id)?;
-    drop(runtime);
-    // The result is recorded; what the Task's remote checks left on GitHub goes now, under the
-    // same lease, and only ever as a warning when it cannot (ADR-0144).
-    crate::storage::gate::after_finish(cas, store, lease);
-    Ok(())
+        .0)
 }
 
 /// Refuse, before the plan is admitted and before any Attempt, a Task whose captured checks
@@ -3541,7 +3881,8 @@ pub(super) fn run_from(options: ContinueOptions) -> Result<i32, String> {
         })
         .transpose()?;
     let bytes = {
-        let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+        let cas = crate::providers::open_existing_task_cas(state.join("cas"))
+            .map_err(|e| e.to_string())?;
         let store =
             EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
         if store
@@ -3564,6 +3905,7 @@ pub(super) fn run_from(options: ContinueOptions) -> Result<i32, String> {
         crate::model_check::enable_plan_time();
     }
     let start = StartOptions {
+        cluster_context: None,
         review_inputs: None,
         review_selectors: None,
         input_json: Vec::new(),
@@ -3596,14 +3938,24 @@ pub(super) fn run(
     state: Option<&Path>,
     json: bool,
     confirm_plan: Option<&str>,
+    cluster_context: Option<&str>,
     execute_now: bool,
     retry_gate: bool,
     quiet: bool,
 ) -> Result<i32, String> {
     let started = clock()?;
     let (_, state) = state_path(repo, state)?;
+    if !retry_gate
+        && let (Some(context), Some(plan)) = (cluster_context, confirm_plan)
+        && crate::cluster::direct_task::configured(context)
+        && !store_present(&state)?
+        && crate::cluster::direct_task::present_confirmed(context, id, plan, json)?
+    {
+        return Ok(0);
+    }
     require_store(&state)?;
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let mut store = EventStore::open(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     let projection = store
         .task_projection(&cas, id)
@@ -3644,6 +3996,27 @@ pub(super) fn run(
             ));
         }
     }
+    if let Some(placement) = crate::cluster::placement::recorded(&cas, &projection.revision)? {
+        let context =
+            cluster_context.ok_or("Direct cluster Tasks require --context and --confirm-plan")?;
+        let expected =
+            confirm_plan.ok_or("Direct cluster Tasks require --context and --confirm-plan")?;
+        crate::cluster::placement::require_context(&placement, context)?;
+        if retry_gate {
+            return Err("Cluster confirmation cannot retry a Gate".into());
+        }
+        cluster_execution::confirm_plan(&cas, &mut store, &state, id, expected, placement, None)?
+            .present(json);
+        return Ok(0);
+    }
+    if let Some(context) = cluster_context {
+        let inputs = recorded_cluster_inputs(&cas, &projection.revision)?;
+        crate::cluster::artifacts::select_context(
+            context,
+            inputs.as_ref(),
+            !matches!(projection.phase, TaskPhaseV1::Finished { .. }),
+        )?;
+    }
     if !execute_now
         && confirm_plan.is_none()
         && !projection.admitted
@@ -3681,11 +4054,17 @@ pub(super) fn run(
             .plan_id
             .as_deref()
             .ok_or("Task has no captured plan")?,
-        EXECUTION_PLAN_V4,
+        EXECUTION_PLAN_V6,
     )?;
-    let graph: CompiledTask = artifact(&cas, &plan.compiled_graph_id, COMPILED_TASK_V4)?;
+    let graph: CompiledTask = artifact(&cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
     compiler = restore_experimental_slots(compiler, &graph)?;
     if plan.preparation.is_some() {
+        if authority.cluster_inputs.contains_key(id) || authority.placement.is_some() {
+            return Err(
+                "Cluster inputs and Task placement require a captured implementation Pipeline"
+                    .into(),
+            );
+        }
         return planning::resume(
             cas, store, authority, compiler, projection, plan, graph, json,
         );
@@ -3734,6 +4113,7 @@ pub(super) fn run(
         &compiler,
         &state,
         repo,
+        id,
     )?;
     let models = model_bindings(&plan, &graph, &adapters)?;
     let domain = ProviderTaskDomain {
@@ -3787,6 +4167,7 @@ pub(super) fn run(
     let lease = recovery::take_lease_checked(&cas, &mut store, id, &writer, check_cancel)?;
     let outcome = (|| {
         confirm_current_plan(&cas, &store, id, projection.plan_id.as_deref())?;
+        authority.authorize_placement_execution()?;
         let before = store
             .task_projection(&cas, id)
             .map_err(|e| e.to_string())?
@@ -3845,7 +4226,15 @@ pub(super) fn run(
         let _progress = (!quiet).then(|| runs::Progress::start(&state, id, started));
         #[cfg(debug_assertions)]
         runs::observation_barrier("task-before-execution")?;
-        execute(&cas, &mut store, &lease, &trusted, &host, &domain)?;
+        execute(
+            &cas,
+            &mut store,
+            &lease,
+            &trusted,
+            &host,
+            &domain,
+            authority.placement.as_ref(),
+        )?;
         Ok(())
     })();
     #[cfg(debug_assertions)]
@@ -3979,7 +4368,8 @@ pub(super) fn explain(
 ) -> Result<i32, String> {
     let (_, state) = state_path(repo, state)?;
     require_store(&state)?;
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     if store
@@ -4002,15 +4392,22 @@ pub(super) fn show_if_common(
     state: &Path,
     json: bool,
     checks: bool,
+    cluster_context: Option<&str>,
 ) -> Result<bool, String> {
     if !state.join("events.sqlite").is_file() {
         return Ok(false);
     }
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     // A collected Task shows its retained summary; its projection stops at the tombstone.
     if let Some(collected) = store.collected_task(id).map_err(|e| e.to_string())? {
+        if cluster_context.is_some() {
+            return Err(format!(
+                "Task `{id}` was collected and its cluster bindings are no longer recorded"
+            ));
+        }
         if checks {
             return Err(format!(
                 "Task `{id}` was collected: its check receipts are no longer recorded; \
@@ -4023,6 +4420,20 @@ pub(super) fn show_if_common(
     let Some(task) = store.task_projection(&cas, id).map_err(|e| e.to_string())? else {
         return Ok(false);
     };
+    if let Some(context) = cluster_context {
+        if let Some(placement) = crate::cluster::placement::recorded(&cas, &task.revision)? {
+            crate::cluster::placement::require_context(&placement, context)?;
+            if !checks && let Some(plan) = task.plan_id.as_deref() {
+                let owner = domain::task_owner(&state.join("events.sqlite"), id)?;
+                if crate::cluster::direct_task::show(context, id, Some((&owner, plan)), json)? {
+                    return Ok(true);
+                }
+            }
+        } else {
+            let inputs = recorded_cluster_inputs(&cas, &task.revision)?;
+            crate::cluster::artifacts::select_context(context, inputs.as_ref(), false)?;
+        }
+    }
     if checks {
         let Inspection { view, .. } = inspection(&cas, &store, id, false, None)?;
         if json {
@@ -4121,12 +4532,15 @@ pub(super) fn open_task_at(id: &str, state: PathBuf) -> Result<OpenedTask, TaskR
     if !task_store_present(&state)? {
         return Err(TaskReadError::Unavailable(store_not_found(&state)));
     }
-    let cas = Cas::open_existing(state.join("cas")).map_err(|error| match &error {
-        af_store::CasError::Io(io) if io.kind() != std::io::ErrorKind::InvalidInput => {
-            TaskReadError::Unavailable(error.to_string())
-        }
-        _ => TaskReadError::Refused(error.to_string()),
-    })?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(
+            |error| match &error {
+                af_store::CasError::Io(io) if io.kind() != std::io::ErrorKind::InvalidInput => {
+                    TaskReadError::Unavailable(error.to_string())
+                }
+                _ => TaskReadError::Refused(error.to_string()),
+            },
+        )?;
     let store = EventStore::open_read_only(state.join("events.sqlite"))
         .map_err(|e| TaskReadError::from_store(&state, e))?;
     if store
@@ -4327,13 +4741,20 @@ pub(crate) fn invocation_flags(ids: &[&str]) -> String {
 }
 
 /// `af task plan --file FILE` with the capture flags (`--bindings`, `--source-bindings`,
-/// `--authority`, `--uncommitted`) and the Store selectors this command was given: run as
+/// `--authority`, `--uncommitted`, cluster placement) and the Store selectors: run as
 /// printed, it plans the same capture in the same Store.
 pub(super) fn plan_again(file: &Path) -> String {
     format!(
         "af task plan --file {}{}{}",
         shell_words::quote(&file.display().to_string()),
-        invocation_flags(&["bindings", "source_bindings", "authority", "uncommitted"]),
+        invocation_flags(&[
+            "bindings",
+            "source_bindings",
+            "authority",
+            "uncommitted",
+            "context",
+            "require_host",
+        ]),
         store_selectors()
     )
 }
@@ -4364,6 +4785,9 @@ fn selected_view(
     cancelled: Option<u64>,
 ) -> Result<state::TaskView, String> {
     let mut view = state::view(cas, task, result, now, cancelled)?;
+    if crate::cluster::placement::recorded(cas, &task.revision)?.is_some() {
+        view.state.next_action = None;
+    }
     if let Some(next) = view.state.next_action.as_mut() {
         *next = with_selectors(next);
     }
@@ -4410,7 +4834,8 @@ pub(crate) fn task_not_found(state: &Path, id: &str) -> String {
         if !store_present(state)? {
             return Ok(None);
         }
-        let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+        let cas = crate::providers::open_existing_task_cas(state.join("cas"))
+            .map_err(|e| e.to_string())?;
         let store =
             EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
         let mut ids = store.task_ids(&cas).map_err(|e| e.to_string())?;
@@ -4502,7 +4927,8 @@ pub(super) fn list_common(state: &Path) -> Result<Vec<serde_json::Value>, String
     if !store_present(state)? {
         return Ok(vec![]);
     }
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     // Uncollected Tasks are projected first and the tombstones read after: a Task that
@@ -4558,6 +4984,81 @@ pub(super) fn list_common(state: &Path) -> Result<Vec<serde_json::Value>, String
     Ok(entries)
 }
 
+/// Project-reader projection over the same validated native Task streams as local inspection.
+pub(super) fn fleet_waiting_tasks(
+    state: &Path,
+    snapshot: impl FnOnce(&Path) -> Result<EventStore, af_store::StoreError>,
+    origin: &str,
+    developer: Option<&str>,
+    now: u64,
+) -> Result<Vec<af_contracts::fleet::WaitingTask>, String> {
+    use af_contracts::fleet::{Freshness, Observation, PlanDecision, WaitingPhase, WaitingTask};
+    use af_contracts::task::TaskWaitingReasonV1;
+
+    require_store(state)?;
+    let cas = Cas::open_existing(state.join("cas")).map_err(|error| error.to_string())?;
+    let store = snapshot(&state.join("events.sqlite")).map_err(|error| error.to_string())?;
+    store
+        .map_tasks(&cas, |task| -> Result<Option<WaitingTask>, String> {
+            let TaskPhaseV1::Waiting { reason } = task.phase else {
+                return Ok(None);
+            };
+            let mut decision = None;
+            if let Some(developer) = developer
+                && reason == TaskWaitingReasonV1::NeedsPlanReview
+                && now < task.revision.limits.deadline_unix_ms
+            {
+                let candidate = if task.admitted {
+                    task.pending_experiment()
+                        .map(|(id, prepared)| (prepared.compiled_child_plan_id.as_str(), Some(id)))
+                } else {
+                    task.plan_id
+                        .as_deref()
+                        .filter(|id| task.plan_decision(id).is_none())
+                        .map(|id| (id, None))
+                };
+                if let Some((plan_id, prepared_id)) = candidate {
+                    let authority: RunAuthority = serde_json::from_value(
+                        cas.get_json(&task.revision.authority.policy_id)
+                            .map_err(|error| error.to_string())?,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    if let Some(policy) = authority.developers {
+                        policy.validate()?;
+                        if policy.keys.contains_key(developer) {
+                            decision = Some(PlanDecision {
+                                task_revision_id: task.revision_id.clone(),
+                                plan_id: plan_id.into(),
+                                developer: developer.into(),
+                                prepared_id: prepared_id.map(str::to_owned),
+                            });
+                        }
+                    }
+                }
+            }
+            let observed = task.last_event_unix_ms();
+            Ok(Some(WaitingTask {
+                observation: Observation {
+                    source: origin.into(),
+                    subject: task.task_id.clone(),
+                    revision: task.next_sequence.checked_sub(1),
+                    observed_unix_ms: Some(observed),
+                    age_ms: Some(now.saturating_sub(observed)),
+                    freshness: Freshness::Fresh,
+                },
+                task_id: task.task_id,
+                placement: None,
+                phase: WaitingPhase::Waiting,
+                reason,
+                decision,
+            }))
+        })
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter_map(Result::transpose)
+        .collect()
+}
+
 /// One entry of `af task list --json`.
 pub(crate) const TASK_LIST_ENTRY_V5: &str = "af/task-list-entry@5";
 
@@ -4585,7 +5086,8 @@ pub(super) fn list_sizes(
             BTreeMap::new(),
         ));
     }
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     let inventory = store.store_inventory(&cas).map_err(|e| e.to_string())?;
@@ -4686,7 +5188,8 @@ pub(crate) fn inspection_document(
     if !store_present(state)? {
         return Ok(None);
     }
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     if store
@@ -4705,7 +5208,8 @@ pub(crate) fn recorded_artifact(state: &Path, id: &str) -> Result<serde_json::Va
     if !af_contracts::is_digest(id) {
         return Err(format!("{id} is not an artifact ID"));
     }
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     cas.get_json(id).map_err(|e| e.to_string())
 }
 
@@ -4713,6 +5217,7 @@ pub(crate) fn recorded_artifact(state: &Path, id: &str) -> Result<serde_json::Va
 #[cfg(test)]
 pub(crate) fn run_silently(file: &Path, repo: &Path, state: &Path) -> Result<i32, String> {
     let options = StartOptions {
+        cluster_context: None,
         review_inputs: None,
         review_selectors: None,
         input_json: Vec::new(),
@@ -4743,7 +5248,7 @@ struct Inspection {
 }
 
 /// The document `af task show --json` and `af task explain --json` print.
-pub(crate) const TASK_INSPECTION_V22: &str = "af/task-inspection@22";
+pub(crate) use af_contracts::schema_versions::TASK_INSPECTION as TASK_INSPECTION_V24;
 
 #[allow(clippy::too_many_arguments)]
 fn present_with_format(
@@ -4842,6 +5347,29 @@ fn show_lines(
     }
     if let Some(id) = &state.plan_id {
         lines.push(format!("Plan {id}"));
+    }
+    let cluster_lines = cluster_input_lines(cas, &state.revision)?;
+    if !cluster_lines.is_empty() {
+        lines.push(format!(
+            "Task token ceiling: {}",
+            state.revision.limits.tokens
+        ));
+        lines.extend(cluster_lines);
+    }
+    if let Some(placement) = crate::cluster::placement::recorded(cas, &state.revision)?
+        && let Some(plan_id) = &state.plan_id
+    {
+        let plan: ExecutionPlan = artifact(cas, plan_id, EXECUTION_PLAN_V6)?;
+        let graph = artifact(cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
+        lines.push(format!("Task token ceiling: {}", plan.limits.tokens));
+        if let Some(snapshot) = plan
+            .inputs
+            .get("source")
+            .and_then(|source| source.snapshot_id.as_ref())
+        {
+            lines.push(format!("Task source Snapshot: {snapshot}"));
+        }
+        lines.extend(crate::cluster::placement::lines(&placement, &graph));
     }
     if let Some(line) = unknown_usage_line(state) {
         lines.push(line);
@@ -5710,7 +6238,7 @@ fn inspection(
     let store_dir = store.database_path();
     let cancelled = runs::cancelled_epoch(store_dir.as_deref().and_then(Path::parent), &state);
     let view = selected_view(cas, &state, result.as_ref(), clock()?, cancelled)?;
-    let mut value = json!({"schema":TASK_INSPECTION_V22,"task_id":state.task_id,"revision_id":state.revision_id,"phase":state.phase,"state":view.state,"plan_id":state.plan_id,
+    let mut value = json!({"schema":TASK_INSPECTION_V24,"task_id":state.task_id,"revision_id":state.revision_id,"phase":state.phase,"state":view.state,"plan_id":state.plan_id,
         "chargeable_tokens":state.execution.as_ref().map_or(0,|e|e.budget.committed_tokens()).to_string(),"attempts":state.execution.as_ref().map_or(0,|e|e.budget.begun_attempts())});
     // The wall clock starts at the first admission: the wall the Task has, when its clock
     // started, and the deadline it has since.
@@ -6062,8 +6590,8 @@ fn inspection(
         value["undeclared_af_paths"] = serde_json::to_value(group).map_err(|e| e.to_string())?;
     }
     if explain && let Some(id) = &state.plan_id {
-        let plan: ExecutionPlan = artifact(cas, id, EXECUTION_PLAN_V4)?;
-        let graph = artifact::<CompiledTask>(cas, &plan.compiled_graph_id, COMPILED_TASK_V4)?;
+        let plan: ExecutionPlan = artifact(cas, id, EXECUTION_PLAN_V6)?;
+        let graph = artifact::<CompiledTask>(cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
         // Each Worker slot's binding beside its Attempt wall (ADR-0257).
         value["slots"] = preview::slots_value(cas, &plan, &graph);
         value["graph"] = serde_json::to_value(graph).map_err(|e| e.to_string())?;
@@ -6147,6 +6675,7 @@ mod tree_preview_tests {
         // `af task plan --file` records the Task, and `af task explain --tree` prints this.
         let state = root.join("state");
         let options = StartOptions {
+            cluster_context: None,
             review_inputs: None,
             review_selectors: None,
             input_json: Vec::new(),
@@ -6165,7 +6694,7 @@ mod tree_preview_tests {
             replace: false,
         };
         start(options).unwrap();
-        let cas = Cas::open_existing(state.join("cas")).unwrap();
+        let cas = crate::providers::open_existing_task_cas(state.join("cas")).unwrap();
         let store = EventStore::open_read_only(state.join("events.sqlite")).unwrap();
         let projection = store.task_projection(&cas, PREVIEW_TASK_ID).unwrap();
         let printed = preview::current(&cas, &projection.unwrap(), true).unwrap();
@@ -6248,6 +6777,7 @@ mod check_cache_line_tests {
 #[cfg(test)]
 mod engine_tests {
     use super::*;
+    use af_contracts::include_current_schema;
 
     #[test]
     fn captured_engine_names_the_current_graph_and_matches_its_schema() {
@@ -6256,7 +6786,7 @@ mod engine_tests {
         let id = engine(&cas).unwrap();
         let record = cas.get_json(&id).unwrap();
         let schema: serde_json::Value =
-            serde_json::from_str(include_str!("../../../schemas/task-engine-v4.json")).unwrap();
+            serde_json::from_str(include_current_schema!("task-engine")).unwrap();
         let validator = jsonschema::validator_for(&schema).unwrap();
         assert!(validator.is_valid(&record));
         assert_eq!(engine(&cas).unwrap(), id);
@@ -6265,19 +6795,25 @@ mod engine_tests {
             "af.compiled-task/2",
             "af.compiled-task/3",
             "af.compiled-task/4",
+            "af.compiled-task/6",
         ] {
             let mut old = record.clone();
             old["graph"] = json!(retired);
             assert!(!validator.is_valid(&old));
         }
-        for retired in ["af.task-engine/1", "af.task-engine/2", "af.task-engine/3"] {
+        for retired in [
+            "af.task-engine/1",
+            "af.task-engine/2",
+            "af.task-engine/3",
+            "af.task-engine/4",
+        ] {
             let mut old = record.clone();
             old["schema"] = json!(retired);
             assert!(!validator.is_valid(&old));
         }
         let mut retired = record.clone();
-        retired["schema"] = json!("af.task-engine/3");
-        retired["graph"] = json!("af.compiled-task/5");
+        retired["schema"] = json!("af.task-engine/4");
+        retired["graph"] = json!("af.compiled-task/6");
         let retired_id = cas.put_json(&retired).unwrap();
         // Reuse an actual captured authority's shape, then bind the retired engine record.
         // Restoration must refuse the engine before it can read any captured catalog state.
@@ -6456,6 +6992,7 @@ mod remote_check_line_tests {
         std::fs::write(&file, serde_json::to_vec_pretty(&task).unwrap()).unwrap();
         let owner = |state: &Path| {
             start(StartOptions {
+                cluster_context: None,
                 review_inputs: None,
                 review_selectors: None,
                 input_json: Vec::new(),
@@ -6538,7 +7075,7 @@ mod presentation_tests {
         let root = tempfile::tempdir().unwrap();
         let (_repo, state) = crate::tui::tests::hub_with_tasks(root.path());
         let id = "pagination-unfinished";
-        let cas = Cas::open_existing(state.join("cas")).unwrap();
+        let cas = crate::providers::open_existing_task_cas(state.join("cas")).unwrap();
         let store = EventStore::open_read_only(state.join("events.sqlite")).unwrap();
         let expected = state_line(id, &inspection(&cas, &store, id, false, None).unwrap().view);
         let presented = present(&cas, &store, id, true, false).unwrap();
@@ -6575,7 +7112,8 @@ pub(crate) fn provider_doctor(args: crate::cli::DoctorArgs) -> Result<i32, Strin
 /// Native Findings for the browser, using the CLI's exact read-only projection and renderer.
 /// This takes an already-discovered Store; it neither registers it nor resolves live authority.
 pub(crate) fn recorded_findings_lines(state: &Path, id: &str) -> Result<Vec<String>, String> {
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     let task = store

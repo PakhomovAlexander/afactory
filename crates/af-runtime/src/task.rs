@@ -22,6 +22,7 @@ pub use provider_admissions::TaskProviderAdmissionReport;
 pub mod report_domain;
 pub mod review;
 mod run_report;
+pub use run_report::publish_run_report;
 pub mod source;
 pub mod structured;
 pub mod warm_check;
@@ -181,6 +182,12 @@ pub trait TaskOperatorHost: Sync {
         attempt: &ReservedTaskAttempt,
     ) -> Result<String, String>;
 
+    /// Admit external input before starting a native Attempt. A refusal leaves the
+    /// invocation resumable and the unstarted reservation is released.
+    fn admit_execution(&self, _input: &TaskInvocationV1) -> Result<(), String> {
+        Ok(())
+    }
+
     /// A paid operation receives its durably started Attempt capability. Implementations must
     /// report failed usage too. Pure installed operators receive None and cannot launch Workers.
     /// An optional host interruption must be consumed explicitly: an operator either honors it
@@ -195,6 +202,50 @@ pub trait TaskOperatorHost: Sync {
     ) -> TaskWorkOutput;
 }
 
+/// A cluster assignment dispatches one side of the native Gate boundary.
+#[derive(Clone, Copy)]
+pub enum DirectTaskStage<'a> {
+    ComputeBefore(&'a str),
+    GateOnly(&'a str),
+    /// Authorize the first provider dispatch, or fence a later one with accounted predecessors.
+    Finish(&'a (dyn Fn(bool) -> Result<(), String> + Sync)),
+}
+
+/// Recheck remote authority at each external node dispatch.
+pub type EffectFence<'a> = &'a (dyn Fn() -> Result<(), String> + Sync);
+
+#[derive(Default, PartialEq, Eq)]
+enum DirectProvider {
+    #[default]
+    Unstarted,
+    Started,
+    Reconciliation,
+}
+
+impl DirectProvider {
+    fn dispatch(
+        &mut self,
+        fence: impl FnOnce(bool) -> Result<(), String>,
+        call: impl FnOnce() -> TaskWorkOutput,
+    ) -> Result<TaskWorkOutput, String> {
+        if *self == Self::Reconciliation {
+            return Err("Provider usage requires reconciliation".into());
+        }
+        fence(*self == Self::Unstarted)?;
+        *self = Self::Started;
+        let output = call();
+        if output
+            .usage_observation
+            .as_ref()
+            .is_some_and(|usage| !usage.charge_complete)
+            || (output.charged_tokens.is_none() && output.usage.is_none())
+        {
+            *self = Self::Reconciliation;
+        }
+        Ok(output)
+    }
+}
+
 pub struct TaskRuntime<'store, 'host> {
     store: SharedEventStore<'store>,
     cas: &'store Cas,
@@ -203,7 +254,12 @@ pub struct TaskRuntime<'store, 'host> {
     graph: CompiledTask,
     authority: &'host dyn TaskAuthority,
     host: &'host dyn TaskOperatorHost,
+    dispatch_authority: Option<&'host (dyn Fn() -> Result<(), String> + Sync)>,
     cancellation: Option<&'host AtomicBool>,
+    direct_stage: Option<DirectTaskStage<'host>>,
+    effect_fence: Option<EffectFence<'host>>,
+    direct_provider: Mutex<DirectProvider>,
+    model_slots: BTreeSet<String>,
     /// Set by the heartbeat when this writer lost its lease (ADR-0209): the run records nothing
     /// more, so the successor settles its work as abandoned by a lost writer.
     writer_lost: AtomicBool,
@@ -215,6 +271,7 @@ pub struct TaskRuntime<'store, 'host> {
     /// Set when the free-disk floor refused a Worker Attempt (ADR-0144): the run stops like an
     /// interrupted one, nothing is assembled or finished, and the Task stays resumable.
     disk_refusal: Mutex<Option<String>>,
+    input_refusal: Mutex<Option<String>>,
     /// The run's telemetry spans; recorded only, never read (ADR-0153).
     telemetry: crate::telemetry::RunTelemetry,
 }
@@ -353,7 +410,7 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
         (mut telemetry, load): (crate::telemetry::RunTelemetry, tracing::Span),
     ) -> Result<Self, String> {
         let value = envelope(cas, &plan.compiled_graph_id)?;
-        if value.artifact_type != "af/CompiledTask@4" {
+        if value.artifact_type != af_graph::task::COMPILED_TASK_V5 {
             return Err("Task plan has no compiled Task graph".into());
         }
         let graph: CompiledTask =
@@ -380,7 +437,22 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
             graph,
             authority,
             host,
+            dispatch_authority: None,
             cancellation: None,
+            direct_stage: None,
+            effect_fence: None,
+            direct_provider: Mutex::default(),
+            model_slots: plan
+                .bindings
+                .iter()
+                .filter_map(|(slot, binding)| {
+                    matches!(
+                        binding.execution,
+                        af_contracts::task::plan::WorkerExecutionV4::Model { .. }
+                    )
+                    .then_some(slot.clone())
+                })
+                .collect(),
             writer_lost: AtomicBool::new(false),
             lease_timing: lease::LeaseTiming::PRODUCTION,
             prepared: Mutex::new(BTreeMap::new()),
@@ -388,12 +460,21 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
             failures: Mutex::new(BTreeMap::new()),
             publication_failures: Mutex::new(BTreeSet::new()),
             disk_refusal: Mutex::new(None),
+            input_refusal: Mutex::new(None),
             telemetry,
         })
     }
 
-    /// The free-disk refusal that stopped this run, if one did. The caller then finishes
-    /// nothing: the Task stays resumable once space is freed (ADR-0144).
+    /// A host prerequisite refused dispatch. The caller leaves the Task resumable.
+    pub fn execution_refusal(&self) -> Option<String> {
+        self.disk_refusal().or_else(|| {
+            self.input_refusal
+                .lock()
+                .expect("Task input refusal")
+                .clone()
+        })
+    }
+
     pub fn disk_refusal(&self) -> Option<String> {
         self.disk_refusal.lock().expect("Task disk refusal").clone()
     }
@@ -401,6 +482,44 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
     pub fn with_cancellation(mut self, cancellation: &'host AtomicBool) -> Self {
         self.cancellation = Some(cancellation);
         self
+    }
+
+    pub fn with_effect_fence(mut self, fence: EffectFence<'host>) -> Self {
+        self.effect_fence = Some(fence);
+        self
+    }
+
+    pub fn with_direct_stage(mut self, stage: DirectTaskStage<'host>) -> Self {
+        self.direct_stage = Some(stage);
+        self
+    }
+
+    pub fn with_dispatch_authority(
+        mut self,
+        check: &'host (dyn Fn() -> Result<(), String> + Sync),
+    ) -> Self {
+        self.dispatch_authority = Some(check);
+        self
+    }
+
+    fn refuse_execution(&self, refusal: &str) {
+        self.input_refusal
+            .lock()
+            .expect("Task input refusal")
+            .get_or_insert_with(|| refusal.to_owned());
+        if let Some(flag) = self.cancellation {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn check_dispatch_authority(&self) -> Result<(), String> {
+        if let Some(check) = self.dispatch_authority
+            && let Err(refusal) = check()
+        {
+            self.refuse_execution(&refusal);
+            return Err(refusal);
+        }
+        Ok(())
     }
 
     /// Renew the lease on the cadence of `timing` instead of the production 60 s lease's: for a
@@ -475,7 +594,12 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
         }
         let mut retries = retry::Retries::default();
         while let Some(transient) = result.notes.transient.filter(|_| result.outputs.is_err()) {
-            let wait = match retries.next_wait(transient, &result, attempt) {
+            let reconciliation = matches!(self.direct_stage, Some(DirectTaskStage::Finish(_)))
+                && self
+                    .direct_provider
+                    .lock()
+                    .map_or(true, |state| *state == DirectProvider::Reconciliation);
+            let wait = match retries.next_wait(transient, &result, attempt, reconciliation) {
                 Ok(wait) => wait,
                 Err(why) => {
                     retries.stopped(why);
@@ -503,6 +627,10 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
                 break;
             }
             retries.waited(transient, wait);
+            if let Err(error) = self.check_dispatch_authority() {
+                result.outputs = Err(error);
+                break;
+            }
             let mut next = call();
             self.record_provider_events(input, attempt, &mut next);
             result = retry::merge(result, next);
@@ -539,6 +667,14 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
         }
     }
 
+    fn calls_model_provider(&self, node: &af_graph::task::CompiledNode) -> bool {
+        let (_, slot) = crate::telemetry::operator_kind(node);
+        matches!(node.operator, CompiledOperator::ProviderAdmission { .. })
+            || slot
+                .as_ref()
+                .is_some_and(|slot| self.model_slots.contains(slot))
+    }
+
     fn execute_host(
         &self,
         input: &TaskInvocationV1,
@@ -551,13 +687,60 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
             Ok(value) => value,
             Err(error) => return control::refused(error),
         };
-        self.host.execute(
-            self.cas,
-            input,
-            &resolved.definition,
-            attempt,
-            self.cancellation,
-        )
+        let execute = || {
+            self.host.execute(
+                self.cas,
+                input,
+                &resolved.definition,
+                attempt,
+                self.cancellation,
+            )
+        };
+        if let Some(fence) = self.effect_fence
+            && let Err(error) = fence()
+        {
+            self.input_refusal
+                .lock()
+                .expect("Task input refusal")
+                .get_or_insert_with(|| error.clone());
+            if let Some(flag) = self.cancellation {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return control::refused(error);
+        }
+        if let Some(DirectTaskStage::Finish(fence)) = self.direct_stage
+            && self.calls_model_provider(&resolved.definition)
+        {
+            let result = self
+                .direct_provider
+                .lock()
+                .map_err(|_| {
+                    "Provider usage requires reconciliation after a dispatch panic".to_owned()
+                })
+                .and_then(|mut provider| {
+                    // Cancellation can arrive while another model invocation holds the lock.
+                    control::check(self.cancellation)?;
+                    let output = provider.dispatch(fence, execute)?;
+                    if *provider == DirectProvider::Reconciliation {
+                        self.input_refusal
+                            .lock()
+                            .expect("Task input refusal")
+                            .get_or_insert_with(|| "Provider usage requires reconciliation".into());
+                    }
+                    Ok(output)
+                });
+            return result.unwrap_or_else(|error| {
+                self.input_refusal
+                    .lock()
+                    .expect("Task input refusal")
+                    .get_or_insert_with(|| error.clone());
+                if let Some(flag) = self.cancellation {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
+                control::refused(error)
+            });
+        }
+        execute()
     }
 
     pub fn execute(&self) -> Result<RunReport, String> {
@@ -579,6 +762,12 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
             self.heartbeat_control(),
             || self.graph.run(self),
         )?;
+        if matches!(
+            self.direct_stage,
+            Some(DirectTaskStage::ComputeBefore(_) | DirectTaskStage::GateOnly(_))
+        ) {
+            return Ok(report);
+        }
         self.record_run_report(&report)?;
         if !self
             .publication_failures
@@ -967,6 +1156,7 @@ impl TaskRuntime<'_, '_> {
             compiled.operator,
             CompiledOperator::RootInputs | CompiledOperator::Select
         ) {
+            self.check_dispatch_authority()?;
             let values = if matches!(compiled.operator, CompiledOperator::RootInputs) {
                 self.graph.inputs.clone()
             } else {
@@ -1053,6 +1243,25 @@ impl TaskRuntime<'_, '_> {
                         }
                         return Err(refusal);
                     }
+                    if let Err(refusal) = self
+                        .host
+                        .admit_execution(input)
+                        .and_then(|()| self.dispatch_authority.map_or(Ok(()), |check| check()))
+                        .and_then(|()| control::check(self.cancellation))
+                    {
+                        let released = self.store.lock().expect("Task Store").release_task_attempt(
+                            self.cas,
+                            &self.lease,
+                            attempt,
+                            &refusal,
+                        );
+                        let refusal = match released {
+                            Ok(_) => refusal,
+                            Err(error) => format!("{refusal}; reservation release failed: {error}"),
+                        };
+                        self.refuse_execution(&refusal);
+                        return Err(refusal);
+                    }
                     let start = self.store.lock().expect("Task Store").start_task_attempt(
                         self.cas,
                         &self.lease,
@@ -1079,6 +1288,8 @@ impl TaskRuntime<'_, '_> {
                     crate::telemetry::outcome(&attempt_span, Some(("refused", &refusal)));
                     return Err(refusal);
                 }
+            } else {
+                self.check_dispatch_authority()?;
             }
             let started = SystemTime::now();
             let timer = Instant::now();
@@ -1491,6 +1702,25 @@ impl TaskRuntime<'_, '_> {
                 // A refused input is flagged again: the node fails now, with its Attempts left
                 // unspent and nothing exhausted (ADR-0147).
                 Err(error) if refused_input => return Err(error),
+                Err(error)
+                    if matches!(
+                        self.direct_stage,
+                        Some(DirectTaskStage::ComputeBefore(_) | DirectTaskStage::Finish(_))
+                    ) && self.calls_model_provider(compiled)
+                        && (unknown_usage.is_some() || charge_incomplete) =>
+                {
+                    let reason = format!("Provider usage requires reconciliation: {error}");
+                    if matches!(self.direct_stage, Some(DirectTaskStage::Finish(_))) {
+                        self.input_refusal
+                            .lock()
+                            .expect("Task input refusal")
+                            .get_or_insert_with(|| reason.clone());
+                        if let Some(flag) = self.cancellation {
+                            flag.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                    return Err(reason);
+                }
                 Err(error) => last_error = error,
             }
         }
@@ -1522,6 +1752,7 @@ impl Dispatch for TaskRuntime<'_, '_> {
         node: &Node,
         _inputs: &ArtifactMap,
     ) -> Result<Vec<af_graph::OwnedChildDispatch>, String> {
+        self.check_dispatch_authority()?;
         if self.graph.experimental_slots.contains_key(&node.id) {
             self.expand_experiment(node)
         } else {
@@ -1535,6 +1766,7 @@ impl Dispatch for TaskRuntime<'_, '_> {
         _inputs: &ArtifactMap,
         children: &[(String, af_graph::NodeOutcome)],
     ) -> Result<ArtifactMap, String> {
+        self.check_dispatch_authority()?;
         if self.graph.experimental_slots.contains_key(&node.id) {
             self.complete_experiment(node, children)
         } else {
@@ -1575,6 +1807,14 @@ impl Dispatch for TaskRuntime<'_, '_> {
             inputs: self.typed_inputs(node, inputs)?,
         };
         let state = self.projection()?.execution;
+        let replayed = state.as_ref().is_some_and(|e| {
+            e.outputs.contains_key(&node.id) || e.reusable_output(&node.id).is_some()
+        });
+        if !replayed
+            && matches!(self.direct_stage, Some(DirectTaskStage::GateOnly(gate)) if gate != node.id)
+        {
+            return Err("Node is outside the assigned Gate".into());
+        }
         let existing = state
             .as_ref()
             .and_then(|state| state.invocations.get(&node.id));
@@ -1614,6 +1854,11 @@ impl Dispatch for TaskRuntime<'_, '_> {
                 .expect("Task Store")
                 .record_task_invocation(self.cas, &self.lease, &id, self.authority)
                 .map_err(|e| e.to_string())?;
+        }
+        if !replayed
+            && matches!(self.direct_stage, Some(DirectTaskStage::ComputeBefore(gate)) if gate == node.id)
+        {
+            return Err("Gate awaits an independent build worker".into());
         }
         let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.host.commit_domain_invocation(self.cas, &id, &input)
@@ -1674,7 +1919,8 @@ impl Dispatch for TaskRuntime<'_, '_> {
                 ));
             }
         }
-        let refused = self.disk_refusal().is_some() || control::check(self.cancellation).is_err();
+        let refused =
+            self.execution_refusal().is_some() || control::check(self.cancellation).is_err();
         crate::telemetry::outcome(
             &span,
             ran.as_ref()

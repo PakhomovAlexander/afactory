@@ -565,12 +565,12 @@ A command that classifies its own outcomes — `af provider status` and `af prov
 its own versioned document instead, carrying a classified outcome and af-authored detail;
 Pi setup uses `detail`, while the other Provider reports use `diagnostic`. Stderr still gets
 one diagnostic line, so discarding stdout never hides a refusal. The Provider
-documents are af/provider-detect@4 (`af provider detect`), af/provider-status@6,
-af/provider-setup@2, af/pi-provider-setup@4 and af/provider-models@4; none carries an account,
+documents are af/provider-detect@6 (`af provider detect`), af/provider-status@8,
+af/provider-setup@4, af/pi-provider-setup@4 and af/provider-models@6; none carries an account,
 a credential or the Provider CLI's own words.
 
 One command prints JSON lines instead and takes no --json: `af task events ID` writes one
-af/task-event@4 document per line while it follows a Task, and its refusal or usage error is one
+af/task-event@5 document per line while it follows a Task, and its refusal or usage error is one
 af/error@2 line with the same exit code.
 
 Documents carry `kind@version` identifiers where they describe persisted records; a payload shape
@@ -580,13 +580,13 @@ never under --json.
 
 Native Review commands use current Task and Ledger documents:
 
-  af review inspect TASK_ID --json    af/task-inspection@22
-  af review show TASK_ID --json       af/task-inspection@22
+  af review inspect TASK_ID --json    af/task-inspection@24
+  af review show TASK_ID --json       af/task-inspection@24
   af review ledger TASK_ID --json     af/review-ledger@3
   af review ledger TASK_ID --format sarif   SARIF 2.1.0, af/findings-sarif@1
   af review report TASK_ID --json     af/task-report@4
   af review decision-context ID --json    af/review-decision-context@1
-  af review decide NEW --from ID --file BATCH --json   af/task-inspection@22 or af/task-selection@3
+  af review decide NEW --from ID --file BATCH --json   af/task-inspection@24 or af/task-selection@3
   af review export TASK_ID PROPOSAL_ID      exact patch bytes, no JSON envelope
 
 The Ledger carries the complete selected canonical Finding Set and original Report envelopes,
@@ -597,6 +597,12 @@ report view. The previous Campaign Ledger document is retired and refused.
 Campaign selectors and their inspection documents are retired. Review plan captures a native
 Task plan; --authority selects trusted authority independently of source/base selectors.
 
+Report record uses the private capture receipt af/backlog@2.
+Report collection uses af/report-collection-grant@1 and af/report-collection-export@1.
+Collection accept returns af/report-collection-receipt@1.
+Collection views use af/report-collection-result@2 and af/report-knowledge-item@1.
+Collection run prints recorded coverage. Collection show reads the current authorized view.
+The private collection checkpoint is af/report-collection-store@3.
 Backlog record, inbox, list, show, outbox and ack: af/backlog@2.
 Backlog export: af/backlog-signed-submission@1. Backlog accept: af/backlog-signed-receipt@1.
 Portable backlog: af/backlog-scenario-artifact@1.
@@ -606,10 +612,12 @@ Independent backlog assessment: af/backlog-assessment@2.
   Inbox and show --private carry private Report data. List and ordinary show carry verified fields.
 
 Scenario and Ant documents (ADR-0274; `af help scenarios`):
-  scenario prepare: af/scenario-bundle@11 from af/scenario-artifact@1.
+  scenario prepare: af/scenario-bundle@12 from af/scenario-artifact@1.
   scenario validate: af/scenario-pin@12; start, show, resume, decide, cancel: af/scenario-run@12.
   scenario decision-payload: af/scenario-decision@1; list: af/scenario-list@12.
   ant validate: af/ant-pin@13; add, enable, pause, disable: af/ant-state@14;
+  Cluster Ant lifecycle and tick records: af/cluster-ant-registration@2.
+  Cluster ant show --occurrence: af/cluster-ant-occurrence@1.
   ant show: af/ant-inspection@9; ant scheduler status/stop: af/ant-scheduler@1;
   ant list: af/ant-list@14; tick: af/ant-tick@13.
   Result presentation: af/result-document@1; rendered metadata: af/result-snapshot@1.
@@ -619,7 +627,7 @@ Scenario and Ant documents (ADR-0274; `af help scenarios`):
   af.maintenance-watchdog-alert/1. Native diagnosis and notification records:
   af/scenario-ci-diagnosis@2, af/scenario-ci-notification-evidence@2 and
   af/scenario-task-output-field@1. Remedies are report-only; the watchdog is inactive.
-  Definitions and machine policy: af/scenario@11, af/scenario-bundle@11, af/scenario-policy@8,
+  Definitions and machine policy: af/scenario@12, af/scenario-bundle@12, af/scenario-policy@8,
   Scoped implementation publication: af/implementation-pr-proof@1, af/implementation-pr-live@1.
   Startup scope: af/implementation-startup-scope@2.
   af/ant@12; signed envelopes: af/scenario-signed-decision@1.
@@ -642,7 +650,8 @@ Scenario and Ant documents (ADR-0274; `af help scenarios`):
 
 The Task documents, each named by its `schema`:
 
-  af task show --json                  af/task-inspection@22; a collected Task:
+  af task explain --plan ID --json     af/task-plan-inspection@8
+  af task show --json                  af/task-inspection@24; a collected Task:
                                        af/task-collected-inspection@4
   af task show --checks --json         af/task-checks@4
   af task list --json                  af/task-list@5, one af/task-list-entry@5 per Task
@@ -655,7 +664,7 @@ The Task documents, each named by its `schema`:
   af task diff --json                  af/task-diff@1
   af task materialize --json           af/task-materialized@1
   af task status --json, wait --json   af/task-status@3
-  af task events                       JSON lines, no --json: one af/task-event@4 per event
+  af task events                       JSON lines, no --json: one af/task-event@5 per event
                                        of the Task's log, with the Store's gap-free
                                        `sequence` (--after N resumes), then one terminal
                                        record with the Task's state and exit_code
@@ -664,11 +673,13 @@ The Task documents, each named by its `schema`:
   af task plan --json, refused         af/task-selection@3, exit 1, with `error`, `exit_code`
                                        and `next_action`; an infeasible plan carries
                                        planning_diagnostic.required_limits and .reserves
+  af task eligibility                  af/task-eligibility@1
+Task authoring and placement capture: af.task-file/1 and af.placed-task-run-authority/2.
 
-af/task-inspection@22, af/task-collected-inspection@4, af/task-checks@4, each
+af/task-inspection@24, af/task-collected-inspection@4, af/task-checks@4, each
 af/task-list-entry@5, the groups of af/task-attention@2, af/task-report@4, af/task-findings@3,
 af/task-status@3, af/task-detached@4, af/task-cancelled@3 and the terminal record of
-af/task-event@4 carry the Task's `state` (`af help task-states`), its `next_action` carrying the
+af/task-event@5 carry the Task's `state` (`af help task-states`), its `next_action` carrying the
 selectors the command was given (a report, pasted into a pull request, names no Store path); the
 diff, the materialized candidate and the refused selection describe no Task state. A previous
 version is refused, never read.
@@ -680,6 +691,45 @@ beside af, not an af command, prints and reads:
   the merged record, exit 0            af/issue-triage-merged@1
                                        (schemas/issue-triage-merged-v1.json)
   the private hold record, exit 3      af/issue-triage-hold@1 (schemas/issue-triage-hold-v1.json)
+
+Fleet visibility:
+
+  af infra [status|allocations] --json  af/fleet-briefing@3 (schemas/fleet-briefing-v3.json)
+  the same with --credential-ref REF   af/infra-observation@2 (schemas/infra-observation-v2.json)
+  af infra host offer --json            af/infra-host-offer@2 (schemas/infra-host-offer-v2.json)
+  af infra inspect --json               af/infra-lifecycle@3 (schemas/infra-lifecycle-v3.json)
+                                        af/infra-mac-lifecycle@1
+                                        (schemas/infra-mac-lifecycle-v1.json)
+  af cluster enroll|status (Mac)        af/mac-workers@1 (schemas/mac-workers-v1.json)
+  af cluster [inbox] --json              the same briefing for authorized Project origins
+  af cluster init|status|metadata        af/cluster-metadata@4 (schemas/cluster-metadata-v4.json)
+  af cluster artifacts                   af/cluster-artifacts@5 (schemas/cluster-artifacts-v5.json)
+  captured Task artifact inputs         af/cluster-task-inputs@1
+                                         (schemas/cluster-task-inputs-v1.json)
+  captured Task cluster placement       af/cluster-task-placement@1
+                                         (schemas/cluster-task-placement-v1.json)
+  cluster Scenario start/show/resume/cancel
+    --context NAME --json                af/cluster-scenario-run@1
+                                         (schemas/cluster-scenario-run-v1.json)
+  persisted cluster Scenario binding     af/cluster-scenario-child@1
+                                         (schemas/cluster-scenario-child-v1.json)
+  confirmed cluster Task run/show        af/cluster-task-status@7
+                                         (schemas/cluster-task-status-v7.json)
+  direct Task inbox                      af/cluster-direct-inbox@2
+                                         (schemas/cluster-direct-inbox-v2.json)
+  direct Task Decision answer            af/cluster-direct-decision@1
+                                         (schemas/cluster-direct-decision-v1.json)
+  direct Task replica package            af/cluster-direct-bundle@4
+                                         (schemas/cluster-direct-bundle-v4.json)
+  persisted worker availability          af/cluster-worker-presence@1
+                                         (schemas/cluster-worker-presence-v1.json)
+  machine-local attach profile          af/cluster-profile@2 (schemas/cluster-profile-v2.json)
+  metadata apply --request FILE         af/cluster-operation@1 (schemas/cluster-operation-v1.json)
+  persisted etcd attachment identity    af/cluster-identity@2 (schemas/cluster-identity-v2.json)
+  persisted Mac assignment authority    af/cluster-mac-assignment@1
+                                        (schemas/cluster-mac-assignment-v1.json)
+  persisted Mac worker epoch binding    af/cluster-mac-registration@2
+                                        (schemas/cluster-mac-registration-v2.json)
 
 The command catalog, the help pages and the schemas:
 
@@ -773,6 +823,12 @@ A Task file (JSON, or TOML for any other extension) is what `af task plan --file
 start --file` read. Only `task_id`, `kind` and `goal` are required; `schema` defaults to
 af.task-file/1. The full shape is schemas/task-file-v1.json, and docs/tasks.md walks through it.
 
+Check whether a native Task can use an enrolled worker on a required physical Mac:
+  af task eligibility --file task.json
+Declare placement with context, host and os in the Task file. The plan pins the verified
+worker and session. Run and claim inputs from that guest with its pinned AF runtime and
+mac-execution SSH credential. See docs/infra-lifecycle.md for provisioning the guest key.
+
   {\"task_id\": \"pagination\", \"kind\": \"implement\",
    \"goal\": \"Add offset/limit pagination; the design says how.\",
    \"context\": [\"docs/design.md#pagination\", \"src/list.rs\"]}
@@ -841,9 +897,10 @@ Examples:
   af task run fix-2 --from fix-1 --round 1 --goal goal.md --execute";
 
 const PROVIDERS: &str = "\
-A Provider is a login of an official model CLI, `claude` (Claude Code) or `codex` (Codex CLI),
-held in one auth directory: CLAUDE_CONFIG_DIR or CODEX_HOME for that CLI. The CLI owns the
-credential; af never reads one. The machine-local registry, ~/.config/af/providers.toml, records
+A Provider is a login of an official model CLI — `claude` (Claude Code), `codex` (Codex CLI), or
+`agy` (Antigravity) — or a Pi SDK host, held in one auth directory: CLAUDE_CONFIG_DIR, CODEX_HOME,
+or `--gemini-dir` (~/.gemini/antigravity-cli by default) for that CLI. The CLI owns the credential;
+af never reads one. The machine-local registry, ~/.config/af/providers.toml, records
 only an ID, a kind and an auth directory per Provider, and a review or Task binds a Worker to a
 Provider by that ID (--provider NODE=ID). The registry belongs to this machine, not to a
 repository, so these commands run in the af you invoke, never through a project's pinned one.

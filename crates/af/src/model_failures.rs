@@ -5,9 +5,9 @@
 //! Provider ID and kind, the bound model and effort, then the hint its diagnostic starts with,
 //! which names the classification and the next step. `af task show` keeps the full diagnostic.
 
-use af_contracts::task::EXECUTION_PLAN_V4;
+use af_contracts::task::EXECUTION_PLAN_V6;
 use af_contracts::task::execution::TaskAttemptResultV1;
-use af_contracts::task::plan::{ExecutionPlan, WorkerExecutionV3};
+use af_contracts::task::plan::{ExecutionPlan, WorkerExecutionV4};
 use af_graph::task::{CompiledNode, CompiledOperator};
 use af_runner::models::diagnostic;
 use af_runner_claude::hint;
@@ -35,7 +35,7 @@ pub(crate) fn lines(cas: &Cas, state: &TaskProjection, since_unix_ms: u64) -> Ve
     };
     let plan = state.plan_id.as_deref().and_then(|id| {
         let frame = cas.get_artifact(id).ok()?;
-        (frame.artifact_type == EXECUTION_PLAN_V4)
+        (frame.artifact_type == EXECUTION_PLAN_V6)
             .then(|| serde_json::from_value::<ExecutionPlan>(frame.payload).ok())
             .flatten()
     });
@@ -67,7 +67,7 @@ pub(crate) fn lines(cas: &Cas, state: &TaskProjection, since_unix_ms: u64) -> Ve
             .and_then(|resolved| slot(&resolved.definition).map(str::to_owned))
             .and_then(|slot| Some(plan.as_ref()?.bindings.get(&slot)?.execution.clone()));
         let (provider, kind, model, effort) = match &execution {
-            Some(WorkerExecutionV3::Model {
+            Some(WorkerExecutionV4::Model {
                 provider,
                 provider_kind,
                 model,

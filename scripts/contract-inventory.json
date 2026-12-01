@@ -7,9 +7,158 @@
         "scripts/backlog-open-issues.py",
         "crates/af-contracts/src/backlog/batch/provider_index.rs"
       ],
-      "semantic_owner": ["scripts/backlog-open-issues.py"],
-      "tests": ["scripts/test-backlog-open-issues.py"],
-      "schemas": ["schemas/backlog-open-issues-v1.json"]
+      "semantic_owner": [
+        "scripts/backlog-open-issues.py"
+      ],
+      "tests": [
+        "scripts/test-backlog-open-issues.py"
+      ],
+      "schemas": [
+        "schemas/backlog-open-issues-v1.json"
+      ]
+    },
+    {
+      "name": "fleet-visibility",
+      "reader_writer": [
+        "crates/af-contracts/src/fleet.rs",
+        "crates/af/src/fleet.rs",
+        "crates/af/src/fleet/cache.rs",
+        "crates/af/src/fleet/context.rs",
+        "crates/af/src/fleet/origin.rs"
+      ],
+      "semantic_owner": [
+        "crates/af/src/fleet.rs",
+        "crates/af/src/fleet/cache.rs",
+        "crates/af/src/fleet/context.rs",
+        "crates/af/src/fleet/inventory.rs",
+        "crates/af/src/fleet/origin.rs",
+        "crates/af/src/fleet/transport.rs"
+      ],
+      "tests": [
+        "crates/af/tests/it/fleet.rs"
+      ],
+      "schemas": [
+        "schemas/fleet-binding-v1.json",
+        "schemas/fleet-briefing-v3.json",
+        "schemas/fleet-cache-v2.json",
+        "schemas/fleet-context-v1.json",
+        "schemas/fleet-origin-v1.json"
+      ]
+    },
+    {
+      "name": "infra-host-offer",
+      "reader_writer": [
+        "crates/af/src/fleet/host_offer.rs",
+        "crates/af/src/fleet/host_offer/allocation.rs",
+        "crates/af/src/fleet/host_offer/allocation/supervisor.rs",
+        "crates/af/src/fleet/host_offer/allocation/workers.rs",
+        "crates/af/src/cluster/placement.rs",
+        "scripts/macos/allocation-supervisor.swift"
+      ],
+      "semantic_owner": [
+        "crates/af/src/fleet/host_offer.rs",
+        "scripts/macos/restore-image-probe.swift",
+        "crates/af/src/fleet/host_offer/allocation.rs",
+        "crates/af/src/fleet/host_offer/allocation/supervisor.rs",
+        "crates/af/src/fleet/host_offer/allocation/workers.rs",
+        "crates/af/src/cluster/placement.rs",
+        "crates/af/src/cluster/artifacts.rs",
+        "crates/af/src/task_commands.rs",
+        "crates/af-runtime/src/task.rs",
+        "scripts/macos/allocation-supervisor.swift",
+        "scripts/macos/worker-proof.sh"
+      ],
+      "tests": [
+        "crates/af/src/fleet/host_offer.rs",
+        "crates/af/tests/it/fleet.rs",
+        "crates/af/tests/fixtures/fleet/mac-supervisor.py",
+        "scripts/durability-e2e/test_cluster_artifacts.py",
+        "scripts/durability-e2e/native_infra_recovery.py"
+      ],
+      "schemas": [
+        "schemas/infra-host-offer-request-v1.json",
+        "schemas/infra-host-offer-v2.json",
+        "schemas/infra-mac-journal-v1.json",
+        "schemas/infra-mac-lifecycle-v1.json",
+        "schemas/mac-enrollment-request-v1.json",
+        "schemas/mac-execution-request-v1.json",
+        "schemas/mac-native-slot-v1.json",
+        "schemas/mac-supervisor-request-v2.json",
+        "schemas/mac-supervisor-response-v1.json",
+        "schemas/mac-workers-v1.json",
+        "schemas/placed-task-run-authority-v2.json",
+        "schemas/task-eligibility-v1.json"
+      ]
+    },
+    {
+      "name": "infra-lifecycle",
+      "reader_writer": [
+        "crates/af-contracts/src/fleet/lifecycle.rs",
+        "crates/af/src/fleet/lifecycle.rs",
+        "crates/af/src/fleet/lifecycle/controller.rs",
+        "crates/af/src/fleet/lifecycle/controller/legacy.rs"
+      ],
+      "semantic_owner": [
+        "crates/af/src/fleet/lifecycle/broker.rs",
+        "crates/af/src/fleet/lifecycle/controller.rs",
+        "crates/af/src/fleet/lifecycle/controller/legacy.rs"
+      ],
+      "tests": [
+        "crates/af/tests/it/fleet.rs"
+      ],
+      "schemas": [
+        "schemas/infra-config-v1.json",
+        "schemas/infra-journal-v3.json",
+        "schemas/infra-lifecycle-v3.json",
+        "schemas/infra-observation-v2.json",
+        "schemas/infra-request-v1.json"
+      ]
+    },
+    {
+      "name": "cluster-task-placement",
+      "reader_writer": [
+        "crates/af/src/cluster/placement.rs",
+        "crates/af/src/task_commands.rs"
+      ],
+      "semantic_owner": [
+        "crates/af-contracts/src/task/cluster_placement.rs",
+        "crates/af-store/src/store/task.rs"
+      ],
+      "tests": [
+        "crates/af/src/cluster/placement.rs",
+        "scripts/durability-e2e/test_cluster_artifacts.py"
+      ],
+      "schemas": ["schemas/cluster-task-placement-v1.json"]
+    },
+    {
+      "name": "cluster-task-confirmation",
+      "reader_writer": [
+        "crates/af/src/cluster/direct_task.rs",
+        "crates/af/src/cluster/etcd/direct_task.rs",
+        "crates/af/src/cluster/direct_task/bundle.rs",
+        "crates/af/src/cluster/direct_task/execution.rs",
+        "crates/af/src/task_commands.rs",
+        "crates/af/src/cluster/etcd/scenario.rs"
+      ],
+      "semantic_owner": [
+        "crates/af/src/cluster/direct_task.rs",
+        "crates/af/src/cluster/profile.rs",
+        "crates/af/src/cluster/scenario.rs"
+      ],
+      "tests": [
+        "crates/af/src/cluster/direct_task.rs",
+        "scripts/durability-e2e/test_cluster_artifacts.py",
+        "crates/af/tests/it/cluster_metadata.rs"
+      ],
+      "schemas": [
+        "schemas/cluster-task-status-v7.json",
+        "schemas/cluster-scenario-run-v1.json",
+        "schemas/cluster-scenario-child-v1.json",
+        "schemas/cluster-direct-bundle-v4.json",
+        "schemas/cluster-direct-decision-v1.json",
+        "schemas/cluster-direct-inbox-v2.json",
+        "schemas/cluster-worker-presence-v1.json"
+      ]
     },
     {
       "name": "laboratory",
@@ -126,6 +275,7 @@
         "scripts/test-test-classes.py"
       ],
       "schemas": [
+        "schemas/task-gate-v1.json",
         "schemas/test-class-catalog-v1.json",
         "schemas/test-class-plan-v3.json",
         "schemas/test-class-receipt-v3.json",
@@ -184,6 +334,32 @@
         "schemas/backlog-signed-receipt-v1.json",
         "schemas/backlog-signed-submission-v1.json",
         "schemas/backlog-v2.json"
+      ]
+    },
+    {
+      "name": "report-collection",
+      "reader_writer": [
+        "crates/af/src/report.rs",
+        "crates/af-project/src/backlog/collection/contracts.rs"
+      ],
+      "semantic_owner": [
+        "crates/af-project/src/backlog/collection.rs",
+        "crates/af-project/src/backlog/collection/analysis.rs",
+        "crates/af-scenario/src/report_collection.rs"
+      ],
+      "tests": [
+        "crates/af/tests/it/project.rs",
+        "crates/af/tests/it/help_hygiene.rs",
+        "scripts/test-durability-report-collection.py",
+        "scripts/test-durability-report-collection-quorum.py"
+      ],
+      "schemas": [
+        "schemas/report-collection-export-v1.json",
+        "schemas/report-collection-grant-v1.json",
+        "schemas/report-collection-receipt-v1.json",
+        "schemas/report-collection-result-v2.json",
+        "schemas/report-collection-store-v3.json",
+        "schemas/report-knowledge-item-v1.json"
       ]
     },
     {
@@ -348,12 +524,12 @@
         "schemas/reviewed-implementation-v1.json",
         "schemas/reviewer-result-v2-conformance.json",
         "schemas/reviewer-result-v2.json",
-        "schemas/run-event-v5.json",
+        "schemas/run-event-v6.json",
         "schemas/scenario-adapter-request-v8.json",
         "schemas/scenario-adapter-response-v3.json",
         "schemas/scenario-artifact-v1.json",
         "schemas/backlog-scenario-artifact-v1.json",
-        "schemas/scenario-bundle-v11.json",
+        "schemas/scenario-bundle-v12.json",
         "schemas/scenario-decision-v1.json",
         "schemas/scenario-driver-v2.json",
         "schemas/scenario-evidence-source-v1.json",
@@ -372,7 +548,7 @@
         "schemas/scenario-store-v18.json",
         "schemas/scenario-task-template-v2.json",
         "schemas/scenario-template-pin-v2.json",
-        "schemas/scenario-v11.json",
+        "schemas/scenario-v12.json",
         "schemas/seal-ignored-v1.json",
         "schemas/self-check-v4.json",
         "schemas/self-status-v2.json",
@@ -380,8 +556,8 @@
         "schemas/signed-task-authorization-v1.json",
         "schemas/source-snapshot-v1.json",
         "schemas/source-tree-v1.json",
-        "schemas/storage-prune-v4.json",
-        "schemas/storage-v5.json",
+        "schemas/storage-prune-v5.json",
+        "schemas/storage-v6.json",
         "schemas/store-writer-v1.json",
         "schemas/telemetry-config-v2.json",
         "schemas/telemetry-context-v1.json",
@@ -736,13 +912,19 @@
       ],
       "schemas": [
         "schemas/catalog-contract-fixtures-v2.json",
-        "schemas/compiled-task-v6.json",
-        "schemas/execution-plan-v4.json",
+        "schemas/compiled-task-v7.json",
+        "schemas/execution-plan-v6.json",
         "schemas/pipeline-definition-v6.json",
         "schemas/pipeline-proposal-v1.json",
         "schemas/pipeline-selection-v1.json",
-        "schemas/task-contracts-v4.json",
-        "schemas/task-engine-v4.json",
+        "schemas/task-primitives-v1.json",
+        "schemas/task-revision-contracts-v1.json",
+        "schemas/task-pipeline-contracts-v1.json",
+        "schemas/task-provider-contracts-v1.json",
+        "schemas/task-plan-contracts-v1.json",
+        "schemas/task-result-contracts-v1.json",
+        "schemas/task-review-contracts-v1.json",
+        "schemas/task-engine-v5.json",
         "schemas/task-kind-v3.json"
       ]
     },
@@ -769,13 +951,14 @@
         "schemas/pi-provider-setup-v4.json",
         "schemas/pi-validation-claim-v1.json",
         "schemas/provider-auth-v1.json",
-        "schemas/provider-detect-v4.json",
+        "schemas/provider-detect-v6.json",
         "schemas/provider-disables-v1.json",
         "schemas/provider-models-v2.json",
         "schemas/provider-models-v4.json",
-        "schemas/provider-registry-v4.json",
-        "schemas/provider-setup-v2.json",
-        "schemas/provider-status-v6.json",
+        "schemas/provider-models-v6.json",
+        "schemas/provider-registry-v6.json",
+        "schemas/provider-setup-v4.json",
+        "schemas/provider-status-v8.json",
         "schemas/worker-reply-reask-v1.json"
       ]
     },
@@ -917,7 +1100,7 @@
         "schemas/task-diagnostic-v1.json",
         "schemas/task-diff-v1.json",
         "schemas/task-evaluation-v1.json",
-        "schemas/task-event-v4.json",
+        "schemas/task-event-v5.json",
         "schemas/task-execution-record-v5.json",
         "schemas/task-execution-started-v1.json",
         "schemas/task-file-v1.json",
@@ -925,10 +1108,11 @@
         "schemas/task-fix-receipt-v1.json",
         "schemas/task-fix-verification-v1.json",
         "schemas/task-gate-cleanup-v1.json",
+        "schemas/task-gate-decided-v1.json",
         "schemas/task-gate-retried-v1.json",
         "schemas/task-gc-v2.json",
         "schemas/task-input-bindings-v1.json",
-        "schemas/task-inspection-v22.json",
+        "schemas/task-inspection-v24.json",
         "schemas/task-invocation-v1.json",
         "schemas/task-list-entry-v5.json",
         "schemas/task-list-v5.json",
@@ -939,10 +1123,10 @@
         "schemas/task-partial-candidate-v1.json",
         "schemas/task-phase-v1.json",
         "schemas/task-plan-authorization-v1.json",
-        "schemas/task-plan-inspection-v7.json",
+        "schemas/task-plan-inspection-v8.json",
         "schemas/task-planner-settings-v1.json",
-        "schemas/task-provider-admission-v4.json",
-        "schemas/task-provider-context-v3.json",
+        "schemas/task-provider-admission-v6.json",
+        "schemas/task-provider-context-v4.json",
         "schemas/task-provider-event-v1.json",
         "schemas/task-read-first-v2.json",
         "schemas/task-repair-context-v1.json",
@@ -1021,6 +1205,80 @@
         "schemas/scenario-ci-diagnosis-v2.json",
         "schemas/scenario-ci-notification-evidence-v2.json",
         "schemas/scenario-task-output-field-v1.json"
+      ]
+    },
+    {
+      "name": "cluster-metadata",
+      "reader_writer": [
+        "crates/af/src/cluster.rs",
+        "crates/af/src/cluster/profile.rs",
+        "crates/af/src/cluster/etcd.rs",
+        "crates/af/src/cluster/transitions.rs",
+        "crates/af/src/cluster/placement.rs"
+      ],
+      "semantic_owner": [
+        "crates/af/src/cluster/profile.rs",
+        "crates/af/src/cluster/etcd.rs",
+        "crates/af/src/cluster/transitions.rs"
+      ],
+      "tests": [
+        "crates/af/src/cluster.rs",
+        "crates/af/tests/it/cluster_metadata.rs",
+        "crates/af/tests/it/fleet.rs",
+        "scripts/durability-e2e/test_cluster_artifacts.py"
+      ],
+      "schemas": [
+        "schemas/cluster-identity-v2.json",
+        "schemas/cluster-mac-registration-v2.json",
+        "schemas/cluster-metadata-v4.json",
+        "schemas/cluster-operation-v1.json",
+        "schemas/cluster-profile-v2.json"
+      ]
+    },
+    {
+      "name": "cluster-ant-registration",
+      "reader_writer": [
+        "crates/af/src/scenario.rs",
+        "crates/af/src/cluster/etcd/ant.rs"
+      ],
+      "semantic_owner": [
+        "crates/af/src/cluster/ant.rs"
+      ],
+      "tests": [
+        "crates/af/src/cluster/ant.rs",
+        "scripts/durability-e2e/native_report_collection.py"
+      ],
+      "schemas": [
+        "schemas/cluster-ant-occurrence-v1.json",
+        "schemas/cluster-ant-registration-v2.json"
+      ]
+    },
+    {
+      "name": "cluster-artifacts",
+      "reader_writer": [
+        "crates/af/src/cluster/artifacts.rs",
+        "crates/af/src/cluster/artifacts/native.rs",
+        "crates/af/src/cluster/etcd.rs",
+        "crates/af/src/cluster/etcd/artifact.rs"
+      ],
+      "semantic_owner": [
+        "crates/af/src/cluster/artifacts/replica.rs",
+        "crates/af/src/cluster/artifacts/transport.rs",
+        "crates/af/src/cluster/transitions.rs",
+        "crates/af/src/cluster/etcd/artifact.rs"
+      ],
+      "tests": [
+        "crates/af/src/cluster/artifacts.rs",
+        "crates/af/src/cluster/artifacts/replica.rs",
+        "crates/af/tests/it/cluster_metadata.rs",
+        "crates/af/tests/it/fleet.rs",
+        "crates/af/tests/it/help_hygiene.rs",
+        "scripts/durability-e2e/test_cluster_artifacts.py"
+      ],
+      "schemas": [
+        "schemas/cluster-artifacts-v5.json",
+        "schemas/cluster-mac-assignment-v1.json",
+        "schemas/cluster-task-inputs-v1.json"
       ]
     }
   ],

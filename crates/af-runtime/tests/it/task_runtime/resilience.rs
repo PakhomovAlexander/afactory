@@ -22,6 +22,8 @@ enum Answer {
     Reply(&'static str),
     /// A transient failure of this class, asking for a 5 ms wait.
     Transient(TransientClassV1),
+    /// The provider connection was lost after dispatch, before any usage was reported.
+    LostReply,
     /// A safety-classifier refusal naming this category.
     Refused(&'static str),
     /// A complete usage report alongside a quota failure with conflicting diagnostic text.
@@ -58,7 +60,7 @@ impl WorkerModelAdapter for Scripted {
         "fixture"
     }
     fn model_settings(&self) -> Option<(String, String)> {
-        Some(("typed-model".into(), "high".into()))
+        Some(("typed-model-1".into(), "high".into()))
     }
     fn invoke(
         &self,
@@ -89,7 +91,7 @@ impl WorkerModelAdapter for Scripted {
                 .unwrap(),
         ];
         // A Worker killed at its wall reported no usage: the Attempt's usage is unknown.
-        let reported = !matches!(answer, Answer::TimedOut);
+        let reported = !matches!(answer, Answer::TimedOut | Answer::LostReply);
         let (message, native_failure, notes) = match answer {
             Answer::Reply(text) => (Ok(text.as_bytes().to_vec()), None, CallNotes::default()),
             Answer::Transient(class) => (
@@ -102,6 +104,17 @@ impl WorkerModelAdapter for Scripted {
                 CallNotes {
                     transient: Some(Transient {
                         class,
+                        retry_after: Some(std::time::Duration::from_millis(5)),
+                    }),
+                    ..CallNotes::default()
+                },
+            ),
+            Answer::LostReply => (
+                Err("Provider connection lost before usage was reported".into()),
+                Some(NativeFailureKind::Network),
+                CallNotes {
+                    transient: Some(Transient {
+                        class: TransientClassV1::Network,
                         retry_after: Some(std::time::Duration::from_millis(5)),
                     }),
                     ..CallNotes::default()
@@ -196,8 +209,15 @@ impl Ran {
 }
 
 fn run(model: &Scripted) -> Ran {
+    run_with_stage(model, None).0
+}
+
+fn run_with_stage(
+    model: &Scripted,
+    stage: Option<af_runtime::task::DirectTaskStage<'_>>,
+) -> (Ran, Option<String>) {
     let mut f = super::wide_usage::configured_fixture();
-    let report = {
+    let (report, refusal) = {
         let models = f
             .plan
             .bindings
@@ -237,10 +257,48 @@ fn run(model: &Scripted) -> Ran {
             .propose_task_plan(&f.cas, &lease, &f.plan_id, &authority)
             .unwrap();
         f.store.admit_task_plan(&f.cas, &lease, &authority).unwrap();
-        let runtime = TaskRuntime::new(&mut f.store, &f.cas, lease, &authority, &host).unwrap();
-        runtime.execute().unwrap()
+        let mut runtime = TaskRuntime::new(&mut f.store, &f.cas, lease, &authority, &host).unwrap();
+        if let Some(stage) = stage {
+            runtime = runtime.with_direct_stage(stage);
+        }
+        let report = runtime.execute();
+        let refusal = runtime.execution_refusal();
+        (report.unwrap(), refusal)
     };
-    Ran { f, report }
+    (Ran { f, report }, refusal)
+}
+
+#[test]
+fn direct_finish_stops_model_dispatch_after_an_unknown_usage_network_failure() {
+    let model = Scripted::new(
+        Answer::Reply("OK"),
+        &[Answer::LostReply, Answer::Reply(VALID)],
+    );
+    let fences = Mutex::new(Vec::new());
+    let fence = |first| {
+        fences.lock().unwrap().push(first);
+        Ok(())
+    };
+    let (mut ran, refusal) = run_with_stage(
+        &model,
+        Some(af_runtime::task::DirectTaskStage::Finish(&fence)),
+    );
+    assert!(
+        refusal
+            .unwrap()
+            .contains("Provider usage requires reconciliation")
+    );
+    assert_eq!(*fences.lock().unwrap(), [true, false]);
+    assert!(
+        !ran.projection()
+            .provider_events
+            .iter()
+            .any(|record| matches!(record.event, ProviderEventV1::RetryWait { .. }))
+    );
+    // The known-usage admission probe succeeded. The model Worker dispatched exactly once.
+    let inputs = model.inputs.lock().unwrap();
+    assert_eq!(inputs[0], PROBE_INPUT);
+    assert_eq!(inputs.len(), 2);
 }
 
 /// Issue #295: each transient class, failing twice, is waited out twice within the one Attempt,
@@ -454,7 +512,7 @@ fn a_second_refusal_fails_the_admission_and_starts_no_worker() {
             "fixture"
         }
         fn model_settings(&self) -> Option<(String, String)> {
-            Some(("typed-model".into(), "high".into()))
+            Some(("typed-model-1".into(), "high".into()))
         }
         fn invoke(
             &self,

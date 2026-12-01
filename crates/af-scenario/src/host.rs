@@ -112,6 +112,15 @@ pub trait Host: Send + Sync {
     ) -> Result<Option<String>> {
         Err("Host does not support local backlog actions".into())
     }
+    fn run_report_collection(
+        &self,
+        _: &crate::state::Run,
+        _: &crate::state::Dispatch,
+        _: &crate::contract::Grant,
+        _: &AtomicBool,
+    ) -> Result<Option<String>> {
+        Err("Host does not support native Report collection".into())
+    }
     /// A bounded native Task settlement, including deterministic refused-output observations.
     /// This never supplies a refused result through an accepted Task port.
     fn run_ci_diagnosis(

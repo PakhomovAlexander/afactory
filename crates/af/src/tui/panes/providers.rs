@@ -170,9 +170,7 @@ impl ProvidersPane {
             catalogs: Vec::new(),
             models_open: false,
             shared: SharedCatalogs::default(),
-            selectors: ["claude", "codex"]
-                .into_iter()
-                .map(|kind| providers::ambient_selector(kind).0)
+            selectors: providers::ambient_selector_vars()
                 .filter(|name| std::env::var_os(name).is_some())
                 .collect(),
             title: "PROVIDERS".to_owned(),
@@ -596,9 +594,7 @@ fn provider_rows(
     }
     if ambient {
         // How it got here and how to make it go, then how to log it in.
-        let (selector, _) = providers::ambient_selector(&provider.kind);
-        let set = selectors.contains(selector);
-        for line in providers::ambient_explanation(&provider.kind, set, ids) {
+        for line in providers::ambient_explanation(&provider.kind, selectors, ids) {
             rows.push(Row::painted(line, Paint::Muted));
         }
         let hint = providers::setup_hint(&provider.kind, ids);
@@ -759,7 +755,7 @@ pub(crate) mod tests {
         vec![
             ProviderCatalog {
                 id: "claude-work".into(),
-                kind: Kind::Claude,
+                kind: af_runner_claude::PROVIDER.authority,
                 outcome: CatalogOutcome::Listed(CatalogReport {
                     source: catalogs::CLAUDE_SOURCE,
                     version: Some("2.1.300".into()),
@@ -770,7 +766,7 @@ pub(crate) mod tests {
             },
             ProviderCatalog {
                 id: "codex-main".into(),
-                kind: Kind::Codex,
+                kind: af_runner_codex::PROVIDER.authority,
                 outcome: CatalogOutcome::Listed(CatalogReport {
                     source: catalogs::CODEX_SOURCE,
                     version: Some("0.162.1".into()),
@@ -1080,7 +1076,7 @@ pub(crate) mod tests {
         let mut catalogs = fixture_catalogs();
         catalogs.push(ProviderCatalog {
             id: "codex-work".into(),
-            kind: Kind::Codex,
+            kind: af_runner_codex::PROVIDER.authority,
             outcome: CatalogOutcome::Unavailable("codex app-server exited 1".into()),
         });
         let mut pane = ProvidersPane::with_inventory(with_kinds()).with_catalogs(catalogs);
@@ -1132,7 +1128,7 @@ pub(crate) mod tests {
         assert!(
             rows.iter().any(|row| row.starts_with(
                 "models source codex app-server model/list  version 0.162.1  freshness \
-                 models_cache.json fetched_at 2026-10-15T09:58:12Z  7 exact IDs"
+                 models_cache.json fetched_at 2026-10-15T09:58:12Z  9 exact IDs"
             )),
             "{rows:#?}"
         );
@@ -1165,7 +1161,11 @@ pub(crate) mod tests {
         let shared = SharedCatalogs::default();
         let mut pane = ProvidersPane::with_inventory(with_kinds());
         pane.share(shared.clone());
-        assert!(shared.of_kind(Kind::Claude).is_empty());
+        assert!(
+            shared
+                .of_kind(af_runner_claude::PROVIDER.authority)
+                .is_empty()
+        );
         let (sender, receiver) = mpsc::channel();
         pane.job = Some(Job {
             receiver,
@@ -1179,11 +1179,11 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert!(pane.poll());
-        let claude = shared.of_kind(Kind::Claude);
+        let claude = shared.of_kind(af_runner_claude::PROVIDER.authority);
         assert_eq!(claude.len(), 1);
         assert_eq!(claude[0].id, "claude-work");
         assert!(claude[0].catalog.model("claude-fable-5-1").is_some());
-        let codex = shared.of_kind(Kind::Codex);
+        let codex = shared.of_kind(af_runner_codex::PROVIDER.authority);
         assert_eq!(codex.len(), 1);
         assert_eq!(codex[0].id, "codex-main");
         assert!(codex[0].catalog.model("gpt-6-sol").is_some());
@@ -1204,7 +1204,7 @@ pub(crate) mod tests {
         short.models.retain(|model| model.id == "claude-fable-5-1");
         let listed = |id: &str, catalog| ProviderCatalog {
             id: id.into(),
-            kind: Kind::Claude,
+            kind: af_runner_claude::PROVIDER.authority,
             outcome: CatalogOutcome::Listed(CatalogReport {
                 source: catalogs::CLAUDE_SOURCE,
                 version: Some("2.1.300".into()),
@@ -1262,7 +1262,7 @@ pub(crate) mod tests {
         assert!(work[1].contains("low medium high"), "{work:#?}");
         assert!(!work[1].contains("xhigh"), "{work:#?}");
         let ids: Vec<String> = shared
-            .of_kind(Kind::Claude)
+            .of_kind(af_runner_claude::PROVIDER.authority)
             .into_iter()
             .map(|catalog| catalog.id)
             .collect();

@@ -1,8 +1,8 @@
 {
-  "schema": "af.dev-release-contract/1",
-  "version": "0.15.2",
-  "source": "119942e4e7c7edc65dc0f48ae2f6bf9eba01e89b",
-  "capabilities": "sha256:e4eb86d46f103f7d8dc160e833c3440f1d723af81219beadebae0948713facbe",
+  "capabilities": "sha256:8f4b332c6fd7a35607bda3b043d7ba2e651137651a7818fb21fa40de8983e11b",
   "contract": "native-task-review@1",
-  "receipt": "af/TaskCheckReceipt@2"
+  "receipt": "af/TaskCheckReceipt@2",
+  "schema": "af.dev-release-contract/1",
+  "source": "e8fb187d5a4bbf30047e2f1b6b79aafebbfd7105",
+  "version": "0.15.3-rc.7"
 }

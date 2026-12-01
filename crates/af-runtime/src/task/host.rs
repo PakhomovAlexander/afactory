@@ -8,8 +8,8 @@ use af_contracts::Producer;
 use af_contracts::task::execution::{TaskInvocationV1, TaskOutputV1};
 use af_contracts::task::pipeline::{PortAffinityV1, TaskOperatorV1};
 use af_contracts::task::plan::{
-    EffectiveWorkerBindingV3, ExecutionPlan, GeneratedOriginV1, PlanDecisionKindV1, PlanDecisionV1,
-    WorkerExecutionV3,
+    EffectiveWorkerBindingV4, ExecutionPlan, GeneratedOriginV1, PlanDecisionKindV1, PlanDecisionV1,
+    WorkerExecutionV4,
 };
 use af_contracts::task::{ArtifactInputV1, TaskResultV1, TaskRevisionV1};
 use af_graph::task::{CompiledOperator, CompiledTask, OperatorSignature};
@@ -170,6 +170,10 @@ impl TaskEnvironment for EmptyTaskEnvironment {
 /// Domain operators retain their own receipt semantics. This interface cannot create an
 /// Attempt, execute a child graph, authorize a plan, or change the parent's allowance.
 pub trait TaskDomain: TaskOperatorHost {
+    fn take_cluster_input(&self, _input: &TaskInvocationV1) -> Option<tempfile::NamedTempFile> {
+        None
+    }
+
     /// Check a captured Worker's retention authority before admitting any invocation.
     fn admit_worker_signature(&self, _signature: &OperatorSignature) -> Result<(), String> {
         Ok(())
@@ -486,7 +490,7 @@ enum WorkerTransport<'a> {
 /// Installed by the host after Provider admission. The complete effective binding must equal
 /// the plan's captured slot; a local alias cannot substitute another principal or model.
 pub struct TaskModelBinding<'a> {
-    pub binding: EffectiveWorkerBindingV3,
+    pub binding: EffectiveWorkerBindingV4,
     pub adapter: &'a dyn af_runner::task::WorkerModelAdapter,
 }
 
@@ -709,6 +713,42 @@ impl<'a> CapturedTaskHost<'a> {
         domain: &'a dyn TaskDomain,
         models: &BTreeMap<String, TaskModelBinding<'a>>,
     ) -> Result<Self, String> {
+        Self::capture_scoped(
+            cas,
+            compiler,
+            task,
+            plan,
+            graph,
+            environment,
+            domain,
+            Some(models),
+        )
+    }
+
+    /// Capture the Gate-side host with no Worker transports installed.
+    pub fn capture_gate(
+        cas: &Cas,
+        compiler: &TaskPlanCompiler,
+        task: &TaskRevisionV1,
+        plan: &ExecutionPlan,
+        graph: CompiledTask,
+        environment: &'a dyn TaskEnvironment,
+        domain: &'a dyn TaskDomain,
+    ) -> Result<Self, String> {
+        Self::capture_scoped(cas, compiler, task, plan, graph, environment, domain, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_scoped(
+        cas: &Cas,
+        compiler: &TaskPlanCompiler,
+        task: &TaskRevisionV1,
+        plan: &ExecutionPlan,
+        graph: CompiledTask,
+        environment: &'a dyn TaskEnvironment,
+        domain: &'a dyn TaskDomain,
+        models: Option<&BTreeMap<String, TaskModelBinding<'a>>>,
+    ) -> Result<Self, String> {
         compiler.validate_plan(cas, task, plan)?;
         if serde_json::to_value(&graph).map_err(|e| e.to_string())?
             != envelope(cas, &plan.compiled_graph_id)?.payload
@@ -725,10 +765,10 @@ impl<'a> CapturedTaskHost<'a> {
                 TaskWorkerRunner::Command { command } => WorkerTransport::Command(command.build()),
                 TaskWorkerRunner::Model { provider_kind, .. } => {
                     let model = models
-                        .get(slot)
+                        .and_then(|models| models.get(slot))
                         .ok_or("Model Worker requires its admitted Provider adapter")?;
                     if plan.bindings.get(slot) != Some(&model.binding)
-                        || !matches!(&model.binding.execution, WorkerExecutionV3::Model {provider_kind:kind, model:model_id, effort, ..} if kind == provider_kind && kind == model.adapter.provider_kind() && model.adapter.model_settings().as_ref() == Some(&(model_id.clone(), effort.clone())))
+                        || !matches!(&model.binding.execution, WorkerExecutionV4::Model {provider_kind:kind, model:model_id, effort, ..} if kind == provider_kind && kind == model.adapter.provider_kind() && model.adapter.model_settings().as_ref() == Some(&(model_id.clone(), effort.clone())))
                     {
                         return Err(
                             "Model adapter differs from the exact admitted Worker binding".into(),
@@ -765,7 +805,7 @@ impl<'a> CapturedTaskHost<'a> {
                 contract: std::sync::Arc::new(contract),
             }))
         };
-        for (id, node) in &graph.nodes {
+        for (id, node) in graph.nodes.iter().filter(|_| models.is_some()) {
             let CompiledOperator::Primitive { operator, .. } = &node.operator else {
                 continue;
             };
@@ -796,7 +836,7 @@ impl<'a> CapturedTaskHost<'a> {
             } => vec![baseline_slot, candidate_slot],
             _ => vec![],
         });
-        for slot in experimental_workers {
+        for slot in experimental_workers.filter(|_| models.is_some()) {
             if !slot_workers.contains_key(slot) {
                 slot_workers.insert(slot.clone(), capture_worker(slot)?);
             }
@@ -919,7 +959,22 @@ impl<'a> CapturedTaskHost<'a> {
                 &worker.signature,
                 matches!(worker.transport, WorkerTransport::Command(_)),
             )?;
-            let command_environment = self.environment.command_environment(input, &sandbox)?;
+            let mut command_environment = self.environment.command_environment(input, &sandbox)?;
+            let cluster_input = self.domain.take_cluster_input(input);
+            if let Some(file) = &cluster_input {
+                if !matches!(worker.transport, WorkerTransport::Command(_))
+                    || worker.development.is_some()
+                {
+                    return Err("Cluster artifact inputs require a native command Worker without a development layout".into());
+                }
+                command_environment.push((
+                    super::code::CLUSTER_ARTIFACT_INPUT_ENV.into(),
+                    file.path()
+                        .to_str()
+                        .ok_or("Cluster artifact input path is not UTF-8")?
+                        .into(),
+                ));
+            }
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|e| e.to_string())?
@@ -1350,6 +1405,10 @@ impl TaskOperatorHost for CapturedTaskHost<'_> {
             return Err("Resolved Task context changed for one reservation".into());
         }
         Ok(context_id)
+    }
+
+    fn admit_execution(&self, input: &TaskInvocationV1) -> Result<(), String> {
+        self.domain.admit_execution(input)
     }
 
     fn execute(

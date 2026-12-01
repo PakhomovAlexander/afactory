@@ -14,7 +14,7 @@ import time
 
 import compare
 from control import Control, HTTPError, save
-from load_cases import CASES, DIGEST_PATTERN, FIXTURES, MARKER, SUITE_FILES, digest, files_identity, load_profiles
+from load_cases import CASES, DIGEST_PATTERN, FIXTURES, MARKER, digest, files_identity, load_profiles, suite_identity
 
 SUITE = Path(__file__).resolve().parent
 CHECKOUT = SUITE.parents[1]
@@ -386,9 +386,9 @@ def run(args, control):
     if directory.is_relative_to(CHECKOUT) or any((anchor / ".git").exists() for anchor in directory.parents):
         raise ValueError("retain evidence outside Git checkouts")
     directory.mkdir(mode=0o700)
-    suite_identity = files_identity(SUITE, SUITE_FILES)
+    suite_workload = suite_identity(SUITE)
     for worker, binding in bindings.items():
-        binding["suite_workload"] = suite_identity
+        binding["suite_workload"] = suite_workload
         (directory / worker).mkdir(mode=0o700)
     rows = schedule(args.run_id, cases, list(bindings), args.repeat, args.seed)
     placement = {"profile": args.profile, "workers": list(bindings), "cases": cases,

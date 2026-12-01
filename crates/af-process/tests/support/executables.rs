@@ -45,7 +45,18 @@ pub fn profile() -> PathBuf {
 /// The coordination directory of `profile`, created if it is missing.
 pub fn directory(profile: &Path) -> PathBuf {
     let owned = profile.join(DIRECTORY);
-    std::fs::create_dir_all(&owned).unwrap();
+    if !owned.is_dir() {
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "umask 077; exec /bin/mkdir -p \"$1\"",
+                "fixture-mkdir",
+            ])
+            .arg(&owned)
+            .status()
+            .unwrap();
+        assert!(status.success(), "creating {}: {status}", owned.display());
+    }
     owned
 }
 
@@ -166,12 +177,20 @@ pub fn shared(path: &Path) -> nix::fcntl::Flock<std::fs::File> {
 }
 
 fn lock(path: &Path, kind: nix::fcntl::FlockArg) -> nix::fcntl::Flock<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .unwrap();
+    // Initialize lock files with owner access even under a restrictive test umask.
+    if !path.exists() {
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "umask 077; exec /usr/bin/touch \"$1\"",
+                "fixture-lock",
+            ])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "creating {}: {status}", path.display());
+    }
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
     nix::fcntl::Flock::lock(file, kind)
         .map_err(|(_, errno)| errno)
         .unwrap()
@@ -229,14 +248,33 @@ pub fn link(file: &Path, directory: &Path) -> PathBuf {
     mine
 }
 
-/// Remove the links of processes that have exited. A link names its process; a live process,
-/// or one whose number was reused, keeps it.
+const PRIVATE_STAGING: &str = "af-private-";
+
+pub fn private_staging_prefix() -> String {
+    format!("{PRIVATE_STAGING}{}-", std::process::id())
+}
+
+/// Remove links and private executable staging left by processes that have exited.
+/// A live process, or one whose number was reused, keeps its entries.
 pub fn prune_links(directory: &Path) {
     for entry in std::fs::read_dir(directory).unwrap().flatten() {
         let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let owner = name
+                .strip_prefix(PRIVATE_STAGING)
+                .and_then(|suffix| suffix.split_once('-'))
+                .filter(|(_, random)| {
+                    !random.is_empty() && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                })
+                .and_then(|(pid, _)| pid.parse::<i32>().ok());
+            if owner.is_some_and(|pid| pid > 0 && !alive(pid)) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+            continue;
+        }
         let Some(pid) = name
-            .to_str()
-            .and_then(|name| name.rsplit_once('.'))
+            .rsplit_once('.')
             .and_then(|(_, pid)| pid.parse::<i32>().ok())
         else {
             continue;

@@ -1,5 +1,6 @@
 //! Native entrypoints: these fixtures build no Campaign, RoundStarted event or translation host.
 use super::*;
+use af_contracts::schema_versions::COMPILED_TASK_FILE;
 #[path = "../../../../af-runtime/tests/it/support/schema_registry.rs"]
 mod schema_registry;
 use af_contracts::task::native_review::*;
@@ -1765,6 +1766,7 @@ fn assert_late_usage(
         String::from_utf8_lossy(&shown.stderr)
     );
     let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(shown["chargeable_tokens"], (amount * 2).to_string());
     assert_eq!(shown["state"]["outcome"], "exhausted");
     assert_eq!(shown["state"]["cause"], "budget");
     assert!(
@@ -2068,7 +2070,7 @@ pub(super) fn assert_current_plan_schemas(
             "af.pipeline/5",
         ),
         (
-            "compiled-task-v6.json",
+            COMPILED_TASK_FILE,
             serde_json::to_value(graph).unwrap(),
             "af.compiled-task/4",
         ),
@@ -2084,8 +2086,8 @@ pub(super) fn assert_current_plan_schemas(
         assert!(!validator.is_valid(&old));
         if file.starts_with("compiled") {
             for reference in [
-                "urn:af:schema:task-inspection:22#/properties/graph",
-                "urn:af:schema:task-plan-inspection:7#/properties/graph",
+                "urn:af:schema:task-inspection:24#/properties/graph",
+                "urn:af:schema:task-plan-inspection:8#/properties/graph",
             ] {
                 let enclosing = schema_registry::validator(reference);
                 assert!(enclosing.is_valid(&value), "{reference}");
@@ -2740,7 +2742,7 @@ fn assert_forged_success_refused(
         references.extend(port.snapshot_id.iter().cloned());
     }
     let connection = rusqlite::Connection::open(directory.join("events.sqlite")).unwrap();
-    connection.execute("INSERT INTO events (envelope, run_id,sequence,event_id,type,occurred_at,artifact_refs,payload) VALUES ('review.kernel/RunEvent@5', ?1,?2,?3,'TaskTransition@7',?4,?5,?6)", rusqlite::params![run, i64::try_from(sequence).unwrap(), event_id, last.occurred_at, serde_json::to_string(&references).unwrap(), serde_json::to_string(&transition).unwrap()]).unwrap();
+    connection.execute("INSERT INTO events (envelope, run_id,sequence,event_id,type,occurred_at,artifact_refs,payload) VALUES ('review.kernel/RunEvent@6', ?1,?2,?3,'TaskTransition@7',?4,?5,?6)", rusqlite::params![run, i64::try_from(sequence).unwrap(), event_id, last.occurred_at, serde_json::to_string(&references).unwrap(), serde_json::to_string(&transition).unwrap()]).unwrap();
     drop(connection);
     let error = EventStore::open_read_only(directory.join("events.sqlite"))
         .unwrap()

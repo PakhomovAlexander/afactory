@@ -86,7 +86,7 @@ impl WorkerModelAdapter for Uix {
         "fixture"
     }
     fn model_settings(&self) -> Option<(String, String)> {
-        Some(("uix-model".into(), "high".into()))
+        Some(("uix-model-1".into(), "high".into()))
     }
     fn invoke(
         &self,
@@ -250,7 +250,9 @@ fn run(case: &'static str) -> Outcome {
 
 fn run_inner(case: &'static str) -> Option<Outcome> {
     let directory = tempfile::tempdir().unwrap();
-    let cas = Cas::open(directory.path().join("cas")).unwrap();
+    let cas = Cas::open(directory.path().join("cas"))
+        .unwrap()
+        .with_provider_catalog(&crate::fixture_provider_catalog());
     let mut store = EventStore::open(directory.path().join("events.sqlite")).unwrap();
     let contained = case.starts_with("contained");
     let marker = directory.path().join("host-marker");
@@ -750,7 +752,7 @@ fn run_inner(case: &'static str) -> Option<Outcome> {
         signature,
         runner: TaskWorkerRunner::Model {
             provider_kind: "fixture".into(),
-            model: "uix-model".into(),
+            model: "uix-model-1".into(),
             effort: "high".into(),
         },
     };
@@ -927,7 +929,7 @@ fn run_inner(case: &'static str) -> Option<Outcome> {
     let mut signatures = code_signatures(&code_id, &code).unwrap();
     signatures.extend(review_signatures(&policy_id, &policy).unwrap());
     let mut compiler = TaskPlanCompiler::new(
-        policy_id.clone(),
+        crate::fixture_task_engine(&cas, &policy_id),
         policy_id.clone(),
         signatures,
         if executable {
@@ -940,7 +942,8 @@ fn run_inner(case: &'static str) -> Option<Outcome> {
         },
         IndependencePolicyV1::default(),
     )
-    .unwrap();
+    .unwrap()
+    .with_provider_catalog(&crate::fixture_provider_catalog());
     // The catalog admits the review Worker's `execute-checks` declaration as captured bytes.
     for (name, files) in packages {
         let pin = TaskPackagePin {
@@ -969,12 +972,13 @@ fn run_inner(case: &'static str) -> Option<Outcome> {
             .bind_worker(
                 worker_name,
                 AdmittedWorkerSettings {
-                    execution: WorkerExecutionV3::Model {
+                    execution: WorkerExecutionV4::Model {
                         provider: "personal".into(),
                         provider_kind: "fixture".into(),
-                        principal_id: Some(policy_id.clone()),
-                        model: "uix-model".into(),
-                        pi: None,
+                        authority: af_contracts::task::plan::ModelAuthorityV1::principal(Some(
+                            policy_id.clone(),
+                        )),
+                        model: "uix-model-1".into(),
                         effort: "high".into(),
                     },
                     invocation_policy_id: policy_id.clone(),
@@ -1002,7 +1006,7 @@ fn run_inner(case: &'static str) -> Option<Outcome> {
     let (plan, graph) = compiler.compile(&cas, &revision, &pipeline.name).unwrap();
     let plan_id = cas
         .put_artifact(
-            EXECUTION_PLAN_V4,
+            EXECUTION_PLAN_V6,
             producer(),
             vec![],
             None,
@@ -1587,7 +1591,9 @@ fn development_flow_fixture_compiles_current_native_packages_and_independent_wor
         .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
     let root = workspace.join("fixtures/performance/cli/default-light-smoke/repo");
     let dir = tempfile::tempdir().unwrap();
-    let cas = Cas::open(dir.path().join("cas")).unwrap();
+    let cas = Cas::open(dir.path().join("cas"))
+        .unwrap()
+        .with_provider_catalog(&crate::fixture_provider_catalog());
     let code: CodeTaskPolicy =
         toml::from_str(&std::fs::read_to_string(root.join(".af/code-policy.toml")).unwrap())
             .unwrap();
@@ -1611,7 +1617,7 @@ fn development_flow_fixture_compiles_current_native_packages_and_independent_wor
             .unwrap();
     let independence: IndependencePolicyV1 = catalog["independence"].clone().try_into().unwrap();
     let mut compiler = TaskPlanCompiler::new(
-        policy_id.clone(),
+        crate::fixture_task_engine(&cas, &policy_id),
         policy_id.clone(),
         signatures,
         BTreeMap::from([
@@ -1620,7 +1626,8 @@ fn development_flow_fixture_compiles_current_native_packages_and_independent_wor
         ]),
         independence,
     )
-    .unwrap();
+    .unwrap()
+    .with_provider_catalog(&crate::fixture_provider_catalog());
     fn files(root: &Path, prefix: &Path, result: &mut BTreeMap<String, Vec<u8>>) {
         for entry in std::fs::read_dir(prefix).unwrap() {
             let path = entry.unwrap().path();
@@ -1651,7 +1658,7 @@ fn development_flow_fixture_compiles_current_native_packages_and_independent_wor
     }
     compiler.validate_dependency_closure().unwrap();
     for (worker, model) in [
-        ("implementer", "gpt-6.1-sol"),
+        ("implementer", "gpt-6.2-sol"),
         ("correctness", "gpt-6.1-terra"),
         ("evaluator", "gpt-6.1-terra"),
     ] {
@@ -1659,12 +1666,13 @@ fn development_flow_fixture_compiles_current_native_packages_and_independent_wor
             .bind_worker(
                 &format!("default-light/{worker}"),
                 AdmittedWorkerSettings {
-                    execution: WorkerExecutionV3::Model {
+                    execution: WorkerExecutionV4::Model {
                         provider: "codex-main".into(),
                         provider_kind: "codex".into(),
-                        principal_id: Some(policy_id.clone()),
+                        authority: af_contracts::task::plan::ModelAuthorityV1::principal(Some(
+                            policy_id.clone(),
+                        )),
                         model: model.into(),
-                        pi: None,
                         effort: "high".into(),
                     },
                     invocation_policy_id: policy_id.clone(),
@@ -1703,7 +1711,10 @@ fn development_flow_fixture_compiles_current_native_packages_and_independent_wor
     let (_, graph) = compiler
         .compile(&cas, &id, "default-light/implementation")
         .unwrap();
-    assert_eq!(graph.schema, "af.compiled-task/6");
+    assert_eq!(
+        graph.schema,
+        af_contracts::schema_versions::COMPILED_TASK_SCHEMA_V7
+    );
     let pipeline = &compiler.pipelines()["default-light/implementation"];
     assert!(pipeline.contract.inputs["findings"].optional);
     assert_eq!(

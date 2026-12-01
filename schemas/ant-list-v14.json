@@ -16,10 +16,10 @@
     "ants": {
       "type": "object",
       "propertyNames": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/name"
+        "$ref": "urn:af:schema:scenario:12#/$defs/name"
       },
       "additionalProperties": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/AntInspection"
+        "$ref": "urn:af:schema:scenario:12#/$defs/AntInspection"
       }
     }
   }

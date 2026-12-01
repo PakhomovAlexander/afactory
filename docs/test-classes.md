@@ -6,10 +6,14 @@ individual assertion, deadline, or nextest exclusive scheduling rule.
 always-full CI policy in ADR-0107, the unconditional latest-Python lab dependency in ADR-0197,
 and the repository operator's prose-only recommendation for `no-perf` in ADR-0196. The AF kernel's
 remote gate label authority is unchanged. Local `make check` remains full. The repository's
-Task gate selects the fast profile (functional, e2e, uix) through
-`scripts/verify.sh --profile fast`
-([ADR-0251](adr/0251-run-the-task-gate-on-the-fast-validation-profile.md)); every pull request
-defaults to the same fast selection (ADR-0239), and the full check remains in `make check`,
+Task gate selects its configured profile through `scripts/verify.sh --profile task` and
+`.config/task-gate.json` (`af.task-gate/1`, currently `functional` and `uix` without `e2e` or
+`dev-release-tests`;
+[ADR-2026-11-27-configure-the-local-task-gate-profile](adr/2026-11-27-configure-the-local-task-gate-profile.md),
+superseding the fixed `--profile fast` command in
+[ADR-0251](adr/0251-run-the-task-gate-on-the-fast-validation-profile.md)); every pull request
+defaults to the fast selection (functional, e2e, uix plus `base-check` including
+`dev-release-tests`, ADR-0239), and the full check remains in `make check`,
 main validation and unbound releases.
 
 ## Classes and catalog
@@ -412,7 +416,10 @@ regression does not establish that outer-run admission or independent goal evalu
 `verify.sh` retains the native ownership wrapper; `verify-body.sh` owns the complete gate body.
 With no arguments or `--profile full` it runs full `make check`; `--profile fast` writes
 a gate-context `release:fast` plan into the private run directory, then runs `test-build` before
-`check-classes`.
+`check-classes`; `--profile task` (or `--gate-config CONFIG.json`, with optional `--label`,
+`--exclude-release-step` and `--include-release-step` overrides) resolves `.config/task-gate.json`
+through `scripts/test-classes.py task-gate` and passes any configured
+`AF_GATE_SKIP_RELEASE_STEPS` to `check-classes`.
 Explicit `--test-plan PLAN.json` selects `check-classes` as before, keeping its evidence
 beneath the existing private gate output.
 Native `execute` explicitly passes `--build-scope plan`: every selected variant compiles before
@@ -532,3 +539,59 @@ JUnit and step timings remain separate from base/build and companion costs. A sk
 failed or missing selected result is not a proof pass. Compare fast/full observations only
 for matching SHA/version/catalog and equivalent runner conditions. Omitted perf work is
 NOT RUN; this workflow provides no release publication timing or verified savings claim.
+
+## Live Provider smoke
+
+The compiled capability matrix is functional. The hermetic Provider command, planning and
+settlement fixtures are e2e. The live Provider tests also have e2e ownership and carry the
+explicit `live-provider` ignore policy. Ordinary validation omits both live tests.
+
+Use an isolated test account and an absolute, dedicated, already authenticated native profile.
+Put the official CLI on `PATH`. For Pi, also set `AF_LIVE_PROVIDER_BACKEND` and
+`AF_LIVE_PROVIDER_SDK_ENTRYPOINT` to the backend and absolute installed SDK entrypoint. The smoke
+uses a temporary home, registry and Store and inherits no credential environment variables.
+The debug build used in these commands also redirects Linux wake Store inventory to the
+temporary account home.
+
+Run token-free detection, status and model discovery first. Pi explicitly refuses ambient
+discovery and uses its SDK profile for status and models.
+
+```sh
+export AF_LIVE_PROVIDER_SMOKE=codex
+export AF_LIVE_PROVIDER_PROFILE=/absolute/path/to/dedicated-test-profile
+cargo nextest run --workspace --locked --profile ci --run-ignored only --no-tests fail \
+  -E 'binary_id(af::it) & test(=provider_live_smoke::token_free_preflight)'
+```
+
+For a paid smoke, select an exact model ID and effort from the account's catalog. Setting
+`AF_LIVE_PROVIDER_SMOKE_PAID` to the same kind authorizes the fixture's Provider Admission and
+one Worker Attempt. The harness commits its bundled synthetic source to a temporary repository,
+captures a fresh plan and supplies that exact plan ID to `af task run --confirm-plan`. The
+fixture caps the whole Task at two Attempts and 32,768 tokens. It checks the accepted typed
+output, the Store's recorded charge and explicitly unknown usage, and checks that the dedicated
+profile retains no new transcripts with `keep_worker_transcripts = false`.
+
+```sh
+export AF_LIVE_PROVIDER_MODEL=gpt-6.2-sol
+export AF_LIVE_PROVIDER_EFFORT=medium
+AF_LIVE_PROVIDER_SMOKE_PAID="$AF_LIVE_PROVIDER_SMOKE" \
+  cargo nextest run --workspace --locked --profile ci --run-ignored only --no-tests fail \
+  -E 'binary_id(af::it) & test(=provider_live_smoke::plan_confirmed_paid_smoke)'
+```
+
+### Kimi Code CLI prompt transport
+
+The registered Kimi adapter has a token-free smoke that uses a fresh, unauthenticated home.
+It checks CLI option declarations, an empty native model catalog and the startup frame
+of a prompt refused before model execution. It then compares the adapter's configured
+model aliases with the native catalog using a synthetic profile. Native JSON output may
+contain API keys, so this comparison uses only synthetic credentials. The offline Provider
+conformance matrix covers registration, discovery, status, model listing and typed Task
+dispatch with a synthetic profile and CLI.
+See the [Kimi adapter decision](adr/2026-11-30-stage-kimi-code-cli-profiles-per-attempt.md).
+
+```sh
+AF_LIVE_PROVIDER_SMOKE=kimi \
+  cargo nextest run --workspace --locked --profile ci --run-ignored only --no-tests fail \
+  -E 'package(af-runner-kimi-cli) & test(=tests::token_free_native_smoke)'
+```

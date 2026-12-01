@@ -289,24 +289,26 @@ pub(crate) fn dispatch(
             }
             Ok(Settlement::Waiting(r.evidence))
         }
-        Kind::Action { grant, .. } if grant.operation.backlog() => {
-            let Some(evidence) = host.run_backlog_action(run, dispatch, grant, cancellation)?
-            else {
-                return Ok(Settlement::Uncertain(
-                    "Project backlog delivery is pending under the receiver policy".into(),
-                ));
+        Kind::Action { grant, .. }
+            if grant.operation.backlog() || grant.operation == Operation::ReportCollectV1 =>
+        {
+            let (evidence, pending) = if grant.operation == Operation::ReportCollectV1 {
+                (
+                    host.run_report_collection(run, dispatch, grant, cancellation)?,
+                    "Report collection is waiting for its Project Store",
+                )
+            } else {
+                (
+                    host.run_backlog_action(run, dispatch, grant, cancellation)?,
+                    "Project backlog delivery is pending under the receiver policy",
+                )
             };
-            Ok(Settlement::Done(BTreeMap::from([(
-                "result".into(),
-                Datum::Action(ActionReceipt {
-                    intent_id: dispatch.intent.id.clone(),
-                    operation: grant.operation,
-                    destination: grant.destination.clone(),
-                    subject: dispatch.inputs["subject"].as_text()?.into(),
-                    revision: dispatch.inputs["revision"].as_text()?.into(),
-                    evidence,
-                }),
-            )])))
+            let Some(evidence) = evidence else {
+                return Ok(Settlement::Uncertain(pending.into()));
+            };
+            Ok(Settlement::Done(super::report_collection::receipt(
+                dispatch, grant, evidence,
+            )?))
         }
         Kind::Action { grant, .. } if grant.adapter == "builtin" => file_action(dispatch, grant),
         Kind::Action { grant, .. } => {

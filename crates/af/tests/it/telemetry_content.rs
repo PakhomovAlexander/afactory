@@ -4,6 +4,7 @@
 //! switches and allowances; credentials withheld on every blob path; and no Worker prompt ever
 //! changed by a telemetry directory full of content.
 
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
 use std::path::{Path, PathBuf};
 
 use af_telemetry::record::Record;
@@ -172,7 +173,7 @@ impl Planned {
         std::fs::write(
             &providers,
             format!(
-                "version = 4\n\n[[providers]]\nid = \"claude-bench\"\nkind = \"claude\"\nauth_dir = \"{}\"\n",
+                "version = {PROVIDER_REGISTRY_VERSION}\n\n[[providers]]\nid = \"claude-bench\"\nkind = \"claude\"\nauth_dir = \"{}\"\n",
                 auth.display()
             ),
         )
@@ -861,6 +862,7 @@ fn record_content_golden(root: &Path) {
         &writer,
         TapOptions {
             harness: Harness::Claude,
+            parser: &af_runner_claude::task::ClaudeProtocol,
             parent: SpanIdentity {
                 span: RecordedSpan {
                     span_id: harness.clone(),

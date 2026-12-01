@@ -1,9 +1,13 @@
 use super::{assert_invalid, assert_valid, workspace_root};
+use af_contracts::schema_versions::{
+    COMPILED_TASK_FILE, EXECUTION_PLAN_FILE, PI_PROVIDER_SETUP_FILE, PROVIDER_REGISTRY_FILE,
+    TASK_INSPECTION_FILE, TASK_PROVIDER_ADMISSION_FILE,
+};
 use af_contracts::task::{
     ArtifactInputV1, TaskAcceptanceV1, TaskExecutionV1, TaskPhaseV1,
     plan::{
-        EffectiveWorkerBindingV3, ExecutionPlan, IndependencePolicyV1, PlanDecisionV1,
-        WorkerExecutionV3, validate_independent_bindings,
+        EffectiveWorkerBindingV4, ExecutionPlan, IndependencePolicyV1, ModelAuthorityV1,
+        PlanDecisionV1, WorkerExecutionV4, validate_independent_bindings,
     },
     review::{RepairAssessmentV1, ReviewConclusionV1, ReviewHistoryV1, VerificationContinuationV1},
 };
@@ -302,7 +306,7 @@ fn task_inspection_12_pairs_each_execution_record_type_with_its_own_generation()
     // it prints; a binding record rides beside it and is checked by its own schema.
     let record = settled(json!("7"));
     let document = |bindings: Value| {
-        json!({"schema":"af/task-inspection@22","task_id":"chain-history","revision_id":id('1'),
+        json!({"schema":af_contracts::schema_versions::TASK_INSPECTION,"task_id":"chain-history","revision_id":id('1'),
             "phase":{"kind":"running"}, "state":{"phase":"running","outcome":null,"cause":null,"next_action":null}, "clock":{"wall_ms":60000,"started_unix_ms":1,"deadline_unix_ms":60001},"plan_id":id('2'),"chargeable_tokens":"7","attempts":1,
             "history":[],"run_reports":[],
             "execution_records":[{"artifact_id":id('3'),
@@ -310,17 +314,17 @@ fn task_inspection_12_pairs_each_execution_record_type_with_its_own_generation()
             "input_bindings":bindings})
     };
     assert_valid(
-        "task-inspection-v22.json",
+        TASK_INSPECTION_FILE,
         &document(json!({"schema":"af.task-input-bindings/1",
             "bindings":{"history":{"artifact_id":id('a')}}})),
     );
     assert_invalid(
-        "task-inspection-v22.json",
+        TASK_INSPECTION_FILE,
         &document(json!({"schema":"af.task-input-bindings/1","bindings":{}})),
         "a binding record with no bindings",
     );
     assert_invalid(
-        "task-inspection-v22.json",
+        TASK_INSPECTION_FILE,
         &document(json!({"schema":"af.task-input-bindings/1",
             "bindings":{"history":{"artifact_id":id('a'),"surprise":true}}})),
         "an unknown binding field",
@@ -786,7 +790,7 @@ fn task_contract_positive_and_negative_fixtures() {
         format!(
             "{contract}-v{}.json",
             match contract {
-                "execution-plan" => 4,
+                "execution-plan" => 6,
                 "pipeline-definition" => 6,
                 _ => 1,
             }
@@ -896,7 +900,7 @@ fn empty_tagged_variants_reject_hidden_fields() {
             .is_err()
     );
     assert!(
-        serde_json::from_value::<WorkerExecutionV3>(json!({"kind":"command","model":"hidden"}))
+        serde_json::from_value::<WorkerExecutionV4>(json!({"kind":"command","model":"hidden"}))
             .is_err()
     );
 }
@@ -979,13 +983,12 @@ fn approval_matches_only_exact_revision_plan_and_policy_and_never_dispatches() {
 #[test]
 fn provider_aliases_and_multi_role_packages_cannot_bypass_independence() {
     let plan: ExecutionPlan = serde_json::from_value(fixture("execution-plan")).unwrap();
-    let mut a: EffectiveWorkerBindingV3 = plan.bindings["author"].clone();
-    a.execution = WorkerExecutionV3::Model {
+    let mut a: EffectiveWorkerBindingV4 = plan.bindings["author"].clone();
+    a.execution = WorkerExecutionV4::Model {
         provider: "personal".into(),
         provider_kind: "claude".into(),
-        principal_id: Some("account:one".into()),
+        authority: ModelAuthorityV1::principal(Some("account:one".into())),
         model: "fable".into(),
-        pi: None,
         effort: "high".into(),
     };
     let mut b = a.clone();
@@ -1005,7 +1008,7 @@ fn provider_aliases_and_multi_role_packages_cannot_bypass_independence() {
         .is_err()
     );
     b.package_digest = plan.engine_id.clone();
-    if let WorkerExecutionV3::Model { provider, .. } = &mut b.execution {
+    if let WorkerExecutionV4::Model { provider, .. } = &mut b.execution {
         *provider = "alias".into();
     }
     assert!(validate_independent_bindings(&a, &b, policy).is_err());
@@ -1020,13 +1023,13 @@ fn provider_aliases_and_multi_role_packages_cannot_bypass_independence() {
         )
         .is_ok()
     );
-    if let WorkerExecutionV3::Model { principal_id, .. } = &mut b.execution {
-        *principal_id = Some("account:two".into());
+    if let WorkerExecutionV4::Model { authority, .. } = &mut b.execution {
+        *authority = ModelAuthorityV1::principal(Some("account:two".into()));
     }
     assert!(validate_independent_bindings(&a, &b, policy).is_ok());
-    b.execution = WorkerExecutionV3::Command {};
+    b.execution = WorkerExecutionV4::Command {};
     assert!(validate_independent_bindings(&a, &b, policy).is_ok());
-    a.execution = WorkerExecutionV3::Command {};
+    a.execution = WorkerExecutionV4::Command {};
     assert!(validate_independent_bindings(&a, &b, policy).is_ok());
     assert!(
         validate_independent_bindings(
@@ -1387,11 +1390,11 @@ fn fixed_planning_preparation_cannot_claim_business_acceptance_or_generated_auth
     plan.generated_origins.clear();
     plan.validate().unwrap();
     let valid = serde_json::to_value(&plan).unwrap();
-    assert_valid("execution-plan-v4.json", &valid);
+    assert_valid(EXECUTION_PLAN_FILE, &valid);
     let mut invalid = valid.clone();
     invalid["preparation"] = Value::Null;
     assert_invalid(
-        "execution-plan-v4.json",
+        EXECUTION_PLAN_FILE,
         &invalid,
         "Present preparation cannot be null",
     );
@@ -1399,7 +1402,7 @@ fn fixed_planning_preparation_cannot_claim_business_acceptance_or_generated_auth
     let mut invalid = valid;
     invalid["preparation"]["auto_approved"] = json!(true);
     assert_invalid(
-        "execution-plan-v4.json",
+        EXECUTION_PLAN_FILE,
         &invalid,
         "Preparation cannot smuggle approval",
     );
@@ -1407,7 +1410,7 @@ fn fixed_planning_preparation_cannot_claim_business_acceptance_or_generated_auth
     plan.acceptance = original_coverage;
     assert!(plan.validate().is_err());
     assert_invalid(
-        "execution-plan-v4.json",
+        EXECUTION_PLAN_FILE,
         &serde_json::to_value(&plan).unwrap(),
         "Preparation cannot certify business acceptance",
     );
@@ -1416,7 +1419,7 @@ fn fixed_planning_preparation_cannot_claim_business_acceptance_or_generated_auth
     assert!(!plan.generated_origins.is_empty());
     assert!(plan.validate().is_err());
     assert_invalid(
-        "execution-plan-v4.json",
+        EXECUTION_PLAN_FILE,
         &serde_json::to_value(&plan).unwrap(),
         "Bootstrap is fixed, never generated",
     );
@@ -1472,7 +1475,7 @@ fn proposals_are_bounded_pipeline_toml_and_never_worker_installation_or_approval
 
 #[test]
 fn pi_authority_is_closed_versioned_and_required_only_for_pi_models() {
-    use af_contracts::task::plan::{PiAuthorityV3, WorkerExecutionV3};
+    use af_contracts::task::plan::{PiAuthorityV3, WorkerExecutionV4};
     let authority = PiAuthorityV3 {
         identity_mode: af_contracts::task::plan::PiIdentityModeV1::Account,
         backend: "openai-codex".into(),
@@ -1484,18 +1487,20 @@ fn pi_authority_is_closed_versioned_and_required_only_for_pi_models() {
         model_config_id: format!("sha256:{}", "b".repeat(64)),
         adapter_policy_id: format!("sha256:{}", "c".repeat(64)),
     };
-    let execution = WorkerExecutionV3::Model {
+    let execution = WorkerExecutionV4::Model {
         provider: "pi-personal".into(),
         provider_kind: "pi".into(),
-        principal_id: Some(format!("sha256:{}", "d".repeat(64))),
         model: "o3".into(),
         effort: "high".into(),
-        pi: Some(Box::new(authority)),
+        authority: ModelAuthorityV1::PiSdk {
+            principal_id: Some(format!("sha256:{}", "d".repeat(64))),
+            pi: Box::new(authority),
+        },
     };
     execution.validate().unwrap();
     let value = serde_json::to_value(execution).unwrap();
     let valid = |v: &Value| {
-        super::validator("task-provider-admission-v4.json").is_valid(&json!({
+        super::validator(TASK_PROVIDER_ADMISSION_FILE).is_valid(&json!({
         "plan_id":format!("sha256:{}","e".repeat(64)),"invocation_policy_id":format!("sha256:{}","f".repeat(64)),
         "bindings":["root.pi"],"execution":v,"outcome":"passed"}))
     };
@@ -1507,38 +1512,33 @@ fn pi_authority_is_closed_versioned_and_required_only_for_pi_models() {
         ("model_config_id", json!("unknown")),
     ] {
         let mut bad = value.clone();
-        bad["pi"][field] = wrong;
+        bad["authority"]["pi"][field] = wrong;
         assert!(!valid(&bad), "{field}");
         assert!(
-            serde_json::from_value::<WorkerExecutionV3>(bad)
+            serde_json::from_value::<WorkerExecutionV4>(bad)
                 .unwrap()
                 .validate()
                 .is_err()
         );
     }
     let mut missing = value.clone();
-    missing.as_object_mut().unwrap().remove("pi");
+    missing["authority"].as_object_mut().unwrap().remove("pi");
     assert!(!valid(&missing));
-    assert!(
-        serde_json::from_value::<WorkerExecutionV3>(missing)
-            .unwrap()
-            .validate()
-            .is_err()
-    );
+    assert!(serde_json::from_value::<WorkerExecutionV4>(missing).is_err());
     let mut exposed = value.clone();
-    exposed["principal_id"] = json!("unhashed-account");
+    exposed["authority"]["principal_id"] = json!("unhashed-account");
     assert!(!valid(&exposed));
     assert!(
-        serde_json::from_value::<WorkerExecutionV3>(exposed)
+        serde_json::from_value::<WorkerExecutionV4>(exposed)
             .unwrap()
             .validate()
             .is_err()
     );
     let mut bad = value.clone();
-    bad["provider_kind"] = json!("codex");
+    bad["provider_kind"] = json!("Codex");
     assert!(!valid(&bad));
     assert!(
-        serde_json::from_value::<WorkerExecutionV3>(bad)
+        serde_json::from_value::<WorkerExecutionV4>(bad)
             .unwrap()
             .validate()
             .is_err()
@@ -1650,11 +1650,11 @@ fn pi_host_and_setup_protocols_reject_old_shapes_and_secret_fields() {
     let mut bad = failure;
     bad["code"] = json!("host_refused");
     assert_invalid("pi-host-v7.json", &bad, "unexpected inference diagnostic");
-    let setup = json!({"schema":"af/pi-provider-setup@4","id":"pi-personal","kind":"pi","backend":"openai-codex","outcome":"registered","detail":"Pi SDK 1.4.0 registered"});
-    assert_valid("pi-provider-setup-v4.json", &setup);
+    let setup = json!({"schema":af_contracts::schema_versions::PI_PROVIDER_SETUP,"id":"pi-personal","kind":"pi","backend":"openai-codex","outcome":"registered","detail":"Pi SDK 1.4.0 registered"});
+    assert_valid(PI_PROVIDER_SETUP_FILE, &setup);
     let mut kimi_setup = setup.clone();
     kimi_setup["backend"] = json!("kimi-coding");
-    assert_valid("pi-provider-setup-v4.json", &kimi_setup);
+    assert_valid(PI_PROVIDER_SETUP_FILE, &kimi_setup);
     for backend in [
         "anthropic",
         "openai",
@@ -1663,7 +1663,7 @@ fn pi_host_and_setup_protocols_reject_old_shapes_and_secret_fields() {
     ] {
         let mut setup = setup.clone();
         setup["backend"] = json!(backend);
-        assert_valid("pi-provider-setup-v4.json", &setup);
+        assert_valid(PI_PROVIDER_SETUP_FILE, &setup);
     }
     for (id, backend) in [
         (Value::Null, Value::Null),
@@ -1675,7 +1675,7 @@ fn pi_host_and_setup_protocols_reject_old_shapes_and_secret_fields() {
         refusal["outcome"] = json!("human_action_required");
         refusal["id"] = id;
         refusal["backend"] = backend;
-        assert_valid("pi-provider-setup-v4.json", &refusal);
+        assert_valid(PI_PROVIDER_SETUP_FILE, &refusal);
     }
     for (field, wrong) in [
         ("schema", json!("af/pi-provider-setup@1")),
@@ -1689,7 +1689,7 @@ fn pi_host_and_setup_protocols_reject_old_shapes_and_secret_fields() {
     ] {
         let mut bad = setup.clone();
         bad[field] = wrong;
-        assert_invalid("pi-provider-setup-v4.json", &bad, field);
+        assert_invalid(PI_PROVIDER_SETUP_FILE, &bad, field);
     }
     for kind in ["prompt", "accepted"] {
         let mut ack = json!({"schema":"af.pi-host/7","type":kind,"prompt_nonce":format!("sha256:{}","c".repeat(64))});
@@ -1708,16 +1708,75 @@ fn pi_host_and_setup_protocols_reject_old_shapes_and_secret_fields() {
         ack.as_object_mut().unwrap().remove("prompt_nonce");
         assert_invalid("pi-host-v7.json", &ack, "missing challenge");
     }
-    let registry = json!({"version":4,"providers":[{"id":"pi-personal","kind":"pi","auth_dir":"/private/profile","backend":"openai-codex","sdk_entrypoint":"/installed/sdk/dist/index.js"}]});
-    assert_valid("provider-registry-v4.json", &registry);
-    for version in [1, 2, 3] {
+    let registry = json!({"version":af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION,"providers":[{"id":"pi-personal","kind":"pi","auth_dir":"/private/profile","backend":"openai-codex","sdk_entrypoint":"/installed/sdk/dist/index.js"}]});
+    assert_valid(PROVIDER_REGISTRY_FILE, &registry);
+    for version in [1, 2, 3, 4, 5] {
         let mut old = registry.clone();
         old["version"] = json!(version);
-        assert_invalid("provider-registry-v4.json", &old, "old registry");
+        assert_invalid(PROVIDER_REGISTRY_FILE, &old, "old registry");
     }
     let mut kimi_registry = registry;
     kimi_registry["providers"][0]["backend"] = json!("kimi-coding");
-    assert_valid("provider-registry-v4.json", &kimi_registry);
+    assert_valid(PROVIDER_REGISTRY_FILE, &kimi_registry);
+
+    let agy_registry = json!({"version":af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION,"providers":[{"id":"antigravity-main","kind":"antigravity","auth_dir":"/private/antigravity"}]});
+    assert_valid(PROVIDER_REGISTRY_FILE, &agy_registry);
+    let mut agy_with_pi_fields = agy_registry;
+    agy_with_pi_fields["providers"][0]["backend"] = json!("google");
+    assert_invalid(
+        PROVIDER_REGISTRY_FILE,
+        &agy_with_pi_fields,
+        "antigravity must not carry Pi backend fields",
+    );
+
+    // Antigravity WorkerExecutionV4 permits principal_id: null and forbids Pi authority fields,
+    // and is refused under distinct_principals = true.
+    let mut agy_plan: ExecutionPlan = serde_json::from_value(fixture("execution-plan")).unwrap();
+    let agy_binding = af_contracts::task::plan::EffectiveWorkerBindingV4 {
+        package_digest: format!("sha256:{}", "d".repeat(64)),
+        package_artifact_id: format!("sha256:{}", "c".repeat(64)),
+        execution: af_contracts::task::plan::WorkerExecutionV4::Model {
+            provider: "antigravity-main".to_string(),
+            provider_kind: "antigravity".to_string(),
+            authority: ModelAuthorityV1::principal(None),
+            model: "gemini-4-neon-high".to_string(),
+            effort: "high".to_string(),
+        },
+        invocation_policy_id: format!("sha256:{}", "b".repeat(64)),
+    };
+    agy_plan
+        .bindings
+        .insert("antigravity_slot".to_string(), agy_binding.clone());
+    agy_plan.validate().unwrap();
+    let agy_plan_json = serde_json::to_value(&agy_plan).unwrap();
+    assert_valid(EXECUTION_PLAN_FILE, &agy_plan_json);
+
+    let mut second_model = agy_binding.clone();
+    second_model.package_digest = format!("sha256:{}", "e".repeat(64));
+    assert!(
+        af_contracts::task::plan::validate_independent_bindings(
+            &agy_binding,
+            &second_model,
+            af_contracts::task::plan::IndependencePolicyV1 {
+                distinct_principals: true,
+                ..Default::default()
+            },
+        )
+        .is_err(),
+        "distinct_principals must refuse antigravity principal_id: null"
+    );
+    assert!(
+        af_contracts::task::plan::validate_independent_bindings(
+            &agy_binding,
+            &second_model,
+            af_contracts::task::plan::IndependencePolicyV1 {
+                distinct_principals: false,
+                ..Default::default()
+            },
+        )
+        .is_ok(),
+        "context-only policy permits antigravity principal_id: null"
+    );
 }
 
 #[test]
@@ -1767,38 +1826,40 @@ fn kimi_identity_unavailable_is_explicit_and_never_proves_principal_independence
     use af_contracts::task::plan::{PiAuthorityV3, PiIdentityModeV1};
     let plan: ExecutionPlan = serde_json::from_value(fixture("execution-plan")).unwrap();
     let mut kimi = plan.bindings["author"].clone();
-    kimi.execution = WorkerExecutionV3::Model {
+    kimi.execution = WorkerExecutionV4::Model {
         provider: "kimi-one".into(),
         provider_kind: "pi".into(),
-        principal_id: None,
         model: "k3".into(),
         effort: "high".into(),
-        pi: Some(Box::new(PiAuthorityV3 {
-            identity_mode: PiIdentityModeV1::Unavailable,
-            backend: "kimi-coding".into(),
-            auth_method: "oauth".into(),
-            sdk_version: "1.4.0".into(),
-            sdk_entrypoint: "/installed/sdk/dist/index.js".into(),
-            node_program: "/installed/node".into(),
-            auth_context_id: plan.engine_id.clone(),
-            model_config_id: plan.engine_id.clone(),
-            adapter_policy_id: plan.engine_id.clone(),
-        })),
+        authority: ModelAuthorityV1::PiSdk {
+            principal_id: None,
+            pi: Box::new(PiAuthorityV3 {
+                identity_mode: PiIdentityModeV1::Unavailable,
+                backend: "kimi-coding".into(),
+                auth_method: "oauth".into(),
+                sdk_version: "1.4.0".into(),
+                sdk_entrypoint: "/installed/sdk/dist/index.js".into(),
+                node_program: "/installed/node".into(),
+                auth_context_id: plan.engine_id.clone(),
+                model_config_id: plan.engine_id.clone(),
+                adapter_policy_id: plan.engine_id.clone(),
+            }),
+        },
     };
     kimi.validate().unwrap();
     let value = serde_json::to_value(&kimi.execution).unwrap();
-    assert!(value["principal_id"].is_null());
-    assert_eq!(value["pi"]["identity_mode"], "unavailable");
+    assert!(value["authority"]["principal_id"].is_null());
+    assert_eq!(value["authority"]["pi"]["identity_mode"], "unavailable");
     let admission = json!({"plan_id":plan.engine_id,"bindings":["root.writer"],
         "execution":value,"invocation_policy_id":plan.engine_id,"outcome":"passed"});
-    assert_valid("task-provider-admission-v4.json", &admission);
+    assert_valid(TASK_PROVIDER_ADMISSION_FILE, &admission);
     for (pointer, wrong) in [
-        ("/execution/principal_id", json!(plan.engine_id)),
-        ("/execution/pi/identity_mode", json!("account")),
+        ("/execution/authority/principal_id", json!(plan.engine_id)),
+        ("/execution/authority/pi/identity_mode", json!("account")),
     ] {
         let mut bad = admission.clone();
         *bad.pointer_mut(pointer).unwrap() = wrong;
-        assert_invalid("task-provider-admission-v4.json", &bad, pointer);
+        assert_invalid(TASK_PROVIDER_ADMISSION_FILE, &bad, pointer);
         assert!(
             serde_json::from_value::<af_contracts::task::provider::TaskProviderAdmission>(bad)
                 .unwrap()
@@ -1807,12 +1868,12 @@ fn kimi_identity_unavailable_is_explicit_and_never_proves_principal_independence
         );
     }
     let mut missing = admission.clone();
-    missing["execution"]
+    missing["execution"]["authority"]
         .as_object_mut()
         .unwrap()
         .remove("principal_id");
     assert_invalid(
-        "task-provider-admission-v4.json",
+        TASK_PROVIDER_ADMISSION_FILE,
         &missing,
         "missing principal field",
     );
@@ -1825,9 +1886,9 @@ fn kimi_identity_unavailable_is_explicit_and_never_proves_principal_independence
     if other.package_digest == kimi.package_digest {
         other.package_digest = plan.pipeline_id.clone();
     }
-    if let WorkerExecutionV3::Model {
+    if let WorkerExecutionV4::Model {
         provider,
-        pi: Some(pi),
+        authority: ModelAuthorityV1::PiSdk { pi, .. },
         ..
     } = &mut other.execution
     {
@@ -1837,13 +1898,12 @@ fn kimi_identity_unavailable_is_explicit_and_never_proves_principal_independence
     let strict = IndependencePolicyV1::default();
     assert!(validate_independent_bindings(&kimi, &other, strict).is_err());
     // Neither another backend's known principal nor a Command can make this principal known.
-    other.execution = WorkerExecutionV3::Model {
+    other.execution = WorkerExecutionV4::Model {
         provider: "openai".into(),
         provider_kind: "codex".into(),
-        principal_id: Some("known-account".into()),
+        authority: ModelAuthorityV1::principal(Some("known-account".into())),
         model: "gpt-6-sol".into(),
         effort: "high".into(),
-        pi: None,
     };
     assert!(validate_independent_bindings(&kimi, &other, strict).is_err());
     assert!(
@@ -1857,7 +1917,7 @@ fn kimi_identity_unavailable_is_explicit_and_never_proves_principal_independence
         )
         .is_ok()
     );
-    other.execution = WorkerExecutionV3::Command {};
+    other.execution = WorkerExecutionV4::Command {};
     assert!(validate_independent_bindings(&kimi, &other, strict).is_err());
 }
 
@@ -1873,28 +1933,30 @@ fn pi_provider_neutral_authority_replays_all_auth_modes_without_inventing_indepe
         ("kimi-coding", "oauth", "k3.1-pro"),
     ] {
         let mut binding = plan.bindings["author"].clone();
-        binding.execution = WorkerExecutionV3::Model {
+        binding.execution = WorkerExecutionV4::Model {
             provider: "pi-explicit".into(),
             provider_kind: "pi".into(),
-            principal_id: None,
             model: model.into(),
             effort: "high".into(),
-            pi: Some(Box::new(PiAuthorityV3 {
-                identity_mode: PiIdentityModeV1::Unavailable,
-                backend: backend.into(),
-                auth_method: method.into(),
-                sdk_version: "1.4.0".into(),
-                sdk_entrypoint: "/installed/sdk/dist/index.js".into(),
-                node_program: "/installed/node".into(),
-                auth_context_id: plan.engine_id.clone(),
-                model_config_id: plan.engine_id.clone(),
-                adapter_policy_id: plan.engine_id.clone(),
-            })),
+            authority: ModelAuthorityV1::PiSdk {
+                principal_id: None,
+                pi: Box::new(PiAuthorityV3 {
+                    identity_mode: PiIdentityModeV1::Unavailable,
+                    backend: backend.into(),
+                    auth_method: method.into(),
+                    sdk_version: "1.4.0".into(),
+                    sdk_entrypoint: "/installed/sdk/dist/index.js".into(),
+                    node_program: "/installed/node".into(),
+                    auth_context_id: plan.engine_id.clone(),
+                    model_config_id: plan.engine_id.clone(),
+                    adapter_policy_id: plan.engine_id.clone(),
+                }),
+            },
         };
         binding.validate().unwrap();
         let admission = json!({"plan_id":plan.engine_id,"bindings":["root.writer"],
             "execution":binding.execution,"invocation_policy_id":plan.engine_id,"outcome":"passed"});
-        assert_valid("task-provider-admission-v4.json", &admission);
+        assert_valid(TASK_PROVIDER_ADMISSION_FILE, &admission);
         serde_json::from_value::<af_contracts::task::provider::TaskProviderAdmission>(
             admission.clone(),
         )
@@ -1910,14 +1972,14 @@ fn pi_provider_neutral_authority_replays_all_auth_modes_without_inventing_indepe
             .is_err()
         );
         for (pointer, wrong) in [
-            ("/execution/principal_id", json!(plan.engine_id)),
+            ("/execution/authority/principal_id", json!(plan.engine_id)),
             ("/execution/effort", json!("unrecognized")),
             ("/execution/model", json!("../model")),
-            ("/execution/pi/auth_method", json!("ambient")),
+            ("/execution/authority/pi/auth_method", json!("ambient")),
         ] {
             let mut bad = admission.clone();
             *bad.pointer_mut(pointer).unwrap() = wrong;
-            assert_invalid("task-provider-admission-v4.json", &bad, pointer);
+            assert_invalid(TASK_PROVIDER_ADMISSION_FILE, &bad, pointer);
             assert!(
                 serde_json::from_value::<af_contracts::task::provider::TaskProviderAdmission>(bad)
                     .unwrap()
@@ -2085,4 +2147,26 @@ fn structured_contract_and_validation_are_closed_versioned_data_only_shapes() {
                 .map_or(true, |v| v.validate().is_err())
         );
     }
+}
+
+#[test]
+fn current_graph_schema_refuses_a_retired_provider_result_port() {
+    let mut graph = json!({
+        "schema": af_contracts::schema_versions::COMPILED_TASK_SCHEMA_V7,
+        "nodes": {"probe": {
+            "operator": {"kind":"provider_admission","bindings":["writer"]},
+            "contract": {"inputs": {}, "outputs": {"result": {
+                "artifact_type": af_contracts::task::provider::TASK_PROVIDER_ADMISSION_V6,
+                "cardinality": "one", "optional": false,
+                "affinity": {"kind": "unbound"}, "covers": []
+            }}},
+            "inputs": {}, "conditions": []
+        }},
+        "order": ["probe"], "inputs": {}, "outputs": {}, "coverage": {}, "calls": {},
+        "slots": {}, "max_parallel": 1, "allowances": {}
+    });
+    assert_valid(COMPILED_TASK_FILE, &graph);
+    graph["nodes"]["probe"]["contract"]["outputs"]["result"]["artifact_type"] =
+        json!("af/TaskProviderAdmission@5");
+    assert_invalid(COMPILED_TASK_FILE, &graph, "retired admission port");
 }

@@ -1,5 +1,6 @@
 //! The shipped production loop, with real model bindings and deterministic fake Provider IO.
 use super::*;
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
 use af_store::Cas;
 use std::os::unix::fs::MetadataExt;
 
@@ -289,7 +290,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':8000001 if (ho
         .unwrap();
         std::fs::set_permissions(bin.join("codex"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
-        std::fs::write(home.join("providers.toml"), toml::to_string(&json!({"version":4,"providers":[{"id":"codex-personal","kind":"codex","auth_dir":home}]})).unwrap()).unwrap();
+        std::fs::write(home.join("providers.toml"), toml::to_string(&json!({"version":PROVIDER_REGISTRY_VERSION,"providers":[{"id":"codex-personal","kind":"codex","auth_dir":home}]})).unwrap()).unwrap();
         let path = std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
             .unwrap();
         let task_state = f.machine.join("tasks");
@@ -769,7 +770,7 @@ sys.exit(99)
                 (
                     "author",
                     "owner-default/report-author",
-                    "gpt-6.1-sol",
+                    "gpt-6.2-sol",
                     "medium",
                 ),
                 (
@@ -799,7 +800,7 @@ sys.exit(99)
                 roles.push((
                     "implementer",
                     "owner-default/implementer",
-                    "gpt-6.1-sol",
+                    "gpt-6.2-sol",
                     "medium",
                 ));
             }
@@ -958,7 +959,7 @@ fn shipped_performance_loop_delivers_research_and_publishes_verified_improvement
     let history = &mut bundle["definitions"]["performance"]["steps"][0];
     history["inputs"]["subject"]["value"]["value"] = packet["index_digest"].clone();
     history["inputs"]["revision"]["value"]["value"] = packet["compatibility"].clone();
-    valid("scenario-bundle-v11.json", &bundle);
+    valid("scenario-bundle-v12.json", &bundle);
     write(&p.f.bundle, &bundle);
     let pin = p.cli(
         &p.f.state,
@@ -1782,12 +1783,12 @@ sys.exit(99)
     let template_id = template.id().unwrap();
     let limits =
         json!({"max_tokens":template.max_tokens,"max_wall_ms":604800000,"max_dispatches":64});
-    let bundle: af_scenario::contract::Bundle = serde_json::from_value(json!({"schema":"af/scenario-bundle@11","root":"startup","definitions":{"startup":{
-        "schema":"af/scenario@11","inputs":{},"outputs":{"ok":"boolean"},"steps":[step("implement",json!({"kind":"fresh_task","template":template,"bindings":{}}),json!({}),"task")],
+    let bundle: af_scenario::contract::Bundle = serde_json::from_value(json!({"schema":"af/scenario-bundle@12","root":"startup","definitions":{"startup":{
+        "schema":"af/scenario@12","inputs":{},"outputs":{"ok":"boolean"},"steps":[step("implement",json!({"kind":"fresh_task","template":template,"bindings":{}}),json!({}),"task")],
         "result":{"ok":literal("boolean",json!(true))},"completion":[literal("boolean",json!(true))],
         "authority":{"task_plans":[],"task_templates":[template_id],"grants":[],"decision_owners":[]},"limits":limits,"admission":null}}})).unwrap();
     let models: std::collections::BTreeMap<_, _> = [
-        ("implementer", "gpt-6.1-sol", "medium"), ("bugs", "gpt-6.1-terra", "high"),
+        ("implementer", "gpt-6.2-sol", "medium"), ("bugs", "gpt-6.1-terra", "high"),
         ("correctness", "gpt-6.1-terra", "high"), ("evaluator", "gpt-6.1-terra", "medium")
     ].into_iter().map(|(role, model, effort)| (format!("owner-default/{role}"), json!({"provider":"codex-personal","provider_kind":"codex","model":model,"effort":effort}))).collect();
     let scope = json!({"schema":"af/implementation-startup-scope@2", "owner":"owner", "recipe_id":af_scenario::contract::hash(&bundle).unwrap(),
@@ -2122,7 +2123,7 @@ fn native_scoped_implementation(
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
     let root = &bundle.definitions[&bundle.root];
     let models = |kind: &str| -> Value {
-        [ ("bugs", "gpt-6.1-terra", "high"), ("correctness", "gpt-6.1-terra", "high"), ("evaluator", "gpt-6.1-terra", "medium"), ("implementer", "gpt-6.1-sol", "medium") ].into_iter()
+        [ ("bugs", "gpt-6.1-terra", "high"), ("correctness", "gpt-6.1-terra", "high"), ("evaluator", "gpt-6.1-terra", "medium"), ("implementer", "gpt-6.2-sol", "medium") ].into_iter()
         .filter(|(role,_,_)| kind == "implement" || *role != "implementer")
         .map(|(role,model,effort)| (format!("owner-default/{role}"), json!({"provider":"codex-personal","provider_kind":"codex","model":model,"effort":effort}))).collect::<serde_json::Map<_,_>>().into()
     };
@@ -2637,6 +2638,82 @@ fn assert_native_scoped_accounting(p: &Performance, run: &Value, service_file: &
     }
 }
 
+struct JournalPoll {
+    connection: Option<rusqlite::Connection>,
+    version: Option<i64>,
+    fallback: std::time::Instant,
+}
+
+impl JournalPoll {
+    fn new(journal: &Path, now: std::time::Instant) -> Self {
+        Self {
+            connection: rusqlite::Connection::open_with_flags(
+                journal,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .and_then(|connection| {
+                connection.busy_timeout(std::time::Duration::ZERO)?;
+                Ok(connection)
+            })
+            .ok(),
+            version: None,
+            fallback: now,
+        }
+    }
+
+    fn due(&mut self, now: std::time::Instant, force: bool) -> bool {
+        // data_version is comparable only on this connection. Sample before the CLI
+        // observation so a commit during that observation can trigger another read.
+        let version = self.connection.as_ref().and_then(|connection| {
+            connection
+                .query_row("PRAGMA main.data_version", [], |row| row.get(0))
+                .ok()
+        });
+        if force || version.is_none() || version != self.version || now >= self.fallback {
+            self.version = version;
+            // Periodically ask the CLI even if the hint stays unchanged (e.g. the
+            // journal was replaced). The CLI remains the authority for state and errors.
+            self.fallback = now + std::time::Duration::from_secs(1);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[test]
+fn native_journal_poll_observes_commits_and_falls_back_without_a_hint() {
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal.sqlite");
+    let now = Instant::now();
+    let mut missing = JournalPoll::new(&journal, now);
+    assert!(missing.due(now, false));
+    assert!(missing.due(now, false));
+    assert!(!journal.exists());
+
+    let writer = rusqlite::Connection::open(&journal).unwrap();
+    writer
+        .execute("CREATE TABLE changes (id INTEGER)", [])
+        .unwrap();
+    let mut poll = JournalPoll::new(&journal, now);
+    assert!(poll.due(now, false));
+    assert!(!poll.due(now, false));
+    writer
+        .execute("INSERT INTO changes VALUES (1)", [])
+        .unwrap();
+    assert!(poll.due(now, false));
+    // A commit after sampling, including while the CLI is running, stays visible.
+    writer
+        .execute("INSERT INTO changes VALUES (2)", [])
+        .unwrap();
+    assert!(poll.due(now, false));
+    assert!(!poll.due(now, false));
+    assert!(poll.due(now, true));
+    assert!(poll.due(now + Duration::from_secs(1), false));
+}
+
 fn drive_native_scoped(p: &Performance, service_file: &Path, interrupt: bool) -> Value {
     struct Service(std::process::Child);
     impl Drop for Service {
@@ -2662,9 +2739,13 @@ fn drive_native_scoped(p: &Performance, service_file: &Path, interrupt: bool) ->
     };
     let mut service = spawn();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+    let journal = p.f.state.join("runs/scenarios.sqlite");
+    let mut poll = JournalPoll::new(&journal, std::time::Instant::now());
+    let mut run = Value::Null;
     let mut interrupted = false;
     let run = loop {
-        if interrupt && !interrupted && service_file.with_extension("barrier").exists() {
+        let restart = interrupt && !interrupted && service_file.with_extension("barrier").exists();
+        if restart {
             let before = p.cli(&p.f.state, &["scenario", "driver-status", "scoped"]);
             service.0.kill().unwrap();
             service.0.wait().unwrap();
@@ -2683,14 +2764,20 @@ fn drive_native_scoped(p: &Performance, service_file: &Path, interrupt: bool) ->
                 write(service_file, &state);
             }
             service = spawn();
-            if std::fs::read_to_string(p.home.join("scoped-mode")).unwrap() == "transport" {
+            if transport {
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                let mut status_poll = JournalPoll::new(&journal, std::time::Instant::now());
+                let mut status = Value::Null;
                 let retained = loop {
-                    let status = p.cli(&p.f.state, &["scenario", "driver-status", "scoped"]);
+                    let exited = service.0.try_wait().unwrap().is_some();
+                    let now = std::time::Instant::now();
+                    if status_poll.due(now, exited || now >= until) {
+                        status = p.cli(&p.f.state, &["scenario", "driver-status", "scoped"]);
+                    }
                     if status["preflight_wait"] == "transport" {
                         break status;
                     }
-                    assert!(service.0.try_wait().unwrap().is_none());
+                    assert!(!exited);
                     assert!(std::time::Instant::now() < until, "{status}");
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 };
@@ -2728,7 +2815,11 @@ fn drive_native_scoped(p: &Performance, service_file: &Path, interrupt: bool) ->
             }
             interrupted = true;
         }
-        let run = p.cli(&p.f.state, &["scenario", "show", "scoped"]);
+        let exited = service.0.try_wait().unwrap().is_some();
+        let now = std::time::Instant::now();
+        if poll.due(now, restart || exited || now >= deadline) {
+            run = p.cli(&p.f.state, &["scenario", "show", "scoped"]);
+        }
         assert_ne!(
             run["status"],
             "failed",
@@ -2751,7 +2842,7 @@ fn drive_native_scoped(p: &Performance, service_file: &Path, interrupt: bool) ->
             break run;
         }
         assert!(
-            service.0.try_wait().unwrap().is_none(),
+            !exited,
             "service exited: {}",
             std::fs::read_to_string(p.f.machine.join("driver-stderr")).unwrap()
         );

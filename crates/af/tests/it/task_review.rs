@@ -7,7 +7,10 @@ use af_contracts::task::review::*;
 use af_contracts::task::verification::TASK_CHECK_RECEIPT_V2;
 use af_contracts::task::*;
 use af_contracts::{DemandRequirement, PortCardinality, Producer, Severity};
-use af_graph::task::{OperatorAttemptCost, OperatorSignature};
+use af_graph::task::{
+    COMPILED_TASK_SCHEMA_V7, OperatorAttemptCost, OperatorSignature, TASK_ENGINE_SCHEMA_V5,
+    TaskEngineV5,
+};
 use af_pipeline_config::task::catalog::*;
 use af_runtime::task::code::{CodeTaskPolicy, code_signatures};
 use af_runtime::task::host::*;
@@ -209,6 +212,17 @@ fn run_case(case: &str) {
         };
         let policy_id = cas
             .put_json(&serde_json::to_value(&policy).unwrap())
+            .unwrap();
+        let engine_id = cas
+            .put_json(
+                &serde_json::to_value(TaskEngineV5 {
+                    schema: TASK_ENGINE_SCHEMA_V5.into(),
+                    binary_digest: af_source_git::digest_bytes(b"review-task-fixture-engine"),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    graph: COMPILED_TASK_SCHEMA_V7.into(),
+                })
+                .unwrap(),
+            )
             .unwrap();
         let source_bytes = if matches!(case, "large" | "mutated" | "collision") {
             "// readable source change\n".repeat(45000).into_bytes()
@@ -658,7 +672,7 @@ print(json.dumps({{'schema':'af.worker-reply/1','outputs':{{'result':[stage]}}}}
         let mut signatures = code_signatures(&code_id, &code).unwrap();
         signatures.extend(review_signatures(&policy_id, &policy).unwrap());
         let mut compiler = TaskPlanCompiler::new(
-            policy_id.clone(),
+            engine_id,
             policy_id.clone(),
             signatures,
             BTreeMap::from([(
@@ -707,7 +721,7 @@ print(json.dumps({{'schema':'af.worker-reply/1','outputs':{{'result':[stage]}}}}
                     .bind_worker(
                         &name,
                         AdmittedWorkerSettings {
-                            execution: WorkerExecutionV3::Command {},
+                            execution: WorkerExecutionV4::Command {},
                             invocation_policy_id: policy_id.clone(),
                         },
                     )
@@ -750,7 +764,7 @@ print(json.dumps({{'schema':'af.worker-reply/1','outputs':{{'result':[stage]}}}}
         }
         let plan_id = cas
             .put_artifact(
-                EXECUTION_PLAN_V4,
+                EXECUTION_PLAN_V6,
                 producer(),
                 vec![],
                 None,

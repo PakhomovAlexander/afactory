@@ -551,6 +551,7 @@ pub enum Operation {
     Observe,
     BacklogSettleV1,
     BacklogDispatchV1,
+    ReportCollectV1,
 }
 impl Operation {
     pub fn backlog(self) -> bool {
@@ -707,7 +708,7 @@ fn decision_origin(
 impl Bundle {
     pub fn validate(&self, host: &dyn crate::Host) -> Result<()> {
         require(
-            self.schema == "af/scenario-bundle@11"
+            self.schema == "af/scenario-bundle@12"
                 && !self.definitions.is_empty()
                 && self.definitions.len() <= 64,
             "Unsupported or oversized Scenario bundle",
@@ -850,7 +851,7 @@ impl Bundle {
 impl Scenario {
     fn validate(&self, bundle: &Bundle, host: &dyn crate::Host) -> Result<()> {
         require(
-            self.schema == "af/scenario@11"
+            self.schema == "af/scenario@12"
                 && !self.outputs.is_empty()
                 && self.outputs.len() <= 32
                 && self.inputs.len() <= 32
@@ -1129,6 +1130,16 @@ impl Scenario {
                             }
                             output = Port::Action;
                         }
+                        Operation::ReportCollectV1 => {
+                            require(
+                                !requires_decision && required_condition.is_none(),
+                                "Report collection uses the installed Project grant",
+                            )?;
+                            for key in ["subject", "revision", "body", "key"] {
+                                expected.insert(key.into(), Port::Text);
+                            }
+                            output = Port::Action;
+                        }
                         Operation::WriteOwnedFile => {
                             expected.insert("file".into(), Port::Text);
                             expected.insert("content".into(), Port::Text);
@@ -1265,7 +1276,8 @@ impl Policy {
             require(
                 !a.operations.contains(&Operation::WriteOwnedFile)
                     && !a.operations.contains(&Operation::CleanupOwnedFile)
-                    && !a.operations.iter().any(|op| op.backlog()),
+                    && !a.operations.iter().any(|op| op.backlog())
+                    && !a.operations.contains(&Operation::ReportCollectV1),
                 "File and Project backlog actions use the builtin adapter",
             )?;
             for d in &a.destinations {
@@ -1341,7 +1353,15 @@ impl Policy {
                         || self.implementation_startup.is_some(),
                     "Scoped implementation publication needs admitted startup authority",
                 )?;
-                if grant.operation.backlog() {
+                if grant.operation == Operation::ReportCollectV1 {
+                    require(
+                        grant.adapter == "builtin"
+                            && PathBuf::from(&grant.destination).is_absolute()
+                            && self.file_roots.contains(&PathBuf::from(&grant.destination))
+                            && *bundle == super::report_collection::bundle(&grant.destination),
+                        "Report collection requires the shipped Scenario and its machine-authorized Project Store",
+                    )?;
+                } else if grant.operation.backlog() {
                     let local = grant.destination.strip_prefix("local-backlog:");
                     let external = ["github-backlog:", "markdown-backlog:", "jira-backlog:"]
                         .into_iter()

@@ -33,7 +33,7 @@ fn claude() -> Catalog {
             row("claude-haiku-5-5", "Haiku 5.5", &["haiku"], &CLAUDE_EFFORTS),
         ],
     }
-    .with_documented_aliases(Kind::Claude)
+    .with_documented_aliases(af_provider_api::CLAUDE_AUTHORITY)
 }
 
 /// The rows of the codex-cli 0.162.1 `model/list` catalog of 2026-10-15.
@@ -65,7 +65,7 @@ fn the_documented_alias_is_added_beside_the_catalogs_own() {
 #[test]
 fn static_rules_refuse_aliases_misspellings_unversioned_ids_and_unknown_efforts() {
     let refused = |kind, model, effort| check_static(kind, model, Some(effort)).unwrap_err();
-    let alias = refused(Kind::Claude, "fable", "xhigh");
+    let alias = refused(af_provider_api::CLAUDE_AUTHORITY, "fable", "xhigh");
     assert_eq!(
         alias.rule,
         Rule::Alias {
@@ -75,20 +75,24 @@ fn static_rules_refuse_aliases_misspellings_unversioned_ids_and_unknown_efforts(
     );
     assert_eq!(alias.nearest, ["claude-fable-5-1"]);
     assert_eq!(
-        refused(Kind::Claude, "Opus", "high").rule,
+        refused(af_provider_api::CLAUDE_AUTHORITY, "Opus", "high").rule,
         Rule::Alias {
             exact: "claude-opus-5-5".into(),
             documented: true
         }
     );
-    let misspelled = refused(Kind::Claude, "claude-fable-5.1", "xhigh");
+    let misspelled = refused(
+        af_provider_api::CLAUDE_AUTHORITY,
+        "claude-fable-5.1",
+        "xhigh",
+    );
     assert_eq!(misspelled.rule, Rule::Misspelled);
     assert_eq!(misspelled.nearest, ["claude-fable-5-1"]);
     for model in ["claude-opus", "claude-opus-latest", "gpt"] {
         let kind = if model == "gpt" {
-            Kind::Codex
+            af_provider_api::CODEX_AUTHORITY
         } else {
-            Kind::Claude
+            af_provider_api::CLAUDE_AUTHORITY
         };
         assert_eq!(
             refused(kind, model, "high").rule,
@@ -97,39 +101,63 @@ fn static_rules_refuse_aliases_misspellings_unversioned_ids_and_unknown_efforts(
         );
     }
     assert_eq!(
-        refused(Kind::Claude, "claude-opus", "high").nearest,
+        refused(af_provider_api::CLAUDE_AUTHORITY, "claude-opus", "high").nearest,
         ["claude-opus-5-5"]
     );
-    let effort = refused(Kind::Claude, "claude-fable-5-1", "ultra");
+    let effort = refused(
+        af_provider_api::CLAUDE_AUTHORITY,
+        "claude-fable-5-1",
+        "ultra",
+    );
     assert_eq!(effort.rule, Rule::EffortVocabulary);
     assert!(
         effort
-            .fact(Kind::Claude, "claude-fable-5-1", Some("ultra"))
+            .fact(
+                af_provider_api::CLAUDE_AUTHORITY,
+                "claude-fable-5-1",
+                Some("ultra")
+            )
             .ends_with("low, medium, high, xhigh, max"),
     );
     assert_eq!(
-        refused(Kind::Claude, "claude-fable-5-1", "xhihg").nearest,
+        refused(
+            af_provider_api::CLAUDE_AUTHORITY,
+            "claude-fable-5-1",
+            "xhihg"
+        )
+        .nearest,
         ["xhigh"]
     );
     // G first: a value outside it is refused with G's words whatever else it fails.
     assert_eq!(
-        refused(Kind::Claude, "fable@home", "ultra").rule,
+        refused(af_provider_api::CLAUDE_AUTHORITY, "fable@home", "ultra").rule,
         Rule::NotPrintable { option: "--model" }
     );
     assert_eq!(
-        refused(Kind::Claude, "claude-fable-5-1", "a b").rule,
+        refused(af_provider_api::CLAUDE_AUTHORITY, "claude-fable-5-1", "a b").rule,
         Rule::NotPrintable { option: "--effort" }
     );
     for (kind, model, effort) in [
-        (Kind::Claude, "claude-fable-5-1", "xhigh"),
-        (Kind::Claude, "claude-opus-4-8", "max"),
-        (Kind::Claude, "us.anthropic.claude-opus-5-5-v1:0", "high"),
-        (Kind::Codex, "gpt-6-sol", "ultra"),
-        (Kind::Codex, "gpt-6-sol", "high"),
+        (
+            af_provider_api::CLAUDE_AUTHORITY,
+            "claude-fable-5-1",
+            "xhigh",
+        ),
+        (af_provider_api::CLAUDE_AUTHORITY, "claude-opus-4-8", "max"),
+        (
+            af_provider_api::CLAUDE_AUTHORITY,
+            "us.anthropic.claude-opus-5-5-v1:0",
+            "high",
+        ),
+        (af_provider_api::CODEX_AUTHORITY, "gpt-6-sol", "ultra"),
+        (af_provider_api::CODEX_AUTHORITY, "gpt-6-sol", "high"),
     ] {
         assert_eq!(check_static(kind, model, Some(effort)), Ok(()), "{model}");
     }
-    assert_eq!(check_static(Kind::Claude, "claude-fable-5-1", None), Ok(()));
+    assert_eq!(
+        check_static(af_provider_api::CLAUDE_AUTHORITY, "claude-fable-5-1", None),
+        Ok(())
+    );
 }
 
 #[test]
@@ -137,43 +165,81 @@ fn catalog_rules_confirm_listed_pairs_and_accept_custom_ids_as_unverified() {
     let (claude, codex) = (claude(), codex());
     let verdict = |kind, catalog, model, effort| check(kind, catalog, model, Some(effort));
     assert_eq!(
-        verdict(Kind::Claude, Some(&claude), "claude-fable-5-1", "xhigh"),
+        verdict(
+            af_provider_api::CLAUDE_AUTHORITY,
+            Some(&claude),
+            "claude-fable-5-1",
+            "xhigh"
+        ),
         Verdict::Ok
     );
     assert_eq!(
-        verdict(Kind::Codex, Some(&codex), "gpt-6-sol", "ultra"),
+        verdict(
+            af_provider_api::CODEX_AUTHORITY,
+            Some(&codex),
+            "gpt-6-sol",
+            "ultra"
+        ),
         Verdict::Ok
     );
     assert_eq!(
-        verdict(Kind::Claude, Some(&claude), "claude-opus-4-8", "high"),
+        verdict(
+            af_provider_api::CLAUDE_AUTHORITY,
+            Some(&claude),
+            "claude-opus-4-8",
+            "high"
+        ),
         Verdict::Unverified
     );
     assert_eq!(
-        verdict(Kind::Claude, None, "claude-fable-5-1", "xhigh"),
+        verdict(
+            af_provider_api::CLAUDE_AUTHORITY,
+            None,
+            "claude-fable-5-1",
+            "xhigh"
+        ),
         Verdict::Unverified
     );
-    let Verdict::Refused(luna) = verdict(Kind::Codex, Some(&codex), "gpt-6-luna", "ultra") else {
+    let Verdict::Refused(luna) = verdict(
+        af_provider_api::CODEX_AUTHORITY,
+        Some(&codex),
+        "gpt-6-luna",
+        "ultra",
+    ) else {
         panic!("gpt-6-luna lists no ultra");
     };
     assert_eq!(
-        luna.label(Kind::Codex, "gpt-6-luna", Some("ultra")),
+        luna.label(
+            af_provider_api::CODEX_AUTHORITY,
+            "gpt-6-luna",
+            Some("ultra")
+        ),
         "effort not listed: low, medium, high, xhigh, max"
     );
-    let Verdict::Refused(default) = verdict(Kind::Claude, Some(&claude), "default", "high") else {
+    let Verdict::Refused(default) = verdict(
+        af_provider_api::CLAUDE_AUTHORITY,
+        Some(&claude),
+        "default",
+        "high",
+    ) else {
         panic!("default is an alias");
     };
     assert_eq!(
-        default.label(Kind::Claude, "default", Some("high")),
+        default.label(af_provider_api::CLAUDE_AUTHORITY, "default", Some("high")),
         "alias -> claude-opus-5-5"
     );
-    let Verdict::Refused(near) = verdict(Kind::Claude, Some(&claude), "claude-fabel-5-1", "high")
-    else {
+    let Verdict::Refused(near) = verdict(
+        af_provider_api::CLAUDE_AUTHORITY,
+        Some(&claude),
+        "claude-fabel-5-1",
+        "high",
+    ) else {
         panic!("a near miss of a listed ID");
     };
     assert_eq!(near.rule, Rule::Misspelled);
     assert_eq!(near.nearest[0], "claude-fable-5-1");
     assert_eq!(
-        Verdict::Unverified.label(Kind::Claude, "x-1", None),
+        Verdict::Unverified.label(af_provider_api::CLAUDE_AUTHORITY, "x-1", None),
         "unverified against the catalog"
     );
 }
@@ -182,51 +248,63 @@ fn catalog_rules_confirm_listed_pairs_and_accept_custom_ids_as_unverified() {
 fn resolve_reads_every_human_spelling_and_never_substitutes() {
     let (claude, codex) = (claude(), codex());
     assert_eq!(
-        resolve(Kind::Claude, &claude, "Fable 5.1"),
+        resolve(af_provider_api::CLAUDE_AUTHORITY, &claude, "Fable 5.1"),
         Resolution::DisplayName {
             id: "claude-fable-5-1".into()
         }
     );
     assert_eq!(
-        resolve(Kind::Claude, &claude, "fable"),
+        resolve(af_provider_api::CLAUDE_AUTHORITY, &claude, "fable"),
         Resolution::Alias {
             id: "claude-fable-5-1".into()
         }
     );
     assert_eq!(
-        resolve(Kind::Claude, &claude, "claude-fable-5-1"),
+        resolve(
+            af_provider_api::CLAUDE_AUTHORITY,
+            &claude,
+            "claude-fable-5-1"
+        ),
         Resolution::Exact {
             id: "claude-fable-5-1".into()
         }
     );
     assert_eq!(
-        resolve(Kind::Claude, &claude, "claude-fable-5.1"),
+        resolve(
+            af_provider_api::CLAUDE_AUTHORITY,
+            &claude,
+            "claude-fable-5.1"
+        ),
         Resolution::Misspelled {
             nearest: vec!["claude-fable-5-1".into()]
         }
     );
     assert_eq!(
-        resolve(Kind::Claude, &claude, "claude-opus-4-8"),
+        resolve(
+            af_provider_api::CLAUDE_AUTHORITY,
+            &claude,
+            "claude-opus-4-8"
+        ),
         Resolution::NotListed { rule: None }
     );
     assert!(matches!(
-        resolve(Kind::Claude, &claude, "claude-opus"),
+        resolve(af_provider_api::CLAUDE_AUTHORITY, &claude, "claude-opus"),
         Resolution::NotListed { rule: Some(_) }
     ));
     assert_eq!(
-        resolve(Kind::Codex, &codex, "GPT-6 Sol"),
+        resolve(af_provider_api::CODEX_AUTHORITY, &codex, "GPT-6 Sol"),
         Resolution::FamilyVersion {
             id: "gpt-6-sol".into()
         }
     );
     assert_eq!(
-        resolve(Kind::Claude, &claude, "Sonnet 5.5"),
+        resolve(af_provider_api::CLAUDE_AUTHORITY, &claude, "Sonnet 5.5"),
         Resolution::DisplayName {
             id: "claude-sonnet-5-5".into()
         }
     );
     assert_eq!(
-        resolve(Kind::Claude, &claude, "Haiku 5 5"),
+        resolve(af_provider_api::CLAUDE_AUTHORITY, &claude, "Haiku 5 5"),
         Resolution::FamilyVersion {
             id: "claude-haiku-5-5".into()
         }
@@ -237,9 +315,10 @@ fn resolve_reads_every_human_spelling_and_never_substitutes() {
 fn every_refusal_names_the_provider_the_fact_the_nearest_spellings_and_the_command() {
     let provider = ProviderRef {
         id: Some("claude-work"),
-        kind: Kind::Claude,
+        kind: af_provider_api::CLAUDE_AUTHORITY,
     };
-    let alias = check_static(Kind::Claude, "fable", Some("xhigh")).unwrap_err();
+    let alias =
+        check_static(af_provider_api::CLAUDE_AUTHORITY, "fable", Some("xhigh")).unwrap_err();
     let hint = alias.hint(provider, "fable", Some("xhigh"));
     for part in [
         "af refused the binding of model fable (effort xhigh) for Provider claude-work (claude) \
@@ -251,7 +330,12 @@ fn every_refusal_names_the_provider_the_fact_the_nearest_spellings_and_the_comma
     ] {
         assert!(hint.contains(part), "{part}: {hint}");
     }
-    let effort = check_static(Kind::Claude, "claude-fable-5-1", Some("ultra")).unwrap_err();
+    let effort = check_static(
+        af_provider_api::CLAUDE_AUTHORITY,
+        "claude-fable-5-1",
+        Some("ultra"),
+    )
+    .unwrap_err();
     let hint = effort.hint(provider, "claude-fable-5-1", Some("ultra"));
     assert!(
         hint.contains(
@@ -262,16 +346,21 @@ fn every_refusal_names_the_provider_the_fact_the_nearest_spellings_and_the_comma
     // A package parser knows only the kind.
     let unknown = ProviderRef {
         id: None,
-        kind: Kind::Codex,
+        kind: af_provider_api::CODEX_AUTHORITY,
     };
-    let hint = check_static(Kind::Codex, "gpt", Some("high"))
+    let hint = check_static(af_provider_api::CODEX_AUTHORITY, "gpt", Some("high"))
         .unwrap_err()
         .hint(unknown, "gpt", Some("high"));
     assert!(hint.contains("for a codex Provider"), "{hint}");
     assert!(hint.contains(VERSIONED_RULE), "{hint}");
     assert!(hint.contains("`af provider models` (token-free)"), "{hint}");
     // A value outside G is never echoed, only its length.
-    let outside = check_static(Kind::Claude, "/Users/alice/keys-1", Some("high")).unwrap_err();
+    let outside = check_static(
+        af_provider_api::CLAUDE_AUTHORITY,
+        "/Users/alice/keys-1",
+        Some("high"),
+    )
+    .unwrap_err();
     let hint = outside.hint(provider, "/Users/alice/keys-1", Some("high"));
     assert!(hint.contains("its --model value (19 bytes)"), "{hint}");
     assert!(
@@ -295,7 +384,7 @@ fn nearest_spellings_share_a_family_or_are_two_edits_away() {
 
 #[test]
 fn pi_keeps_its_unversioned_catalog_ids_and_effort_vocabulary() {
-    let kind = Kind::parse("pi").unwrap();
+    let kind = af_provider_api::PI_AUTHORITY;
     assert_eq!(kind.name(), "pi");
     assert_eq!(
         kind.efforts(),
@@ -344,7 +433,10 @@ fn pi_keeps_its_unversioned_catalog_ids_and_effort_vocabulary() {
             .rule,
         Rule::NotPrintable { option: "--model" }
     );
-    for native in [Kind::Claude, Kind::Codex] {
+    for native in [
+        af_provider_api::CLAUDE_AUTHORITY,
+        af_provider_api::CODEX_AUTHORITY,
+    ] {
         assert_eq!(
             check_static(native, "vendor/model", None).unwrap_err().rule,
             Rule::NotPrintable { option: "--model" }
@@ -356,7 +448,7 @@ fn pi_keeps_its_unversioned_catalog_ids_and_effort_vocabulary() {
 fn binding_refusals_preserve_exact_words_for_all_provider_kinds() {
     for (kind, model, effort, expected) in [
         (
-            Kind::Claude,
+            af_provider_api::CLAUDE_AUTHORITY,
             "fable",
             "xhigh",
             "af refused the binding of model fable (effort xhigh) for Provider work (claude) \
@@ -368,7 +460,7 @@ fn binding_refusals_preserve_exact_words_for_all_provider_kinds() {
           that the Provider runs it",
         ),
         (
-            Kind::Codex,
+            af_provider_api::CODEX_AUTHORITY,
             "gpt-6-sol",
             "off",
             "af refused the binding of model gpt-6-sol (effort off) for Provider work (codex) \
@@ -378,7 +470,7 @@ fn binding_refusals_preserve_exact_words_for_all_provider_kinds() {
           then rerun; only the charged `af provider doctor` proves that the Provider runs it",
         ),
         (
-            Kind::Pi,
+            af_provider_api::PI_AUTHORITY,
             "custom",
             "ultra",
             "af refused the binding of model custom (effort ultra) for Provider work (pi) \
@@ -413,16 +505,87 @@ fn pi_static_rules_accept_sdk_cloud_and_routed_ids_without_widening_native_cli_g
         "k3.1-pro",
     ] {
         assert!(
-            check_static(Kind::Pi, model, Some("high")).is_ok(),
+            check_static(af_provider_api::PI_AUTHORITY, model, Some("high")).is_ok(),
             "{model}"
         );
     }
     for model in ["~anthropic/claude-fable-latest", "team/model@version"] {
-        assert!(check_static(Kind::Codex, model, Some("high")).is_err());
-        assert!(check_static(Kind::Claude, model, Some("high")).is_err());
+        assert!(check_static(af_provider_api::CODEX_AUTHORITY, model, Some("high")).is_err());
+        assert!(check_static(af_provider_api::CLAUDE_AUTHORITY, model, Some("high")).is_err());
     }
     for model in ["../secret", "/absolute/model", "model;command", ""] {
-        assert!(check_static(Kind::Pi, model, Some("high")).is_err());
+        assert!(check_static(af_provider_api::PI_AUTHORITY, model, Some("high")).is_err());
     }
-    assert!(check_static(Kind::Pi, "k3.1-pro", Some("unsupported")).is_err());
+    assert!(
+        check_static(
+            af_provider_api::PI_AUTHORITY,
+            "k3.1-pro",
+            Some("unsupported")
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn antigravity_static_and_catalog_rules_accept_exact_versioned_ids_and_efforts() {
+    let kind = af_provider_api::ANTIGRAVITY_AUTHORITY;
+    assert_eq!(kind.name(), "antigravity");
+    assert_eq!(kind.efforts(), ["low", "medium", "high", "xhigh", "max"]);
+
+    let catalog = Catalog {
+        models: vec![
+            row(
+                "gemini-4-neon-high",
+                "Gemini 4 Neon (High)",
+                &[],
+                &["low", "medium", "high", "xhigh"],
+            ),
+            row(
+                "claude-sonnet-4-6",
+                "Claude Sonnet 4.6",
+                &[],
+                &["low", "medium", "high", "xhigh"],
+            ),
+        ],
+    };
+    assert_eq!(
+        check_static(kind, "gemini-4-neon-high", Some("high")),
+        Ok(())
+    );
+    assert_eq!(
+        check(kind, Some(&catalog), "gemini-4-neon-high", Some("xhigh")),
+        Verdict::Ok
+    );
+    assert_eq!(
+        check_static(kind, "gemini-4-neon-high", Some("ultra"))
+            .unwrap_err()
+            .rule,
+        Rule::EffortVocabulary
+    );
+    assert_eq!(
+        check_static(kind, "gemini", Some("high")).unwrap_err().rule,
+        Rule::Unversioned
+    );
+    assert_eq!(
+        check_static(kind, "gemini-latest", Some("high"))
+            .unwrap_err()
+            .rule,
+        Rule::Unversioned
+    );
+    let hint = check_static(kind, "gemini-4-neon-high", Some("ultra"))
+        .unwrap_err()
+        .hint(
+            ProviderRef {
+                id: Some("agy-main"),
+                kind,
+            },
+            "gemini-4-neon-high",
+            Some("ultra"),
+        );
+    assert!(
+        hint.contains(
+            "the effort level `ultra` is not one Antigravity accepts: low, medium, high, xhigh, max"
+        ),
+        "{hint}"
+    );
 }

@@ -24,8 +24,9 @@ def require_linux():
         raise SystemExit("native durability trials require Linux")
 
 
-def private_scratch(path=None):
-    require_linux()
+def private_scratch(path=None, *, mac_fixture=False):
+    if not mac_fixture:
+        require_linux()
     path = path or os.environ.get("AF_DURABILITY_SCRATCH")
     if not path:
         raise SystemExit("set AF_DURABILITY_SCRATCH to an existing private scratch directory")
@@ -35,16 +36,24 @@ def private_scratch(path=None):
     return root
 
 
-def new_trial(prefix="af-durability-", *, work_base=None):
-    root = Path(tempfile.mkdtemp(prefix=prefix, dir=private_scratch(work_base)))
+def new_trial(prefix="af-durability-", *, work_base=None, mac_fixture=False):
+    scratch = private_scratch(work_base, mac_fixture=mac_fixture)
+    root = Path(tempfile.mkdtemp(prefix=prefix, dir=scratch))
     print(f"evidence_dir={root}", flush=True)
     return root
 
 
-def prepare(binary, source, gate, *, edit=None, work_base=None):
+def prepare(binary, source, gate, *, edit=None, work_base=None, debug_account=False):
     root = new_trial(work_base=work_base)
     repo = root / "repo"
     shutil.copytree(source / "fixtures/task-runtime/pagination", repo)
+    # copytree preserves the sealed Snapshot's modes. Only the private copy is writable.
+    for directory, _, files in os.walk(repo):
+        directory = Path(directory)
+        directory.chmod(directory.stat().st_mode | 0o700)
+        for name in files:
+            path = directory / name
+            path.chmod(path.stat().st_mode | 0o600)
     if gate == "red":
         policy_path = repo / ".af" / "code-policy.toml"
         check = policy_path.read_text()
@@ -60,6 +69,8 @@ def prepare(binary, source, gate, *, edit=None, work_base=None):
         "GIT_CONFIG_NOSYSTEM": "1",
         "LANG": "C.UTF-8",
     }
+    if debug_account:
+        env["AF_TEST_WAKE_ACCOUNT_HOME"] = env["HOME"]
     (root / "home").mkdir(mode=0o700)
     (root / "scratch").mkdir(mode=0o700)
 
@@ -88,7 +99,7 @@ def prepare(binary, source, gate, *, edit=None, work_base=None):
               "file_roots": [], "decision_keys": {}}
     output = {"source": "step", "step": "implement", "port": "result"}
     definition = {
-        "schema": "af/scenario@11", "admission": None, "inputs": {},
+        "schema": "af/scenario@12", "admission": None, "inputs": {},
         "outputs": {"candidate": "task"},
         "steps": [{
             "id": "implement", "operation": {"kind": "task", "target": target},
@@ -100,7 +111,7 @@ def prepare(binary, source, gate, *, edit=None, work_base=None):
                       "grants": [], "decision_owners": []},
         "limits": {"max_tokens": 1000, "max_wall_ms": 95_000, "max_dispatches": 4},
     }
-    bundle = {"schema": "af/scenario-bundle@11", "root": "clean",
+    bundle = {"schema": "af/scenario-bundle@12", "root": "clean",
               "definitions": {"clean": definition}}
     return root, af, env, policy, bundle
 

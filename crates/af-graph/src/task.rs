@@ -308,16 +308,74 @@ pub struct CompiledTask {
 /// whole reserve ahead of it, comes a moment after.
 pub const FIT_WALL_START_MS: u64 = 5_000;
 /// The one current compiled graph format, independent of optional capabilities.
-pub const COMPILED_TASK_SCHEMA_V6: &str = "af.compiled-task/6";
+pub use af_contracts::schema_versions::COMPILED_TASK_SCHEMA_V7;
+
+fn provider_admission_port() -> PipelinePortV1 {
+    PipelinePortV1 {
+        artifact_type: af_contracts::task::provider::TASK_PROVIDER_ADMISSION_V6.into(),
+        cardinality: af_contracts::PortCardinality::One,
+        optional: false,
+        affinity: PortAffinityV1::Unbound {},
+        root_default: None,
+        brief: None,
+        covers: BTreeSet::new(),
+    }
+}
+
+pub use af_contracts::schema_versions::COMPILED_TASK_V5;
+pub use af_contracts::schema_versions::TASK_ENGINE_SCHEMA_V5;
+
+pub fn compiled_task_producer() -> af_contracts::Producer {
+    af_contracts::Producer::KernelOperation {
+        run_id: "task-catalog-v1".into(),
+        node_id: None,
+        operation_id: "capture-package@1".into(),
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskEngineV5 {
+    pub schema: String,
+    pub binary_digest: String,
+    pub version: String,
+    pub graph: String,
+}
+
+impl TaskEngineV5 {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema != TASK_ENGINE_SCHEMA_V5
+            || self.graph != COMPILED_TASK_SCHEMA_V7
+            || !af_contracts::is_digest(&self.binary_digest)
+            || self.version != env!("CARGO_PKG_VERSION")
+        {
+            return Err("Invalid Task engine or retired compiled graph version".into());
+        }
+        Ok(())
+    }
+}
 
 impl CompiledTask {
     /// Refuse retired graph formats before replay or execution (ADR-0145).
     pub fn validate_schema(&self) -> Result<(), String> {
-        if self.schema != COMPILED_TASK_SCHEMA_V6 {
+        if self.schema != COMPILED_TASK_SCHEMA_V7 {
             return Err(format!(
                 "Compiled Task graph is labelled {:?} but its shape is {}",
-                self.schema, COMPILED_TASK_SCHEMA_V6
+                self.schema, COMPILED_TASK_SCHEMA_V7
             ));
+        }
+        for node in self.nodes.values() {
+            if matches!(node.operator, CompiledOperator::ProviderAdmission { .. })
+                && (!node.contract.inputs.is_empty()
+                    || !node.inputs.is_empty()
+                    || !node.conditions.is_empty()
+                    || node.contract.outputs.len() != 1
+                    || node.contract.outputs.get("result") != Some(&provider_admission_port()))
+            {
+                return Err(
+                    "ProviderAdmission requires one current, single, unbound result".into(),
+                );
+            }
         }
         self.native_integration_successors()?;
         Ok(())
@@ -570,7 +628,7 @@ impl CompiledTask {
 
     pub fn require_provider_admission(
         &mut self,
-        bindings: &BTreeMap<String, af_contracts::task::plan::EffectiveWorkerBindingV3>,
+        bindings: &BTreeMap<String, af_contracts::task::plan::EffectiveWorkerBindingV4>,
         cost: &OperatorAttemptCost,
         limits: &af_contracts::task::TaskLimitsV1,
     ) -> Result<(), String> {
@@ -584,10 +642,10 @@ impl CompiledTask {
     /// `root.providers.admit{index}` node, in the order of that grouping key.
     pub fn install_provider_admission(
         &mut self,
-        bindings: &BTreeMap<String, af_contracts::task::plan::EffectiveWorkerBindingV3>,
+        bindings: &BTreeMap<String, af_contracts::task::plan::EffectiveWorkerBindingV4>,
         cost: &OperatorAttemptCost,
     ) -> Result<(), String> {
-        use af_contracts::task::plan::WorkerExecutionV3;
+        use af_contracts::task::plan::WorkerExecutionV4;
         if cost.tokens == 0 || cost.wall_ms == 0 {
             return Err("Provider admission requires a bounded paid reservation".into());
         }
@@ -600,7 +658,7 @@ impl CompiledTask {
         }
         let mut capabilities: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (slot, binding) in bindings {
-            if matches!(binding.execution, WorkerExecutionV3::Model { .. }) {
+            if matches!(binding.execution, WorkerExecutionV4::Model { .. }) {
                 let key =
                     serde_json::to_string(&(&binding.execution, &binding.invocation_policy_id))
                         .map_err(|e| e.to_string())?;
@@ -645,19 +703,7 @@ impl CompiledTask {
                     operator: CompiledOperator::ProviderAdmission { bindings: slots },
                     contract: PipelineContractV1 {
                         inputs: BTreeMap::new(),
-                        outputs: BTreeMap::from([(
-                            "result".into(),
-                            PipelinePortV1 {
-                                artifact_type:
-                                    af_contracts::task::provider::TASK_PROVIDER_ADMISSION_V4.into(),
-                                cardinality: af_contracts::PortCardinality::One,
-                                optional: false,
-                                affinity: PortAffinityV1::Unbound {},
-                                root_default: None,
-                                brief: None,
-                                covers: BTreeSet::new(),
-                            },
-                        )]),
+                        outputs: BTreeMap::from([("result".into(), provider_admission_port())]),
                     },
                     inputs: BTreeMap::new(),
                     conditions: vec![],
@@ -1359,7 +1405,7 @@ fn compile_structure_mode(
         retained: BTreeMap::new(),
         resource_refusals: Vec::new(),
         graph: CompiledTask {
-            schema: "af.compiled-task/6".into(),
+            schema: COMPILED_TASK_SCHEMA_V7.into(),
             nodes: BTreeMap::new(),
             order: Vec::new(),
             inputs: task.inputs.clone(),
@@ -2935,7 +2981,7 @@ mod downstream_tests {
                 .collect(),
         };
         let graph = CompiledTask {
-            schema: "af.compiled-task/6".into(),
+            schema: COMPILED_TASK_SCHEMA_V7.into(),
             nodes: BTreeMap::from([
                 ("root".into(), node(&[], &[])),
                 ("check".into(), node(&[("source", "root")], &[])),
@@ -3024,7 +3070,7 @@ mod recovery_tests {
             experimental_slots: BTreeMap::new(),
             token_scopes: BTreeMap::new(),
         };
-        graph.schema = COMPILED_TASK_SCHEMA_V6.into();
+        graph.schema = COMPILED_TASK_SCHEMA_V7.into();
         graph
     }
 
@@ -3032,7 +3078,7 @@ mod recovery_tests {
     fn current_graph_preserves_recovery_defaults_and_refuses_all_retired_formats() {
         for allowance in [None, Some(0), Some(3), Some(8)] {
             let graph = graph(allowance);
-            assert_eq!(graph.schema, COMPILED_TASK_SCHEMA_V6);
+            assert_eq!(graph.schema, COMPILED_TASK_SCHEMA_V7);
             graph.validate_schema().unwrap();
             let replay: CompiledTask =
                 serde_json::from_slice(&serde_json::to_vec(&graph).unwrap()).unwrap();

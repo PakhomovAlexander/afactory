@@ -30,19 +30,11 @@ pub mod diagnostic;
 
 use diagnostic as hint;
 
-/// The Claude effort levels `claude --help` documents for `--effort`.
-pub const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-
-/// The Codex reasoning-effort levels af passes as `-c model_reasoning_effort="…"`.
-pub const CODEX_EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
-
-/// The aliases Claude Code's documentation resolves, and the exact ID each resolves to today.
-const CLAUDE_ALIASES: [(&str, &str); 4] = [
-    ("fable", "claude-fable-5-1"),
-    ("opus", "claude-opus-5-5"),
-    ("sonnet", "claude-sonnet-5-5"),
-    ("haiku", "claude-haiku-5-5"),
-];
+use af_provider_api::ModelValidationPolicy;
+pub use af_provider_api::{
+    ANTIGRAVITY_EFFORTS, CLAUDE_ALIASES, CLAUDE_EFFORTS, CODEX_EFFORTS,
+    ProviderAuthorityDescriptor as Kind,
+};
 
 /// The versioned-ID rule's words, unchanged since `execution()` first applied it.
 pub const VERSIONED_RULE: &str = "Task Model binding requires an explicit versioned model ID";
@@ -54,56 +46,8 @@ holds no whitespace and does not end in -latest";
 /// The most catalog IDs a refusal or a resolution names as nearest.
 const MAX_NEAREST: usize = 5;
 
-/// A Provider kind, and the vocabulary af accepts for it without a catalog.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Kind {
-    Pi,
-    Claude,
-    Codex,
-}
-
-impl Kind {
-    pub fn parse(value: &str) -> Option<Kind> {
-        match value {
-            "pi" => Some(Kind::Pi),
-            "claude" => Some(Kind::Claude),
-            "codex" => Some(Kind::Codex),
-            _ => None,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Kind::Pi => "pi",
-            Kind::Claude => "claude",
-            Kind::Codex => "codex",
-        }
-    }
-
-    /// The effort levels af accepts for this kind before any catalog is read.
-    pub fn efforts(self) -> &'static [&'static str] {
-        match self {
-            Kind::Pi => af_contracts::task::plan::PI_EFFORTS,
-            Kind::Claude => &CLAUDE_EFFORTS,
-            Kind::Codex => &CODEX_EFFORTS,
-        }
-    }
-
-    /// The aliases this kind's harness documents, each with the exact ID it resolves to today.
-    pub fn documented_aliases(self) -> &'static [(&'static str, &'static str)] {
-        match self {
-            Kind::Claude => &CLAUDE_ALIASES,
-            Kind::Pi | Kind::Codex => &[],
-        }
-    }
-
-    fn harness(self) -> &'static str {
-        match self {
-            Kind::Pi => "Pi SDK",
-            Kind::Claude => "Claude Code",
-            Kind::Codex => "Codex",
-        }
-    }
+fn harness(kind: Kind) -> &'static str {
+    kind.display_name
 }
 
 /// The Provider a binding is checked for: its registry ID when af knows one (a package parser
@@ -215,7 +159,7 @@ impl Refusal {
                  IDs, never an alias",
                 hint::shown(model),
                 if *documented {
-                    format!("{}'s documentation says", kind.harness())
+                    format!("{}'s documentation says", harness(kind))
                 } else {
                     "the catalog says".to_owned()
                 },
@@ -229,7 +173,7 @@ impl Refusal {
             Rule::EffortVocabulary => format!(
                 "the effort level `{}` is not one {} accepts: {}",
                 hint::shown(effort),
-                kind.harness(),
+                harness(kind),
                 kind.efforts().join(", ")
             ),
             Rule::EffortNotListed { model, levels } if levels.is_empty() => format!(
@@ -305,10 +249,12 @@ impl Verdict {
 /// that is a case or separator variant of a known exact ID; the versioned-ID rule; the kind's
 /// effort vocabulary. `effort` is `None` only for a package that binds no effort level.
 pub fn check_static(kind: Kind, model: &str, effort: Option<&str>) -> Result<(), Refusal> {
-    let printable = if kind == Kind::Pi {
-        af_contracts::task::plan::pi_identifier(model)
-    } else {
-        hint::printable(model)
+    let policy = kind.capabilities().model_validation_policy;
+    let printable = match policy {
+        ModelValidationPolicy::VersionedCliId | ModelValidationPolicy::ExactCliCatalog => {
+            hint::printable(model)
+        }
+        ModelValidationPolicy::ExactSdkCatalog => af_contracts::task::plan::pi_identifier(model),
     };
     if !printable {
         return Err(Refusal::new(
@@ -344,7 +290,7 @@ pub fn check_static(kind: Kind, model: &str, effort: Option<&str>) -> Result<(),
     if !variants.is_empty() {
         return Err(Refusal::new(Rule::Misspelled, variants));
     }
-    if kind != Kind::Pi && !versioned(model) {
+    if policy == ModelValidationPolicy::VersionedCliId && !versioned(model) {
         let nearest = nearest_of(known_ids(kind), model);
         return Err(Refusal::new(Rule::Unversioned, nearest));
     }
@@ -401,7 +347,9 @@ pub fn check(kind: Kind, catalog: Option<&Catalog>, model: &str, effort: Option<
     };
     let Some(listed) = catalog.model(model) else {
         let misses = misspelled(catalog, model);
-        return if misses.is_empty() && kind != Kind::Pi {
+        return if misses.is_empty()
+            && kind.capabilities().model_validation_policy == ModelValidationPolicy::VersionedCliId
+        {
             Verdict::Unverified
         } else {
             Verdict::Refused(Refusal::new(Rule::Misspelled, misses))
@@ -586,7 +534,7 @@ fn known_ids(kind: Kind) -> impl Iterator<Item = &'static str> {
 /// A vendor-prefixed exact ID, whose family-and-version form leaves the vendor out:
 /// `claude-fable-5-1` is `Fable 5.1`.
 fn vendor_prefixed(id: &str) -> bool {
-    id.starts_with("claude-")
+    id.starts_with("claude-") || id.starts_with("gemini-")
 }
 
 /// Lower case, with `.`, `_` and whitespace read as `-`.

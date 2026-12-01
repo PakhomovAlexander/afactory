@@ -7,7 +7,9 @@
 //! task cancel` stops, after which a foreground run resumes it and prints its progress lines and
 //! last line.
 
-use af_store::{Cas, EventStore};
+#[cfg(target_os = "linux")]
+use af_store::Cas;
+use af_store::EventStore;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -2890,7 +2892,7 @@ fn wake_cli_pi_next_rotates_registrations_and_recovers_earlier_unclaimed_backoff
     let grant = f.owner.join("grant.json");
     let granted = document(&f.grant(&f.state, &grant).output().unwrap(), 0, None);
     let store = EventStore::open(f.state.join("events.sqlite")).unwrap();
-    let cas = Cas::open_existing(f.state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
     let clock = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -3060,7 +3062,7 @@ fn wake_cli_pi_traversal_isolates_routes_and_foreground_drain_across_restart() {
     ];
     let sessions = ["original-one", "original-two"];
     let mut store = EventStore::open(f.state.join("events.sqlite")).unwrap();
-    let cas = Cas::open_existing(f.state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
     let clock = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -4072,7 +4074,7 @@ fn a_candidate_is_materialized_diffed_and_delivered_through_its_verification() {
         std::fs::read_to_string(delivered.join("added.txt")).unwrap(),
         "added\n"
     );
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let store = EventStore::open_read_only(state.join("events.sqlite")).unwrap();
     let task = store
         .task_projection(&cas, "chain-verify")
@@ -4555,17 +4557,17 @@ fn bounded_follower(
     }
 }
 
-/// The lines of `af task events`, each one `af/task-event@4` document, its events numbered
+/// The lines of `af task events`, each one `af/task-event@5` document, its events numbered
 /// without a gap from `first` and at most one terminal record, the last line.
 fn event_lines(text: &str, first: u64) -> Vec<Value> {
-    let schema = schemas::validator("task-event-v4.json");
+    let schema = schemas::validator("task-event-v5.json");
     let lines: Vec<Value> = text
         .lines()
         .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("not one line: {line}")))
         .collect();
     for (at, line) in lines.iter().enumerate() {
         schemas::valid(&schema, line);
-        assert_eq!(line["schema"], "af/task-event@4", "{line}");
+        assert_eq!(line["schema"], "af/task-event@5", "{line}");
         if line["record"] == "terminal" {
             assert_eq!(
                 at + 1,
@@ -5107,7 +5109,7 @@ fn a_planned_task_whose_starting_run_died_is_refused_at_a_later_poll() {
     std::io::BufRead::read_line(&mut stdout, &mut first).unwrap();
     let first: Value = serde_json::from_str(&first)
         .unwrap_or_else(|_| panic!("not one line at the first poll: {first:?}"));
-    assert_eq!(first["schema"], "af/task-event@4", "{first}");
+    assert_eq!(first["schema"], "af/task-event@5", "{first}");
     assert_eq!(first["record"], "event", "{first}");
     run.kill().unwrap();
     run.wait().unwrap();
@@ -5155,7 +5157,7 @@ fn an_unchanged_wait_rechecks_artifact_bytes_before_its_next_observation() {
         &af(&repo, &state, &["task", "plan", "--file", "ticket.json"]),
         0,
     );
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let mut store = EventStore::open(state.join("events.sqlite")).unwrap();
     let lease = store
         .take_task_lease(&cas, task, "wait-integrity", 60_000)
@@ -5228,7 +5230,7 @@ fn completion_inside_wait_observation(point: &str, refreshed: bool, initially_ru
         0,
     );
     let task = "gc-newer";
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let mut store = EventStore::open(state.join("events.sqlite")).unwrap();
     let plan_id = store
         .task_projection(&cas, task)
@@ -5457,7 +5459,7 @@ fn winning_history_inside_wait_discovery(previously_matching: bool) {
         ),
         0,
     );
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let mut store = EventStore::open(state.join("events.sqlite")).unwrap();
     let history_plan = store
         .task_projection(&cas, "history-race")
@@ -5811,7 +5813,7 @@ impl WakeFairFixture {
     fn fill_inbox(&self) {
         // Public journal/receiver paths isolate native traversal from extraction scheduling.
         let store = EventStore::open(self.state.join("events.sqlite")).unwrap();
-        let cas = Cas::open_existing(self.state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(self.state.join("cas")).unwrap();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -6261,6 +6263,26 @@ fn wake_cli_optional_account_capability_preserves_ordinary_tasks_and_lookup_erro
         err(&error).contains("Reading wake OS account"),
         "{}",
         err(&error)
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn wake_cli_account_identity_mismatch_retains_diagnostic() {
+    let f = WakePiFixture::new();
+    let output = crate::common::af()
+        .env_remove("AF_TEST_WAKE_ACCOUNT_HOME")
+        .env("LD_PRELOAD", crate::common::account_resolver(&f.owner))
+        .env("WAKE_FIXTURE_ACCOUNT_MODE", "uid_mismatch")
+        .env("WAKE_FIXTURE_ACCOUNT_HOME", &f.owner)
+        .args(["storage", "--json"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        err(&output).contains("Wake OS account identity mismatch"),
+        "{}",
+        err(&output)
     );
 }
 

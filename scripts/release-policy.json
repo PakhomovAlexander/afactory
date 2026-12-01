@@ -1,7 +1,43 @@
 {
   "schema": "af.dev-release-policy/3",
-  "compatibility": "Breaking combined Scenario/Ant and publication shapes: Scenario definitions/bundles 11, policy 8, pins/runs/list 12, Store 18 with retained driver 2 and typed bounded preflight waits; Ant definition 12, pin/tick 13, state/list 14, inspection 9; adapter request 8/response 3, workspace config 3/state 6 and GitHub journal 9, native Git candidate request/export 2. Nightly config/publish 2 and native nightly service/job/completion 1 retain separate release scope and external signing permission. Implementation startup scope 2 retains exact native scoped publication, finite progress and bounded repairs. Builtin backlog Actions settle native verified Documents and dispatch to receiver-owned native, GitHub, Markdown or Jira destinations. Markdown configuration and configured publication observations use version 2. Generic signed and performance authority stay separate. Finish or discard prior-release state; no migration or replay of retired shapes. Review and commit authority and refresh its lock before adoption. Performance executor 5, history 2, equivalence 2 and schedule 3 remain required. Native Task kernel failures are execution_failed/kernel_execution (exit 8); Task state/status/findings 3, inspection 21 and report/checks 4 replace their earlier public formats. Scenario terminal outcome 2 carries that failure without repair or publication authority. CI Health Phase 1 retains typed accepted/refused diagnosis, exact-head evidence and report-only remedies. Its watchdog remains inactive.",
+  "compatibility": "Breaking combined Scenario/Ant and publication shapes: Scenario definitions/bundles 11, policy 8, pins/runs/list 12, Store 18 with retained driver 2 and typed bounded preflight waits; Ant definition 12, pin/tick 13, state/list 14, inspection 9; adapter request 8/response 3, workspace config 3/state 6 and GitHub journal 9, native Git candidate request/export 2. Nightly config/publish 2 and native nightly service/job/completion 1 retain separate release scope and external signing permission. Implementation startup scope 2 retains exact native scoped publication, finite progress and bounded repairs. Builtin backlog Actions settle native verified Documents and dispatch to receiver-owned native, GitHub, Markdown or Jira destinations. Markdown configuration and configured publication observations use version 2. Generic signed and performance authority stay separate. Direct cluster Task confirmations use version 3 and execution status uses version 7, execution version 3 and bundles version 4. Cluster Scenario Runs and child bindings use version 1. The RunEvent version 6 journal records the exact Gate Decision. Finish or discard prior-release state; no migration or replay of retired shapes. Review and commit authority and refresh its lock before adoption. Performance executor 5, history 2, equivalence 2 and schedule 3 remain required. Native Task kernel failures are execution_failed/kernel_execution (exit 8); Task state/status/findings 3, inspection 21 and report/checks 4 replace their earlier public formats. Scenario terminal outcome 2 carries that failure without repair or publication authority. CI Health Phase 1 retains typed accepted/refused diagnosis, exact-head evidence and report-only remedies. Its watchdog remains inactive. Mac host offer receipts use version 2. Mac lifecycle, journal and worker contracts use version 1. Mac supervisor requests use version 2 and bind native Task execution to guest boot proof. Placed Tasks capture separate run authority version 2.",
   "required_features": {
+    "schemas/infra-host-offer-v2.json": [
+      "af/infra-host-offer@2"
+    ],
+    "schemas/infra-mac-journal-v1.json": [
+      "af/infra-mac-journal@1"
+    ],
+    "schemas/infra-mac-lifecycle-v1.json": [
+      "af/infra-mac-lifecycle@1"
+    ],
+    "schemas/mac-enrollment-request-v1.json": [
+      "af/mac-enrollment-request@1"
+    ],
+    "schemas/mac-execution-request-v1.json": [
+      "af/mac-execution-request@1"
+    ],
+    "schemas/mac-native-slot-v1.json": [
+      "af/mac-native-slot@1"
+    ],
+    "schemas/mac-supervisor-request-v2.json": [
+      "af/mac-supervisor-request@2"
+    ],
+    "schemas/mac-supervisor-response-v1.json": [
+      "af/mac-supervisor-response@1"
+    ],
+    "schemas/mac-workers-v1.json": [
+      "af/mac-workers@1"
+    ],
+    "crates/af/src/task_commands.rs": [
+      "af.placed-task-run-authority/2"
+    ],
+    "schemas/task-eligibility-v1.json": [
+      "af/task-eligibility@1"
+    ],
+    "schemas/infra-host-offer-request-v1.json": [
+      "af/infra-host-offer-request@1"
+    ],
     "schemas/backlog-signed-submission-v1.json": [
       "af/backlog-signed-submission@1"
     ],
@@ -42,9 +78,6 @@
     "schemas/scenario-store-v18.json": [
       "af/scenario-store@18"
     ],
-    "schemas/scenario-v11.json": [
-      "af/scenario@11"
-    ],
     "schemas/scenario-artifact-v1.json": [
       "af/scenario-artifact@1"
     ],
@@ -60,9 +93,6 @@
     ],
     "schemas/scenario-ci-notification-evidence-v2.json": [
       "af/scenario-ci-notification-evidence@2"
-    ],
-    "schemas/scenario-bundle-v11.json": [
-      "af/scenario-bundle@11"
     ],
     "schemas/scenario-pin-v12.json": [
       "af/scenario-pin@12"
@@ -178,6 +208,88 @@
     ],
     "schemas/implementation-startup-failure-v1.json": [
       "af/implementation-startup-failure@1"
+    ],
+    "schemas/cluster-artifacts-v5.json": [
+      "af/cluster-artifacts@5",
+      "admit-work",
+      "admit-gate",
+      "bind-assignment"
+    ],
+    "schemas/cluster-metadata-v4.json": [
+      "af/cluster-metadata@4"
+    ],
+    "schemas/cluster-identity-v2.json": [
+      "af/cluster-identity@2"
+    ],
+    "schemas/cluster-mac-assignment-v1.json": [
+      "af/cluster-mac-assignment@1"
+    ],
+    "schemas/cluster-profile-v2.json": [
+      "af/cluster-profile@2"
+    ],
+    "schemas/cluster-mac-registration-v2.json": [
+      "af/cluster-mac-registration@2"
+    ],
+    "schemas/cluster-task-inputs-v1.json": [
+      "af/cluster-task-inputs@1"
+    ],
+    "schemas/cluster-task-placement-v1.json": [
+      "af/cluster-task-placement@1"
+    ],
+    "schemas/cluster-scenario-run-v1.json": [
+      "af/cluster-scenario-run@1"
+    ],
+    "schemas/cluster-scenario-child-v1.json": [
+      "af/cluster-scenario-child@1"
+    ],
+    "schemas/cluster-task-status-v7.json": [
+      "af/cluster-task-status@7"
+    ],
+    "schemas/cluster-direct-bundle-v4.json": [
+      "af/cluster-direct-bundle@4"
+    ],
+    "schemas/cluster-direct-decision-v1.json": [
+      "af/cluster-direct-decision@1"
+    ],
+    "crates/af-contracts/src/event.rs": [
+      "review.kernel/RunEvent@6",
+      "TaskGateDecided@1"
+    ],
+    "schemas/cluster-direct-inbox-v2.json": [
+      "af/cluster-direct-inbox@2"
+    ],
+    "schemas/cluster-worker-presence-v1.json": [
+      "af/cluster-worker-presence@1"
+    ],
+    "schemas/scenario-v12.json": [
+      "af/scenario@12"
+    ],
+    "schemas/scenario-bundle-v12.json": [
+      "af/scenario-bundle@12"
+    ],
+    "schemas/report-collection-export-v1.json": [
+      "af/report-collection-export@1"
+    ],
+    "schemas/report-collection-grant-v1.json": [
+      "af/report-collection-grant@1"
+    ],
+    "schemas/report-collection-receipt-v1.json": [
+      "af/report-collection-receipt@1"
+    ],
+    "schemas/report-collection-result-v2.json": [
+      "af/report-collection-result@2"
+    ],
+    "schemas/report-collection-store-v3.json": [
+      "af/report-collection-store@3"
+    ],
+    "schemas/report-knowledge-item-v1.json": [
+      "af/report-knowledge-item@1"
+    ],
+    "schemas/cluster-ant-occurrence-v1.json": [
+      "af/cluster-ant-occurrence@1"
+    ],
+    "schemas/cluster-ant-registration-v2.json": [
+      "af/cluster-ant-registration@2"
     ]
   },
   "targets": [
@@ -203,9 +315,9 @@
     "workflow": "ci.yml",
     "source_files": {
       ".github/workflows/ci.yml": "27944b207fc1e97dcde3b3647647b0c6666f0ddaa21ae7c32ce895dba8bcbe6b",
-      ".github/workflows/validate.yml": "394257f69b5d58043cb0dc8fdd200d12cf822d346b1c47fd369bcc47aaac1106",
-      "scripts/test-classes.py": "c89ece37044baf125771d301cb1f4f10e3e407681e63b6f5a6cd67458f57a5ce",
-      ".config/test-classes.json": "cea10b91e9fe9c0efbbd81e7446d052c26fe46be1ed72f8bc7323e06f07c22fe"
+      ".github/workflows/validate.yml": "7bed3a4f0ed7a56e6c924f19fc76571fe7f02576b2232aa7c4f33432133b5bd6",
+      "scripts/test-classes.py": "499257255511c410e370f8779d69fa3134d796dc707a23d1ecbc35689e9ecaa0",
+      ".config/test-classes.json": "9e6f0a391d5aa78ba8d00eeb463262837f6feaa2395c797d4122b9dfd10af5ae"
     }
   }
 }

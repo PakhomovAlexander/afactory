@@ -12,7 +12,7 @@ use af_store::Cas;
 use crate::task_cli;
 
 fn verification(outcome: &serde_json::Value, state: &Path) -> serde_json::Value {
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     cas.get_json(
         outcome["result"]["outputs"]["verification"]["artifact_ids"][0]
             .as_str()
@@ -50,7 +50,7 @@ fn worker_context(outcome: &serde_json::Value, cas: &Cas, node: &str) -> serde_j
 }
 
 fn terminal_delivery(state: &Path, task_id: &str) -> &'static str {
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let store = af_store::EventStore::open_read_only(state.join("events.sqlite")).unwrap();
     let task = store.task_projection(&cas, task_id).unwrap().unwrap();
     match task.deliveries.last().unwrap().1.status {
@@ -64,7 +64,7 @@ fn forget_terminal_delivery(state: &Path, task_id: &str) {
     // Fault fixture: materialization finished but the terminal journal write did not. Retain
     // the writer's lease release at the next dense sequence, so recovery exercises delivery
     // ownership immediately without changing clocks or weakening Store replay validation.
-    let cas = Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let store = af_store::EventStore::open_read_only(state.join("events.sqlite")).unwrap();
     let task = store.task_projection(&cas, task_id).unwrap().unwrap();
     let record = &task.deliveries.last().unwrap().0;
@@ -186,7 +186,10 @@ fn verified_task_ends_at_a_materializable_internal_snapshot() {
     let (code, stdout, stderr) = run_task(&repo, &home, &state);
     assert_eq!(code, 0, "{stderr}\n{stdout}");
     let outcome: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(outcome["schema"], "af/task-inspection@22");
+    assert_eq!(
+        outcome["schema"],
+        af_contracts::schema_versions::TASK_INSPECTION
+    );
     assert_eq!(outcome["result"]["acceptance"], "satisfied");
     assert!(outcome.get("delivery").is_none());
     assert_eq!(outcome["attempts"], 3);
@@ -393,7 +396,10 @@ fn verified_task_delivery_is_local_exact_recoverable_and_inspectable() {
     );
     assert_eq!(code, 0, "{stderr}");
     let shown: serde_json::Value = serde_json::from_str(shown.trim()).unwrap();
-    assert_eq!(shown["schema"], "af/task-inspection@22");
+    assert_eq!(
+        shown["schema"],
+        af_contracts::schema_versions::TASK_INSPECTION
+    );
     assert_eq!(shown["result"]["acceptance"], "satisfied");
     assert!(shown["history"].as_array().unwrap().len() >= 8);
 }
@@ -870,7 +876,7 @@ fn generated_files_the_ignore_rules_exclude_are_left_out_of_the_candidate_unless
         "{stderr}"
     );
     let outcome: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let candidates: Vec<serde_json::Value> = outcome["execution_records"]
         .as_array()
         .unwrap()

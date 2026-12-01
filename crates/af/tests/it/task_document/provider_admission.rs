@@ -1,6 +1,7 @@
 //! Real CLI/Store lifecycle with a local deterministic Codex protocol substitute. No credentials,
 //! network or model inference are used. Synthetic usage reproduces the admission sizing boundary.
 use super::*;
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
 use af_pipeline_config::task::catalog::{TaskWorkerManifest, TaskWorkerRunner};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
@@ -72,7 +73,7 @@ print(json.dumps({'type':'turn.completed','usage':usage}))
             }
         };
         std::fs::write(home.join("usage.json"), serde_json::to_vec(&usage).unwrap()).unwrap();
-        std::fs::write(home.join("providers.toml"), toml::to_string(&json!({"version":4,"providers":[{"id":"codex-personal","kind":"codex","auth_dir":home}]})).unwrap()).unwrap();
+        std::fs::write(home.join("providers.toml"), toml::to_string(&json!({"version":PROVIDER_REGISTRY_VERSION,"providers":[{"id":"codex-personal","kind":"codex","auth_dir":home}]})).unwrap()).unwrap();
         let catalog_path = repo.join(".af/task-catalog.toml");
         let mut catalog: Value =
             toml::from_str(&std::fs::read_to_string(&catalog_path).unwrap()).unwrap();
@@ -176,11 +177,11 @@ fn captured_admission_cost_survives_checkout_changes_and_fresh_store_replay() {
             planned["graph"]["allowances"]["root.providers.admit0"],
             json!({"tokens_per_attempt":allowance,"wall_ms_per_attempt":45000,"max_attempts":1,"verification_attempts":0})
         );
-        let cas = af_store::Cas::open_existing(f.state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
         let authority = cas
             .get_json(planned["plan"]["authority"]["policy_id"].as_str().unwrap())
             .unwrap();
-        assert_eq!(authority["schema"], "af.task-run-authority/2");
+        assert_eq!(authority["schema"], "af.task-run-authority/3");
         assert_eq!(
             authority["provider_admission"],
             json!({"tokens":allowance,"wall_ms":45000})
@@ -388,31 +389,7 @@ fn admission_tokens_and_wall_exceeding_original_task_limits_refuse_paid_dispatch
 }
 
 fn catalog_schema(schema: &Value) -> jsonschema::Validator {
-    let contracts: Value = serde_json::from_str(include_str!(
-        "../../../../../schemas/task-contracts-v4.json"
-    ))
-    .unwrap();
-    let planner: Value = serde_json::from_str(include_str!(
-        "../../../../../schemas/task-planner-settings-v1.json"
-    ))
-    .unwrap();
-    let registry = jsonschema::Registry::new()
-        .add(
-            "urn:af:schema:task-contracts:4",
-            jsonschema::Resource::from_contents(contracts),
-        )
-        .unwrap()
-        .add(
-            "urn:af:schema:task-planner-settings:1",
-            jsonschema::Resource::from_contents(planner),
-        )
-        .unwrap()
-        .prepare()
-        .unwrap();
-    jsonschema::options()
-        .with_registry(&registry)
-        .build(schema)
-        .unwrap()
+    crate::schemas::validator_for(schema)
 }
 
 /// Issue #136: a Codex CLI that cannot start — it exits 1 printing its installation error, or it
@@ -463,7 +440,7 @@ fn a_provider_cli_that_cannot_start_is_refused_at_admission_before_any_attempt()
         }
         assert!(!stderr.contains("identity"), "{stderr}");
         assert!(!f.home.join("calls").exists(), "a Provider protocol ran");
-        let cas = af_store::Cas::open_existing(f.state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
         let store = af_store::EventStore::open_read_only(f.state.join("events.sqlite")).unwrap();
         let projection = store
             .task_projection(&cas, "release-notes")
@@ -510,7 +487,7 @@ fn a_cli_that_stops_starting_mid_task_fails_its_attempt_as_an_environment_failur
         "admission\n",
         "the author Worker reached a CLI that cannot start"
     );
-    let cas = af_store::Cas::open_existing(f.state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
     let store = af_store::EventStore::open_read_only(f.state.join("events.sqlite")).unwrap();
     let projection = store
         .task_projection(&cas, "release-notes")
@@ -674,7 +651,7 @@ fn pi_task_case(mode: &str) {
         f.catalog["independence"] = json!({"command_workers_by_package":true,
                 "distinct_principals":false,"distinct_providers":false,"distinct_models":false});
     }
-    std::fs::write(f.home.join("providers.toml"),toml::to_string(&json!({"version":4,"providers":[{"id":"pi-personal","kind":"pi","backend":backend,"auth_dir":f.home,"sdk_entrypoint":sdk}]})).unwrap()).unwrap();
+    std::fs::write(f.home.join("providers.toml"),toml::to_string(&json!({"version":PROVIDER_REGISTRY_VERSION,"providers":[{"id":"pi-personal","kind":"pi","backend":backend,"auth_dir":f.home,"sdk_entrypoint":sdk}]})).unwrap()).unwrap();
     f.catalog["providers"] = json!({"builtin/document-author":"pi-personal"});
     let package = f.repo.join(
         f.catalog["packages"]["builtin/document-author"]["path"]
@@ -713,7 +690,7 @@ fn pi_task_case(mode: &str) {
     let binding = &planned["plan"]["bindings"]["root.slots.author"];
     // The exact execution identity is captured even when this plan renderer changes its
     // slot labels; inspect the canonical plan rather than manufacturing a Pi authority.
-    let cas = af_store::Cas::open_existing(f.state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
     let envelope = cas.get_json(planned["plan_id"].as_str().unwrap()).unwrap();
     let text = envelope.to_string();
     assert!(text.contains(backend), "{binding}\n{text}");
@@ -721,10 +698,13 @@ fn pi_task_case(mode: &str) {
     assert!(!text.contains("SYNTHETIC_CLOUD_SECRET"));
     if kimi || generic {
         let execution = &envelope["payload"]["bindings"]["root.slots.author"]["execution"];
-        assert!(execution["principal_id"].is_null(), "{execution}");
-        assert_eq!(execution["pi"]["identity_mode"], "unavailable");
         assert!(
-            execution["pi"]["auth_context_id"]
+            execution["authority"]["principal_id"].is_null(),
+            "{execution}"
+        );
+        assert_eq!(execution["authority"]["pi"]["identity_mode"], "unavailable");
+        assert!(
+            execution["authority"]["pi"]["auth_context_id"]
                 .as_str()
                 .unwrap()
                 .starts_with("sha256:")

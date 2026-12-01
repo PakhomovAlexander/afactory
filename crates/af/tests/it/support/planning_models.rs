@@ -1,6 +1,7 @@
 //! Repository-policy planning fixtures: real model Worker contracts, isolated fake Providers,
 //! and token-free catalog/identity probes only. No account or business model call is used.
 
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -15,7 +16,7 @@ impl Providers {
             crate::fake_models::install(kind, &root.join("bin"), &root.join(kind));
         }
         std::fs::create_dir_all(root.join("home")).unwrap();
-        let registry = serde_json::json!({"version": 4, "providers": [
+        let registry = serde_json::json!({"version": PROVIDER_REGISTRY_VERSION, "providers": [
             {"id": "fixture-claude", "kind": "claude", "auth_dir": root.join("claude")},
             {"id": "fixture-codex", "kind": "codex", "auth_dir": root.join("codex")},
         ]});

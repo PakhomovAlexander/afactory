@@ -26,9 +26,9 @@ pub(super) struct AcceptedReport {
     pub receipt: Signed<Receipt>,
 }
 
-struct IntakePolicy {
-    authority: PublicKey,
-    producer: Option<PublicKey>,
+pub(super) struct IntakePolicy {
+    pub(super) authority: PublicKey,
+    pub(super) producer: Option<PublicKey>,
     enrolled: BTreeMap<String, PublicKey>,
 }
 
@@ -42,11 +42,11 @@ fn signing_bytes(value: &impl Serialize) -> Result<Vec<u8>, String> {
     canonicalize(&value).map_err(|_| "invalid backlog signing bytes".into())
 }
 
-fn key_id(key: &PublicKey) -> String {
+pub(super) fn key_id(key: &PublicKey) -> String {
     blob_content_id(&key.to_bytes())
 }
 
-fn public_key(encoded: &str) -> Result<PublicKey, String> {
+pub(super) fn public_key(encoded: &str) -> Result<PublicKey, String> {
     let key = PublicKey::from_base64(encoded).map_err(|_| "invalid backlog public key")?;
     if key.to_base64() != encoded {
         return Err("backlog public key must have canonical Minisign encoding".into());
@@ -54,7 +54,7 @@ fn public_key(encoded: &str) -> Result<PublicKey, String> {
     Ok(key)
 }
 
-fn signing_key(key: &PublicKey, path: &Path) -> Result<SecretKey, String> {
+pub(super) fn signing_key(key: &PublicKey, path: &Path) -> Result<SecretKey, String> {
     let bytes = local_fs::read_bounded(path, 4096)
         .map_err(|error| format!("reading backlog signing key: {error}"))?;
     let encoded = std::str::from_utf8(&bytes).map_err(|_| "invalid backlog signing key")?;
@@ -68,40 +68,58 @@ fn signing_key(key: &PublicKey, path: &Path) -> Result<SecretKey, String> {
     Ok(secret)
 }
 
-fn sign<T: Serialize>(
+pub(super) fn sign<T: Serialize>(
     schema: SignedSchema,
     body: T,
     key: &PublicKey,
     secret: &SecretKey,
 ) -> Result<Signed<T>, String> {
-    let signature = minisign::sign(
-        Some(key),
-        secret,
-        signing_bytes(&body)?.as_slice(),
-        Some("af backlog intake"),
-        None,
-    )
-    .map_err(|_| "could not sign backlog exchange")?
-    .into_string();
     Ok(Signed {
         schema,
+        signature: sign_body(&body, key, secret)?,
         body,
-        signature,
     })
 }
 
-fn verify<T: Serialize>(
+pub(super) fn sign_body(
+    body: &impl Serialize,
+    key: &PublicKey,
+    secret: &SecretKey,
+) -> Result<String, String> {
+    minisign::sign(
+        Some(key),
+        secret,
+        signing_bytes(body)?.as_slice(),
+        Some("af backlog intake"),
+        None,
+    )
+    .map(SignatureBox::into_string)
+    .map_err(|_| "could not sign backlog exchange".into())
+}
+
+pub(super) fn verify<T: Serialize>(
     signed: &Signed<T>,
     schema: SignedSchema,
     key: &PublicKey,
 ) -> Result<(), String> {
     signed.validate_signature(schema)?;
+    verify_body(&signed.body, &signed.signature, key)
+}
+
+pub(super) fn verify_body(
+    body: &impl Serialize,
+    signature: &str,
+    key: &PublicKey,
+) -> Result<(), String> {
+    if signature.is_empty() || signature.len() > 4096 {
+        return Err("invalid backlog exchange signature size".into());
+    }
     let signature =
-        SignatureBox::from_string(&signed.signature).map_err(|_| "invalid backlog signature")?;
+        SignatureBox::from_string(signature).map_err(|_| "invalid backlog signature")?;
     minisign::verify(
         key,
         &signature,
-        Cursor::new(signing_bytes(&signed.body)?),
+        Cursor::new(signing_bytes(body)?),
         true,
         false,
         false,
@@ -196,7 +214,7 @@ impl ProjectStore {
             .map(|policy| key_id(&policy.authority)))
     }
 
-    fn require_intake_policy(&self) -> Result<IntakePolicy, String> {
+    pub(super) fn require_intake_policy(&self) -> Result<IntakePolicy, String> {
         self.intake_policy()?.ok_or_else(|| {
             format!(
                 "no backlog authority configured in {}",

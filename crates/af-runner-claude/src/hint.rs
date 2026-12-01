@@ -172,7 +172,7 @@ pub fn compose(bound: BoundModel<'_>, outcome: &ModelOutcome<'_>) -> String {
             )
         }
         ModelOutcome::Unavailable => {
-            let nearest = models::static_nearest(models::Kind::Claude, bound.model);
+            let nearest = models::static_nearest(crate::PROVIDER.authority, bound.model);
             let on = bound
                 .provider
                 .map(|provider| format!(" on {}", provider_words(provider)))
@@ -316,7 +316,7 @@ mod tests {
         let nearest = ["claude-fable-5-1".to_owned()];
         let provider = ProviderRef {
             id: Some("claude-work"),
-            kind: models::Kind::Claude,
+            kind: crate::PROVIDER.authority,
         };
         for (model, provider, opening) in [
             (
@@ -348,7 +348,8 @@ mod tests {
         }
         // The real validation refusal's extraction assertion moved here with the native reader;
         // the common validation tests need no dependency on this adapter.
-        let alias = models::check_static(models::Kind::Claude, "fable", Some("xhigh")).unwrap_err();
+        let alias =
+            models::check_static(crate::PROVIDER.authority, "fable", Some("xhigh")).unwrap_err();
         let hint = alias.hint(provider, "fable", Some("xhigh"));
         let diagnostic = format!("{DIAGNOSTIC_PREFIX}{hint}; Worker text");
         assert_eq!(find(&diagnostic), Some(hint.as_str()));

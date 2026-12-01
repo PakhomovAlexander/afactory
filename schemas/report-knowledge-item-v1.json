@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:report-knowledge-item:1",
+  "title": "Report knowledge item",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "item_id",
+    "revision_id",
+    "members",
+    "sources",
+    "batch_id",
+    "analysis_policy",
+    "analysis_revision"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/report-knowledge-item@1"
+    },
+    "item_id": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "revision_id": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "members": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "uniqueItems": true,
+      "maxItems": 4096
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:af:schema:report-knowledge-item:1#/$defs/observation"
+      },
+      "minItems": 1,
+      "maxItems": 4096
+    },
+    "batch_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "analysis_policy": {
+      "const": "af/report-match-exact-observed@1"
+    },
+    "analysis_revision": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    }
+  },
+  "$defs": {
+    "observation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sequence",
+        "source",
+        "fields"
+      ],
+      "properties": {
+        "sequence": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "source": {
+          "$ref": "urn:af:schema:report-collection-export:1#/$defs/source"
+        },
+        "fields": {
+          "$ref": "urn:af:schema:report-collection-export:1#/$defs/projection"
+        }
+      }
+    }
+  }
+}

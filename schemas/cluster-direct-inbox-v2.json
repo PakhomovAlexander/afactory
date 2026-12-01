@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Pending direct Task Decisions",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "decisions",
+    "work"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/cluster-direct-inbox@2"
+    },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/decision"
+      }
+    },
+    "work": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/work"
+      }
+    }
+  },
+  "$defs": {
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "revision",
+        "result",
+        "passed"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/name"
+        },
+        "revision": {
+          "$ref": "#/$defs/revision"
+        },
+        "result": {
+          "$ref": "#/$defs/digest"
+        },
+        "passed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "revision": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,19}$"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+    },
+    "label": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "work": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "task_id",
+        "status",
+        "missing_hosts"
+      ],
+      "properties": {
+        "task_id": {
+          "$ref": "#/$defs/name"
+        },
+        "status": {
+          "enum": [
+            "compute_queued",
+            "placement_wait",
+            "artifact_wait",
+            "computing",
+            "publishing",
+            "reconciliation_required",
+            "gate_queued",
+            "building",
+            "finish_queued",
+            "finishing"
+          ]
+        },
+        "missing_hosts": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/label"
+          }
+        }
+      }
+    }
+  }
+}

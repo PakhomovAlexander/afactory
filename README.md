@@ -273,7 +273,7 @@ Working on af itself? Read [`AGENTS.md`](AGENTS.md).
 tools a Gate calls, but not `gh` or its login for a Remote Check; it does not run the Gate.
 
 - macOS on Apple silicon, or Linux on x86_64 or arm64; on an Intel Mac, build from source.
-- Git 2.30 or later, `curl` and `minisign` for the installer, which refuses without `minisign`
+- Git 2.30 or later, `curl`, Perl and `minisign` for the installer, which refuses without `minisign`
   unless `AF_INSTALL_ALLOW_UNSIGNED=1`. `gh`, logged in, for a Remote Check, and for `af self`
   downloads from a release repository that is not public.
 - The `claude` and/or `codex` CLI for model Workers; command Workers need neither.

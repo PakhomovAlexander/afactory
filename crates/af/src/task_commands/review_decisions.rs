@@ -18,7 +18,8 @@ pub(crate) struct Options {
 pub(crate) fn context(task_id: &str, repo: &Path, state: Option<&Path>) -> Result<i32, String> {
     let (_, state) = state_path(repo, state)?;
     require_store(&state)?;
-    let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
     let task = store
@@ -105,7 +106,8 @@ pub(crate) fn run(options: Options) -> Result<i32, String> {
     let batch: ReviewDecisionsV1 = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     batch.validate()?;
     let inputs = {
-        let cas = Cas::open_existing(state.join("cas")).map_err(|e| e.to_string())?;
+        let cas = crate::providers::open_existing_task_cas(state.join("cas"))
+            .map_err(|e| e.to_string())?;
         let store =
             EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
         if store
@@ -248,6 +250,7 @@ pub(crate) fn run(options: Options) -> Result<i32, String> {
     }
     start_kind_bytes(
         StartOptions {
+            cluster_context: None,
             review_inputs: Some(inputs),
             review_selectors: None,
             input_json: vec![],

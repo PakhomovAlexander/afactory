@@ -27,7 +27,7 @@ to the accepted assessment and dispatch to the configured synthetic local sink.
 ## Review, record, drive
 
 Definitions use TOML for authoring and JSON for their versioned wire documents, with schema
-`af/scenario@11`. A bundle (`af/scenario-bundle@11`) names its
+`af/scenario@12`. A bundle (`af/scenario-bundle@12`) names its
 `root` and maps names to definitions. See the inert examples in `fixtures/scenarios/` and the
 schemas from `af schema show`. Definitions have explicit `inputs`, `outputs`, ordered `steps`,
 `result` bindings, boolean `completion` conditions, `authority`, and `limits`.
@@ -92,11 +92,56 @@ steps. The sweep enforces the byte budget; age-based collection also runs when `
 Each admitted Run receives an opaque execution identity, so equal labels in separate Stores
 cannot share action idempotency keys or human decisions. The private SQLite journal
 checks its version, release, checksum, transitive pins, signatures, accounting and progress when
-read. Missing or corrupt state fails closed. `show` retains the full pinned definitions,
-receipts, child frames, intents, waiting reason and final evidence. `list` enumerates records.
+read. Missing or corrupt state fails closed. Each `show` or `list` invocation uses the snapshot
+validated when it opens the Store. `show` retains the full pinned definitions, receipts, child
+frames, intents, waiting reason and final evidence. `list` enumerates records.
 Successful command execution returns 0; Run status is data, including `waiting` and `failed`.
 After startup, refusals return 1 with the common JSON error document when `--json` is given.
 A Storage Budget setup failure returns 1 with a diagnostic on stderr before the command starts.
+
+## Run a Scenario in a cluster
+
+Select an attached [direct Task profile](cluster-artifacts.md#execute-a-direct-task) explicitly
+with `--context`. Plan the child Tasks in that context, name their exact Task, revision and
+plan in the Scenario bundle, and review the pin with `af scenario validate` as usual. Each
+cluster Task step has one intent and a unique Task ID. Nested Scenarios can each be invoked
+once per bundle. This manual path supports pinned Task and nested Scenario steps. Use the
+standalone runtime for fresh templates, adapters, Ants and roadmap admission.
+
+```sh
+af scenario start example --file bundle.json --inputs inputs.json \
+  --authority ../scenario-policy.json --confirm-pin "$pin" --context lab --execute --json
+af scenario show example --context lab --json
+af cluster inbox --context lab --json
+af cluster decision answer "$child_id" --context lab \
+  --expected-revision "$decision_revision" --choice accept
+af scenario resume example --context lab --json
+af scenario cancel example --context lab --reason 'operator stopped this work' --json
+```
+
+Workers use the existing direct Task commands to run the compute, Gate and post-Decision
+stages. Resume observes the outcome and may prepare another pinned child. It returns while
+a child is still queued, running, waiting for artifacts, or awaiting its Decision. Show only
+reads the recorded Run. Cluster Runs use live time and the selected namespace and refuse
+`--now` and `--state`. Commands without `--context` use the standalone Store and can run
+offline. Cluster Run metadata is bounded to 192 KiB, with space reserved for cancellation.
+
+When a start reply is lost, repeat the same Run label, pin and inputs. The quorum retains the
+original Run and dispatch intent. It commits the direct Task confirmation with its immutable
+parent binding and first dispatch in one transaction. Each controller resume claims an epoch with
+a compare-and-swap. A later controller supersedes the earlier one while retaining the original
+child intent, admission epoch, Task and reserved allowance. Recovery after child confirmation
+needs the selected profile and its metadata and artifact read grants. Before confirmation, a
+replacement controller also needs the pinned Task Store and the exact attach profile authorized
+to replicate its input. Settled child bindings and native receipts remain in the Run inspected
+through `--json`.
+
+Cancellation commits the parent stop and its fence receipt at quorum. Worker and Decision
+transitions compare the live parent and child binding. Dispatches authorized before the fence
+may be in flight. Their later acceptance or publication cannot cross the fence. Previously
+committed evidence and unresolved budget exposure remain recorded. The fence receipt confirms
+quorum admission of the stop. In-flight calls may still finish, so their occupied capacity
+and unresolved usage stay reserved.
 
 ## Steps and recovery
 
@@ -725,7 +770,7 @@ it is never automatically re-claimed under another date or revision. A future re
 unclaimed planning, but cannot replace captured goals or accumulated accounting. Roadmap history,
 claims and native receipts share the private Store and its bounded journal and Storage Budget.
 
-Performance roadmap implementation and verification model plans must use Sol (`gpt-6.1-sol`) medium
+Performance roadmap implementation and verification model plans must use Sol (`gpt-6.2-sol`) medium
 for implementation, Terra
 (`gpt-6.1-terra`) high for bugs, Terra (`gpt-6.1-terra`) high for correctness, and Terra
 (`gpt-6.1-terra`) medium for evaluation, all on `codex-personal`. Verification is read-only and has
@@ -740,7 +785,7 @@ Task/source receipts. It reads no owner-supplied JSON artifact file and launches
 
 Fresh Task planning requires the exact durable native template-pin record in the selected Task
 Store before creating a Task. An authorized template digest alone cannot substitute authority from
-another committed source. The combined current contracts are Scenario/Bundle 11, Policy 8,
+another committed source. The combined current contracts are Scenario/Bundle 12, Policy 8,
 Pin/Run/List 12, Ant 12, Ant Pin/Tick 13, State/List 14, inspection 9 and Store 18 with driver 2.
 Earlier shapes are refused. The
 [composition decision](adr/2026-11-17-compose-scoped-implementation-and-native-nightly-contracts.md)

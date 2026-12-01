@@ -110,13 +110,17 @@ fn target<'a>(run: &'a Run, receipt: &TaskReceipt) -> Result<&'a TaskTarget> {
 }
 /// Called inside the same journal transaction as native Task completion. The Host validates
 /// the current accepted native output and its captured snapshot before returning any payload.
-pub fn capture(host: &dyn crate::Host, run: &Run, receipt: &TaskReceipt) -> Result<Vec<String>> {
+pub(crate) fn capture(
+    run: &Run,
+    receipt: &TaskReceipt,
+    read: &mut impl FnMut(&TaskTarget, &TaskReceipt, &str) -> Result<af_contracts::ArtifactEnvelope>,
+) -> Result<Vec<String>> {
     let mut records = Vec::new();
     for (port, output) in &receipt.result.outputs {
         if output.artifact_type != af_contracts::ci_health::DIAGNOSIS_TYPE {
             continue;
         }
-        let artifact = host.task_output(target(run, receipt)?, receipt, port)?;
+        let artifact = read(target(run, receipt)?, receipt, port)?;
         let record = Record {
             schema: SCHEMA.into(),
             task_id: receipt.task_id.clone(),

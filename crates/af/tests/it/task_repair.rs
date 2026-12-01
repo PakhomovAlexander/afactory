@@ -34,7 +34,7 @@ fn bounded_repair_preserves_one_round_and_delivers_verified_s2() {
         result["review_rounds"][0]["conclusion"],
         "changes_requested"
     );
-    let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let verification = result["result"]["outputs"]["verification"]["artifact_ids"][0]
         .as_str()
         .unwrap();
@@ -305,7 +305,7 @@ fn clean_review_selects_s1_without_spending_the_repair_allowance() {
     assert_eq!(result["result"]["acceptance"], "satisfied");
     assert_eq!(result["review_rounds"][0]["conclusion"], "pass");
     assert!(result.get("repair_assessments").is_none());
-    let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let id = result["result"]["outputs"]["verification"]["artifact_ids"][0]
         .as_str()
         .unwrap();
@@ -362,7 +362,7 @@ fn interrupted_fix_verification_resumes_same_continuation_and_charges_the_lost_a
         .stderr(std::fs::File::create(&said).unwrap())
         .spawn()
         .unwrap();
-    let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let store = af_store::EventStore::open(state.join("events.sqlite")).unwrap();
     let revision = cas.get_json(plan["revision_id"].as_str().unwrap()).unwrap();
     let deadline = revision["payload"]["limits"]["deadline_unix_ms"]

@@ -4,7 +4,7 @@
 # date under AF_INSTALL_CHANNEL=nightly (or --nightly; Linux only), or AF_INSTALL_VERSION — into
 # the self-managed layout:
 #   $XDG_DATA_HOME/af/versions/<v>/{af,receipt.toml}   and   $XDG_BIN_HOME/af -> that binary
-# Needs curl, tar and minisign; never stores a token. Re-running is idempotent and verifies the
+# Needs curl (or gh), tar, Perl and minisign; never stores a token. Re-running is idempotent and verifies the
 # installed binary again against the release; `af self` takes over from here: the installed
 # binary records the activation, so `af self rollback` works from the first update on. It ends
 # with the next steps of a first run, and the PATH line for $SHELL when the bin directory is not
@@ -284,6 +284,22 @@ if [ -n "$nightly_date" ]; then
   fi
 fi
 
+if [ -z "$nightly_date" ]; then
+  reported=$(AF_SELF_OFFLINE=1 "$tmp/unpack/af" --version)
+  [ "$reported" = "af $version" ] || { echo "af: release binary reported '$reported', expected 'af $version'" >&2; exit 1; }
+fi
+
+# The verified release can predate the producer protocol. Use system Perl for BSD flock
+# on both Linux and macOS, including when this is the first af on the machine.
+command -v perl >/dev/null 2>&1 || {
+  echo "af: Perl is required to coordinate release installation with the storage budget" >&2
+  exit 1
+}
+cat > "$tmp/publish" <<'PUBLISH'
+set -eu
+DATA=$1 tmp=$2 version=$3 host=$4 REPO=$5 asset=$6 actual=$7 verified_by=$8
+nightly_date=$9 commit=${10} tag=${11}
+
 if [ -x "$DATA/$version/af" ] && cmp -s "$tmp/unpack/af" "$DATA/$version/af" \
    && grep -q "^version = \"$version\"" "$DATA/$version/receipt.toml" 2>/dev/null \
    && grep -q "^target = \"$host\"" "$DATA/$version/receipt.toml" 2>/dev/null; then
@@ -291,12 +307,10 @@ if [ -x "$DATA/$version/af" ] && cmp -s "$tmp/unpack/af" "$DATA/$version/af" \
 else
   # Absent, a bare binary without a receipt, or bytes that are not the release's: never adopt
   # it — install fresh and replace it.
-  if [ -z "$nightly_date" ]; then
-    reported=$(AF_SELF_OFFLINE=1 "$tmp/unpack/af" --version)
-    [ "$reported" = "af $version" ] || { echo "af: release binary reported '$reported', expected 'af $version'" >&2; exit 1; }
-  fi
   staging="$DATA/.$version.$$"
-  rm -rf "$staging" && mkdir -p "$staging"
+  mkdir "$staging"
+  trap 'rm -rf "$staging"' EXIT
+  trap 'exit 1' HUP INT TERM
   cp "$tmp/unpack/af" "$staging/af"
   cat > "$staging/receipt.toml" <<RECEIPT
 version = "$version"
@@ -314,6 +328,108 @@ RECEIPT
   rm -rf "${DATA:?}/${version:?}" && mv "$staging" "$DATA/$version"
   echo "af $version installed at $DATA/$version/af ($verified_by verified)"
 fi
+
+PUBLISH
+
+perl - "$DATA" "$tmp" "$version" "$host" "$REPO" "$asset" "$actual" "$verified_by" "$nightly_date" "${commit:-}" "$tag" <<'PERL'
+use strict;
+use warnings;
+use Cwd qw(realpath);
+use Digest::SHA qw(sha256_hex);
+use Fcntl qw(:flock :mode O_CREAT O_DIRECTORY O_NOFOLLOW O_RDONLY O_RDWR F_SETFD);
+use File::Path qw(make_path);
+use IO::Handle;
+
+# These names and the path digest are shared with fleet/cache.rs and storage.rs.
+my $account = (getpwuid($>))[7];
+die "af: no OS account home for storage admission\n"
+    unless defined($account) && $account =~ m{^/} && $account ne "/";
+$account = realpath($account) // die "af: resolving OS account home: $!\n";
+sysopen(my $home, $account, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+    or die "af: opening OS account home: $!\n";
+my @account_stat = stat($home);
+die "af: storage account home is not owned by this user\n"
+    unless @account_stat && S_ISDIR($account_stat[2]) && $account_stat[4] == $>;
+
+sub registry {
+    my ($name) = @_;
+    mkdir($name, 0700) or $!{EEXIST} or die "af: creating $account/$name: $!\n";
+    my @parent = stat($home);
+    my @entry = lstat($name);
+    die "af: inspecting $account/$name: $!\n" unless @entry;
+    my $not_private = "af: storage registry is not private: $account/$name\n";
+    die $not_private unless S_ISDIR($entry[2]) && $entry[4] == $> && ($entry[2] & 0077) == 0;
+    my $repair = ($entry[2] & 0700) != 0700;
+    my $changed = "af: storage registry changed while opening: $account/$name\n";
+    my $repair_dir;
+    if ($repair) {
+        die $not_private unless @parent && $parent[4] == $> && ($parent[2] & 0022) == 0;
+        # Repair in place to preserve the inode used for flock. A concurrent process
+        # with the same UID can replace the name even in this private parent.
+        if ($^O eq "darwin") {
+            # Darwin fchmodat with AT_SYMLINK_NOFOLLOW, as in the native registry.
+            my ($fchmodat, $nofollow) = (467, 0x0020);
+            syscall($fchmodat, fileno($home), $name, 0700, $nofollow) == 0
+                or die "af: repairing $account/$name: $!\n";
+        } else {
+            # The working directory is pinned by $home. Linux O_PATH is usable even
+            # for a mode-000 directory. Keep the descriptor live through the final open.
+            my $o_path = 010000000;
+            sysopen($repair_dir, $name, $o_path | O_DIRECTORY | O_NOFOLLOW)
+                or die "af: repairing $account/$name: $!\n";
+            my @pinned = stat($repair_dir);
+            die $not_private unless @pinned && S_ISDIR($pinned[2]) &&
+                $pinned[4] == $> && ($pinned[2] & 0077) == 0;
+            die $changed unless $pinned[0] == $entry[0] && $pinned[1] == $entry[1];
+            chmod(0700, "/proc/self/fd/" . fileno($repair_dir))
+                or die "af: repairing $account/$name: $!\n";
+        }
+    }
+    sysopen(my $dir, $name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        or die "af: opening $account/$name: $!\n";
+    my @stat = stat($dir);
+    die $not_private unless @stat && $stat[4] == $> && ($stat[2] & 0077) == 0;
+    die $changed unless $stat[0] == $entry[0] && $stat[1] == $entry[1];
+    die $not_private if $repair && ($stat[2] & 07777) != 0700;
+    return $dir;
+}
+
+sysopen(my $cwd, ".", O_RDONLY | O_DIRECTORY) or die "af: opening working directory: $!\n";
+chdir($home) or die "af: approaching storage registries: $!\n";
+my $mask = umask(0077);
+my $producer = registry(".af-fleet-cache-roots.v1");
+flock($producer, LOCK_SH) or die "af: locking storage producers: $!\n";
+my $versions = registry(".af-storage-version-roots.v1");
+chdir($cwd) or die "af: returning to working directory: $!\n";
+my ($data, $tmp) = @ARGV;
+die "af: the versions root must be absolute\n" unless $data =~ m{^/};
+umask($mask);
+make_path($data);
+$ARGV[0] = realpath($data) // die "af: resolving versions root: $!\n";
+die "af: invalid versions root\n" if $ARGV[0] eq "/";
+my $registration = "sha256-" . sha256_hex($ARGV[0]);
+chdir($versions) or die "af: approaching versions registry: $!\n";
+umask(0077);
+symlink($ARGV[0], $registration) or
+    ($!{EEXIST} && (readlink($registration) // "") eq $ARGV[0]) or
+    die "af: registering versions root: $!\n";
+umask($mask);
+$versions->sync or die "af: syncing version registry: $!\n";
+$home->sync or die "af: syncing storage account home: $!\n";
+
+chdir($cwd) or die "af: returning to working directory: $!\n";
+
+# Match the native install lock order when publishing to the same versions root.
+sysopen(my $install, "$ARGV[0]/.lock", O_RDWR | O_CREAT | O_NOFOLLOW, 0600)
+    or die "af: opening versions lock: $!\n";
+flock($install, LOCK_EX) or die "af: locking installed versions: $!\n";
+
+# The shell and its copy process inherit both locks even if the installer is interrupted.
+for my $lock ($producer, $install) {
+    fcntl($lock, F_SETFD, 0) or die "af: inheriting installation lock: $!\n";
+}
+exec("sh", "$tmp/publish", @ARGV) or die "af: publishing release: $!\n";
+PERL
 
 # The binary activates itself: it links the default and records the activation in its own
 # state, so what the installer did is exactly what `af self update` would have done. Its line

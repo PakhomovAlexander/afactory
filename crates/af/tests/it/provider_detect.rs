@@ -6,6 +6,8 @@
 //! as the real one creates its home on first contact, so a test can tell which directories were
 //! handed to it. No test reads a credential, starts a login or spends a token.
 
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
+use af_contracts::schema_versions::{PROVIDER_DETECT_FILE, PROVIDER_STATUS_FILE};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -172,15 +174,12 @@ fn code(output: &Output) -> i32 {
     output.status.code().unwrap()
 }
 
-/// stdout as the one `af/provider-detect@4` document, valid against the published schema.
+/// stdout as the one `af/provider-detect@6` document, valid against the published schema.
 fn detected(output: &Output) -> Value {
     let stdout = out(output);
     let document: Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|error| panic!("stdout is not one document: {error}\n{stdout}"));
-    crate::schemas::valid(
-        &crate::schemas::validator("provider-detect-v4.json"),
-        &document,
-    );
+    crate::schemas::valid(&crate::schemas::validator(PROVIDER_DETECT_FILE), &document);
     assert_eq!(document["exit_code"], code(output), "{document}");
     document
 }
@@ -251,6 +250,16 @@ fn detect_with_nothing_found_prints_the_install_guidance() {
                 "command": "npm install -g @openai/codex",
                 "docs": "https://developers.openai.com/codex/cli",
             },
+            {
+                "kind": "antigravity",
+                "command": "curl -fsSL https://antigravity.google/install.sh | sh",
+                "docs": "https://antigravity.google/docs/getting-started",
+            },
+            {
+                "kind": "kimi",
+                "command": "npm install -g @moonshot-ai/kimi-code",
+                "docs": "https://moonshotai.github.io/kimi-code/",
+            },
         ]),
         "{document}"
     );
@@ -263,6 +272,38 @@ fn detect_with_nothing_found_prints_the_install_guidance() {
         "{document}"
     );
     // Detection writes nothing, not even a registry.
+    assert!(machine.registry().is_empty());
+}
+
+#[test]
+fn detect_leaves_pi_profiles_and_sdk_hosts_to_explicit_setup() {
+    let machine = Machine::new();
+    let profile = machine.dir(".pi/agent", &["auth.json"]);
+    for program in ["node", "pi"] {
+        machine.install_in(
+            &machine.bin,
+            program,
+            "#!/bin/sh\n: > \"$HOME/probe-ran\"\nexit 99\n",
+        );
+    }
+    let output = machine
+        .command(&["provider", "detect", "--apply", "--json"])
+        .env("PI_CODING_AGENT_DIR", &profile)
+        .output()
+        .unwrap();
+    assert_eq!(code(&output), 0, "{}", err(&output));
+    let document = detected(&output);
+    assert_eq!(document["candidates"], serde_json::json!([]));
+    assert_eq!(document["binaries"], serde_json::json!([]));
+
+    let explicit = machine
+        .command(&["provider", "detect", "--kind", "pi", "--dir"])
+        .arg(&profile)
+        .output()
+        .unwrap();
+    assert_eq!(code(&explicit), 1, "{}", err(&explicit));
+    assert!(err(&explicit).contains("it has no ambient discovery"));
+    assert!(!machine.home.join("probe-ran").exists());
     assert!(machine.registry().is_empty());
 }
 
@@ -768,6 +809,10 @@ codex  ~/.codex-acme              sibling  ChatGPT                -             
 binaries: claude 2.1.299, codex 0.163.0
   claude ~/bin/claude
   codex ~/bin/codex
+  antigravity not found: curl -fsSL https://antigravity.google/install.sh | sh
+    or: see https://antigravity.google/docs/getting-started
+  kimi not found: npm install -g @moonshot-ai/kimi-code
+    or: see https://moonshotai.github.io/kimi-code/
 
 next, one line per directory:
   af provider add claude-personal --kind claude --auth-dir ~/.config/claude-personal
@@ -862,6 +907,7 @@ fn in_terminal(machine: &Machine, personal: &Path, args: &[&str]) -> (u32, Strin
     }
     // Every directory af writes under is the fixture's or this process's own, never a default
     // the sandbox forbids: its home and XDG directories, and the parent's TMPDIR.
+    command.env("AF_TEST_WAKE_ACCOUNT_HOME", &machine.home);
     command.env("XDG_CONFIG_HOME", machine.home.join(".config"));
     command.env("XDG_STATE_HOME", machine.home.join(".local/state"));
     command.env("XDG_CACHE_HOME", machine.home.join(".cache"));
@@ -961,6 +1007,45 @@ fn apply_registers_what_is_logged_in_and_a_second_apply_changes_nothing() {
     assert_eq!(machine.registry(), registry);
 }
 
+/// A full scan must leave descriptors available both to spawn probes and to publish entries.
+#[test]
+fn apply_registers_a_full_registry_under_a_low_descriptor_limit() {
+    let machine = Machine::new();
+    machine.install("claude", CLAUDE);
+    let dirs: Vec<_> = (0..32)
+        .map(|index| {
+            machine.dir(
+                &format!(".config/claude-team-{index:02}"),
+                &[".claude.json", "logged-in"],
+            )
+        })
+        .collect();
+    let af = machine.command(&[
+        "provider", "detect", "--kind", "claude", "--apply", "--json",
+    ]);
+    // Lower the limit only for the shell that execs af, with the usual private fixture environment.
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", r#"ulimit -n 32 && exec "$@""#, "limit-af"])
+        .arg(af.get_program())
+        .args(af.get_args())
+        .current_dir(&machine.root);
+    for (name, value) in af.get_envs() {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    let output = command.output().unwrap();
+    assert_eq!(code(&output), 0, "{} {}", out(&output), err(&output));
+    let document = detected(&output);
+    for dir in &dirs {
+        let row = candidate(&document, dir);
+        assert_eq!(row["applied"]["result"], "registered", "{row}");
+    }
+    assert_eq!(machine.registered().len(), dirs.len());
+}
+
 /// Item 8: a registry conflict stops `--apply` at that row with exit 5; the rows before it stay
 /// published and the rows after it are not applied.
 #[test]
@@ -969,6 +1054,13 @@ fn a_registry_conflict_stops_apply_with_the_rows_before_it_published() {
     machine.install("claude", CLAUDE);
     machine.install("codex", CODEX);
     machine.dir(".config/claude-work", &[".claude.json", "logged-in"]);
+    // Put the conflict in a later probe batch and leave an authenticated row after it.
+    for name in ["alpha", "beta", "gamma"] {
+        machine.dir(
+            &format!(".config/claude-{name}"),
+            &[".claude.json", "logged-in"],
+        );
+    }
     let acme = machine.dir(".codex-acme", &["auth.json", "logged-in"]);
     let taken = machine.dir("teams/claude-a", &[".claude.json", "logged-in"]);
     let other = machine.dir("teams/claude-b", &[".claude.json", "logged-in"]);
@@ -1014,7 +1106,16 @@ fn a_registry_conflict_stops_apply_with_the_rows_before_it_published() {
         serde_json::json!({"action": "retry_apply", "id": "claude-taken-2", "command": retry})
     );
     assert_eq!(candidate(&document, &acme)["applied"], Value::Null);
-    assert_eq!(machine.registered(), ["claude-taken", "claude-work"]);
+    assert_eq!(
+        machine.registered(),
+        [
+            "claude-taken",
+            "claude-alpha",
+            "claude-beta",
+            "claude-gamma",
+            "claude-work"
+        ]
+    );
     assert!(
         err(&output).contains("registry conflict"),
         "{}",
@@ -1056,7 +1157,16 @@ fn a_registry_conflict_stops_apply_with_the_rows_before_it_published() {
         out(&human)
     );
     assert!(!out(&human).contains("next: af provider status"));
-    assert_eq!(machine.registered(), ["claude-taken", "claude-work"]);
+    assert_eq!(
+        machine.registered(),
+        [
+            "claude-taken",
+            "claude-alpha",
+            "claude-beta",
+            "claude-gamma",
+            "claude-work"
+        ]
+    );
 
     // The retry runs as printed.
     let retried = machine.af(&[
@@ -1136,7 +1246,7 @@ fn exit_codes_follow_the_documented_table() {
         "{message}"
     );
     assert!(
-        message.contains("pass --kind claude or --kind codex"),
+        message.contains("pass --kind claude, --kind codex, --kind antigravity, or --kind kimi"),
         "{message}"
     );
 
@@ -1190,7 +1300,9 @@ fn add_refuses_a_context_that_is_not_logged_in_unless_unverified() {
 
     let mut unverified = args.to_vec();
     unverified.push("--unverified");
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o400)).unwrap();
     let added = machine.af(&unverified);
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(code(&added), 0, "{}", err(&added));
     assert!(
         err(&added).contains("warning: not verified here"),
@@ -1341,10 +1453,7 @@ fn status_and_detect_leave_a_fresh_home_without_a_codex_directory() {
     let json = machine.af(&["provider", "status", "--json"]);
     assert_eq!(code(&json), 0, "{}", err(&json));
     let document: Value = serde_json::from_str(out(&json).trim()).unwrap();
-    crate::schemas::valid(
-        &crate::schemas::validator("provider-status-v6.json"),
-        &document,
-    );
+    crate::schemas::valid(&crate::schemas::validator(PROVIDER_STATUS_FILE), &document);
     assert_eq!(document["providers"][0]["auth"], "not_probed");
 
     let detect = machine.af(&["provider", "detect"]);
@@ -1414,6 +1523,83 @@ fn an_unlistable_directory_is_probed_by_its_marker_names() {
         stdout.contains("~/.config/claude-work: listing unreadable"),
         "{stdout}"
     );
+
+    let explicit = machine.dir("explicit", &[".claude.json", "logged-in"]);
+    std::fs::set_permissions(&explicit, std::fs::Permissions::from_mode(0o100)).unwrap();
+    let added = machine.af(&[
+        "provider",
+        "add",
+        "claude-explicit",
+        "--kind",
+        "claude",
+        "--auth-dir",
+        explicit.to_str().unwrap(),
+    ]);
+    std::fs::set_permissions(&explicit, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(code(&added), 0, "{}", err(&added));
+
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o100)).unwrap();
+    let applied = machine.af(&["provider", "detect", "--apply", "--json"]);
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(code(&applied), 0, "{} {}", out(&applied), err(&applied));
+    let document = detected(&applied);
+    let row = candidate(&document, &work);
+    assert_eq!(row["listing_unreadable"], true, "{row}");
+    assert_eq!(row["auth"], "authenticated", "{row}");
+    assert_eq!(row["applied"]["result"], "registered", "{row}");
+    assert_eq!(machine.registered(), ["claude-explicit", "claude-work"]);
+}
+
+/// The fake CLI confirms the fixture login, then replaces the selected directory before
+/// returning its answer. Each command must refuse to register the private replacement.
+#[test]
+fn add_and_detect_apply_refuse_an_auth_directory_replaced_during_the_probe() {
+    let cli = CLAUDE.replace(
+        r#"  if [ -f "$CLAUDE_CONFIG_DIR/logged-in" ]; then"#,
+        r#"  if [ -f "$CLAUDE_CONFIG_DIR/logged-in" ]; then
+    mv "$CLAUDE_CONFIG_DIR" "$CLAUDE_CONFIG_DIR.old" || exit 70
+    mv "$HOME/replacement" "$CLAUDE_CONFIG_DIR" || exit 71"#,
+    );
+    for apply in [false, true] {
+        let machine = Machine::new();
+        machine.link("mv");
+        machine.install("claude", &cli);
+        let work = machine.dir(".config/claude-work", &[".claude.json", "logged-in"]);
+        machine.dir("replacement", &[".claude.json"]);
+        let dir = work.to_str().unwrap();
+        let command = if apply {
+            vec![
+                "provider", "detect", "--kind", "claude", "--dir", dir, "--apply",
+            ]
+        } else {
+            vec![
+                "provider",
+                "add",
+                "claude-work",
+                "--kind",
+                "claude",
+                "--auth-dir",
+                dir,
+            ]
+        };
+        let output = machine.af(&command);
+        assert!(work.with_extension("old").join("logged-in").is_file());
+        assert!(work.join(".claude.json").is_file());
+        assert!(!work.join("logged-in").exists());
+        assert_eq!(
+            code(&output),
+            1,
+            "{command:?}: {} {}",
+            out(&output),
+            err(&output)
+        );
+        assert!(
+            err(&output).contains("changed before registry publication"),
+            "{}",
+            err(&output)
+        );
+        assert!(machine.registry().is_empty());
+    }
 }
 
 /// C3 item 10: a login whose CLI is only off `PATH` is not registered by `--apply`, since
@@ -1442,6 +1628,58 @@ fn apply_leaves_a_login_whose_cli_is_off_path_unregistered_with_the_path_fix() {
     assert!(stdout.contains("its claude CLI is off PATH"), "{stdout}");
     assert!(stdout.contains(&format!("\nnext: {fix}\n")), "{stdout}");
     assert!(!stdout.contains("next: af provider status"), "{stdout}");
+    assert!(machine.registered().is_empty());
+}
+
+#[test]
+fn apply_does_not_restore_a_removed_registration_when_the_cli_is_off_path() {
+    let machine = Machine::new();
+    let cli = machine.install("claude", CLAUDE);
+    let work = machine.dir(".config/claude-work", &[".claude.json", "logged-in"]);
+    let id = "claude-team";
+    let added = machine.af(&[
+        "provider",
+        "add",
+        id,
+        "--kind",
+        "claude",
+        "--auth-dir",
+        work.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&added), 0, "{}", err(&added));
+
+    std::fs::remove_file(cli).unwrap();
+    let local = machine.home.join(".local/bin");
+    machine.install_in(&local, "claude", &with_help("claude", CLAUDE));
+    let args = ["provider", "detect", "--apply", "--json"];
+    let output = machine.af(&args);
+    assert_eq!(code(&output), 0, "{}", err(&output));
+    let document = detected(&output);
+    let row = candidate(&document, &work);
+    assert_eq!(row["applied"]["result"], "already_registered", "{row}");
+    assert_eq!(machine.registered(), [id]);
+
+    // Remove the entry during the authentication probe, after detect read the registry.
+    let remove = CLAUDE.replace(
+        r#"  if [ -f "$CLAUDE_CONFIG_DIR/logged-in" ]; then"#,
+        &format!(r#"  if [ -f "$CLAUDE_CONFIG_DIR/logged-in" ]; then
+    printf '%s\n' 'version = {PROVIDER_REGISTRY_VERSION}' 'providers = []' > "$HOME/.config/af/providers.toml" || exit 70"#),
+    );
+    machine.install_in(&local, "claude", &with_help("claude", &remove));
+    let output = machine.af(&args);
+    assert_eq!(code(&output), 4, "{} {}", out(&output), err(&output));
+    let document = detected(&output);
+    let row = candidate(&document, &work);
+    assert_eq!(row["auth"], "authenticated", "{row}");
+    assert_eq!(row["registration"], "unregistered", "{row}");
+    assert_eq!(row["registered_as"], Value::Null, "{row}");
+    assert_eq!(row["applied"]["id"], id, "{row}");
+    assert_eq!(row["applied"]["result"], "skipped_cli_off_path", "{row}");
+    assert_eq!(row["suggested"]["action"], "fix_path", "{row}");
+    assert_eq!(
+        row["suggested"]["command"], r#"export PATH="$HOME/.local/bin:$PATH""#,
+        "{row}"
+    );
     assert!(machine.registered().is_empty());
 }
 
@@ -1553,10 +1791,7 @@ fn status_doctor_and_onboarding_list_the_same_unregistered_directories() {
     let status = machine.af(&["provider", "status", "--json"]);
     assert_eq!(code(&status), 0, "{}", err(&status));
     let document: Value = serde_json::from_str(out(&status).trim()).unwrap();
-    crate::schemas::valid(
-        &crate::schemas::validator("provider-status-v6.json"),
-        &document,
-    );
+    crate::schemas::valid(&crate::schemas::validator(PROVIDER_STATUS_FILE), &document);
     assert_eq!(
         document["found_unregistered"],
         serde_json::json!([work.to_str().unwrap(), acme.to_str().unwrap()])
@@ -1664,11 +1899,7 @@ fn detect_recognizes_the_default_claude_context_that_status_accepts() {
     let document = detected(&scan);
     let row = candidate(&document, &default);
     assert_eq!(row["source"], "default", "{row}");
-    assert_eq!(
-        row["markers"],
-        serde_json::json!(["~/.claude.json"]),
-        "{row}"
-    );
+    assert_eq!(row["markers"], serde_json::json!([".claude.json"]), "{row}");
     assert_eq!(row["auth"], "authenticated", "{row}");
     assert_eq!(row["suggested"]["action"], "register", "{row}");
     assert_eq!(row["suggested"]["id"], "claude-main", "{row}");
@@ -1690,10 +1921,7 @@ fn detect_recognizes_the_default_claude_context_that_status_accepts() {
     let status = machine.af(&["provider", "status", "--json"]);
     assert_eq!(code(&status), 0, "{}", err(&status));
     let status: Value = serde_json::from_str(out(&status).trim()).unwrap();
-    crate::schemas::valid(
-        &crate::schemas::validator("provider-status-v6.json"),
-        &status,
-    );
+    crate::schemas::valid(&crate::schemas::validator(PROVIDER_STATUS_FILE), &status);
     let main = status["providers"]
         .as_array()
         .unwrap()
@@ -1715,11 +1943,23 @@ fn detect_names_the_missing_kind_and_the_rerun_as_typed_fields() {
     let document = detected(&output);
     assert_eq!(
         document["install"],
-        serde_json::json!([{
-            "kind": "codex",
-            "command": "npm install -g @openai/codex",
-            "docs": "https://developers.openai.com/codex/cli",
-        }]),
+        serde_json::json!([
+            {
+                "kind": "codex",
+                "command": "npm install -g @openai/codex",
+                "docs": "https://developers.openai.com/codex/cli",
+            },
+            {
+                "kind": "antigravity",
+                "command": "curl -fsSL https://antigravity.google/install.sh | sh",
+                "docs": "https://antigravity.google/docs/getting-started",
+            },
+            {
+                "kind": "kimi",
+                "command": "npm install -g @moonshot-ai/kimi-code",
+                "docs": "https://moonshotai.github.io/kimi-code/",
+            },
+        ]),
         "{document}"
     );
     assert_eq!(document["next_action"], Value::Null, "{document}");

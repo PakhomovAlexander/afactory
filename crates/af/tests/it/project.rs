@@ -5457,3 +5457,599 @@ fn backlog_daily_batch_replays_frozen_intake_and_accounts_for_every_report() {
         json!([])
     );
 }
+
+#[test]
+fn report_collection_cold_recovery_keeps_origin_provenance() {
+    use serde_json::json;
+    use std::process::Stdio;
+
+    let first = Machine::new();
+    let second = Machine::new();
+    let central = Machine::new();
+    let excluded = Machine::new();
+    let first_repo = repository(&first.root());
+    let second_repo = second.root().join("clone");
+    let central_repo = central.root().join("clone");
+    let excluded_repo = repository(&excluded.root());
+    git(&excluded_repo, &["checkout", "--orphan", "other-customer"]);
+    git(
+        &excluded_repo,
+        &["commit", "--allow-empty", "-qm", "other customer"],
+    );
+    for clone in [&second_repo, &central_repo] {
+        git(
+            &first_repo,
+            &[
+                "clone",
+                "-q",
+                first_repo.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+    }
+
+    let capture = |machine: &Machine, repo: &Path, id: &str| {
+        let evidence = machine.root().join("evidence.txt");
+        std::fs::write(
+            &evidence,
+            format!("private evidence in {}\n", machine.root().display()),
+        )
+        .unwrap();
+        let output = crate::common::af()
+            .current_dir(repo)
+            .env("XDG_STATE_HOME", machine.state_home())
+            .env_remove("AF_SELF_OFFLINE")
+            .args([
+                "report",
+                "record",
+                "--report-id",
+                id,
+                "--title",
+                "Local title",
+                "--observed",
+                "Same independently observed fault",
+                "--repro",
+                "Private repro",
+                "--evidence-file",
+                evidence.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", text(&output));
+        let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+        schemas::valid(&schemas::validator("backlog-v2.json"), &receipt);
+        assert!(receipt["data"]["authority_receipt"].is_null());
+        assert!(!central.projects().exists() || id != "same-id");
+    };
+    capture(&first, &first_repo, "same-id");
+    capture(&second, &second_repo, "other-id");
+    capture(&excluded, &excluded_repo, "same-id");
+
+    let setup = |machine: &Machine, repo: &Path| {
+        let info = machine.json(repo, &["project", "show", "--json"]);
+        (
+            PathBuf::from(info["store"].as_str().unwrap()),
+            info["project_id"].as_str().unwrap().to_owned(),
+        )
+    };
+    let (first_store, project) = setup(&first, &first_repo);
+    let (second_store, _) = setup(&second, &second_repo);
+    let (central_store, _) = setup(&central, &central_repo);
+    let (excluded_store, excluded_project) = setup(&excluded, &excluded_repo);
+    assert_ne!(project, excluded_project);
+
+    let make_key = |owner: &Machine| {
+        let pair = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let path = owner.root().join("signing.key");
+        use std::io::Write as _;
+        af_store::local_fs::private_file_options()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .write_all(pair.sk.to_box(None).unwrap().into_string().as_bytes())
+            .unwrap();
+        (path, pair)
+    };
+    let (authority_key, authority) = make_key(&central);
+    let (first_key, producer_a) = make_key(&first);
+    let (second_key, producer_b) = make_key(&second);
+    let (excluded_key, outsider) = make_key(&excluded);
+    write_backlog_policy(
+        &first_store,
+        &project,
+        &authority.pk,
+        Some(&producer_a.pk),
+        &[],
+    );
+    write_backlog_policy(
+        &second_store,
+        &project,
+        &authority.pk,
+        Some(&producer_b.pk),
+        &[],
+    );
+    write_backlog_policy(
+        &excluded_store,
+        &excluded_project,
+        &authority.pk,
+        Some(&outsider.pk),
+        &[],
+    );
+
+    write_backlog_policy(
+        &central_store,
+        &project,
+        &authority.pk,
+        None,
+        &[&producer_a.pk, &producer_b.pk],
+    );
+    let scenario = central.json(&central_repo, &["report", "collection-scenario"]);
+    schemas::valid(
+        &schemas::validator("scenario-bundle-v12.json"),
+        &scenario["bundle"],
+    );
+    let grant = json!({
+        "schema": "af/report-collection-grant@1",
+        "project_id": project,
+        "destination": central_store,
+        "authority_key": authority.pk.to_base64(),
+        "scenario_id": scenario["scenario_id"],
+        "report_type": "af/BacklogReport@1",
+        "fields": ["observed", "evidence_ids"],
+        "retention_ms": 3600000,
+        "analysis_budget": 2,
+        "origins": [
+            {"producer_key": producer_a.pk.to_base64(),
+                "mount": {"state_home": first.state_home(), "signing_key": first_key}},
+            {"producer_key": producer_b.pk.to_base64(),
+                "mount": {"state_home": second.state_home(), "signing_key": second_key}},
+        ],
+    });
+    let write_grant = |grant: &Value| {
+        schemas::valid(
+            &schemas::validator("report-collection-grant-v1.json"),
+            grant,
+        );
+        let bytes = serde_json::to_vec(grant).unwrap();
+        for store in [&central_store, &first_store, &second_store, &excluded_store] {
+            std::fs::write(store.join("report-collection-grant-v1.json"), &bytes).unwrap();
+        }
+        af_store::canonical::blob_content_id(&bytes)
+    };
+    let mut fabricated = grant.clone();
+    fabricated["scenario_id"] = json!(format!("sha256:{}", "1".repeat(64)));
+    let fabricated_pin = write_grant(&fabricated);
+    let refused = central.af(
+        &central_repo,
+        &[
+            "report",
+            "collection",
+            "--grant-id",
+            &fabricated_pin,
+            "run",
+            "--key",
+            authority_key.to_str().unwrap(),
+        ],
+    );
+    assert!(!refused.status.success());
+    assert!(
+        text(&refused)
+            .1
+            .contains("does not pin the shipped Scenario")
+    );
+    let pin = write_grant(&grant);
+    let options = ["report", "collection", "--grant-id", &pin];
+    let args = |tail: &[&str]| {
+        options
+            .iter()
+            .copied()
+            .chain(tail.iter().copied())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let run = |machine: &Machine, repo: &Path, tail: &[&str]| {
+        let argv = args(tail);
+        machine.json(repo, &argv.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let collect = |tail: &[&str]| run(&central, &central_repo, tail);
+    let pending = |machine: &Machine, repo: &Path| {
+        machine.json(repo, &["backlog", "outbox", "--json"])["data"]["report_ids"].clone()
+    };
+
+    let collection_pending = |machine: &Machine, repo: &Path| run(machine, repo, &["outbox"]);
+    let native_deliver = |machine: &Machine, repo: &Path, id: &str, key: &Path| {
+        let packet = machine.json(
+            repo,
+            &["backlog", "export", id, "--key", key.to_str().unwrap()],
+        );
+        let packet_path = machine.root().join("native-packet.json");
+        std::fs::write(&packet_path, packet.to_string()).unwrap();
+        let receipt = central.json(
+            &central_repo,
+            &[
+                "backlog",
+                "accept",
+                packet_path.to_str().unwrap(),
+                "--key",
+                authority_key.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(&packet_path, receipt.to_string()).unwrap();
+        machine.json(
+            repo,
+            &["backlog", "ack", packet_path.to_str().unwrap(), "--json"],
+        );
+    };
+    native_deliver(&first, &first_repo, "same-id", &first_key);
+    assert_eq!(pending(&first, &first_repo), json!([]));
+    assert_eq!(collection_pending(&first, &first_repo), json!(["same-id"]));
+    let packet = run(
+        &first,
+        &first_repo,
+        &["export", "same-id", "--key", first_key.to_str().unwrap()],
+    );
+    schemas::valid(
+        &schemas::validator("report-collection-export-v1.json"),
+        &packet,
+    );
+    assert!(!packet.to_string().contains("Private repro"));
+    assert!(!packet.to_string().contains("private evidence in"));
+    let outsider_args = args(&["export", "same-id", "--key", excluded_key.to_str().unwrap()]);
+    let denied = excluded.af(
+        &excluded_repo,
+        &outsider_args.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    assert!(text(&denied).1.contains("grant scope"));
+    let packet_path = first.root().join("packet.json");
+    let write_packet = |value: &Value| std::fs::write(&packet_path, value.to_string()).unwrap();
+    write_packet(&packet);
+    let accept = [
+        "accept",
+        packet_path.to_str().unwrap(),
+        "--key",
+        authority_key.to_str().unwrap(),
+    ];
+    let (reader, writer) = nix::unistd::pipe().unwrap();
+    drop(reader);
+    let status = crate::common::af()
+        .current_dir(&central_repo)
+        .env("XDG_STATE_HOME", central.state_home())
+        .args(args(&accept))
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success(), "fixture lost the receipt channel");
+    assert_eq!(collection_pending(&first, &first_repo), json!(["same-id"]));
+    let committed = collect(&["show"]);
+    assert_eq!(committed["ledger"].as_array().unwrap().len(), 1);
+
+    let receipt = collect(&accept);
+    assert_eq!(receipt, collect(&accept));
+    assert_eq!(receipt["body"]["sequence"], "1");
+    schemas::valid(
+        &schemas::validator("report-collection-receipt-v1.json"),
+        &receipt,
+    );
+    let receipt_path = first.root().join("collection-receipt.json");
+    std::fs::write(&receipt_path, receipt.to_string()).unwrap();
+    let rejected = first.af(
+        &first_repo,
+        &["backlog", "ack", receipt_path.to_str().unwrap()],
+    );
+    assert!(!rejected.status.success());
+    let a = run(
+        &first,
+        &first_repo,
+        &["ack", receipt_path.to_str().unwrap()],
+    );
+    assert_eq!(
+        a,
+        run(
+            &first,
+            &first_repo,
+            &["ack", receipt_path.to_str().unwrap()]
+        )
+    );
+    assert_eq!(collection_pending(&first, &first_repo), json!([]));
+    let signed = |mut changed: Value, refresh_digest: bool| {
+        if refresh_digest {
+            let body = &changed["body"];
+            changed["projection_digest"] = json!(
+                af_store::content_id(&json!([
+                    changed["schema"],
+                    body["destination_id"],
+                    body["source"],
+                    body["fields"],
+                ]))
+                .unwrap()
+            );
+        }
+        changed["signature"] = json!(
+            minisign::sign(
+                Some(&producer_a.pk),
+                &producer_a.sk,
+                af_store::canonicalize(&json!([
+                    changed["schema"],
+                    changed["body"],
+                    changed["projection_digest"],
+                ]))
+                .unwrap()
+                .as_slice(),
+                None,
+                None,
+            )
+            .unwrap()
+            .into_string()
+        );
+        changed
+    };
+    let accept_args = args(&accept);
+    let accept_args = accept_args.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut altered = packet.clone();
+    altered["body"]["fields"]["observed"] = json!("changed under the same identity");
+    write_packet(&signed(altered.clone(), false));
+    assert!(
+        text(&central.af(&central_repo, &accept_args))
+            .1
+            .contains("projection digest")
+    );
+    write_packet(&signed(altered, true));
+    assert!(
+        text(&central.af(&central_repo, &accept_args))
+            .1
+            .contains("immutable import identity")
+    );
+
+    let mut foreign = packet.clone();
+    foreign["body"]["source"]["project_id"] = json!(excluded_project);
+    write_packet(&signed(foreign, true));
+    assert!(
+        text(&central.af(&central_repo, &accept_args))
+            .1
+            .contains("different Project")
+    );
+    assert_eq!(collect(&["show"])["ledger"], committed["ledger"]);
+
+    let offline = first.root().join("offline");
+    std::fs::rename(first.state_home(), &offline).unwrap();
+    let progress = collect(&["run", "--key", authority_key.to_str().unwrap()]);
+    let enrolled_a = packet["body"]["source"]["producer_incarnation"]
+        .as_str()
+        .unwrap();
+    assert_eq!(progress["coverage"][enrolled_a]["cursor"], 1);
+    assert_eq!(progress["coverage"][enrolled_a]["pending"], true);
+    assert!(progress["coverage"][enrolled_a]["lag"].is_null());
+    assert_eq!(progress["observation_count"], 2);
+    assert_eq!(pending(&second, &second_repo), json!(["other-id"]));
+    assert_eq!(collection_pending(&second, &second_repo), json!([]));
+    native_deliver(&second, &second_repo, "other-id", &second_key);
+    std::fs::rename(offline, first.state_home()).unwrap();
+    assert_eq!(collection_pending(&first, &first_repo), json!([]));
+
+    let frozen = collect(&["freeze", "batch-a"])["batches"][0].clone();
+    assert_eq!(frozen["cutoff"], 2);
+    assert_eq!(frozen["analysis_budget"], 2);
+    assert_eq!(frozen["members"], json!([1, 2]));
+    capture(&second, &second_repo, "later");
+    let run_args = [
+        "run",
+        "--key",
+        authority_key.to_str().unwrap(),
+        "--batch-id",
+        "batch-a",
+        "--run-id",
+        "original-run",
+    ];
+    let resumed = collect(&run_args);
+    let run_id = resumed["scenario_run_id"].as_str().unwrap();
+    let recorded = central.json(&central_repo, &["scenario", "show", run_id, "--json"]);
+    assert_eq!(recorded["status"], "succeeded");
+    assert_eq!(recorded["limits"]["max_tokens"], 0);
+    assert_eq!(
+        resumed["action_receipt"],
+        recorded["frames"]["root"]["outputs"]["collection"]["value"]
+    );
+    let evidence: Value = serde_json::from_str(
+        recorded["frames"]["root"]["outputs"]["collection"]["value"]["evidence"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(evidence["grant_id"], pin);
+    assert_eq!(evidence["batch"], frozen);
+    assert_eq!(resumed["observation_count"], 3);
+    assert_eq!(resumed["batch"], frozen);
+    let view = collect(&["show"]);
+    schemas::valid(
+        &schemas::validator("report-collection-result-v2.json"),
+        &view,
+    );
+    assert_eq!(view["analyses"][0]["paid_inference_calls"], 0);
+    let sources = view["analyses"][0]["items"][0]["sources"]
+        .as_array()
+        .unwrap();
+    assert_eq!(sources.len(), 2);
+    assert_ne!(
+        sources[0]["source"]["producer_incarnation"],
+        sources[1]["source"]["producer_incarnation"]
+    );
+    assert_ne!(
+        sources[0]["fields"]["evidence_ids"],
+        sources[1]["fields"]["evidence_ids"]
+    );
+    assert_eq!(pending(&first, &first_repo), json!([]));
+    assert_eq!(pending(&second, &second_repo), json!(["later"]));
+    assert_eq!(pending(&excluded, &excluded_repo), json!(["same-id"]));
+    let split = collect(&["analyze", "batch-a", "split", "--split", "2"]);
+    let split_items = split["analyses"][1]["items"].as_array().unwrap();
+    assert_eq!(split_items.len(), 2);
+    assert_eq!(split_items[0]["sources"][0], sources[0]);
+    assert_eq!(split_items[1]["sources"][0], sources[1]);
+    assert_eq!(split["analyses"][1]["disputed"], json!([2]));
+
+    let mut expanded = grant.clone();
+    expanded["fields"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("repro"));
+    let expanded_pin = write_grant(&expanded);
+    let scoped = |machine: &Machine, repo: &Path, tail: &[&str]| {
+        let mut argv = vec!["report", "collection", "--grant-id", expanded_pin.as_str()];
+        argv.extend_from_slice(tail);
+        machine.json(repo, &argv)
+    };
+    assert_eq!(scoped(&first, &first_repo, &["outbox"]), json!(["same-id"]));
+    let old_ack = first.af(
+        &first_repo,
+        &[
+            "report",
+            "collection",
+            "--grant-id",
+            &expanded_pin,
+            "ack",
+            receipt_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        text(&old_ack)
+            .1
+            .contains("does not cover the exact local Report")
+    );
+    let expanded_packet = scoped(
+        &first,
+        &first_repo,
+        &["export", "same-id", "--key", first_key.to_str().unwrap()],
+    );
+    assert_eq!(expanded_packet["body"]["source"], packet["body"]["source"]);
+    assert_ne!(
+        expanded_packet["projection_digest"],
+        packet["projection_digest"]
+    );
+
+    let mut changed_source = expanded_packet.clone();
+    changed_source["body"]["source"]["report_digest"] = json!(format!("sha256:{}", "2".repeat(64)));
+    write_packet(&signed(changed_source, true));
+    let conflict = central.af(
+        &central_repo,
+        &[
+            "report",
+            "collection",
+            "--grant-id",
+            &expanded_pin,
+            "accept",
+            packet_path.to_str().unwrap(),
+            "--key",
+            authority_key.to_str().unwrap(),
+        ],
+    );
+    assert!(text(&conflict).1.contains("immutable import identity"));
+
+    write_packet(&expanded_packet);
+    let expanded_receipt = scoped(&central, &central_repo, &accept);
+    assert_eq!(expanded_receipt["body"]["sequence"], "4");
+    assert_eq!(scoped(&central, &central_repo, &accept), expanded_receipt);
+    assert_eq!(scoped(&first, &first_repo, &["outbox"]), json!(["same-id"]));
+    let expanded_run = scoped(
+        &central,
+        &central_repo,
+        &[
+            "run",
+            "--key",
+            authority_key.to_str().unwrap(),
+            "--run-id",
+            "expanded-run",
+        ],
+    );
+    assert_eq!(expanded_run["observation_count"], 3);
+    assert!(
+        expanded_run["coverage"][enrolled_a]["cursor"]
+            .as_u64()
+            .unwrap()
+            > resumed["coverage"][enrolled_a]["cursor"].as_u64().unwrap()
+    );
+    assert_eq!(scoped(&first, &first_repo, &["outbox"]), json!([]));
+    let expanded_view = scoped(&central, &central_repo, &["show"]);
+    assert_eq!(expanded_view["ledger"].as_array().unwrap().len(), 3);
+    let projection = expanded_view["ledger"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["source"] == packet["body"]["source"])
+        .unwrap();
+    assert_eq!(
+        projection["fields"]["repro"],
+        expanded_packet["body"]["fields"]["repro"]
+    );
+    assert!(projection["fields"]["repro"].is_string());
+    assert_eq!(expanded_view["analyses"], split["analyses"]);
+
+    assert_eq!(write_grant(&grant), pin);
+    assert_eq!(collect(&run_args), resumed);
+    let withdrawn = collect(&["withdraw", "1"]);
+    assert_eq!(withdrawn["analyses"][0]["items"], json!([]));
+    assert_eq!(
+        withdrawn["analyses"][1]["items"].as_array().unwrap().len(),
+        1
+    );
+    write_packet(&packet);
+    assert_eq!(collect(&accept), receipt);
+    assert_eq!(collect(&["show"])["ledger"], withdrawn["ledger"]);
+    let stored: Value = serde_json::from_slice(
+        &std::fs::read(central_store.join("report-collection-v3.json")).unwrap(),
+    )
+    .unwrap();
+    schemas::valid(
+        &schemas::validator("report-collection-store-v3.json"),
+        &stored,
+    );
+    assert!(stored["imports"][0]["fields"].is_null());
+    assert!(stored["imports"][3]["fields"].is_null());
+    assert_eq!(stored["imports"][0]["receipt"], receipt);
+    assert_eq!(stored["imports"][3]["receipt"], expanded_receipt);
+
+    let mut revoked = grant.clone();
+    revoked["origins"].as_array_mut().unwrap().pop();
+    let new_pin = write_grant(&revoked);
+    let revoked_view = central.json(
+        &central_repo,
+        &["report", "collection", "--grant-id", &new_pin, "show"],
+    );
+    assert_eq!(revoked_view["ledger"], json!([]));
+    assert_eq!(revoked_view["analyses"][1]["items"], json!([]));
+    assert_eq!(revoked_view["coverage"].as_object().unwrap().len(), 1);
+    assert_eq!(pin, write_grant(&grant));
+    // Start after the prior cursor (same-id) and fill one window with conflicts before zz-valid.
+    for number in 0..64 {
+        let id = format!("same-id-blocked-{number:02}");
+        capture(&first, &first_repo, &id);
+        let mut conflicting = packet.clone();
+        conflicting["body"]["source"]["report_id"] = json!(id);
+        write_packet(&signed(conflicting, true));
+        collect(&accept);
+    }
+    capture(&first, &first_repo, "zz-valid");
+    let run = ["run", "--key", authority_key.to_str().unwrap()];
+    let rejected = collect(&run);
+    let rejected_reports = collect(&["show"])["coverage"][enrolled_a]["rejected_reports"].clone();
+    assert_eq!(rejected_reports.as_array().unwrap().len(), 64);
+    assert_eq!(rejected["coverage"][enrolled_a]["rejected_count"], 64);
+    assert_eq!(rejected["coverage"][enrolled_a]["lag"], 65);
+    let advanced = collect(&run);
+    assert_eq!(advanced["coverage"][enrolled_a]["lag"], 64);
+    assert_eq!(advanced["coverage"][enrolled_a]["rejected_count"], 64);
+    let view = collect(&["show"]);
+    assert_eq!(
+        view["coverage"][enrolled_a]["rejected_reports"],
+        rejected_reports
+    );
+    assert!(
+        view["ledger"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["source"]["report_id"] == "zz-valid")
+    );
+}

@@ -1,10 +1,14 @@
 //! Claude framing for generic typed Task Workers. No review-result parser or retry loop.
+
 use super::*;
 use crate::hint;
+use af_provider_api::{DecodedStreamEvent, HarnessStreamParser};
+use af_runner::cli::CliProtocol;
 use af_runner::cli::{
-    WorkerStderr, classify_without_result, ended_without_result, startup_failure,
-    strongest_native_failure, transient_ending, transport_outcome,
+    WorkerStderr, ended_without_result, startup_failure, strongest_native_failure,
+    transient_ending, transport_outcome,
 };
+use af_runner::model::CliStreamWorker;
 use af_runner::models::{self, diagnostic};
 use af_runner::native_failure::{
     NativeFailureKind, classify_native_failure, native_auth_seen, says_safeguards_flagged,
@@ -54,6 +58,19 @@ fn task_command(
         }
     }
     command
+}
+
+#[derive(Debug)]
+pub struct ClaudeProtocol;
+
+impl HarnessStreamParser for ClaudeProtocol {
+    fn parse(&self, line: &[u8]) -> Option<DecodedStreamEvent> {
+        DecodedStreamEvent::decode(line, "type")
+    }
+}
+
+impl CliProtocol for ClaudeProtocol {
+    const HARNESS: af_runner::cli::Harness = af_runner::cli::Harness::Claude;
 }
 
 pub struct ClaudeTaskAdapter {
@@ -155,7 +172,7 @@ impl ClaudeTaskAdapter {
             effort: self.effort(),
             provider: Some(models::ProviderRef {
                 id: self.provider.as_deref(),
-                kind: models::Kind::Claude,
+                kind: crate::PROVIDER.authority,
             }),
         };
         let outcome = match failure? {
@@ -337,12 +354,16 @@ impl WorkerModelAdapter for ClaudeTaskAdapter {
         let mut stdout_blank = false;
         let mut ending_text = String::new();
         let mut stream_category: Option<String> = None;
-        let capture = runner.capture_observed(
+        let worker = CliStreamWorker::new(
+            runner,
+            &ClaudeProtocol,
+            task_tools(access).split(',').map(str::to_owned).collect(),
+        );
+        let capture = worker.capture_observed(
             cas,
             &command,
             input,
             cancellation,
-            &af_runner::stream::HarnessStream::claude(task_tools(access)),
             |failed, stdout, stderr| {
                 stdout_blank = stdout.iter().all(u8::is_ascii_whitespace);
                 stream_category = stream_refusal_category(stdout);
@@ -354,7 +375,8 @@ impl WorkerModelAdapter for ClaudeTaskAdapter {
                 // else the native text around the messages, and whether the invocation's shape
                 // lets it be the envelope.
                 let native = native_output(stdout, shape);
-                let framed_result = native.envelope;
+                let may_parse_envelope = native.envelope;
+                let framed_result = native.framed_result;
                 let mut read = match native.bytes {
                     std::borrow::Cow::Owned(read) => read,
                     std::borrow::Cow::Borrowed(_) => std::mem::take(stdout),
@@ -364,7 +386,7 @@ impl WorkerModelAdapter for ClaudeTaskAdapter {
                     // challenge or token-bearing error as ordinary Task evidence. Under
                     // `stream-json` only a `result` line is an envelope: native text, a typeless
                     // JSON object among it, never is.
-                    parsed = framed_result
+                    parsed = may_parse_envelope
                         .then(|| serde_json::from_slice::<serde_json::Value>(&read).ok())
                         .flatten();
                     enveloped = parsed
@@ -378,26 +400,26 @@ impl WorkerModelAdapter for ClaudeTaskAdapter {
                     refused = envelope.is_some_and(refusal_reported);
                     // The Worker's own last words, bounded and filtered, before the privacy
                     // filter below may replace the stream.
-                    said = WorkerStderr::read(stderr, &read);
+                    let unframed =
+                        (envelope.is_none() && framed_result).then(|| unframed_stdout(stdout));
+                    let diagnostic = unframed.as_deref().unwrap_or(&read);
+                    said = WorkerStderr::read(stderr, diagnostic);
                     ending_text = format!(
                         "{}\n{}",
                         String::from_utf8_lossy(stderr),
-                        String::from_utf8_lossy(&read)
+                        String::from_utf8_lossy(diagnostic)
                     );
                     let stderr_kind = classify_native_failure(&String::from_utf8_lossy(stderr));
                     let stderr_auth = native_auth_seen(&String::from_utf8_lossy(stderr));
                     let (kind, auth_seen) = match envelope {
                         // No parsable result, whatever the exit status or transport outcome: the
-                        // one place its classification is decided. Stdout is native output here.
+                        // one place its classification is decided. Read only native stdout,
+                        // even when a framed result fails the envelope check.
                         None => {
-                            let native_stdout = String::from_utf8_lossy(&read);
+                            let native_stdout = String::from_utf8_lossy(diagnostic);
                             let candidates = [classify_native_failure(&native_stdout), stderr_kind];
                             (
-                                if candidates.contains(&NativeFailureKind::UnsupportedInvocation) {
-                                    NativeFailureKind::UnsupportedInvocation
-                                } else {
-                                    classify_without_result(stderr, &native_stdout, &candidates)
-                                },
+                                worker.classify_without_result(stderr, &native_stdout, &candidates),
                                 stderr_auth || native_auth_seen(&native_stdout),
                             )
                         }
@@ -567,13 +589,13 @@ pub fn result_output(stdout: &[u8], shape: OutputShape) -> Vec<u8> {
 
 /// Whether `stdout` frames any message, and its last `result` line ending in a newline.
 fn result_line(stdout: &[u8]) -> (bool, Option<Vec<u8>>) {
-    use af_runner::stream::{lines, message_type};
+    use af_runner::stream::lines;
     let mut framed = false;
     let mut result = None;
     for line in lines(stdout) {
-        if let Some(kind) = message_type(line) {
+        if let Some(event) = ClaudeProtocol.parse(line.trim_ascii()) {
             framed = true;
-            if kind == "result" {
+            if event.kind() == "result" {
                 result = Some(line);
             }
         }
@@ -598,6 +620,7 @@ pub struct NativeOutput<'a> {
     /// shape, and under `json` whatever stdout holds. Under `stream-json` with no `result` line
     /// it is native text only, whatever it parses as.
     pub envelope: bool,
+    framed_result: bool,
 }
 
 /// What the adapter's envelope parsing, accounting, refusal classification and model-identity
@@ -608,23 +631,29 @@ pub struct NativeOutput<'a> {
 /// whole. Only the `json` invocation's stdout is an envelope without a `result` line. The Store
 /// keeps less ([`result_output`]).
 pub fn native_output(stdout: &[u8], shape: OutputShape) -> NativeOutput<'_> {
-    use af_runner::stream::{lines, message_type};
     let (framed, result) = result_line(stdout);
-    let envelope = shape == OutputShape::Json || result.is_some();
+    let framed_result = result.is_some();
+    let envelope = shape == OutputShape::Json || framed_result;
     let bytes = if !framed {
         std::borrow::Cow::Borrowed(stdout)
     } else if let Some(line) = result {
         std::borrow::Cow::Owned(line)
     } else {
-        std::borrow::Cow::Owned(
-            lines(stdout)
-                .filter(|line| message_type(line).is_none())
-                .flatten()
-                .copied()
-                .collect(),
-        )
+        std::borrow::Cow::Owned(unframed_stdout(stdout))
     };
-    NativeOutput { bytes, envelope }
+    NativeOutput {
+        bytes,
+        envelope,
+        framed_result,
+    }
+}
+
+fn unframed_stdout(stdout: &[u8]) -> Vec<u8> {
+    af_runner::stream::lines(stdout)
+        .filter(|line| ClaudeProtocol.parse(line.trim_ascii()).is_none())
+        .flatten()
+        .copied()
+        .collect()
 }
 
 /// Whether a result reports that the bound model's safety classifier flagged the request: a

@@ -85,7 +85,7 @@ fn approved_derived_model_child_uses_its_exact_context_and_replays_without_reexe
             "fixture"
         }
         fn model_settings(&self) -> Option<(String, String)> {
-            Some(("typed-model".into(), "high".into()))
+            Some(("typed-model-1".into(), "high".into()))
         }
         fn invoke(
             &self,
@@ -313,7 +313,7 @@ fn approved_derived_model_child_uses_its_exact_context_and_replays_without_reexe
     f.plan_id = f
         .cas
         .put_artifact(
-            EXECUTION_PLAN_V4,
+            EXECUTION_PLAN_V6,
             producer(),
             vec![f.revision_id.clone()],
             None,
@@ -798,7 +798,7 @@ fn substituted_resolved_context_is_rejected_before_model_dispatch() {
             "fixture"
         }
         fn model_settings(&self) -> Option<(String, String)> {
-            Some(("typed-model".into(), "high".into()))
+            Some(("typed-model-1".into(), "high".into()))
         }
         fn invoke(
             &self,
@@ -932,7 +932,9 @@ impl Fixture {
         selection: bool,
     ) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let cas = Cas::open(directory.path().join("cas")).unwrap();
+        let cas = Cas::open(directory.path().join("cas"))
+            .unwrap()
+            .with_provider_catalog(&crate::fixture_provider_catalog());
         let store = EventStore::open(directory.path().join("events.sqlite")).unwrap();
         let root = std::env::var_os("AF_WORKSPACE_ROOT")
             .map(std::path::PathBuf::from)
@@ -1029,7 +1031,7 @@ impl Fixture {
             runner: if model {
                 TaskWorkerRunner::Model {
                     provider_kind: "fixture".into(),
-                    model: "typed-model".into(),
+                    model: "typed-model-1".into(),
                     effort: "high".into(),
                 }
             } else {
@@ -1055,13 +1057,14 @@ impl Fixture {
         let output_schema = json!({"type":"object", "additionalProperties":false, "required":["outcome","text"],
             "properties":{"outcome":{"enum":["passed","failed","inconclusive"]},"text":{"type":"string"}}});
         let mut compiler = TaskPlanCompiler::new(
-            policy.clone(),
+            crate::fixture_task_engine(&cas, &policy),
             policy.clone(),
             BTreeMap::new(),
             BTreeMap::from([("checked".into(), "document".into())]),
             IndependencePolicyV1::default(),
         )
-        .unwrap();
+        .unwrap()
+        .with_provider_catalog(&crate::fixture_provider_catalog());
         for (name, files) in [
             (
                 "builtin/document",
@@ -1106,16 +1109,17 @@ impl Fixture {
                 "builtin/document-author",
                 AdmittedWorkerSettings {
                     execution: if model {
-                        WorkerExecutionV3::Model {
+                        WorkerExecutionV4::Model {
                             provider: "personal".into(),
                             provider_kind: "fixture".into(),
-                            principal_id: Some(policy.clone()),
-                            model: "typed-model".into(),
-                            pi: None,
+                            authority: af_contracts::task::plan::ModelAuthorityV1::principal(Some(
+                                policy.clone(),
+                            )),
+                            model: "typed-model-1".into(),
                             effort: "high".into(),
                         }
                     } else {
-                        WorkerExecutionV3::Command {}
+                        WorkerExecutionV4::Command {}
                     },
                     invocation_policy_id: policy,
                 },
@@ -1126,7 +1130,7 @@ impl Fixture {
             .unwrap();
         let plan_id = cas
             .put_artifact(
-                EXECUTION_PLAN_V4,
+                EXECUTION_PLAN_V6,
                 producer(),
                 vec![revision_id.clone()],
                 None,
@@ -1383,7 +1387,7 @@ fn provider_admission_is_charged_once_and_failed_admission_dispatches_no_busines
             "fixture"
         }
         fn model_settings(&self) -> Option<(String, String)> {
-            Some(("typed-model".into(), "high".into()))
+            Some(("typed-model-1".into(), "high".into()))
         }
         fn invoke(
             &self,
@@ -1457,7 +1461,7 @@ fn provider_admission_is_charged_once_and_failed_admission_dispatches_no_busines
         f.plan_id = f
             .cas
             .put_artifact(
-                EXECUTION_PLAN_V4,
+                EXECUTION_PLAN_V6,
                 producer(),
                 vec![],
                 None,
@@ -1538,7 +1542,7 @@ fn model_schema_failure_keeps_usage_and_retry_runs_through_the_same_task_budget(
             "fixture"
         }
         fn model_settings(&self) -> Option<(String, String)> {
-            Some(("typed-model".into(), "high".into()))
+            Some(("typed-model-1".into(), "high".into()))
         }
         fn invoke(
             &self,

@@ -1,9 +1,9 @@
 {
-  "schema": "af/scenario-bundle@11",
+  "schema": "af/scenario-bundle@12",
   "root": "library",
   "definitions": {
     "library": {
-      "schema": "af/scenario@11",
+      "schema": "af/scenario@12",
       "inputs": {},
       "outputs": {
         "report": "text",

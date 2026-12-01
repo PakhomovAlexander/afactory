@@ -133,6 +133,50 @@ fn unavailable_task(target: &TaskTarget, why: String) -> String {
     )
 }
 
+pub(crate) fn accepted_task_output(
+    opened: &crate::task_commands::OpenedTask,
+    receipt: &TaskReceipt,
+    port: &str,
+) -> Result<af_contracts::ArtifactEnvelope> {
+    let (result, _) = opened.view()?;
+    require(
+        opened.task.revision_id == receipt.revision_id
+            && opened.task.plan_id.as_ref() == Some(&receipt.plan_id)
+            && matches!(&opened.task.phase, af_contracts::task::TaskPhaseV1::Finished { result_id }
+            if result_id == &receipt.result_id)
+            && result.as_ref() == Some(&receipt.result),
+        "Projection is not the exact accepted native Task result",
+    )?;
+    Datum::Task(receipt.clone()).validate()?;
+    let output = receipt
+        .result
+        .outputs
+        .get(port)
+        .ok_or("Projected output absent")?;
+    require(
+        output.artifact_type == af_contracts::ci_health::DIAGNOSIS_TYPE
+            && output.cardinality == af_contracts::PortCardinality::One
+            && output.artifact_ids.len() == 1
+            && output.snapshot_id.is_none(),
+        "Projection requires one admitted diagnosis",
+    )?;
+    let envelope = opened
+        .cas
+        .get_artifact(&output.artifact_ids[0])
+        .map_err(|e| e.to_string())?;
+    require(
+        envelope.artifact_type == af_contracts::ci_health::DIAGNOSIS_TYPE
+            && envelope.subject_snapshot_id.is_none(),
+        "Diagnosis envelope type differs",
+    )?;
+    af_store::ci_health::validate_diagnosis(
+        &opened.cas,
+        &envelope.payload,
+        &opened.task.revision.inputs,
+    )?;
+    Ok(envelope)
+}
+
 impl Host for AfHost {
     fn preflight_implementation_template(
         &self,
@@ -339,6 +383,16 @@ impl Host for AfHost {
         )
     }
 
+    fn run_report_collection(
+        &self,
+        run: &af_scenario::state::Run,
+        dispatch: &af_scenario::state::Dispatch,
+        grant: &Grant,
+        cancellation: &AtomicBool,
+    ) -> Result<Option<String>> {
+        crate::report::run_action(run, dispatch, grant, cancellation)
+    }
+
     fn run_ci_diagnosis(
         &self,
         target: &TaskTarget,
@@ -507,43 +561,7 @@ impl Host for AfHost {
     ) -> Result<af_contracts::ArtifactEnvelope> {
         let opened =
             crate::task_commands::open_task(&target.task_id, &target.repo, Some(&target.state))?;
-        let (result, _) = opened.view()?;
-        require(
-            opened.task.revision_id == receipt.revision_id
-                && opened.task.plan_id.as_ref() == Some(&receipt.plan_id)
-                && matches!(&opened.task.phase, af_contracts::task::TaskPhaseV1::Finished { result_id }
-                if result_id == &receipt.result_id)
-                && result.as_ref() == Some(&receipt.result),
-            "Projection is not the exact accepted native Task result",
-        )?;
-        Datum::Task(receipt.clone()).validate()?;
-        let output = receipt
-            .result
-            .outputs
-            .get(port)
-            .ok_or("Projected output absent")?;
-        require(
-            output.artifact_type == af_contracts::ci_health::DIAGNOSIS_TYPE
-                && output.cardinality == af_contracts::PortCardinality::One
-                && output.artifact_ids.len() == 1
-                && output.snapshot_id.is_none(),
-            "Projection requires one admitted diagnosis",
-        )?;
-        let envelope = opened
-            .cas
-            .get_artifact(&output.artifact_ids[0])
-            .map_err(|e| e.to_string())?;
-        require(
-            envelope.artifact_type == af_contracts::ci_health::DIAGNOSIS_TYPE
-                && envelope.subject_snapshot_id.is_none(),
-            "Diagnosis envelope type differs",
-        )?;
-        af_store::ci_health::validate_diagnosis(
-            &opened.cas,
-            &envelope.payload,
-            &opened.task.revision.inputs,
-        )?;
-        Ok(envelope)
+        accepted_task_output(&opened, receipt, port)
     }
 
     fn active_task_run(&self, target: &TaskTarget) -> Option<u64> {

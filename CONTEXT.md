@@ -75,7 +75,9 @@ pinned daily timezone or fixed-rate integral-second interval, notification route
 rolling spending limits. Every admitted occurrence starts one Scenario Run; every skipped
 occurrence has a durable reason. Pause and disable stop future launches, separately from Run
 cancellation. `af ant tick` admits occurrences locally; explicit `af ant scheduler run` drives them in the
-foreground under one Store lease, with stop/status controls and no installed service. Named native
+foreground under one Store lease, with stop/status controls and no installed service.
+A selected cluster profile admits the pinned Report Collection Scenario using a quorum
+transaction that binds the schedule cursor, child Run and reservation. Named native
 text outputs may carry author-defined Markdown/table documents; read-only watch never drives work.
 
 **Scenario Roadmap**:
@@ -95,6 +97,15 @@ live Claw proof and deployment remain operator work. No real Ant or Mac schedule
 **Observation**:
 A normalized, source-addressed fact about project execution, intervention, cache behavior or
 outcome. It carries no instruction or causal authority, and absent measurements remain unknown.
+
+**Fleet context**:
+A machine-local name for an owner-provided infrastructure scope and its pinned readers. A fleet
+briefing exposes their observations, freshness, discovery readiness and the operator's next action.
+
+**Project origin**:
+A pinned, independently authorized reader of one registered Workspace's native Task Store.
+Its authenticated principal can see waiting Tasks and any pending plan Decision the origin's
+grant and captured developer policy allow it to show.
 
 **History Capture**:
 One immutable, project-scoped set of Observation records plus exact source-prefix receipts,
@@ -886,13 +897,31 @@ The exact, per-node set of carried layers one Round's Attempts start from: Notes
 Delta selected from the previous closed Round's admitted Attempt of the same node, the Build Cache
 carried from this Round's Gate, and the basis of the node's Warm Workspace, recorded as
 `WarmSet@3` before the first dispatch and listed in every Attempt's context manifest. A layer that
-cannot be carried is recorded with its reason, never omitted silently. No harness session is
-carried: every Attempt is a new conversation.
+cannot be carried is recorded with its reason, never omitted silently. Warm Set selection is
+independent of Worker Session Continuation.
 _Avoid_: "warm cache" or "the previous session" as ambient state; a Warm Set is an artifact, and
 a retry inherits the recorded Warm Set rather than its failed sibling's state. Development
 Workers select declared immutable caches and explicit omissions before invocation reservation;
 replay reads that exact selection. Declared knowledge carries same-slot Task Notes and their
 Head Delta through the same Warm Set type, with bounded retrieval recorded in typed context.
+
+**Worker Session Continuation**:
+An Attempt starts a fresh conversation by default, including on retry. Under the
+[Worker session continuation decision](docs/adr/2026-11-28-admit-worker-session-continuation-by-reservation.md),
+the sole exception is an explicit, trusted plan opt-in that admits an exact private checkpoint
+prefix on the reserved predecessor edge. Identity is scoped to the effective slot, including
+the role, specific reviewer or verifier assignment, and Scatter shard and slice where applicable.
+Implementers, reviewers, verifiers, evaluators and other compatible model Workers use the same
+admission path with independent slots and output authority. A successor Task requires an
+explicit approved import edge. Only captured policy can permit an initial fresh seed or a
+recorded fresh-only fallback on ineligibility. The new Attempt's reservation-bound Context
+Manifest must authorize every restored item under current typed inputs or exact grants and bind
+the installed native projection, current request and fresh isolated sandbox. Restart must
+reconcile durable dispatch intent before retry or fallback, block on unresolved sends and
+fence late writes from the old epoch. Context counts against the current bounds and observed
+usage settles once per turn. Abandoned work records a zero charge with unknown usage when
+usage is absent. This decision defines a future contract. Execution remains fresh until
+the corresponding role and transport capabilities are implemented and qualified.
 
 **Knowledge Index**:
 An immutable bounded manifest rebuilt from explicit captured source ranges and declared

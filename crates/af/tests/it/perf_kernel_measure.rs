@@ -20,6 +20,7 @@
 //! identities and binds each output to its Task's result, and exported to
 //! `$AF_PERF_KERNEL_RECEIPTS` when it names a directory. No number here is a product speed claim.
 
+use af_contracts::schema_versions::TASK_INSPECTION_FILE;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -397,7 +398,7 @@ impl Consumer {
             "{task_id}: {stderr}\n{}",
             self.explain(&outcome)
         );
-        schemas::valid(&schemas::validator("task-inspection-v22.json"), &outcome);
+        schemas::valid(&schemas::validator(TASK_INSPECTION_FILE), &outcome);
         if expected == 4 {
             // Completed domain evidence retains its disposition, distinct from a failed
             // native invocation. Preserve the source runtime's public result.

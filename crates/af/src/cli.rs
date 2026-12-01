@@ -122,6 +122,12 @@ pub(crate) fn usage_error(error: clap::Error) -> clap::Error {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Command {
+    /// Connect to an infrastructure scope and observe hosts and allocations
+    #[command(display_order = 33)]
+    Infra(crate::fleet::InfraArgs),
+    /// Attach cluster metadata and discover Project Task origins
+    #[command(display_order = 34)]
+    Cluster(crate::fleet::ClusterArgs),
     /// Orchestrate Tasks, decisions, waits and bounded actions
     #[command(display_order = 30)]
     Scenario {
@@ -312,6 +318,12 @@ af project workspace remove research   # needs: Workspace research\n  \
         #[command(subcommand)]
         command: ProjectCli,
     },
+    /// Capture private Project Reports and run authorized collection
+    #[command(display_order = 32)]
+    Report {
+        #[command(subcommand)]
+        command: crate::report::Command,
+    },
     /// Capture private observations and inspect the Project backlog
     #[command(display_order = 32)]
     Backlog {
@@ -382,14 +394,15 @@ Workspaces, review campaign Stores, Task Stores (in the state root and registere
 Project Stores (counted, never evicted), each Survey a Project Store holds (collected one at a time behind a tombstone, never the newest complete one) and installed versions. `af storage` prints, per kind, the entries, their bytes and their oldest and \
 newest use; the Stores this release cannot read, with the reason; the total against the budget; \
 and the free bytes against `[storage] min_free_bytes`, the floor below which af refuses to start a \
-check or a Worker Attempt. It reads only; `af storage prune` previews the sweep that runs after \
-every `af task run` and `af review run`, and `af storage prune --apply` performs it.\n\n\
+check or a Worker Attempt. `af storage` and `af storage prune` read only and report unreadable \
+registrations. `af storage prune` previews the sweep that runs after every `af task run` and \
+every `af review run`. `af storage prune --apply` performs it.\n\n\
 `[storage]` is read only from machine layers (built-in, system, user, environment); a \
 repository's `.af/af.toml` cannot change it. See `af help storage`.",
         after_long_help = "Examples:\n  af storage\n  af storage --verbose\n  af storage --json | jq .total_bytes\n  af storage prune\n  af storage prune --apply\n  AF_STORAGE__MAX_BYTES=10GiB af storage prune --apply"
     )]
     Storage {
-        /// Machine-readable af/storage@5
+        /// Machine-readable af/storage@6
         #[arg(long)]
         json: bool,
         /// Also name every path that could not be measured and every Store left alone, and why
@@ -843,7 +856,7 @@ the kind prefix (~/.config/claude-work is claude-work, ~/.codex-gridgain is code
 the env directory follows the sibling rule when its name is a sibling name, else claude-env or \
 codex-env; --dir follows the sibling rule, and needs one --id per --dir when \
 more than one names the same kind; a taken ID gets -2, -3; *-ambient is never generated.\n\n\
---json prints one af/provider-detect@4 document; its `install` names the install command and \
+--json prints one af/provider-detect@6 document; its `install` names the install command and \
 documentation of each kind whose CLI was not found, and `next_action` the scan to run again once \
 one is installed (null when a CLI was found). Exit codes: 0 the scan completed, 1 \
 unclassified failure, 2 usage error, 4 a found CLI cannot start or is incompatible, or a login \
@@ -860,15 +873,15 @@ could be established.",
         #[arg(long = "id", value_name = "ID", action = ArgAction::Append, requires = "dirs")]
         ids: Vec<String>,
         /// Scan one Provider kind only; names the kind of a --dir without a clear marker
-        #[arg(long, value_enum)]
-        kind: Option<ProviderKindArg>,
+        #[arg(long, value_parser = crate::providers::kind_parser())]
+        kind: Option<crate::providers::ProviderKind>,
         /// Also probe directories that hold no login marker (the CLI may create files there)
         #[arg(long)]
         all: bool,
         /// Register every authenticated, unregistered directory found
         #[arg(long)]
         apply: bool,
-        /// Emit the versioned `af/provider-detect@4` document instead of the table
+        /// Emit the versioned `af/provider-detect@6` document instead of the table
         #[arg(long)]
         json: bool,
         /// Add the account label each CLI reported (terminal only, never with --json)
@@ -918,7 +931,7 @@ unavailable, 8 a host-denied probe.",
         after_long_help = "Examples:\n  af provider status\n  af provider status --json\n  af provider status --usage\n  af provider status --verbose"
     )]
     Status {
-        /// Emit the versioned `af/provider-status@6` document instead of the table
+        /// Emit the versioned `af/provider-status@8` document instead of the table
         #[arg(long)]
         json: bool,
         /// Also probe subscription and quota windows (slower, and may be unavailable)
@@ -964,7 +977,7 @@ catalog is unavailable (the static rules are printed and nothing is invented).",
         /// Pi catalog page (zero-based, at most 64 models per page)
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..64))]
         page: u16,
-        /// Emit the versioned `af/provider-models@4` document instead of the table
+        /// Emit the versioned `af/provider-models@6` document instead of the table
         #[arg(long)]
         json: bool,
         /// Resolve a human model spelling, with an optional /EFFORT, to an exact ID
@@ -1005,8 +1018,8 @@ af provider setup claude-work --kind claude --auth-dir /secure/claude-work \\\n 
         /// Stable ID used by --provider NODE=ID
         id: String,
         /// Provider CLI family
-        #[arg(long, value_enum)]
-        kind: ProviderKindArg,
+        #[arg(long, value_parser = crate::providers::kind_parser())]
+        kind: crate::providers::ProviderKind,
         /// Exact Pi SDK/profile provider ID; required for --kind pi
         #[arg(long)]
         backend: Option<String>,
@@ -1019,7 +1032,7 @@ af provider setup claude-work --kind claude --auth-dir /secure/claude-work \\\n 
         /// Opt in to starting the official Provider CLI login in this private terminal
         #[arg(long)]
         login: bool,
-        /// Emit `af/provider-setup@2` (Pi: `af/pi-provider-setup@4`)
+        /// Emit `af/provider-setup@4` (Pi: `af/pi-provider-setup@4`)
         #[arg(long, conflicts_with = "login")]
         json: bool,
     },
@@ -1045,8 +1058,8 @@ af provider add claude-ci --kind claude --auth-dir /secure/ci --unverified"
         /// Stable ID used by --provider NODE=ID
         id: String,
         /// Provider CLI family
-        #[arg(long, value_enum)]
-        kind: ProviderKindArg,
+        #[arg(long, value_parser = crate::providers::kind_parser())]
+        kind: crate::providers::ProviderKind,
         /// Auth directory (defaults to the active CLI directory)
         #[arg(long, value_name = "DIR")]
         auth_dir: Option<PathBuf>,
@@ -1110,8 +1123,8 @@ pub(crate) enum ProviderAuthCommand {
         /// Provider ID to log in and register
         id: String,
         /// The Provider's CLI kind
-        #[arg(long, value_enum)]
-        kind: ProviderKindArg,
+        #[arg(long, value_parser = crate::providers::kind_parser())]
+        kind: crate::providers::ProviderKind,
         /// Exact existing or new native auth directory; ambient credentials are never selected
         #[arg(long, value_name = "DIR")]
         auth_dir: PathBuf,
@@ -1130,8 +1143,8 @@ pub(crate) enum ProviderAuthCommand {
         /// Provider ID the login session belongs to
         id: String,
         /// The Provider's CLI kind
-        #[arg(long, value_enum)]
-        kind: ProviderKindArg,
+        #[arg(long, value_parser = crate::providers::kind_parser())]
+        kind: crate::providers::ProviderKind,
         /// The session's native auth directory
         #[arg(long, value_name = "DIR")]
         auth_dir: PathBuf,
@@ -1141,8 +1154,8 @@ pub(crate) enum ProviderAuthCommand {
         /// Provider ID the login session belongs to
         id: String,
         /// The Provider's CLI kind
-        #[arg(long, value_enum)]
-        kind: ProviderKindArg,
+        #[arg(long, value_parser = crate::providers::kind_parser())]
+        kind: crate::providers::ProviderKind,
         /// The session's native auth directory
         #[arg(long, value_name = "DIR")]
         auth_dir: PathBuf,
@@ -1150,13 +1163,6 @@ pub(crate) enum ProviderAuthCommand {
         #[arg(long)]
         recovery_id: String,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum ProviderKindArg {
-    Pi,
-    Claude,
-    Codex,
 }
 
 #[derive(Debug, Args, Clone)]
@@ -1303,6 +1309,8 @@ pin=$(af catalog digest .af/task-packages/team/implementer) || exit 1"
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum TaskCommand {
+    /// Check live eligibility for the Mac placement declared in a Task file
+    Eligibility(crate::cluster::placement::EligibilityArgs),
     /// Opt-in durable original-session wakes (Linux); never runs or resumes a Task
     Wake {
         #[command(subcommand)]
@@ -1395,6 +1403,17 @@ af task plan --file ../ticket.json --uncommitted --json   # needs: a Task file"
         /// Versioned Task JSON/TOML file to capture (keep it outside the checkout)
         #[arg(long, value_name = "FILE")]
         file: PathBuf,
+        /// Capture a named cluster context for this Task
+        #[arg(long, value_name = "NAME", help_heading = "Selector")]
+        context: Option<String>,
+        /// Require a compiled Worker or local Gate to run on the named cluster host
+        #[arg(
+            long,
+            value_name = "NODE=HOST",
+            requires = "context",
+            help_heading = "Selector"
+        )]
+        require_host: Vec<String>,
         /// Capture local Worker tuning for this Task (default: the Workspace's bindings file)
         #[arg(long, value_name = "FILE")]
         bindings: Option<PathBuf>,
@@ -1584,6 +1603,14 @@ af task run NEW_ID --from TASK_ID   # needs: a finished reviewed Task TASK_ID\n 
     Run {
         /// Task id
         task_id: String,
+        /// Select the captured cluster context and confirm the exact plan there
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "confirm_plan",
+            conflicts_with = "wake_route"
+        )]
+        context: Option<String>,
         /// Plan TASK_ID as a new Task that continues the finished Task TASK from its reviewed
         /// candidate: that review round's candidate Snapshot is the new source, its reviewer
         /// findings and evaluator verdict the implementer's `findings` input, and TASK's Task
@@ -1702,7 +1729,7 @@ af task status TASK_ID --json   # needs: a Task"
     /// Follow a Task as JSON lines: each event of its log, then one terminal record
     #[command(
         long_about = "Print the events a Task's log records as JSON lines on stdout, one \
-`af/task-event@4` document per line, and follow the Task until it settles — no writer holds it \
+`af/task-event@5` document per line, and follow the Task until it settles — no writer holds it \
 and no run of this host is starting — then print one terminal record and exit with the Task's \
 exit code, as `af task wait` does: its outcome's (`af help exit-codes`), 4 for a Task that waits \
 for a person.\n\nAn event line (`record: event`) is one event of the Task's log, in the order \
@@ -2035,7 +2062,10 @@ of their whole diagnostic and stderr, and as the last line the one command to ru
 cold, its warm layer (key, lock, source groups, build and test phases, an eviction and its \
 cause), the step that stopped it, the wall the kernel stopped it at (`stopped at its 90 min wall \
 after 88 min`, and what to do next) or `never started`, its failing and flaky tests and the \
-last 40 lines of its stderr; with --json, one `af/task-checks@4` document.",
+last 40 lines of its stderr; with --json, one `af/task-checks@4` document.\n\n\
+With --context, a confirmed direct Task can be read from the attached cluster even when \
+this client has no local Task Store. --json prints one `af/cluster-task-status@7` document \
+for the cluster confirmation, observed placement, execution and Decision.",
         after_long_help = "Examples:\n  af task show pagination-cli   # needs: Task pagination-cli\n  \
 af task show pagination-cli --checks   # needs: Task pagination-cli\n  \
 af task show pagination-cli --json   # needs: Task pagination-cli"
@@ -2043,6 +2073,9 @@ af task show pagination-cli --json   # needs: Task pagination-cli"
     Show {
         /// Task id
         task_id: String,
+        /// Read the Task in this cluster context
+        #[arg(long, value_name = "NAME", help_heading = "Selector")]
+        context: Option<String>,
         /// Print the gate's last check receipt: each check, its failing tests and its stderr
         #[arg(long)]
         checks: bool,
@@ -2460,7 +2493,7 @@ Finished Tasks go through the Store's own collection, so each keeps its tombston
         /// Remove what the preview names (default: preview only)
         #[arg(long)]
         apply: bool,
-        /// Machine-readable af/storage-prune@4
+        /// Machine-readable af/storage-prune@5
         #[arg(long)]
         json: bool,
     },
@@ -3278,6 +3311,49 @@ mod tests {
         assert!(!help.contains("--campaign"));
     }
 
+    #[test]
+    fn provider_kind_parser_drives_help_completion_and_refusal() {
+        let kinds: std::collections::BTreeSet<_> =
+            crate::providers::registered_kind_names().collect();
+        assert!(kinds.contains("fixture-cli"));
+        for command in [
+            &["detect"][..],
+            &["setup", "example"],
+            &["add", "example"],
+            &["auth", "begin", "example"],
+            &["auth", "status", "example"],
+            &["auth", "cancel", "example"],
+        ] {
+            let mut args = vec!["af", "provider"];
+            args.extend(command);
+            let help = Af::try_parse_from(args.iter().copied().chain(["--help"]))
+                .expect_err("help response");
+            assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+            for &kind in &kinds {
+                assert!(help.to_string().contains(kind), "{command:?}: {help}");
+            }
+
+            args.push("--kind");
+            let invalid = Af::try_parse_from(args.iter().copied().chain(["unregistered"]))
+                .expect_err("unknown kind must fail parsing");
+            assert_eq!(invalid.kind(), clap::error::ErrorKind::InvalidValue);
+
+            args.push("");
+            let completions = clap_complete::engine::complete(
+                &mut Af::command(),
+                args.iter().map(std::ffi::OsString::from).collect(),
+                args.len() - 1,
+                None,
+            )
+            .unwrap();
+            let completed: std::collections::BTreeSet<_> = completions
+                .iter()
+                .map(|candidate| candidate.get_value().to_str().unwrap())
+                .collect();
+            assert_eq!(completed, kinds, "{command:?}");
+        }
+    }
+
     /// `af provider doctor` takes the selectors admission reads and nothing a Task file,
     /// bindings or `render` take.
     #[test]
@@ -3318,6 +3394,28 @@ mod tests {
             .collect();
         assert_eq!(names[..2], ["status", "update"]);
         assert_eq!(names.last(), Some(&"optimize"));
+    }
+
+    #[test]
+    fn cluster_artifact_subcommands_describe_their_operations() {
+        let root = super::Af::command();
+        let cluster = root.find_subcommand("cluster").unwrap();
+        let artifacts = cluster.find_subcommand("artifacts").unwrap();
+        for command in [
+            artifacts,
+            cluster.find_subcommand("artifact-serve").unwrap(),
+        ]
+        .into_iter()
+        .chain(artifacts.get_subcommands())
+        {
+            assert!(
+                command
+                    .get_about()
+                    .is_some_and(|help| !help.to_string().trim().is_empty()),
+                "missing description for {}",
+                command.get_name()
+            );
+        }
     }
 
     /// Every argument of every visible command says what it is: `--help` is a command's

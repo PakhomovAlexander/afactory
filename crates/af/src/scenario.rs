@@ -201,11 +201,14 @@ af scenario experiment-source --file source.json --repo /project \\\n    --task-
     },
     /// Record a Run of the reviewed pin; --execute drives it until it settles or waits
     #[command(
-        override_usage = "af scenario start <RUN_ID> --file FILE --authority POLICY\n                  --inputs FILE --confirm-pin REVISION [OPTIONS]"
+        override_usage = "af scenario start <RUN_ID> --file FILE --authority POLICY\n                  --inputs FILE --confirm-pin REVISION [--context NAME] [OPTIONS]"
     )]
     Start {
-        /// Local Run label in the selected Scenario Store
+        /// Run label in the selected local Store or cluster namespace
         run_id: String,
+        /// Explicit cluster profile for distributed Scenario Runs
+        #[arg(long, conflicts_with_all = ["state", "now"])]
+        context: Option<String>,
         #[command(flatten)]
         definition: Definition,
         /// JSON object of concrete typed root inputs (receipts cannot be supplied as root inputs)
@@ -228,8 +231,11 @@ af scenario experiment-source --file source.json --repo /project \\\n    --task-
     },
     /// Inspect a durable Run, including pinned definitions, intents, child progress and evidence
     Show {
-        /// Local Run label in the selected Scenario Store
+        /// Run label in the selected local Store or cluster namespace
         run_id: String,
+        /// Explicit cluster profile for distributed Scenario Runs
+        #[arg(long, conflicts_with_all = ["state", "now"])]
+        context: Option<String>,
         #[command(flatten)]
         inspect: Inspect,
     },
@@ -240,8 +246,11 @@ af scenario experiment-source --file source.json --repo /project \\\n    --task-
     },
     /// Resume the pinned Run, reconciling any uncertain effects before retrying
     Resume {
-        /// Local Run label in the selected Scenario Store
+        /// Run label in the selected local Store or cluster namespace
         run_id: String,
+        /// Explicit cluster profile for distributed Scenario Runs
+        #[arg(long, conflicts_with_all = ["state", "now"])]
+        context: Option<String>,
         #[command(flatten)]
         inspect: Inspect,
     },
@@ -264,8 +273,11 @@ af scenario experiment-source --file source.json --repo /project \\\n    --task-
     },
     /// Stop new dispatch and request active Task cancellation; retains effects and receipts
     Cancel {
-        /// Local Run label in the selected Scenario Store
+        /// Run label in the selected local Store or cluster namespace
         run_id: String,
+        /// Explicit cluster profile for distributed Scenario Runs
+        #[arg(long, conflicts_with_all = ["state", "now"])]
+        context: Option<String>,
         /// Accountable cancellation reason retained with the Run
         #[arg(long)]
         reason: String,
@@ -325,6 +337,15 @@ pub(crate) enum AntCommand {
     Validate {
         #[command(flatten)]
         definition: Definition,
+        /// Validate registration for this cluster profile
+        #[arg(long)]
+        context: Option<String>,
+        /// Review a replacement of the current cluster schedule or authority
+        #[arg(long, requires = "context")]
+        replace: bool,
+        /// Policy when an earlier cluster occurrence has active work
+        #[arg(long, requires = "context")]
+        overlap: Option<crate::cluster::ant::Overlap>,
         #[command(flatten)]
         inspect: Inspect,
     },
@@ -335,6 +356,15 @@ pub(crate) enum AntCommand {
         /// Exact Ant revision printed by validate, including policy and timezone data
         #[arg(long)]
         confirm_pin: String,
+        /// Register in this cluster profile
+        #[arg(long)]
+        context: Option<String>,
+        /// Review a replacement of the current cluster schedule or authority
+        #[arg(long, requires = "context")]
+        replace: bool,
+        /// Policy when an earlier cluster occurrence has active work
+        #[arg(long, requires = "context")]
+        overlap: Option<crate::cluster::ant::Overlap>,
         #[command(flatten)]
         inspect: Inspect,
     },
@@ -342,6 +372,12 @@ pub(crate) enum AntCommand {
     Show {
         /// Ant label in the selected Scenario Store
         ant_id: String,
+        /// Read the registration from this cluster profile
+        #[arg(long)]
+        context: Option<String>,
+        /// Read a durable cluster occurrence by its exact digest
+        #[arg(long, requires = "context")]
+        occurrence: Option<String>,
         #[command(flatten)]
         inspect: Inspect,
     },
@@ -354,6 +390,9 @@ pub(crate) enum AntCommand {
     Enable {
         /// Ant label in the selected Scenario Store
         ant_id: String,
+        /// Change the Ant in this cluster profile
+        #[arg(long)]
+        context: Option<String>,
         #[command(flatten)]
         inspect: Inspect,
     },
@@ -361,6 +400,9 @@ pub(crate) enum AntCommand {
     Pause {
         /// Ant label in the selected Scenario Store
         ant_id: String,
+        /// Change the Ant in this cluster profile
+        #[arg(long)]
+        context: Option<String>,
         #[command(flatten)]
         inspect: Inspect,
     },
@@ -368,11 +410,36 @@ pub(crate) enum AntCommand {
     Disable {
         /// Ant label in the selected Scenario Store
         ant_id: String,
+        /// Change the Ant in this cluster profile
+        #[arg(long)]
+        context: Option<String>,
+        #[command(flatten)]
+        inspect: Inspect,
+    },
+    /// Cancel the exact active cluster child and retain its completed effects
+    CancelActive {
+        /// Ant label in the selected cluster profile
+        ant_id: String,
+        /// Cluster profile holding the child Run
+        #[arg(long, value_name = "CTX")]
+        context: String,
+        /// Exact child Run ID from show
+        #[arg(long)]
+        run_id: String,
+        /// Accountable cancellation reason
+        #[arg(long)]
+        reason: String,
         #[command(flatten)]
         inspect: Inspect,
     },
     /// Admit due occurrences and drive active Runs, reporting busy or refused bindings
     Tick {
+        /// Drive only this registered cluster Ant
+        #[arg(long, requires = "context")]
+        ant: Option<String>,
+        /// Select the cluster profile
+        #[arg(long)]
+        context: Option<String>,
         #[command(flatten)]
         inspect: Inspect,
     },
@@ -599,6 +666,14 @@ fn normalize_targets(bundle: &mut Bundle) -> Result<()> {
     }
     Ok(())
 }
+fn print_cluster_run(record: &crate::cluster::scenario::Record, inspect: &Inspect) -> Result<i32> {
+    if inspect.json {
+        print(record, inspect)
+    } else {
+        print(&record.run, inspect)
+    }
+}
+
 fn print(value: &impl serde::Serialize, inspect: &Inspect) -> Result<i32> {
     let value = serde_json::to_value(value).map_err(|e| e.to_string())?;
     if inspect.json {
@@ -787,6 +862,7 @@ pub(crate) fn scenario(command: ScenarioCommand) -> Result<i32> {
         } => print(&pin(&definition)?, &inspect),
         ScenarioCommand::Start {
             run_id,
+            context,
             definition,
             inputs,
             confirm_pin,
@@ -804,6 +880,13 @@ pub(crate) fn scenario(command: ScenarioCommand) -> Result<i32> {
                 !require_startup_scope || pin.policy.implementation_startup.is_some(),
                 "Implementation startup scope is required but absent",
             )?;
+            if context.is_some() {
+                require(
+                    pin.policy.implementation_startup.is_none()
+                        && poll_ms == af_scenario::driver::DEFAULT_POLL_MS,
+                    "Cluster Scenario start supports manual resume and no startup scope",
+                )?;
+            }
             af_scenario::driver::validate_schedule(&pin, poll_ms)?;
             require(
                 !backlog::reserved(&run_id),
@@ -819,6 +902,10 @@ pub(crate) fn scenario(command: ScenarioCommand) -> Result<i32> {
                 at(&inspect)?,
                 None,
             )?;
+            if let Some(context) = context {
+                let record = crate::cluster::scenario::start(&context, run, execute)?;
+                return print_cluster_run(&record, &inspect);
+            }
             let store = Store::open(Arc::new(AfHost), inspect.state.as_deref(), true)?;
             runtime::reconcile_pending(&store, run.created_unix_ms)?;
             let run = store.update(|world| {
@@ -840,21 +927,41 @@ pub(crate) fn scenario(command: ScenarioCommand) -> Result<i32> {
             };
             print(&run, &inspect)
         }
-        ScenarioCommand::Show { run_id, inspect } => {
-            let world = Store::open(Arc::new(AfHost), inspect.state.as_deref(), false)?.read()?;
+        ScenarioCommand::Show {
+            run_id,
+            context,
+            inspect,
+        } => {
+            if let Some(context) = context {
+                return print_cluster_run(
+                    &crate::cluster::scenario::show(&context, &run_id)?,
+                    &inspect,
+                );
+            }
+            let world = Store::inspect(Arc::new(AfHost), inspect.state.as_deref())?;
             print(
                 world.runs.get(&run_id).ok_or("Scenario Run not found")?,
                 &inspect,
             )
         }
         ScenarioCommand::List { inspect } => {
-            let world = Store::open(Arc::new(AfHost), inspect.state.as_deref(), false)?.read()?;
+            let world = Store::inspect(Arc::new(AfHost), inspect.state.as_deref())?;
             print(
                 &serde_json::json!({"schema":"af/scenario-list@12","runs":world.runs}),
                 &inspect,
             )
         }
-        ScenarioCommand::Resume { run_id, inspect } => {
+        ScenarioCommand::Resume {
+            run_id,
+            context,
+            inspect,
+        } => {
+            if let Some(context) = context {
+                return print_cluster_run(
+                    &crate::cluster::scenario::resume(&context, &run_id)?,
+                    &inspect,
+                );
+            }
             let store = Store::open(Arc::new(AfHost), inspect.state.as_deref(), false)?;
             let scoped = store
                 .read()?
@@ -904,9 +1011,16 @@ pub(crate) fn scenario(command: ScenarioCommand) -> Result<i32> {
         }
         ScenarioCommand::Cancel {
             run_id,
+            context,
             reason,
             inspect,
         } => {
+            if let Some(context) = context {
+                return print_cluster_run(
+                    &crate::cluster::scenario::cancel(&context, &run_id, reason)?,
+                    &inspect,
+                );
+            }
             let store = Store::open(Arc::new(AfHost), inspect.state.as_deref(), false)?;
             print(
                 &runtime::cancel(&store, &run_id, reason, at(&inspect)?)?,
@@ -968,13 +1082,42 @@ pub(crate) fn ant(command: AntCommand) -> Result<i32> {
         AntCommand::Output { id, view, inspect } => output(&id, true, &view, &inspect),
         AntCommand::Validate {
             definition,
+            context,
+            replace,
+            overlap,
             inspect,
-        } => print(&ant_pin(&definition)?, &inspect),
+        } => {
+            if let Some(context) = context {
+                check_cluster_ant_options(&inspect)?;
+                let registration = crate::cluster::ant::plan(
+                    &context,
+                    ant_pin(&definition)?,
+                    overlap.unwrap_or_default(),
+                    replace,
+                )?;
+                return print(&registration, &inspect);
+            }
+            print(&ant_pin(&definition)?, &inspect)
+        }
         AntCommand::Add {
             definition,
             confirm_pin,
+            context,
+            replace,
+            overlap,
             inspect,
         } => {
+            if let Some(context) = context {
+                check_cluster_ant_options(&inspect)?;
+                let registration = crate::cluster::ant::add(
+                    &context,
+                    ant_pin(&definition)?,
+                    overlap.unwrap_or_default(),
+                    replace,
+                    &confirm_pin,
+                )?;
+                return print(&registration, &inspect);
+            }
             let pin = ant_pin(&definition)?;
             require(
                 pin.revision == confirm_pin,
@@ -990,7 +1133,22 @@ pub(crate) fn ant(command: AntCommand) -> Result<i32> {
             })?;
             print(&ant, &inspect)
         }
-        AntCommand::Show { ant_id, inspect } => {
+        AntCommand::Show {
+            ant_id,
+            context,
+            occurrence,
+            inspect,
+        } => {
+            if let Some(context) = context {
+                check_cluster_ant_options(&inspect)?;
+                if let Some(occurrence) = occurrence {
+                    return print(
+                        &crate::cluster::ant::show_occurrence(&context, &ant_id, &occurrence)?,
+                        &inspect,
+                    );
+                }
+                return print(&crate::cluster::ant::show(&context, &ant_id)?, &inspect);
+            }
             let store = Store::open(Arc::new(AfHost), inspect.state.as_deref(), false)?;
             let world = store.read()?;
             print(
@@ -1016,10 +1174,46 @@ pub(crate) fn ant(command: AntCommand) -> Result<i32> {
                 &inspect,
             )
         }
-        AntCommand::Enable { ant_id, inspect } => change(&ant_id, AntMode::Enabled, &inspect),
-        AntCommand::Pause { ant_id, inspect } => change(&ant_id, AntMode::Paused, &inspect),
-        AntCommand::Disable { ant_id, inspect } => change(&ant_id, AntMode::Disabled, &inspect),
-        AntCommand::Tick { inspect } => {
+        AntCommand::Enable {
+            ant_id,
+            context,
+            inspect,
+        } => change(&ant_id, AntMode::Enabled, context.as_deref(), &inspect),
+        AntCommand::Pause {
+            ant_id,
+            context,
+            inspect,
+        } => change(&ant_id, AntMode::Paused, context.as_deref(), &inspect),
+        AntCommand::Disable {
+            ant_id,
+            context,
+            inspect,
+        } => change(&ant_id, AntMode::Disabled, context.as_deref(), &inspect),
+        AntCommand::CancelActive {
+            ant_id,
+            context,
+            run_id,
+            reason,
+            inspect,
+        } => {
+            check_cluster_ant_options(&inspect)?;
+            print(
+                &crate::cluster::ant::cancel_active(&context, &ant_id, &run_id, &reason)?,
+                &inspect,
+            )
+        }
+        AntCommand::Tick {
+            ant,
+            context,
+            inspect,
+        } => {
+            if let Some(context) = context {
+                check_cluster_ant_options(&inspect)?;
+                return print(
+                    &crate::cluster::ant::tick(&context, ant.as_deref())?,
+                    &inspect,
+                );
+            }
             let now = at(&inspect)?;
             let store = Store::open(Arc::new(AfHost), inspect.state.as_deref(), false)?;
             let runtime::Tick {
@@ -1034,6 +1228,13 @@ pub(crate) fn ant(command: AntCommand) -> Result<i32> {
             )
         }
     }
+}
+
+fn check_cluster_ant_options(inspect: &Inspect) -> Result<()> {
+    require(
+        inspect.state.is_none() && inspect.now.is_none(),
+        "Cluster Ant commands cannot use --state or --now",
+    )
 }
 fn ant_inspection(
     ant: &AntState,
@@ -1060,7 +1261,11 @@ fn ant_inspection(
     );
     Ok(value)
 }
-fn change(id: &str, state: AntMode, inspect: &Inspect) -> Result<i32> {
+fn change(id: &str, state: AntMode, context: Option<&str>, inspect: &Inspect) -> Result<i32> {
+    if let Some(context) = context {
+        check_cluster_ant_options(inspect)?;
+        return print(&crate::cluster::ant::change(context, id, state)?, inspect);
+    }
     let store = Store::open(Arc::new(AfHost), inspect.state.as_deref(), false)?;
     let now = at(inspect)?;
     let ant = store.update(|world| {

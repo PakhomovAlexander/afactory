@@ -547,7 +547,10 @@ fn absent_gate_is_a_refusal_and_help_is_self_contained() {
 /// at `root/providers.toml`; `AF_PROVIDERS_FILE` points `af` at it.
 fn registry(root: &Path, providers: &[(&str, &str)]) -> PathBuf {
     std::fs::create_dir_all(root).unwrap();
-    let mut text = "version = 4\n".to_string();
+    let mut text = format!(
+        "version = {}\n",
+        af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION
+    );
     for (id, kind) in providers {
         let auth = root.join(format!("auth-{id}"));
         std::fs::create_dir_all(&auth).unwrap();
@@ -1526,8 +1529,9 @@ fn task_onboarding_requires_codex_even_with_only_claude_registered() {
     let applied = task_onboard(&repo, &provider, &["--apply", "--json"]);
     assert!(applied.status.success(), "{}", stderr(&applied));
     let catalog = std::fs::read_to_string(repo.join(".af/task-catalog.toml")).unwrap();
+    let sol = crate::issue_workflows::model_profile().sol;
     for (worker, model) in [
-        ("implementer", "gpt-6.1-sol"),
+        ("implementer", sol.as_str()),
         ("bugs", "claude-opus-5-5"),
         ("correctness", "claude-opus-5-5"),
         ("evaluator", "gpt-6.1-terra"),
@@ -1864,7 +1868,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'cached_inp
         );
         assert_eq!(ledger.coverage, "complete", "{:?}", ledger.coverage_reasons);
         assert!(!ledger.findings.is_empty());
-        let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
         let plan: af_contracts::task::plan::ExecutionPlan = serde_json::from_value(
             cas.get_artifact(first["plan_id"].as_str().unwrap())
                 .unwrap()
@@ -1882,7 +1886,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'cached_inp
             else {
                 panic!("Finding lost its original reviewer");
             };
-            let af_contracts::task::plan::WorkerExecutionV3::Model { model, .. } =
+            let af_contracts::task::plan::WorkerExecutionV4::Model { model, .. } =
                 &plan.bindings[slot].execution
             else {
                 panic!("Expected the fixture's model binding");
@@ -1902,7 +1906,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'cached_inp
         assert_eq!(planned["chargeable_tokens"], "0");
         let source_state =
             af_store::EventStore::open_read_only(state.join("events.sqlite")).unwrap();
-        let source_cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+        let source_cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
         let original = source_state
             .task_projection(&source_cas, id)
             .unwrap()
@@ -1958,7 +1962,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'cached_inp
         let finished: serde_json::Value = serde_json::from_slice(&finished.stdout).unwrap();
         assert_eq!(finished["attempts"], 4);
         assert_eq!(finished["chargeable_tokens"], "36");
-        let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
         let ledger = |value: &serde_json::Value| {
             let round = value["result"]["outputs"]["review"]["artifact_ids"][0]
                 .as_str()

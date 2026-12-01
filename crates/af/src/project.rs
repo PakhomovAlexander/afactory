@@ -96,6 +96,7 @@ pub(crate) fn resolve_task_workspace(
 ) -> Result<crate::cli::TaskCommand, String> {
     use crate::cli::TaskCommand as T;
     let selector: Option<(&Path, &mut Option<String>, &mut Option<PathBuf>)> = match &mut command {
+        T::Eligibility(_) => None,
         T::Start {
             repo,
             state,

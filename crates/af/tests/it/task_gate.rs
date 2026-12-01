@@ -2,6 +2,7 @@
 //! CPUs, the steps by stage, the flaky tests a gate reran alone, and `af task run ID
 //! --retry-gate`, which runs a failed gate again on the same sealed candidate.
 
+use af_contracts::schema_versions::TASK_INSPECTION_FILE;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -334,10 +335,7 @@ fn a_failed_gate_is_retried_on_the_same_candidate_and_continues_into_review() {
         "{shown}"
     );
     let before = fixture.show_json("gate-retry");
-    crate::schemas::valid(
-        &crate::schemas::validator("task-inspection-v22.json"),
-        &before,
-    );
+    crate::schemas::valid(&crate::schemas::validator(TASK_INSPECTION_FILE), &before);
     assert_eq!(before["result"]["domain_conclusion"], "changes_requested");
     assert_eq!(before["state"]["next_action"], retry.as_str());
     // The JSON carries the facts the text prints under `gate`: the check report, by stage and
@@ -391,7 +389,11 @@ fn a_failed_gate_is_retried_on_the_same_candidate_and_continues_into_review() {
     }
 
     fixture.fail_preflight(false);
-    let (code, stdout, stderr) = fixture.af(&["task", "run", "gate-retry", "--retry-gate"]);
+    let scratch = tempfile::tempdir_in(directory.path()).unwrap();
+    let (code, stdout, stderr) = fixture.af_env(
+        &[("TMPDIR", scratch.path().to_str().unwrap())],
+        &["task", "run", "gate-retry", "--retry-gate"],
+    );
     assert_eq!(code, 0, "{stderr}\n{stdout}");
     assert!(
         stderr.contains("retrying gate root.nodes.check of Task gate-retry on the same candidate"),
@@ -411,10 +413,7 @@ fn a_failed_gate_is_retried_on_the_same_candidate_and_continues_into_review() {
     );
     assert!(!stdout.contains("--retry-gate"), "{stdout}");
     let after = fixture.show_json("gate-retry");
-    crate::schemas::valid(
-        &crate::schemas::validator("task-inspection-v22.json"),
-        &after,
-    );
+    crate::schemas::valid(&crate::schemas::validator(TASK_INSPECTION_FILE), &after);
     assert_eq!(after["result"]["domain_conclusion"], "verified");
     // The retry history and the passing gate's own report, under `gate`.
     let [retry] = after["gate"]["retries"].as_array().unwrap().as_slice() else {
@@ -474,7 +473,10 @@ fn a_failed_gate_is_retried_on_the_same_candidate_and_continues_into_review() {
     );
 
     // A verified Task has no failed gate left to retry.
-    let (code, stdout, stderr) = fixture.af(&["task", "run", "gate-retry", "--retry-gate"]);
+    let (code, stdout, stderr) = fixture.af_env(
+        &[("TMPDIR", scratch.path().to_str().unwrap())],
+        &["task", "run", "gate-retry", "--retry-gate"],
+    );
     assert_eq!(code, 1, "{stdout}");
     assert!(
         stderr.trim_end().ends_with(
@@ -485,7 +487,8 @@ fn a_failed_gate_is_retried_on_the_same_candidate_and_continues_into_review() {
 }
 
 /// A Task whose checks passed and whose evaluator rejected the candidate did not end at a gate:
-/// `--retry-gate` refuses it in one sentence and records nothing.
+/// `--retry-gate` refuses it in one sentence and records nothing, even when housekeeping
+/// also reports a stale sandbox.
 #[test]
 fn retry_gate_refuses_a_task_its_evaluator_rejected() {
     let directory = tempfile::tempdir().unwrap();
@@ -495,20 +498,35 @@ fn retry_gate_refuses_a_task_its_evaluator_rejected() {
     let (_, shown, _) = fixture.af(&["task", "show", "evaluator-rejected"]);
     assert!(!shown.contains("--retry-gate"), "{shown}");
     let before = fixture.show_json("evaluator-rejected");
-    let (code, stdout, stderr) = fixture.af(&["task", "run", "evaluator-rejected", "--retry-gate"]);
-    assert_eq!(code, 1, "{stdout}");
-    assert!(
-        stderr.trim_end().ends_with(
-            ": Task evaluator-rejected cannot retry its gate: its checks passed, so its last \
-             failure was not a gate; --retry-gate runs only a failed check again."
-        ),
-        "{stderr}"
-    );
-    assert_eq!(
-        fixture.show_json("evaluator-rejected"),
-        before,
-        "nothing was recorded"
-    );
+    let scratch = tempfile::tempdir_in(directory.path()).unwrap();
+    let scratch = scratch.path().canonicalize().unwrap();
+    let stale = scratch.join("af-sandbox-2000000000-retry-test");
+    let refusal = "af task: Task evaluator-rejected cannot retry its gate: its checks passed, \
+                   so its last failure was not a gate; --retry-gate runs only a failed check again.\n";
+    for with_stale in [false, true] {
+        let mut expected = refusal.to_owned();
+        if with_stale {
+            std::fs::create_dir(&stale).unwrap();
+            std::fs::write(stale.join("leftover"), b"abandoned").unwrap();
+            expected.push_str(&format!(
+                "af: removed 1 stale sandbox directory left by exited processes under {}\n",
+                scratch.display()
+            ));
+        }
+        let (code, stdout, stderr) = fixture.af_env(
+            &[("TMPDIR", scratch.to_str().unwrap())],
+            &["task", "run", "evaluator-rejected", "--retry-gate"],
+        );
+        assert_eq!(code, 1, "{stdout}\n{stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+        assert_eq!(stderr, expected);
+        assert!(!stale.exists());
+        assert_eq!(
+            fixture.show_json("evaluator-rejected"),
+            before,
+            "nothing was recorded"
+        );
+    }
 }
 
 /// The gate of a reviewed implementation runs inside its review child Pipeline, before both
@@ -1254,10 +1272,7 @@ fn a_passed_gate_s_evidence_is_its_report_s_not_its_preflight_fixtures() {
     let (code, stdout, stderr) = fixture.start();
     assert_eq!(code, 0, "{stderr}\n{stdout}");
     let shown = fixture.show_json("nested-pass");
-    crate::schemas::valid(
-        &crate::schemas::validator("task-inspection-v22.json"),
-        &shown,
-    );
+    crate::schemas::valid(&crate::schemas::validator(TASK_INSPECTION_FILE), &shown);
     let gate = &shown["gate"];
     assert_eq!(gate["status"], "passed", "{shown:#}");
     assert_eq!(gate["failed_tests"], json!([]), "{shown:#}");
@@ -1321,10 +1336,7 @@ fn a_failed_gate_names_the_tests_its_report_names_not_its_preflight_fixtures() {
     let (code, stdout, stderr) = fixture.start();
     assert_eq!(code, 5, "{stderr}\n{stdout}");
     let shown = fixture.show_json("nested-fail");
-    crate::schemas::valid(
-        &crate::schemas::validator("task-inspection-v22.json"),
-        &shown,
-    );
+    crate::schemas::valid(&crate::schemas::validator(TASK_INSPECTION_FILE), &shown);
     assert_eq!(shown["state"]["cause"], "check_failed", "{shown:#}");
     let gate = &shown["gate"];
     assert_eq!(gate["status"], "failed");

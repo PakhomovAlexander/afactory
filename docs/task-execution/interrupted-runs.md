@@ -91,7 +91,7 @@ independent_from = []
 
 `recovery_attempts` is 0 to 8; absence means one recovery. Every Pipeline uses
 [`af.pipeline/6`](../../schemas/pipeline-definition-v6.json), and every compiled graph uses
-[`af.compiled-task/6`](../../schemas/compiled-task-v6.json), with or without a Brief, recovery
+[`af.compiled-task/7`](../../schemas/compiled-task-v7.json), with or without a Brief, recovery
 allowance or structured acceptance. The capability fields remain explicit. Retired Pipeline `/1`
 through `/4` and compiled-graph `/1` through `/3` inputs are refused without migration. A child
 slot bound to a parent slot may not allow more recoveries than the child declares.
@@ -141,7 +141,7 @@ next: af task run pagination-cli
 ```
 
 `af task list` prints the same state and `run` as its next command. Their `--json` documents,
-`af/task-inspection@22` and `af/task-list-entry@5`, carry it as `state`: `phase` `abandoned`,
+`af/task-inspection@24` and `af/task-list-entry@5`, carry it as `state`: `phase` `abandoned`,
 `outcome` `cancelled`, `cause` `writer_lost` or `host_cancelled`, and `next_action`; the
 top-level `phase` keeps the phase the Task recorded. A node past its allowance makes
 `next_action` `af task start --file TASK_FILE`.

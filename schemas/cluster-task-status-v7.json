@@ -1,0 +1,256 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:cluster-task-status:7",
+  "title": "Native direct Task confirmation, execution and Decision",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema","metadata_revision","status","missing_hosts","confirmation","execution","decision","answer"],
+  "properties": {
+    "schema": {"const": "af/cluster-task-status@7"},
+    "metadata_revision": {"type": "string","pattern": "^[1-9][0-9]{0,19}$"},
+    "status": {
+      "enum": ["compute_queued","placement_wait","artifact_wait","computing","reconciliation_required","gate_queued","building","publishing","awaiting_decision","finish_queued","finishing","completed","failed","rejected"]
+    },
+    "missing_hosts": {"type": "object","propertyNames": {"$ref": "#/$defs/node"},"additionalProperties": {"$ref": "#/$defs/label"}},
+    "confirmation": {"$ref": "#/$defs/confirmation"},
+    "execution": {"$ref": "#/$defs/execution"},
+    "decision": {"anyOf": [{"$ref": "#/$defs/decision"},{"type": "null"}]},
+    "answer": {"anyOf": [{"$ref": "#/$defs/answer"},{"type": "null"}]}
+  },
+  "if": {
+    "properties": {"status": {"const": "placement_wait"}}
+  },
+  "then": {
+    "properties": {"missing_hosts": {"minProperties": 1}}
+  },
+  "else": {
+    "properties": {"missing_hosts": {"maxProperties": 0}}
+  },
+  "$defs": {
+    "name": {"type": "string","pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"},
+    "node": {"type": "string","maxLength": 1024,"pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}(\\.[A-Za-z0-9][A-Za-z0-9_-]{0,127})*$"},
+    "label": {"type": "string","pattern": "^[A-Za-z0-9_-]{1,64}$"},
+    "digest": {"type": "string","pattern": "^sha256:[a-f0-9]{64}$"},
+    "confirmation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema","task_id","owner","plan_id","task_revision_id","source_snapshot_id","namespace_id","placement","authority","limits","steps","parent"],
+      "properties": {
+        "schema": {"const": "af/cluster-task-confirmation@3"},
+        "task_id": {"$ref": "#/$defs/name"},
+        "owner": {"$ref": "#/$defs/digest"},
+        "plan_id": {"$ref": "#/$defs/digest"},
+        "task_revision_id": {"$ref": "#/$defs/digest"},
+        "source_snapshot_id": {"$ref": "#/$defs/digest"},
+        "namespace_id": {"$ref": "#/$defs/digest"},
+        "placement": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["schema","context","attach_plan_id","required_hosts"],
+          "properties": {
+            "schema": {"const": "af/cluster-task-placement@1"},
+            "context": {"$ref": "#/$defs/label"},
+            "attach_plan_id": {"$ref": "#/$defs/digest"},
+            "required_hosts": {
+              "type": "object",
+              "maxProperties": 128,
+              "propertyNames": {"$ref": "#/$defs/node"},
+              "additionalProperties": {"$ref": "#/$defs/label"}
+            }
+          }
+        },
+        "authority": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["policy_id","allowed_effects","data_destinations"],
+          "properties": {
+            "policy_id": {"$ref": "#/$defs/digest"},
+            "allowed_effects": {"type": "array","uniqueItems": true,"items": {"$ref": "#/$defs/name"}},
+            "data_destinations": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {"anyOf": [{"$ref": "#/$defs/name"},{"type": "string","pattern": "^github:[^/]+/[^/]+$"}]}
+            }
+          }
+        },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tokens","max_attempts","deadline_unix_ms","verification"],
+          "properties": {
+            "tokens": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+            "max_attempts": {"type": "integer","minimum": 1,"maximum": 4294967295},
+            "deadline_unix_ms": {"type": "integer","minimum": 1,"maximum": 9007199254740991},
+            "verification": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["tokens","attempts","wall_ms"],
+              "properties": {
+                "tokens": {"type": "integer","minimum": 0,"maximum": 9007199254740991},
+                "attempts": {"type": "integer","minimum": 0,"maximum": 4294967295},
+                "wall_ms": {"type": "integer","minimum": 0,"maximum": 9007199254740991}
+              }
+            }
+          }
+        },
+        "parent": {"anyOf": [{"type": "null"}, {"$ref": "urn:af:schema:cluster-scenario-child:1"}]},
+        "steps": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"$ref": "#/$defs/node"},
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["capability","required_host"],
+            "properties": {"capability": {"enum": ["compute","build"]},"required_host": {"anyOf": [{"$ref": "#/$defs/label"},{"type": "null"}]}}
+          }
+        }
+      }
+    },
+    "revision": {"type": "string","pattern": "^[1-9][0-9]{0,19}$"},
+    "worker": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema","worker","epoch","host","capability","os","arch"],
+      "properties": {
+        "schema": {"const": "af/cluster-worker-presence@1"},
+        "worker": {"$ref": "#/$defs/label"},
+        "epoch": {"type": "integer","minimum": 1},
+        "host": {"$ref": "#/$defs/label"},
+        "capability": {"enum": ["compute","build"]},
+        "os": {"$ref": "#/$defs/label"},
+        "arch": {"$ref": "#/$defs/label"}
+      }
+    },
+    "object": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cluster","generation","namespace","version","content_id","length"],
+      "properties": {
+        "cluster": {"$ref": "#/$defs/revision"},
+        "generation": {"$ref": "#/$defs/label"},
+        "namespace": {"$ref": "#/$defs/label"},
+        "version": {"$ref": "#/$defs/label"},
+        "content_id": {"$ref": "#/$defs/digest"},
+        "length": {"type": "integer","minimum": 0,"maximum": 67108864}
+      }
+    },
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["compute","package","snapshot"],
+      "properties": {"compute": {"$ref": "#/$defs/worker"},"package": {"$ref": "#/$defs/object"},"snapshot": {"$ref": "#/$defs/digest"}}
+    },
+    "gate_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["candidate","builder","package","receipt","passed"],
+      "properties": {
+        "candidate": {"$ref": "#/$defs/candidate"},
+        "builder": {"$ref": "#/$defs/worker"},
+        "package": {"$ref": "#/$defs/object"},
+        "receipt": {"$ref": "#/$defs/digest"},
+        "passed": {"type": "boolean"}
+      }
+    },
+    "finish_assignment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["worker","generation"],
+      "properties": {
+        "worker": {"$ref": "#/$defs/worker"},
+        "generation": {"type": "integer","minimum": 1,"maximum": 9007199254740991}
+      }
+    },
+    "completion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["assignment","package","result_id","report_id","accepted"],
+      "properties": {
+        "assignment": {"$ref": "#/$defs/finish_assignment"},
+        "package": {"$ref": "#/$defs/object"},
+        "result_id": {"$ref": "#/$defs/digest"},
+        "report_id": {"$ref": "#/$defs/digest"},
+        "accepted": {"type": "boolean"}
+      }
+    },
+    "execution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema","input","stage"],
+      "properties": {
+        "schema": {"const": "af/cluster-direct-execution@3"},
+        "input": {"$ref": "#/$defs/object"},
+        "artifact_unreadable": {"const": true},
+        "stage": {
+          "oneOf": [
+            {"type": "object","additionalProperties": false,"required": ["phase"],"properties": {"phase": {"const": "compute_queued"}}},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["phase","candidate"],
+              "properties": {"phase": {"const": "publishing"},"candidate": {"$ref": "#/$defs/candidate"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["phase","compute"],
+              "properties": {"phase": {"const": "computing"},"compute": {"$ref": "#/$defs/worker"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["phase","candidate"],
+              "properties": {"phase": {"const": "gate_queued"},"candidate": {"$ref": "#/$defs/candidate"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["phase","candidate","builder"],
+              "properties": {"phase": {"const": "building"},"candidate": {"$ref": "#/$defs/candidate"},"builder": {"$ref": "#/$defs/worker"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["phase","result"],
+              "properties": {"phase": {"const": "awaiting_decision"},"result": {"$ref": "#/$defs/gate_result"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["phase","result","assignment","provider_started"],
+              "properties": {"phase": {"const": "finishing"},"result": {"$ref": "#/$defs/gate_result"},"assignment": {"$ref": "#/$defs/finish_assignment"},"provider_started": {"type": "boolean"},"provider_reconciliation": {"const": true},"completion_package": {"$ref": "#/$defs/object"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["phase","result","completion"],
+              "properties": {"phase": {"const": "finished"},"result": {"$ref": "#/$defs/gate_result"},"completion": {"$ref": "#/$defs/completion"}}
+            }
+          ]
+        }
+      }
+    },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id","revision","result","passed"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name"},
+        "revision": {"$ref": "#/$defs/revision"},
+        "result": {"$ref": "#/$defs/digest"},
+        "passed": {"type": "boolean"}
+      }
+    },
+    "answer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema","result","choice"],
+      "properties": {
+        "schema": {"const": "af/cluster-direct-decision@1"},
+        "result": {"$ref": "#/$defs/digest"},
+        "choice": {"enum": ["accept","reject"]}
+      }
+    }
+  }
+}

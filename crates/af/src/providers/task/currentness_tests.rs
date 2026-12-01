@@ -800,3 +800,38 @@ fn a_cli_update_with_the_same_account_passes_and_the_capture_follows_it() {
         }]
     );
 }
+
+#[test]
+fn dispatch_refuses_unregistered_kinds_and_wrong_authority_before_spawning() {
+    let directory = crate::providers::fixture_fs::tempdir().unwrap();
+    let (program, spec) = fixture(ProviderKind::Codex, directory.path(), PUBLISH_READY);
+    let identity = identity(spec, program);
+    for (kind, authority) in [
+        (
+            "other-cli9",
+            ModelAuthorityV1::principal(Some("account".into())),
+        ),
+        (
+            "codex\n",
+            ModelAuthorityV1::principal(Some("account".into())),
+        ),
+        ("codex", ModelAuthorityV1::principal(None)),
+        (
+            "claude",
+            ModelAuthorityV1::principal(Some("account".into())),
+        ),
+    ] {
+        assert!(
+            identity
+                .adapter(&WorkerExecutionV4::Model {
+                    provider: "fixture".into(),
+                    provider_kind: kind.into(),
+                    model: "gpt-6-sol".into(),
+                    effort: "high".into(),
+                    authority,
+                })
+                .is_err()
+        );
+        assert!(unspawned(directory.path()));
+    }
+}

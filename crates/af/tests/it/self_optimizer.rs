@@ -1,5 +1,6 @@
 use crate::schemas;
 use crate::task_cli;
+use af_contracts::schema_versions::TASK_INSPECTION_FILE;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::Path;
@@ -31,7 +32,7 @@ fn af(repo: &Path, state: &Path, extra: &[&str]) -> Value {
 fn valid_inspection(value: &Value) {
     static SCHEMA: std::sync::OnceLock<jsonschema::Validator> = std::sync::OnceLock::new();
     schemas::valid(
-        SCHEMA.get_or_init(|| schemas::validator("task-inspection-v22.json")),
+        SCHEMA.get_or_init(|| schemas::validator(TASK_INSPECTION_FILE)),
         value,
     );
 }
@@ -610,7 +611,7 @@ fn light_strategy_generates_one_candidate_without_exposing_source_to_author_work
         "diagnose and propose run exactly once"
     );
     let task = waiting["task_id"].as_str().unwrap();
-    let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let store = af_store::EventStore::open_read_only(state.join("events.sqlite")).unwrap();
     let projection = store.task_projection(&cas, task).unwrap().unwrap();
     let execution = projection.execution.as_ref().unwrap();
@@ -936,7 +937,7 @@ fn light_cache_candidate_measures_real_latency_and_grounds_later_adoption_eviden
     assert_ne!(experiment.diagnose_source, experiment.cache_diagnose);
     let cache_policy = &experiment.cache_policy;
     let (repo, state) = (&fixture.repo, &fixture.state);
-    let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
 
     let cache_waiting = command_json(
         repo,
@@ -1239,7 +1240,10 @@ fn light_cache_candidate_measures_real_latency_and_grounds_later_adoption_eviden
         state,
         &["task", "show", task, "--repo", delivered.to_str().unwrap()],
     );
-    assert_eq!(adoption_projection["schema"], "af/task-inspection@22");
+    assert_eq!(
+        adoption_projection["schema"],
+        af_contracts::schema_versions::TASK_INSPECTION
+    );
     valid_inspection(&adoption_projection);
     let projected = adoption_projection["adoption_observations"]
         .as_array()
@@ -1484,7 +1488,7 @@ fn controlled_candidate_with_inputs(
         return;
     }
     if result["result"]["acceptance"] != "satisfied" {
-        let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+        let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
         for output in result["result"]["outputs"]
             .as_object()
             .into_iter()
@@ -1566,7 +1570,7 @@ fn controlled_candidate_with_inputs(
     }
     let analysis = af(&repo, &state, &["--execute"]);
     assert_eq!(analysis["result"]["acceptance"], "satisfied");
-    let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let economics_id = analysis["result"]["outputs"]["economics"]["artifact_ids"][0]
         .as_str()
         .unwrap();
@@ -1706,7 +1710,7 @@ fn approved_experiment_that_exceeds_parent_resources_becomes_explicit_non_succes
         .output()
         .unwrap();
     assert!(!refused.status.success());
-    let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let store = af_store::EventStore::open_read_only(state.join("events.sqlite")).unwrap();
     let projection = store.task_projection(&cas, task).unwrap().unwrap();
     assert_eq!(
@@ -1752,7 +1756,10 @@ fn experimental_cli_signs_registers_executes_and_imports_actual_child_receipt() 
     }
 
     let waiting = af(&repo, &state, &["--experiment", "--execute"]);
-    assert_eq!(waiting["schema"], "af/task-inspection@22");
+    assert_eq!(
+        waiting["schema"],
+        af_contracts::schema_versions::TASK_INSPECTION
+    );
     valid_inspection(&waiting);
     assert_eq!(waiting["attempts"], 0);
     assert_eq!(waiting["phase"]["reason"], "needs_plan_review");
@@ -1840,7 +1847,7 @@ fn experimental_cli_signs_registers_executes_and_imports_actual_child_receipt() 
             .output()
             .unwrap();
         assert!(!refused.status.success(), "{case}");
-        let check_cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+        let check_cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
         let check_store =
             af_store::EventStore::open_read_only(state.join("events.sqlite")).unwrap();
         let untouched = check_store
@@ -1872,7 +1879,7 @@ fn experimental_cli_signs_registers_executes_and_imports_actual_child_receipt() 
         .output()
         .unwrap();
     assert!(!refused.status.success());
-    let check_cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+    let check_cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let check_store = af_store::EventStore::open_read_only(state.join("events.sqlite")).unwrap();
     let after_forgery = check_store
         .task_projection(&check_cas, task_id)
@@ -1944,7 +1951,7 @@ fn experimental_cli_signs_registers_executes_and_imports_actual_child_receipt() 
         .iter_mut()
         .find(|entry| entry["kind"] == "registered")
         .unwrap()["artifact_type"] = json!("af/ExperimentExecutionPlan@1");
-    assert!(!schemas::validator("task-inspection-v22.json").is_valid(&old_inspection));
+    assert!(!schemas::validator(TASK_INSPECTION_FILE).is_valid(&old_inspection));
     let mut open = registered["record"].clone();
     open["children"]
         .as_object_mut()
@@ -2081,7 +2088,7 @@ fn experimental_cli_signs_registers_executes_and_imports_actual_child_receipt() 
     }
     let analysis = af(&repo, &state, &["--execute"]);
     assert_eq!(analysis["result"]["acceptance"], "satisfied");
-    let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let economics_id = analysis["result"]["outputs"]["economics"]["artifact_ids"][0]
         .as_str()
         .unwrap();
@@ -2139,7 +2146,7 @@ fn self_optimize_compiles_executes_and_replays_without_model_calls() {
     let report_id = executed["result"]["outputs"]["report"]["artifact_ids"][0]
         .as_str()
         .unwrap();
-    let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let report = cas.get_json(report_id).unwrap();
     assert_eq!(report["type"], "af/OptimizationReport@1");
     let revision = cas
@@ -2218,7 +2225,10 @@ fn actual_code_task_runtime_evidence_round_trips_through_native_af_capture() {
         String::from_utf8_lossy(&task.stderr)
     );
     let receipt: Value = serde_json::from_slice(&task.stdout).unwrap();
-    assert_eq!(receipt["schema"], "af/task-inspection@22");
+    assert_eq!(
+        receipt["schema"],
+        af_contracts::schema_versions::TASK_INSPECTION
+    );
     valid_inspection(&receipt);
     let runtime = receipt["runtime_observations"].as_array().unwrap();
     assert!(runtime.iter().any(|entry| {
@@ -2272,7 +2282,7 @@ fn actual_code_task_runtime_evidence_round_trips_through_native_af_capture() {
     let report_id = optimized["result"]["outputs"]["report"]["artifact_ids"][0]
         .as_str()
         .unwrap();
-    let cas = af_store::Cas::open_existing(state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(state.join("cas")).unwrap();
     let report = cas.get_json(report_id).unwrap();
     let economics_id = report["payload"]["economics_id"].as_str().unwrap();
     let economics = cas.get_json(economics_id).unwrap();

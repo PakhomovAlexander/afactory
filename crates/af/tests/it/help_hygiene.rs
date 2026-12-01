@@ -108,6 +108,60 @@ fn self_help_leads_with_status_and_update() {
 }
 
 #[test]
+fn infra_lifecycle_help_describes_credentials_units_and_consent() {
+    for (command, arguments) in [
+        (
+            "setup",
+            &[
+                ("--context", "pinned management target"),
+                ("--credential-ref", "Local SSH identity reference"),
+                ("--plan", "record a setup plan ID"),
+                ("--apply", "Approve the exact saved setup plan ID"),
+                ("--file", "JSON or YAML infra manifest"),
+                ("--provider", "provider kind (proxmox)"),
+            ][..],
+        ),
+        (
+            "status",
+            &[("--credential-ref", "Override the context's SSH identity")][..],
+        ),
+        (
+            "allocations",
+            &[("--credential-ref", "Override the context's SSH identity")][..],
+        ),
+        (
+            "plan",
+            &[
+                ("--count", "identical VMs"),
+                ("--vcpu", "Number of virtual CPUs"),
+                ("--ram", "GiB suffix (for example, 4GiB)"),
+                ("--disk", "GiB suffix (for example, 80GiB)"),
+            ][..],
+        ),
+        (
+            "release",
+            &[
+                ("<ALLOCATION_ID>", "AF-owned allocation ID"),
+                ("--plan", "stop the VM and retain its disk"),
+            ][..],
+        ),
+    ] {
+        let help = out(&af(&["infra", command, "--help"]));
+        for (argument, description) in arguments {
+            // clap may put a description on an indented continuation line.
+            let entry = help
+                .lines()
+                .skip_while(|line| line.split_whitespace().next() != Some(argument))
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let entry = entry.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(entry.contains(description), "{command} {argument}:\n{help}");
+        }
+    }
+}
+
+#[test]
 fn review_help_describes_the_one_native_task_lifecycle() {
     let help = out(&af(&["review", "--help"]));
     let commands: Vec<_> = between(&help, "Commands:", "")
@@ -400,5 +454,95 @@ fn task_help_separates_product_from_consuming_project_policy() {
                 assert!(help.contains(guidance), "{help}");
             }
         }
+    }
+}
+
+#[test]
+fn report_help_fits_in_one_hundred_columns() {
+    for path in [
+        &["report"][..],
+        &["report", "record"],
+        &["report", "collection-scenario"],
+        &["report", "collection"],
+        &["report", "collection", "accept"],
+        &["report", "collection", "ack"],
+        &["report", "collection", "analyze"],
+        &["report", "collection", "export"],
+        &["report", "collection", "freeze"],
+        &["report", "collection", "outbox"],
+        &["report", "collection", "run"],
+        &["report", "collection", "show"],
+        &["report", "collection", "withdraw"],
+    ] {
+        let mut args = path.to_vec();
+        args.push("--help");
+        let help = out(&af(&args));
+        if *path == ["report", "collection", "run"] {
+            assert!(help.contains("recorded coverage"), "{help}");
+        }
+        for line in help.lines() {
+            assert!(line.chars().count() <= 100, "{args:?}: {line}");
+        }
+    }
+}
+
+#[test]
+fn mac_task_eligibility_help_fits_one_hundred_columns() {
+    let help = out(&af(&["task", "eligibility", "--help"]));
+    assert!(
+        help.contains("--file") && help.contains("declared"),
+        "{help}"
+    );
+    for option in ["--context", "--host", "--os"] {
+        assert!(!help.contains(option), "{help}");
+    }
+    assert!(
+        help.lines().all(|line| line.chars().count() <= 100),
+        "{help}"
+    );
+}
+
+#[test]
+fn macos_host_offer_help_describes_preflight_within_one_hundred_columns() {
+    let help = out(&af(&["infra", "host", "offer", "--help"]));
+    for option in ["--name", "--vcpu", "--ram", "--disk", "--plan"] {
+        assert!(help.contains(option), "{help}");
+    }
+    assert!(help.contains("record an exact plan"), "{help}");
+    assert!(
+        help.lines().all(|line| line.chars().count() <= 100),
+        "{help}"
+    );
+    let route_help = out(&af(&["infra", "host-offer-v1", "--help"]));
+    assert!(
+        route_help.lines().all(|line| line.chars().count() <= 100),
+        "{route_help}"
+    );
+}
+
+#[test]
+fn mac_worker_help_keeps_enrollment_and_status_within_one_hundred_columns() {
+    for command in ["enroll", "status"] {
+        let help = out(&af(&["cluster", command, "--help"]));
+        assert!(help.contains("--credential-ref"), "{help}");
+        assert!(
+            help.lines().all(|line| line.chars().count() <= 100),
+            "{help}"
+        );
+    }
+}
+
+#[test]
+fn mac_dispatch_help_names_the_authority_token_and_fits() {
+    for command in [
+        &["cluster", "metadata", "apply", "--help"][..],
+        &["cluster", "artifacts", "bind-assignment", "--help"][..],
+    ] {
+        let help = out(&af(command));
+        assert!(help.contains("--authority-token-file"), "{help}");
+        assert!(
+            help.lines().all(|line| line.chars().count() <= 100),
+            "{help}"
+        );
     }
 }

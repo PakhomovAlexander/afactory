@@ -21,8 +21,12 @@ fn artifact<T: serde::Serialize>(cas: &Cas, kind: &str, value: &T) -> String {
 fn planning_barrier_preserves_paid_history_fences_forgery_and_charges_late_usage() {
     let mut f = Fixture::new(false).with_execution_graph();
     let mut next_plan = f.plan.clone();
-    let mut bootstrap: CompiledTask =
-        payload(&f.cas, &f.plan.compiled_graph_id, "af/CompiledTask@4").unwrap();
+    let mut bootstrap: CompiledTask = payload(
+        &f.cas,
+        &f.plan.compiled_graph_id,
+        af_graph::task::COMPILED_TASK_V5,
+    )
+    .unwrap();
     bootstrap.coverage.clear();
     bootstrap.outputs = BTreeMap::from([(
         "proposal".into(),
@@ -51,8 +55,8 @@ fn planning_barrier_preserves_paid_history_fences_forgery_and_charges_late_usage
         .verification_attempts = 0;
     f.plan.preparation = Some(PlanPreparationV1::Planning {});
     f.plan.acceptance.clear();
-    f.plan.compiled_graph_id = artifact(&f.cas, "af/CompiledTask@4", &bootstrap);
-    f.plan_id = artifact(&f.cas, task::EXECUTION_PLAN_V4, &f.plan);
+    f.plan.compiled_graph_id = artifact(&f.cas, af_graph::task::COMPILED_TASK_V5, &bootstrap);
+    f.plan_id = artifact(&f.cas, task::EXECUTION_PLAN_V6, &f.plan);
     let bootstrap_id = f.plan_id.clone();
     let lease = f.open();
     f.propose(&lease);
@@ -145,7 +149,7 @@ fn planning_barrier_preserves_paid_history_fences_forgery_and_charges_late_usage
         proposal_id: proposal.clone(),
         bootstrap_plan_id: bootstrap_id.clone(),
     }];
-    let next_plan_id = artifact(&f.cas, task::EXECUTION_PLAN_V4, &next_plan);
+    let next_plan_id = artifact(&f.cas, task::EXECUTION_PLAN_V6, &next_plan);
     let sequence = f.state().next_sequence;
     for changed in ["goal", "tokens", "deadline", "input", "predecessor"] {
         let mut forged = next.clone();
@@ -164,7 +168,7 @@ fn planning_barrier_preserves_paid_history_fences_forgery_and_charges_late_usage
         forged_plan.task_revision_id = forged_id.clone();
         forged_plan.inputs = forged.inputs.clone();
         forged_plan.limits = forged.limits.clone();
-        let forged_plan_id = artifact(&f.cas, task::EXECUTION_PLAN_V4, &forged_plan);
+        let forged_plan_id = artifact(&f.cas, task::EXECUTION_PLAN_V6, &forged_plan);
         assert!(
             f.store
                 .task_change(
@@ -304,7 +308,7 @@ fn dependency_fixture() -> (Fixture, String) {
             artifact_id: id,
         },
     );
-    f.plan_id = artifact(&f.cas, task::EXECUTION_PLAN_V4, &f.plan);
+    f.plan_id = artifact(&f.cas, task::EXECUTION_PLAN_V6, &f.plan);
     (f, input_id)
 }
 
@@ -398,7 +402,7 @@ fn plan_dependency_references_reject_missing_corrupt_and_wrong_digest() {
                     .get_mut("fixture/extra")
                     .unwrap()
                     .content_digest = f.plan.engine_id.clone();
-                f.plan_id = artifact(&f.cas, task::EXECUTION_PLAN_V4, &f.plan);
+                f.plan_id = artifact(&f.cas, task::EXECUTION_PLAN_V6, &f.plan);
                 "event store conflict: Plan dependency content disagrees with its lock".into()
             }
             _ => {
@@ -486,7 +490,7 @@ fn plan_dependency_references_preserve_raw_envelope_errors() {
             .get_mut("fixture/extra")
             .unwrap()
             .artifact_id = f.cas.put(&bytes).unwrap();
-        f.plan_id = artifact(&f.cas, task::EXECUTION_PLAN_V4, &f.plan);
+        f.plan_id = artifact(&f.cas, task::EXECUTION_PLAN_V6, &f.plan);
         assert_dependency_reference_error(&f, &expected);
     }
 }
@@ -552,6 +556,144 @@ fn cached_plan_dependency_references_revalidate_dependency_and_inputs() {
             assert_eq!(restored.phase, healthy.phase);
             assert_eq!(restored.artifact_refs, healthy.artifact_refs);
             assert!(restored.admitted);
+        }
+    }
+}
+
+#[test]
+fn replay_refuses_mixed_provider_graph_and_engine_generations() {
+    use af_graph::task::{COMPILED_TASK_SCHEMA_V7, COMPILED_TASK_V5, TASK_ENGINE_SCHEMA_V5};
+    let f = Fixture::new(false);
+    let cas = f
+        .cas
+        .with_provider_catalog(&task::plan::ProviderCatalogView::default());
+    let mut plan = f.plan;
+    let engine = json!({"schema":TASK_ENGINE_SCHEMA_V5,"binary_digest":plan.engine_id,
+        "version":env!("CARGO_PKG_VERSION"),"graph":COMPILED_TASK_SCHEMA_V7});
+    let result = json!({"artifact_type":task::provider::TASK_PROVIDER_ADMISSION_V6,
+        "cardinality":"one","optional":false,"affinity":{"kind":"unbound"},"covers":[]});
+    let graph = json!({"schema":COMPILED_TASK_SCHEMA_V7,
+        "nodes":{"probe":{"operator":{"kind":"provider_admission","bindings":["writer"]},
+            "contract":{"inputs":{},"outputs":{"result":result}},"inputs":{},"conditions":[]}},
+        "order":["probe"],"inputs":{},"outputs":{},"coverage":{},"calls":{},"slots":{},
+        "max_parallel":1,"allowances":{}});
+
+    let old_graph_error = format!("Expected exact {COMPILED_TASK_V5}");
+    for (kind, expected) in [
+        ("future-cli9", "unsupported provider kind"),
+        ("codex\n", "admitted Provider principal"),
+    ] {
+        let mut plan = plan.clone();
+        plan.bindings.insert(
+            "author".into(),
+            serde_json::from_value(json!({
+                "package_digest": plan.engine_id,
+                "package_artifact_id": plan.engine_id,
+                "invocation_policy_id": plan.engine_id,
+                "execution": {"kind":"model","provider":"personal","provider_kind":kind,
+                    "authority":{"kind":"principal_present","principal_id":"account"},
+                    "model":"fixture-model-1","effort":"high"}
+            }))
+            .unwrap(),
+        );
+        let id = artifact(&cas, task::EXECUTION_PLAN_V6, &plan);
+        let error = plan_for_revision(&cas, &id, &f.revision_id, &f.revision).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
+    for (engine_schema, engine_graph, artifact_type, port_type, exact_lineage, expected) in [
+        (
+            TASK_ENGINE_SCHEMA_V5,
+            COMPILED_TASK_SCHEMA_V7,
+            COMPILED_TASK_V5,
+            task::provider::TASK_PROVIDER_ADMISSION_V6,
+            true,
+            None,
+        ),
+        (
+            "af.task-engine/4",
+            COMPILED_TASK_SCHEMA_V7,
+            COMPILED_TASK_V5,
+            task::provider::TASK_PROVIDER_ADMISSION_V6,
+            true,
+            Some("Invalid Task engine"),
+        ),
+        (
+            TASK_ENGINE_SCHEMA_V5,
+            "af.compiled-task/6",
+            COMPILED_TASK_V5,
+            task::provider::TASK_PROVIDER_ADMISSION_V6,
+            true,
+            Some("Invalid Task engine"),
+        ),
+        (
+            TASK_ENGINE_SCHEMA_V5,
+            COMPILED_TASK_SCHEMA_V7,
+            "af/CompiledTask@4",
+            task::provider::TASK_PROVIDER_ADMISSION_V6,
+            true,
+            Some(old_graph_error.as_str()),
+        ),
+        (
+            TASK_ENGINE_SCHEMA_V5,
+            COMPILED_TASK_SCHEMA_V7,
+            COMPILED_TASK_V5,
+            "af/TaskProviderAdmission@5",
+            true,
+            Some("ProviderAdmission requires"),
+        ),
+        (
+            TASK_ENGINE_SCHEMA_V5,
+            COMPILED_TASK_SCHEMA_V7,
+            COMPILED_TASK_V5,
+            task::provider::TASK_PROVIDER_ADMISSION_V6,
+            false,
+            Some("incorrect engine or revision lineage"),
+        ),
+    ] {
+        let mut descriptor = engine.clone();
+        descriptor["schema"] = json!(engine_schema);
+        descriptor["graph"] = json!(engine_graph);
+        plan.engine_id = cas.put_json(&descriptor).unwrap();
+        let mut graph = graph.clone();
+        graph["nodes"]["probe"]["contract"]["outputs"]["result"]["artifact_type"] =
+            json!(port_type);
+        let inputs = vec![
+            f.revision_id.clone(),
+            if exact_lineage {
+                plan.engine_id.clone()
+            } else {
+                f.authority.authorization_id.clone()
+            },
+        ];
+        plan.compiled_graph_id = cas
+            .put_artifact(
+                artifact_type,
+                af_graph::task::compiled_task_producer(),
+                inputs,
+                None,
+                graph,
+            )
+            .unwrap()
+            .0;
+        let plan_value = serde_json::to_value(&plan).unwrap();
+        let id = cas
+            .put_artifact(
+                task::EXECUTION_PLAN_V6,
+                producer(),
+                vec![f.revision_id.clone()],
+                None,
+                plan_value.clone(),
+            )
+            .unwrap()
+            .0;
+        let replay = plan_for_revision(&cas, &id, &f.revision_id, &f.revision);
+        match expected {
+            None => assert_eq!(serde_json::to_value(replay.unwrap()).unwrap(), plan_value),
+            Some(message) => assert!(
+                replay.unwrap_err().to_string().contains(message),
+                "{message}"
+            ),
         }
     }
 }

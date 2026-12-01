@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:task-gate-decided:1",
+  "title": "TaskGateDecided@1 payload",
+  "description": "The cluster-authorized Decision on the native Task's exact published Gate receipt.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["writer", "epoch", "now_unix_ms", "decision_id", "receipt_id", "choice"],
+  "properties": {
+    "writer": {"$ref": "urn:af:schema:task-primitives:1#/$defs/name"},
+    "epoch": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+    "now_unix_ms": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+    "decision_id": {"$ref": "urn:af:schema:task-primitives:1#/$defs/name"},
+    "receipt_id": {"$ref": "urn:af:schema:task-primitives:1#/$defs/digest"},
+    "choice": {"enum": ["accept", "reject"]}
+  }
+}

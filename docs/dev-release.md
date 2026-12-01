@@ -19,8 +19,9 @@ deadline and makes no GitHub request. Unsupported clients (including GitHub CLI 
 with `gh_capability` and an upgrade instruction before authorization or release effects. Upgrade
 `gh` and retry the same command; exact-head CI and additional required checks remain mandatory.
 Read-only status remains available with an unsupported client.
-The selected release label (`release:fast` or `release:full`) must already exist. Required checks and branch protection apply;
-the CLI has no admin or ruleset bypass mode.
+Fast release PRs use the unlabeled default so PR creation only triggers the opened CI event.
+The controller can resume a fast PR that already has `release:fast`. Full release PRs use
+`release:full`, which must already exist. Required checks and branch protection apply.
 
 Use an owned mode-0700 state directory outside any source checkout. The default is
 `$XDG_STATE_HOME/afactory-release/OWNER--REPO` (falling back to `~/.local/state`). Share that directory
@@ -178,8 +179,8 @@ contains exactly `python3 -I scripts/release-contract.py` followed by
 these commands. Normal RC creation runs no local `verify.sh`, `make check`, Rust compilation or
 tests, or Python regression suite. Cargo-nextest and Node/npx are not RC prerequisites.
 Broad validation runs in mandatory exact-source Linux/macOS hosted CI and the protected release
-workflow; `--profile fast/full` selects that captured hosted coverage. Required checks, strict main
-protection, archive smoke, signatures and separate pin adoption remain mandatory. The repository's
+workflow; `--profile fast/full` selects that captured hosted coverage. Required checks, active
+required-status main protection, archive smoke, signatures and separate pin adoption remain mandatory. The repository's
 native local development fast gate is unchanged. This boundary makes no measured speedup claim.
 
 Preparation updates the workspace manifest, workspace lock, collected changelog fragments, exact
@@ -225,8 +226,8 @@ that leave identical observations cannot be detected.
 
 Main moving before merge produces `stale_main`: the approved source stays fixed. Review the new
 source and use a separate plan/state directory after investigating any already-published branch/PR;
-there is no automatic rebase. A merged release must have the candidate's exact tree and source
-ancestry. The tag resolver also checks the approved first parent and metadata-only diff before
+there is no automatic rebase. A merged release must have the candidate's exact tree and approved
+first parent. The tag resolver also checks the approved first parent and metadata-only diff before
 creating a tag, so a main advance racing merge cannot silently publish different source. Failed checks retain their failure details; repair the cause under normal policy before
 resuming. A different branch head, tag, PR base, signed source or archive digest requires operator
 reconciliation, never force-push or clobber.
@@ -264,9 +265,11 @@ approved main base. It downloads that run's `validation-plan-ATTEMPT` artifact, 
 archive SHA256, and validates the plan through the existing resolver and source-bound catalog. The
 retained event plan must name this release version, context, authorized profile and exact classes;
 current PR labels cannot establish what an earlier run executed. An opened fast run while a full
-label event has yet to arrive remains waiting, as does a missing or not-yet-retained attempt plan.
-A cancelled run without a retained plan cannot establish its profile and keeps waiting; once its
-plan identifies the authorized profile, cancellation or failure rejects the checks.
+label event has yet to arrive remains waiting, as does a missing plan on the selected attempt.
+A cancelled first attempt with no retained plan can be skipped when another exact run supplies the
+authorized evidence. An in-progress newer run or a newer rerun still blocks selection of an earlier
+run. A cancellation or failure for the authorized profile still rejects the checks.
+[Release recovery decision](adr/2026-11-27-recover-release-ci-duplicates-and-inventory-reads.md).
 
 REST run and job `head_sha` identify the branch candidate. The retained plan's `sha` identifies the
 tested PR merge commit: its ordered parents must be approved main and candidate, and its tree must
@@ -282,8 +285,11 @@ closed. Paginated collections must agree with their advertised total count and h
 partial pages cannot establish completion. Additional formally required statuses must also pass.
 Reruns use their latest attempt, rechecked after observation, never earlier successful attempts.
 Before accepting evidence, the controller re-observes the complete matching run collection and
-waits if the selected run or attempt is no longer latest. This client observation is not atomic
-with merging; server-side strict checks remain required.
+waits if the selected run or attempt is no longer latest under these rules. This client observation
+is not atomic with merging; server-side required status checks (with no bypass) and
+`--match-head-commit` protect the candidate head, while pre-merge `unchanged_main`, post-merge tree
+and exact first-parent checks, and `scripts/resolve-release.sh`'s first-parent check refuse
+concurrent `main` advances.
 Receipts retain the exact resolved plan, artifact identity/digest and complete job outcomes.
 The [attempt-specific jobs endpoint](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt)
 binds jobs to the attempt; the documented job shape need not contain `run_attempt`. When supplied,
@@ -314,20 +320,21 @@ the [event reference](https://docs.github.com/en/actions/reference/workflows-and
 describes job `GITHUB_SHA`. Neither substitutes for exact candidate/base/plan binding.
 
 Before any expensive work or publication effect, `plan` and `rc` require an observable active
-repository main ruleset with `required_status_checks`, a nonempty required check list,
-`strict_required_status_checks_policy: true`, and no bypass actors. An administrator must select
-**Require status checks to pass** and **Require branches to be up to date before merging** for
-`main`, include the stable `validation / lint` check (and any other repository-required checks),
-and leave the bypass list empty. The CLI only reads this setup; it never configures it. Missing
-setup produces `expected_base_prerequisite` with these instructions, including in read-only plan.
-The target repository's previously observed rules without required statuses do not satisfy this
-prerequisite. The owner must approve any administrator setup separately.
+repository main ruleset with `required_status_checks`, a nonempty required check list, and no
+bypass actors. `strict_required_status_checks_policy: false` is permitted and is the repository's
+persistent setting on `main-release-base-safety`. An administrator must select **Require status
+checks to pass** for `main`, include the stable `validation / lint` check (and any other
+repository-required checks), and leave the bypass list empty. The CLI only reads this setup; it
+never configures it. Missing setup produces `expected_base_prerequisite` with these instructions,
+including in read-only plan. The target repository's previously observed rules without required
+statuses do not satisfy this prerequisite. The owner must approve any administrator setup
+separately.
 
-GitHub's strict check rule enforces freshness at merge time. The client rechecks fetched main and
-the strict rule immediately before requesting merge. `--match-head-commit` protects only the head;
-it is never a base compare-and-swap. Post-merge tree and ancestry checks remain mandatory.
-See GitHub's [active branch rules API](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch)
-and [workflow attempts API](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt).
+The client rechecks fetched main and the active required-status ruleset immediately before
+requesting merge. `--match-head-commit` protects only the head; it is never a base
+compare-and-swap. Post-merge tree and exact first-parent checks remain mandatory. See GitHub's
+[active branch rules API](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch) and
+[workflow attempts API](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt).
 
 Publication saves one immutable signed bundle named by tag and source before its first release
 asset upload. Every rerun restores that bundle, including original provenance and signature,
@@ -335,7 +342,8 @@ then verifies signed digests through the publisher. Bundles are retained for 90 
 missing-after-release-creation (even an empty draft) or ambiguous bundles require operator
 recovery of the original artifact. Every existing asset, including the signature, must match
 the retained bytes exactly; another valid signature is an identity conflict.
-Rebuilt archives never replace partially uploaded bytes. Signed provenance identifies the original
+During publication, differing complete inventory reads are retried with one- and two-second delays.
+Each retry requires two fresh matching traversals. Signed provenance identifies the original
 signing run; a later successful protected publication run may publish that same bundle. Pin-only
 credentials and failures remain independent of readiness. Release lookup includes drafts and all
 pages, independently of surviving Git refs, with a 1000-record observation limit. Secret readiness

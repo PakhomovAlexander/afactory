@@ -12,7 +12,7 @@
 
 use std::ffi::OsStr;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Component, Path};
 
 /// The deepest directory level below the directory it removes that [`remove_tree_at`]'s walk
@@ -444,7 +444,24 @@ pub fn remove_tree_at(
     name: &OsStr,
     expected: Option<Identity>,
 ) -> io::Result<()> {
-    remove_tree(parent, name, expected, false).map(drop)
+    remove_tree(parent.as_fd(), parent.as_fd(), name, expected, false).map(drop)
+}
+
+/// Place the claim under a private directory which stays visible to test-home clients.
+pub(crate) fn remove_tree_into(
+    parent: impl AsFd,
+    claim_parent: impl AsFd,
+    name: &OsStr,
+    expected: Identity,
+) -> io::Result<()> {
+    remove_tree(
+        parent.as_fd(),
+        claim_parent.as_fd(),
+        name,
+        Some(expected),
+        false,
+    )
+    .map(drop)
 }
 
 /// [`remove_tree_at`], accounting from the removal's own start: once the directory is claimed,
@@ -458,11 +475,12 @@ pub fn remove_tree_measured_at(
     name: &OsStr,
     expected: Option<Identity>,
 ) -> io::Result<Option<u64>> {
-    remove_tree(parent, name, expected, true)
+    remove_tree(parent.as_fd(), parent.as_fd(), name, expected, true)
 }
 
 fn remove_tree(
-    parent: impl AsFd,
+    parent: BorrowedFd<'_>,
+    claim_parent: BorrowedFd<'_>,
     name: &OsStr,
     expected: Option<Identity>,
     measure: bool,
@@ -480,7 +498,7 @@ fn remove_tree(
         ));
     }
     let mut directory = Dir::openat(
-        &parent,
+        parent,
         name,
         directory_flags() | OFlag::O_NOFOLLOW,
         Mode::empty(),
@@ -504,16 +522,16 @@ fn remove_tree(
     // `name` from now on is never touched. The claim is checked by identity, so a directory
     // that took `name` between the open above and the rename is put back and left.
     let claimed = claim_name(std::process::id(), found);
-    renameat(&parent, name, &parent, claimed.as_str()).map_err(io::Error::from)?;
+    renameat(parent, name, claim_parent, claimed.as_str()).map_err(io::Error::from)?;
     let at_claim = nix::sys::stat::fstatat(
-        &parent,
+        claim_parent,
         claimed.as_str(),
         nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
     )
     .map_err(io::Error::from)?;
     if Identity::of_stat(&at_claim) != found {
         // Not ours: return it to its name, unless that name was taken again meanwhile.
-        let _ = renameat(&parent, claimed.as_str(), &parent, name);
+        let _ = renameat(claim_parent, claimed.as_str(), parent, name);
         return Err(io::Error::other(format!(
             "`{}` changed while it was being removed; it is left",
             name.to_string_lossy()
@@ -560,7 +578,7 @@ fn remove_tree(
     // so what a failure here leaves is measured through it.
     before_final_unlink(&claimed);
     let still = nix::sys::stat::fstatat(
-        &parent,
+        claim_parent,
         claimed.as_str(),
         nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
     )
@@ -571,7 +589,7 @@ fn remove_tree(
             "its claim changed while it was being removed, so what holds it is left".into(),
         ));
     }
-    unlinkat(&parent, claimed.as_str(), UnlinkatFlags::RemoveDir)
+    unlinkat(claim_parent, claimed.as_str(), UnlinkatFlags::RemoveDir)
         .map_err(|errno| partly(&directory, format!("removing its claim: {errno}")))?;
     Ok(before)
 }
@@ -584,7 +602,13 @@ fn remove_tree(
 /// removal is accounted from.
 fn within_reach(directory: &impl AsFd) -> io::Result<u64> {
     let mut seen = std::collections::BTreeSet::new();
-    below(directory, 0, &mut seen)
+    below(directory, 0, &mut seen, false)
+}
+
+/// Measure a directory through its held descriptor, refusing an incomplete walk.
+pub fn checked_allocated_bytes(directory: &impl AsFd) -> io::Result<u64> {
+    let mut seen = std::collections::BTreeSet::new();
+    below(directory, 0, &mut seen, true)
 }
 
 #[allow(clippy::unnecessary_cast)]
@@ -597,11 +621,17 @@ fn below(
     directory: &impl AsFd,
     depth: u32,
     seen: &mut std::collections::BTreeSet<Identity>,
+    complete: bool,
 ) -> io::Result<u64> {
     use nix::errno::Errno;
     use nix::fcntl::{AtFlags, OFlag, openat};
     use nix::sys::stat::{Mode, SFlag, fstatat};
     if depth > REMOVAL_MAX_DEPTH {
+        if complete {
+            return Err(io::Error::other(format!(
+                "the tree is nested deeper than {REMOVAL_MAX_DEPTH} directories"
+            )));
+        }
         return Ok(0);
     }
     let mut listing = nix::dir::Dir::openat(directory, ".", directory_flags(), Mode::empty())
@@ -639,9 +669,10 @@ fn below(
             directory_flags() | OFlag::O_NOFOLLOW,
             Mode::empty(),
         ) {
-            Ok(child) => total = total.saturating_add(below(&child, depth + 1, seen)?),
-            // Gone, or no directory any more: counted as it was stated.
-            Err(Errno::ENOENT | Errno::ENOTDIR | Errno::ELOOP) => {}
+            Ok(child) => total = total.saturating_add(below(&child, depth + 1, seen, complete)?),
+            Err(Errno::ENOENT) => {}
+            // A removal's partial measurement counts a replaced directory as it was stated.
+            Err(Errno::ENOTDIR | Errno::ELOOP) if !complete => {}
             Err(errno) => return Err(errno.into()),
         }
     }
@@ -788,15 +819,19 @@ pub fn abandoned_claims(parent: &Path) -> Vec<AbandonedClaim> {
 /// it is the directory that was listed. Returns the names it removed with the bytes each held,
 /// and why each other one was left, an unmeasurable claim included.
 pub fn finish_abandoned_claims(parent: &Path) -> (Vec<(String, u64)>, Vec<String>) {
+    let Ok(anchor) = open_anchor(parent) else {
+        return (Vec::new(), Vec::new());
+    };
+    finish_abandoned_claims_at(parent, &anchor)
+}
+
+pub(crate) fn finish_abandoned_claims_at(
+    parent: &Path,
+    anchor: &OwnedFd,
+) -> (Vec<(String, u64)>, Vec<String>) {
     let mut removed = Vec::new();
     let mut left = Vec::new();
     let claims = abandoned_claims(parent);
-    if claims.is_empty() {
-        return (removed, left);
-    }
-    let Ok(anchor) = open_anchor(parent) else {
-        return (removed, left);
-    };
     for claim in claims {
         let size = match &claim.measured {
             Ok(size) => *size,
@@ -808,7 +843,7 @@ pub fn finish_abandoned_claims(parent: &Path) -> (Vec<(String, u64)>, Vec<String
                 continue;
             }
         };
-        match remove_tree_at(&anchor, OsStr::new(&claim.name), Some(claim.identity)) {
+        match remove_tree_at(anchor, OsStr::new(&claim.name), Some(claim.identity)) {
             Ok(()) => removed.push((claim.name, size.bytes)),
             Err(error) => left.push(format!("{}: {error}", claim.name)),
         }

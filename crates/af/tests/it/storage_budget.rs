@@ -5,6 +5,8 @@
 //! `af/TaskStorageSweep@2` receipt it leaves on the Task, an unknown total included; and the
 //! Claude history a Worker Attempt and an admission probe leave, removed by the adapter.
 
+use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
+use af_contracts::schema_versions::TASK_INSPECTION_FILE;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -138,7 +140,7 @@ fn af_storage_reports_what_af_holds_and_prune_previews_before_it_removes() {
     // 50 GiB free: `max_bytes = "auto"` is 20 GiB on every host.
     let modest = [("AF_TEST_FREE_BYTES", "53687091200")];
     let shown = json(&machine.af(&machine.root, &modest, &["storage", "--json"]));
-    schemas::valid(&schemas::validator("storage-v5.json"), &shown);
+    schemas::valid(&schemas::validator("storage-v6.json"), &shown);
     assert_eq!(shown["max_bytes"], 20_u64 << 30);
     assert_eq!(shown["min_free_bytes"], 10_u64 << 30);
     let warm = shown["kinds"]
@@ -159,7 +161,7 @@ fn af_storage_reports_what_af_holds_and_prune_previews_before_it_removes() {
     // 1 MiB of budget: the two older keys go, least recently used first; the fresh one stays.
     let budget = [("AF_STORAGE__MAX_BYTES", "1MiB")];
     let preview = json(&machine.af(&machine.root, &budget, &["storage", "prune", "--json"]));
-    schemas::valid(&schemas::validator("storage-prune-v4.json"), &preview);
+    schemas::valid(&schemas::validator("storage-prune-v5.json"), &preview);
     assert_eq!(preview["applied"], false);
     let paths = |document: &Value| -> Vec<String> {
         document["removals"]
@@ -179,7 +181,7 @@ fn af_storage_reports_what_af_holds_and_prune_previews_before_it_removes() {
         &budget,
         &["storage", "prune", "--apply", "--json"],
     ));
-    schemas::valid(&schemas::validator("storage-prune-v4.json"), &applied);
+    schemas::valid(&schemas::validator("storage-prune-v5.json"), &applied);
     assert_eq!(applied["applied"], true);
     assert_eq!(paths(&applied), paths(&preview));
     assert_eq!(applied["stop"], "fits");
@@ -236,8 +238,8 @@ fn action_only_scenario_start_resume_and_ant_tick_install_and_sweep_the_storage_
     let literal =
         |kind: &str, data: Value| json!({"source":"literal","value":{"type":kind,"value":data}});
     let bundle = json!({
-        "schema":"af/scenario-bundle@11","root":"main","definitions":{"main":{
-            "schema":"af/scenario@11","inputs":{"file":"text"},"outputs":{"ok":"boolean"},
+        "schema":"af/scenario-bundle@12","root":"main","definitions":{"main":{
+            "schema":"af/scenario@12","inputs":{"file":"text"},"outputs":{"ok":"boolean"},
             "steps":[{"id":"write","operation":{"kind":"action","grant":grant,
                 "requires_decision":false,"required_condition":null},
                 "inputs":{"file":{"source":"input","port":"file"},
@@ -847,8 +849,10 @@ fn claude_review(machine: &Machine) -> (PathBuf, PathBuf, PathBuf) {
     std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
     std::fs::write(
         &registry,
-        toml::to_string(&serde_json::json!({"version": 4, "providers": [
-            {"id": "claude-personal", "kind": "claude", "auth_dir": config}]}))
+        toml::to_string(
+            &serde_json::json!({"version": PROVIDER_REGISTRY_VERSION, "providers": [
+            {"id": "claude-personal", "kind": "claude", "auth_dir": config}]}),
+        )
         .unwrap(),
     )
     .unwrap();
@@ -1030,7 +1034,7 @@ fn the_sweep_that_ends_a_run_is_an_observation_of_its_task() {
     let (stdout, stderr) = text(&newer);
     assert!(newer.status.success(), "{stdout}\n{stderr}");
     let shown = json(&show("gc-newer", true));
-    schemas::valid(&schemas::validator("task-inspection-v22.json"), &shown);
+    schemas::valid(&schemas::validator(TASK_INSPECTION_FILE), &shown);
     let [sweep] = shown["storage_sweeps"].as_array().unwrap().as_slice() else {
         panic!("one storage sweep: {shown}");
     };
@@ -1225,7 +1229,13 @@ fn an_explicit_state_directory_must_be_new_empty_or_afs_and_a_new_store_is_priva
 fn shared_store(machine: &Machine, repo: &Path, name: &str) -> PathBuf {
     let state = machine.root.join(name);
     let opened = review_run(machine, repo, &state, &[]);
-    assert!(state.join(".af-store").is_file(), "{}", text(&opened).1);
+    let (stdout, stderr) = text(&opened);
+    assert!(
+        state.join(".af-store").is_file(),
+        "missing Store marker at {} ({}):\n{stdout}\n{stderr}",
+        state.display(),
+        opened.status
+    );
     std::fs::write(state.join("important.txt"), b"mine").unwrap();
     std::fs::create_dir_all(state.join("photos")).unwrap();
     std::fs::write(state.join("photos/1.jpg"), vec![9_u8; 2 << 20]).unwrap();
@@ -1262,7 +1272,7 @@ fn a_registered_store_keeps_the_users_files_through_prune_and_the_sweep_after_a_
         &budget,
         &["storage", "prune", "--apply", "--json"],
     ));
-    schemas::valid(&schemas::validator("storage-prune-v4.json"), &pruned);
+    schemas::valid(&schemas::validator("storage-prune-v5.json"), &pruned);
     let removal = pruned["removals"]
         .as_array()
         .unwrap()
@@ -1396,7 +1406,7 @@ fn a_sweep_whose_remainder_cannot_be_measured_leaves_a_replayable_receipt_on_its
         machine.af(&repo, &[], &args)
     };
     let shown = json(&show(true));
-    schemas::valid(&schemas::validator("task-inspection-v22.json"), &shown);
+    schemas::valid(&schemas::validator(TASK_INSPECTION_FILE), &shown);
     let [sweep] = shown["storage_sweeps"].as_array().unwrap().as_slice() else {
         panic!("one storage sweep: {shown}");
     };
@@ -1743,8 +1753,8 @@ fn storage_json_names_each_volume_below_the_floor() {
         ("AF_STORAGE__SANDBOX_ROOT", sandboxes.to_str().unwrap()),
     ];
     let shown = json(&machine.af(&machine.root, &env, &["storage", "--json"]));
-    schemas::valid(&schemas::validator("storage-v5.json"), &shown);
-    assert_eq!(shown["schema"], "af/storage@5");
+    schemas::valid(&schemas::validator("storage-v6.json"), &shown);
+    assert_eq!(shown["schema"], "af/storage@6");
     let volumes = shown["volumes"].as_array().unwrap();
     let roles: Vec<&str> = volumes
         .iter()

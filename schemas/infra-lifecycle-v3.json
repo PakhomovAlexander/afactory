@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:infra-lifecycle:3",
+  "title": "Infrastructure lifecycle briefing and consent",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "context", "target", "cluster_workers", "scope", "principal", "binding_revision", "manifest", "authority", "allocation_readiness", "preparation", "cluster_enrollment", "unsupported", "setup", "setup_approved_by", "consent", "receipt_version", "allocations", "reserved", "diagnostic", "next_action"],
+  "if": {"properties": {"receipt_version": {"const": "historical_v1"}}},
+  "then": {
+    "properties": {
+      "consent": {"not": {"type": "object", "properties": {
+        "effect": {"properties": {"kind": {"const": "allocate_batch"}}}
+      }}},
+      "authority": {"properties": {"mutation": {"const": false}}}
+    }
+  },
+  "properties": {
+    "schema": {"const": "af/infra-lifecycle@3"},
+    "context": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "target": {"$ref": "urn:af:schema:fleet-context:1#/$defs/target"},
+    "cluster_workers": {
+      "anyOf": [
+        {"const": 0},
+        {"type": "null"}
+      ]
+    },
+    "scope": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "principal": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "binding_revision": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "manifest": {"$ref": "urn:af:schema:infra-config:1"},
+    "authority": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["inventory", "mutation", "preparation", "cluster_enrollment"],
+      "properties": {
+        "inventory": {"const": true},
+        "mutation": {"type": "boolean"},
+        "preparation": {"const": false},
+        "cluster_enrollment": {"const": false}
+      }
+    },
+    "allocation_readiness": {
+      "enum": ["unconfigured", "ready", "partial", "unavailable"]
+    },
+    "preparation": {"const": "unsupported"},
+    "cluster_enrollment": {"const": "separate_operation"},
+    "unsupported": {
+      "type": "array",
+      "items": {"type": "string"},
+      "uniqueItems": true
+    },
+    "setup": {
+      "anyOf": [
+        {"$ref": "urn:af:schema:infra-journal:3#/$defs/consent"},
+        {"type": "null"}
+      ]
+    },
+    "setup_approved_by": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        {"type": "null"}
+      ]
+    },
+    "consent": {
+      "anyOf": [
+        {"$ref": "urn:af:schema:infra-journal:3#/$defs/consent"},
+        {"type": "null"}
+      ]
+    },
+    "receipt_version": {"enum": ["historical_v1", "current_v2"]},
+    "allocations": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:af:schema:infra-journal:3#/$defs/allocation-record",
+        "unevaluatedProperties": false,
+        "required": ["accounted", "next_action"],
+        "properties": {
+          "accounted": {"$ref": "urn:af:schema:infra-config:1#/$defs/footprint"},
+          "next_action": {"$ref": "#/properties/next_action"}
+        }
+      }
+    },
+    "reserved": {"$ref": "urn:af:schema:infra-config:1#/$defs/footprint"},
+    "diagnostic": {
+      "anyOf": [
+        {"type": "string"},
+        {"type": "null"}
+      ]
+    },
+    "next_action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "reason", "success_condition"],
+      "properties": {
+        "action": {
+          "enum": ["run", "ask_owner", "wait", "repair"]
+        },
+        "reason": {"type": "string"},
+        "success_condition": {"type": "string"}
+      }
+    }
+  }
+}

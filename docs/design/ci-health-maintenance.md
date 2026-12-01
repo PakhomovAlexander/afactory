@@ -72,7 +72,7 @@ adds a native `task_output_field` projection for an admitted structured Task out
 allowlist is the scalar `category` and `signature_id` fields of `af.ci-diagnosis/1`; it refuses
 other schemas, fields, missing values and non-scalar values. Scenario `equals` conditions compare
 the projected category with literals and the signature with the selected occurrence.
-The accepted-output projection remains closed to those fields. The explicit `af/scenario@11`
+The accepted-output projection remains closed to those fields. The explicit `af/scenario@12`
 `ci_diagnosis` Task specialization additionally settles refused output as an
 `af/scenario-ci-diagnosis@2` native observation. It retains the original refused Task receipt,
 exact captured selection and bounded native diagnostic evidence beside the deterministic unknown;

@@ -3,10 +3,11 @@
 //! `max_attempts = 1`, as every `implementation-reviewed` slot does, so each resume here would
 //! have been refused with `exhausted its Attempt limit` before. Command Workers only.
 use crate::{schemas, task_cli, task_interrupt};
+use af_contracts::schema_versions::{COMPILED_TASK_FILE, TASK_INSPECTION_FILE};
 use af_contracts::task::TaskPhaseV1;
 use af_contracts::task::execution::TaskAttemptResultV1;
+use af_store::EventStore;
 use af_store::store::task::execution::TaskAbandonCause;
-use af_store::{Cas, EventStore};
 use nix::sys::signal::Signal;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -244,7 +245,7 @@ fn assert_resumed(line: &str, rest: &str) {
 }
 
 fn projection(f: &Fixture) -> af_store::store::task::TaskProjection {
-    let cas = Cas::open_existing(f.state.join("cas")).unwrap();
+    let cas = crate::common::open_existing_task_cas(f.state.join("cas")).unwrap();
     let store = EventStore::open_read_only(f.state.join("events.sqlite")).unwrap();
     store.task_projection(&cas, TASK).unwrap().unwrap()
 }
@@ -269,8 +270,11 @@ fn a_killed_run_is_abandoned_then_resumed_with_one_chargeable_and_one_abandoned_
 
     // Snapshot after the kill: abandoned by a lost writer, and what continues it.
     let shown = abandoned_inspection(&f);
-    schemas::valid(&schemas::validator("task-inspection-v22.json"), &shown);
-    assert_eq!(shown["schema"], "af/task-inspection@22");
+    schemas::valid(&schemas::validator(TASK_INSPECTION_FILE), &shown);
+    assert_eq!(
+        shown["schema"],
+        af_contracts::schema_versions::TASK_INSPECTION
+    );
     assert_eq!(
         shown["phase"]["kind"], "running",
         "the recorded phase stays"
@@ -522,7 +526,7 @@ fn a_node_past_its_recovery_allowance_cannot_continue_and_says_why_on_line_one()
 }
 
 /// A slot that declares `recovery_attempts = 2` (`af.pipeline/6`) compiles to an
-/// `af.compiled-task/6` graph and recovers twice.
+/// `af.compiled-task/7` graph and recovers twice.
 #[test]
 fn a_declared_recovery_allowance_dispatches_the_node_again_as_often_as_it_allows() {
     let f = fixture(Some(2));
@@ -531,12 +535,12 @@ fn a_declared_recovery_allowance_dispatches_the_node_again_as_often_as_it_allows
             .output()
             .unwrap(),
     );
-    schemas::valid(&schemas::validator("task-inspection-v22.json"), &planned);
-    assert_eq!(planned["graph"]["schema"], "af.compiled-task/6");
-    schemas::valid(
-        &schemas::validator("compiled-task-v6.json"),
-        &planned["graph"],
+    schemas::valid(&schemas::validator(TASK_INSPECTION_FILE), &planned);
+    assert_eq!(
+        planned["graph"]["schema"],
+        af_contracts::schema_versions::COMPILED_TASK_SCHEMA_V7
     );
+    schemas::valid(&schemas::validator(COMPILED_TASK_FILE), &planned["graph"]);
     let slot = planned["graph"]["slots"]
         .as_object()
         .unwrap()

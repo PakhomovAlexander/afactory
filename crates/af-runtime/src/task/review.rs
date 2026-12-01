@@ -876,14 +876,14 @@ impl ReviewTaskDomain {
             serde_json::from_value(record.payload).map_err(|e| e.to_string())?;
         receipt.validate()?;
         let plan_record = envelope(cas, &receipt.invocation.plan_id)?;
-        if plan_record.artifact_type != af_contracts::task::EXECUTION_PLAN_V4 {
+        if plan_record.artifact_type != af_contracts::task::EXECUTION_PLAN_V6 {
             return Err("Native Round has no current plan".into());
         }
         let plan: ExecutionPlan =
             serde_json::from_value(plan_record.payload).map_err(|e| e.to_string())?;
         plan.validate()?;
         let graph_record = envelope(cas, &plan.compiled_graph_id)?;
-        if graph_record.artifact_type != af_pipeline_config::task::catalog::COMPILED_TASK_V4 {
+        if graph_record.artifact_type != af_pipeline_config::task::catalog::COMPILED_TASK_V5 {
             return Err("Native Round has no current graph".into());
         }
         let graph: CompiledTask =
@@ -920,14 +920,14 @@ impl ReviewTaskDomain {
         // Task has another graph even when it uses the same Pipeline and Review policy.
         // Recompute under that exact original graph, preserving the shared depth bound.
         let original_plan = envelope(cas, &receipt.invocation.plan_id)?;
-        if original_plan.artifact_type != af_contracts::task::EXECUTION_PLAN_V4 {
+        if original_plan.artifact_type != af_contracts::task::EXECUTION_PLAN_V6 {
             return Err("Review history lost its current captured plan".into());
         }
         let original_plan: ExecutionPlan =
             serde_json::from_value(original_plan.payload).map_err(|e| e.to_string())?;
         original_plan.validate()?;
         let original_graph = envelope(cas, &original_plan.compiled_graph_id)?;
-        if original_graph.artifact_type != af_pipeline_config::task::catalog::COMPILED_TASK_V4 {
+        if original_graph.artifact_type != af_pipeline_config::task::catalog::COMPILED_TASK_V5 {
             return Err("Review history lost its current captured graph".into());
         }
         if original_graph.payload != serde_json::to_value(&self.graph).map_err(|e| e.to_string())? {
@@ -1859,7 +1859,7 @@ mod advisory_reviewer_tests {
     /// graph.
     #[test]
     fn an_advisory_bugs_reviewer_admits_a_correctness_only_review_graph() {
-        use af_graph::task::{Address, COMPILED_TASK_SCHEMA_V6, CompiledNode};
+        use af_graph::task::{Address, COMPILED_TASK_SCHEMA_V7, CompiledNode};
         let directory = tempfile::tempdir().unwrap();
         let cas = Cas::open(directory.path().join("cas")).unwrap();
         let code: super::super::code::CodeTaskPolicy = serde_json::from_value(serde_json::json!({
@@ -1928,7 +1928,7 @@ mod advisory_reviewer_tests {
             outputs: BTreeMap::from([("result".to_string(), port(RESULT_TYPE, same(), false))]),
         };
         let graph = CompiledTask {
-            schema: COMPILED_TASK_SCHEMA_V6.into(),
+            schema: COMPILED_TASK_SCHEMA_V7.into(),
             nodes: BTreeMap::from([
                 (
                     "bind".to_string(),

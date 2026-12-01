@@ -19,30 +19,30 @@
       "const": "af/scenario-store@18"
     },
     "writer_version": {
-      "$ref": "urn:af:schema:scenario:11#/$defs/text"
+      "$ref": "urn:af:schema:scenario:12#/$defs/text"
     },
     "runs": {
       "type": "object",
       "propertyNames": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/name"
+        "$ref": "urn:af:schema:scenario:12#/$defs/name"
       },
       "additionalProperties": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/Run"
+        "$ref": "urn:af:schema:scenario:12#/$defs/Run"
       }
     },
     "ants": {
       "type": "object",
       "propertyNames": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/name"
+        "$ref": "urn:af:schema:scenario:12#/$defs/name"
       },
       "additionalProperties": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/AntState"
+        "$ref": "urn:af:schema:scenario:12#/$defs/AntState"
       }
     },
     "roadmaps": {
       "type": "object",
       "propertyNames": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/name"
+        "$ref": "urn:af:schema:scenario:12#/$defs/name"
       },
       "additionalProperties": {
         "$ref": "urn:af:schema:scenario-roadmap:3"
@@ -51,7 +51,7 @@
     "run_capacity": {
       "type": "object",
       "propertyNames": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/name"
+        "$ref": "urn:af:schema:scenario:12#/$defs/name"
       },
       "additionalProperties": {
         "type": "integer",
@@ -62,7 +62,7 @@
     "drivers": {
       "type": "object",
       "propertyNames": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/name"
+        "$ref": "urn:af:schema:scenario:12#/$defs/name"
       },
       "additionalProperties": {
         "$ref": "urn:af:schema:scenario-driver:2"
