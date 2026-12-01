@@ -17,16 +17,16 @@
       "const": "af/ant-pin@13"
     },
     "definition": {
-      "$ref": "urn:af:schema:scenario:11#/$defs/Ant"
+      "$ref": "urn:af:schema:scenario:12#/$defs/Ant"
     },
     "scenario": {
-      "$ref": "urn:af:schema:scenario:11#/$defs/Pin"
+      "$ref": "urn:af:schema:scenario:12#/$defs/Pin"
     },
     "zone": {
-      "$ref": "urn:af:schema:scenario:11#/$defs/Zone"
+      "$ref": "urn:af:schema:scenario:12#/$defs/Zone"
     },
     "revision": {
-      "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+      "$ref": "urn:af:schema:scenario:12#/$defs/digest"
     }
   }
 }

@@ -25,31 +25,31 @@
     "started": {
       "type": "array",
       "items": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/name"
+        "$ref": "urn:af:schema:scenario:12#/$defs/name"
       }
     },
     "busy": {
       "type": "array",
       "items": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/name"
+        "$ref": "urn:af:schema:scenario:12#/$defs/name"
       }
     },
     "refused": {
       "type": "object",
       "propertyNames": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/name"
+        "$ref": "urn:af:schema:scenario:12#/$defs/name"
       },
       "additionalProperties": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/text"
+        "$ref": "urn:af:schema:scenario:12#/$defs/text"
       }
     },
     "runs": {
       "type": "object",
       "propertyNames": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/name"
+        "$ref": "urn:af:schema:scenario:12#/$defs/name"
       },
       "additionalProperties": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/Run"
+        "$ref": "urn:af:schema:scenario:12#/$defs/Run"
       }
     }
   }

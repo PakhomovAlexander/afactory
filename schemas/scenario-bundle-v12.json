@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:scenario-bundle:11",
+  "$id": "urn:af:schema:scenario-bundle:12",
   "title": "scenario-bundle v11",
   "description": "ADR-0274. Cross-port types, identity, authority, budget, signature and lifecycle invariants also require semantic admission.",
   "type": "object",
@@ -12,18 +12,18 @@
   ],
   "properties": {
     "schema": {
-      "const": "af/scenario-bundle@11"
+      "const": "af/scenario-bundle@12"
     },
     "root": {
-      "$ref": "urn:af:schema:scenario:11#/$defs/name"
+      "$ref": "urn:af:schema:scenario:12#/$defs/name"
     },
     "definitions": {
       "type": "object",
       "propertyNames": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/name"
+        "$ref": "urn:af:schema:scenario:12#/$defs/name"
       },
       "additionalProperties": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/Scenario"
+        "$ref": "urn:af:schema:scenario:12#/$defs/Scenario"
       },
       "minProperties": 1,
       "maxProperties": 64

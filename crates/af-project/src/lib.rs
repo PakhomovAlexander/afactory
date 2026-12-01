@@ -320,6 +320,7 @@ pub struct ProjectStore {
     pub project_id: String,
     cas: Cas,
     events: EventStore,
+    writable: bool,
     _lock: nix::fcntl::Flock<std::fs::File>,
 }
 
@@ -470,6 +471,7 @@ impl ProjectStore {
             project_id: project_id.to_string(),
             cas,
             events,
+            writable: false,
             _lock: lock,
         })
     }
@@ -517,6 +519,7 @@ impl ProjectStore {
             project_id: project_id.to_string(),
             cas,
             events,
+            writable: true,
             _lock: lock,
         })
     }

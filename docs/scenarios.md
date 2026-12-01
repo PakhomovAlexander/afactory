@@ -27,7 +27,7 @@ to the accepted assessment and dispatch to the configured synthetic local sink.
 ## Review, record, drive
 
 Definitions use TOML for authoring and JSON for their versioned wire documents, with schema
-`af/scenario@11`. A bundle (`af/scenario-bundle@11`) names its
+`af/scenario@12`. A bundle (`af/scenario-bundle@12`) names its
 `root` and maps names to definitions. See the inert examples in `fixtures/scenarios/` and the
 schemas from `af schema show`. Definitions have explicit `inputs`, `outputs`, ordered `steps`,
 `result` bindings, boolean `completion` conditions, `authority`, and `limits`.
@@ -741,7 +741,7 @@ Task/source receipts. It reads no owner-supplied JSON artifact file and launches
 
 Fresh Task planning requires the exact durable native template-pin record in the selected Task
 Store before creating a Task. An authorized template digest alone cannot substitute authority from
-another committed source. The combined current contracts are Scenario/Bundle 11, Policy 8,
+another committed source. The combined current contracts are Scenario/Bundle 12, Policy 8,
 Pin/Run/List 12, Ant 12, Ant Pin/Tick 13, State/List 14, inspection 9 and Store 18 with driver 2.
 Earlier shapes are refused. The
 [composition decision](adr/2026-11-17-compose-scoped-implementation-and-native-nightly-contracts.md)

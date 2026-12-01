@@ -4,14 +4,45 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
+def offline_trial(binary, root):
+    """Start a cold client of the disposable three-voter etcd wire fixture."""
+    root.mkdir(mode=0o700, exist_ok=True)
+    curl = root / "curl"
+    shutil.copyfile(Path(__file__).with_name("cluster_metadata_fixture.py"), curl)
+    curl.chmod(0o700)
+    voters = {
+        name: {"member_id": str(index), "endpoint": f"https://voter-{name}.invalid:2379",
+               "peer_endpoint": f"https://voter-{name}.invalid:2380",
+               "physical_host": f"host-{name}", "failure_domain": f"domain-{name}",
+               "storage_ref": f"disk-{name}"}
+        for index, name in enumerate("abc", 11)
+    }
+    for name in ["ca", "certificate", "private_key"]:
+        (root / name).touch()
+    profile = {"schema": "af/cluster-profile@1", "etcd_version": "3.7.4", "cluster_id": "123",
+               "generation": "g1", "namespace": "offline-test", "slots": 1, "budget": 10,
+               "tls": {name: str(root / name) for name in ["ca", "certificate", "private_key"]},
+               "recovery_ref": "fixture-recovery", "voters": voters}
+    curl.with_suffix(".json").write_text(json.dumps({
+        "voters": voters, "cluster_id": "123", "term": 1, "leader": "a", "revision": 1,
+        "compact": 0, "rows": {},
+    }), encoding="utf-8")
+    config = root / "config" / "af" / "clusters"
+    config.mkdir(parents=True)
+    (config / "trial.json").write_text(json.dumps(profile), encoding="utf-8")
+    return Trial(binary, "trial", root / "run", root / "config", curl,
+                 executable_path=f"{root}{os.pathsep}/usr/local/bin:/usr/bin:/bin")
+
+
 class Trial:
-    def __init__(self, binary, context, root, config, hook=None):
+    def __init__(self, binary, context, root, config, hook=None, *, executable_path=None):
         self.binary, self.context, self.root, self.hook = binary, context, root, hook
         self.build = self.digest()
         self.root.mkdir(mode=0o700)
@@ -25,6 +56,8 @@ class Trial:
             "XDG_DATA_HOME": str(root / "data"),
             "AF_DISPATCHED_FROM": "cluster-durability",
         }
+        if executable_path is not None:
+            self.env["PATH"] = executable_path
         self.plan = self.call("init", "--infra", context, "--plan")["outcome"]["value"]
         self.profile = self.plan["profile"]
         self.voters = tuple(self.profile["voters"])

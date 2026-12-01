@@ -16,16 +16,16 @@
       "const": "af/implementation-pr-live@1"
     },
     "request_digest": {
-      "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+      "$ref": "urn:af:schema:scenario:12#/$defs/digest"
     },
     "scope_id": {
-      "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+      "$ref": "urn:af:schema:scenario:12#/$defs/digest"
     },
     "execution_id": {
-      "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+      "$ref": "urn:af:schema:scenario:12#/$defs/digest"
     },
     "pin_id": {
-      "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+      "$ref": "urn:af:schema:scenario:12#/$defs/digest"
     }
   }
 }

@@ -49,8 +49,8 @@ def bundle(digest, repository):
             on_timeout='fail', operation=dict(kind='wait', grant=observe, condition=runtime.CONDITIONS[op])))
     grants.append(observe)
     final = dict(source='step', step='wait_3', port='result')
-    return dict(schema='af/scenario-bundle@11', root='nightly-release', definitions={'nightly-release': dict(
-        schema='af/scenario@11', inputs=dict(nightly_tag='nightly_tag'), outputs=dict(release='observation'),
+    return dict(schema='af/scenario-bundle@12', root='nightly-release', definitions={'nightly-release': dict(
+        schema='af/scenario@12', inputs=dict(nightly_tag='nightly_tag'), outputs=dict(release='observation'),
         steps=steps, result=dict(release=final), completion=[dict(source='project', value=final,
             projection=dict(kind='observation_satisfied'))], admission=None,
         authority=dict(task_plans=[], task_templates=[], grants=grants, decision_owners=[]), limits=LIMITS)})

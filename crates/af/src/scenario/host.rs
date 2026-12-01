@@ -339,6 +339,16 @@ impl Host for AfHost {
         )
     }
 
+    fn run_report_collection(
+        &self,
+        run: &af_scenario::state::Run,
+        dispatch: &af_scenario::state::Dispatch,
+        grant: &Grant,
+        cancellation: &AtomicBool,
+    ) -> Result<Option<String>> {
+        crate::report::run_action(run, dispatch, grant, cancellation)
+    }
+
     fn run_ci_diagnosis(
         &self,
         target: &TaskTarget,

@@ -464,7 +464,7 @@ fn shipped_fresh_task_example_has_narrow_digest_grants_and_versioned_schema_pari
         .task_templates
         .clone();
     let pin = Pin::new(&TestHost::default(), bundle.clone(), policy).unwrap();
-    valid("scenario-bundle-v11.json", &bundle);
+    valid("scenario-bundle-v12.json", &bundle);
     valid("scenario-pin-v12.json", &pin);
     let Kind::FreshTask { template, .. } = &bundle.definitions[&bundle.root].steps[0].operation
     else {

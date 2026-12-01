@@ -1,0 +1,21 @@
+{
+  "purpose": "Public synthetic signing keys for the isolated Report Collection durability fixture only.",
+  "keys": {
+    "authority": {
+      "public": "RWS+SCgBVuRbmWS7G1BloMC43gZEg6X7YOuQlCmRuX/ozjOMDqRBukh+",
+      "secret": "RWQAAEIyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAvkgoAVbkW5nePkLDvZjXgyN6jweILfh8sUHp4zDjGAw6hPTSUpnWfGS7G1BloMC43gZEg6X7YOuQlCmRuX/ozjOMDqRBukh+vXIe+YAg+lNywhMfNeiE97q9KJ6hjbyVBadGgbIBDX8="
+    },
+    "first": {
+      "public": "RWRyASitlINtvkEfk/Cg0X3WSIZBpFZr56BmU5hxPVrThaXaSri+vETB",
+      "secret": "RWQAAEIyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAcgEorZSDbb4kwKI7bT2agN55KC0iA2NBy8pVb0/N45/eOOoxt1zdyUEfk/Cg0X3WSIZBpFZr56BmU5hxPVrThaXaSri+vETBWgh6hZOwVbmXudnBoiWnqBAmh351TQ5kCuVkIaRF0Xk="
+    },
+    "second": {
+      "public": "RWQ5lJblLfotxKq3Py0YBgiNnZ/bdTS2sk8nbqRtgOlfCve3+o1Qn4Xn",
+      "secret": "RWQAAEIyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOZSW5S36LcQUoC544hLGxM+Mo/r49H8efm8tfXImX+EVRdPJ2sgR6Kq3Py0YBgiNnZ/bdTS2sk8nbqRtgOlfCve3+o1Qn4XnnRv4vRHpUQib77VUI5W+mnMLcQradVDPkZVLuR6/bdo="
+    },
+    "excluded": {
+      "public": "RWRkbHCVwko42Nh7a2+togCSrn0JBnVHduuAPV2RSDR+Dd7ssxdcnNhZ",
+      "secret": "RWQAAEIyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAZGxwlcJKONg5bYaDB9/BR1SZOCh9/NTIXO6Z67GWsFAZD0Z9+EC3bdh7a2+togCSrn0JBnVHduuAPV2RSDR+Dd7ssxdcnNhZwDY3GVbXCERSp0sNLkDLxd5I8O9Pqt+hjHk07ueTRTw="
+    }
+  }
+}

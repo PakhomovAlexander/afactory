@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:scenario:11",
+  "$id": "urn:af:schema:scenario:12",
   "title": "scenario v11",
   "description": "ADR-0274. Cross-port types, identity, authority, budget, signature and lifecycle invariants also require semantic admission.",
   "type": "object",
@@ -18,25 +18,25 @@
   ],
   "properties": {
     "schema": {
-      "const": "af/scenario@11"
+      "const": "af/scenario@12"
     },
     "inputs": {
       "type": "object",
       "propertyNames": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/name"
+        "$ref": "urn:af:schema:scenario:12#/$defs/name"
       },
       "additionalProperties": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/Port"
+        "$ref": "urn:af:schema:scenario:12#/$defs/Port"
       },
       "maxProperties": 32
     },
     "outputs": {
       "type": "object",
       "propertyNames": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/name"
+        "$ref": "urn:af:schema:scenario:12#/$defs/name"
       },
       "additionalProperties": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/Port"
+        "$ref": "urn:af:schema:scenario:12#/$defs/Port"
       },
       "minProperties": 1,
       "maxProperties": 32
@@ -44,7 +44,7 @@
     "steps": {
       "type": "array",
       "items": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/Step"
+        "$ref": "urn:af:schema:scenario:12#/$defs/Step"
       },
       "minItems": 1,
       "maxItems": 128
@@ -52,30 +52,30 @@
     "result": {
       "type": "object",
       "propertyNames": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/name"
+        "$ref": "urn:af:schema:scenario:12#/$defs/name"
       },
       "additionalProperties": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/Binding"
+        "$ref": "urn:af:schema:scenario:12#/$defs/Binding"
       }
     },
     "completion": {
       "type": "array",
       "items": {
-        "$ref": "urn:af:schema:scenario:11#/$defs/Binding"
+        "$ref": "urn:af:schema:scenario:12#/$defs/Binding"
       },
       "minItems": 1,
       "maxItems": 32
     },
     "authority": {
-      "$ref": "urn:af:schema:scenario:11#/$defs/Authority"
+      "$ref": "urn:af:schema:scenario:12#/$defs/Authority"
     },
     "limits": {
-      "$ref": "urn:af:schema:scenario:11#/$defs/Limits"
+      "$ref": "urn:af:schema:scenario:12#/$defs/Limits"
     },
     "admission": {
       "anyOf": [
         {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Admission"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Admission"
         },
         {
           "type": "null"
@@ -131,16 +131,16 @@
       ],
       "properties": {
         "task_id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/name"
+          "$ref": "urn:af:schema:scenario:12#/$defs/name"
         },
         "plan_id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "revision_id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "result_id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "charged_tokens": {
           "type": "integer",
@@ -170,13 +170,14 @@
         "nightly_report_v1",
         "publish_nightly_v1",
         "backlog_settle_v1",
-        "backlog_dispatch_v1"
+        "backlog_dispatch_v1",
+        "report_collect_v1"
       ]
     },
     "ExternalOperation": {
       "allOf": [
         { "$ref": "#/$defs/Operation" },
-        { "not": { "enum": ["backlog_settle_v1", "backlog_dispatch_v1"] } }
+        { "not": { "enum": ["backlog_settle_v1", "backlog_dispatch_v1", "report_collect_v1"] } }
       ]
     },
     "ActionReceipt": {
@@ -192,22 +193,22 @@
       ],
       "properties": {
         "intent_id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "operation": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Operation"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Operation"
         },
         "destination": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "subject": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "revision": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "evidence": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         }
       }
     },
@@ -223,19 +224,19 @@
       ],
       "properties": {
         "subject": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "revision": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "condition": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "satisfied": {
           "type": "boolean"
         },
         "evidence": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         }
       }
     },
@@ -252,16 +253,16 @@
       ],
       "properties": {
         "root": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/path"
+          "$ref": "urn:af:schema:scenario:12#/$defs/path"
         },
         "file": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/name"
+          "$ref": "urn:af:schema:scenario:12#/$defs/name"
         },
         "digest": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "owner": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "device": {
           "type": "integer",
@@ -289,7 +290,7 @@
               "const": "text"
             },
             "value": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/text"
+              "$ref": "urn:af:schema:scenario:12#/$defs/text"
             }
           }
         },
@@ -339,7 +340,7 @@
               "const": "task"
             },
             "value": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/TaskReceipt"
+              "$ref": "urn:af:schema:scenario:12#/$defs/TaskReceipt"
             }
           }
         },
@@ -355,7 +356,7 @@
               "const": "action"
             },
             "value": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/ActionReceipt"
+              "$ref": "urn:af:schema:scenario:12#/$defs/ActionReceipt"
             }
           }
         },
@@ -371,7 +372,7 @@
               "const": "decision"
             },
             "value": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/DecisionReceipt"
+              "$ref": "urn:af:schema:scenario:12#/$defs/DecisionReceipt"
             }
           }
         },
@@ -387,7 +388,7 @@
               "const": "observation"
             },
             "value": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/Observation"
+              "$ref": "urn:af:schema:scenario:12#/$defs/Observation"
             }
           }
         },
@@ -403,7 +404,7 @@
               "const": "owned_file"
             },
             "value": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/OwnedFile"
+              "$ref": "urn:af:schema:scenario:12#/$defs/OwnedFile"
             }
           }
         },
@@ -482,7 +483,7 @@
               "const": "task_output_id"
             },
             "port": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/name"
+              "$ref": "urn:af:schema:scenario:12#/$defs/name"
             }
           }
         },
@@ -498,7 +499,7 @@
               "const": "task_output_snapshot"
             },
             "port": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/name"
+              "$ref": "urn:af:schema:scenario:12#/$defs/name"
             }
           }
         },
@@ -660,7 +661,7 @@
               "const": "task_output_field"
             },
             "port": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/name"
+              "$ref": "urn:af:schema:scenario:12#/$defs/name"
             },
             "schema": {
               "const": "af.ci-diagnosis/1"
@@ -720,7 +721,7 @@
               "const": "literal"
             },
             "value": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/Datum"
+              "$ref": "urn:af:schema:scenario:12#/$defs/Datum"
             }
           }
         },
@@ -736,7 +737,7 @@
               "const": "input"
             },
             "port": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/name"
+              "$ref": "urn:af:schema:scenario:12#/$defs/name"
             }
           }
         },
@@ -753,10 +754,10 @@
               "const": "step"
             },
             "step": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/name"
+              "$ref": "urn:af:schema:scenario:12#/$defs/name"
             },
             "port": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/name"
+              "$ref": "urn:af:schema:scenario:12#/$defs/name"
             }
           }
         },
@@ -773,10 +774,10 @@
               "const": "project"
             },
             "value": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/Binding"
+              "$ref": "urn:af:schema:scenario:12#/$defs/Binding"
             },
             "projection": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/Projection"
+              "$ref": "urn:af:schema:scenario:12#/$defs/Projection"
             }
           }
         },
@@ -793,10 +794,10 @@
               "const": "equals"
             },
             "left": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/Binding"
+              "$ref": "urn:af:schema:scenario:12#/$defs/Binding"
             },
             "right": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/Binding"
+              "$ref": "urn:af:schema:scenario:12#/$defs/Binding"
             }
           }
         },
@@ -814,13 +815,13 @@
               "const": "select"
             },
             "condition": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/Binding"
+              "$ref": "urn:af:schema:scenario:12#/$defs/Binding"
             },
             "when_true": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/Binding"
+              "$ref": "urn:af:schema:scenario:12#/$defs/Binding"
             },
             "when_false": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/Binding"
+              "$ref": "urn:af:schema:scenario:12#/$defs/Binding"
             }
           }
         }
@@ -862,13 +863,13 @@
       ],
       "properties": {
         "adapter": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/name"
+          "$ref": "urn:af:schema:scenario:12#/$defs/name"
         },
         "operation": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Operation"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Operation"
         },
         "destination": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         }
       }
     },
@@ -885,7 +886,7 @@
         "task_plans": {
           "type": "array",
           "items": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+            "$ref": "urn:af:schema:scenario:12#/$defs/digest"
           },
           "uniqueItems": true,
           "maxItems": 256
@@ -893,14 +894,14 @@
         "grants": {
           "type": "array",
           "items": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Grant"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Grant"
           },
           "uniqueItems": true
         },
         "decision_owners": {
           "type": "array",
           "items": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "uniqueItems": true
         },
@@ -909,7 +910,7 @@
           "uniqueItems": true,
           "maxItems": 256,
           "items": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+            "$ref": "urn:af:schema:scenario:12#/$defs/digest"
           }
         }
       }
@@ -927,19 +928,19 @@
       ],
       "properties": {
         "repo": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/path"
+          "$ref": "urn:af:schema:scenario:12#/$defs/path"
         },
         "state": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/path"
+          "$ref": "urn:af:schema:scenario:12#/$defs/path"
         },
         "task_id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/name"
+          "$ref": "urn:af:schema:scenario:12#/$defs/name"
         },
         "plan_id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "revision_id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "max_tokens": {
           "type": "integer",
@@ -962,7 +963,7 @@
               "const": "task"
             },
             "target": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/TaskTarget"
+              "$ref": "urn:af:schema:scenario:12#/$defs/TaskTarget"
             }
           }
         },
@@ -978,7 +979,7 @@
               "const": "scenario"
             },
             "scenario": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/name"
+              "$ref": "urn:af:schema:scenario:12#/$defs/name"
             }
           }
         },
@@ -996,7 +997,7 @@
               "const": "action"
             },
             "grant": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/Grant"
+              "$ref": "urn:af:schema:scenario:12#/$defs/Grant"
             },
             "requires_decision": {
               "type": "boolean"
@@ -1004,7 +1005,7 @@
             "required_condition": {
               "anyOf": [
                 {
-                  "$ref": "urn:af:schema:scenario:11#/$defs/text"
+                  "$ref": "urn:af:schema:scenario:12#/$defs/text"
                 },
                 {
                   "type": "null"
@@ -1025,7 +1026,7 @@
               "const": "decision"
             },
             "owner": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/name"
+              "$ref": "urn:af:schema:scenario:12#/$defs/name"
             }
           }
         },
@@ -1042,10 +1043,10 @@
               "const": "wait"
             },
             "grant": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/Grant"
+              "$ref": "urn:af:schema:scenario:12#/$defs/Grant"
             },
             "condition": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/text"
+              "$ref": "urn:af:schema:scenario:12#/$defs/text"
             }
           }
         },
@@ -1057,13 +1058,13 @@
               "const": "fresh_task"
             },
             "template": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/Template"
+              "$ref": "urn:af:schema:scenario:12#/$defs/Template"
             },
             "bindings": {
               "type": "object",
               "maxProperties": 32,
               "additionalProperties": {
-                "$ref": "urn:af:schema:scenario:11#/$defs/Predecessor"
+                "$ref": "urn:af:schema:scenario:12#/$defs/Predecessor"
               }
             }
           },
@@ -1085,7 +1086,7 @@
               "const": "ci_diagnosis"
             },
             "target": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/TaskTarget"
+              "$ref": "urn:af:schema:scenario:12#/$defs/TaskTarget"
             }
           }
         }
@@ -1106,30 +1107,30 @@
       ],
       "properties": {
         "id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/name"
+          "$ref": "urn:af:schema:scenario:12#/$defs/name"
         },
         "inputs": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Binding"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Binding"
           }
         },
         "outputs": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Port"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Port"
           }
         },
         "when": {
           "anyOf": [
             {
-              "$ref": "urn:af:schema:scenario:11#/$defs/Binding"
+              "$ref": "urn:af:schema:scenario:12#/$defs/Binding"
             },
             {
               "type": "null"
@@ -1153,7 +1154,7 @@
           ]
         },
         "operation": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Kind"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Kind"
         }
       }
     },
@@ -1173,25 +1174,25 @@
       ],
       "properties": {
         "schema": {
-          "const": "af/scenario@11"
+          "const": "af/scenario@12"
         },
         "inputs": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Port"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Port"
           },
           "maxProperties": 32
         },
         "outputs": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Port"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Port"
           },
           "minProperties": 1,
           "maxProperties": 32
@@ -1199,7 +1200,7 @@
         "steps": {
           "type": "array",
           "items": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Step"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Step"
           },
           "minItems": 1,
           "maxItems": 128
@@ -1207,30 +1208,30 @@
         "result": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Binding"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Binding"
           }
         },
         "completion": {
           "type": "array",
           "items": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Binding"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Binding"
           },
           "minItems": 1,
           "maxItems": 32
         },
         "authority": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Authority"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Authority"
         },
         "limits": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Limits"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Limits"
         },
         "admission": {
           "anyOf": [
             {
-              "$ref": "urn:af:schema:scenario:11#/$defs/Admission"
+              "$ref": "urn:af:schema:scenario:12#/$defs/Admission"
             },
             {
               "type": "null"
@@ -1249,18 +1250,18 @@
       ],
       "properties": {
         "schema": {
-          "const": "af/scenario-bundle@11"
+          "const": "af/scenario-bundle@12"
         },
         "root": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/name"
+          "$ref": "urn:af:schema:scenario:12#/$defs/name"
         },
         "definitions": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Scenario"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Scenario"
           },
           "minProperties": 1,
           "maxProperties": 64
@@ -1280,15 +1281,15 @@
       ],
       "properties": {
         "executable": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/path"
+          "$ref": "urn:af:schema:scenario:12#/$defs/path"
         },
         "digest": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "operations": {
           "type": "array",
           "items": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/ExternalOperation"
+            "$ref": "urn:af:schema:scenario:12#/$defs/ExternalOperation"
           },
           "minItems": 1,
           "uniqueItems": true
@@ -1296,7 +1297,7 @@
         "destinations": {
           "type": "array",
           "items": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/text"
+            "$ref": "urn:af:schema:scenario:12#/$defs/text"
           },
           "minItems": 1,
           "uniqueItems": true
@@ -1331,17 +1332,17 @@
         "adapters": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Adapter"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Adapter"
           },
           "maxProperties": 32
         },
         "task_plans": {
           "type": "array",
           "items": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+            "$ref": "urn:af:schema:scenario:12#/$defs/digest"
           },
           "uniqueItems": true,
           "maxItems": 256
@@ -1349,17 +1350,17 @@
         "decision_keys": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/text"
+            "$ref": "urn:af:schema:scenario:12#/$defs/text"
           },
           "maxProperties": 32
         },
         "file_roots": {
           "type": "array",
           "items": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/path"
+            "$ref": "urn:af:schema:scenario:12#/$defs/path"
           },
           "uniqueItems": true,
           "maxItems": 32
@@ -1369,17 +1370,17 @@
           "uniqueItems": true,
           "maxItems": 256,
           "items": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+            "$ref": "urn:af:schema:scenario:12#/$defs/digest"
           }
         },
         "performance_publications": {
           "type": "object",
           "maxProperties": 32,
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/PerformancePublicationScope"
+            "$ref": "urn:af:schema:scenario:12#/$defs/PerformancePublicationScope"
           }
         },
         "implementation_startup": {
@@ -1395,10 +1396,10 @@
         "nightly_releases": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/NightlyReleaseScope"
+            "$ref": "urn:af:schema:scenario:12#/$defs/NightlyReleaseScope"
           },
           "maxProperties": 32
         }
@@ -1419,21 +1420,21 @@
           "const": "af/scenario-pin@12"
         },
         "bundle": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Bundle"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Bundle"
         },
         "policy": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Policy"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Policy"
         },
         "revision": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "definitions": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+            "$ref": "urn:af:schema:scenario:12#/$defs/digest"
           }
         }
       }
@@ -1458,25 +1459,25 @@
           "const": "af/scenario-decision@1"
         },
         "run_id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/name"
+          "$ref": "urn:af:schema:scenario:12#/$defs/name"
         },
         "execution_id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "pin_id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "step": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "subject": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "revision": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "owner": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/name"
+          "$ref": "urn:af:schema:scenario:12#/$defs/name"
         },
         "approve": {
           "type": "boolean"
@@ -1501,10 +1502,10 @@
           "const": "af/scenario-signed-decision@1"
         },
         "request": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/DecisionRequest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/DecisionRequest"
         },
         "signature": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text",
+          "$ref": "urn:af:schema:scenario:12#/$defs/text",
           "maxLength": 4096
         }
       }
@@ -1534,10 +1535,10 @@
               "const": "decision"
             },
             "step": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/text"
+              "$ref": "urn:af:schema:scenario:12#/$defs/text"
             },
             "request": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/DecisionRequest"
+              "$ref": "urn:af:schema:scenario:12#/$defs/DecisionRequest"
             }
           }
         },
@@ -1555,7 +1556,7 @@
               "const": "condition"
             },
             "step": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/text"
+              "$ref": "urn:af:schema:scenario:12#/$defs/text"
             },
             "deadline_unix_ms": {
               "type": "integer",
@@ -1563,7 +1564,7 @@
               "maximum": 9007199254740991
             },
             "evidence": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/text"
+              "$ref": "urn:af:schema:scenario:12#/$defs/text"
             }
           }
         },
@@ -1581,13 +1582,13 @@
               "const": "reconcile"
             },
             "step": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/text"
+              "$ref": "urn:af:schema:scenario:12#/$defs/text"
             },
             "intent_id": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+              "$ref": "urn:af:schema:scenario:12#/$defs/digest"
             },
             "diagnostic": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/text"
+              "$ref": "urn:af:schema:scenario:12#/$defs/text"
             }
           }
         },
@@ -1604,10 +1605,10 @@
               "const": "task"
             },
             "step": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/text"
+              "$ref": "urn:af:schema:scenario:12#/$defs/text"
             },
             "task_id": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/name"
+              "$ref": "urn:af:schema:scenario:12#/$defs/name"
             }
           }
         }
@@ -1624,10 +1625,10 @@
       ],
       "properties": {
         "id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "input_digest": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "phase": {
           "enum": [
@@ -1640,7 +1641,7 @@
         "evidence": {
           "type": "array",
           "items": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/text"
+            "$ref": "urn:af:schema:scenario:12#/$defs/text"
           }
         }
       }
@@ -1662,7 +1663,7 @@
       ],
       "properties": {
         "step": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/name"
+          "$ref": "urn:af:schema:scenario:12#/$defs/name"
         },
         "started_unix_ms": {
           "type": "integer",
@@ -1675,12 +1676,12 @@
           "maximum": 9007199254740991
         },
         "status": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Status"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Status"
         },
         "skipped": {
           "anyOf": [
             {
-              "$ref": "urn:af:schema:scenario:11#/$defs/text"
+              "$ref": "urn:af:schema:scenario:12#/$defs/text"
             },
             {
               "type": "null"
@@ -1690,23 +1691,23 @@
         "intents": {
           "type": "array",
           "items": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Intent"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Intent"
           },
           "maxItems": 8
         },
         "outputs": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Datum"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Datum"
           }
         },
         "child": {
           "anyOf": [
             {
-              "$ref": "urn:af:schema:scenario:11#/$defs/text"
+              "$ref": "urn:af:schema:scenario:12#/$defs/text"
             },
             {
               "type": "null"
@@ -1716,7 +1717,7 @@
         "decision": {
           "anyOf": [
             {
-              "$ref": "urn:af:schema:scenario:11#/$defs/DecisionReceipt"
+              "$ref": "urn:af:schema:scenario:12#/$defs/DecisionReceipt"
             },
             {
               "type": "null"
@@ -1726,7 +1727,7 @@
         "diagnostic": {
           "anyOf": [
             {
-              "$ref": "urn:af:schema:scenario:11#/$defs/text"
+              "$ref": "urn:af:schema:scenario:12#/$defs/text"
             },
             {
               "type": "null"
@@ -1748,15 +1749,15 @@
       ],
       "properties": {
         "scenario": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/name"
+          "$ref": "urn:af:schema:scenario:12#/$defs/name"
         },
         "inputs": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Datum"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Datum"
           }
         },
         "started_unix_ms": {
@@ -1767,7 +1768,7 @@
         "steps": {
           "type": "array",
           "items": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Progress"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Progress"
           },
           "maxItems": 128
         },
@@ -1781,10 +1782,10 @@
             {
               "type": "object",
               "propertyNames": {
-                "$ref": "urn:af:schema:scenario:11#/$defs/name"
+                "$ref": "urn:af:schema:scenario:12#/$defs/name"
               },
               "additionalProperties": {
-                "$ref": "urn:af:schema:scenario:11#/$defs/Datum"
+                "$ref": "urn:af:schema:scenario:12#/$defs/Datum"
               }
             },
             {
@@ -1822,7 +1823,7 @@
           ]
         },
         "step": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "unknown_usage": {
           "type": "boolean"
@@ -1858,7 +1859,7 @@
           ]
         },
         "evidence": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         }
       }
     },
@@ -1877,12 +1878,12 @@
           "maximum": 9007199254740991
         },
         "reason": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "child_requests": {
           "type": "object",
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/ChildCancellation"
+            "$ref": "urn:af:schema:scenario:12#/$defs/ChildCancellation"
           }
         }
       }
@@ -1914,16 +1915,16 @@
           "const": "af/scenario-run@12"
         },
         "id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/name"
+          "$ref": "urn:af:schema:scenario:12#/$defs/name"
         },
         "execution_id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "pin": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Pin"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Pin"
         },
         "limits": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Limits"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Limits"
         },
         "created_unix_ms": {
           "type": "integer",
@@ -1936,12 +1937,12 @@
           "maximum": 9007199254740991
         },
         "status": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Status"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Status"
         },
         "waiting": {
           "anyOf": [
             {
-              "$ref": "urn:af:schema:scenario:11#/$defs/Waiting"
+              "$ref": "urn:af:schema:scenario:12#/$defs/Waiting"
             },
             {
               "type": "null"
@@ -1951,13 +1952,13 @@
         "frames": {
           "type": "object",
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Frame"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Frame"
           }
         },
         "task_charges": {
           "type": "object",
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/TaskCharge"
+            "$ref": "urn:af:schema:scenario:12#/$defs/TaskCharge"
           }
         },
         "dispatches": {
@@ -1968,7 +1969,7 @@
         "failure": {
           "anyOf": [
             {
-              "$ref": "urn:af:schema:scenario:11#/$defs/text"
+              "$ref": "urn:af:schema:scenario:12#/$defs/text"
             },
             {
               "type": "null"
@@ -1978,7 +1979,7 @@
         "cancellation": {
           "anyOf": [
             {
-              "$ref": "urn:af:schema:scenario:11#/$defs/Cancellation"
+              "$ref": "urn:af:schema:scenario:12#/$defs/Cancellation"
             },
             {
               "type": "null"
@@ -1988,7 +1989,7 @@
         "ant": {
           "anyOf": [
             {
-              "$ref": "urn:af:schema:scenario:11#/$defs/name"
+              "$ref": "urn:af:schema:scenario:12#/$defs/name"
             },
             {
               "type": "null"
@@ -1998,7 +1999,7 @@
         "goal_claim": {
           "anyOf": [
             {
-              "$ref": "urn:af:schema:scenario:11#/$defs/Claim"
+              "$ref": "urn:af:schema:scenario:12#/$defs/Claim"
             },
             {
               "type": "null"
@@ -2008,7 +2009,7 @@
         "fresh_tasks": {
           "type": "object",
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/TaskTarget"
+            "$ref": "urn:af:schema:scenario:12#/$defs/TaskTarget"
           }
         }
       }
@@ -2024,7 +2025,7 @@
       ],
       "properties": {
         "name": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "initial_offset": {
           "type": "integer",
@@ -2074,7 +2075,7 @@
       ],
       "properties": {
         "timezone": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "hour": {
           "type": "integer",
@@ -2117,7 +2118,7 @@
           "maximum": 86399999
         },
         "per_run": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Limits"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Limits"
         },
         "rolling_tokens": {
           "type": "integer",
@@ -2149,36 +2150,36 @@
           "const": "af/ant@12"
         },
         "id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/name"
+          "$ref": "urn:af:schema:scenario:12#/$defs/name"
         },
         "scenario": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Bundle"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Bundle"
         },
         "inputs": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Datum"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Datum"
           }
         },
         "schedule": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Schedule"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Schedule"
         },
         "owner": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/name"
+          "$ref": "urn:af:schema:scenario:12#/$defs/name"
         },
         "notification": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "execution": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Execution"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Execution"
         },
         "occurrence_inputs": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
             "enum": [
@@ -2204,16 +2205,16 @@
           "const": "af/ant-pin@13"
         },
         "definition": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Ant"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Ant"
         },
         "scenario": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Pin"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Pin"
         },
         "zone": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Zone"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Zone"
         },
         "revision": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         }
       }
     },
@@ -2239,7 +2240,7 @@
               "const": "started"
             },
             "run_id": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/name"
+              "$ref": "urn:af:schema:scenario:12#/$defs/name"
             },
             "reserved_tokens": {
               "type": "integer",
@@ -2328,7 +2329,7 @@
               "const": "skipped_roadmap"
             },
             "reason": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/text"
+              "$ref": "urn:af:schema:scenario:12#/$defs/text"
             }
           },
           "required": [
@@ -2363,7 +2364,7 @@
       ],
       "properties": {
         "id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "local_day": {
           "type": "integer"
@@ -2374,7 +2375,7 @@
           "maximum": 9007199254740991
         },
         "outcome": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/OccurrenceOutcome"
+          "$ref": "urn:af:schema:scenario:12#/$defs/OccurrenceOutcome"
         },
         "through_index": {
           "type": "integer",
@@ -2405,10 +2406,10 @@
           "const": "af/ant-state@14"
         },
         "pin": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/AntPin"
+          "$ref": "urn:af:schema:scenario:12#/$defs/AntPin"
         },
         "state": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Enabled"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Enabled"
         },
         "changes": {
           "type": "array",
@@ -2421,7 +2422,7 @@
                 "maximum": 9007199254740991
               },
               {
-                "$ref": "urn:af:schema:scenario:11#/$defs/Enabled"
+                "$ref": "urn:af:schema:scenario:12#/$defs/Enabled"
               }
             ],
             "items": false,
@@ -2441,11 +2442,11 @@
         "occurrences": {
           "type": "array",
           "items": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Occurrence"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Occurrence"
           }
         },
         "retention": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Retention"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Retention"
         }
       }
     },
@@ -2473,24 +2474,24 @@
           ]
         },
         "intent_id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "input_digest": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "operation": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/ExternalOperation"
+          "$ref": "urn:af:schema:scenario:12#/$defs/ExternalOperation"
         },
         "destination": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "inputs": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Datum"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Datum"
           }
         }
       }
@@ -2508,10 +2509,10 @@
           "const": "af/scenario-owned-file@1"
         },
         "owner": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "content": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         }
       }
     },
@@ -2529,10 +2530,10 @@
         "runs": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Run"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Run"
           }
         }
       }
@@ -2551,10 +2552,10 @@
         "ants": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/AntState"
+            "$ref": "urn:af:schema:scenario:12#/$defs/AntState"
           }
         }
       }
@@ -2582,31 +2583,31 @@
         "started": {
           "type": "array",
           "items": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           }
         },
         "busy": {
           "type": "array",
           "items": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           }
         },
         "refused": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/text"
+            "$ref": "urn:af:schema:scenario:12#/$defs/text"
           }
         },
         "runs": {
           "type": "object",
           "propertyNames": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/name"
+            "$ref": "urn:af:schema:scenario:12#/$defs/name"
           },
           "additionalProperties": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Run"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Run"
           }
         }
       }
@@ -2619,23 +2620,23 @@
           "const": "af/scenario-task-template@2"
         },
         "repo": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/path"
+          "$ref": "urn:af:schema:scenario:12#/$defs/path"
         },
         "state": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/path"
+          "$ref": "urn:af:schema:scenario:12#/$defs/path"
         },
         "authority_commit": {
           "type": "string",
           "pattern": "^[0-9a-fA-F]{40}$"
         },
         "repository_id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "source_content_digest": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "authority_id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "document": {
           "type": "object"
@@ -2674,10 +2675,10 @@
       "additionalProperties": false,
       "properties": {
         "port": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/name"
+          "$ref": "urn:af:schema:scenario:12#/$defs/name"
         },
         "artifact_type": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         }
       },
       "required": [
@@ -2690,13 +2691,13 @@
       "additionalProperties": false,
       "properties": {
         "roadmap": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/name"
+          "$ref": "urn:af:schema:scenario:12#/$defs/name"
         },
         "identity": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "revision": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         }
       },
       "required": [
@@ -2710,16 +2711,16 @@
       "additionalProperties": false,
       "properties": {
         "run_id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/name"
+          "$ref": "urn:af:schema:scenario:12#/$defs/name"
         },
         "execution_id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "revision": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "goal_id": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/name"
+          "$ref": "urn:af:schema:scenario:12#/$defs/name"
         },
         "started_unix_ms": {
           "type": "integer",
@@ -2759,31 +2760,31 @@
       "additionalProperties": false,
       "properties": {
         "repository": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "repo": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/path"
+          "$ref": "urn:af:schema:scenario:12#/$defs/path"
         },
         "task_state": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/path"
+          "$ref": "urn:af:schema:scenario:12#/$defs/path"
         },
         "base": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "branch_prefix": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "source_commit": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "source_content_digest": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "evidence_adapter": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/name"
+          "$ref": "urn:af:schema:scenario:12#/$defs/name"
         },
         "evidence_destination": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/text"
+          "$ref": "urn:af:schema:scenario:12#/$defs/text"
         },
         "repository_id": {
           "type": "integer",
@@ -2821,7 +2822,7 @@
               "const": "daily"
             },
             "timezone": {
-              "$ref": "urn:af:schema:scenario:11#/$defs/text"
+              "$ref": "urn:af:schema:scenario:12#/$defs/text"
             },
             "hour": {
               "type": "integer",
@@ -2889,10 +2890,10 @@
           "const": "af/ant-inspection@9"
         },
         "pin": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/AntPin"
+          "$ref": "urn:af:schema:scenario:12#/$defs/AntPin"
         },
         "state": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Enabled"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Enabled"
         },
         "changes": {
           "type": "array",
@@ -2905,7 +2906,7 @@
                 "maximum": 9007199254740991
               },
               {
-                "$ref": "urn:af:schema:scenario:11#/$defs/Enabled"
+                "$ref": "urn:af:schema:scenario:12#/$defs/Enabled"
               }
             ],
             "items": false,
@@ -2925,7 +2926,7 @@
         "occurrences": {
           "type": "array",
           "items": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/Occurrence"
+            "$ref": "urn:af:schema:scenario:12#/$defs/Occurrence"
           }
         },
         "scheduler": {
@@ -3000,7 +3001,7 @@
         "active_run": {
           "anyOf": [
             {
-              "$ref": "urn:af:schema:scenario:11#/$defs/name"
+              "$ref": "urn:af:schema:scenario:12#/$defs/name"
             },
             {
               "type": "null"
@@ -3025,7 +3026,7 @@
           ]
         },
         "retention": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/Retention"
+          "$ref": "urn:af:schema:scenario:12#/$defs/Retention"
         }
       }
     },
@@ -3128,13 +3129,13 @@
           ]
         },
         "provenance": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         },
         "rolling_charges": {
           "type": "array",
           "maxItems": 64,
           "items": {
-            "$ref": "urn:af:schema:scenario:11#/$defs/ChargeBucket"
+            "$ref": "urn:af:schema:scenario:12#/$defs/ChargeBucket"
           }
         },
         "mode_changes": {
@@ -3273,7 +3274,7 @@
           "pattern": "^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$"
         },
         "configuration_digest": {
-          "$ref": "urn:af:schema:scenario:11#/$defs/digest"
+          "$ref": "urn:af:schema:scenario:12#/$defs/digest"
         }
       }
     }

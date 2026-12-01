@@ -669,7 +669,7 @@ fn native_scenario_projects_the_exact_custom_output_without_an_extra_worker() {
     )
     .unwrap();
     crate::schemas::valid(
-        &crate::schemas::validator("scenario-bundle-v11.json"),
+        &crate::schemas::validator("scenario-bundle-v12.json"),
         &bundle,
     );
     bundle["definitions"]["triage"]["steps"][0]["operation"]["target"] = json!({"repo":f.repo,"state":f.state,"task_id":"triage-one","plan_id":planned["plan_id"],"revision_id":planned["revision_id"],"max_tokens":150000});
@@ -1138,7 +1138,7 @@ print(json.dumps({'observation_service':service,'github_service':github}))
         let rendered: Value = serde_json::from_slice(&output.stdout).unwrap();
         let bundle = rendered["bundle"].clone();
         crate::schemas::valid(
-            &crate::schemas::validator("scenario-bundle-v11.json"),
+            &crate::schemas::validator("scenario-bundle-v12.json"),
             &bundle,
         );
         let path = self.root.path().join("ci-scenario.json");

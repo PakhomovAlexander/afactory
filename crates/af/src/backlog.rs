@@ -8,33 +8,36 @@ use af_contracts::backlog::batch::{Reconsideration, Settlement};
 use af_contracts::backlog::intake::MAX_EXCHANGE_BYTES;
 use af_project::backlog::{prepare_report, read_evidence};
 use af_project::{ProjectStore, require_checkout, store_directory};
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+
+#[derive(Debug, Args)]
+pub(crate) struct Capture {
+    /// Stable producer ID. Supply it before capture to recover a lost receipt.
+    #[arg(long)]
+    report_id: Option<String>,
+    /// Short title for the observed fact
+    #[arg(long)]
+    title: String,
+    /// Fact observed in this Workspace
+    #[arg(long)]
+    observed: String,
+    /// Optional reproduction steps
+    #[arg(long)]
+    repro: Option<String>,
+    /// Local UTF-8 evidence file. Repeat this flag to attach more files.
+    #[arg(long = "evidence-file", value_name = "FILE")]
+    evidence_files: Vec<PathBuf>,
+    /// Print the local capture receipt as JSON
+    #[arg(long)]
+    json: bool,
+}
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Capture a private observed fact and optional UTF-8 evidence
-    Record {
-        /// Stable producer ID. Supply it before capture to recover a lost receipt.
-        #[arg(long)]
-        report_id: Option<String>,
-        /// Short title for the observed fact
-        #[arg(long)]
-        title: String,
-        /// Fact observed in this Workspace
-        #[arg(long)]
-        observed: String,
-        /// Optional reproduction steps
-        #[arg(long)]
-        repro: Option<String>,
-        /// Local UTF-8 evidence file. Repeat this flag to attach more files.
-        #[arg(long = "evidence-file", value_name = "FILE")]
-        evidence_files: Vec<PathBuf>,
-        /// Print the local capture receipt as JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Record(Capture),
     /// Inspect local private Reports
     Inbox {
         /// Print private Reports as JSON
@@ -203,7 +206,7 @@ fn new_report_id() -> Result<String, String> {
     Ok(format!("r-{}", af_contracts::hex::encode(&bytes)))
 }
 
-fn print_document(value: &impl Serialize) -> Result<i32, String> {
+pub(crate) fn print_document(value: &impl Serialize) -> Result<i32, String> {
     println!(
         "{}",
         serde_json::to_string_pretty(value).map_err(|e| e.to_string())?
@@ -215,38 +218,43 @@ fn print_json(view: &str, data: Value) -> Result<i32, String> {
     print_document(&json!({"schema": "af/backlog@2", "view": view, "data": data}))
 }
 
-fn read_exchange<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
+pub(crate) fn read_exchange<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
     let bytes = af_store::local_fs::read_bounded(path, MAX_EXCHANGE_BYTES)
         .map_err(|error| format!("reading backlog exchange: {error}"))?;
     serde_json::from_slice(&bytes).map_err(|_| "invalid backlog exchange document".into())
 }
 
-pub(crate) fn run(command: Command, repo: Option<&Path>) -> Result<i32, String> {
-    let checkout = require_checkout(repo.unwrap_or_else(|| Path::new(".")))?;
-    if let Command::Record {
+pub(crate) fn capture(args: Capture, repo: Option<&Path>) -> Result<i32, String> {
+    let Capture {
         report_id,
         title,
         observed,
         repro,
         evidence_files,
         json,
-    } = command
-    {
-        let id = report_id.map_or_else(new_report_id, Ok)?;
-        let evidence = read_evidence(&evidence_files)?;
-        let report = prepare_report(&checkout, id, title, observed, repro, evidence)?;
-        let (mut store, _) = crate::project::adopt(&checkout, None)?;
-        let receipt = store.record_backlog_report(report)?;
-        if json {
-            return print_json("capture", json!(receipt));
-        }
-        let authority = receipt.authority_receipt.as_deref().unwrap_or("pending");
-        println!(
-            "Captured {} in Project {}. Authority receipt {}.",
-            receipt.report_id, receipt.project_id, authority
-        );
-        return Ok(0);
+    } = args;
+    let checkout = require_checkout(repo.unwrap_or_else(|| Path::new(".")))?;
+    let id = report_id.map_or_else(new_report_id, Ok)?;
+    let evidence = read_evidence(&evidence_files)?;
+    let report = prepare_report(&checkout, id, title, observed, repro, evidence)?;
+    let (mut store, _) = crate::project::adopt(&checkout, None)?;
+    let receipt = store.record_backlog_report(report)?;
+    if json {
+        return print_json("capture", json!(receipt));
     }
+    let authority = receipt.authority_receipt.as_deref().unwrap_or("pending");
+    println!(
+        "Captured {} in Project {}. Authority receipt {}.",
+        receipt.report_id, receipt.project_id, authority
+    );
+    Ok(0)
+}
+
+pub(crate) fn run(command: Command, repo: Option<&Path>) -> Result<i32, String> {
+    if let Command::Record(args) = command {
+        return capture(args, repo);
+    }
+    let checkout = require_checkout(repo.unwrap_or_else(|| Path::new(".")))?;
 
     if let Command::Accept { submission, key } = &command {
         let submission = read_exchange(submission)?;
@@ -289,7 +297,7 @@ pub(crate) fn run(command: Command, repo: Option<&Path>) -> Result<i32, String> 
             let store = store.ok_or("no local Project backlog")?;
             return print_document(&store.backlog_batch_audit()?);
         }
-        Command::Record { .. }
+        Command::Record(_)
         | Command::Accept { .. }
         | Command::Ack { .. }
         | Command::Batch { .. } => {

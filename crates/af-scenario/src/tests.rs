@@ -49,7 +49,7 @@ pub fn simple() -> (Bundle, Policy) {
         },
     };
     let def = Scenario {
-        schema: "af/scenario@11".into(),
+        schema: "af/scenario@12".into(),
         inputs: BTreeMap::new(),
         outputs: BTreeMap::from([("ok".into(), Port::Boolean)]),
         steps: vec![step],
@@ -66,7 +66,7 @@ pub fn simple() -> (Bundle, Policy) {
     };
     (
         Bundle {
-            schema: "af/scenario-bundle@11".into(),
+            schema: "af/scenario-bundle@12".into(),
             root: "main".into(),
             definitions: BTreeMap::from([("main".into(), def)]),
         },
@@ -167,7 +167,7 @@ pub fn schema(name: &str) -> jsonschema::Validator {
         .join("schemas");
     let mut registry = jsonschema::Registry::new();
     for file in [
-        "scenario-v11.json",
+        "scenario-v12.json",
         "scenario-driver-v2.json",
         "implementation-startup-scope-v2.json",
         "ci-diagnosis-v1.json",
@@ -224,7 +224,7 @@ fn scenario_task_receipts_resolve_current_task_contracts_and_keep_closed_results
     }))
     .unwrap();
     Datum::Task(receipt.clone()).validate().unwrap();
-    let validator = schema("scenario-v11.json#/$defs/TaskReceipt");
+    let validator = schema("scenario-v12.json#/$defs/TaskReceipt");
     let mut wire = serde_json::to_value(&receipt).unwrap();
     let errors: Vec<_> = validator
         .iter_errors(&wire)
@@ -249,8 +249,8 @@ fn scenario_adapter_contracts_allow_ci_notification_and_keep_backlog_actions_bui
     let (_, mut policy) = publication();
     let policy_schema = schema("scenario-policy-v8.json");
     let request_schema = schema("scenario-adapter-request-v8.json");
-    let embedded_request_schema = schema("scenario-v11.json#/$defs/Request");
-    let grant_schema = schema("scenario-v11.json#/$defs/Grant");
+    let embedded_request_schema = schema("scenario-v12.json#/$defs/Request");
+    let grant_schema = schema("scenario-v12.json#/$defs/Grant");
     let mut request = Request {
         schema: "af/scenario-adapter-request@8".into(),
         method: Method::Execute,
@@ -313,10 +313,10 @@ fn contracts_roundtrip_schemas_and_old_versions_fail_closed() {
     let ant = ant("UTC", 12, 0);
     for (file, value) in [
         (
-            "scenario-v11.json",
+            "scenario-v12.json",
             serde_json::to_value(&bundle.definitions["main"]).unwrap(),
         ),
-        ("scenario-bundle-v11.json", json!(bundle)),
+        ("scenario-bundle-v12.json", json!(bundle)),
         ("scenario-policy-v8.json", json!(policy)),
         ("scenario-pin-v12.json", json!(pin)),
         ("scenario-run-v12.json", json!(run)),
@@ -1913,7 +1913,7 @@ fn inert_performance_bundles_have_native_typed_ports_feasible_whole_loop_bounds_
             &std::fs::read(root.join("fixtures/scenarios").join(file)).unwrap(),
         )
         .unwrap();
-        valid("scenario-bundle-v11.json", &value);
+        valid("scenario-bundle-v12.json", &value);
         let bundle: Bundle = serde_json::from_value(value).unwrap();
         bundle.validate(&TestHost::default()).unwrap();
         let definition = &bundle.definitions["performance"];
@@ -1956,7 +1956,7 @@ fn typed_selection_is_lazy_across_skips_and_keeps_decision_ownership_static() {
     def.result.insert("ok".into(), selection.clone());
     def.completion = vec![selection];
     bundle.validate(&TestHost::default()).unwrap();
-    valid("scenario-bundle-v11.json", &bundle);
+    valid("scenario-bundle-v12.json", &bundle);
     let mut run = Run::new(
         &TestHost::default(),
         "selection".into(),
@@ -2435,7 +2435,7 @@ fn ci_health_task_output_field_wire_is_allowlisted_and_malformed_payloads_fail_c
         "result":{"task_revision_id":digest(b"revision"),"execution":"completed","acceptance":"satisfied",
             "domain_conclusion":"structurally_validated","outputs":{"diagnosis":{"artifact_type":"custom/CiDiagnosis@1",
                 "cardinality":"one","artifact_ids":[digest(b"diagnosis")]},"validation":{"artifact_type":"af/StructuredValidation@1","cardinality":"one","artifact_ids":[digest(b"evidence")]}},"evidence":[digest(b"evidence")],"missing_obligations":[]}})).unwrap();
-    let validator = schema("scenario-v11.json#/$defs/Projection");
+    let validator = schema("scenario-v12.json#/$defs/Projection");
     for (field, expected) in [
         ("category", "product_bug"),
         ("signature_id", signature.as_str()),
@@ -2782,7 +2782,7 @@ fn ci_health_native_refusal_schema_keeps_unknown_separate_from_acceptance_and_re
     assert!(serde_json::from_value::<Record>(extra).is_err());
     for field in ["rationale", "/category", "receipt"] {
         let projection = json!({"kind":"ci_diagnosis_field","field":field});
-        assert!(!schema("scenario-v11.json#/$defs/Projection").is_valid(&projection));
+        assert!(!schema("scenario-v12.json#/$defs/Projection").is_valid(&projection));
         assert!(
             serde_json::from_value::<Projection>(projection)
                 .unwrap()
@@ -2881,7 +2881,7 @@ fn ci_health_native_binding_runtime_routes_one_notification_row_for_each_categor
             .unwrap(),
     )
     .unwrap();
-    valid("scenario-bundle-v11.json", &bundle);
+    valid("scenario-bundle-v12.json", &bundle);
     let snapshot: Value = serde_json::from_slice(
         &std::fs::read(root.join("fixtures/scenarios/maintenance-ci-health/snapshot.json"))
             .unwrap(),

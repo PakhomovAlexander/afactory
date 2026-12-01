@@ -4,16 +4,14 @@ import copy
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from cluster_metadata import Trial
+from cluster_metadata import offline_trial
 from cluster_metadata_judge import Rejected, check
 
 
@@ -36,39 +34,15 @@ class ClusterMetadata(unittest.TestCase):
     def trial(self, case, replay=False):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
-            curl = root / "curl"
-            shutil.copyfile(Path(__file__).with_name("cluster_metadata_fixture.py"), curl)
-            curl.chmod(0o700)
-            voters = {
-                name: {"member_id": str(index), "endpoint": f"https://voter-{name}.invalid:2379",
-                       "peer_endpoint": f"https://voter-{name}.invalid:2380",
-                       "physical_host": f"host-{name}", "failure_domain": f"domain-{name}",
-                       "storage_ref": f"disk-{name}"}
-                for index, name in enumerate("abc", 11)
-            }
-            for name in ["ca", "certificate", "private_key"]:
-                (root / name).touch()
-            profile = {"schema": "af/cluster-profile@1", "etcd_version": "3.7.4", "cluster_id": "123",
-                       "generation": "g1", "namespace": "offline-test", "slots": 1, "budget": 10,
-                       "tls": {name: str(root / name) for name in ["ca", "certificate", "private_key"]},
-                       "recovery_ref": "fixture-recovery", "voters": voters}
-            curl.with_suffix(".json").write_text(json.dumps({
-                "voters": voters, "cluster_id": "123", "term": 1, "leader": "a", "revision": 1,
-                "compact": 0, "rows": {},
-            }), encoding="utf-8")
-            config = root / "config" / "af" / "clusters"
-            config.mkdir(parents=True)
-            (config / "trial.json").write_text(json.dumps(profile), encoding="utf-8")
-            with patch.dict(os.environ, {"PATH": f"{root}{os.pathsep}{os.environ['PATH']}"}):
-                trial = Trial(Path(BINARY).resolve(), "trial", root / "run", root / "config", curl)
-                self.assertEqual(trial.call("status", "--context", "trial")["outcome"]["error"], "not_attached")
-                history = trial.run(case, replay)
-                self.assertEqual(check(history)["case"], case)
-                again = trial.call("init", "--infra", "trial", "--apply", trial.plan["plan_id"])
-                self.assertIs(again["outcome"]["value"]["created"], False)
-                stale_plan = trial.call("init", "--infra", "trial", "--apply", "sha256:changed")
-                self.assertEqual(stale_plan["outcome"]["error"], "invalid_plan")
-                return history
+            trial = offline_trial(Path(BINARY).resolve(), root)
+            self.assertEqual(trial.call("status", "--context", "trial")["outcome"]["error"], "not_attached")
+            history = trial.run(case, replay)
+            self.assertEqual(check(history)["case"], case)
+            again = trial.call("init", "--infra", "trial", "--apply", trial.plan["plan_id"])
+            self.assertIs(again["outcome"]["value"]["created"], False)
+            stale_plan = trial.call("init", "--infra", "trial", "--apply", "sha256:changed")
+            self.assertEqual(stale_plan["outcome"]["error"], "invalid_plan")
+            return history
 
     def test_native_cases_and_negative_controls(self):
         if not BINARY:

@@ -103,6 +103,12 @@ pub(crate) const SCHEMAS: &[(&str, &str, &str)] = &[
     include_current_schema!(document "provider-models"),
     include_current_schema!(document "provider-setup"),
     include_current_schema!(document "provider-status"),
+    schema!("report-collection-export", 1),
+    schema!("report-collection-grant", 1),
+    schema!("report-collection-receipt", 1),
+    schema!("report-collection-result", 2),
+    schema!("report-collection-store", 3),
+    schema!("report-knowledge-item", 1),
     schema!("result-document", 1),
     schema!("result-snapshot", 1),
     schema!("review-decision-context", 1),
@@ -110,7 +116,7 @@ pub(crate) const SCHEMAS: &[(&str, &str, &str)] = &[
     schema!("scenario-adapter-request", 8),
     schema!("scenario-adapter-response", 3),
     schema!("scenario-artifact", 1),
-    schema!("scenario-bundle", 11),
+    schema!("scenario-bundle", 12),
     schema!("scenario-ci-diagnosis", 2),
     schema!("scenario-ci-notification-evidence", 2),
     schema!("scenario-decision", 1),
@@ -132,7 +138,7 @@ pub(crate) const SCHEMAS: &[(&str, &str, &str)] = &[
     schema!("scenario-task-output-field", 1),
     schema!("scenario-task-template", 2),
     schema!("scenario-template-pin", 2),
-    schema!("scenario", 11),
+    schema!("scenario", 12),
     schema!("task-attention", 2),
     schema!("task-cancelled", 3),
     schema!("task-checks", 4),
@@ -308,6 +314,11 @@ mod tests {
 
     #[test]
     fn an_unshipped_id_names_the_versions_that_are_shipped() {
+        assert_eq!(
+            refusal("af/scenario@11"),
+            "this af ships no schema af/scenario@11, only af/scenario@12; run af schema \
+             show af/scenario@12"
+        );
         assert_eq!(
             refusal("af/task-status@1"),
             "this af ships no schema af/task-status@1, only af/task-status@3; run af schema \
