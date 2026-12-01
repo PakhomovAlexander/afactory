@@ -17,18 +17,31 @@ reservation and lineage checks required for Worker session continuation.
 
 ## Decision
 
-Copy bounded regular auth entries into a disposable private home. Copy `config.toml`,
-`credentials/`, `device_id` and `tui.toml`. When present, verify the profile's `oauth/` directory
-without following links and bind it into the disposable home with a symlink. Keep the prompt
-process in a disposable working directory. Retain model and credential routing from the copied
-config and set the tool allowlist to `mcp__af_disabled`. Kimi treats an MCP name without a tool segment as a
-nonmatching entry. An empty allowlist leaves tools enabled. The adapter refuses source-writing and
-shell effects. Run `kimi -p <prompt> --output-format stream-json` with an optional
-`-m <model>`. Kimi 2.7.2 rejects `--auto` and `--yolo` in this mode.
+Copy the bounded `config.toml`, `device_id` and `tui.toml` into a disposable private
+home. Verify token directories without following links and bind `oauth/` by its verified
+pathname. For ACP, also bind `credentials/` by its verified pathname because Kimi's ACP
+authentication uses that directory. Keep the prompt-mode copy of `credentials/`.
 
-The kernel owns typed reply validation. The adapter selects the final assistant frame without
-tool calls, preserves native usage fields in the decoder and reports usage as unknown where
-prompt mode supplies no confirmed billing mapping. Session resume hints carry no execution
+Read-only Workers run `kimi -p <prompt> --output-format stream-json` in a disposable working
+directory with an optional `-m <model>`. Retain model and credential routing from the copied
+config and set the tool allowlist to `mcp__af_disabled`. Kimi treats an MCP name without a
+tool segment as a nonmatching entry. An empty allowlist leaves tools enabled. Kimi 2.7.2
+rejects `--auto` and `--yolo` in this mode.
+
+Source-writing and check-execution Workers run `kimi acp` in the canonical Task workspace.
+AF initializes ACP version 1, creates a session without MCP servers, selects the bound model,
+and sends one prompt. The staged configuration enables only the native tools allowed for the
+Worker's effects and requests manual approvals. AF selects only a one-time permission.
+The tool kind must match the Worker access and reported targets must resolve inside the
+workspace, with traversal and profile paths refused. The Task sandbox provider supplies
+filesystem isolation for approved shell commands. On timeout or cancellation, AF attempts
+`session/cancel` and ends the supervised process group.
+
+The kernel owns typed reply validation. The adapter selects the final assistant frame in prompt
+mode and concatenates assistant message chunks in ACP. It extracts a single valid typed reply
+from a Markdown fence or brief leading prose without rewriting the object. Prompt-mode usage
+is unknown. ACP settles usage only from complete, consistent prompt-result counters.
+Session resume hints carry no execution
 authority. The Provider descriptor uses the existing unavailable-principal policy. Discovery
 uses the native `device_id` file as a marker. Status for a registered profile also accepts
 `config.toml` as a marker so an operator can register a hand-configured profile before the CLI
@@ -38,9 +51,9 @@ and refreshes OAuth tokens when needed.
 
 ## Consequences
 
-Kimi owns token persistence in the linked `oauth/` directory. A completed native rotation is
-visible immediately. AF locks admitted token directories during a prompt to coordinate
-overlapping AF invocations. For copied `credentials/` tokens, AF also checks the original
+Kimi owns token persistence in linked token directories. A completed native rotation is
+visible immediately. AF locks linked token directories through native invocation and verifies
+the source and staged link device and inode immediately before each spawn attempt. For copied `credentials/` tokens, AF also checks the original
 token against the staged snapshot before writing back a valid refresh result at mode `0600`.
 Sessions and other native runtime state remain in the disposable home and are removed after
 the process is reaped. A CLI retry event reporting an invalid grant or required re-login settles
@@ -52,6 +65,8 @@ each bindable model a selector that identifies its alias, upstream model, provid
 credential method in the existing catalog ID grammar. AF checks the selector and local credential
 evidence against the staged profile and keeps only the selected alias and provider in the prompt
 configuration. Credential values do not enter the selector.
+
+[Kimi ACP reference](https://moonshotai.github.io/kimi-code/en/reference/kimi-acp.html)
 
 [Kimi prompt and command reference](https://moonshotai.github.io/kimi-code/en/reference/kimi-command)
 

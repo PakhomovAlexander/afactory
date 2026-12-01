@@ -11,6 +11,7 @@ license.workspace = true
 doctest = false
 
 [dependencies]
+af-process = { path = "../af-process" }
 af-contracts = { path = "../af-contracts" }
 af-provider-api = { path = "../af-provider-api" }
 af-runner = { path = "../af-runner" }

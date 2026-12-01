@@ -811,6 +811,25 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn duplex_spawn_refusal_runs_neither_protocol_callback() {
+        let result = crate::run_supervised_duplex_checked(
+            &mut Command::new("/bin/true"),
+            crate::SpawnAdmission {
+                deadline: Instant::now() + Duration::from_secs(10),
+                cancellation: None,
+                check: Some(&|| Err(std::io::Error::other("changed source path"))),
+            },
+            ExitPolicy::KillDescendants,
+            |_| -> Result<(), ()> { panic!("writer must not run") },
+            |_| -> usize { panic!("reader must not run") },
+        );
+        assert!(matches!(
+            result,
+            Err(SupervisedError::Spawn(error)) if error.to_string() == "changed source path"
+        ));
+    }
+
     fn status() -> ExitStatus {
         crate::reap::status(std::process::Command::new("/bin/sh").args(["-c", "exit 0"])).unwrap()
     }

@@ -1,9 +1,10 @@
-use crate::{KimiProtocol, Profile, Turn, command, profile};
+use crate::{KimiProtocol, Profile, Turn, acp, command, profile, wrap_prompt};
 use af_runner::cli::{WorkerStderr, ended_without_result, transient_ending};
 use af_runner::model::{CliStreamWorker, ModelRunner, RunnerError};
 use af_runner::native_failure::{NativeFailureKind, classify_native_failure, native_auth_seen};
 use af_runner::task::{
     CallNotes, MAX_WORKER_BYTES, ModelWorkerReturn, Unstarted, WorkerAccess, WorkerModelAdapter,
+    WorkerReply, WorkerRequest, schema_validator,
 };
 use af_store::Cas;
 use std::path::{Path, PathBuf};
@@ -17,8 +18,7 @@ fn refuse(reason: String) -> Unstarted {
     ))))
 }
 
-/// Request-only worker for Kimi's prompt protocol. A temporary working directory keeps
-/// native project settings and hooks outside the Worker authority.
+/// Kimi Task Worker with isolated prompt mode and permission-gated ACP transport.
 pub struct KimiWorker {
     program: String,
     auth_dir: PathBuf,
@@ -69,19 +69,14 @@ impl WorkerModelAdapter for KimiWorker {
     fn invoke_started(
         &self,
         cas: &Cas,
-        _workdir: &Path,
+        workdir: &Path,
         input: Vec<u8>,
         timeout: Duration,
         access: WorkerAccess,
         cancellation: Option<&AtomicBool>,
         environment: &[(String, String)],
     ) -> Result<ModelWorkerReturn, Unstarted> {
-        if access != WorkerAccess::ReadOnly {
-            return Err(refuse(
-                "Kimi prompt mode has no admitted source-writing or shell confinement".into(),
-            ));
-        }
-        if !environment.is_empty() {
+        if access == WorkerAccess::ReadOnly && !environment.is_empty() {
             return Err(refuse(
                 "Kimi prompt mode cannot deliver a sandbox environment".into(),
             ));
@@ -91,12 +86,40 @@ impl WorkerModelAdapter for KimiWorker {
         }
         let input =
             String::from_utf8(input).map_err(|_| refuse("Kimi prompt must be UTF-8".into()))?;
+        let stage = if access == WorkerAccess::ReadOnly {
+            Profile::stage
+        } else {
+            Profile::stage_acp
+        };
         let profile = Arc::new(
-            Profile::stage(&self.auth_dir)
+            stage(&self.auth_dir)
                 .map_err(|error| refuse(format!("Cannot stage Kimi profile: {error}")))?,
         );
-        let prepared = profile::prepare_prompt(&profile, Some(&self.model)).map_err(refuse)?;
-        self.run_prompt(cas, &input, timeout, cancellation, &profile, prepared)
+        let mut returned = if access == WorkerAccess::ReadOnly {
+            let prepared = profile::prepare_prompt(&profile, Some(&self.model)).map_err(refuse)?;
+            self.run_prompt(cas, &input, timeout, cancellation, &profile, prepared)?
+        } else {
+            let prompt = wrap_prompt(&input).map_err(refuse)?;
+            let model = profile::prepare_acp(&profile, &self.model, access).map_err(refuse)?;
+            acp::invoke(acp::Invocation {
+                program: &self.program,
+                profile: &profile,
+                model: &model,
+                workdir,
+                prompt: &prompt,
+                timeout,
+                access,
+                cancellation,
+                environment,
+                cas,
+            })?
+        };
+        if let Ok(reply) = &mut returned.message
+            && let Some(extracted) = extract_typed_reply(&input, reply)
+        {
+            *reply = extracted.to_vec();
+        }
+        Ok(returned)
     }
 }
 
@@ -241,11 +264,90 @@ impl KimiWorker {
     }
 }
 
+/// Unwrap only a single complete reply, and leave its original JSON bytes for kernel admission.
+fn extract_typed_reply<'a>(input: &str, reply: &'a [u8]) -> Option<&'a [u8]> {
+    let text = std::str::from_utf8(reply).ok()?.trim();
+    if text.starts_with('{') {
+        return None;
+    }
+    let candidate = if let Some(fenced) = text.strip_prefix("```") {
+        let (language, rest) = fenced.split_once('\n')?;
+        if !matches!(language.trim_end(), "" | "json") {
+            return None;
+        }
+        let (body, closing) = rest.rsplit_once('\n')?;
+        if closing.trim() != "```" {
+            return None;
+        }
+        body.trim()
+    } else {
+        let (prefix, _) = text.split_once('{')?;
+        if prefix.len() > 512 || prefix.contains(['`', '}', '[', ']']) {
+            return None;
+        }
+        &text[prefix.len()..]
+    };
+    let request: WorkerRequest = serde_json::from_str(input).ok()?;
+    if request.schema != "af.worker-request/1" {
+        return None;
+    }
+    let reply: WorkerReply = serde_json::from_str(candidate).ok()?;
+    if reply.schema != "af.worker-reply/1" {
+        return None;
+    }
+    for (port, items) in reply.outputs {
+        if items.len() > 1024 {
+            return None;
+        }
+        let validator = schema_validator(request.output_schemas.get(&port)?).ok()?;
+        if items.iter().any(|item| !validator.is_valid(item)) {
+            return None;
+        }
+    }
+    Some(candidate.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn typed_reply_unwraps_one_valid_envelope() {
+        let request = WorkerRequest::new(
+            "Report.",
+            Default::default(),
+            Vec::new(),
+            [("report".into(), serde_json::json!({"type": "string"}))].into(),
+        );
+        let request = String::from_utf8(request.rendered().unwrap()).unwrap();
+        let reply = r#"{"schema":"af.worker-reply/1","outputs":{"report":["value"]}}"#;
+        for wrapped in [
+            format!("```json\n{reply}\n```"),
+            format!(" ```\r\n{reply}\r\n``` \n"),
+            format!("Here is the report.\n{reply}"),
+        ] {
+            assert_eq!(
+                extract_typed_reply(&request, wrapped.as_bytes()),
+                Some(reply.as_bytes())
+            );
+            assert!(extract_typed_reply("legacy", wrapped.as_bytes()).is_none());
+        }
+        for invalid in [
+            reply.to_owned(),
+            format!("```json\n{reply}\n```\nExtra text"),
+            format!("Here are two objects.\n{reply}\n{reply}"),
+            format!("Here is the report.\n{}", reply.replace("report", "other")),
+            format!("```json\n{}\n```", reply.replace("\"value\"", "42")),
+            format!("```json\n{reply}"),
+        ] {
+            assert!(
+                extract_typed_reply(&request, invalid.as_bytes()).is_none(),
+                "{invalid}"
+            );
+        }
+    }
 
     #[test]
     fn worker_refuses_profile_replacement_after_prompt_preparation() {
@@ -519,17 +621,6 @@ echo '{"role":"meta","type":"session.resume_hint","session_id":"private"}'
         assert_eq!(result.message.unwrap(), b"answer");
         assert!(result.usage.is_none());
         assert!(!profile.join("sessions").exists());
-        let refused = worker.invoke_started(
-            &cas,
-            root.path(),
-            input(),
-            timeout,
-            WorkerAccess::WriteSourceWithShell,
-            None,
-            &[],
-        );
-        assert!(refused.is_err());
-
         let original = fs::read_to_string(profile.join("config.toml")).unwrap();
         for changed in [
             original.replace("model = 'kimi-k2.6'", "model = 'changed'"),

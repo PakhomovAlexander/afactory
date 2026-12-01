@@ -277,6 +277,7 @@ where
         Instant::now() + timeout,
         exit_policy,
         &[],
+        None,
         writer,
         reader,
     )
@@ -303,6 +304,7 @@ where
         Instant::now() + timeout,
         exit_policy,
         &[cancellation],
+        None,
         writer,
         reader,
     )
@@ -329,6 +331,7 @@ where
         Instant::now() + timeout,
         exit_policy,
         signals,
+        None,
         writer,
         reader,
     )
@@ -354,6 +357,32 @@ where
         deadline,
         exit_policy,
         &[cancellation],
+        None,
+        writer,
+        reader,
+    )
+}
+
+/// Duplex protocol execution with final spawn admission checked on every OS launch attempt.
+pub fn run_supervised_duplex_checked<I, R, F, G>(
+    command: &mut std::process::Command,
+    admission: SpawnAdmission<'_>,
+    exit_policy: ExitPolicy,
+    writer: F,
+    reader: G,
+) -> Result<SupervisedDuplexOutput<I, R>, SupervisedError>
+where
+    I: Send,
+    R: Send,
+    F: FnOnce(&mut dyn Write) -> Result<(), I> + Send,
+    G: FnOnce(&mut dyn Read) -> R + Send,
+{
+    run_supervised_duplex_inner(
+        command,
+        admission.deadline,
+        exit_policy,
+        admission.cancellation.as_slice(),
+        admission.check,
         writer,
         reader,
     )
@@ -364,6 +393,7 @@ fn run_supervised_duplex_inner<I, R, F, G>(
     deadline: Instant,
     exit_policy: ExitPolicy,
     signals: &[&std::sync::atomic::AtomicBool],
+    check: Option<&(dyn Fn() -> std::io::Result<()> + Send + Sync)>,
     writer: F,
     reader: G,
 ) -> Result<SupervisedDuplexOutput<I, R>, SupervisedError>
@@ -379,6 +409,7 @@ where
     {
         return Err(SupervisedError::Cancelled);
     }
+    let tree = (exit_policy == ExitPolicy::KillDescendants).then(|| reaper::Tree::new(command));
     command.stdin(Stdio::piped());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
@@ -388,7 +419,7 @@ where
         command.process_group(0);
     }
 
-    let mut child = spawn::spawn_until(command, deadline, signals, None)?;
+    let mut child = spawn::spawn_until(command, deadline, signals, check)?;
     let mut stdin = child.stdin.take().expect("stdin was piped");
     let mut stdout = child.stdout.take().expect("stdout was piped");
     let stderr_pipe = child.stderr.take().expect("stderr was piped");
@@ -410,7 +441,11 @@ where
 
         let stderr = drain_async(stderr_pipe, MAX_CAPTURED_STREAM_BYTES);
         let outcome = (|| {
-            wait_exact_signals(deadline, signals, &leader, exit_policy.kills_group())?;
+            let waited = wait_exact_signals(deadline, signals, &leader, exit_policy.kills_group());
+            if let Some(tree) = &tree {
+                tree.end_escaped(leader.pid());
+            }
+            waited?;
 
             let input = match input_receive.recv_timeout(stdin_writer_wait(deadline)) {
                 Ok(Ok(result)) => result,

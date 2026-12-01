@@ -1,5 +1,6 @@
 use crate::{AUTH_DIR, AUTH_DIRECTORIES, check_model_alias};
 use af_runner::models::{Catalog, CatalogModel};
+use af_runner::task::WorkerAccess;
 use rustix::fs::{self as fd, Dir, Mode, OFlags};
 use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions};
@@ -22,10 +23,20 @@ pub struct Profile {
     source_path: PathBuf,
     source: File,
     oauth: Option<File>,
+    credentials: Option<File>,
+    link_credentials: bool,
 }
 
 impl Profile {
     pub fn stage(auth_dir: &Path) -> io::Result<Self> {
+        Self::stage_with_credentials(auth_dir, false)
+    }
+
+    pub(crate) fn stage_acp(auth_dir: &Path) -> io::Result<Self> {
+        Self::stage_with_credentials(auth_dir, true)
+    }
+
+    fn stage_with_credentials(auth_dir: &Path, link_credentials: bool) -> io::Result<Self> {
         if !auth_dir.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -43,6 +54,7 @@ impl Profile {
             entries: MAX_PROFILE_ENTRIES,
         };
         let mut oauth = None;
+        let mut credentials = None;
         for name in ["config.toml", "device_id", "tui.toml"]
             .into_iter()
             .chain(AUTH_DIRECTORIES.iter().copied())
@@ -58,11 +70,15 @@ impl Profile {
                 return Err(invalid("Kimi profile entry has the wrong type"));
             }
             let staged = destination.join(name);
-            if name == "oauth" {
+            if name == "oauth" || (link_credentials && name == "credentials") {
                 // Apply the same entry checks without copying the live credentials.
                 budget.stage(&file, None, 0)?;
-                symlink(source_path.join("oauth"), staged)?;
-                oauth = Some(file);
+                symlink(source_path.join(name), staged)?;
+                if name == "oauth" {
+                    oauth = Some(file);
+                } else {
+                    credentials = Some(file);
+                }
             } else {
                 budget.stage(&file, Some(&staged), 0)?;
             }
@@ -72,6 +88,8 @@ impl Profile {
             source_path,
             source,
             oauth,
+            credentials,
+            link_credentials,
         };
         profile.verify_source()?;
         Ok(profile)
@@ -79,7 +97,7 @@ impl Profile {
 
     /// Hold the advisory OAuth lock until the profile is dropped after native execution.
     pub fn lock_oauth(&self) -> Result<(), String> {
-        if let Some(oauth) = &self.oauth {
+        for oauth in [&self.oauth, &self.credentials].into_iter().flatten() {
             fd::flock(oauth, fd::FlockOperation::NonBlockingLockExclusive)
                 .map_err(|error| format!("Cannot lock Kimi OAuth directory: {error}"))?;
         }
@@ -90,21 +108,47 @@ impl Profile {
     /// against the same directory used for credential reads and native invocation locking.
     pub fn verify_source(&self) -> io::Result<()> {
         let source_changed = || invalid("Kimi auth profile directory changed after staging");
-        let oauth_changed = || invalid("Kimi OAuth directory changed after staging");
         let source = open_directory(fd::CWD, &self.source_path).map_err(|_| source_changed())?;
         if !same_entry(&source.metadata()?, &self.source.metadata()?) {
             return Err(source_changed());
         }
-        let link = self.auth_dir().join("oauth");
-        let link_changed = || invalid("Staged Kimi OAuth link changed after staging");
-        match (&self.oauth, open_directory(&source, "oauth")) {
+        self.verify_link(
+            &source,
+            "oauth",
+            self.oauth.as_ref(),
+            "Kimi OAuth directory changed after staging",
+            "Staged Kimi OAuth link changed after staging",
+        )?;
+        if self.link_credentials {
+            self.verify_link(
+                &source,
+                "credentials",
+                self.credentials.as_ref(),
+                "Kimi credentials directory changed after staging",
+                "Staged Kimi credentials link changed after staging",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn verify_link(
+        &self,
+        source: &File,
+        name: &str,
+        bound: Option<&File>,
+        source_changed: &'static str,
+        staged_changed: &'static str,
+    ) -> io::Result<()> {
+        let oauth_changed = || invalid(source_changed);
+        let link = self.auth_dir().join(name);
+        let link_changed = || invalid(staged_changed);
+        match (bound, open_directory(source, name)) {
             (Some(bound), Ok(current)) => {
                 let identity = bound.metadata()?;
                 if !same_entry(&current.metadata()?, &identity) {
                     return Err(oauth_changed());
                 }
-                if fs::read_link(&link).map_err(|_| link_changed())?
-                    != self.source_path.join("oauth")
+                if fs::read_link(&link).map_err(|_| link_changed())? != self.source_path.join(name)
                     || !same_entry(&fs::metadata(&link).map_err(|_| link_changed())?, &identity)
                 {
                     return Err(link_changed());
@@ -173,8 +217,13 @@ impl Profile {
         self.oauth
             .as_ref()
             .is_some_and(|oauth| token_ready(oauth, &name))
-            || open_directory(fd::CWD, self.auth_dir().join("credentials"))
-                .is_ok_and(|dir| token_ready(&dir, &name))
+            || self
+                .credentials
+                .as_ref()
+                .is_some_and(|dir| token_ready(dir, &name))
+            || (!self.link_credentials
+                && open_directory(fd::CWD, self.auth_dir().join("credentials"))
+                    .is_ok_and(|dir| token_ready(&dir, &name)))
     }
 
     fn config(&self) -> Result<Option<toml::Table>, String> {
@@ -567,6 +616,32 @@ pub(crate) fn prepare_prompt(
     profile: &Profile,
     selector: Option<&str>,
 ) -> Result<PreparedPrompt, String> {
+    let (model, credentials) = prepare_config(profile, selector, WorkerAccess::ReadOnly)?;
+    let workdir = profile.home().join("work");
+    fs::create_dir(&workdir)
+        .map_err(|error| format!("Cannot stage Kimi prompt workspace: {error}"))?;
+    Ok(PreparedPrompt {
+        workdir,
+        model,
+        credentials,
+    })
+}
+
+pub(crate) fn prepare_acp(
+    profile: &Profile,
+    selector: &str,
+    access: WorkerAccess,
+) -> Result<String, String> {
+    prepare_config(profile, Some(selector), access)?
+        .0
+        .ok_or_else(|| "Kimi ACP requires a bound model".into())
+}
+
+fn prepare_config(
+    profile: &Profile,
+    selector: Option<&str>,
+    access: WorkerAccess,
+) -> Result<(Option<String>, Option<CredentialsWriteback>), String> {
     let path = profile.auth_dir().join("config.toml");
     let mut config = profile.config()?.ok_or("Kimi prompt config is missing")?;
     profile.lock_oauth()?;
@@ -574,7 +649,9 @@ pub(crate) fn prepare_prompt(
     let mut credentials = None;
     let model = if let Some(selector) = selector {
         let (alias, route) = profile.selected_model(&config, selector)?;
-        if let Auth::OAuth(key) = route.auth {
+        if let Auth::OAuth(key) = route.auth
+            && !profile.link_credentials
+        {
             // A logical oauth/ key may be stored under credentials/ by Kimi 2.7.2.
             credentials = CredentialsWriteback::admit(profile, key)
                 .map_err(|error| format!("Cannot prepare Kimi OAuth write-back: {error}"))?;
@@ -605,7 +682,7 @@ pub(crate) fn prepare_prompt(
     config
         .retain(|field, _| matches!(field, "default_model" | "providers" | "models" | "thinking"));
     // An empty list leaves tools enabled. An MCP name without a tool segment cannot match.
-    let policy: toml::Table = r#"
+    let mut policy: toml::Table = r#"
 telemetry = false
 builtin_product_skills = false
 [tools]
@@ -613,23 +690,89 @@ enabled = ["mcp__af_disabled"]
 "#
     .parse()
     .expect("adapter-owned Kimi configuration is valid TOML");
+    if access != WorkerAccess::ReadOnly {
+        let mut enabled = vec!["Read", "Glob", "Grep"];
+        if access != WorkerAccess::ExecuteChecks {
+            enabled.extend(["Edit", "Write", "Delete", "Move"]);
+        }
+        if access.has_shell() {
+            enabled.push("Bash");
+        }
+        let rules = enabled
+            .iter()
+            .map(|name| {
+                toml::Value::Table(
+                    [
+                        ("decision".into(), "ask".into()),
+                        ("pattern".into(), (*name).into()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                )
+            })
+            .collect::<Vec<_>>();
+        policy["tools"]["enabled"] =
+            toml::Value::Array(enabled.into_iter().map(Into::into).collect());
+        policy.insert(
+            "permission".into(),
+            toml::Value::Table(
+                [("rules".into(), toml::Value::Array(rules))]
+                    .into_iter()
+                    .collect(),
+            ),
+        );
+        policy.insert("default_permission_mode".into(), "manual".into());
+        policy.insert("auto_session_title".into(), false.into());
+        policy.insert("merge_all_available_skills".into(), false.into());
+    }
     config.extend(policy);
     let contents = toml::to_string(&config).map_err(|_| "Cannot encode Kimi prompt config")?;
     fs::write(path, contents)
         .map_err(|error| format!("Cannot stage Kimi prompt config: {error}"))?;
-    let workdir = profile.home().join("work");
-    fs::create_dir(&workdir)
-        .map_err(|error| format!("Cannot stage Kimi prompt workspace: {error}"))?;
-    Ok(PreparedPrompt {
-        workdir,
-        model,
-        credentials,
-    })
+    Ok((model, credentials))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acp_stage_binds_credentials_and_detects_replaced_directories_and_links() {
+        let root = tempfile::tempdir().unwrap();
+        let auth = root.path().join("profile");
+        let credentials = auth.join("credentials");
+        fs::create_dir_all(&credentials).unwrap();
+        let profile = Profile::stage_acp(&auth).unwrap();
+        profile.lock_oauth().unwrap();
+        assert!(Profile::stage_acp(&auth).unwrap().lock_oauth().is_err());
+        let staged = profile.auth_dir().join("credentials");
+        assert_eq!(fs::read_link(&staged).unwrap(), credentials);
+
+        fs::remove_file(&staged).unwrap();
+        fs::create_dir(&staged).unwrap();
+        assert!(
+            profile
+                .verify_source()
+                .unwrap_err()
+                .to_string()
+                .contains("link changed")
+        );
+        fs::remove_dir(&staged).unwrap();
+        symlink(&credentials, &staged).unwrap();
+        profile.verify_source().unwrap();
+
+        let previous = root.path().join("previous");
+        fs::rename(&credentials, &previous).unwrap();
+        symlink(&previous, &credentials).unwrap();
+        assert!(
+            profile
+                .verify_source()
+                .unwrap_err()
+                .to_string()
+                .contains("directory changed")
+        );
+        assert!(Profile::stage_acp(&auth).is_err());
+    }
 
     #[test]
     fn credentials_writeback_refuses_concurrent_prompts_unsafe_files_and_newer_grants() {

@@ -1,5 +1,6 @@
 //! Kimi Code CLI framing, invocation, discovery metadata and private profile staging.
 
+mod acp;
 mod profile;
 mod stream;
 mod worker;
@@ -82,17 +83,7 @@ pub static PROVIDER: ProviderDescriptor = ProviderDescriptor {
 /// Build only the two prompt-mode options and the optional model selector. The adapter owns
 /// every option. In particular, Kimi 2.7.2 rejects --auto and --yolo in prompt mode.
 pub fn command(program: &str, request: &str, model: Option<&str>) -> Result<Command, String> {
-    if request.len() > MAX_REQUEST_BYTES || request.contains('\0') {
-        return Err("Kimi prompt cannot be passed as a single CLI argument".into());
-    }
-    let prompt = if ReplyContract::Request
-        .transport(request.as_bytes())?
-        .is_some()
-    {
-        format!("{TYPED_REPLY_INSTRUCTIONS}{request}")
-    } else {
-        request.to_owned()
-    };
+    let prompt = wrap_prompt(request)?;
     let mut args = vec![
         Arg::literal("-p"),
         Arg::literal(prompt),
@@ -104,6 +95,21 @@ pub fn command(program: &str, request: &str, model: Option<&str>) -> Result<Comm
         args.extend([Arg::literal("-m"), Arg::literal(model)]);
     }
     Ok(Command::new(program, args))
+}
+
+fn wrap_prompt(request: &str) -> Result<String, String> {
+    if request.len() > MAX_REQUEST_BYTES || request.contains('\0') {
+        return Err("Kimi prompt cannot be passed as a single CLI argument".into());
+    }
+    let typed = ReplyContract::Request
+        .transport(request.as_bytes())?
+        .is_some();
+    let prompt = if typed {
+        format!("{TYPED_REPLY_INSTRUCTIONS}{request}")
+    } else {
+        request.to_owned()
+    };
+    Ok(prompt)
 }
 
 fn check_model_alias(model: &str) -> Result<(), String> {

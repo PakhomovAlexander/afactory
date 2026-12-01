@@ -141,24 +141,29 @@ ID, so refreshing an OAuth token or rotating a configured API key preserves the 
 AF admits direct API keys and file-backed OAuth routes with verifiable routing. It refuses
 routes with ambient key lookups, environment fallbacks or custom credential headers.
 
-Kimi Workers receive their request in prompt mode with tools disabled. Before launching Kimi,
-AF rechecks the selected route and its credential method in the disposable profile and leaves
-only that route configured there. Typed requests can be up to 120 KiB, including their output
-schemas. AF adds a fixed prompt instruction to return raw JSON with an array for each output
-port and to match each item against the schema in the request. The kernel validates replies.
-Kimi Task bindings record `principal_unavailable` and prompt-mode token usage as unknown.
-On macOS and Linux, Kimi rotates tokens through a symlink from the disposable profile to the
-source profile's verified `oauth/` pathname.
-AF opens the source profile and OAuth directories with `O_NOFOLLOW` and checks their device and
-inode at staging and immediately before each prompt or `kimi provider list` launch attempt.
-AF holds an advisory lock on the OAuth directory through each native invocation and checks that
-the staged link still resolves to the admitted directory before launch. A changed identity or a
-symlink at either source directory prevents launch.
-Another program can rename or replace a directory after the final check and change where that
-pathname resolves.
-For copied `credentials/` tokens, AF saves an eligible refresh for the selected route after
-the prompt process exits. Sessions, logs, caches and session indexes stay in the disposable
-profile and are discarded with it.
+Read-only Kimi Workers use prompt mode with tools disabled. Workers with source-writing or
+check-execution effects use `kimi acp` over stdio in the canonical Task workspace. ACP asks
+for permission for the admitted native tools. AF checks the tool kind and reported target
+paths before granting a single call. Reads and searches require workspace targets.
+Source-writing grants also permit edits, writes, deletes and moves. Check-execution grants
+permit shell calls. The Task sandbox provider controls the filesystem authority of an
+approved shell command.
+
+Before launch, AF rechecks the selected model route and keeps only that route in the disposable
+profile. Typed requests can be up to 120 KiB, including output schemas. AF instructs Kimi to
+return raw JSON. If Kimi wraps a valid typed reply in one Markdown fence or prefixes it with
+brief prose, AF extracts the original JSON object for kernel validation.
+Kimi Task bindings record `principal_unavailable`. Prompt-mode usage is unknown, and ACP
+usage is unknown unless the prompt result includes complete, consistent token counters.
+
+On macOS and Linux, Kimi rotates tokens through symlinks from the disposable profile to the
+verified source directories. Prompt mode and ACP link `oauth/` when present. ACP also links
+`credentials/` when present. AF opens the source profile and linked directories with
+`O_NOFOLLOW`, compares device and inode at staging and immediately before launch, and holds
+an advisory lock on linked token directories through the call. Another program can replace
+a directory after the final check and change where its pathname resolves. Prompt mode copies
+`credentials/` and saves an eligible selected-route refresh after the process exits.
+Sessions, logs, caches and session indexes stay in the disposable profile.
 If Kimi reports a rejected grant, sign in again with `kimi login`
 from a private terminal.
 

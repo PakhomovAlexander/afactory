@@ -241,6 +241,7 @@ name = "af-runner-kimi-cli"
 version = "0.15.3-rc.6"
 dependencies = [
  "af-contracts",
+ "af-process",
  "af-provider-api",
  "af-runner",
  "af-store",
