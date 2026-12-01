@@ -249,12 +249,13 @@ impl Verdict {
 /// that is a case or separator variant of a known exact ID; the versioned-ID rule; the kind's
 /// effort vocabulary. `effort` is `None` only for a package that binds no effort level.
 pub fn check_static(kind: Kind, model: &str, effort: Option<&str>) -> Result<(), Refusal> {
-    let printable =
-        if kind.capabilities().model_validation_policy == ModelValidationPolicy::ExactSdkCatalog {
-            af_contracts::task::plan::pi_identifier(model)
-        } else {
+    let policy = kind.capabilities().model_validation_policy;
+    let printable = match policy {
+        ModelValidationPolicy::VersionedCliId | ModelValidationPolicy::ExactCliCatalog => {
             hint::printable(model)
-        };
+        }
+        ModelValidationPolicy::ExactSdkCatalog => af_contracts::task::plan::pi_identifier(model),
+    };
     if !printable {
         return Err(Refusal::new(
             Rule::NotPrintable { option: "--model" },
@@ -289,9 +290,7 @@ pub fn check_static(kind: Kind, model: &str, effort: Option<&str>) -> Result<(),
     if !variants.is_empty() {
         return Err(Refusal::new(Rule::Misspelled, variants));
     }
-    if kind.capabilities().model_validation_policy != ModelValidationPolicy::ExactSdkCatalog
-        && !versioned(model)
-    {
+    if policy == ModelValidationPolicy::VersionedCliId && !versioned(model) {
         let nearest = nearest_of(known_ids(kind), model);
         return Err(Refusal::new(Rule::Unversioned, nearest));
     }
@@ -349,7 +348,7 @@ pub fn check(kind: Kind, catalog: Option<&Catalog>, model: &str, effort: Option<
     let Some(listed) = catalog.model(model) else {
         let misses = misspelled(catalog, model);
         return if misses.is_empty()
-            && kind.capabilities().model_validation_policy != ModelValidationPolicy::ExactSdkCatalog
+            && kind.capabilities().model_validation_policy == ModelValidationPolicy::VersionedCliId
         {
             Verdict::Unverified
         } else {

@@ -662,7 +662,13 @@ fn markers_in(dir: &Path, names: &[&'static str]) -> std::io::Result<Vec<&'stati
 /// `None` when it may be probed. `af provider status` asks this before any process starts.
 pub(super) fn unmarked_context(spec: &ProviderSpec) -> Option<String> {
     let auth_dir = spec.auth_dir.as_deref()?;
-    let names = marker_names(spec.kind);
+    // Explicitly registered Kimi profiles can be configured with an API key before Kimi
+    // creates a device ID. Keep ambient kind inference on the distinctive native marker.
+    let names = if spec.kind == ProviderKind::Kimi && spec.registry_declared {
+        &["device_id", "config.toml"]
+    } else {
+        marker_names(spec.kind)
+    };
     let mut markers = match markers_in(auth_dir, names) {
         Ok(markers) => markers,
         Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -1511,6 +1517,7 @@ fn login_label(kind: ProviderKind, auth: Auth, status: &ProviderStatus) -> Strin
             }
         }
         (NativeProtocol::Antigravity, _) => "Antigravity (other method)".into(),
+        (NativeProtocol::Kimi, _) => "Kimi Code CLI".into(),
     }
 }
 

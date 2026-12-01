@@ -1,5 +1,5 @@
 //! Hermetic command parity against each shipped Provider. The driver unit matrix also
-//! exercises the fifth test-only registration, which the shipped binary must not load.
+//! exercises the test-only registration, which the shipped binary must not load.
 
 use af_contracts::schema_versions::{
     PROVIDER_DETECT_FILE, PROVIDER_MODELS_FILE, PROVIDER_REGISTRY_VERSION, PROVIDER_SETUP_FILE,
@@ -15,14 +15,114 @@ use std::process::{Output, Stdio};
 use crate::common::provider_fixture_fs as fixture_fs;
 use crate::provider_antigravity::{AGY_HELP, fake_agy_script};
 
-pub(super) const PROVIDERS: [&ProviderDescriptor; 4] = [
+pub(super) const PROVIDERS: [&ProviderDescriptor; 5] = [
     &af_runner_claude::PROVIDER,
     &af_runner_codex::PROVIDER,
     &af_runner_antigravity::PROVIDER,
     &af_runner_pi::PROVIDER,
+    &af_runner_kimi_cli::PROVIDER,
 ];
 
 const ID: &str = "conformance-account";
+const KIMI_MODEL: &str = "kimi-code/k3.1-pro";
+const KIMI_API_MODEL: &str = "fixture/key-model";
+const KIMI_API_CONFIG: &str = r#"
+[providers.fixture]
+type = "kimi"
+base_url = "https://fixture.invalid"
+api_key = "fixture-api-secret"
+[models."fixture/key-model"]
+provider = "fixture"
+model = "native-key-model"
+"#;
+
+fn kimi_selector(auth: &Path, alias: &str) -> String {
+    let profile = af_runner_kimi_cli::Profile::stage(auth).unwrap();
+    af_runner_kimi_cli::configured_models(&profile)
+        .unwrap()
+        .models
+        .into_iter()
+        .find(|model| model.display_name == alias)
+        .unwrap()
+        .id
+}
+
+fn write_kimi_profile(auth: &Path) {
+    fixture_fs::write(auth.join("device_id"), "fixture-device").unwrap();
+    fixture_fs::write(
+        auth.join("config.toml"),
+        r#"
+default_model = "kimi-code/k3.1-pro"
+[providers."managed:kimi-code"]
+type = "kimi"
+oauth = { storage = "file", key = "oauth/kimi-code" }
+[models."kimi-code/k3.1-pro"]
+provider = "managed:kimi-code"
+model = "k3.1-pro"
+"#,
+    )
+    .unwrap();
+    fixture_fs::create_dir(auth.join("credentials")).unwrap();
+    fixture_fs::write(
+        auth.join("credentials/kimi-code.json"),
+        r#"{"access_token":"fixture-access","refresh_token":"fixture-refresh"}"#,
+    )
+    .unwrap();
+}
+
+fn kimi_cli() -> String {
+    let probe = std::str::from_utf8(af_runner::task::provider::PROBE_INPUT).unwrap();
+    r#"#!/usr/bin/python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+if args == ['--help']:
+    print('  -p, --prompt <text>\n  --output-format <format>\n  -m, --model <model>')
+elif args == ['--version']:
+    print('2.7.2')
+elif args == ['provider', 'list']:
+    profile = pathlib.Path(os.environ['KIMI_CODE_HOME'])
+    assert (profile / 'config.toml').is_file()
+    (profile / 'catalog-probed').touch()
+    print('managed:kimi-code (kimi, 1 models)')
+elif args == ['login']:
+    pathlib.Path(sys.argv[0]).with_name('login-spawned').touch()
+    sys.exit(64)
+else:
+    assert len(args) == 6 and args[0] == '-p' and args[2:5] == [
+        '--output-format', 'stream-json', '-m']
+    assert args[5] in ('kimi-code/k3.1-pro', 'fixture/key-model')
+    home = pathlib.Path(os.environ['HOME'])
+    assert 'KIMI_CODE_HOME' not in os.environ
+    assert pathlib.Path.cwd() == (home / 'work').resolve()
+    config = (home / '.kimi-code/config.toml').read_text()
+    assert '[models.' in config and config.count('[models.') == 1
+    if args[5] == 'fixture/key-model':
+        assert 'fixture-api-secret' in config and 'oauth' not in config
+    else:
+        assert 'fixture-api-secret' not in config and 'oauth' in config
+        assert (home / '.kimi-code/credentials/kimi-code.json').is_file()
+    with pathlib.Path(sys.argv[0]).with_name('kimi-prompts').open('a') as log:
+        print(args[5], file=log)
+    (home / '.kimi-code/sessions').mkdir()
+    print(json.dumps({'role':'meta','type':'system.version','version':'2.7.2'}))
+    if args[1] == ADMISSION_PROBE:
+        reply = 'OK'
+    else:
+        instructions, request = args[1].split('\n\nWorker request:\n', 1)
+        assert 'array (even for a single payload)' in instructions
+        assert '"schema":"af.worker-reply/1"' in instructions
+        assert "matching that port's output_schemas entry" in instructions
+        request = json.loads(request)
+        assert request['schema'] == 'af.worker-request/1'
+        assert request['output_schemas']['capitalized']['type'] == 'object'
+        note = request['inputs']['note'][0]
+        reply = json.dumps({'schema':'af.worker-reply/1','outputs':{
+            'capitalized':[{'text':note['payload']['text'].upper(),
+                            'source_artifact_ids':[note['artifact_id']]}]}})
+    print(json.dumps({'role':'assistant','content':reply}))
+"#
+    .replace("ADMISSION_PROBE", &json!(probe).to_string())
+}
 
 pub(super) fn document(output: &Output, code: i32, schema: &str) -> Value {
     assert_eq!(output.status.code(), Some(code), "{output:?}");
@@ -70,7 +170,8 @@ impl Machine {
             .env("AF_PROVIDERS_FILE", &self.registry)
             .env("PATH", path)
             .env_remove("CLAUDE_CONFIG_DIR")
-            .env_remove("CODEX_HOME");
+            .env_remove("CODEX_HOME")
+            .env_remove("KIMI_CODE_HOME");
         command
     }
 
@@ -89,7 +190,11 @@ impl Machine {
         let mut registration = json!({"id": ID, "kind": provider.id, "auth_dir": self.auth});
         match &provider.discovery {
             Discovery::AmbientCli(ambient) => {
-                fixture_fs::write(self.auth.join(ambient.markers[0]), "").unwrap();
+                if provider.id == "kimi" {
+                    write_kimi_profile(&self.auth);
+                } else {
+                    fixture_fs::write(self.auth.join(ambient.markers[0]), "").unwrap();
+                }
                 self.install_cli(provider);
                 (registration, self.bin.as_os_str().to_owned(), None)
             }
@@ -106,6 +211,8 @@ impl Machine {
     fn install_cli(&self, provider: &ProviderDescriptor) {
         if provider.id == "antigravity" {
             self.install("agy", &fake_agy_script(true, AGY_HELP, true));
+        } else if provider.id == "kimi" {
+            self.install("kimi", &kimi_cli());
         } else {
             crate::fake_models::install(provider.id, &self.bin, &self.auth);
         }
@@ -164,6 +271,24 @@ fn compiled_providers_expose_schema_valid_status_and_models() {
         assert_eq!(row["kind"], kind, "{models}");
         assert_eq!(row["source"], provider.catalog_source, "{models}");
         assert!(!row["models"].as_array().unwrap().is_empty(), "{models}");
+        if kind == "kimi" {
+            let selector = kimi_selector(&machine.auth, KIMI_MODEL);
+            assert_eq!(row["models"][0]["id"], selector, "{models}");
+            assert_eq!(row["models"][0]["display_name"], KIMI_MODEL, "{models}");
+            assert!(!machine.auth.join("catalog-probed").exists());
+            assert!(!models.to_string().contains("fixture-refresh"));
+            for selection in [selector.clone(), format!("{selector}/default")] {
+                let resolved = document(
+                    &machine.cli(&["models", ID, "--resolve", &selection, "--json"], &path),
+                    0,
+                    PROVIDER_MODELS_FILE,
+                );
+                assert_eq!(
+                    resolved["providers"][0]["resolution"]["id"], selector,
+                    "{resolved}"
+                );
+            }
+        }
         assert_eq!(fs::read(&machine.registry).unwrap(), original);
 
         if let Some(state) = pi_state {
@@ -205,6 +330,32 @@ fn compiled_providers_expose_schema_valid_status_and_models() {
 }
 
 #[test]
+fn kimi_detect_requires_local_login_evidence_in_the_default_profile() {
+    let machine = Machine::new();
+    machine.install_cli(&af_runner_kimi_cli::PROVIDER);
+    write_kimi_profile(&machine.auth);
+    let default = machine.root.path().join(".kimi-code");
+    fs::rename(&machine.auth, &default).unwrap();
+    let detect = || {
+        document(
+            &machine.command(&["detect", "--kind", "kimi", "--json"]),
+            0,
+            PROVIDER_DETECT_FILE,
+        )
+    };
+    let scan = detect();
+    let row = &scan["candidates"][0];
+    assert_eq!(row["auth_dir"], default.to_str().unwrap(), "{scan}");
+    assert_eq!(row["markers"], json!(["device_id"]), "{scan}");
+    assert_eq!(row["auth"], "authenticated", "{scan}");
+
+    fs::remove_file(default.join("credentials/kimi-code.json")).unwrap();
+    let scan = detect();
+    assert_eq!(scan["candidates"][0]["auth"], "not_authenticated", "{scan}");
+    assert!(!machine.registry.exists());
+}
+
+#[test]
 fn ambient_drivers_share_discovery_and_add_admission() {
     for provider in PROVIDERS {
         let Discovery::AmbientCli(ambient) = &provider.discovery else {
@@ -213,8 +364,7 @@ fn ambient_drivers_share_discovery_and_add_admission() {
         let machine = Machine::new();
         let kind = provider.id;
         let auth = machine.auth.to_str().unwrap();
-        fixture_fs::write(machine.auth.join(ambient.markers[0]), "").unwrap();
-        machine.install_cli(provider);
+        machine.install_profile(provider);
         let detect = |extra: &[&str]| {
             let mut args = vec![
                 "detect", "--kind", kind, "--dir", auth, "--id", ID, "--json",
@@ -249,6 +399,16 @@ fn ambient_drivers_share_discovery_and_add_admission() {
         assert!(added.status.success(), "{added:?}");
         let registered = fs::read(&machine.registry).unwrap();
         fs::remove_file(&machine.registry).unwrap();
+        if kind == "kimi" {
+            let setup = document(
+                &machine.command(&["setup", ID, "--kind", kind, "--auth-dir", auth, "--json"]),
+                0,
+                PROVIDER_SETUP_FILE,
+            );
+            assert_eq!(setup["result"], "registered", "{setup}");
+            assert_eq!(fs::read(&machine.registry).unwrap(), registered);
+            fs::remove_file(&machine.registry).unwrap();
+        }
         let applied = document(&detect(&["--apply"]), 0, PROVIDER_DETECT_FILE);
         assert_eq!(
             applied["candidates"][0]["applied"]["result"], "registered",
@@ -258,7 +418,11 @@ fn ambient_drivers_share_discovery_and_add_admission() {
 
         let other = machine.root.path().join("other-profile");
         fixture_fs::create_dir(&other).unwrap();
-        fixture_fs::write(other.join(ambient.markers[0]), "").unwrap();
+        if kind == "kimi" {
+            write_kimi_profile(&other);
+        } else {
+            fixture_fs::write(other.join(ambient.markers[0]), "").unwrap();
+        }
         let other = other.to_str().unwrap();
         let conflict = machine.command(&[
             "detect", "--kind", kind, "--dir", other, "--id", ID, "--json", "--apply",
@@ -339,6 +503,10 @@ exit 1
 "#,
                 ),
             ),
+            "kimi" => {
+                machine.install(name, &kimi_cli());
+                fixture_fs::write(machine.auth.join("config.toml"), "[invalid").unwrap();
+            }
             _ => panic!("missing authentication fixture for {kind}"),
         }
         let bad = document(&setup(), 6, PROVIDER_SETUP_FILE);
@@ -397,6 +565,7 @@ exit 64
     sys.exit(64)
 if args[:1] == ["acp"]:"#,
             ),
+            "kimi" => kimi_cli(),
             _ => panic!("missing login fixture for {kind}"),
         };
         machine.install(cli.invocation.program, &script);

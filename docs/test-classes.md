@@ -578,3 +578,20 @@ AF_LIVE_PROVIDER_SMOKE_PAID="$AF_LIVE_PROVIDER_SMOKE" \
   cargo nextest run --workspace --locked --profile ci --run-ignored only --no-tests fail \
   -E 'binary_id(af::it) & test(=provider_live_smoke::plan_confirmed_paid_smoke)'
 ```
+
+### Kimi Code CLI prompt transport
+
+The registered Kimi adapter has a token-free smoke that uses a fresh, unauthenticated home.
+It checks CLI option declarations, an empty native model catalog and the startup frame
+of a prompt refused before model execution. It then compares the adapter's configured
+model aliases with the native catalog using a synthetic profile. Native JSON output may
+contain API keys, so this comparison uses only synthetic credentials. The offline Provider
+conformance matrix covers registration, discovery, status, model listing and typed Task
+dispatch with a synthetic profile and CLI.
+See the [Kimi adapter decision](adr/2026-11-30-stage-kimi-code-cli-profiles-per-attempt.md).
+
+```sh
+AF_LIVE_PROVIDER_SMOKE=kimi \
+  cargo nextest run --workspace --locked --profile ci --run-ignored only --no-tests fail \
+  -E 'package(af-runner-kimi-cli) & test(=tests::token_free_native_smoke)'
+```

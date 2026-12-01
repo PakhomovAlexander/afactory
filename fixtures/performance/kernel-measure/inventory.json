@@ -2,13 +2,13 @@
  "files": [
   {
    "path": "Cargo.lock",
-   "sha256": "sha256:587be4546e6c49770f82b27015fe2de70bd5d08fa28c11e3d5c9d8f9049a68ec",
-   "size": 64179
+   "sha256": "sha256:f1337ad5ba9c2d0eda228d3367adc9366a396ca9edd5155a617621a7404f5ae8",
+   "size": 64398
   },
   {
    "path": "Cargo.toml",
-   "sha256": "sha256:9fd2bb13db9749bc5633eb8af0588529dc87bafe4e5f4fe3071b784a9ef30231",
-   "size": 2104
+   "sha256": "sha256:c1c06f87f8627b4dee1e58c9b9796d6863e4bcdc6762ee3d0cebfc736a9aaebf",
+   "size": 2133
   },
   {
    "path": "crates/af-attempt/Cargo.toml",
@@ -101,6 +101,11 @@
    "size": 1034
   },
   {
+   "path": "crates/af-runner-kimi-cli/Cargo.toml",
+   "sha256": "sha256:f6de12b981ecf53882efdc71210c8be664336f88b449e6458b295daadebd6409",
+   "size": 690
+  },
+  {
    "path": "crates/af-runner-pi/Cargo.toml",
    "sha256": "sha256:39c38ed7983a739656d0fc65632b57e53531e840458fce4c7afe78ffe370e84f",
    "size": 614
@@ -182,8 +187,8 @@
   },
   {
    "path": "crates/af/Cargo.toml",
-   "sha256": "sha256:a6da192a140325ce1511a499887fcfd82c9227ff7dba4276b334a8c7e76fcbc2",
-   "size": 3644
+   "sha256": "sha256:edf2f2eb0ed1b4c97c429b1d6ddec1329c28d7b2abed14a39eb2f1d5f38f5e52",
+   "size": 3700
   },
   {
    "path": "crates/af/build.rs",
@@ -4331,7 +4336,7 @@
    "size": 6781
   }
  ],
- "harness_digest": "sha256:f8d92719718ab93cffb9606918f13f4040b82cb1b9af54dfd03832ac8b54c677",
+ "harness_digest": "sha256:a5b2bdc05d35cb32df0caf50b6653287b081ce9479ad3baadc5b226a98880b8a",
  "inner_metric": "pending",
  "inner_metric_reason": "the inner wall_ms metric is recorded in every Measurement but no staged objective selects it until the guard's real kernel integration and tampered-candidate tests are accepted on the sealed source and a reviewed human change installs and selects it",
  "objective_metric": "elapsed_ms",

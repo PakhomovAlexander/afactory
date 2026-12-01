@@ -21,14 +21,14 @@
 //! [`WorkerModelAdapter`](crate::task::WorkerModelAdapter).
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use af_contracts::Command;
 use af_store::Cas;
 
 use af_process::{
-    ExitPolicy, MAX_CAPTURED_STREAM_BYTES, SupervisedError,
-    run_supervised_captured_bounded_observed, sanitized_path,
+    ExitPolicy, MAX_CAPTURED_STREAM_BYTES, SpawnAdmission, SupervisedError,
+    run_supervised_captured_bounded_observed_at_admission, sanitized_path,
 };
 
 use crate::native_failure::{NativeFailureKind, native_auth_seen};
@@ -255,26 +255,33 @@ pub struct ModelRunner {
     harness: Option<(&'static str, Option<String>)>,
     output_cap: usize,
     activity: Option<crate::activity::Sink>,
+    spawn_check: Option<Box<dyn Fn() -> std::io::Result<()> + Send + Sync>>,
 }
 
 /// Shared supervision for a staged CLI invocation. Settlement receives the complete execution
 /// capture after af-process has reaped the child, regardless of the observer's state.
-pub struct CliStreamWorker<P: crate::cli::CliProtocol + 'static> {
+pub struct CliStreamWorker<P: 'static, Projection = af_telemetry::stream::Harness> {
     runner: ModelRunner,
     protocol: &'static P,
-    stream: HarnessStream,
+    stream: Option<HarnessStream>,
+    projection: std::marker::PhantomData<Projection>,
 }
 
-impl<P: crate::cli::CliProtocol + 'static> CliStreamWorker<P> {
+impl<P, Projection> CliStreamWorker<P, Projection>
+where
+    P: crate::cli::CliProtocol<Projection> + 'static,
+    Projection: Into<Option<af_telemetry::stream::Harness>>,
+{
     pub fn new(runner: ModelRunner, protocol: &'static P, tools: Vec<String>) -> Self {
         Self {
             runner,
             protocol,
-            stream: HarnessStream {
-                harness: P::HARNESS,
+            stream: P::HARNESS.into().map(|harness| HarnessStream {
+                harness,
                 parser: protocol,
                 tools,
-            },
+            }),
+            projection: std::marker::PhantomData,
         }
     }
 
@@ -349,7 +356,7 @@ impl<P: crate::cli::CliProtocol + 'static> CliStreamWorker<P> {
     ) -> SettledCapture {
         let (mut capture, harness) =
             self.runner
-                .supervise(command, input, cancellation, Some(&self.stream));
+                .supervise(command, input, cancellation, self.stream.as_ref());
         let failed = !capture.status.as_ref().is_ok_and(|status| status.success());
         // What the decision reads, over the complete streams, before the filter changes them;
         // read only for a process Telemetry observed, so nothing is paid for it below `spans`.
@@ -390,7 +397,7 @@ impl<P: crate::cli::CliProtocol + 'static> CliStreamWorker<P> {
 }
 
 impl ModelRunner {
-    pub fn new(workdir: impl AsRef<Path>, timeout: Duration) -> ModelRunner {
+    pub fn new(workdir: impl AsRef<Path>, timeout: Duration) -> Self {
         ModelRunner {
             workdir: workdir.as_ref().to_path_buf(),
             timeout,
@@ -402,7 +409,17 @@ impl ModelRunner {
             harness: None,
             output_cap: MAX_CAPTURED_STREAM_BYTES,
             activity: None,
+            spawn_check: None,
         }
+    }
+
+    /// Recheck staged authority immediately before each supervised spawn attempt.
+    pub fn with_spawn_check(
+        mut self,
+        check: impl Fn() -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.spawn_check = Some(Box::new(check));
+        self
     }
 
     /// A host-bound, metadata-only activity channel; separate from content admission.
@@ -665,12 +682,15 @@ impl ModelRunner {
             (None, None) => None,
         };
         let output = span.in_scope(|| {
-            run_supervised_captured_bounded_observed(
+            run_supervised_captured_bounded_observed_at_admission(
                 &mut cmd,
                 Some(input),
-                self.timeout,
+                SpawnAdmission {
+                    deadline: Instant::now() + self.timeout,
+                    cancellation,
+                    check: self.spawn_check.as_deref(),
+                },
                 self.exit_policy,
-                cancellation,
                 observer.as_ref(),
                 self.output_cap,
             )

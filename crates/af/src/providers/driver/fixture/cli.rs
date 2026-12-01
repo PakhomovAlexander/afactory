@@ -75,6 +75,7 @@ impl Machine {
             .env_clear()
             .env(ARGV_ENV, json!(args).to_string())
             .env("HOME", &self.home)
+            .env("AF_TEST_WAKE_ACCOUNT_HOME", &self.home)
             .env("USER", "fixture")
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_CACHE_HOME", root.join("cache"))
@@ -153,12 +154,13 @@ fn fifth_kind_is_discoverable_and_registrable_through_the_cli() {
             {"kind": "claude", "command": "npm install -g @anthropic-ai/claude-code", "docs": "https://code.claude.com/docs/en/setup"},
             {"kind": "codex", "command": "npm install -g @openai/codex", "docs": "https://developers.openai.com/codex/cli"},
             {"kind": "antigravity", "command": "curl -fsSL https://antigravity.google/install.sh | sh", "docs": "https://antigravity.google/docs/getting-started"},
+            {"kind": "kimi", "command": "npm install -g @moonshot-ai/kimi-code", "docs": "https://moonshotai.github.io/kimi-code/"},
             {"kind": KIND, "command": INSTALL, "docs": DOCS},
         ])
     );
 
     machine.install_driver();
-    for name in ["claude", "codex", "agy"] {
+    for name in ["claude", "codex", "agy", "kimi"] {
         machine.install(name, "#!/bin/sh\nexit 1\n");
     }
     // A recognized name must be a regular file. Its contents are irrelevant to discovery.
@@ -172,7 +174,7 @@ fn fifth_kind_is_discoverable_and_registrable_through_the_cli() {
         .iter()
         .map(|row| row["kind"].as_str().unwrap())
         .collect();
-    assert_eq!(found, ["claude", "codex", "antigravity", KIND]);
+    assert_eq!(found, ["claude", "codex", "antigravity", "kimi", KIND]);
     assert_eq!(linked["install"], json!([]));
     assert!(
         linked["candidates"]

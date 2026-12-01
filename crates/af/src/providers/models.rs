@@ -48,7 +48,7 @@ const MODELS_REQUEST: &str = "af-list-models";
 const VERSION_REQUEST: &str = "af-binary-version";
 
 /// The most models a catalog keeps; the rest are dropped and the catalog says so.
-const MAX_CATALOG_MODELS: usize = 64;
+pub(super) const MAX_CATALOG_MODELS: usize = 64;
 /// The largest `models_cache.json` af reads for its `fetched_at`.
 const MAX_MODELS_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 /// How long a closed catalog session may take to exit before af stops it.

@@ -35,7 +35,7 @@ pub(super) enum LoginAnswer {
         detail: String,
     },
     Session {
-        authenticated: bool,
+        auth_type: Option<&'static str>,
         subscription: String,
     },
 }
@@ -50,7 +50,7 @@ pub(super) fn authentication_ready(spec: &ProviderSpec) -> Result<bool, Authenti
     let cancelled = AtomicBool::new(false);
     check_invocation(&program, spec, &probe_path, &cancelled, None)?;
     match probe_login(&program, spec, &probe_path, &cancelled, None)? {
-        LoginAnswer::Session { authenticated, .. } => Ok(authenticated),
+        LoginAnswer::Session { auth_type, .. } => Ok(auth_type.is_some()),
         LoginAnswer::Cli { status, detail, .. } => match status.as_str() {
             "authenticated" => Ok(true),
             "not authenticated" => Ok(false),

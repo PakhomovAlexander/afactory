@@ -1,4 +1,4 @@
-//! Reviewed capability expectations for every linked driver, including the fifth test driver.
+//! Reviewed capability expectations for every linked driver, including the test-only driver.
 
 use super::*;
 use af_runner::provider::{AuthorityPolicy, PrivateHandoff, TerminalLogin, TransportKind};
@@ -6,7 +6,7 @@ use af_runner::provider::{AuthorityPolicy, PrivateHandoff, TerminalLogin, Transp
 #[test]
 fn compiled_drivers_match_reviewed_capabilities() {
     let catalog = catalog().unwrap();
-    assert_eq!(ALL_PROVIDERS.len(), 5);
+    assert_eq!(ALL_PROVIDERS.len(), 6);
     for driver in ALL_PROVIDERS {
         let kind = driver.kind();
         let descriptor = driver.descriptor();
@@ -31,6 +31,13 @@ fn compiled_drivers_match_reviewed_capabilities() {
                 AuthorityPolicy::Principal,
                 true,
                 Some(&["login", "--device-auth"][..]),
+            ),
+            ProviderKind::Kimi => (
+                TransportKind::Cli,
+                false,
+                AuthorityPolicy::DigestOrUnavailable,
+                true,
+                None,
             ),
             ProviderKind::Antigravity => (
                 TransportKind::Cli,

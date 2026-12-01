@@ -255,6 +255,11 @@ fn detect_with_nothing_found_prints_the_install_guidance() {
                 "command": "curl -fsSL https://antigravity.google/install.sh | sh",
                 "docs": "https://antigravity.google/docs/getting-started",
             },
+            {
+                "kind": "kimi",
+                "command": "npm install -g @moonshot-ai/kimi-code",
+                "docs": "https://moonshotai.github.io/kimi-code/",
+            },
         ]),
         "{document}"
     );
@@ -806,6 +811,8 @@ binaries: claude 2.1.299, codex 0.163.0
   codex ~/bin/codex
   antigravity not found: curl -fsSL https://antigravity.google/install.sh | sh
     or: see https://antigravity.google/docs/getting-started
+  kimi not found: npm install -g @moonshot-ai/kimi-code
+    or: see https://moonshotai.github.io/kimi-code/
 
 next, one line per directory:
   af provider add claude-personal --kind claude --auth-dir ~/.config/claude-personal
@@ -900,6 +907,7 @@ fn in_terminal(machine: &Machine, personal: &Path, args: &[&str]) -> (u32, Strin
     }
     // Every directory af writes under is the fixture's or this process's own, never a default
     // the sandbox forbids: its home and XDG directories, and the parent's TMPDIR.
+    command.env("AF_TEST_WAKE_ACCOUNT_HOME", &machine.home);
     command.env("XDG_CONFIG_HOME", machine.home.join(".config"));
     command.env("XDG_STATE_HOME", machine.home.join(".local/state"));
     command.env("XDG_CACHE_HOME", machine.home.join(".cache"));
@@ -1238,7 +1246,7 @@ fn exit_codes_follow_the_documented_table() {
         "{message}"
     );
     assert!(
-        message.contains("pass --kind claude, --kind codex, or --kind antigravity"),
+        message.contains("pass --kind claude, --kind codex, --kind antigravity, or --kind kimi"),
         "{message}"
     );
 
@@ -1945,6 +1953,11 @@ fn detect_names_the_missing_kind_and_the_rerun_as_typed_fields() {
                 "kind": "antigravity",
                 "command": "curl -fsSL https://antigravity.google/install.sh | sh",
                 "docs": "https://antigravity.google/docs/getting-started",
+            },
+            {
+                "kind": "kimi",
+                "command": "npm install -g @moonshot-ai/kimi-code",
+                "docs": "https://moonshotai.github.io/kimi-code/",
             },
         ]),
         "{document}"

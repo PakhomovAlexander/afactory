@@ -55,8 +55,10 @@ const INVOCATION_ERROR_MARKERS: [&str; 9] = [
 
 /// Native framing and invocation diagnostics for a CLI protocol. Adapters construct and
 /// confine the command and own interpretation of the complete capture and its cleanup.
-pub trait CliProtocol: af_provider_api::HarnessStreamParser {
-    const HARNESS: Harness;
+pub trait CliProtocol<Projection = Harness>: af_provider_api::HarnessStreamParser {
+    /// Existing harnesses select a native Telemetry projection. A new protocol can use
+    /// `Option<Harness>` to supervise its stream before a projection is available.
+    const HARNESS: Projection;
 
     /// Receives lowercased, unframed native diagnostics only.
     fn invocation_error(&self, _native_text: &str) -> bool {

@@ -283,6 +283,36 @@ pub(super) fn run_bounded(
     attempt_deadline: Option<Instant>,
     timeout: Duration,
 ) -> BoundedRun {
+    run_bounded_checked(
+        program,
+        args,
+        spec,
+        probe_path,
+        cancelled,
+        attempt_deadline,
+        timeout,
+        || Ok(()),
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_BOUNDED_SPAWN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Like `run_bounded`, with a final authority check at each OS spawn attempt.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_bounded_checked(
+    program: &Path,
+    args: &[&str],
+    spec: &ProviderSpec,
+    probe_path: &std::ffi::OsStr,
+    cancelled: &AtomicBool,
+    attempt_deadline: Option<Instant>,
+    timeout: Duration,
+    check: impl Fn() -> std::io::Result<()>,
+) -> BoundedRun {
     if let Err(error) = availability::check(spec) {
         return BoundedRun::GaveUp(error);
     }
@@ -304,7 +334,13 @@ pub(super) fn run_bounded(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command.process_group(0);
-    let mut child = match af_process::spawn(&mut command) {
+    #[cfg(test)]
+    BEFORE_BOUNDED_SPAWN.with(|hook| {
+        if let Some(hook) = hook.take() {
+            hook();
+        }
+    });
+    let mut child = match af_process::spawn_checked(&mut command, check) {
         Ok(child) => child,
         Err(error) => return BoundedRun::Unstartable(error),
     };

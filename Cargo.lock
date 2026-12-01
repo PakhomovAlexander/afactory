@@ -23,6 +23,7 @@ dependencies = [
  "af-runner-antigravity",
  "af-runner-claude",
  "af-runner-codex",
+ "af-runner-kimi-cli",
  "af-runner-pi",
  "af-runtime",
  "af-sandbox",
@@ -233,6 +234,20 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
+]
+
+[[package]]
+name = "af-runner-kimi-cli"
+version = "0.15.3-rc.5"
+dependencies = [
+ "af-contracts",
+ "af-provider-api",
+ "af-runner",
+ "af-store",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]

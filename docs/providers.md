@@ -110,7 +110,7 @@ human result) on stdout and prints an AF-authored detail and outcome on stderr.
 
 Register an existing Pi profile through `af provider setup`. Pi requires explicit SDK
 configuration and uses the SDK host for status, model catalogs, admission and invocation.
-`af provider detect` scans the CLI contexts of Claude, Codex and Antigravity. Writable Pi
+`af provider detect` scans the CLI contexts of Claude, Codex, Antigravity and Kimi. Writable Pi
 Workers get confined edit/write tools in addition to read/grep/find/ls, with no shell or MCP.
 Installed provider registration supplies no model-visible extension resources or tools. Worker packages name `provider_kind = "pi"`, an exact catalog model ID
 and supported thinking level. `af provider models pi-personal` lists those levels.
@@ -120,12 +120,48 @@ and tool test is token-free; **paid live smoke was not run**.
 
 The registry format is version 6. Versions 1–5 fail closed and their bytes are preserved.
 Use the pinned release that wrote a registry or Task Store for historical access. Start this
-release with a fresh Store and recreate registrations through the current CLI. Codex, Claude, Pi, and Antigravity (`agy`) share this registry.
+release with a fresh Store and recreate registrations through the current CLI. Codex, Claude, Pi,
+Antigravity (`agy`) and Kimi Code CLI (`kimi`) share this registry.
 Antigravity uses `agy acp --stdio` (`initialize` and `session/new`) for token-free capability,
 status, and model catalog probes and `agy --input-format stream-json --output-format stream-json`
 with adapter-owned `--sandbox` and `--settings` confinement for Worker execution. Because `agy`
 does not expose an account principal ID over ACP, Antigravity Task bindings record a `principal_unavailable` authority
 with `principal_id: null` and are refused under `distinct_principals = true` policy.
+Kimi Code CLI uses `~/.kimi-code` by default. Sign in with `kimi login` or run
+`af provider setup kimi-main --kind kimi --login` from a private terminal. Status checks
+local credential evidence for configured model routes, including file-backed OAuth and
+direct `api_key` entries. A profile with both ready methods appears as mixed in the
+status table and as `other` in status JSON. Status checks local readiness.
+
+`af provider models kimi-main` uses `kimi provider list` and lists bindable models with
+effort `default`. Bind the ID printed by AF. The native alias appears as the display name.
+The ID identifies the selected model, provider route and credential method. If any of these
+changes, list the models again and plan with the new ID. Credential values stay out of the
+ID, so refreshing an OAuth token or rotating a configured API key preserves the binding.
+AF admits direct API keys and file-backed OAuth routes with verifiable routing. It refuses
+routes with ambient key lookups, environment fallbacks or custom credential headers.
+
+Kimi Workers receive their request in prompt mode with tools disabled. Before launching Kimi,
+AF rechecks the selected route and its credential method in the disposable profile and leaves
+only that route configured there. Typed requests can be up to 120 KiB, including their output
+schemas. AF adds a fixed prompt instruction to return raw JSON with an array for each output
+port and to match each item against the schema in the request. The kernel validates replies.
+Kimi Task bindings record `principal_unavailable` and prompt-mode token usage as unknown.
+On macOS and Linux, Kimi rotates tokens through a symlink from the disposable profile to the
+source profile's verified `oauth/` pathname.
+AF opens the source profile and OAuth directories with `O_NOFOLLOW` and checks their device and
+inode at staging and immediately before each prompt or `kimi provider list` launch attempt.
+AF holds an advisory lock on the OAuth directory through each native invocation and checks that
+the staged link still resolves to the admitted directory before launch. A changed identity or a
+symlink at either source directory prevents launch.
+Another program can rename or replace a directory after the final check and change where that
+pathname resolves.
+For copied `credentials/` tokens, AF saves an eligible refresh for the selected route after
+the prompt process exits. Sessions, logs, caches and session indexes stay in the disposable
+profile and are discarded with it.
+If Kimi reports a rejected grant, sign in again with `kimi login`
+from a private terminal.
+
 Pi setup emits a safe typed report for every internal refusal, including early
 validation/discovery failures. Invalid or reserved requested IDs and absent or malformed
 backend IDs appear as null, never as an invented supported identity or a raw invalid value.
@@ -546,7 +582,7 @@ af provider models pi-personal --page 1 --json
 `af provider models` lists, for every registered Provider or the named ones, the model catalog
 its harness offers, read through the harness's own local protocol under that Provider's auth
 directory, in the bounded probe environment `af provider status` uses. It spends no model
-tokens; the Rust kernel reads no raw credential (Pi AuthStorage stays inside its host):
+tokens. Pi AuthStorage stays inside its host and Kimi lists only model metadata.
 
 | Kind | Source | Freshness |
 |---|---|---|

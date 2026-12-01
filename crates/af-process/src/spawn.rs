@@ -15,6 +15,8 @@ use std::time::Duration;
 pub struct SpawnAdmission<'a> {
     pub deadline: std::time::Instant,
     pub cancellation: Option<&'a std::sync::atomic::AtomicBool>,
+    /// A caller's final local authority check, repeated for each OS spawn attempt.
+    pub check: Option<&'a (dyn Fn() -> std::io::Result<()> + Send + Sync)>,
 }
 
 const BUSY_RETRIES: u32 = 100;
@@ -36,9 +38,19 @@ pub(crate) fn creation() -> Option<std::sync::MutexGuard<'static, ()>> {
 
 /// Spawn `command` through the one boundary every supervised process shares.
 pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
+    spawn_checked(command, || Ok(()))
+}
+
+/// Run the caller's final local authority check after acquiring the creation lock, immediately
+/// before each OS spawn attempt, including retries.
+pub fn spawn_checked(
+    command: &mut Command,
+    check: impl Fn() -> std::io::Result<()>,
+) -> std::io::Result<Child> {
     let _creation = creation();
     let mut busy_retries = 0;
     loop {
+        check()?;
         match command.spawn() {
             Err(error)
                 if error.kind() == std::io::ErrorKind::ExecutableFileBusy
@@ -58,15 +70,23 @@ pub(crate) fn spawn_until(
     command: &mut Command,
     deadline: std::time::Instant,
     signals: &[&std::sync::atomic::AtomicBool],
+    check: Option<&(dyn Fn() -> std::io::Result<()> + Send + Sync)>,
 ) -> Result<Child, crate::SupervisedError> {
-    spawn_at_admission(command, deadline, signals, || {
-        #[cfg(test)]
-        ADMISSION_HOOK.with(|hook| {
-            if let Some(hook) = hook.borrow_mut().as_mut() {
-                hook();
-            }
-        });
-    })
+    spawn_attempts_until(
+        command,
+        deadline,
+        signals,
+        || {
+            #[cfg(test)]
+            ADMISSION_HOOK.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().as_mut() {
+                    hook();
+                }
+            });
+            check.map_or(Ok(()), |check| check())
+        },
+        Command::spawn,
+    )
 }
 
 #[cfg(test)]
@@ -75,26 +95,36 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
+#[cfg(test)]
 fn spawn_at_admission(
     command: &mut Command,
     deadline: std::time::Instant,
     signals: &[&std::sync::atomic::AtomicBool],
-    before_admission: impl FnMut(),
+    mut before_admission: impl FnMut(),
 ) -> Result<Child, crate::SupervisedError> {
-    spawn_attempts_until(command, deadline, signals, before_admission, Command::spawn)
+    spawn_attempts_until(
+        command,
+        deadline,
+        signals,
+        || {
+            before_admission();
+            Ok(())
+        },
+        Command::spawn,
+    )
 }
 
 fn spawn_attempts_until(
     command: &mut Command,
     deadline: std::time::Instant,
     signals: &[&std::sync::atomic::AtomicBool],
-    mut before_admission: impl FnMut(),
+    mut before_admission: impl FnMut() -> std::io::Result<()>,
     mut attempt: impl FnMut(&mut Command) -> std::io::Result<Child>,
 ) -> Result<Child, crate::SupervisedError> {
     let _creation = creation();
     let mut busy_retries = 0;
     loop {
-        before_admission();
+        let checked = before_admission();
         if signals
             .iter()
             .any(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
@@ -109,6 +139,7 @@ fn spawn_attempts_until(
                 rusage: None,
             });
         }
+        checked.map_err(crate::SupervisedError::Spawn)?;
         match attempt(command) {
             Err(error)
                 if error.kind() == std::io::ErrorKind::ExecutableFileBusy
@@ -153,6 +184,7 @@ mod tests {
                             ));
                         }
                     }
+                    Ok(())
                 },
                 |_| {
                     attempts.set(attempts.get() + 1);
