@@ -26,7 +26,7 @@ def offline_trial(binary, root):
     }
     for name in ["ca", "certificate", "private_key"]:
         (root / name).touch()
-    profile = {"schema": "af/cluster-profile@1", "etcd_version": "3.7.4", "cluster_id": "123",
+    profile = {"schema": "af/cluster-profile@2", "etcd_version": "3.7.4", "cluster_id": "123",
                "generation": "g1", "namespace": "offline-test", "slots": 1, "budget": 10,
                "tls": {name: str(root / name) for name in ["ca", "certificate", "private_key"]},
                "recovery_ref": "fixture-recovery", "voters": voters}

@@ -433,6 +433,7 @@ fn capture(
                 &task.kind,
                 delivery,
                 Some(packages),
+                None,
             )?;
             validate_closure(
                 &compiler,

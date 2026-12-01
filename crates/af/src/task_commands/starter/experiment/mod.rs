@@ -328,6 +328,7 @@ pub(super) fn files() -> Result<BTreeMap<String, Vec<u8>>, String> {
         imports: BTreeSet::new(),
     };
     let task = TaskFile {
+        placement: None,
         issue: None,
         acceptance: None,
         inputs: None,

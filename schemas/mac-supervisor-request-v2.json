@@ -1,0 +1,247 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:mac-supervisor-request:2",
+  "title": "AF macOS supervisor request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "command"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/mac-supervisor-request@2"
+    },
+    "command": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "spec",
+            "image",
+            "storage"
+          ],
+          "properties": {
+            "kind": {
+              "const": "check"
+            },
+            "spec": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "host",
+                "policy",
+                "footprint",
+                "image_digest",
+                "image_build",
+                "hardware_model_digest",
+                "guest_disk_bytes",
+                "auxiliary_bytes",
+                "staging_bytes",
+                "owner_headroom_bytes",
+                "storage_identity"
+              ],
+              "properties": {
+                "host": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                },
+                "policy": {
+                  "type": "string",
+                  "pattern": "^sha256:[a-f0-9]{64}$"
+                },
+                "footprint": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "instances",
+                    "vcpu",
+                    "ramGiB",
+                    "diskGiB"
+                  ],
+                  "properties": {
+                    "instances": {
+                      "const": 1
+                    },
+                    "vcpu": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 4294967295
+                    },
+                    "ramGiB": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 4294967295
+                    },
+                    "diskGiB": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 4294967295
+                    }
+                  }
+                },
+                "image_digest": {
+                  "type": "string",
+                  "pattern": "^sha256:[a-f0-9]{64}$"
+                },
+                "image_build": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                },
+                "hardware_model_digest": {
+                  "type": "string",
+                  "pattern": "^sha256:[a-f0-9]{64}$"
+                },
+                "guest_disk_bytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 18446744073709551615
+                },
+                "auxiliary_bytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 18446744073709551615
+                },
+                "staging_bytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 18446744073709551615
+                },
+                "owner_headroom_bytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 18446744073709551615
+                },
+                "storage_identity": {
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            },
+            "image": {
+              "type": "string",
+              "pattern": "^/"
+            },
+            "storage": {
+              "type": "string",
+              "pattern": "^/"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "allocation",
+            "spec",
+            "image",
+            "storage",
+            "guest"
+          ],
+          "properties": {
+            "kind": {
+              "const": "ensure"
+            },
+            "allocation": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            "spec": {
+              "$ref": "urn:af:schema:infra-mac-journal:1#/$defs/spec"
+            },
+            "image": {
+              "type": "string",
+              "pattern": "^/"
+            },
+            "storage": {
+              "type": "string",
+              "pattern": "^/"
+            },
+            "guest": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "pattern": "^sha256:[a-f0-9]{64}$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "allocation"
+          ],
+          "properties": {
+            "kind": {
+              "const": "observe"
+            },
+            "allocation": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "allocation",
+            "boot_digest"
+          ],
+          "properties": {
+            "kind": {
+              "const": "verify"
+            },
+            "allocation": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            "boot_digest": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "allocation",
+            "guest"
+          ],
+          "properties": {
+            "kind": {
+              "const": "stop"
+            },
+            "allocation": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            "guest": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

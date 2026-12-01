@@ -1,0 +1,277 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:infra-mac-journal:1",
+  "title": "AF macOS allocation journal",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "scope",
+    "policy",
+    "plans",
+    "allocations"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/infra-mac-journal@1"
+    },
+    "scope": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "policy": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "plans": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "urn:af:schema:infra-mac-journal:1#/$defs/plan"
+      }
+    },
+    "allocations": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "urn:af:schema:infra-mac-journal:1#/$defs/allocation"
+      }
+    }
+  },
+  "$defs": {
+    "spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "host",
+        "policy",
+        "footprint",
+        "image_digest",
+        "image_build",
+        "hardware_model_digest",
+        "guest_disk_bytes",
+        "auxiliary_bytes",
+        "staging_bytes",
+        "owner_headroom_bytes",
+        "storage_identity"
+      ],
+      "properties": {
+        "host": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "policy": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "footprint": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "instances",
+            "vcpu",
+            "ramGiB",
+            "diskGiB"
+          ],
+          "properties": {
+            "instances": {
+              "const": 1
+            },
+            "vcpu": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            },
+            "ramGiB": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            },
+            "diskGiB": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            }
+          }
+        },
+        "image_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "image_build": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "hardware_model_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "guest_disk_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "auxiliary_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "staging_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "owner_headroom_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "storage_identity": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        }
+      }
+    },
+    "plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "planned_by",
+        "effect"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "planned_by": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "effect": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "spec"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "allocate"
+                },
+                "spec": {
+                  "$ref": "urn:af:schema:infra-mac-journal:1#/$defs/spec"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "allocation_id",
+                "guest"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "release"
+                },
+                "allocation_id": {
+                  "type": "string",
+                  "pattern": "^sha256:[a-f0-9]{64}$"
+                },
+                "guest": {
+                  "type": "string",
+                  "pattern": "^sha256:[a-f0-9]{64}$"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "allocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "allocation_id",
+        "approved_by",
+        "spec",
+        "phase",
+        "guest",
+        "retained_bytes",
+        "release",
+        "worker"
+      ],
+      "properties": {
+        "allocation_id": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "approved_by": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "spec": {
+          "$ref": "urn:af:schema:infra-mac-journal:1#/$defs/spec"
+        },
+        "phase": {
+          "enum": [
+            "create_pending",
+            "allocated",
+            "release_pending",
+            "released"
+          ]
+        },
+        "guest": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retained_bytes": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 18446744073709551615
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "release": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["plan_id", "approved_by"],
+              "properties": {
+                "plan_id": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+                "approved_by": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"}
+              }
+            },
+            {"type": "null"}
+          ]
+        },
+        "worker": {
+          "oneOf": [
+            {
+              "$ref": "urn:af:schema:mac-workers:1#/$defs/worker"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

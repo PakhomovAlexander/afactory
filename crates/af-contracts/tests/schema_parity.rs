@@ -30,7 +30,7 @@ use af_contracts::{
 };
 use serde_json::{Value, json};
 
-const SCHEMAS: [&str; 282] = [
+const SCHEMAS: [&str; 287] = [
     "task-wake-traversal-v1.json",
     "task-wake-route-traversal-v1.json",
     "task-wake-pi-config-v1.json",
@@ -187,6 +187,11 @@ const SCHEMAS: [&str; 282] = [
     "document-context-v1.json",
     TASK_PLAN_INSPECTION_FILE,
     "task-file-v1.json",
+    "placed-task-run-authority-v2.json",
+    "mac-execution-request-v1.json",
+    "mac-workers-v1.json",
+    "mac-supervisor-request-v2.json",
+    "infra-mac-journal-v1.json",
     "task-catalog-v2.json",
     "task-list-entry-v5.json",
     "task-owned-child-set-v1.json",

@@ -246,8 +246,14 @@ pub(crate) fn pin(
     validate_document(&document, None, maximum)?;
     pin_with(repo, state, authority_commit, |cas, manifest, delivery| {
         let file: TaskFile = serde_json::from_value(document.clone()).map_err(|e| e.to_string())?;
-        let (authority, settings, compiler) =
-            capture_authority(cas, manifest, local, &file.kind, delivery)?;
+        let (authority, settings, compiler) = capture_authority(
+            cas,
+            manifest,
+            local,
+            &file.kind,
+            delivery,
+            file.placement.as_ref().map(|p| p.capture()).transpose()?,
+        )?;
         selected_profile(&compiler, &settings, &file.kind, file.verification)?;
         Ok((document, authority, settings, ()))
     })

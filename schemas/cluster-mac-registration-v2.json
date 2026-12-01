@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:cluster-mac-registration:2",
+  "title": "Signed cluster Mac worker epoch registration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "epoch",
+    "worker",
+    "signature"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/cluster-mac-registration@2"
+    },
+    "epoch": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615
+    },
+    "worker": {
+      "$ref": "#/$defs/worker"
+    },
+    "signature": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^[A-Za-z0-9+/]+={0,2}$"
+    }
+  },
+  "$defs": {
+    "worker": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "worker_id",
+        "allocation_id",
+        "host",
+        "guest",
+        "session",
+        "os",
+        "arch",
+        "role",
+        "runtime"
+      ],
+      "properties": {
+        "worker_id": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "allocation_id": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "guest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "session": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "os": {
+          "const": "macos"
+        },
+        "arch": {
+          "const": "aarch64"
+        },
+        "role": {
+          "const": "compute"
+        },
+        "runtime": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        }
+      }
+    }
+  }
+}

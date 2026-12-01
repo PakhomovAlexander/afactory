@@ -1,0 +1,258 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:infra-host-offer:2",
+  "title": "AF Mac host offer receipt",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "scope",
+    "host",
+    "requested",
+    "image_digest",
+    "disk",
+    "image",
+    "outcome"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/infra-host-offer@2"
+    },
+    "scope": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "host": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "requested": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instances",
+        "vcpu",
+        "ramGiB",
+        "diskGiB"
+      ],
+      "properties": {
+        "instances": {
+          "const": 1
+        },
+        "vcpu": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "ramGiB": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "diskGiB": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        }
+      }
+    },
+    "image_digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "disk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "guest_min_bytes",
+        "auxiliary_bytes",
+        "staging_bytes",
+        "owner_headroom_bytes",
+        "available_bytes"
+      ],
+      "properties": {
+        "guest_min_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "auxiliary_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "staging_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "owner_headroom_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "available_bytes": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "image": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "build",
+            "hardware_model_digest",
+            "minimum_vcpu",
+            "minimum_ram_bytes",
+            "maximum_vcpu",
+            "maximum_ram_bytes"
+          ],
+          "properties": {
+            "build": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+            },
+            "hardware_model_digest": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            "minimum_vcpu": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            },
+            "minimum_ram_bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 18446744073709551615
+            },
+            "maximum_vcpu": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            },
+            "maximum_ram_bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 18446744073709551615
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "outcome": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "dimension",
+            "requested",
+            "minimum",
+            "maximum"
+          ],
+          "properties": {
+            "kind": {
+              "const": "incompatible"
+            },
+            "dimension": {
+              "enum": [
+                "vcpu",
+                "ram_bytes",
+                "disk_bytes"
+              ]
+            },
+            "requested": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 18446744073709551615
+            },
+            "minimum": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 18446744073709551615
+            },
+            "maximum": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "properties": {
+            "kind": {
+              "const": "unavailable"
+            },
+            "reason": {
+              "enum": [
+                "unsupported_host",
+                "storage_observation",
+                "image_probe",
+                "image_digest_mismatch",
+                "unsupported_image_or_host",
+                "allocation_enforcement"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "plan_id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "planned"
+            },
+            "plan_id": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "if": {
+    "properties": {
+      "outcome": {
+        "properties": {
+          "kind": {
+            "const": "planned"
+          }
+        }
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "image": {
+        "type": "object"
+      }
+    }
+  }
+}

@@ -286,7 +286,7 @@ pub(crate) fn confirm(
         })
         .collect();
     let profile = profile(&placement.context)?;
-    if profile.plan_id(&placement.context) != placement.attach_plan_id {
+    if profile.plan_id(&placement.context, None) != placement.attach_plan_id {
         return Err("Cluster attach profile differs from the confirmed Task plan".into());
     }
     let record = Confirmation {
@@ -644,7 +644,7 @@ mod tests {
             "placement": {
                 "schema": "af/cluster-task-placement@1",
                 "context": "lab",
-                "attach_plan_id": profile.plan_id("lab"),
+                "attach_plan_id": profile.plan_id("lab", None),
                 "required_hosts": {"root.nodes.gate": "macbook"},
             },
             "authority": {

@@ -809,6 +809,7 @@ fn cli_main(args: impl Iterator<Item = std::ffi::OsString>) {
 fn task_command(command: cli::TaskCommand) -> Result<i32, String> {
     let command = project::resolve_task_workspace(command)?;
     match command {
+        cli::TaskCommand::Eligibility(args) => task_commands::eligibility(args),
         cli::TaskCommand::Wake { command, inspect } => {
             task_commands::wake::execute(command, &inspect)
         }

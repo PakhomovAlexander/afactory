@@ -24,8 +24,9 @@ def require_linux():
         raise SystemExit("native durability trials require Linux")
 
 
-def private_scratch(path=None):
-    require_linux()
+def private_scratch(path=None, *, mac_fixture=False):
+    if not mac_fixture:
+        require_linux()
     path = path or os.environ.get("AF_DURABILITY_SCRATCH")
     if not path:
         raise SystemExit("set AF_DURABILITY_SCRATCH to an existing private scratch directory")
@@ -35,8 +36,9 @@ def private_scratch(path=None):
     return root
 
 
-def new_trial(prefix="af-durability-", *, work_base=None):
-    root = Path(tempfile.mkdtemp(prefix=prefix, dir=private_scratch(work_base)))
+def new_trial(prefix="af-durability-", *, work_base=None, mac_fixture=False):
+    scratch = private_scratch(work_base, mac_fixture=mac_fixture)
+    root = Path(tempfile.mkdtemp(prefix=prefix, dir=scratch))
     print(f"evidence_dir={root}", flush=True)
     return root
 

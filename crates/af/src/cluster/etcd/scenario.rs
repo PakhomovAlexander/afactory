@@ -63,6 +63,7 @@ impl Client<'_> {
             range(&self.profile.key("identity")),
             range(&self.profile.key("capacity")),
             range(key),
+            self.mac_epoch_range(),
         ])?;
         self.authority(&rows)?;
         Ok(rows)

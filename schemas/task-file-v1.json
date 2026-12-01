@@ -26,6 +26,10 @@
       "pattern": "\\S",
       "maxLength": 65536
     },
+    "placement": {
+      "$ref": "#/$defs/placement",
+      "description": "Require an enrolled macOS compute worker on this physical host."
+    },
     "context": {
       "description": "Files of the Task's source tree the Worker reads before the goal: each a repository path with an optional `#section` anchor, captured by its content digest in that tree into an af/TaskReadFirst@2 record, which names the tree, and listed at the end of the Worker's requirements, after the tree's `.af/rules.md`. A changed file is a changed plan.",
       "type": "array",
@@ -270,6 +274,18 @@
         "verification": {
           "$ref": "urn:af:schema:task-revision-contracts:1#/$defs/reserve"
         }
+      }
+    }
+  },
+  "$defs": {
+    "placement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["context", "host", "os"],
+      "properties": {
+        "context": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},
+        "host": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},
+        "os": {"const": "macos"}
       }
     }
   }

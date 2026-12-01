@@ -1,11 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:cluster-metadata:4",
   "title": "Cluster metadata CLI result",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "context", "command", "outcome"],
   "properties": {
-    "schema": {"const": "af/cluster-metadata@3"},
+    "schema": {"const": "af/cluster-metadata@4"},
     "context": {"type": "string"},
     "command": {
       "enum": ["plan", "attach", "status", "probe", "apply", "snapshot", "reconcile"]
@@ -295,8 +296,12 @@
         "recovery_ref",
         "voters"
       ],
+      "if": {"required": ["mac_epoch_key"], "properties": {"mac_epoch_key": {"type": "string"}}},
+      "then": {"properties": {"tls": {
+        "required": ["token_file"], "properties": {"token_file": {"type": "string"}}
+      }}},
       "properties": {
-        "schema": {"const": "af/cluster-profile@1"},
+        "schema": {"const": "af/cluster-profile@2"},
         "etcd_version": {"const": "3.7.4"},
         "cluster_id": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
         "generation": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
@@ -320,6 +325,12 @@
           }
         },
         "recovery_ref": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+        "mac_epoch_key": {
+          "oneOf": [
+            {"type": "string", "pattern": "^ssh-ed25519 [A-Za-z0-9+/]{68}$"},
+            {"type": "null"}
+          ]
+        },
         "voters": {
           "type": "object",
           "propertyNames": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},

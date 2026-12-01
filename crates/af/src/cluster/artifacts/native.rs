@@ -47,9 +47,9 @@ pub(crate) struct TaskInput {
     pub(super) kind: AdmissionKind,
     pub(super) object: Object,
     acknowledge: String,
-    assignment: String,
-    worker: String,
-    epoch: u64,
+    pub(super) assignment: String,
+    pub(super) worker: String,
+    pub(super) epoch: u64,
 }
 
 impl TaskInput {
@@ -65,6 +65,13 @@ impl TaskInput {
             && self.epoch > 0
             && self.epoch <= af_contracts::json::SAFE_INTEGER_MAX as u64
             && self.object.valid()
+    }
+
+    pub(crate) fn require_placement(
+        &self,
+        placement: &crate::cluster::placement::Captured,
+    ) -> std::result::Result<(), String> {
+        placement.require_claim_binding(&self.context, &self.worker)
     }
 
     pub(crate) fn is_work(&self) -> bool {
@@ -171,22 +178,45 @@ pub(crate) fn load_task_inputs(
     Ok(tasks)
 }
 
-pub(super) fn claim_target(
-    context: &str,
-    args: &AdmissionArgs,
-    kind: AdmissionKind,
-    operation: &Operation,
-) -> Result<(TaskInput, TaskTarget)> {
-    let (declared, owner, plan) = crate::task_commands::cluster_claim(
+pub(super) fn recorded_target(
+    args: &TaskArgs,
+) -> Result<(
+    TaskInput,
+    Target<'_>,
+    Option<crate::cluster::placement::Captured>,
+)> {
+    let (declared, owner, plan, placement) = crate::task_commands::cluster_claim(
         &args.task,
         &args.node,
         &args.repo,
         args.state.as_deref(),
     )
     .map_err(|error| {
-        eprintln!("af cluster artifact claim: {error}");
+        eprintln!("af cluster artifact dispatch: {error}");
         Failure::InvalidPlan
     })?;
+    let node = declared.target(owner, plan, &args.node);
+    Ok((
+        declared,
+        Target {
+            task_id: &args.task,
+            node,
+        },
+        placement,
+    ))
+}
+
+pub(super) fn claim_target<'a>(
+    context: &str,
+    args: &'a AdmissionArgs,
+    kind: AdmissionKind,
+    operation: &Operation,
+) -> Result<(
+    TaskInput,
+    Target<'a>,
+    Option<crate::cluster::placement::Captured>,
+)> {
+    let (declared, target, placement) = recorded_target(&args.task)?;
     if declared.context != context
         || declared.kind != kind
         || declared.object.version != args.version
@@ -196,8 +226,7 @@ pub(super) fn claim_target(
     {
         return Err(Failure::Unauthorized);
     }
-    let target = declared.target(owner, plan, &args.node);
-    Ok((declared, target))
+    Ok((declared, target, placement))
 }
 
 impl TaskInput {
@@ -215,6 +244,8 @@ pub(crate) fn prepare_task_input(
     declared: &TaskInput,
     owner: String,
     invocation: &TaskInvocationV1,
+    task_id: &str,
+    placement: Option<&crate::cluster::placement::Captured>,
 ) -> std::result::Result<tempfile::NamedTempFile, String> {
     let operation = declared.acknowledgement();
     let target = declared.target(owner, invocation.plan_id.clone(), &invocation.node);
@@ -230,7 +261,17 @@ pub(crate) fn prepare_task_input(
                 topology: &topology,
                 client,
             };
-            catalog.admitted_input(declared, &operation, target.clone(), key, None)
+            catalog.admitted_input(
+                declared,
+                &operation,
+                Target {
+                    task_id,
+                    node: target.clone(),
+                },
+                key,
+                None,
+                placement,
+            )
         })
     })();
     result.map(|(_, file)| file).map_err(|error| {

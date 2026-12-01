@@ -119,6 +119,12 @@ struct TaskFile {
     task_id: String,
     kind: String,
     goal: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_option"
+    )]
+    placement: Option<crate::cluster::placement::Requirement>,
     /// Optional machine-readable business specification, captured as input data only.
     #[serde(
         default,
@@ -347,6 +353,12 @@ struct CapturedPackage {
 #[serde(deny_unknown_fields)]
 struct RunAuthority {
     schema: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_option"
+    )]
+    placement: Option<crate::cluster::placement::Captured>,
     provider_admission: af_graph::task::OperatorAttemptCost,
     engine_id: String,
     #[serde(
@@ -453,6 +465,29 @@ pub(crate) fn recorded_input_bindings(
 }
 
 impl RunAuthority {
+    const PLACED_SCHEMA: &str = "af.placed-task-run-authority/2";
+
+    fn validate_schema(&self) -> Result<(), String> {
+        let expected = if self.placement.is_some() {
+            Self::PLACED_SCHEMA
+        } else {
+            provider_admission::RUN_AUTHORITY_SCHEMA
+        };
+        if self.schema != expected {
+            return Err(format!("Task run authority requires schema {expected}"));
+        }
+        Ok(())
+    }
+
+    fn authorize_placement_execution(&self) -> Result<(), String> {
+        self.validate_schema()?;
+        if let Some(placement) = &self.placement {
+            placement.revalidate()?;
+            placement.authorize_execution()?;
+        }
+        Ok(())
+    }
+
     fn invocation_policy_id(&self) -> Result<&str, String> {
         match (
             &self.code_policy_id,
@@ -496,6 +531,16 @@ fn producer() -> Producer {
 /// A Task file, or the refusal that names the field path and the shape it takes.
 fn parse_task_file(path: &Path, bytes: &[u8]) -> Result<TaskFile, String> {
     parse(path, bytes).map_err(|parser| task_file_shape::refusal(path, bytes, &parser))
+}
+
+pub(crate) fn eligibility(args: crate::cluster::placement::EligibilityArgs) -> Result<i32, String> {
+    let bytes = af_store::local_fs::read_bounded(&args.file, 16 * 1024 * 1024)
+        .map_err(|error| format!("Reading Task file {}: {error}", args.file.display()))?;
+    let file = parse_task_file(&args.file, &bytes)?;
+    task_file_identity(&args.file, &file)?;
+    file.placement
+        .ok_or("Task file requires placement with context, host and os")?
+        .print_eligibility(&file.task_id)
 }
 
 /// The refusal of a Task file whose fields parse but do not name a Task: which field, what it
@@ -668,6 +713,7 @@ fn capture_authority(
     local: Option<&Path>,
     task_kind: &str,
     delivery_undeclared_af_paths: af_pipeline_config::layout::UndeclaredAfPathsPolicy,
+    placement: Option<crate::cluster::placement::Captured>,
 ) -> Result<(String, RunAuthority, TaskPlanCompiler), String> {
     capture_authority_with_packages(
         cas,
@@ -676,6 +722,7 @@ fn capture_authority(
         task_kind,
         delivery_undeclared_af_paths,
         None,
+        placement,
     )
 }
 
@@ -686,6 +733,7 @@ fn capture_authority_with_packages(
     task_kind: &str,
     delivery_undeclared_af_paths: af_pipeline_config::layout::UndeclaredAfPathsPolicy,
     portable: Option<scenario_portable::Packages>,
+    placement: Option<crate::cluster::placement::Captured>,
 ) -> Result<(String, RunAuthority, TaskPlanCompiler), String> {
     let portable_capture = portable.is_some();
     let bytes = captured_file(cas, manifest, ".af/task-catalog.toml").map_err(|message| {
@@ -894,7 +942,13 @@ fn capture_authority_with_packages(
     };
     let data_only = is_document || is_report || structured.is_some();
     let authority = RunAuthority {
-        schema: provider_admission::RUN_AUTHORITY_SCHEMA.into(),
+        schema: if placement.is_some() {
+            RunAuthority::PLACED_SCHEMA
+        } else {
+            provider_admission::RUN_AUTHORITY_SCHEMA
+        }
+        .into(),
+        placement,
         provider_admission,
         engine_id,
         code_policy_id: code_policy_id.clone(),
@@ -1597,6 +1651,10 @@ fn existing_task(
             .map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    authority.validate_schema()?;
+    if same_file && let Some(placement) = &authority.placement {
+        placement.revalidate()?;
+    }
     if let Some(id) = captured_authority {
         if same_file && current.revision.authority.policy_id == id {
             if current.plan_id.is_none() {
@@ -1848,6 +1906,12 @@ fn start_bytes(
         let settings: RunAuthority =
             serde_json::from_value(cas.get_json(id).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
+        if settings.placement.as_ref().map(|p| &p.requirement) != file.placement.as_ref() {
+            return Err("Task file placement differs from captured authority".into());
+        }
+        if let Some(placement) = &settings.placement {
+            placement.revalidate()?;
+        }
         let compiler = restore_compiler(&cas, id, &settings)?;
         (id.to_owned(), settings, compiler)
     } else {
@@ -1857,6 +1921,7 @@ fn start_bytes(
             options.bindings.as_deref(),
             &file.kind,
             delivery,
+            file.placement.as_ref().map(|p| p.capture()).transpose()?,
         )?
     };
     if expected_kind.is_some()
@@ -2876,10 +2941,14 @@ fn start_captured(
     let Some(selected) = prepared else {
         return Ok(Started::Code(1));
     };
-    if (cluster_bound || placement.is_some())
+    if (cluster_bound || placement.is_some() || authority.placement.is_some())
         && matches!(&selected, selection::PreparedSelection::Generation { .. })
     {
-        return Err("Cluster Tasks require a captured implementation Pipeline".into());
+        return Err(if authority.placement.is_some() {
+            "Cluster inputs and Task placement require a captured implementation Pipeline".into()
+        } else {
+            "Cluster Tasks require a captured implementation Pipeline".into()
+        });
     }
 
     let selected = match selected {
@@ -3040,13 +3109,22 @@ fn start_captured(
         if options.plan_only {
             return Ok(());
         }
+        authority.authorize_placement_execution()?;
         admit_checks(&cas, &authority, &domain, &revision)?;
         store
             .admit_task_plan(&cas, &lease, &trusted)
             .map_err(|e| e.to_string())?;
         // The sweep that ends this run records what it removed on this Task (ADR-0144).
         crate::storage::note_task_run(&state, lease.task_id());
-        execute(&cas, &mut store, &lease, &trusted, &host, &domain)?;
+        execute(
+            &cas,
+            &mut store,
+            &lease,
+            &trusted,
+            &host,
+            &domain,
+            authority.placement.as_ref(),
+        )?;
         Ok(())
     })();
     let released = release(&cas, &mut store, &lease, outcome);
@@ -3419,7 +3497,7 @@ fn recorded_cluster_inputs(
     }
     let mut authority: RunAuthority =
         serde_json::from_value(policy).map_err(|error| error.to_string())?;
-    if authority.schema != provider_admission::RUN_AUTHORITY_SCHEMA {
+    if authority.validate_schema().is_err() {
         return Err("Task has an unsupported captured authority".into());
     }
     Ok(authority.cluster_inputs.remove(&revision.task_id))
@@ -3448,7 +3526,15 @@ pub(crate) fn cluster_claim(
     node: &str,
     repo: &Path,
     state: Option<&Path>,
-) -> Result<(crate::cluster::artifacts::TaskInput, String, String), String> {
+) -> Result<
+    (
+        crate::cluster::artifacts::TaskInput,
+        String,
+        String,
+        Option<crate::cluster::placement::Captured>,
+    ),
+    String,
+> {
     let opened = open_task(id, repo, state)?;
     if matches!(opened.task.phase, TaskPhaseV1::Finished { .. }) {
         return Err("A finished Task has no new cluster dispatch".into());
@@ -3465,18 +3551,19 @@ pub(crate) fn cluster_claim(
             .map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
-    if authority.schema != provider_admission::RUN_AUTHORITY_SCHEMA {
-        return Err("Task has an unsupported captured authority".into());
-    }
+    authority.validate_schema()?;
     let binding = authority
         .cluster_inputs
         .get(id)
         .and_then(|inputs| inputs.get(node))
         .ok_or("Task has no captured cluster input for this node")?;
+    if let Some(placement) = &authority.placement {
+        binding.require_placement(placement)?;
+    }
     let graph = artifact(&opened.cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
     validate_cluster_node(&graph, &plan, node, binding.is_work())?;
     let owner = domain::task_owner(&opened.state.join("events.sqlite"), id)?;
-    Ok((binding.clone(), owner, plan_id))
+    Ok((binding.clone(), owner, plan_id, authority.placement))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3497,6 +3584,9 @@ fn captured_domain(
             return Err("Cluster artifact inputs require the native implementation domain".into());
         }
         for (node, input) in inputs {
+            if let Some(placement) = &authority.placement {
+                input.require_placement(placement)?;
+            }
             validate_cluster_node(&graph, plan, node, input.is_work())?;
         }
     }
@@ -3510,6 +3600,7 @@ fn captured_domain(
                     domain.validate_cluster_input(input.is_work())?;
                 }
                 let inputs = inputs.clone();
+                let placement = authority.placement.clone();
                 let database = state.join("events.sqlite");
                 let task_id = task_id.to_owned();
                 domain = domain.with_cluster_input_loader(move |invocation| {
@@ -3517,8 +3608,13 @@ fn captured_domain(
                         return Ok(None);
                     };
                     let owner = domain::task_owner(&database, &task_id)?;
-                    let file =
-                        crate::cluster::artifacts::prepare_task_input(declared, owner, invocation)?;
+                    let file = crate::cluster::artifacts::prepare_task_input(
+                        declared,
+                        owner,
+                        invocation,
+                        &task_id,
+                        placement.as_ref(),
+                    )?;
                     #[cfg(debug_assertions)]
                     runs::observation_barrier("cluster-input-acknowledged")?;
                     Ok(Some(file))
@@ -3587,10 +3683,12 @@ fn execute(
     authority: &CapturedTaskAuthority<'_>,
     host: &CapturedTaskHost<'_>,
     domain: &dyn TaskDomain,
+    placement: Option<&crate::cluster::placement::Captured>,
 ) -> Result<(), String> {
-    execute_with_stage(cas, store, lease, authority, host, domain, None)
+    execute_with_stage(cas, store, lease, authority, host, domain, placement, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_with_stage(
     cas: &Cas,
     store: &mut EventStore,
@@ -3598,19 +3696,28 @@ fn execute_with_stage(
     authority: &CapturedTaskAuthority<'_>,
     host: &CapturedTaskHost<'_>,
     domain: &dyn TaskDomain,
+    placement: Option<&crate::cluster::placement::Captured>,
     direct: Option<(
         af_runtime::task::DirectTaskStage<'_>,
         af_runtime::task::EffectFence<'_>,
     )>,
 ) -> Result<(), String> {
     let cancellation = std::sync::atomic::AtomicBool::new(false);
-    let runtime = TaskRuntime::new(store, cas, lease.clone(), authority, host)?
+    let verify_guest = || {
+        placement.map_or(
+            Ok(()),
+            crate::cluster::placement::Captured::authorize_execution,
+        )
+    };
+    let mut runtime = TaskRuntime::new(store, cas, lease.clone(), authority, host)?
         .with_cancellation(&cancellation)
         .with_lease_timing(recovery::timing());
-    let runtime = match direct {
-        Some((stage, fence)) => runtime.with_direct_stage(stage).with_effect_fence(fence),
-        None => runtime,
-    };
+    if let Some((stage, fence)) = direct {
+        runtime = runtime.with_direct_stage(stage).with_effect_fence(fence);
+    }
+    if placement.is_some() {
+        runtime = runtime.with_dispatch_authority(&verify_guest);
+    }
     crate::interrupt::note_task(lease.task_id());
     let report = crate::interrupt::forwarding(&cancellation, || runtime.execute());
     // Interrupted work is neither assembled nor finished: the lease is released and the Task
@@ -3952,9 +4059,10 @@ pub(super) fn run(
     let graph: CompiledTask = artifact(&cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
     compiler = restore_experimental_slots(compiler, &graph)?;
     if plan.preparation.is_some() {
-        if authority.cluster_inputs.contains_key(id) {
+        if authority.cluster_inputs.contains_key(id) || authority.placement.is_some() {
             return Err(
-                "Cluster artifact inputs require a captured implementation Pipeline".into(),
+                "Cluster inputs and Task placement require a captured implementation Pipeline"
+                    .into(),
             );
         }
         return planning::resume(
@@ -4059,6 +4167,7 @@ pub(super) fn run(
     let lease = recovery::take_lease_checked(&cas, &mut store, id, &writer, check_cancel)?;
     let outcome = (|| {
         confirm_current_plan(&cas, &store, id, projection.plan_id.as_deref())?;
+        authority.authorize_placement_execution()?;
         let before = store
             .task_projection(&cas, id)
             .map_err(|e| e.to_string())?
@@ -4117,7 +4226,15 @@ pub(super) fn run(
         let _progress = (!quiet).then(|| runs::Progress::start(&state, id, started));
         #[cfg(debug_assertions)]
         runs::observation_barrier("task-before-execution")?;
-        execute(&cas, &mut store, &lease, &trusted, &host, &domain)?;
+        execute(
+            &cas,
+            &mut store,
+            &lease,
+            &trusted,
+            &host,
+            &domain,
+            authority.placement.as_ref(),
+        )?;
         Ok(())
     })();
     #[cfg(debug_assertions)]

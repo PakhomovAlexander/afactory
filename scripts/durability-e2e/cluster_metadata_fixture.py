@@ -158,6 +158,21 @@ def client(state, argv, body):
                 state["revision"] += 1
         return {"header": {**header, "revision": str(state["revision"])}}, False
     assert path == "/v3/kv/txn"
+    if state.get("mac_rbac"):
+        token = next(
+            (Path(arg[1:]).read_text(encoding="utf-8").strip()
+             for i, arg in enumerate(argv) if i and argv[i - 1] == "--header"
+             and arg.startswith("@")), "",
+        )
+        for request in body.get("success", []):
+            for operation, row in request.items():
+                if operation == "request_range":
+                    continue
+                key = field(row, "key")
+                if "/mac-workers/" in key and token != "Authorization: mac-epoch-writer":
+                    return {"message": "permission denied"}, "403"
+                if "/mac-assignments/" in key and token != "Authorization: mac-dispatcher":
+                    return {"message": "permission denied"}, "403"
     return update(state, body, header)
 
 
@@ -203,6 +218,9 @@ def main():
         json.dump(state, stream)
         stream.truncate()
     if sys.argv[1].startswith("--"):
+        if timeout == "403":
+            print(json.dumps(result) + "\n403", end="")
+            return 0
         if timeout:
             print("\n000", end="")
             return 28

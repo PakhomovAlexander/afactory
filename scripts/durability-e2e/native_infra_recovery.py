@@ -4,6 +4,7 @@ from copy import deepcopy
 import json
 import math
 import os
+import platform
 from pathlib import Path
 
 from native_recovery import process
@@ -204,15 +205,34 @@ def negative_controls(original):
     return result
 
 
-def run(source):
-    root = new_trial(prefix="af-infra-recovery-")
+MAC_CASE = "mac-infra-lifecycle-protocol"
+MAC_FILTER = (
+    "binary_id(af::it) & "
+    "test(=fleet::host_offer_mac_lifecycle_replays_effects_and_fences_worker_sessions)"
+)
+
+
+def run(source, mac=False):
+    if mac and (platform.system(), platform.machine()) != ("Darwin", "arm64"):
+        raise SystemExit("Mac protocol fixture requires Apple silicon macOS (not run)")
+    selection = MAC_FILTER if mac else FILTER
+    root = new_trial(prefix="af-infra-recovery-", mac_fixture=mac)
     log = root / "nextest.log"
     argv = ["cargo", "nextest", "--color", "never", "run", "--workspace", "--locked",
-            "--profile", "ci", "-E", FILTER, "--success-output", "final"]
+            "--profile", "ci", "-E", selection, "--success-output", "final"]
     with process(argv, log, cwd=source) as trial:
         code = trial.wait(timeout=900)
     if code:
         raise SystemExit(f"lifecycle cases failed (nextest exit {code}); see {log}")
+    if mac:
+        prefix = "mac-infra-recovery-evidence "
+        records = [json.loads(line.removeprefix(prefix)) for line in
+                   map(str.strip, log.read_text().splitlines()) if line.startswith(prefix)]
+        if len(records) != 1 or records[0].get("case") != MAC_CASE:
+            raise SystemExit(f"expected exactly one lifecycle evidence record in {log}")
+        write_json(root / "infra-recovery-summary.json", records[0])
+        print(json.dumps(records[0]))
+        return
     prefix = "infra-recovery-evidence "
     records = [json.loads(line.removeprefix(prefix)) for line in
                map(str.strip, log.read_text().splitlines()) if line.startswith(prefix)]
@@ -233,4 +253,6 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    run(parser.parse_args().source.resolve())
+    parser.add_argument("--mac-fixture", action="store_true")
+    args = parser.parse_args()
+    run(args.source.resolve(), mac=args.mac_fixture)

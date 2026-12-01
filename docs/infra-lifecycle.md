@@ -197,3 +197,166 @@ lifecycle authorities, footprint mismatches, lost release replies and retained d
 [Durability E2E launcher](../scripts/durability-e2e/README.md#lost-infrastructure-create-acknowledgement)
 compares the broker create and release effects with the CLI receipts for one VM and a batch.
 It also runs the v1 journal upgrade case. The fixtures use a disposable local broker.
+
+## Bounded macOS host allocations
+
+An owner can grant preflight or lifecycle access on an Apple silicon Mac. Preflight checks
+the exact requested CPU, RAM and disk ceiling against the pinned restore image and the owner's
+disk headroom. The signed probe loads the compatible hardware model and the image's CPU
+and RAM limits. An incompatible request exits with status 1 and includes the dimension,
+requested value and bounds in its [receipt](../schemas/infra-host-offer-v2.json). The request
+keeps its exact footprint. Missing enforcement returns `allocation_enforcement` with status 1.
+
+### Prepare the pinned host
+
+Keep the restore image, executables, credentials and owner configuration outside Git. The
+restore image must remain immutable while the probe and supervisor hash and use it. The
+owner supplies the raw IPSW SHA-256 digest with the `sha256:` prefix.
+
+Build the probe and supervisor from the reviewed source. Use absolute paths for their outputs.
+
+```sh
+swiftc -O -target arm64-apple-macosx12.0 -parse-as-library \
+  scripts/macos/restore-image-probe.swift -o "$probe"
+swiftc -O -target arm64-apple-macosx12.0 -parse-as-library \
+  scripts/macos/allocation-supervisor.swift -o "$supervisor"
+for helper in "$probe" "$supervisor"; do
+  codesign --force --sign - --entitlements scripts/macos/virtualization.entitlements "$helper"
+done
+```
+
+Provision one dedicated, fully allocated, fixed-size writable disk image at
+`$storage/af-mac-slot.dmg`. Mount its filesystem at a private, canonical path owned by the
+supervisor account, with a private `scratch` directory inside. Dedicate the entire image to one
+guest. The supervisor checks that the mount belongs to that file and that the file's physical
+blocks cover its logical size. Writable guest files and installer scratch reside on the bounded
+mount. The raw guest disk has the exact guest capacity and the entire physical backing
+image is charged, including auxiliary storage, installer space, filesystem overhead and
+retained bytes. The controller conservatively checks the full requested ceiling against
+current outer-volume free space beyond the owner's headroom, including on apply. The native
+supervisor leaves at least one active CPU and 2 GiB of physical memory for the host.
+
+Start the supervisor through the owner's persistent service with `TMPDIR` set to the mounted
+scratch directory and a socket in a private directory. The account that owns the restricted
+controller keys also owns this socket. Use a service that restarts the supervisor after
+an interruption and keeps it alive independently of SSH.
+
+```sh
+TMPDIR="$mount/scratch" "$supervisor" serve "$socket" "$image" "$digest" \
+  "$storage" "$storage/af-mac-slot.dmg" "$mount" macbook "$guest_probe"
+```
+
+The final guest probe argument is optional until the guest runtime is installed. Store the
+controller connector at an owner-controlled absolute path. It runs the signed supervisor
+executable in `request` mode with its absolute socket path.
+
+Configure a pinned fleet context and an SSH key with an owner-installed forced command on the
+Mac. Use the same private controller directory, storage and connector for each key.
+
+```sh
+/path/to/af infra host-offer-v1 --scope lab --name macbook \
+  --probe /path/to/probe --image /path/to/restore.ipsw --image-digest "$digest" \
+  --storage /path/to/guest-storage --disk-headroom 40GiB \
+  --guest-disk-min 60GiB --auxiliary-disk 1GiB --staging-disk 15GiB \
+  --state /path/to/private-controller-state --supervisor /path/to/connector \
+  --principal owner --grant mutation
+```
+
+An inventory key uses `--grant inventory` and can read lifecycle and worker state. Omitting
+the controller flags preserves preflight with unavailable enforcement. The mutation key
+records exact plans and applies them. Planning records consent and leaves the guest untouched.
+
+### Apply, inspect and release
+
+```sh
+af infra host offer --context lab --name macbook \
+  --vcpu 2 --ram 4GiB --disk 80GiB --plan --json
+af infra inspect --context lab "$plan_id" --json
+af infra apply --context lab "$plan_id"
+af infra allocations --context lab --json
+af infra release --context lab "$allocation_id" --plan --json
+af infra apply --context lab "$release_plan_id"
+```
+
+The journal records intent before dispatch. Reapply the original plan ID after a lost
+acknowledgement, interrupted install or supervisor restart. Create retains its allocation
+and guest identity and occupies the only active slot until release is verified. Release
+withdraws worker readiness before requesting guest shutdown. After shutdown the supervisor
+persists the release, reclaims the guest disk and auxiliary file, and archives the exact guest
+record on the bounded volume. The same release plan can be replayed after a later guest takes
+the slot. A new offer rechecks free space and owner headroom before it can reuse the slot.
+The preallocated backing image remains attached and charged. Each release receipt records its
+observed backing charge for that operation. Receipts from successive uses of the same backing
+image describe the same physical reservation.
+
+### Enroll a worker
+
+Place the pinned AF runtime inside the guest. Install `scripts/macos/worker-proof.sh` as its
+supervisor-only SSH forced command with the absolute guest AF executable as the fixed
+argument. The host guest-probe command receives the expected VZ guest digest and a fresh nonce
+as arguments. Configure it to check the guest digest against its owner-pinned identity and
+invoke `af mac-worker-proof-v1 NONCE` over SSH with strict host key checking, a pinned guest
+key, and its separate probe identity. It returns the guest's proof JSON on standard output.
+If the endpoint or proof is absent, worker readiness stays unavailable.
+
+Use `af infra inspect --context lab --json` to find the live guest session and runtime digest.
+Install a separate host SSH key with `--grant worker --worker-allocation ID --worker-session ID
+--worker-runtime DIGEST` on the same forced command. Worker grants cover compute on macOS arm64.
+Install the key locally under the `mac-worker` reference and run enrollment from the host.
+
+```sh
+af cluster enroll --context lab --allocation "$allocation_id" --role compute
+af cluster status --context lab
+```
+
+Worker status exposes the physical selector, the persistent VZ guest and its current runtime
+session. A reboot or supervisor restart changes the session and requires a fresh grant.
+An unreachable live probe withdraws readiness until the exact session can be verified again.
+For contexts with both a metadata profile and a fleet binding, supply the fleet
+`--credential-ref` to select worker readback.
+
+### Plan and run a Task on the enrolled guest
+
+Set the physical host, fleet context and guest OS in the native Task file.
+
+```json
+{"placement": {"context": "lab", "host": "macbook", "os": "macos"}}
+```
+
+`af task eligibility --file ticket.json` checks the declared placement without reserving
+capacity. Exit 0 returns the eligible worker and its physical host, guest and session
+identities. Exit 1 with `worker: null` means no enrolled worker is ready for the placement.
+
+Use the pinned AF runtime and a copy of the repository inside the guest. Connect the fleet
+context with a read grant there. Generate an SSH key inside the enrolled guest and install only
+its public key on the controller. Restrict that key to the same forced command with
+`--grant execution --worker-allocation ID --worker-session ID --worker-runtime DIGEST`, using the
+identities from enrollment. Keep its private key inside the guest under the fleet credential
+reference `mac-execution` (normally `~/.config/af/fleet/credentials/mac-execution`). Keep this key
+separate from the inventory, mutation and enrollment keys.
+
+```sh
+af task plan --file ticket.json
+af task run mac-task --confirm-plan "$plan_id"
+```
+
+The plan captures the controller's SSH endpoint and scope by digest, along with the exact
+worker, allocation, guest and supervisor session.
+Before each node dispatch and retry, AF authenticates to the pinned controller with the guest
+execution key. The controller checks the grant against the captured identities and verifies the
+local boot against the guest's live supervisor proof. AF checks its own executable digest against
+the enrolled runtime. The `af cluster mac-execution-v1` route requires the execution grant. Upgrade
+the controller and supervisor together for supervisor request version 2.
+
+Unreachable, superseded and released sessions prevent work on the plan. Re-enrollment with a
+new session requires a new execution key grant, Task ID and plan. For Cluster artifact input,
+[attach the metadata namespace with the fleet controller pinned](cluster-metadata.md#bootstrap-and-recovery).
+Establish the worker epoch from inside the enrolled guest using the enrolled worker ID without
+its `sha256:` prefix and the separate [epoch writer grant](cluster-metadata.md#mac-metadata-authority).
+Advance the epoch from the new guest session after re-enrollment. The epoch operation, claim
+and Task acknowledgement require live proof from the allocation and session. The dispatcher
+binds the new plan and its fresh assignment ID through
+[`cluster artifacts bind-assignment`](cluster-artifacts.md#admit-work-and-gates) before the claim.
+
+The [Durability E2E runbook](../scripts/durability-e2e/README.md#mac-infrastructure-lifecycle-protocol)
+keeps the disposable protocol checks separate from physical Mac qualification.

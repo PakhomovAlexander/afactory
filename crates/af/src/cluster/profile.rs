@@ -10,7 +10,7 @@ use super::{Failure, Result};
 
 pub(super) const BUILD: &str = "3.7.4";
 pub(super) const MAX_SLOTS: u64 = 128;
-pub(super) const PROFILE: &str = "af/cluster-profile@1";
+pub(super) const PROFILE: &str = "af/cluster-profile@2";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +24,8 @@ pub(super) struct Profile {
     pub budget: u64,
     pub tls: Tls,
     pub recovery_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_epoch_key: Option<String>,
     pub voters: BTreeMap<String, Voter>,
 }
 
@@ -92,15 +94,19 @@ pub(super) fn input<T: DeserializeOwned>(path: &Path, max: usize) -> Result<T> {
     serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidInput)
 }
 
+pub(super) fn profile_path(context: &str) -> Result<PathBuf> {
+    Ok(crate::config::config_home()
+        .map_err(|_| Failure::InvalidInput)?
+        .join("af/clusters")
+        .join(format!("{context}.json")))
+}
+
 impl Profile {
     pub fn load(context: &str) -> Result<Self> {
         if !label(context) {
             return Err(Failure::InvalidInput);
         }
-        let path = crate::config::config_home()
-            .map_err(|_| Failure::InvalidInput)?
-            .join("af/clusters")
-            .join(format!("{context}.json"));
+        let path = profile_path(context)?;
         let profile: Self = input(&path, 16_384)?;
         profile.validate()?;
         Ok(profile)
@@ -118,6 +124,9 @@ impl Profile {
             || !label(&self.recovery_ref)
             || !(1..=MAX_SLOTS).contains(&self.slots)
             || self.budget == 0
+            || self.mac_epoch_key.as_ref().is_some_and(|key| {
+                self.tls.token_file.is_none() || !super::artifacts::transport::public_key(key)
+            })
             || self.voters.len() != 3
             || tls_paths.into_iter().any(|path| !path.is_absolute())
             || self.voters.iter().any(|(name, voter)| {
@@ -149,9 +158,14 @@ impl Profile {
         Ok(())
     }
 
-    pub fn plan_id(&self, context: &str) -> String {
+    pub fn plan_id(&self, context: &str, mac_controller: Option<&str>) -> String {
         let profile = serde_json::to_vec(self).expect("serializable cluster profile");
-        Self::profile_id(b"af/cluster-attach-plan@1", context, &profile)
+        Self::profile_id(
+            b"af/cluster-attach-plan@1",
+            context,
+            &profile,
+            Some(mac_controller.unwrap_or_default()),
+        )
     }
 
     /// Pin shared deployment configuration while allowing each client its own TLS grant.
@@ -162,16 +176,20 @@ impl Profile {
             .expect("profile object")
             .remove("tls");
         let profile = serde_json::to_vec(&profile).expect("serializable cluster profile");
-        Self::profile_id(b"af/cluster-task-namespace@1", context, &profile)
+        Self::profile_id(b"af/cluster-task-namespace@1", context, &profile, None)
     }
 
-    fn profile_id(domain: &[u8], context: &str, profile: &[u8]) -> String {
+    fn profile_id(domain: &[u8], context: &str, profile: &[u8], suffix: Option<&str>) -> String {
         let mut digest = Sha256::new();
         digest.update(domain);
         digest.update(b"\0");
         digest.update(context);
         digest.update(b"\0");
         digest.update(profile);
+        if let Some(suffix) = suffix {
+            digest.update(b"\0");
+            digest.update(suffix);
+        }
         use std::fmt::Write;
         let mut plan = String::from("sha256:");
         for byte in digest.finalize() {

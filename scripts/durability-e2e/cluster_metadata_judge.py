@@ -20,7 +20,7 @@ def require(condition, message):
 
 
 def success(receipt, command):
-    require(receipt["schema"] == "af/cluster-metadata@3", "wrong AF reply schema")
+    require(receipt["schema"] == "af/cluster-metadata@4", "wrong AF reply schema")
     require(receipt["command"] == command, "wrong AF command")
     outcome = receipt["outcome"]
     require(outcome["ok"] is True, f"{command} was refused")
@@ -43,7 +43,7 @@ def value(profile, receipt, command, voter=None):
 
 
 def refused(receipt, command, *codes):
-    require(receipt["schema"] == "af/cluster-metadata@3" and receipt["command"] == command,
+    require(receipt["schema"] == "af/cluster-metadata@4" and receipt["command"] == command,
             "wrong refusal command")
     outcome = receipt["outcome"]
     require(outcome["ok"] is False and outcome["error"] in codes, "unexpected authority or refusal")

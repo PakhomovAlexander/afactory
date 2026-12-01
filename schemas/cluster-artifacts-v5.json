@@ -1,13 +1,14 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:cluster-artifacts:5",
   "title": "Cluster artifact commands and records",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "command", "context", "outcome"],
   "properties": {
-    "schema": {"const": "af/cluster-artifacts@4"},
+    "schema": {"const": "af/cluster-artifacts@5"},
     "context": {"type": "string"},
-    "command": {"enum": ["plan", "attach", "status", "publish", "fetch", "repair", "release", "collect", "admit-work", "admit-gate"]},
+    "command": {"enum": ["plan", "attach", "status", "publish", "fetch", "repair", "release", "collect", "admit-work", "admit-gate", "bind-assignment"]},
     "outcome": {
       "oneOf": [
         {
@@ -33,6 +34,7 @@
                 {"$ref": "#/$defs/status"},
                 {"$ref": "#/$defs/readback"},
                 {"$ref": "#/$defs/admission"},
+                {"$ref": "#/$defs/assignmentReceipt"},
                 {
                   "type": "object",
                   "additionalProperties": false,
@@ -47,6 +49,11 @@
     }
   },
   "allOf": [
+    {
+      "if": {"properties": {"command": {"const": "bind-assignment"}}},
+      "then": {"properties": {"outcome": {"properties": {"value": {"$ref": "#/$defs/assignmentReceipt"}}}}},
+      "else": {"properties": {"outcome": {"properties": {"value": {"not": {"$ref": "#/$defs/assignmentReceipt"}}}}}}
+    },
     {
       "if": {"properties": {"command": {"enum": ["admit-work", "admit-gate"]}}},
       "then": {"properties": {"outcome": {"properties": {"value": {"$ref": "#/$defs/admission"}}}}},
@@ -108,6 +115,14 @@
         "kind": {"enum": ["work", "gate"]},
         "object": {"$ref": "#/$defs/object"},
         "target": {"$ref": "#/$defs/taskTarget"}
+      }
+    },
+    "assignmentReceipt": {
+      "type": "object", "additionalProperties": false,
+      "required": ["bound_assignment", "creation_revision"],
+      "properties": {
+        "bound_assignment": {"$ref": "#/$defs/label"},
+        "creation_revision": {"$ref": "#/$defs/id"}
       }
     },
     "admission": {

@@ -18,9 +18,15 @@ macro_rules! version {
 }
 
 version!(OperationVersion, "af/cluster-operation@1");
-version!(IdentityVersion, "af/cluster-identity@1");
 version!(CapacityVersion, "af/cluster-capacity@1");
 version!(DispatchVersion, "af/cluster-dispatch@3");
+version!(MacRegistrationVersion, "af/cluster-mac-registration@2");
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+enum IdentityVersion {
+    #[serde(rename = "af/cluster-identity@2")]
+    V2,
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -123,6 +129,14 @@ impl Operation {
         }
     }
 
+    pub fn worker(&self) -> &str {
+        match &self.action {
+            Action::AdvanceEpoch { worker, .. }
+            | Action::Claim { worker, .. }
+            | Action::Acknowledge { worker, .. } => worker,
+        }
+    }
+
     pub fn transition(
         &self,
         mut capacity: Capacity,
@@ -189,12 +203,14 @@ pub(super) struct Identity {
     pub initial_slots: u64,
     pub initial_budget: u64,
     pub voters: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac_controller: Option<String>,
 }
 
-impl From<&Profile> for Identity {
-    fn from(profile: &Profile) -> Self {
+impl Identity {
+    pub fn new(profile: &Profile, mac_controller: Option<String>) -> Self {
         Self {
-            schema: IdentityVersion::V1,
+            schema: IdentityVersion::V2,
             cluster_id: profile.cluster_id.clone(),
             generation: profile.generation.clone(),
             initial_slots: profile.slots,
@@ -204,7 +220,70 @@ impl From<&Profile> for Identity {
                 .iter()
                 .map(|(name, voter)| (name.clone(), voter.member_id.clone()))
                 .collect(),
+            mac_controller,
         }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MacRegistration {
+    schema: MacRegistrationVersion,
+    pub epoch: u64,
+    pub worker: crate::fleet::MacWorker,
+    signature: String,
+}
+
+impl MacRegistration {
+    const DOMAIN: &str = "af.cluster-mac-registration.v2";
+
+    pub fn sign(
+        profile: &Profile,
+        epoch: u64,
+        proof: &super::placement::Execution,
+    ) -> Result<Self> {
+        let mut registration = Self {
+            schema: MacRegistrationVersion::V1,
+            epoch,
+            worker: proof.worker().clone(),
+            signature: String::new(),
+        };
+        registration.signature = super::artifacts::transport::sign_message(
+            &proof.signing_key()?,
+            Self::DOMAIN,
+            registration.message(profile, proof.controller())?,
+        )?;
+        registration.verify(profile, proof.controller())?;
+        Ok(registration)
+    }
+
+    fn message(&self, profile: &Profile, controller: &str) -> Result<Vec<u8>> {
+        serde_json::to_vec(&(
+            self.schema,
+            &profile.cluster_id,
+            &profile.generation,
+            &profile.namespace,
+            controller,
+            self.epoch,
+            &self.worker,
+        ))
+        .map_err(|_| Failure::InvalidResponse)
+    }
+
+    pub fn verify(&self, profile: &Profile, controller: &str) -> Result<()> {
+        let key = profile
+            .mac_epoch_key
+            .as_deref()
+            .ok_or(Failure::InvalidResponse)?;
+        if self.epoch == 0 || !self.worker.valid() {
+            return Err(Failure::InvalidResponse);
+        }
+        super::artifacts::transport::verify_signature(
+            key,
+            Self::DOMAIN,
+            &self.signature,
+            self.message(profile, controller)?,
+        )
     }
 }
 

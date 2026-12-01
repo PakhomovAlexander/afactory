@@ -4,6 +4,7 @@ mod broker;
 mod controller;
 
 pub(super) use controller::{InitArgs, ServerArgs, init, serve};
+pub(super) use controller::{lock, save_journal};
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -12,11 +13,12 @@ use af_contracts::fleet::lifecycle::{
     Footprint, Manifest, Operation, REQUEST, Request, STATUS, Status,
 };
 use clap::Args;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 use super::{Binding, Config, transport::Target, validate_label};
 
-const SSH_COMMAND: &str = "af infra controller-v1";
+pub(super) const SSH_COMMAND: &str = "af infra controller-v1";
 const MANIFEST_BYTES: u64 = 128 * 1024;
 
 #[derive(Debug, Args)]
@@ -100,7 +102,7 @@ pub(super) struct ReleaseArgs {
     plan: bool,
 }
 
-fn gib(value: &str) -> Result<u32, String> {
+pub(super) fn gib(value: &str) -> Result<u32, String> {
     value
         .strip_suffix("GiB")
         .and_then(|number| number.parse().ok())
@@ -186,7 +188,23 @@ pub(super) struct View {
     target: Target,
     cluster_workers: Option<u32>,
     #[serde(flatten)]
-    pub(super) status: Status,
+    pub(super) status: ControllerStatus,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum ControllerStatus {
+    Broker(Box<Status>),
+    Mac(Box<super::host_offer::allocation::Status>),
+}
+
+impl ControllerStatus {
+    fn diagnostic(&self) -> bool {
+        match self {
+            Self::Broker(status) => status.diagnostic.is_some(),
+            Self::Mac(status) => status.has_diagnostic(),
+        }
+    }
 }
 
 fn run(config: &Config, args: ClientArgs, command: Operation) -> Result<i32, String> {
@@ -207,7 +225,7 @@ fn run(config: &Config, args: ClientArgs, command: Operation) -> Result<i32, Str
         command,
         Instant::now() + super::CONNECT_WALL,
     )?;
-    let code = i32::from(view.status.diagnostic.is_some());
+    let code = i32::from(view.status.diagnostic());
     // Print the exact plan and target in both modes so text-mode approvals have the same evidence.
     println!(
         "{}",
@@ -238,6 +256,12 @@ pub(super) fn read(
     )
 }
 
+#[derive(Deserialize)]
+struct ResponseIdentity<'a> {
+    schema: &'a str,
+    scope: &'a str,
+}
+
 fn request(
     config: &Config,
     context: &str,
@@ -253,7 +277,7 @@ fn request(
         scope: scope.clone(),
         command,
     };
-    let response: Result<Status, String> = target
+    let response: Box<RawValue> = target
         .request(
             &config.management_key(credential_ref),
             SSH_COMMAND,
@@ -261,17 +285,37 @@ fn request(
             deadline,
         )
         .map_err(|error| format!("Management controller: {}. Inspect or retry the same approved plan if its result is unknown", error.reason()))?;
-    let status = response?;
-    if status.schema != STATUS || status.scope != *scope {
-        return Err("Invalid lifecycle response version or scope".into());
-    }
+    let status = if let Ok(broker) = serde_json::from_str::<Result<Status, String>>(response.get())
+    {
+        let status = broker?;
+        if status.schema != STATUS || status.scope != *scope {
+            return Err("Invalid lifecycle response version or scope".into());
+        }
+        ControllerStatus::Broker(Box::new(status))
+    } else {
+        let identity: ResponseIdentity<'_> = serde_json::from_str(response.get())
+            .map_err(|_| "Invalid lifecycle response identity")?;
+        if identity.scope != scope {
+            return Err("Invalid lifecycle response scope".into());
+        }
+        if identity.schema != super::host_offer::allocation::STATUS {
+            return Err("Invalid lifecycle response version".into());
+        }
+        let status: super::host_offer::allocation::Status = serde_json::from_str(response.get())
+            .map_err(|_| "Invalid lifecycle response fields")?;
+        if !status.matches(&request.command) {
+            return Err("Mac lifecycle response does not match the exact request".into());
+        }
+        ControllerStatus::Mac(Box::new(status))
+    };
     Ok(View {
         context: context.into(),
         target: target.clone(),
-        cluster_workers: matches!(
-            binding.descriptor.cluster,
-            af_contracts::fleet::ClusterState::Absent
-        )
+        cluster_workers: (matches!(status, ControllerStatus::Broker(_))
+            && matches!(
+                binding.descriptor.cluster,
+                af_contracts::fleet::ClusterState::Absent
+            ))
         .then_some(0),
         status,
     })

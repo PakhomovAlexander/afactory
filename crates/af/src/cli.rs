@@ -1309,6 +1309,8 @@ pin=$(af catalog digest .af/task-packages/team/implementer) || exit 1"
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum TaskCommand {
+    /// Check live eligibility for the Mac placement declared in a Task file
+    Eligibility(crate::cluster::placement::EligibilityArgs),
     /// Opt-in durable original-session wakes (Linux); never runs or resumes a Task
     Wake {
         #[command(subcommand)]

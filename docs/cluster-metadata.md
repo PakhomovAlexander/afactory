@@ -4,8 +4,10 @@ AF can attach a named profile to an existing three-voter etcd v3.7.4 deployment.
 capability has its own readiness result. An optional [artifact topology](cluster-artifacts.md) enables filesystem replicas.
 [Direct Task confirmation](cluster-artifacts.md#confirm-direct-task-placement) records a
 native plan in the attached namespace. Leased advertisements expose whether required worker
-placement is currently available. Standalone Tasks use their local Store and can start without
-a cluster profile. `af cluster` and `af cluster inbox` retain their Project discovery behavior.
+placement is currently available. [Mac worker enrollment](infra-lifecycle.md#enroll-a-worker)
+uses a separate supervisor grant and reports its own liveness. Standalone Tasks use their local
+Store and can start without a cluster profile. `af cluster` and `af cluster inbox` retain their
+Project discovery behavior.
 
 ## Bootstrap and recovery
 
@@ -25,7 +27,7 @@ authority per endpoint with an explicit port. Example profile:
 
 ```json
 {
-  "schema": "af/cluster-profile@1",
+  "schema": "af/cluster-profile@2",
   "etcd_version": "3.7.4",
   "cluster_id": "42",
   "generation": "trial-one",
@@ -95,6 +97,45 @@ to read the existing generation. Changed limits or voter IDs cannot be applied t
 namespace. Provider provisioning, Proxmox host and storage lifecycle, etcd membership changes
 and certificate issuance remain operator responsibilities.
 
+### Mac metadata authority
+
+Connect the owner-provided fleet descriptor before planning attachment. The plan and attachment
+identity pin the controller's SSH route and fleet scope by digest. Put the owner's Ed25519 epoch
+signing public key in `mac_epoch_key` in the machine-local profile. The plan binds this key as
+part of the profile. Provision the matching private key under the fleet credential reference
+`mac-epoch` inside the authorized guest. Keep it separate from the session-specific execution
+grant. A namespace needs a pinned controller and signing key for Mac epochs. Use a fresh
+namespace with the new profile and signed registration format.
+
+Mac admission requires etcd role-based authorization. Read access covers the namespace,
+including the two protected prefixes. Configure **disjoint** write permissions. Etcd role
+grants are additive.
+
+| Credential | Write permissions relevant to Mac admission |
+| --- | --- |
+| Ordinary metadata token | Regular namespace keys, excluding both protected prefixes |
+| Mac epoch writer token | `capacity`, `operations/`, and protected `mac-workers/` |
+| Dispatcher token | Protected `mac-assignments/` |
+
+The keys in this table are relative to `/af/distributed/<namespace>/v1/`. Grant the ordinary
+role access to the individual regular keys and prefixes it needs. A write grant across the full
+namespace would also grant writes to the protected prefixes. Store the ordinary token in
+`tls.token_file`. Supply each elevated token only to its command through
+`--authority-token-file` using an absolute path. Keep both elevated tokens separate from the
+ordinary token and keep the dispatcher token out of the guest. The deployment operator owns the
+RBAC configuration.
+
+After live guest proof, the epoch writer signs the registration with the pinned signing key.
+The signature covers the cluster, generation, namespace, controller, epoch and full worker
+identity, including the allocation and supervisor session. The transaction writes the
+registration and capacity epoch together. AF verifies the signatures and checks that the
+protected records exactly account for the reserved labels in capacity whenever it reads that
+authority. A raw capacity-only edit is refused. The protected registration prefix fences
+deletion and rollback by ordinary credentials, including replay of a previously valid
+signature. Ordinary writers can still disrupt availability by corrupting shared metadata.
+The cluster administrator, dispatcher role, and epoch signer and writer are trusted within
+their respective permissions.
+
 A backup procedure must pair an etcd snapshot with the artifact closure, generation fence and
 independently retained external-effect history. A restored deployment has to close old dispatch
 authority and reconcile external exposure before reopening admissions. Restore, cross-generation
@@ -103,7 +144,7 @@ in this slice. [etcd disaster recovery](https://etcd.io/docs/v3.6/op-guide/recov
 
 ## Readback and transitions
 
-Cluster metadata commands print `af/cluster-metadata@3` on stdout and return exit 1 for typed
+Cluster metadata commands print `af/cluster-metadata@4` on stdout and return exit 1 for typed
 refusals. `status` requires a linearizable read of the attached generation and checks the voter
 list. The readback revision comes from the KV transaction. `metadata probe` exposes the
 reporting member's local identity, term and leader view for fault evidence.
@@ -135,6 +176,12 @@ For example, a claim after worker epoch 1 has been established:
 - `advance_epoch` compares `worker` and `expected_epoch`, where zero establishes the first epoch.
   Advancing the epoch fences claims and acknowledgements from older sessions. It retains existing
   pending obligations and capacity exposure.
+- Labels consisting of exactly 64 lowercase hexadecimal characters are reserved for Mac
+  enrollment. Establish or advance a reserved label's epoch from inside the enrolled guest.
+  AF resolves the exact worker at the pinned controller and checks the guest execution grant,
+  pinned runtime and live supervisor session. Pass the separate epoch writer token using
+  `--authority-token-file`. Mac claims and acknowledgements compare the authenticated
+  registration and the epoch before giving out bytes.
 - `claim` compares the generation, worker epoch, capacity, budget, assignment and operation ID.
   One compare-and-write transaction debits one slot and the requested budget, creates the
   assignment and pending dispatch and records the operation.

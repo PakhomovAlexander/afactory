@@ -485,3 +485,64 @@ fn report_help_fits_in_one_hundred_columns() {
         }
     }
 }
+
+#[test]
+fn mac_task_eligibility_help_fits_one_hundred_columns() {
+    let help = out(&af(&["task", "eligibility", "--help"]));
+    assert!(
+        help.contains("--file") && help.contains("declared"),
+        "{help}"
+    );
+    for option in ["--context", "--host", "--os"] {
+        assert!(!help.contains(option), "{help}");
+    }
+    assert!(
+        help.lines().all(|line| line.chars().count() <= 100),
+        "{help}"
+    );
+}
+
+#[test]
+fn macos_host_offer_help_describes_preflight_within_one_hundred_columns() {
+    let help = out(&af(&["infra", "host", "offer", "--help"]));
+    for option in ["--name", "--vcpu", "--ram", "--disk", "--plan"] {
+        assert!(help.contains(option), "{help}");
+    }
+    assert!(help.contains("record an exact plan"), "{help}");
+    assert!(
+        help.lines().all(|line| line.chars().count() <= 100),
+        "{help}"
+    );
+    let route_help = out(&af(&["infra", "host-offer-v1", "--help"]));
+    assert!(
+        route_help.lines().all(|line| line.chars().count() <= 100),
+        "{route_help}"
+    );
+}
+
+#[test]
+fn mac_worker_help_keeps_enrollment_and_status_within_one_hundred_columns() {
+    for command in ["enroll", "status"] {
+        let help = out(&af(&["cluster", command, "--help"]));
+        assert!(help.contains("--credential-ref"), "{help}");
+        assert!(
+            help.lines().all(|line| line.chars().count() <= 100),
+            "{help}"
+        );
+    }
+}
+
+#[test]
+fn mac_dispatch_help_names_the_authority_token_and_fits() {
+    for command in [
+        &["cluster", "metadata", "apply", "--help"][..],
+        &["cluster", "artifacts", "bind-assignment", "--help"][..],
+    ] {
+        let help = out(&af(command));
+        assert!(help.contains("--authority-token-file"), "{help}");
+        assert!(
+            help.lines().all(|line| line.chars().count() <= 100),
+            "{help}"
+        );
+    }
+}
