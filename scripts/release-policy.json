@@ -1,7 +1,43 @@
 {
   "schema": "af.dev-release-policy/3",
-  "compatibility": "Breaking combined Scenario/Ant and publication shapes: Scenario definitions/bundles 11, policy 8, pins/runs/list 12, Store 18 with retained driver 2 and typed bounded preflight waits; Ant definition 12, pin/tick 13, state/list 14, inspection 9; adapter request 8/response 3, workspace config 3/state 6 and GitHub journal 9, native Git candidate request/export 2. Nightly config/publish 2 and native nightly service/job/completion 1 retain separate release scope and external signing permission. Implementation startup scope 2 retains exact native scoped publication, finite progress and bounded repairs. Builtin backlog Actions settle native verified Documents and dispatch to receiver-owned native, GitHub, Markdown or Jira destinations. Markdown configuration and configured publication observations use version 2. Generic signed and performance authority stay separate. Direct cluster Task confirmations use version 3 and execution status uses version 7, execution version 3 and bundles version 4. Cluster Scenario Runs and child bindings use version 1. The RunEvent version 6 journal records the exact Gate Decision. Finish or discard prior-release state; no migration or replay of retired shapes. Review and commit authority and refresh its lock before adoption. Performance executor 5, history 2, equivalence 2 and schedule 3 remain required. Native Task kernel failures are execution_failed/kernel_execution (exit 8); Task state/status/findings 3, inspection 21 and report/checks 4 replace their earlier public formats. Scenario terminal outcome 2 carries that failure without repair or publication authority. CI Health Phase 1 retains typed accepted/refused diagnosis, exact-head evidence and report-only remedies. Its watchdog remains inactive.",
+  "compatibility": "Breaking combined Scenario/Ant and publication shapes: Scenario definitions/bundles 11, policy 8, pins/runs/list 12, Store 18 with retained driver 2 and typed bounded preflight waits; Ant definition 12, pin/tick 13, state/list 14, inspection 9; adapter request 8/response 3, workspace config 3/state 6 and GitHub journal 9, native Git candidate request/export 2. Nightly config/publish 2 and native nightly service/job/completion 1 retain separate release scope and external signing permission. Implementation startup scope 2 retains exact native scoped publication, finite progress and bounded repairs. Builtin backlog Actions settle native verified Documents and dispatch to receiver-owned native, GitHub, Markdown or Jira destinations. Markdown configuration and configured publication observations use version 2. Generic signed and performance authority stay separate. Direct cluster Task confirmations use version 3 and execution status uses version 7, execution version 3 and bundles version 4. Cluster Scenario Runs and child bindings use version 1. The RunEvent version 6 journal records the exact Gate Decision. Finish or discard prior-release state; no migration or replay of retired shapes. Review and commit authority and refresh its lock before adoption. Performance executor 5, history 2, equivalence 2 and schedule 3 remain required. Native Task kernel failures are execution_failed/kernel_execution (exit 8); Task state/status/findings 3, inspection 21 and report/checks 4 replace their earlier public formats. Scenario terminal outcome 2 carries that failure without repair or publication authority. CI Health Phase 1 retains typed accepted/refused diagnosis, exact-head evidence and report-only remedies. Its watchdog remains inactive. Mac host offer receipts use version 2. Mac lifecycle, journal and worker contracts use version 1. Mac supervisor requests use version 2 and bind native Task execution to guest boot proof. Placed Tasks capture separate run authority version 2.",
   "required_features": {
+    "schemas/infra-host-offer-v2.json": [
+      "af/infra-host-offer@2"
+    ],
+    "schemas/infra-mac-journal-v1.json": [
+      "af/infra-mac-journal@1"
+    ],
+    "schemas/infra-mac-lifecycle-v1.json": [
+      "af/infra-mac-lifecycle@1"
+    ],
+    "schemas/mac-enrollment-request-v1.json": [
+      "af/mac-enrollment-request@1"
+    ],
+    "schemas/mac-execution-request-v1.json": [
+      "af/mac-execution-request@1"
+    ],
+    "schemas/mac-native-slot-v1.json": [
+      "af/mac-native-slot@1"
+    ],
+    "schemas/mac-supervisor-request-v2.json": [
+      "af/mac-supervisor-request@2"
+    ],
+    "schemas/mac-supervisor-response-v1.json": [
+      "af/mac-supervisor-response@1"
+    ],
+    "schemas/mac-workers-v1.json": [
+      "af/mac-workers@1"
+    ],
+    "schemas/placed-task-run-authority-v2.json": [
+      "af.placed-task-run-authority/2"
+    ],
+    "schemas/task-eligibility-v1.json": [
+      "af/task-eligibility@1"
+    ],
+    "schemas/infra-host-offer-request-v1.json": [
+      "af/infra-host-offer-request@1"
+    ],
     "schemas/backlog-signed-submission-v1.json": [
       "af/backlog-signed-submission@1"
     ],
@@ -173,17 +209,30 @@
     "schemas/implementation-startup-failure-v1.json": [
       "af/implementation-startup-failure@1"
     ],
-    "schemas/cluster-artifacts-v4.json": [
-      "af/cluster-artifacts@4",
+    "schemas/cluster-artifacts-v5.json": [
+      "af/cluster-artifacts@5",
       "admit-work",
       "admit-gate",
+      "bind-assignment",
       "af/cluster-artifact-topology@1",
       "af/cluster-artifact-version@1",
       "af/cluster-artifact-index@1"
     ],
-    "schemas/cluster-metadata-v3.json": [
-      "af/cluster-metadata@3",
+    "schemas/cluster-metadata-v4.json": [
+      "af/cluster-metadata@4",
       "af/cluster-dispatch@3"
+    ],
+    "schemas/cluster-identity-v2.json": [
+      "af/cluster-identity@2"
+    ],
+    "schemas/cluster-mac-assignment-v1.json": [
+      "af/cluster-mac-assignment@1"
+    ],
+    "schemas/cluster-profile-v2.json": [
+      "af/cluster-profile@2"
+    ],
+    "schemas/cluster-mac-registration-v2.json": [
+      "af/cluster-mac-registration@2"
     ],
     "schemas/cluster-task-inputs-v1.json": [
       "af/cluster-task-inputs@1"

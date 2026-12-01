@@ -62,6 +62,7 @@ impl Client<'_> {
             range(&self.profile.key("capacity")),
             range(&topology_key),
             range(&index_key),
+            self.mac_epoch_range(),
         ])?;
         self.authority(&rows)?;
         if one(&rows[2], &topology_key)?.is_some() {
@@ -93,6 +94,7 @@ impl Client<'_> {
             range(&self.profile.key("capacity")),
             range(&topology_key),
             range(&index_key),
+            self.mac_epoch_range(),
         ])?;
         self.authority(&rows)?;
         let placement = one(&rows[2], &topology_key)?.ok_or(Failure::NotAttached)?;

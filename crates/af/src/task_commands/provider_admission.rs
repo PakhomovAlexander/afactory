@@ -40,11 +40,7 @@ pub(super) fn restore_cost(
     cas: &Cas,
     authority: &RunAuthority,
 ) -> Result<OperatorAttemptCost, String> {
-    if authority.schema != RUN_AUTHORITY_SCHEMA {
-        return Err(format!(
-            "Task run authority requires schema {RUN_AUTHORITY_SCHEMA}"
-        ));
-    }
+    authority.validate_schema()?;
     validate(&authority.provider_admission)?;
     let bytes = cas.get(&authority.catalog_id).map_err(|e| e.to_string())?;
     let catalog: TaskCatalog = super::parse(std::path::Path::new("catalog.toml"), &bytes)?;
@@ -136,6 +132,7 @@ pub(super) fn doctor(args: crate::cli::DoctorArgs) -> Result<i32, String> {
     let lease = recovery::take_lease(&cas, &mut store, id, &format!("cli-{}", writer_pid()))?;
     let outcome: Result<bool, String> = (|| {
         confirm_current_plan(&cas, &store, id, Some(&args.confirm_plan))?;
+        authority.authorize_placement_execution()?;
         store
             .recover_task_attempts(&cas, &lease)
             .map_err(|e| e.to_string())?;

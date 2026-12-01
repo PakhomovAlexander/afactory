@@ -138,6 +138,33 @@ that retained disks remain charged. It runs four falsified histories and one wit
 shutdown evidence. `infra-recovery-summary.json` records both histories and control results.
 `nextest.log` records the test run.
 
+## Mac infrastructure lifecycle protocol
+
+On Apple silicon macOS, set `AF_DURABILITY_SCRATCH` to an existing private scratch directory
+and run the real CLI against a disposable supervisor fixture.
+
+```sh
+python3 -B "$suite/native_infra_recovery.py" "$PWD" --mac-fixture
+```
+
+The report retains exact image and disk refusals, lost create and release acknowledgements,
+single-slot capacity, separate worker enrollment, a host-constrained native Task run, stale and
+released session refusals, retained disk charges, and slot reuse after release. The fixture reports
+native qualification as not run.
+
+### Physical Mac qualification
+
+Native qualification needs the owner-authorized allocation host, signed helper, pinned IPSW,
+bounded backing image, and pinned guest runtime described in the
+[Mac lifecycle instructions](../../docs/infra-lifecycle.md#bounded-macos-host-allocations).
+Retain the exact source and binary pins, refusal receipts, the independent in-guest and
+host resource observations, and the create and release operation receipts. Record host
+unavailability or sleep only with an independent witness. Recheck Task eligibility from a cold
+client using the native Task file, pinned context and physical host selector. Run the planned
+Task from the enrolled guest with the pinned AF executable, and retain its execution evidence
+separately. A missing prerequisite or unwitnessed fault is inconclusive and belongs in a separate
+evidence record.
+
 ## Bounded load on existing AF workers
 
 Use Python 3.11 or later on the controller and workers. Choose at least two distinct allocated,
@@ -443,6 +470,10 @@ python3 -IB "$suite/test_cluster_artifacts.py"
 ```
 
 To include native Work and Gate execution, set `AF_CLUSTER_TEST_BINARY` to the built AF binary.
+The fleet integration test also runs
+`NativeAdmission.check_mac_claim_requires_dispatch_binding_and_authenticated_epoch`.
+It covers two separately planned Task claimants, the protected-prefix permissions simulated by
+the gateway fixture, epoch tampering with an invalid signature, and successful execution by the intended Task.
 The driver edits a writable copy of the pagination fixture, including when AF supplies it
 from a read-only check Snapshot.
 The native artifact fixture uses `AF_CHECK_SCRATCH`, then `TMPDIR`, then the checkout's ignored

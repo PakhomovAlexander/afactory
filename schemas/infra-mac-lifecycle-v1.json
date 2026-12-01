@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:infra-mac-lifecycle:1",
+  "title": "AF macOS allocation lifecycle",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "context",
+    "target",
+    "cluster_workers",
+    "scope",
+    "host",
+    "consent",
+    "allocations",
+    "diagnostic"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/infra-mac-lifecycle@1"
+    },
+    "context": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "target": {
+      "$ref": "urn:af:schema:fleet-context:1#/$defs/target"
+    },
+    "cluster_workers": {
+      "const": null
+    },
+    "scope": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "host": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "consent": {
+      "oneOf": [
+        {
+          "$ref": "urn:af:schema:infra-mac-journal:1#/$defs/plan"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "allocations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "record",
+          "live"
+        ],
+        "properties": {
+          "record": {
+            "$ref": "urn:af:schema:infra-mac-journal:1#/$defs/allocation"
+          },
+          "live": {
+            "oneOf": [
+              {
+                "$ref": "urn:af:schema:mac-supervisor-response:1#/$defs/observation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "diagnostic": {
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  }
+}

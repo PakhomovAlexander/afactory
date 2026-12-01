@@ -34,6 +34,7 @@ impl Client<'_> {
             ]
             .into_iter()
             .chain(extra)
+            .chain(std::iter::once(self.mac_epoch_range()))
             .collect(),
         )?;
         self.authority(&rows)?;
@@ -74,6 +75,7 @@ impl Client<'_> {
             range(&self.profile.key("identity")),
             range(&self.profile.key("capacity")),
             request,
+            self.mac_epoch_range(),
         ])?;
         self.authority(&rows)?;
         rows[2]

@@ -131,7 +131,7 @@ fn open_directory(directory: &Path) -> Result<File, String> {
     File::open(directory).map_err(|error| error.to_string())
 }
 
-fn lock(directory: &Path) -> Result<File, String> {
+pub(in crate::fleet) fn lock(directory: &Path) -> Result<File, String> {
     let file = open_directory(directory)?;
     fs2::FileExt::try_lock_exclusive(&file).map_err(|error| {
         format!("Management journal is busy or cannot be locked. Retry the same plan: {error}")
@@ -150,11 +150,20 @@ fn save(directory: &Path, journal: &Journal, initialize: bool) -> Result<(), Str
             Err(error) => return Err(format!("Checking existing journal: {error}")),
         }
     }
+    save_journal(directory, JOURNAL_FILE, journal)
+}
+
+pub(in crate::fleet) fn save_journal(
+    directory: &Path,
+    name: &str,
+    journal: &impl Serialize,
+) -> Result<(), String> {
+    let destination = directory.join(name);
     let bytes = serde_json::to_vec(journal).map_err(|error| error.to_string())?;
     if bytes.len() as u64 > JOURNAL_BYTES {
         return Err("Management journal exceeded its size limit".into());
     }
-    let staged = directory.join("journal.pending");
+    let staged = directory.join(name).with_extension("pending");
     match fs::remove_file(&staged) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {}

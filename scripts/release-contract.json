@@ -1,5 +1,5 @@
 {
-  "capabilities": "sha256:0744238c9ca2c91faa895f45ac402bebb6e8291ed5fd663a0a4527c2622d8b46",
+  "capabilities": "sha256:8f4b332c6fd7a35607bda3b043d7ba2e651137651a7818fb21fa40de8983e11b",
   "contract": "native-task-review@1",
   "receipt": "af/TaskCheckReceipt@2",
   "schema": "af.dev-release-contract/1",

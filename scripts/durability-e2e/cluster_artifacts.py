@@ -89,7 +89,7 @@ class Trial:
     def call(self, *words):
         result = self.invoke("cluster", *words)
         reply = json.loads(result.stdout)
-        schema = "af/cluster-metadata@3" if words[0] == "metadata" else "af/cluster-artifacts@4"
+        schema = "af/cluster-metadata@4" if words[0] == "metadata" else "af/cluster-artifacts@5"
         if reply["schema"] != schema or result.returncode not in (0, 1):
             raise ValueError(f"invalid native artifact result: {reply}")
         if reply["outcome"]["ok"] != (result.returncode == 0):
@@ -103,12 +103,12 @@ class Trial:
     def metadata(self, verb, *args):
         return self.call("metadata", verb, "--context", self.args.context, *args)
 
-    def request(self, operation, kind, **fields):
+    def request(self, operation, kind, *, worker="trial-worker", **fields):
         path = self.root / f"{operation}.json"
         path.write_text(json.dumps({
             "schema": "af/cluster-operation@1", "id": operation,
             "generation": self.plan["profile"]["generation"],
-            "action": {"kind": kind, "worker": "trial-worker", **fields},
+            "action": {"kind": kind, "worker": worker, **fields},
         }), encoding="utf-8")
         return path
 
@@ -171,16 +171,18 @@ class Trial:
             raise ValueError("artifact identity disagrees with independently read raw bytes")
         return identity
 
-    def plan_task(self, kind, version, claim, *, gate_fails=False):
+    def plan_task(self, kind, version, claim, *, gate_fails=False, placement=None, suffix=""):
         operation = json.loads(claim.read_text(encoding="utf-8"))
         assignment = operation["action"]["assignment"]
-        root = self.root / f"task-{assignment}"
+        root = self.root / f"task-{assignment}{suffix}"
         repo, state, witness = root / "repo", root / "state", root / "witness"
         copy_task_fixture(repo)
-        task_id = f"artifact-{assignment}"
+        task_id = f"artifact-{assignment}{suffix}"
         ticket = repo / "ticket.json"
         task = json.loads(ticket.read_text(encoding="utf-8"))
         task.update(task_id=task_id)
+        if placement is not None:
+            task["placement"] = placement
         task["limits"].update(wall_ms=180_000)
         task["limits"]["verification"].update(wall_ms=40_000)
         ticket.write_text(json.dumps(task), encoding="utf-8")

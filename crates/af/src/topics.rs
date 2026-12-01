@@ -673,6 +673,8 @@ The Task documents, each named by its `schema`:
   af task plan --json, refused         af/task-selection@3, exit 1, with `error`, `exit_code`
                                        and `next_action`; an infeasible plan carries
                                        planning_diagnostic.required_limits and .reserves
+  af task eligibility                  af/task-eligibility@1
+Task authoring and placement capture: af.task-file/1 and af.placed-task-run-authority/2.
 
 af/task-inspection@24, af/task-collected-inspection@4, af/task-checks@4, each
 af/task-list-entry@5, the groups of af/task-attention@2, af/task-report@4, af/task-findings@3,
@@ -694,10 +696,14 @@ Fleet visibility:
 
   af infra [status|allocations] --json  af/fleet-briefing@3 (schemas/fleet-briefing-v3.json)
   the same with --credential-ref REF   af/infra-observation@2 (schemas/infra-observation-v2.json)
+  af infra host offer --json            af/infra-host-offer@2 (schemas/infra-host-offer-v2.json)
   af infra inspect --json               af/infra-lifecycle@3 (schemas/infra-lifecycle-v3.json)
+                                        af/infra-mac-lifecycle@1
+                                        (schemas/infra-mac-lifecycle-v1.json)
+  af cluster enroll|status (Mac)        af/mac-workers@1 (schemas/mac-workers-v1.json)
   af cluster [inbox] --json              the same briefing for authorized Project origins
-  af cluster init|status|metadata        af/cluster-metadata@3 (schemas/cluster-metadata-v3.json)
-  af cluster artifacts                   af/cluster-artifacts@4 (schemas/cluster-artifacts-v4.json)
+  af cluster init|status|metadata        af/cluster-metadata@4 (schemas/cluster-metadata-v4.json)
+  af cluster artifacts                   af/cluster-artifacts@5 (schemas/cluster-artifacts-v5.json)
   captured Task artifact inputs         af/cluster-task-inputs@1
                                          (schemas/cluster-task-inputs-v1.json)
   captured Task cluster placement       af/cluster-task-placement@1
@@ -717,9 +723,13 @@ Fleet visibility:
                                          (schemas/cluster-direct-bundle-v4.json)
   persisted worker availability          af/cluster-worker-presence@1
                                          (schemas/cluster-worker-presence-v1.json)
-  machine-local attach profile          af/cluster-profile@1 (schemas/cluster-profile-v1.json)
+  machine-local attach profile          af/cluster-profile@2 (schemas/cluster-profile-v2.json)
   metadata apply --request FILE         af/cluster-operation@1 (schemas/cluster-operation-v1.json)
-  persisted etcd attachment identity    af/cluster-identity@1 (schemas/cluster-identity-v1.json)
+  persisted etcd attachment identity    af/cluster-identity@2 (schemas/cluster-identity-v2.json)
+  persisted Mac assignment authority    af/cluster-mac-assignment@1
+                                        (schemas/cluster-mac-assignment-v1.json)
+  persisted Mac worker epoch binding    af/cluster-mac-registration@2
+                                        (schemas/cluster-mac-registration-v2.json)
 
 The command catalog, the help pages and the schemas:
 
@@ -812,6 +822,12 @@ const TASK_FILE: &str = "\
 A Task file (JSON, or TOML for any other extension) is what `af task plan --file` and `af task
 start --file` read. Only `task_id`, `kind` and `goal` are required; `schema` defaults to
 af.task-file/1. The full shape is schemas/task-file-v1.json, and docs/tasks.md walks through it.
+
+Check whether a native Task can use an enrolled worker on a required physical Mac:
+  af task eligibility --file task.json
+Declare placement with context, host and os in the Task file. The plan pins the verified
+worker and session. Run and claim inputs from that guest with its pinned AF runtime and
+mac-execution SSH credential. See docs/infra-lifecycle.md for provisioning the guest key.
 
   {\"task_id\": \"pagination\", \"kind\": \"implement\",
    \"goal\": \"Add offset/limit pagination; the design says how.\",

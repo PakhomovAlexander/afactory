@@ -189,12 +189,20 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
             Some("--plan records release consent in the management journal"),
         )]),
     ),
+    (
+        "af infra host offer",
+        writes(&[(
+            Remote,
+            Some("--plan can record an exact Mac allocation consent"),
+        )]),
+    ),
     ("af infra inspect", READS),
     ("af infra controller-init", writes(&[(Machine, None)])),
     ("af cluster", READS),
     ("af cluster inbox", READS),
     ("af cluster init", writes(&[(Remote, Some("--apply"))])),
     ("af cluster status", READS),
+    ("af cluster enroll", writes(&[(Remote, None)])),
     ("af cluster metadata apply", writes(&[(Remote, None)])),
     ("af cluster metadata snapshot", READS),
     ("af cluster metadata reconcile", READS),
@@ -220,6 +228,10 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     (
         "af cluster artifacts admit-gate",
         writes(&[(Remote, None), (Files, None)]),
+    ),
+    (
+        "af cluster artifacts bind-assignment",
+        writes(&[(Remote, None)]),
     ),
     ("af cluster artifacts repair", writes(&[(Remote, None)])),
     ("af cluster artifacts release", writes(&[(Remote, None)])),
@@ -309,6 +321,8 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
             ])
         },
     ),
+    // Placement eligibility reads the captured selector and pinned fleet inventory.
+    ("af task eligibility", READS),
     ("af task plan", writes(&[(Store, None)])),
     ("af task refresh", writes(&[(Store, None)])),
     ("af task decision-payload", writes(&[(Files, None)])),
@@ -918,6 +932,16 @@ mod tests {
             .unwrap();
         assert_eq!(confirm["takes_value"], true);
         assert_eq!(confirm["value_names"], json!(["PLAN_ID"]));
+        let metadata_apply = commands
+            .iter()
+            .find(|command| command["command"] == "af cluster metadata apply")
+            .unwrap();
+        assert!(
+            metadata_apply["about"]
+                .as_str()
+                .unwrap()
+                .contains("Mac epochs require live guest proof")
+        );
         let hidden = commands
             .iter()
             .any(|command| command["command"] == "af self man");

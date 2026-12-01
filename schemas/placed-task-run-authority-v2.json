@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:placed-task-run-authority:2",
+  "title": "AF placed native Task run authority",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "placement", "provider_admission", "engine_id", "catalog_id", "packages", "independence"],
+  "properties": {
+    "schema": {"const": "af.placed-task-run-authority/2"},
+    "placement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requirement", "worker", "controller"],
+      "properties": {
+        "requirement": {"$ref": "urn:af:schema:task-file:1#/$defs/placement"},
+        "worker": {"$ref": "urn:af:schema:mac-workers:1#/$defs/worker"},
+        "controller": {"$ref": "#/$defs/digest"}
+      }
+    },
+    "provider_admission": {"type": "object"},
+    "engine_id": {"$ref": "#/$defs/digest"},
+    "code_policy_id": {"$ref": "#/$defs/digest"},
+    "document_policy_id": {"$ref": "#/$defs/digest"},
+    "report_policy_id": {"$ref": "#/$defs/digest"},
+    "review_policy_id": {"$ref": "#/$defs/digest"},
+    "catalog_id": {"$ref": "#/$defs/digest"},
+    "selection": {"type": "object"},
+    "no_match": {"type": "string"},
+    "developers": {"type": "object"},
+    "planner": {"type": "object"},
+    "packages": {"type": "object"},
+    "independence": {"type": "object"},
+    "providers": {"type": "object"},
+    "local_bindings_id": {"$ref": "#/$defs/digest"},
+    "slot_workers": {"type": "object"},
+    "kind_package": {"type": "string"},
+    "import_locks": {"type": "array", "items": {"$ref": "#/$defs/digest"}},
+    "cluster_inputs": {"type": "object"},
+    "delivery_undeclared_af_paths": {"type": "string"}
+  },
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"}
+  }
+}

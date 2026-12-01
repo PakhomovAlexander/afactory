@@ -221,16 +221,7 @@ impl Endpoint {
     }
 
     pub fn sign(&self, object: &Object, key: &Path) -> Result<String> {
-        if !key.is_absolute() || !key.is_file() {
-            return Err(Failure::Unauthorized);
-        }
-        let mut command = isolated("ssh-keygen");
-        command
-            .args(["-Y", "sign", "-n", SIGNING_DOMAIN, "-f"])
-            .arg(key)
-            .arg("-");
-        let signature = signature_command(&mut command, self.message(object)?)?;
-        let signature = STANDARD.encode(signature);
+        let signature = sign_message(key, SIGNING_DOMAIN, self.message(object)?)?;
         self.verify(object, &signature)?;
         Ok(signature)
     }
@@ -268,7 +259,26 @@ impl Endpoint {
     }
 }
 
-fn verify_signature(public: &str, domain: &str, signature: &str, message: Vec<u8>) -> Result<()> {
+pub(in crate::cluster) fn sign_message(
+    key: &Path,
+    domain: &str,
+    message: Vec<u8>,
+) -> Result<String> {
+    require_credential(key)?;
+    let mut command = isolated("ssh-keygen");
+    command
+        .args(["-Y", "sign", "-n", domain, "-f"])
+        .arg(key)
+        .arg("-");
+    Ok(STANDARD.encode(signature_command(&mut command, message)?))
+}
+
+pub(in crate::cluster) fn verify_signature(
+    public: &str,
+    domain: &str,
+    signature: &str,
+    message: Vec<u8>,
+) -> Result<()> {
     if signature.len() > 512 {
         return Err(Failure::InvalidResponse);
     }
@@ -334,7 +344,7 @@ fn safe_ssh_path(path: &Path) -> bool {
         })
 }
 
-pub(super) fn public_key(key: &str) -> bool {
+pub(in crate::cluster) fn public_key(key: &str) -> bool {
     let Some(value) = key.strip_prefix("ssh-ed25519 ") else {
         return false;
     };

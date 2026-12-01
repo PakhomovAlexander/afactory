@@ -56,8 +56,9 @@ impl Client<'_> {
             range_prefix(&session_prefix, MAX_SLOTS + 1),
             range(&run_key),
             range(&answer_key),
+            self.mac_epoch_range(),
         ])?;
-        let capacity = self.authority(&rows)?;
+        let (_, capacity) = self.authority(&rows)?;
         let Some(row) = one(&rows[2], &key)? else {
             return Ok(None);
         };
@@ -188,8 +189,9 @@ impl Client<'_> {
                 range(&capacity_key),
                 range(&session_key),
                 range(&key),
+                self.mac_epoch_range(),
             ])?;
-            let capacity = self.authority(&rows)?;
+            let (_, capacity) = self.authority(&rows)?;
             if capacity.epochs.get(&presence.worker) != Some(&presence.epoch) {
                 return Err(Failure::StaleEpoch);
             }
@@ -263,6 +265,7 @@ impl Client<'_> {
                 range(&capacity_key),
                 range(&task_key),
                 range(&run_key),
+                self.mac_epoch_range(),
             ])?;
             self.authority(&rows)?;
             let run_row = one(&rows[3], &run_key)?;
@@ -359,8 +362,9 @@ impl Client<'_> {
             range(&self.profile.key("identity")),
             range(&self.profile.key("capacity")),
             range(&session_key),
+            self.mac_epoch_range(),
         ])?;
-        if self.authority(&rows)?.epochs.get(worker) != Some(&epoch) {
+        if self.authority(&rows)?.1.epochs.get(worker) != Some(&epoch) {
             return Err(Failure::StaleEpoch);
         }
         let row = one(&rows[2], &session_key)?.ok_or(Failure::Unauthorized)?;
@@ -440,8 +444,9 @@ impl Client<'_> {
                 range(&capacity_key),
                 range(&task_key),
                 range(&run_key),
+                self.mac_epoch_range(),
             ])?;
-            let mut capacity = self.authority(&rows)?;
+            let (_, mut capacity) = self.authority(&rows)?;
             let task_row = one(&rows[2], &task_key)?.ok_or(Failure::MissingDispatch)?;
             let record = self.confirmation(task_row, task_id)?;
             let run_row = one(&rows[3], &run_key)?.ok_or(Failure::InvalidResponse)?;
@@ -813,8 +818,9 @@ impl Client<'_> {
             range(&presence_key),
             range(&session_key),
             range(&answer_key),
+            self.mac_epoch_range(),
         ])?;
-        let mut capacity = self.authority(&rows)?;
+        let (_, mut capacity) = self.authority(&rows)?;
         if capacity.epochs.get(&presence.worker) != Some(&presence.epoch) {
             return Err(Failure::StaleEpoch);
         }
@@ -893,6 +899,7 @@ impl Client<'_> {
             range(&task_key),
             range(&run_key),
             range(&answer_key),
+            self.mac_epoch_range(),
         ])?;
         self.authority(&rows)?;
         let task_row = one(&rows[2], &task_key)?.ok_or(Failure::MissingDispatch)?;
@@ -942,8 +949,9 @@ impl Client<'_> {
             range_prefix(&answers, limit + 1),
             range_prefix(&self.profile.key("worker-presence/"), MAX_SLOTS + 1),
             range_prefix(&self.profile.key("worker-sessions/"), MAX_SLOTS + 1),
+            self.mac_epoch_range(),
         ])?;
-        let capacity = self.authority(&rows)?;
+        let (_, capacity) = self.authority(&rows)?;
         let workers = self.live_workers(&capacity, &rows[5], &rows[6])?;
         rows.truncate(5);
         if rows[2..].iter().any(|row| row.kvs.len() as u64 > limit) {

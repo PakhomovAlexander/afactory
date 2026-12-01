@@ -259,7 +259,7 @@ pub(crate) fn inspect_files(files: &BTreeMap<String, Vec<u8>>) -> Result<Authori
             .ok_or("Task catalog declares no supported Task kind")?
     };
     let (_, authority, compiler) =
-        capture_authority(&cas, &manifest, None, kind, Default::default())?;
+        capture_authority(&cas, &manifest, None, kind, Default::default(), None)?;
     compiler.validate_dependency_closure()?;
     let policy: Option<CodeTaskPolicy> = authority
         .code_policy_id

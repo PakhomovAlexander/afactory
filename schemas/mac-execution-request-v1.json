@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:mac-execution-request:1",
+  "title": "AF Mac guest execution proof request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "scope", "worker", "boot_digest"],
+  "properties": {
+    "schema": {"const": "af/mac-execution-request@1"},
+    "scope": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},
+    "worker": {"$ref": "urn:af:schema:mac-workers:1#/$defs/worker"},
+    "boot_digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"}
+  }
+}

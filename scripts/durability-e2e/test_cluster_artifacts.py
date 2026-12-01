@@ -3,6 +3,7 @@
 import argparse
 import base64
 import copy
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -43,6 +44,8 @@ def generate_key(path):
 
 def replica_wire(root, args):
     """SSH substitute for client testing. Physical placement and fsync are live lab evidence."""
+    if args[-2] == "mac.invalid":
+        return mac_wire(root, Path(args[args.index("-i") + 1]), args[-1])
     assert args[-3] == "--" and args[-1] == "af-artifact-v1"
     assert "StrictHostKeyChecking=yes" in args and "IdentitiesOnly=yes" in args
     node = args[-2].split(".")[0]
@@ -73,6 +76,33 @@ def replica_wire(root, args):
     return 0
 
 
+def mac_wire(root, identity, command):
+    inventory = json.loads((root / "mac-workers.json").read_text(encoding="utf-8"))
+    if identity.read_bytes() == (root / "mac-reader").read_bytes():
+        replies = {
+            "control-api http://localhost/pools": {
+                "static": [], "dynamic": [], "release": "explicit", "available": [],
+            },
+            "control-api http://localhost/dynamic/allocations": [],
+            "af cluster mac-status-v1": inventory,
+        }
+        if command in replies:
+            print(json.dumps(replies[command]))
+            return 0
+    if (command != "af cluster mac-execution-v1"
+            or identity.read_bytes() != (root / "guest-key").read_bytes()):
+        return 77
+    request = json.load(sys.stdin)
+    worker = inventory["workers"][0]["worker"]
+    if (request["schema"] != "af/mac-execution-request@1"
+            or request["scope"] != inventory["scope"]
+            or request["worker"] != worker
+            or (root / "mac-superseded").exists()):
+        return 77
+    print(json.dumps(inventory))
+    return 0
+
+
 def offline_trial(root, *, budget=10):
     curl = root / "curl"
     shutil.copyfile(Path(__file__).with_name("cluster_metadata_fixture.py"), curl)
@@ -89,7 +119,7 @@ def offline_trial(root, *, budget=10):
     }
     for name in ("ca", "certificate", "private_key", "access"):
         (root / name).touch(mode=0o600)
-    profile = {"schema": "af/cluster-profile@1", "etcd_version": "3.7.4", "cluster_id": "123",
+    profile = {"schema": "af/cluster-profile@2", "etcd_version": "3.7.4", "cluster_id": "123",
                "generation": "g1", "namespace": "work-build", "slots": 10, "budget": budget,
                "tls": {name: str(root / name) for name in ("ca", "certificate", "private_key")},
                "recovery_ref": "fixture", "voters": voters}
@@ -1274,7 +1304,8 @@ class NativeAdmission(unittest.TestCase):
         self.assertEqual(capacity["budget"], 1500 - token_limit)
         self.assertEqual(capacity["slots"], 10)
 
-    def test_work_and_gate_require_verified_bytes_and_fence_the_dispatch(self):
+    @contextmanager
+    def trial(self):
         scratch_base = os.environ.get("AF_CHECK_SCRATCH") or os.environ.get("TMPDIR")
         if not scratch_base:
             # Native Work and Gate enforce the real disk floor. A host's system temp
@@ -1287,8 +1318,221 @@ class NativeAdmission(unittest.TestCase):
                 "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
                 "AF_TEST_WAKE_ACCOUNT_HOME": str(root),
             }):
-                trial = offline_trial(root)
-                self.exercise(trial)
+                yield offline_trial(root)
+
+    def test_work_and_gate_require_verified_bytes_and_fence_the_dispatch(self):
+        with self.trial() as trial:
+            self.exercise(trial)
+
+    # Invoked explicitly by the fleet integration test.
+    def check_mac_claim_requires_dispatch_binding_and_authenticated_epoch(self):
+        with self.trial() as trial:
+            self.exercise_mac_claim(trial)
+
+    def exercise_mac_claim(self, trial):
+        root = trial.root
+        unpinned_plan = trial.plan["plan_id"]
+        label = "1" * 64
+        worker = {
+            "worker_id": f"sha256:{label}", "allocation_id": "sha256:" + "2" * 64,
+            "host": "macbook", "guest": "sha256:" + "3" * 64, "session": "sha256:" + "4" * 64,
+            "runtime": "sha256:" + hashlib.sha256(Path(BINARY).read_bytes()).hexdigest(),
+            "role": "compute", "os": "macos", "arch": "aarch64",
+        }
+        inventory = {"schema": "af/mac-workers@1", "scope": "fleet-fixture", "host": "macbook",
+                     "workers": [{"worker": worker, "ready": True}]}
+        (root / "mac-workers.json").write_text(json.dumps(inventory), encoding="utf-8")
+        descriptor = root / "mac-context.json"
+        descriptor.write_text(json.dumps({
+            "schema": "af/fleet-context@1", "scope": "fleet-fixture", "cluster": "absent",
+            "management": {"host": "mac.invalid", "port": 22, "user": "fleet",
+                           "host_key": generate_key(root / "mac-host")},
+        }), encoding="utf-8")
+        credentials = trial.args.config / "af/fleet/credentials"
+        credentials.mkdir(parents=True)
+        generate_key(root / "mac-reader")
+        generate_key(root / "guest-key")
+        epoch_public = generate_key(root / "epoch-signer")
+        (credentials / "mac-epoch").symlink_to(root / "epoch-signer")
+        profile_path = trial.args.config / "af/clusters/lab.json"
+        profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        metadata_token = root / "metadata-token"
+        epoch_token = root / "epoch-token"
+        dispatch_token = root / "dispatcher-token"
+        for path, token in [(metadata_token, "metadata"), (epoch_token, "mac-epoch-writer"),
+                            (dispatch_token, "mac-dispatcher")]:
+            path.write_text(token, encoding="utf-8")
+        profile["tls"]["token_file"] = str(metadata_token)
+        profile["mac_epoch_key"] = epoch_public
+        profile_path.write_text(json.dumps(profile), encoding="utf-8")
+        gateway = root / "curl.json"
+        gateway_state = json.loads(gateway.read_text(encoding="utf-8"))
+        gateway_state["mac_rbac"] = True
+        gateway.write_text(json.dumps(gateway_state), encoding="utf-8")
+        generate_key(root / "other-worker-key")
+        (credentials / "mac-reader").symlink_to(root / "mac-reader")
+        trial.require(trial.invoke("infra", "connect", "--context", "lab", "--from",
+                                   str(descriptor), "--credential-ref", "mac-reader"))
+        trial.plan = success(trial.call("init", "--infra", "lab", "--plan"))
+        refused(trial.call("init", "--infra", "lab", "--apply", unpinned_plan), "invalid_plan")
+        success(trial.call("init", "--infra", "lab", "--apply", trial.plan["plan_id"]))
+
+        def denied_epoch(request, *grant):
+            before = success(trial.metadata("snapshot", "--operation", request.stem))
+            refused(trial.metadata("apply", "--request", str(request), *grant), "unauthorized")
+            after = success(trial.metadata("snapshot", "--operation", request.stem))
+            self.assertIsNone(before["receipt"])
+            for field in ("capacity", "pending", "receipt"):
+                self.assertEqual(after[field], before[field])
+
+        epoch = trial.request("start-mac", "advance_epoch", worker=label, expected_epoch=0)
+        advance = trial.request("advance-mac", "advance_epoch", worker=label, expected_epoch=1)
+        # A metadata client cannot pre-register the public label before the guest connects.
+        denied_epoch(epoch)
+        execution_key = credentials / "mac-execution"
+        execution_key.symlink_to(root / "guest-key")
+        epoch_grant = ("--authority-token-file", str(epoch_token))
+        denied_epoch(epoch)
+        initial = success(trial.metadata("apply", "--request", str(epoch), *epoch_grant))
+        replay = success(trial.metadata("apply", "--request", str(epoch), *epoch_grant))
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["creation_revision"], initial["creation_revision"])
+        version = "mac-input"
+        trial.publish(version)
+        claim = trial.request("claim-work-mac", "claim", worker=label,
+                              epoch=1, assignment="work-mac", budget=1)
+        ack = trial.request("ack-work-mac", "acknowledge", worker=label,
+                            epoch=1, assignment="work-mac")
+        # Plan a different Task with the same worker, assignment, epoch and exact object.
+        # Even a valid guest key cannot authorize an unplaced Task for the reserved label.
+        trial.plan_task("work", version, claim, suffix="-impostor")
+        impostor_plan = trial.tasks["work-mac"][3]
+        trial.no_admission("work", version, claim, "unauthorized")
+        trial.plan_task("work", version, claim,
+                        placement={"context": "lab", "host": "macbook", "os": "macos"})
+        self.assertNotEqual(impostor_plan, trial.tasks["work-mac"][3])
+        placed_task = trial.tasks["work-mac"]
+        task, node, selectors, _, _ = placed_task
+        binding_args = ("--task", task, "--node", node, *selectors)
+        trial.no_admission("work", version, claim, "unauthorized")
+        refused(trial.artifact("bind-assignment", *binding_args,
+                               "--authority-token-file", str(epoch_token)), "unauthorized")
+        grant = ("--authority-token-file", str(dispatch_token))
+        binding = success(trial.artifact("bind-assignment", *binding_args, *grant))
+        self.assertEqual(binding["bound_assignment"], "work-mac")
+        self.assertEqual(success(trial.artifact("bind-assignment", *binding_args, *grant)), binding)
+
+        # A metadata client and a guest with live proof both have their own recorded plan.
+        ordinary = trial.request("start-ordinary", "advance_epoch", worker="ordinary",
+                                 expected_epoch=0)
+        success(trial.metadata("apply", "--request", str(ordinary)))
+        ordinary_claim = trial.request("claim-ordinary", "claim", worker="ordinary",
+                                       epoch=1, assignment="work-mac", budget=1)
+        trial.plan_task("work", version, ordinary_claim, suffix="-ordinary")
+        trial.no_admission("work", version, ordinary_claim, "unauthorized")
+        trial.plan_task("work", version, claim, suffix="-different-placement",
+                        placement={"context": "lab", "host": "macbook", "os": "macos"})
+        task, node, selectors, _, _ = trial.tasks["work-mac"]
+        refused(trial.artifact("bind-assignment", "--task", task, "--node", node, *selectors,
+                               *grant), "already_assigned")
+        trial.no_admission("work", version, claim, "unauthorized")
+        trial.tasks["work-mac"] = placed_task
+
+        prefix = f"/af/distributed/{profile['namespace']}/v1/"
+        state = json.loads(gateway.read_text(encoding="utf-8"))
+        capacity_key = prefix + "capacity"
+        registration_key = prefix + "mac-workers/" + label
+        capacity = json.loads(base64.b64decode(state["rows"][capacity_key]["value"]))
+        registration = json.loads(base64.b64decode(state["rows"][registration_key]["value"]))
+        forged = {**registration, "epoch": 2}  # Reuse the authentic signature over epoch 1.
+        extra_header = root / "raw-authorization"
+        extra_header.write_text("Authorization: metadata", encoding="utf-8")
+
+        def raw_write(key, value, status):
+            def encode(data):
+                return base64.b64encode(data).decode("ascii")
+            body = {"success": [{"request_put": {
+                "key": encode(key.encode()), "value": encode(json.dumps(value).encode()),
+            }}]}
+            response = subprocess.run(
+                [str(root / "curl"), "--disable", "--proto", "=https", "--noproxy", "*",
+                 "--tlsv1.2", "--no-buffer", "--cacert", str(root / "ca"), "--capath", str(root),
+                 "--cert", str(root / "certificate"), "--key", str(root / "private_key"),
+                 "--header", f"@{extra_header}", "https://a.invalid:2379/v3/kv/txn"],
+                input=json.dumps(body), text=True, check=True, capture_output=True, timeout=5)
+            self.assertEqual(response.stdout.rsplit("\n", 1)[1], status)
+
+        raw_write(registration_key, forged, "403")
+        raw_write(prefix + "mac-assignments/work-mac", {}, "403")
+        raw_write(capacity_key, {**capacity, "epochs": {**capacity["epochs"], label: 2}}, "200")
+        refused(trial.metadata("snapshot"), "invalid_response")
+        refused(trial.claim("work", version, claim, root / "forged.bin"), "invalid_response")
+
+        # Inject the forged record with the fixture's privileged credential. Capacity and
+        # registration now agree numerically, so only signature verification rejects them.
+        extra_header.write_text("Authorization: mac-epoch-writer", encoding="utf-8")
+        raw_write(registration_key, forged, "200")
+        refused(trial.metadata("snapshot"), "invalid_response")
+        refused(trial.claim("work", version, claim, root / "forged.bin"), "invalid_response")
+        self.assertFalse((root / "forged.bin").exists())
+        raw_write(registration_key, registration, "200")
+        raw_write(capacity_key, capacity, "200")
+        before_claim = success(trial.metadata("snapshot", "--operation", claim.stem))
+        self.assertIsNone(before_claim["receipt"])
+        self.assertEqual(before_claim["pending"], [])
+        self.assertFalse(any(key in json.loads(gateway.read_text(encoding="utf-8"))["rows"]
+                             for key in [prefix + "assignments/work-mac", prefix + "pending/work-mac"]))
+
+
+        def denied(expected_receipt):
+            destination = root / "denied.bin"
+            refused(trial.claim("work", version, claim, destination), "unauthorized")
+            self.assertFalse(destination.exists())
+            actual = success(trial.metadata("snapshot", "--operation", claim.stem))["receipt"]
+            self.assertEqual(actual, expected_receipt)
+
+        # The other cluster worker has metadata and read credentials and knows the exact label.
+        execution_key.unlink()
+        execution_key.symlink_to(root / "other-worker-key")
+        denied_epoch(advance, *epoch_grant)
+        denied(None)
+        execution_key.unlink()
+        execution_key.symlink_to(root / "guest-key")
+        binding_file = credentials.parent / "contexts/lab.json"
+        original_binding = binding_file.read_text(encoding="utf-8")
+        replacement = json.loads(original_binding)
+        replacement["descriptor"]["management"]["host_key"] = generate_key(root / "other-host")
+        binding_file.write_text(json.dumps(replacement), encoding="utf-8")
+        denied_epoch(advance, *epoch_grant)
+        denied(None)
+        binding_file.write_text(original_binding, encoding="utf-8")
+        (root / "mac-superseded").touch()
+        denied_epoch(advance, *epoch_grant)
+        denied(None)
+        (root / "mac-superseded").unlink()
+
+        # Live proof for a newly enrolled session cannot spend the old session's epoch.
+        placed_task = trial.tasks["work-mac"]
+        renewed = copy.deepcopy(inventory)
+        renewed["workers"][0]["worker"]["session"] = "sha256:" + "5" * 64
+        inventory_file = root / "mac-workers.json"
+        inventory_file.write_text(json.dumps(renewed), encoding="utf-8")
+        trial.plan_task("work", version, claim, suffix="-renewed",
+                        placement={"context": "lab", "host": "macbook", "os": "macos"})
+        trial.no_admission("work", version, claim, "unauthorized")
+        inventory_file.write_text(json.dumps(inventory), encoding="utf-8")
+        trial.tasks["work-mac"] = placed_task
+
+        trial.admit("work", version, claim)
+        receipt = success(trial.metadata("snapshot", "--operation", claim.stem))["receipt"]
+        (root / "mac-superseded").touch()
+        denied(receipt)
+        (root / "mac-superseded").unlink()
+        trial.execute("work", version, ack)
+        inventory_file.write_text(json.dumps(renewed), encoding="utf-8")
+        success(trial.metadata("apply", "--request", str(advance), *epoch_grant))
+        snapshot = success(trial.metadata("snapshot", "--operation", advance.stem))
+        self.assertEqual(snapshot["capacity"]["value"]["epochs"][label], 2)
 
     def exercise(self, trial):
         root = trial.root

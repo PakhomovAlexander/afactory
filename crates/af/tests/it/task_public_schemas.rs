@@ -133,6 +133,11 @@ fn task_file_and_catalog_schemas_match_real_fixtures_and_cli_refusals() {
         ("/task_id", json!("bad/task")),
         ("/goal", json!(" \n")),
         ("/pipeline", Value::Null),
+        ("/placement", Value::Null),
+        (
+            "/placement",
+            json!({"context":"lab", "host":"macbook", "os":"linux"}),
+        ),
         ("/facts", Value::Null),
         ("/requirements", json!({})),
         ("/limits/max_attempts", json!(4294967296_u64)),
@@ -140,8 +145,8 @@ fn task_file_and_catalog_schemas_match_real_fixtures_and_cli_refusals() {
     ];
     for (index, (pointer, value)) in cases.into_iter().enumerate() {
         let mut bad = original.clone();
-        if pointer == "/requirements" {
-            bad["requirements"] = value;
+        if matches!(pointer, "/requirements" | "/placement") {
+            bad[pointer.trim_start_matches('/')] = value;
         } else {
             *bad.pointer_mut(pointer).unwrap() = value;
         }

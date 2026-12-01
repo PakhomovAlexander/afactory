@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:mac-native-slot:1",
+  "title": "AF macOS native guest slot",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "allocation",
+    "spec",
+    "identifier",
+    "installed",
+    "released"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/mac-native-slot@1"
+    },
+    "allocation": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "spec": {
+      "$ref": "urn:af:schema:infra-mac-journal:1#/$defs/spec"
+    },
+    "identifier": {
+      "type": "string",
+      "contentEncoding": "base64"
+    },
+    "installed": {
+      "type": "boolean"
+    },
+    "released": {
+      "type": "boolean"
+    }
+  }
+}

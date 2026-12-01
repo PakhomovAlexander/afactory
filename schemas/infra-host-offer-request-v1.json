@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:infra-host-offer-request:1",
+  "title": "AF host offer request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "scope",
+    "host",
+    "requested"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/infra-host-offer-request@1"
+    },
+    "scope": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "host": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "requested": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instances",
+        "vcpu",
+        "ramGiB",
+        "diskGiB"
+      ],
+      "properties": {
+        "instances": {
+          "const": 1
+        },
+        "vcpu": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "ramGiB": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "diskGiB": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        }
+      }
+    }
+  }
+}

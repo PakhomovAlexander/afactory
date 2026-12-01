@@ -2727,7 +2727,7 @@ fn schema_show_prints_every_id_af_help_json_lists() {
         "{listed:?}"
     );
     assert!(
-        listed.iter().any(|id| id == "af/cluster-artifacts@4"),
+        listed.iter().any(|id| id == "af/cluster-artifacts@5"),
         "missing the cluster artifacts schema: {listed:?}"
     );
     assert!(listed.len() >= 20, "{listed:?}");

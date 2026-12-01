@@ -254,6 +254,7 @@ pub struct TaskRuntime<'store, 'host> {
     graph: CompiledTask,
     authority: &'host dyn TaskAuthority,
     host: &'host dyn TaskOperatorHost,
+    dispatch_authority: Option<&'host (dyn Fn() -> Result<(), String> + Sync)>,
     cancellation: Option<&'host AtomicBool>,
     direct_stage: Option<DirectTaskStage<'host>>,
     effect_fence: Option<EffectFence<'host>>,
@@ -436,6 +437,7 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
             graph,
             authority,
             host,
+            dispatch_authority: None,
             cancellation: None,
             direct_stage: None,
             effect_fence: None,
@@ -463,8 +465,7 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
         })
     }
 
-    /// The free-disk refusal that stopped this run, if one did. The caller then finishes
-    /// nothing: the Task stays resumable once space is freed (ADR-0144).
+    /// A host prerequisite refused dispatch. The caller leaves the Task resumable.
     pub fn execution_refusal(&self) -> Option<String> {
         self.disk_refusal().or_else(|| {
             self.input_refusal
@@ -491,6 +492,34 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
     pub fn with_direct_stage(mut self, stage: DirectTaskStage<'host>) -> Self {
         self.direct_stage = Some(stage);
         self
+    }
+
+    pub fn with_dispatch_authority(
+        mut self,
+        check: &'host (dyn Fn() -> Result<(), String> + Sync),
+    ) -> Self {
+        self.dispatch_authority = Some(check);
+        self
+    }
+
+    fn refuse_execution(&self, refusal: &str) {
+        self.input_refusal
+            .lock()
+            .expect("Task input refusal")
+            .get_or_insert_with(|| refusal.to_owned());
+        if let Some(flag) = self.cancellation {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn check_dispatch_authority(&self) -> Result<(), String> {
+        if let Some(check) = self.dispatch_authority
+            && let Err(refusal) = check()
+        {
+            self.refuse_execution(&refusal);
+            return Err(refusal);
+        }
+        Ok(())
     }
 
     /// Renew the lease on the cadence of `timing` instead of the production 60 s lease's: for a
@@ -598,6 +627,10 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
                 break;
             }
             retries.waited(transient, wait);
+            if let Err(error) = self.check_dispatch_authority() {
+                result.outputs = Err(error);
+                break;
+            }
             let mut next = call();
             self.record_provider_events(input, attempt, &mut next);
             result = retry::merge(result, next);
@@ -1123,6 +1156,7 @@ impl TaskRuntime<'_, '_> {
             compiled.operator,
             CompiledOperator::RootInputs | CompiledOperator::Select
         ) {
+            self.check_dispatch_authority()?;
             let values = if matches!(compiled.operator, CompiledOperator::RootInputs) {
                 self.graph.inputs.clone()
             } else {
@@ -1212,6 +1246,7 @@ impl TaskRuntime<'_, '_> {
                     if let Err(refusal) = self
                         .host
                         .admit_execution(input)
+                        .and_then(|()| self.dispatch_authority.map_or(Ok(()), |check| check()))
                         .and_then(|()| control::check(self.cancellation))
                     {
                         let released = self.store.lock().expect("Task Store").release_task_attempt(
@@ -1224,13 +1259,7 @@ impl TaskRuntime<'_, '_> {
                             Ok(_) => refusal,
                             Err(error) => format!("{refusal}; reservation release failed: {error}"),
                         };
-                        self.input_refusal
-                            .lock()
-                            .expect("Task input refusal")
-                            .get_or_insert_with(|| refusal.clone());
-                        if let Some(flag) = self.cancellation {
-                            flag.store(true, std::sync::atomic::Ordering::Release);
-                        }
+                        self.refuse_execution(&refusal);
                         return Err(refusal);
                     }
                     let start = self.store.lock().expect("Task Store").start_task_attempt(
@@ -1259,6 +1288,8 @@ impl TaskRuntime<'_, '_> {
                     crate::telemetry::outcome(&attempt_span, Some(("refused", &refusal)));
                     return Err(refusal);
                 }
+            } else {
+                self.check_dispatch_authority()?;
             }
             let started = SystemTime::now();
             let timer = Instant::now();
@@ -1721,6 +1752,7 @@ impl Dispatch for TaskRuntime<'_, '_> {
         node: &Node,
         _inputs: &ArtifactMap,
     ) -> Result<Vec<af_graph::OwnedChildDispatch>, String> {
+        self.check_dispatch_authority()?;
         if self.graph.experimental_slots.contains_key(&node.id) {
             self.expand_experiment(node)
         } else {
@@ -1734,6 +1766,7 @@ impl Dispatch for TaskRuntime<'_, '_> {
         _inputs: &ArtifactMap,
         children: &[(String, af_graph::NodeOutcome)],
     ) -> Result<ArtifactMap, String> {
+        self.check_dispatch_authority()?;
         if self.graph.experimental_slots.contains_key(&node.id) {
             self.complete_experiment(node, children)
         } else {

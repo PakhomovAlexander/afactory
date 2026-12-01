@@ -46,6 +46,51 @@
       ]
     },
     {
+      "name": "infra-host-offer",
+      "reader_writer": [
+        "crates/af/src/fleet/host_offer.rs",
+        "crates/af/src/fleet/host_offer/allocation.rs",
+        "crates/af/src/fleet/host_offer/allocation/supervisor.rs",
+        "crates/af/src/fleet/host_offer/allocation/workers.rs",
+        "crates/af/src/cluster/placement.rs",
+        "scripts/macos/allocation-supervisor.swift"
+      ],
+      "semantic_owner": [
+        "crates/af/src/fleet/host_offer.rs",
+        "scripts/macos/restore-image-probe.swift",
+        "crates/af/src/fleet/host_offer/allocation.rs",
+        "crates/af/src/fleet/host_offer/allocation/supervisor.rs",
+        "crates/af/src/fleet/host_offer/allocation/workers.rs",
+        "crates/af/src/cluster/placement.rs",
+        "crates/af/src/cluster/artifacts.rs",
+        "crates/af/src/task_commands.rs",
+        "crates/af-runtime/src/task.rs",
+        "scripts/macos/allocation-supervisor.swift",
+        "scripts/macos/worker-proof.sh"
+      ],
+      "tests": [
+        "crates/af/src/fleet/host_offer.rs",
+        "crates/af/tests/it/fleet.rs",
+        "crates/af/tests/fixtures/fleet/mac-supervisor.py",
+        "scripts/durability-e2e/test_cluster_artifacts.py",
+        "scripts/durability-e2e/native_infra_recovery.py"
+      ],
+      "schemas": [
+        "schemas/infra-host-offer-request-v1.json",
+        "schemas/infra-host-offer-v2.json",
+        "schemas/infra-mac-journal-v1.json",
+        "schemas/infra-mac-lifecycle-v1.json",
+        "schemas/mac-enrollment-request-v1.json",
+        "schemas/mac-execution-request-v1.json",
+        "schemas/mac-native-slot-v1.json",
+        "schemas/mac-supervisor-request-v2.json",
+        "schemas/mac-supervisor-response-v1.json",
+        "schemas/mac-workers-v1.json",
+        "schemas/placed-task-run-authority-v2.json",
+        "schemas/task-eligibility-v1.json"
+      ]
+    },
+    {
       "name": "infra-lifecycle",
       "reader_writer": [
         "crates/af-contracts/src/fleet/lifecycle.rs",
@@ -1168,7 +1213,8 @@
         "crates/af/src/cluster.rs",
         "crates/af/src/cluster/profile.rs",
         "crates/af/src/cluster/etcd.rs",
-        "crates/af/src/cluster/transitions.rs"
+        "crates/af/src/cluster/transitions.rs",
+        "crates/af/src/cluster/placement.rs"
       ],
       "semantic_owner": [
         "crates/af/src/cluster/profile.rs",
@@ -1177,13 +1223,16 @@
       ],
       "tests": [
         "crates/af/src/cluster.rs",
-        "crates/af/tests/it/cluster_metadata.rs"
+        "crates/af/tests/it/cluster_metadata.rs",
+        "crates/af/tests/it/fleet.rs",
+        "scripts/durability-e2e/test_cluster_artifacts.py"
       ],
       "schemas": [
-        "schemas/cluster-identity-v1.json",
-        "schemas/cluster-metadata-v3.json",
+        "schemas/cluster-identity-v2.json",
+        "schemas/cluster-mac-registration-v2.json",
+        "schemas/cluster-metadata-v4.json",
         "schemas/cluster-operation-v1.json",
-        "schemas/cluster-profile-v1.json"
+        "schemas/cluster-profile-v2.json"
       ]
     },
     {
@@ -1222,10 +1271,13 @@
         "crates/af/src/cluster/artifacts.rs",
         "crates/af/src/cluster/artifacts/replica.rs",
         "crates/af/tests/it/cluster_metadata.rs",
+        "crates/af/tests/it/fleet.rs",
+        "crates/af/tests/it/help_hygiene.rs",
         "scripts/durability-e2e/test_cluster_artifacts.py"
       ],
       "schemas": [
-        "schemas/cluster-artifacts-v4.json",
+        "schemas/cluster-artifacts-v5.json",
+        "schemas/cluster-mac-assignment-v1.json",
         "schemas/cluster-task-inputs-v1.json"
       ]
     }

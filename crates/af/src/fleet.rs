@@ -2,6 +2,7 @@
 
 pub(crate) mod cache;
 mod context;
+mod host_offer;
 mod inventory;
 mod lifecycle;
 pub(crate) mod origin;
@@ -87,6 +88,14 @@ enum InfraCommand {
     Allocations(LifecycleReadArgs),
     /// Discover or approve the controller's exact management scope
     Setup(lifecycle::SetupArgs),
+    /// Preview capacity on an owner-authorized physical host
+    Host(host_offer::HostArgs),
+    #[command(
+        name = "host-offer-v1",
+        hide = true,
+        override_usage = "af infra host-offer-v1 --scope <SCOPE> --name <NAME> --probe <PROBE>\n       --image <IMAGE> --image-digest <IMAGE_DIGEST> --storage <STORAGE>\n       --disk-headroom <DISK_HEADROOM> --guest-disk-min <GUEST_DISK_MIN>\n       --auxiliary-disk <AUXILIARY_DISK> --staging-disk <STAGING_DISK>"
+    )]
+    HostOffer(host_offer::ServerArgs),
     /// Preview a one-VM allocation
     Plan(lifecycle::PlanArgs),
     /// Apply an exact allocation or release plan
@@ -139,12 +148,23 @@ impl ClusterArgs {
     }
 }
 
+#[derive(Debug, Args)]
+struct ClusterStatusArgs {
+    #[command(flatten)]
+    connection: crate::cluster::ConnectionArgs,
+    /// Read workers through the selected Mac fleet context identity
+    #[arg(long, conflicts_with = "voter")]
+    credential_ref: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 enum ClusterCommand {
     /// Plan or apply attachment to an explicitly configured etcd deployment
     Init(crate::cluster::InitArgs),
     /// Read capability-specific readiness for a configured cluster
-    Status(crate::cluster::ConnectionArgs),
+    Status(ClusterStatusArgs),
+    /// Enroll a compute worker using a separate Mac supervisor session grant
+    Enroll(host_offer::allocation::EnrollArgs),
     /// Apply or read bounded AF metadata transitions
     Metadata(crate::cluster::MetadataArgs),
     /// Advertise or execute work for a worker registered in cluster metadata
@@ -167,6 +187,7 @@ pub(crate) fn infra(args: InfraArgs) -> Result<i32, String> {
     let command = match args.command {
         Some(InfraCommand::Controller(args)) => return lifecycle::serve(args),
         Some(InfraCommand::ControllerInit(args)) => return lifecycle::init(args),
+        Some(InfraCommand::HostOffer(args)) => return host_offer::serve(args),
         command => command,
     };
     let config = Config::open()?;
@@ -180,10 +201,15 @@ pub(crate) fn infra(args: InfraArgs) -> Result<i32, String> {
         }
         Some(InfraCommand::Setup(args)) => return lifecycle::setup(&config, args),
         Some(InfraCommand::Plan(args)) => return lifecycle::plan(&config, args),
+        Some(InfraCommand::Host(args)) => return host_offer::run(&config, args),
         Some(InfraCommand::Apply(args)) => return lifecycle::apply(&config, args),
         Some(InfraCommand::Release(args)) => return lifecycle::release(&config, args),
         Some(InfraCommand::Inspect(args)) => return lifecycle::inspect(&config, args),
-        Some(InfraCommand::Controller(_) | InfraCommand::ControllerInit(_)) => unreachable!(),
+        Some(
+            InfraCommand::Controller(_)
+            | InfraCommand::ControllerInit(_)
+            | InfraCommand::HostOffer(_),
+        ) => unreachable!(),
         Some(InfraCommand::Status(args)) => (View::Status, args.read, args.credential_ref),
         Some(InfraCommand::Allocations(args)) => {
             (View::Allocations, args.read, args.credential_ref)
@@ -200,7 +226,21 @@ pub(crate) fn cluster(args: ClusterArgs) -> Result<i32, String> {
             return Ok(crate::cluster::init(args));
         }
         Some(ClusterCommand::Status(args)) => {
-            return Ok(crate::cluster::status(args));
+            if args.credential_ref.is_some() || args.connection.uses_fleet_context()? {
+                let config = Config::open()?;
+                let binding = config
+                    .binding(&args.connection.context)?
+                    .ok_or("Connect the owner-provided Mac fleet context first")?;
+                return host_offer::allocation::status(
+                    &config,
+                    &binding,
+                    args.credential_ref.as_deref(),
+                );
+            }
+            return Ok(crate::cluster::status(args.connection));
+        }
+        Some(ClusterCommand::Enroll(args)) => {
+            return host_offer::allocation::enroll(&Config::open()?, args);
         }
         Some(ClusterCommand::Metadata(args)) => {
             return Ok(crate::cluster::metadata(args));
@@ -228,6 +268,90 @@ pub(crate) fn cluster(args: ClusterArgs) -> Result<i32, String> {
         ),
     };
     brief(Config::open()?, view, read, None)
+}
+
+pub(crate) fn is_connected(alias: &str) -> Result<bool, String> {
+    if !is_label(alias) {
+        return Ok(false);
+    }
+    Ok(Config::open()?.binding(alias)?.is_some())
+}
+
+pub(crate) use host_offer::allocation::Worker as MacWorker;
+
+fn mac_controller_id(binding: &Binding) -> Result<String, String> {
+    let descriptor = &binding.descriptor;
+    let bytes = serde_json::to_vec(&(
+        "af/mac-placement-controller@1",
+        &descriptor.scope,
+        &descriptor.management,
+    ))
+    .map_err(|error| error.to_string())?;
+    Ok(af_telemetry::trace::sha256_digest(&bytes))
+}
+
+pub(crate) fn mac_controller(context: &str) -> Result<Option<String>, String> {
+    Config::open()?
+        .binding(context)?
+        .as_ref()
+        .map(mac_controller_id)
+        .transpose()
+}
+
+pub(crate) fn registered_mac_worker(
+    context: &str,
+    label: &str,
+) -> Result<(MacWorker, String), String> {
+    let config = Config::open()?;
+    let binding = config
+        .binding(context)?
+        .ok_or("Connect the owner-provided Mac fleet context first")?;
+    let worker = host_offer::allocation::registered(&config, &binding, label)?;
+    Ok((worker, mac_controller_id(&binding)?))
+}
+
+pub(crate) fn eligible_mac_worker(
+    context: &str,
+    host: &str,
+    os: &str,
+) -> Result<Option<(MacWorker, String)>, String> {
+    validate_label(context)?;
+    validate_label(host)?;
+    let config = Config::open()?;
+    let binding = config
+        .binding(context)?
+        .ok_or("Connect the owner-provided Mac fleet context first")?;
+    let controller = mac_controller_id(&binding)?;
+    Ok(
+        host_offer::allocation::eligible(&config, &binding, host, os)?
+            .map(|worker| (worker, controller)),
+    )
+}
+
+pub(crate) fn verify_mac_execution(
+    context: &str,
+    controller: &str,
+    worker: &MacWorker,
+) -> Result<(), String> {
+    let config = Config::open()?;
+    let binding = config
+        .binding(context)?
+        .ok_or("Connect the owner-provided Mac fleet context first")?;
+    if mac_controller_id(&binding)? != controller {
+        return Err("Mac execution controller differs from the captured fleet binding".into());
+    }
+    host_offer::allocation::verify_execution(&config, &binding, worker)
+}
+
+pub(crate) fn mac_epoch_signing_key(context: &str, controller: &str) -> Result<PathBuf, String> {
+    let config = Config::open()?;
+    let binding = config
+        .binding(context)?
+        .ok_or("Mac fleet context is not connected")?;
+    if mac_controller_id(&binding)? != controller {
+        return Err("Mac execution controller differs from the captured fleet binding".into());
+    }
+    Ok(config.management_key("mac-epoch"))
 }
 
 fn connect(
@@ -649,6 +773,17 @@ fn print(
     json: bool,
     journal: Option<Result<lifecycle::View, String>>,
 ) -> Result<i32, String> {
+    if let Some(Ok(view)) = &journal
+        && matches!(view.status, lifecycle::ControllerStatus::Mac(_))
+    {
+        let output = if json {
+            serde_json::to_string(view)
+        } else {
+            serde_json::to_string_pretty(view)
+        };
+        println!("{}", output.map_err(|error| error.to_string())?);
+        return Ok(0);
+    }
     if json {
         let output = match &journal {
             Some(result) => serde_json::to_string(&InfrastructureObservation {
@@ -663,7 +798,15 @@ fn print(
     } else {
         render(briefing);
         match journal {
-            Some(Ok(view)) => render_lifecycle(&view.status),
+            Some(Ok(view)) => match &view.status {
+                lifecycle::ControllerStatus::Broker(status) => render_lifecycle(status),
+                lifecycle::ControllerStatus::Mac(status) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(status).map_err(|e| e.to_string())?
+                    );
+                }
+            },
             Some(Err(reason)) => {
                 println!("Lifecycle unavailable · {}", crate::terminal_text(&reason))
             }

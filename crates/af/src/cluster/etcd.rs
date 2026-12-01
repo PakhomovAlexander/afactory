@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -7,9 +8,12 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::artifacts::VerifiedInput;
+use super::artifacts::{MacAssignment, VerifiedInput};
+use super::placement::{Execution, reserved_worker};
 use super::profile::{BUILD, MAX_SLOTS, Profile, Voter};
-use super::transitions::{Action, Capacity, Dispatch, Identity, Operation, Pending};
+use super::transitions::{
+    Action, Capacity, Dispatch, Identity, MacRegistration, Operation, Pending,
+};
 use super::{Failure, Result};
 
 mod ant;
@@ -146,6 +150,7 @@ pub(super) struct Client<'a> {
     profile: &'a Profile,
     name: &'a str,
     voter: &'a Voter,
+    authority_token: Option<&'a Path>,
 }
 
 impl<'a> Client<'a> {
@@ -165,6 +170,7 @@ impl<'a> Client<'a> {
                 profile,
                 name,
                 voter,
+                authority_token: None,
             };
             match client.probe().and_then(|_| action(&client)) {
                 Err(Failure::Unavailable) if selector.is_none() => {}
@@ -202,6 +208,7 @@ impl<'a> Client<'a> {
                 profile: self.profile,
                 name,
                 voter,
+                authority_token: None,
             }
             .probe()?;
         }
@@ -292,7 +299,7 @@ impl<'a> Client<'a> {
             .arg("--key")
             .arg(&tls.private_key);
         // Keep the token out of argv and out of the command's reported output.
-        if let Some(path) = &tls.token_file {
+        if let Some(path) = self.authority_token.or(tls.token_file.as_deref()) {
             let header = auth_header(path, trust.path())?;
             curl.arg("--header").arg(format!("@{}", header.display()));
         }
@@ -407,53 +414,227 @@ impl<'a> Client<'a> {
         }
     }
 
-    fn authority(&self, ranges: &[Range]) -> Result<Capacity> {
-        let identity =
-            one(&ranges[0], &self.profile.key("identity"))?.ok_or(Failure::NotAttached)?;
-        identity.immutable()?;
-        if identity.decode::<Identity>()? != Identity::from(self.profile) {
+    fn identity(&self, range: &Range) -> Result<Identity> {
+        let row = one(range, &self.profile.key("identity"))?.ok_or(Failure::NotAttached)?;
+        row.immutable()?;
+        let identity: Identity = row.decode()?;
+        if identity
+            .mac_controller
+            .as_deref()
+            .is_some_and(|id| !af_contracts::is_digest(id))
+        {
+            return Err(Failure::InvalidResponse);
+        }
+        if identity != Identity::new(self.profile, identity.mac_controller.clone()) {
             return Err(Failure::IdentityMismatch);
         }
+        Ok(identity)
+    }
+
+    fn authority(&self, ranges: &[Range]) -> Result<(Identity, Capacity)> {
+        let identity = self.identity(&ranges[0])?;
         let capacity: Capacity = one(&ranges[1], &self.profile.key("capacity"))?
             .ok_or(Failure::InvalidResponse)?
             .decode()?;
         capacity.validate(self.profile)?;
-        Ok(capacity)
+        self.verify_mac_epochs(
+            &identity,
+            &capacity,
+            ranges.last().ok_or(Failure::InvalidResponse)?,
+        )?;
+        Ok((identity, capacity))
     }
 
-    pub fn attach(&self) -> Result<Value> {
+    fn verify_mac_epochs(
+        &self,
+        identity: &Identity,
+        capacity: &Capacity,
+        rows: &Range,
+    ) -> Result<()> {
+        let prefix = self.profile.key("mac-workers/");
+        for row in &rows.kvs {
+            let key = row.key()?;
+            let worker = key.strip_prefix(&prefix).ok_or(Failure::InvalidResponse)?;
+            let registration: MacRegistration = row.decode()?;
+            if !reserved_worker(worker)
+                || row.lease.as_deref().is_some_and(|lease| lease != "0")
+                || registration.worker.metadata_label() != Some(worker)
+                || capacity.epochs.get(worker) != Some(&registration.epoch)
+            {
+                return Err(Failure::InvalidResponse);
+            }
+            registration.verify(
+                self.profile,
+                identity
+                    .mac_controller
+                    .as_deref()
+                    .ok_or(Failure::InvalidResponse)?,
+            )?;
+        }
+        if rows.kvs.len()
+            != capacity
+                .epochs
+                .keys()
+                .filter(|worker| reserved_worker(worker))
+                .count()
+        {
+            return Err(Failure::InvalidResponse);
+        }
+        Ok(())
+    }
+
+    fn mac_epoch_range(&self) -> Value {
+        range_prefix(&self.profile.key("mac-workers/"), MAX_SLOTS + 1)
+    }
+
+    fn with_authority_token<'b>(&'b self, token: &'b Path) -> Result<Client<'b>> {
+        if !token.is_absolute()
+            || self.profile.mac_epoch_key.is_none()
+            || self.profile.tls.token_file.as_deref() == Some(token)
+        {
+            return Err(Failure::Unauthorized);
+        }
+        Ok(Client {
+            profile: self.profile,
+            name: self.name,
+            voter: self.voter,
+            authority_token: Some(token),
+        })
+    }
+
+    pub fn bind_mac_assignment(
+        &self,
+        binding: &MacAssignment,
+        controller: &str,
+        token: &Path,
+    ) -> Result<Value> {
+        let writer = self.with_authority_token(token)?;
+        let identity_key = self.profile.key("identity");
+        let capacity_key = self.profile.key("capacity");
+        let label = binding
+            .worker
+            .metadata_label()
+            .ok_or(Failure::InvalidInput)?;
+        let registration_key = self.profile.key(&format!("mac-workers/{label}"));
+        let key = self
+            .profile
+            .key(&format!("mac-assignments/{}", binding.assignment));
+        let dispatch = self
+            .profile
+            .key(&format!("assignments/{}", binding.assignment));
+        let pending = self.profile.key(&format!("pending/{}", binding.assignment));
+        binding.validate(self.profile, &binding.assignment)?;
+        for _ in 0..4 {
+            let (_, rows) = self.read(vec![
+                range(&identity_key),
+                range(&capacity_key),
+                range(&key),
+                range(&dispatch),
+                range(&pending),
+                self.mac_epoch_range(),
+            ])?;
+            let (identity, _) = self.authority(&rows)?;
+            if identity.mac_controller.as_deref() != Some(controller) {
+                return Err(Failure::Unauthorized);
+            }
+            if let Some(existing) = one(&rows[2], &key)? {
+                existing.immutable()?;
+                if existing.decode::<MacAssignment>()? != *binding {
+                    return Err(Failure::AlreadyAssigned);
+                }
+                return Ok(json!({"bound_assignment": binding.assignment,
+                    "creation_revision": existing.create_revision}));
+            }
+            let registration =
+                row_in_prefix(&rows[5], &registration_key).ok_or(Failure::Unauthorized)?;
+            let registered: MacRegistration = registration.decode()?;
+            if registered.worker != binding.worker || registered.epoch != binding.epoch {
+                return Err(Failure::Unauthorized);
+            }
+            if one(&rows[3], &dispatch)?.is_some() || one(&rows[4], &pending)?.is_some() {
+                return Err(Failure::AlreadyAssigned);
+            }
+            let checks = vec![
+                compare(&identity_key, one(&rows[0], &identity_key)?),
+                compare(&capacity_key, one(&rows[1], &capacity_key)?),
+                compare(&registration_key, Some(registration)),
+                compare(&key, None),
+                compare(&dispatch, None),
+                compare(&pending, None),
+            ];
+            if let Some(header) = writer.write(checks, vec![put(&key, binding)])? {
+                return Ok(json!({"bound_assignment": binding.assignment,
+                    "creation_revision": header.revision}));
+            }
+        }
+        Err(Failure::Conflict)
+    }
+
+    pub fn attach(&self, mac_controller: Option<&str>) -> Result<Value> {
+        let identity_key = self.profile.key("identity");
         let checks = vec![
-            compare(&self.profile.key("identity"), None),
+            compare(&identity_key, None),
             compare(&self.profile.key("capacity"), None),
         ];
         let writes = vec![
-            put(&self.profile.key("identity"), &Identity::from(self.profile)),
+            put(
+                &identity_key,
+                &Identity::new(self.profile, mac_controller.map(str::to_owned)),
+            ),
             put(&self.profile.key("capacity"), &Capacity::from(self.profile)),
         ];
         let created = self.write(checks, writes)?.is_some();
+        if !created {
+            let (_, rows) = self.read(vec![range(&identity_key)])?;
+            if self.identity(&rows[0])?.mac_controller.as_deref() != mac_controller {
+                return Err(Failure::IdentityMismatch);
+            }
+        }
         Ok(json!({"created": created, "readback": self.snapshot(None)?}))
     }
 
-    pub fn apply(&self, operation: &Operation) -> Result<Value> {
-        self.apply_operation(operation, None)
+    pub fn apply(
+        &self,
+        operation: &Operation,
+        execution: Option<&Execution>,
+        token: Option<&Path>,
+    ) -> Result<Value> {
+        self.apply_operation(operation, None, execution, token)
     }
 
     pub fn apply_with_input(
         &self,
         operation: &Operation,
         input: &VerifiedInput<'_>,
+        execution: Option<&Execution>,
     ) -> Result<Value> {
-        self.apply_operation(operation, Some(input))
+        self.apply_operation(operation, Some(input), execution, None)
     }
 
     fn apply_operation(
         &self,
         operation: &Operation,
         input: Option<&VerifiedInput<'_>>,
+        execution: Option<&Execution>,
+        token: Option<&Path>,
     ) -> Result<Value> {
         if operation.generation != self.profile.generation {
             return Err(Failure::IdentityMismatch);
         }
+        let worker = operation.worker();
+        if reserved_worker(worker) != execution.is_some()
+            || (execution.is_some() && operation.assignment().is_some() && input.is_none())
+        {
+            return Err(Failure::Unauthorized);
+        }
+        let mac = execution.map(|_| self.profile.key(&format!("mac-workers/{worker}")));
+        let advancing_mac =
+            mac.is_some() && matches!(operation.action, Action::AdvanceEpoch { .. });
+        let writer = match (advancing_mac, token) {
+            (true, Some(token)) => Some(self.with_authority_token(token)?),
+            (false, None) => None,
+            _ => return Err(Failure::Unauthorized),
+        };
         let identity_key = self.profile.key("identity");
         let capacity_key = self.profile.key("capacity");
         let receipt_key = self.profile.key(&format!("operations/{}", operation.id));
@@ -463,6 +644,9 @@ impl<'a> Client<'a> {
         let pending_key = operation
             .assignment()
             .map(|id| self.profile.key(&format!("pending/{id}")));
+        let binding_key = operation
+            .assignment()
+            .map(|id| self.profile.key(&format!("mac-assignments/{id}")));
         let unbound_topology_key = operation
             .assignment()
             .filter(|_| input.is_none())
@@ -479,8 +663,13 @@ impl<'a> Client<'a> {
             if let Some(topology) = &unbound_topology_key {
                 requests.push(range(topology));
             }
+            if let Some(key) = &binding_key {
+                requests.push(range(key));
+            }
+            requests.push(self.mac_epoch_range());
             let (header, rows) = self.read(requests)?;
-            let capacity = self.authority(&rows)?;
+            let (identity, capacity) = self.authority(&rows)?;
+            let mac_epochs = rows.last().ok_or(Failure::InvalidResponse)?;
             let receipt = one(&rows[2], &receipt_key)?;
             if let Some(receipt) = receipt {
                 receipt.immutable()?;
@@ -493,6 +682,57 @@ impl<'a> Client<'a> {
                 compare(&capacity_key, one(&rows[1], &capacity_key)?),
                 compare(&receipt_key, receipt),
             ];
+            if let Some((key, assignment)) = binding_key.as_ref().zip(operation.assignment()) {
+                let row = one(&rows[rows.len() - 2], key)?;
+                // The dispatcher and a concurrent first claim compare one another's keys.
+                checks.push(compare(key, row));
+                match (row, execution, input) {
+                    (Some(row), Some(proof), Some(input)) => {
+                        row.immutable()?;
+                        if row.lease.as_deref().is_some_and(|lease| lease != "0") {
+                            return Err(Failure::InvalidResponse);
+                        }
+                        let binding: MacAssignment = row.decode()?;
+                        binding.validate(self.profile, assignment)?;
+                        if binding.task_id != input.task_id()
+                            || &binding.input != input.binding()
+                            || &binding.worker != proof.worker()
+                            || Some(binding.epoch) != capacity.epochs.get(worker).copied()
+                        {
+                            return Err(Failure::Unauthorized);
+                        }
+                    }
+                    (None, None, _) => {}
+                    _ => return Err(Failure::Unauthorized),
+                }
+            }
+            let mut registration = None;
+            if let (Some(key), Some(proof)) = (&mac, execution) {
+                if identity.mac_controller.as_deref() != Some(proof.controller())
+                    || proof.worker().metadata_label() != Some(worker)
+                {
+                    return Err(Failure::Unauthorized);
+                }
+                let row = row_in_prefix(mac_epochs, key);
+                let current = row.map(Kv::decode::<MacRegistration>).transpose()?;
+                if let Action::AdvanceEpoch { expected_epoch, .. } = operation.action
+                    && receipt.is_none()
+                {
+                    operation.check_epoch(&capacity)?;
+                    registration = Some(put(
+                        key,
+                        &MacRegistration::sign(self.profile, expected_epoch + 1, proof)?,
+                    ));
+                }
+                if registration.is_none()
+                    && (current.as_ref().map(|record| &record.worker) != Some(proof.worker())
+                        || matches!(operation.action, Action::AdvanceEpoch { expected_epoch, .. }
+                            if current.as_ref().is_none_or(|record| record.epoch <= expected_epoch)))
+                {
+                    return Err(Failure::Unauthorized);
+                }
+                checks.push(compare(key, row));
+            }
             let mut dispatch = None;
             if let (Some(assignment), Some(pending)) = (&assignment_key, &pending_key) {
                 let assigned = one(&rows[3], assignment)?;
@@ -545,9 +785,9 @@ impl<'a> Client<'a> {
                 checks.extend(input.checks(self)?);
             }
             if let Some(receipt) = receipt {
-                if input.is_some() {
-                    // A historical settlement is not authority to hand out fresh bytes.
-                    // Linearize the replay against the receipt, dispatch and live artifact pin.
+                if input.is_some() || mac.is_some() {
+                    // Linearize protected replays against the current registration or
+                    // the dispatch and live artifact pin, as applicable.
                     if let Some(header) = self.write(checks, vec![range(&receipt_key)])? {
                         return Ok(self.applied(
                             &header,
@@ -573,6 +813,7 @@ impl<'a> Client<'a> {
                 input.map(VerifiedInput::binding),
             )?;
             let mut writes = vec![put(&receipt_key, operation)];
+            writes.extend(registration);
             match change.pending {
                 Pending::Unchanged => writes.push(put(&capacity_key, &change.capacity)),
                 Pending::Create(dispatch) => {
@@ -590,7 +831,7 @@ impl<'a> Client<'a> {
                     "key": base64(pending_key.as_deref().expect("acknowledged pending"))
                 }})),
             }
-            if let Some(header) = self.write(checks, writes)? {
+            if let Some(header) = writer.as_ref().unwrap_or(self).write(checks, writes)? {
                 return Ok(self.applied(&header, operation, &header.revision, false));
             }
         }
@@ -622,8 +863,9 @@ impl<'a> Client<'a> {
         if let Some(key) = &receipt_key {
             requests.push(range(key));
         }
+        requests.push(self.mac_epoch_range());
         let (header, rows) = self.read(requests)?;
-        let capacity = self.authority(&rows)?;
+        let (_, capacity) = self.authority(&rows)?;
         let mut pending = Vec::new();
         let mut last = String::new();
         if rows[2].kvs.len() as u64 > self.profile.slots - capacity.slots {
@@ -735,6 +977,11 @@ fn one<'a>(range: &'a Range, key: &str) -> Result<Option<&'a Kv>> {
         [one] if one.key()? == key => Ok(Some(one)),
         _ => Err(Failure::InvalidResponse),
     }
+}
+
+fn row_in_prefix<'a>(range: &'a Range, key: &str) -> Option<&'a Kv> {
+    let key = base64(key);
+    range.kvs.iter().find(|row| row.key == key)
 }
 
 fn auth_header(path: &std::path::Path, scratch: &std::path::Path) -> Result<std::path::PathBuf> {

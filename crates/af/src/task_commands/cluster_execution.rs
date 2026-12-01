@@ -509,6 +509,7 @@ pub(crate) fn finish_task(
             &trusted,
             &host,
             &model_domain,
+            authority.placement.as_ref(),
             Some(direct),
         )
     })();

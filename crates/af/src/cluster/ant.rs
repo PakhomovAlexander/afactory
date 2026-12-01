@@ -175,7 +175,7 @@ impl Registration {
         hash(&(
             &profile.namespace,
             &profile.recovery_ref,
-            Identity::from(profile),
+            Identity::new(profile, None),
         ))
     }
 
@@ -946,7 +946,7 @@ mod tests {
         };
         Client::with(&profile, None, |client| {
             client.membership()?;
-            client.attach()
+            client.attach(None)
         })
         .unwrap();
         let confirmation = &initial.confirmation;

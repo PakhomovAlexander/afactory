@@ -1180,6 +1180,7 @@ pub(super) fn files(developer_key: Option<String>) -> Result<BTreeMap<String, Ve
         ("review-heavy", "review", None, 6, 6),
     ] {
         let mut task = TaskFile {
+        placement: None,
         issue: None,
             acceptance: None,
             inputs: None,

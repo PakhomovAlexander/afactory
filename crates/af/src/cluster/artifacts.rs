@@ -3,7 +3,7 @@
 
 mod native;
 mod replica;
-mod transport;
+pub(super) mod transport;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -25,7 +25,7 @@ const MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) const MAX_VERSIONS: usize = 128;
 pub(super) const READ_SLOTS: usize = 8;
 const BUFFER: usize = 64 * 1024;
-const FORMAT: &str = "af/cluster-artifacts@4";
+const FORMAT: &str = "af/cluster-artifacts@5";
 
 pub(crate) use native::{
     NodeInputs, TaskInput, TaskInputs, load_task_inputs, prepare_task_input, select_context,
@@ -57,15 +57,56 @@ pub(super) struct ArtifactInput {
     pub target: native::TaskTarget,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+enum MacAssignmentVersion {
+    #[serde(rename = "af/cluster-mac-assignment@1")]
+    V1,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MacAssignment {
+    schema: MacAssignmentVersion,
+    pub assignment: String,
+    pub task_id: String,
+    pub epoch: u64,
+    pub worker: crate::fleet::MacWorker,
+    pub input: ArtifactInput,
+}
+
+impl MacAssignment {
+    pub fn validate(&self, profile: &Profile, assignment: &str) -> Result<()> {
+        if self.assignment != assignment
+            || !label(assignment)
+            || !af_contracts::task::is_name(&self.task_id)
+            || !(1..=af_contracts::json::SAFE_INTEGER_MAX as u64).contains(&self.epoch)
+            || !self.worker.valid()
+            || !self.input.target.valid()
+            || !self
+                .input
+                .object
+                .matches(profile, &self.input.object.version)
+        {
+            return Err(Failure::InvalidResponse);
+        }
+        Ok(())
+    }
+}
+
 /// Only the replica read path can construct this authority, while its read pin is held.
 pub(super) struct VerifiedInput<'a> {
     binding: ArtifactInput,
+    task_id: &'a str,
     record: &'a Record,
     topology: &'a Topology,
     pin: &'a ReadPin,
 }
 
 impl VerifiedInput<'_> {
+    pub fn task_id(&self) -> &str {
+        self.task_id
+    }
+
     pub(super) fn binding(&self) -> &ArtifactInput {
         &self.binding
     }
@@ -285,6 +326,17 @@ enum Command {
     AdmitWork(AdmissionArgs),
     /// Claim a recorded Task Gate with its declared artifact input
     AdmitGate(AdmissionArgs),
+    /// Bind a placed Task node to its Mac assignment using the dispatcher grant
+    #[command(
+        override_usage = "af cluster artifacts --context <CONTEXT> bind-assignment [OPTIONS]\n       --task <TASK> --node <NODE> --authority-token-file <FILE>"
+    )]
+    BindAssignment {
+        #[command(flatten)]
+        task: TaskArgs,
+        /// Absolute path to the dispatcher etcd token file
+        #[arg(long, value_name = "FILE")]
+        authority_token_file: PathBuf,
+    },
     /// Copy an exact committed version from a verified survivor
     Repair {
         /// Committed version label to repair
@@ -311,6 +363,12 @@ struct AdmissionArgs {
     /// Metadata claim request JSON for this assignment
     #[arg(long, value_name = "FILE")]
     request: PathBuf,
+    #[command(flatten)]
+    task: TaskArgs,
+}
+
+#[derive(Debug, Args)]
+struct TaskArgs {
     /// Task ID in the selected Task Store
     #[arg(long)]
     task: String,
@@ -323,6 +381,11 @@ struct AdmissionArgs {
     /// Explicit Task Store outside the repository
     #[arg(long)]
     state: Option<PathBuf>,
+}
+
+struct Target<'a> {
+    task_id: &'a str,
+    node: native::TaskTarget,
 }
 
 pub(crate) use replica::{ServeArgs, serve};
@@ -386,21 +449,22 @@ pub(super) fn emit(context: &str, command: &str, outcome: Result<Value>) -> i32 
 }
 
 pub(crate) fn run(args: ArtifactArgs) -> i32 {
-    let (name, version) = match &args.command {
-        Command::Publish { version, .. } => ("publish", version),
-        Command::Fetch { version, .. } => ("fetch", version),
-        Command::AdmitWork(args) => ("admit-work", &args.version),
-        Command::AdmitGate(args) => ("admit-gate", &args.version),
-        Command::Repair { version } => ("repair", version),
-        Command::Release { version } => ("release", version),
-        Command::Collect { version } => ("collect", version),
+    let (name, version): (&str, Option<&str>) = match &args.command {
+        Command::Publish { version, .. } => ("publish", Some(version)),
+        Command::Fetch { version, .. } => ("fetch", Some(version)),
+        Command::AdmitWork(args) => ("admit-work", Some(&args.version)),
+        Command::AdmitGate(args) => ("admit-gate", Some(&args.version)),
+        Command::Repair { version } => ("repair", Some(version)),
+        Command::Release { version } => ("release", Some(version)),
+        Command::Collect { version } => ("collect", Some(version)),
+        Command::BindAssignment { .. } => ("bind-assignment", None),
     };
     let context = &args.connection.context;
     emit(
         context,
         name,
         (|| {
-            if !label(version) {
+            if version.is_some_and(|version| !label(version)) {
                 return Err(Failure::InvalidInput);
             }
             let profile = Profile::load(context)?;
@@ -414,12 +478,15 @@ pub(crate) fn run(args: ArtifactArgs) -> i32 {
                     client,
                 };
                 match &args.command {
-                    Command::Publish { source, .. } => catalog.publish(
+                    Command::Publish { version, source } => catalog.publish(
                         version,
                         source,
                         grants.write_key.as_deref().ok_or(Failure::Unauthorized)?,
                     ),
-                    Command::Fetch { destination, .. } => {
+                    Command::Fetch {
+                        version,
+                        destination,
+                    } => {
                         let record = catalog.resolve(version)?;
                         let bytes = catalog.fetch(
                             &record,
@@ -441,7 +508,11 @@ pub(crate) fn run(args: ArtifactArgs) -> i32 {
                         },
                         grants.read_key.as_deref().ok_or(Failure::Unauthorized)?,
                     ),
-                    Command::Repair { .. } => {
+                    Command::BindAssignment {
+                        task,
+                        authority_token_file,
+                    } => catalog.bind_assignment(context, task, authority_token_file),
+                    Command::Repair { version } => {
                         let record = catalog.resolve(version)?;
                         let bytes = catalog.fetch(
                             &record,
@@ -455,13 +526,13 @@ pub(crate) fn run(args: ArtifactArgs) -> i32 {
                             |_| Ok((vec![], vec![])),
                         )
                     }
-                    Command::Release { .. } => {
+                    Command::Release { version } => {
                         let key = grants.gc_key.as_deref().ok_or(Failure::Unauthorized)?;
                         catalog.authorize_gc(key)?;
                         let record = client.retire_artifact(&topology, version)?;
                         Ok(catalog.describe(&record))
                     }
-                    Command::Collect { .. } => catalog.collect(
+                    Command::Collect { version } => catalog.collect(
                         version,
                         grants.gc_key.as_deref().ok_or(Failure::Unauthorized)?,
                     ),
@@ -510,7 +581,7 @@ impl Catalog<'_> {
         key: &Path,
     ) -> Result<Value> {
         let operation = self.admission_request(&args.request)?;
-        let (declared, target) = native::claim_target(context, args, kind, &operation)?;
+        let (declared, target, placement) = native::claim_target(context, args, kind, &operation)?;
         match args.destination.symlink_metadata() {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             _ => return Err(Failure::InvalidInput),
@@ -521,11 +592,45 @@ impl Catalog<'_> {
             target,
             key,
             Some(destination_parent(&args.destination)),
+            placement.as_ref(),
         )?;
         bytes
             .persist_noclobber(&args.destination)
             .map_err(|_| Failure::Ambiguous)?;
         Ok(receipt)
+    }
+
+    fn bind_assignment(&self, context: &str, args: &TaskArgs, token: &Path) -> Result<Value> {
+        let (declared, target, placement) = native::recorded_target(args)?;
+        let placement = placement.ok_or(Failure::Unauthorized)?;
+        placement
+            .require_claim_binding(context, &declared.worker)
+            .map_err(|_| Failure::Unauthorized)?;
+        if declared.context != context
+            || !declared
+                .object
+                .matches(self.profile, &declared.object.version)
+        {
+            return Err(Failure::IdentityMismatch);
+        }
+        let record = self.resolve(&declared.object.version)?;
+        if record.object != declared.object {
+            return Err(Failure::IdentityMismatch);
+        }
+        let binding = MacAssignment {
+            schema: MacAssignmentVersion::V1,
+            assignment: declared.assignment,
+            task_id: args.task.clone(),
+            epoch: declared.epoch,
+            worker: placement.worker().clone(),
+            input: ArtifactInput {
+                kind: declared.kind,
+                object: declared.object,
+                target: target.node,
+            },
+        };
+        self.client
+            .bind_mac_assignment(&binding, placement.controller(), token)
     }
 
     fn admission_request(&self, request: &Path) -> Result<Operation> {
@@ -541,9 +646,10 @@ impl Catalog<'_> {
         &self,
         declared: &native::TaskInput,
         operation: &Operation,
-        target: native::TaskTarget,
+        target: Target<'_>,
         key: &Path,
         parent: Option<&Path>,
+        placement: Option<&super::placement::Captured>,
     ) -> Result<(Value, tempfile::NamedTempFile)> {
         let assignment = operation.assignment().ok_or(Failure::InvalidInput)?;
         if !declared
@@ -552,18 +658,26 @@ impl Catalog<'_> {
         {
             return Err(Failure::IdentityMismatch);
         }
+        let worker = operation.worker();
+        if super::placement::reserved_worker(worker) && placement.is_none() {
+            return Err(Failure::Unauthorized);
+        }
         let record = self.resolve(&declared.object.version)?;
         if record.object != declared.object {
             return Err(Failure::IdentityMismatch);
         }
         self.with_verified_bytes(&record, key, parent, |pin, bytes| {
             let verified = VerifiedInput {
-                binding: ArtifactInput { kind: declared.kind, object: record.object.clone(), target },
+                binding: ArtifactInput { kind: declared.kind, object: record.object.clone(), target: target.node },
+                task_id: target.task_id,
                 record: &record,
                 topology: self.topology,
                 pin,
             };
-            let dispatch = self.client.apply_with_input(operation, &verified)?;
+            let execution = placement
+                .map(|placement| placement.prove_dispatch(&declared.context, worker))
+                .transpose()?;
+            let dispatch = self.client.apply_with_input(operation, &verified, execution.as_ref())?;
             Ok((json!({
                 "input": verified.binding, "operation": operation.id, "assignment": assignment,
                 "creation_revision": dispatch["creation_revision"], "replayed": dispatch["replayed"],
@@ -905,13 +1019,19 @@ pub(super) fn require_metadata_credentials(profile: &Profile) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn init(args: &super::InitArgs, profile: &Profile, topology: &Topology) -> i32 {
+pub(super) fn init(
+    args: &super::InitArgs,
+    profile: &Profile,
+    topology: &Topology,
+    mac_controller: Option<&str>,
+) -> i32 {
     emit(
         &args.infra,
         if args.plan { "plan" } else { "attach" },
         (|| {
-            let bytes = serde_json::to_vec(&(profile.plan_id(&args.infra), topology))
-                .map_err(|_| Failure::InvalidInput)?;
+            let bytes =
+                serde_json::to_vec(&(profile.plan_id(&args.infra, mac_controller), topology))
+                    .map_err(|_| Failure::InvalidInput)?;
             let plan = af_store::canonical::blob_content_id(&bytes);
             if args.plan {
                 return Ok(json!({"plan_id": plan, "backend": "native-filesystem+etcd",
@@ -929,7 +1049,7 @@ pub(super) fn init(args: &super::InitArgs, profile: &Profile, topology: &Topolog
                     endpoint.probe(key)?;
                 }
                 // The foundation's marker is checked again inside the topology transaction.
-                client.attach()?;
+                client.attach(mac_controller)?;
                 client.attach_artifacts(topology)?;
                 Ok(json!({"backend": "native-filesystem+etcd", "topology": topology}))
             })
@@ -991,7 +1111,7 @@ mod tests {
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};
 
-    const SCHEMA: &str = include_str!("../../../../schemas/cluster-artifacts-v4.json");
+    const SCHEMA: &str = include_str!("../../../../schemas/cluster-artifacts-v5.json");
 
     fn check_schema(definition: &str, value: &Value) {
         let schema: Value = serde_json::from_str(SCHEMA).unwrap();
@@ -1049,7 +1169,7 @@ mod tests {
     fn dispatch_and_admission_schemas_share_the_exact_input_contract() {
         let artifact: Value = serde_json::from_str(SCHEMA).unwrap();
         let metadata: Value =
-            serde_json::from_str(include_str!("../../../../schemas/cluster-metadata-v3.json"))
+            serde_json::from_str(include_str!("../../../../schemas/cluster-metadata-v4.json"))
                 .unwrap();
         for definition in [
             "artifactInput",
@@ -1090,6 +1210,9 @@ mod tests {
         let validator = jsonschema::validator_for(&artifact).unwrap();
         assert!(validator.is_valid(&response("admit-gate", value.clone())));
         assert!(!validator.is_valid(&response("run-gate", value.clone())));
+        let receipt = json!({"bound_assignment": "job", "creation_revision": "5"});
+        assert!(validator.is_valid(&response("bind-assignment", receipt.clone())));
+        assert!(!validator.is_valid(&response("fetch", receipt)));
         let mut replay = value.clone();
         replay["replayed"] = json!(true);
         assert!(validator.is_valid(&response("admit-gate", replay)));

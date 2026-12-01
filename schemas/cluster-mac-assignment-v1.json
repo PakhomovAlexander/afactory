@@ -1,0 +1,185 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:cluster-mac-assignment:1",
+  "title": "Cluster Mac assignment authority",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "assignment",
+    "task_id",
+    "epoch",
+    "worker",
+    "input"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/cluster-mac-assignment@1"
+    },
+    "assignment": {
+      "$ref": "#/$defs/label"
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+    },
+    "epoch": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "worker": {
+      "$ref": "#/$defs/worker"
+    },
+    "input": {
+      "$ref": "#/$defs/artifactInput"
+    }
+  },
+  "$defs": {
+    "worker": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "worker_id",
+        "allocation_id",
+        "host",
+        "guest",
+        "session",
+        "os",
+        "arch",
+        "role",
+        "runtime"
+      ],
+      "properties": {
+        "worker_id": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "allocation_id": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "guest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "session": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "os": {
+          "const": "macos"
+        },
+        "arch": {
+          "const": "aarch64"
+        },
+        "role": {
+          "const": "compute"
+        },
+        "runtime": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        }
+      }
+    },
+    "label": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,19}$"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "object": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cluster",
+        "generation",
+        "namespace",
+        "version",
+        "content_id",
+        "length"
+      ],
+      "properties": {
+        "cluster": {
+          "$ref": "#/$defs/id"
+        },
+        "generation": {
+          "$ref": "#/$defs/label"
+        },
+        "namespace": {
+          "$ref": "#/$defs/label"
+        },
+        "version": {
+          "$ref": "#/$defs/label"
+        },
+        "content_id": {
+          "$ref": "#/$defs/digest"
+        },
+        "length": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 67108864
+        }
+      }
+    },
+    "taskTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "owner",
+        "plan",
+        "node",
+        "acknowledge"
+      ],
+      "properties": {
+        "owner": {
+          "$ref": "#/$defs/digest"
+        },
+        "plan": {
+          "$ref": "#/$defs/digest"
+        },
+        "node": {
+          "type": "string",
+          "maxLength": 1024,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}(\\.[A-Za-z0-9][A-Za-z0-9_-]{0,127})*$"
+        },
+        "acknowledge": {
+          "$ref": "#/$defs/label"
+        }
+      }
+    },
+    "artifactInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "object",
+        "target"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "work",
+            "gate"
+          ]
+        },
+        "object": {
+          "$ref": "#/$defs/object"
+        },
+        "target": {
+          "$ref": "#/$defs/taskTarget"
+        }
+      }
+    }
+  }
+}

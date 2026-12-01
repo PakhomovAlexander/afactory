@@ -90,7 +90,7 @@ af cluster artifacts --context lab release version-one
 af cluster artifacts --context lab collect version-one
 ```
 
-Use `af schema show af/cluster-artifacts@4` to inspect the JSON response schema.
+Use `af schema show af/cluster-artifacts@5` to inspect the JSON response schema.
 Run `af cluster artifacts --context lab fetch --help` for an example of the per-command
 argument descriptions.
 
@@ -162,6 +162,30 @@ The claim stores the immutable artifact input and the execution intent, includin
 Store identity, exact plan and qualified node. The example's two calls require two distinct
 assignments and acknowledgement IDs. The claim destinations let the coordinator verify the
 read independently. The native runner takes its own fresh copy.
+
+For a [Task placed on a Mac](infra-lifecycle.md#plan-and-run-a-task-on-the-enrolled-guest),
+establish the epoch from inside the enrolled guest using the
+[Mac metadata credentials](cluster-metadata.md#mac-metadata-authority). Then, from the
+coordinator with the dispatcher token, bind each planned node before admitting its claim.
+
+```sh
+af cluster artifacts --context lab bind-assignment --task example \
+  --node root.nodes.implement --authority-token-file "$dispatcher_token_file"
+```
+
+Select the same `--repo` and `--state` used to record the Task plan. The dispatcher binding
+is immutable. It pins the Task ID, Store owner, plan, node, acknowledgement, object and enrolled
+worker identity, including the physical host, allocation, guest OS, architecture, session and
+epoch. Retry the same binding to recover a lost response. Use a fresh assignment ID when
+dispatching a new plan or a new session.
+
+The guest submits the claim with its live execution proof. Every claim on the assignment
+checks the binding, regardless of the worker named by the request. Both a separately planned
+ordinary Task and a different placed Task with live guest proof are refused. Admission and
+acknowledgement compare the binding and signed registration revisions in the same transaction as
+the dispatch operation. The ordinary metadata role has read-only access to the protected
+assignment and registration prefixes. The dispatcher role grants authority to choose the
+intended Task.
 
 Before starting each bound Attempt, the Task runner resolves the committed version using the
 namespace read grant, verifies its signed replica receipts, streams the bytes under a read pin

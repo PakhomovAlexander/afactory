@@ -4953,3 +4953,844 @@ fn lifecycle_authenticates_original_vm608_receipts_after_upgrade() {
     assert_eq!(fs::read_to_string(&journal).unwrap(), ORIGINAL);
     assert!(!server.path("wire.log").exists());
 }
+
+#[test]
+fn host_offer_checks_the_forced_route_and_refuses_before_loading_an_image() {
+    let machine = Machine::new();
+    let host_key = key(&machine, "host-key");
+    for name in ["reader", "operator"] {
+        key(&machine, name);
+        link(
+            &machine,
+            name,
+            &format!("config/af/fleet/credentials/{name}"),
+        );
+    }
+    let missing = machine.path("missing");
+    let operator = format!(
+        "exec {} infra host-offer-v1 --scope fleet-fixture --name macbook \
+         --probe {} --image {} --image-digest sha256:{} --storage {} \
+         --disk-headroom 1GiB --guest-disk-min 60GiB --auxiliary-disk 1GiB --staging-disk 15GiB",
+        quoted(common::af_binary()),
+        quoted(&missing),
+        quoted(&missing),
+        "a".repeat(64),
+        quoted(machine.root.path()),
+    );
+    // The fleet suite separately exercises real OpenSSH. This stand-in
+    // runs the actual forced command while recording the request for schema parity.
+    executable(
+        &machine.path("bin/ssh"),
+        &format!(
+            r#"#!/bin/sh
+for arg do
+    if [ "$previous" = -i ]; then identity=$arg; fi
+    previous=$arg
+done
+case "$arg" in
+  'control-api http://localhost/pools')
+    echo '{{"static":[],"dynamic":[],"release":"explicit","available":[]}}' ;;
+  'control-api http://localhost/dynamic/allocations') echo '[]' ;;
+  'af infra host-offer-v1')
+    [ "$identity" = {} ] || exit 77
+    export SSH_ORIGINAL_COMMAND=$arg
+    /bin/cat > offer-request.json
+    {operator} < offer-request.json ;;
+  *) exit 77 ;;
+esac
+"#,
+            quoted(
+                &fs::canonicalize(machine.path("config"))
+                    .unwrap()
+                    .join("af/fleet/credentials/operator")
+            )
+        ),
+    );
+    machine.write(
+        "context.json",
+        &json!({
+            "schema": "af/fleet-context@1", "scope": "fleet-fixture", "cluster": "absent",
+            "management": {"host": "broker.invalid", "port": 22,
+                           "user": "operator", "host_key": host_key}
+        }),
+    );
+    success(
+        machine
+            .af(&[
+                "infra",
+                "connect",
+                "--context",
+                "lab",
+                "--from",
+                "context.json",
+                "--credential-ref",
+                "reader",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let args = [
+        "infra",
+        "host",
+        "offer",
+        "--context",
+        "lab",
+        "--name",
+        "macbook",
+        "--vcpu",
+        "2",
+        "--ram",
+        "4GiB",
+        "--disk",
+        "1GiB",
+        "--plan",
+        "--json",
+    ];
+    require_failure(
+        machine.af(&args).output().unwrap(),
+        "Host offer route unavailable",
+    );
+    let output = machine
+        .af(&args)
+        .args(["--credential-ref", "operator"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let request: Value =
+        serde_json::from_slice(&fs::read(machine.path("offer-request.json")).unwrap()).unwrap();
+    schemas::valid(
+        &schemas::validator("infra-host-offer-request-v1.json"),
+        &request,
+    );
+    schemas::valid(&schemas::validator("infra-host-offer-v2.json"), &receipt);
+    assert_eq!(receipt["host"], "macbook");
+    assert_eq!(
+        receipt["requested"],
+        json!({"instances": 1, "vcpu": 2, "ramGiB": 4, "diskGiB": 1})
+    );
+    assert!(receipt["image"].is_null());
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        assert_eq!(receipt["outcome"]["kind"], "incompatible");
+        assert_eq!(receipt["outcome"]["dimension"], "disk_bytes");
+        assert_eq!(receipt["outcome"]["minimum"], 76u64 << 30);
+    } else {
+        assert_eq!(
+            receipt["outcome"],
+            json!({"kind": "unavailable", "reason": "unsupported_host"})
+        );
+    }
+    assert!(!missing.exists());
+}
+
+fn mac_placement(host: &str) -> Value {
+    json!({"context": "lab", "host": host, "os": "macos"})
+}
+
+fn mac_eligibility(machine: &Machine, host: &str, expected_exit: i32) -> Value {
+    machine.write(
+        "ticket.json",
+        &json!({"task_id": "mac-task", "kind": "software", "goal": "Run on the Mac guest",
+                "placement": mac_placement(host)}),
+    );
+    let output = machine
+        .af(&["task", "eligibility", "--file", "ticket.json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(expected_exit), "{output:?}");
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    schemas::valid(&schemas::validator("task-eligibility-v1.json"), &receipt);
+    assert_eq!(receipt["task_id"], "mac-task");
+    assert_eq!(receipt["host"], host);
+    assert_eq!(receipt["worker"].is_null(), expected_exit != 0);
+    receipt
+}
+
+fn mac_fixture_runtime() -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(fs::read(common::af_binary()).unwrap());
+    format!("sha256:{}", af_contracts::hex::encode(&digest))
+}
+
+fn mac_task_plan(machine: &Machine, repo: &Path, id: &str, placement: Value) -> Output {
+    let mut ticket: Value =
+        serde_json::from_slice(&fs::read(repo.join("ticket.json")).unwrap()).unwrap();
+    ticket["task_id"] = json!(id);
+    ticket["placement"] = placement;
+    let filename = format!("{id}.json");
+    machine.write(&filename, &ticket);
+    machine
+        .af(&[
+            "task",
+            "plan",
+            "--repo",
+            path(repo),
+            "--file",
+            &filename,
+            "--json",
+        ])
+        .output()
+        .unwrap()
+}
+
+fn mac_task_run(machine: &Machine, repo: &Path, id: &str, plan: &Value) -> Output {
+    machine
+        .af(&[
+            "task",
+            "run",
+            id,
+            "--repo",
+            path(repo),
+            "--confirm-plan",
+            plan["plan_id"].as_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap()
+}
+
+fn assert_mac_task_authority(machine: &Machine, repo: &Path, id: &str, worker: &Value) {
+    let project = project_for(machine, repo);
+    let state = Path::new(project["workspaces"][0]["state"].as_str().unwrap());
+    let store = af_store::store::EventStore::open_read_only(state.join("events.sqlite")).unwrap();
+    let cas = af_store::Cas::open(state.join("cas")).unwrap();
+    let revision = store.task_projection(&cas, id).unwrap().unwrap().revision;
+    let authority = cas.get_json(&revision.authority.policy_id).unwrap();
+    let schema = schemas::validator("placed-task-run-authority-v2.json");
+    schemas::valid(&schema, &authority);
+    assert_eq!(authority["placement"]["worker"], *worker);
+    assert!(af_contracts::is_digest(
+        authority["placement"]["controller"].as_str().unwrap()
+    ));
+    assert_eq!(
+        authority["placement"]["requirement"],
+        mac_placement("macbook")
+    );
+    let mut unpinned = authority;
+    unpinned["placement"]
+        .as_object_mut()
+        .unwrap()
+        .remove("controller");
+    assert!(!schema.is_valid(&unpinned));
+}
+
+fn mac_inventory_fixture() -> Machine {
+    let machine = Machine::new();
+    let host_key = key(&machine, "host-key");
+    for name in ["reader", "mac-execution"] {
+        key(&machine, name);
+        link(
+            &machine,
+            name,
+            &format!("config/af/fleet/credentials/{name}"),
+        );
+    }
+    executable(
+        &machine.path("bin/ssh"),
+        r#"#!/bin/sh
+for arg do
+    if [ "$previous" = -i ]; then identity=$arg; fi
+    previous=$arg
+done
+case "$identity:$arg" in
+  *'/reader:control-api http://localhost/pools')
+    echo '{"static":[],"dynamic":[],"release":"explicit","available":[]}' ;;
+  *'/reader:control-api http://localhost/dynamic/allocations') echo '[]' ;;
+  *'/reader:af cluster mac-status-v1') exec /bin/cat worker-status.json ;;
+  *'/mac-execution:af cluster mac-execution-v1')
+    /bin/cat > execution-request.json
+    [ ! -f wrong-boot ] && [ ! -f superseded ] || exit 77
+    exec /bin/cat worker-status.json ;;
+  *) exit 77 ;;
+esac
+"#,
+    );
+    machine.write(
+        "context.json",
+        &json!({
+            "schema": "af/fleet-context@1", "scope": "fleet-fixture", "cluster": "absent",
+            "management": {"host": "broker.invalid", "port": 22,
+                           "user": "operator", "host_key": host_key}
+        }),
+    );
+    success(
+        machine
+            .af(&[
+                "infra",
+                "connect",
+                "--context",
+                "lab",
+                "--from",
+                "context.json",
+                "--credential-ref",
+                "reader",
+            ])
+            .output()
+            .unwrap(),
+    );
+    machine
+}
+
+#[test]
+fn mac_task_eligibility_reads_the_pinned_inventory_on_each_query() {
+    let machine = mac_inventory_fixture();
+    machine.write(
+        "ticket.json",
+        &json!({"task_id": "mac-task", "kind": "software", "goal": "Run on the Mac guest"}),
+    );
+    require_failure(
+        machine
+            .af(&["task", "eligibility", "--file", "ticket.json"])
+            .output()
+            .unwrap(),
+        "requires placement",
+    );
+    let (repo, _) = crate::task_cli::fixture_named(machine.root.path(), "pagination");
+    let digest = |character: &str| format!("sha256:{}", character.repeat(64));
+    let worker = json!({
+        "worker_id": digest("1"), "allocation_id": digest("2"), "host": "macbook",
+        "guest": digest("3"), "session": digest("4"), "os": "macos", "arch": "aarch64",
+        "role": "compute", "runtime": mac_fixture_runtime(),
+    });
+    let mut inventory = json!({
+        "schema": "af/mac-workers@1", "scope": "fleet-fixture", "host": "macbook",
+        "workers": [],
+    });
+    machine.write("worker-status.json", &inventory);
+    mac_eligibility(&machine, "macbook", 1);
+    inventory["workers"] = json!([{"worker": worker, "ready": true}]);
+    machine.write("worker-status.json", &inventory);
+    assert_eq!(
+        mac_eligibility(&machine, "macbook", 0)["worker"],
+        inventory["workers"][0]["worker"]
+    );
+    mac_eligibility(&machine, "different-host", 1);
+    require_failure(
+        mac_task_plan(&machine, &repo, "wrong-host", mac_placement("other-mac")),
+        "No eligible macOS worker",
+    );
+    let mut wrong_os = mac_placement("macbook");
+    wrong_os["os"] = json!("linux");
+    require_failure(
+        mac_task_plan(&machine, &repo, "wrong-os", wrong_os),
+        "placement",
+    );
+
+    let plan = as_json(mac_task_plan(
+        &machine,
+        &repo,
+        "mac-native",
+        mac_placement("macbook"),
+    ));
+    assert_mac_task_authority(&machine, &repo, "mac-native", &worker);
+    // Even another ready, re-enrolled session needs a new plan.
+    inventory["workers"][0]["worker"]["session"] = json!(digest("6"));
+    machine.write("worker-status.json", &inventory);
+    require_failure(
+        mac_task_run(&machine, &repo, "mac-native", &plan),
+        "session changed",
+    );
+    inventory["workers"][0]["worker"] = worker.clone();
+    machine.write("worker-status.json", &inventory);
+
+    fs::write(machine.path("wrong-boot"), "").unwrap();
+    require_failure(
+        mac_task_run(&machine, &repo, "mac-native", &plan),
+        "route unavailable",
+    );
+    fs::remove_file(machine.path("wrong-boot")).unwrap();
+    let completed = as_json(mac_task_run(&machine, &repo, "mac-native", &plan));
+    assert_eq!(
+        completed["result"]["domain_conclusion"], "verified",
+        "{completed:#}"
+    );
+    let proof: Value =
+        serde_json::from_slice(&fs::read(machine.path("execution-request.json")).unwrap()).unwrap();
+    schemas::valid(&schemas::validator("mac-execution-request-v1.json"), &proof);
+    assert_eq!(proof["worker"], worker);
+
+    let pending = as_json(mac_task_plan(
+        &machine,
+        &repo,
+        "mac-pending",
+        mac_placement("macbook"),
+    ));
+    inventory["workers"][0]["ready"] = json!(false);
+    machine.write("worker-status.json", &inventory);
+    mac_eligibility(&machine, "macbook", 1);
+    require_failure(
+        mac_task_run(&machine, &repo, "mac-pending", &pending),
+        "No eligible macOS worker",
+    );
+    inventory["workers"][0]["ready"] = json!(true);
+    inventory["workers"][0]["worker"]["os"] = json!("linux");
+    machine.write("worker-status.json", &inventory);
+    require_failure(
+        machine
+            .af(&["task", "eligibility", "--file", "ticket.json"])
+            .output()
+            .unwrap(),
+        "Mac worker response scope or host mismatch",
+    );
+    fs::remove_file(machine.path("worker-status.json")).unwrap();
+    require_failure(
+        machine
+            .af(&["task", "eligibility", "--file", "ticket.json"])
+            .output()
+            .unwrap(),
+        "Mac worker route unavailable",
+    );
+}
+
+#[test]
+fn mac_task_refuses_later_native_dispatch_after_session_changes() {
+    let machine = mac_inventory_fixture();
+    let digest = |character: &str| format!("sha256:{}", character.repeat(64));
+    machine.write(
+        "worker-status.json",
+        &json!({
+            "schema": "af/mac-workers@1", "scope": "fleet-fixture", "host": "macbook",
+            "workers": [{"ready": true, "worker": {
+                "worker_id": digest("1"), "allocation_id": digest("2"), "host": "macbook",
+                "guest": digest("3"), "session": digest("4"), "os": "macos", "arch": "aarch64",
+                "role": "compute", "runtime": mac_fixture_runtime(),
+            }}],
+        }),
+    );
+    let (repo, _) = crate::task_cli::fixture_named(machine.root.path(), "pagination");
+    let implementer = repo.join(".af/task-packages/fixture/implementer/worker.py");
+    let original = fs::read_to_string(&implementer).unwrap();
+    // The first worker completes its work and supersedes fixture proof before it exits.
+    fs::write(
+        &implementer,
+        format!(
+            "{original}\nfrom pathlib import Path\nPath({}).touch()\n",
+            json!(machine.path("superseded"))
+        ),
+    )
+    .unwrap();
+    crate::task_interrupt::commit_fixture(&repo);
+    let id = "mac-mid-run";
+    let plan = as_json(mac_task_plan(&machine, &repo, id, mac_placement("macbook")));
+    require_failure(
+        mac_task_run(&machine, &repo, id, &plan),
+        "Mac worker route unavailable",
+    );
+    assert!(machine.path("superseded").exists(), "the implementer ran");
+    let project = project_for(&machine, &repo);
+    let state = Path::new(project["workspaces"][0]["state"].as_str().unwrap());
+    let store = af_store::store::EventStore::open_read_only(state.join("events.sqlite")).unwrap();
+    let cas = af_store::Cas::open(state.join("cas")).unwrap();
+    let task = store.task_projection(&cas, id).unwrap().unwrap();
+    let execution = task.execution.unwrap();
+    assert!(execution.outputs.contains_key("root.nodes.implement"));
+    assert!(!execution.outputs.contains_key("root.nodes.seal"));
+    assert!(!execution.invocations.contains_key("root.nodes.check"));
+}
+
+#[test]
+fn mac_cluster_claim_requires_dispatch_binding_and_authenticated_epoch() {
+    let script = common::workspace().join("scripts/durability-e2e/test_cluster_artifacts.py");
+    let af = common::af();
+    success(
+        Command::new("python3")
+            .arg("-IB")
+            .arg(script)
+            .arg(
+                "NativeAdmission.check_mac_claim_requires_dispatch_binding_and_authenticated_epoch",
+            )
+            .env("AF_CLUSTER_TEST_BINARY", af.get_program())
+            .envs(
+                af.get_envs()
+                    .filter_map(|(name, value)| value.map(|value| (name, value))),
+            )
+            .output()
+            .unwrap(),
+    );
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn host_offer_mac_lifecycle_replays_effects_and_fences_worker_sessions() {
+    let machine = Machine::new();
+    let host_key = key(&machine, "host-key");
+    for name in ["operator", "mac-worker", "mac-execution"] {
+        key(&machine, name);
+        link(
+            &machine,
+            name,
+            &format!("config/af/fleet/credentials/{name}"),
+        );
+    }
+    let directory = fs::canonicalize(machine.root.path()).unwrap();
+    let state = directory.join("controller");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let runtime = mac_fixture_runtime();
+    fs::write(directory.join("runtime-digest"), &runtime).unwrap();
+    {
+        use sha2::{Digest, Sha256};
+        let boot = success(
+            Command::new("/usr/sbin/sysctl")
+                .args(["-n", "kern.bootsessionuuid"])
+                .output()
+                .unwrap(),
+        );
+        let digest = Sha256::digest(boot.trim().to_ascii_lowercase());
+        fs::write(
+            directory.join("boot-digest"),
+            format!("sha256:{}", af_contracts::hex::encode(&digest)),
+        )
+        .unwrap();
+    }
+    let sha = |ch: &str| format!("sha256:{}", ch.repeat(64));
+    let probe = directory.join("probe");
+    executable(
+        &probe,
+        &format!(
+            "#!/bin/sh\n/bin/cat <<'EOF'\n{}\nEOF\n",
+            json!({"build":"26B131", "hardware_model_digest":sha("a"),
+                "minimum_vcpu":2, "minimum_ram_bytes":4u64 << 30,
+                "maximum_vcpu":8, "maximum_ram_bytes":16u64 << 30}),
+        ),
+    );
+    let supervisor = directory.join("supervisor");
+    let python = Command::new("/bin/sh")
+        .args(["-c", "command -v python3"])
+        .output()
+        .unwrap();
+    let python = success(python);
+    let fixture = std::env::var_os("AF_WORKSPACE_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .join("crates/af/tests/fixtures/fleet/mac-supervisor.py");
+    executable(
+        &supervisor,
+        &format!(
+            "#!/bin/sh\nexec {} -I {} {}\n",
+            quoted(Path::new(python.trim())),
+            quoted(&fixture),
+            quoted(&directory),
+        ),
+    );
+    let route = format!(
+        "{} infra host-offer-v1 --scope fleet-fixture --name macbook \
+         --probe {} --image {} --image-digest {} --storage {} \
+         --disk-headroom 1GiB --guest-disk-min 2GiB --auxiliary-disk 1GiB --staging-disk 1GiB \
+         --state {} --supervisor {}",
+        quoted(common::af_binary()),
+        quoted(&probe),
+        quoted(&directory.join("fixture.ipsw")),
+        sha("a"),
+        quoted(&directory),
+        quoted(&state),
+        quoted(&supervisor),
+    );
+    executable(
+        &machine.path("bin/ssh"),
+        &format!(
+            r#"#!/bin/sh
+for arg do
+    if [ "$previous" = -i ]; then identity=$arg; fi
+    previous=$arg
+done
+export SSH_ORIGINAL_COMMAND=$arg
+case "$identity:$arg" in
+  *'/operator:control-api http://localhost/pools'|*'/operator:control-api http://localhost/dynamic/allocations'|*'/operator:af infra host-offer-v1'|*'/operator:af infra controller-v1'|*'/operator:af cluster mac-status-v1')
+    exec {route} --grant mutation --principal operator ;;
+  *'/mac-execution:af cluster mac-execution-v1')
+    /bin/cat > execution-request.json
+    if [ -f inventory-execution ]; then
+      exec {route} --grant mutation --principal operator < execution-request.json
+    fi
+    exec {route} --grant execution --principal guest --worker-allocation "$(/bin/cat allocation-id)" \
+      --worker-session {session} --worker-runtime {runtime} < execution-request.json ;;
+  *'/mac-worker:af cluster mac-enroll-v1')
+    /bin/cat > enrollment-request.json
+    exec {route} --grant worker --principal worker --worker-allocation "$(/bin/cat allocation-id)" \
+      --worker-session {session} --worker-runtime {runtime} < enrollment-request.json ;;
+  *) exit 77 ;;
+esac
+"#,
+            session = sha("e"),
+        ),
+    );
+    machine.write(
+        "context.json",
+        &json!({
+            "schema":"af/fleet-context@1", "scope":"fleet-fixture", "cluster":"absent",
+            "management":{"host":"broker.invalid", "port":22, "user":"operator", "host_key":host_key}
+        }),
+    );
+    success(
+        machine
+            .af(&[
+                "infra",
+                "connect",
+                "--context",
+                "lab",
+                "--from",
+                "context.json",
+                "--credential-ref",
+                "operator",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let offer = |vcpu, disk| {
+        machine
+            .af(&[
+                "infra",
+                "host",
+                "offer",
+                "--context",
+                "lab",
+                "--name",
+                "macbook",
+                "--vcpu",
+                vcpu,
+                "--ram",
+                "4GiB",
+                "--disk",
+                disk,
+                "--plan",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let refuse = |output: Output, dimension| {
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+        schemas::valid(&schemas::validator("infra-host-offer-v2.json"), &receipt);
+        assert_eq!(receipt["outcome"]["dimension"], dimension);
+        receipt
+    };
+    let refused_disk = refuse(offer("2", "3GiB"), "disk_bytes");
+    let refused_cpu = refuse(offer("1", "4GiB"), "vcpu");
+    assert!(!state.join("mac-journal.json").exists());
+    assert!(!machine.path("supervisor-request.json").exists());
+
+    let first = as_json(offer("2", "4GiB"));
+    schemas::valid(&schemas::validator("infra-host-offer-v2.json"), &first);
+    let id = first["outcome"]["plan_id"].as_str().unwrap();
+    let second = as_json(offer("3", "4GiB"));
+    let second_id = second["outcome"]["plan_id"].as_str().unwrap();
+    assert_ne!(id, second_id);
+    let apply = |plan| {
+        machine
+            .af(&["infra", "apply", "--context", "lab", plan, "--json"])
+            .output()
+            .unwrap()
+    };
+    let first_apply = apply(id);
+    assert_eq!(first_apply.status.code(), Some(1), "{first_apply:?}");
+    let lost_create_reply: Value = serde_json::from_slice(&first_apply.stdout).unwrap();
+    assert_eq!(
+        lost_create_reply["allocations"][0]["record"]["phase"], "create_pending",
+        "{first_apply:?}"
+    );
+    assert!(
+        !apply(second_id).status.success(),
+        "overcommitted the single guest slot"
+    );
+    let applied = as_json(apply(id));
+    schemas::valid(&schemas::validator("infra-mac-lifecycle-v1.json"), &applied);
+    assert_eq!(applied["allocations"][0]["record"]["allocation_id"], id);
+    assert_eq!(applied["allocations"][0]["record"]["phase"], "allocated");
+    let first_guest = applied["allocations"][0]["live"]["guest"].as_str().unwrap();
+    let inventory = machine.json(&["infra", "allocations", "--context", "lab", "--json"]);
+    assert_eq!(inventory["allocations"][0]["live"]["running"], true);
+    let journal = || {
+        let value = fs::read(state.join("mac-journal.json")).unwrap();
+        let value = serde_json::from_slice(&value).unwrap();
+        schemas::valid(&schemas::validator("infra-mac-journal-v1.json"), &value);
+        value
+    };
+    let _ = journal();
+
+    fs::write(machine.path("allocation-id"), id).unwrap();
+    let enroll = || {
+        machine
+            .af(&[
+                "cluster",
+                "enroll",
+                "--context",
+                "lab",
+                "--allocation",
+                id,
+                "--role",
+                "compute",
+            ])
+            .output()
+            .unwrap()
+    };
+    let status = || machine.json(&["cluster", "status", "--context", "lab"]);
+    machine.write(
+        "ticket.json",
+        &json!({"task_id": "mac-task", "kind": "software", "goal": "Run on the Mac guest"}),
+    );
+    assert_eq!(status()["workers"], json!([]));
+    mac_eligibility(&machine, "macbook", 1);
+    let operator = [
+        "cluster",
+        "enroll",
+        "--context",
+        "lab",
+        "--allocation",
+        id,
+        "--role",
+        "compute",
+        "--credential-ref",
+        "operator",
+    ];
+    require_failure(
+        machine.af(&operator).output().unwrap(),
+        "distinct worker grant",
+    );
+    fs::write(machine.path("wrong-os"), "").unwrap();
+    assert!(!enroll().status.success());
+    fs::remove_file(machine.path("wrong-os")).unwrap();
+    let enrolled = as_json(enroll());
+    assert_eq!(enrolled, as_json(enroll()));
+    schemas::valid(&schemas::validator("mac-workers-v1.json"), &enrolled);
+    schemas::valid(
+        &schemas::validator("mac-enrollment-request-v1.json"),
+        &serde_json::from_slice(&fs::read(machine.path("enrollment-request.json")).unwrap())
+            .unwrap(),
+    );
+    assert_eq!(enrolled["workers"][0]["worker"]["host"], "macbook");
+    assert_eq!(enrolled["workers"][0]["worker"]["guest"], first_guest);
+    let eligible = mac_eligibility(&machine, "macbook", 0);
+    assert_eq!(eligible["worker"], enrolled["workers"][0]["worker"]);
+    let (repo, _) = crate::task_cli::fixture_named(machine.root.path(), "pagination");
+    require_failure(
+        mac_task_plan(&machine, &repo, "wrong-host", mac_placement("other-mac")),
+        "No eligible macOS worker",
+    );
+    let mut wrong_os = mac_placement("macbook");
+    wrong_os["os"] = json!("linux");
+    require_failure(
+        mac_task_plan(&machine, &repo, "wrong-os", wrong_os),
+        "placement",
+    );
+    let plan = as_json(mac_task_plan(
+        &machine,
+        &repo,
+        "mac-native",
+        mac_placement("macbook"),
+    ));
+    let pending_plan = as_json(mac_task_plan(
+        &machine,
+        &repo,
+        "mac-pending",
+        mac_placement("macbook"),
+    ));
+    assert_mac_task_authority(&machine, &repo, "mac-native", &eligible["worker"]);
+    fs::write(machine.path("inventory-execution"), "").unwrap();
+    require_failure(
+        mac_task_run(&machine, &repo, "mac-native", &plan),
+        "Mac worker route unavailable",
+    );
+    fs::remove_file(machine.path("inventory-execution")).unwrap();
+    let completed = as_json(mac_task_run(&machine, &repo, "mac-native", &plan));
+    assert_eq!(
+        completed["result"]["domain_conclusion"], "verified",
+        "{completed:#}"
+    );
+    let verify: Value =
+        serde_json::from_slice(&fs::read(machine.path("supervisor-verify-request.json")).unwrap())
+            .unwrap();
+    schemas::valid(
+        &schemas::validator("mac-supervisor-request-v2.json"),
+        &verify,
+    );
+    assert_eq!(verify["command"]["kind"], "verify");
+
+    mac_eligibility(&machine, "different-host", 1);
+    fs::write(machine.path("wrong-os"), "").unwrap();
+    mac_eligibility(&machine, "macbook", 1);
+    fs::remove_file(machine.path("wrong-os")).unwrap();
+    fs::write(machine.path("unavailable"), "").unwrap();
+    let disconnected = status();
+    assert_eq!(disconnected["workers"][0]["ready"], false);
+    mac_eligibility(&machine, "macbook", 1);
+    fs::remove_file(machine.path("unavailable")).unwrap();
+    assert_eq!(status(), enrolled);
+    mac_eligibility(&machine, "macbook", 0);
+    fs::write(machine.path("superseded"), "").unwrap();
+    let superseded = status();
+    assert_eq!(superseded["workers"][0]["ready"], false);
+    assert!(!enroll().status.success());
+    mac_eligibility(&machine, "macbook", 1);
+    require_failure(
+        mac_task_run(&machine, &repo, "mac-pending", &pending_plan),
+        "No eligible macOS worker",
+    );
+    fs::remove_file(machine.path("superseded")).unwrap();
+
+    let release = machine.json(&[
+        "infra",
+        "release",
+        "--context",
+        "lab",
+        id,
+        "--plan",
+        "--json",
+    ]);
+    let release_id = release["consent"]["id"].as_str().unwrap();
+    let first_release = apply(release_id);
+    assert_eq!(first_release.status.code(), Some(1), "{first_release:?}");
+    let releasing: Value = serde_json::from_slice(&first_release.stdout).unwrap();
+    assert_eq!(
+        releasing["allocations"][0]["record"]["phase"],
+        "release_pending"
+    );
+    assert_eq!(status()["workers"][0]["ready"], false);
+    mac_eligibility(&machine, "macbook", 1);
+    let released = as_json(apply(release_id));
+    assert_eq!(as_json(apply(release_id)), released);
+    assert_eq!(released["allocations"][0]["record"]["phase"], "released");
+    require_failure(
+        mac_task_run(&machine, &repo, "mac-pending", &pending_plan),
+        "No eligible macOS worker",
+    );
+    assert_eq!(
+        released["allocations"][0]["record"]["retained_bytes"],
+        3u64 << 30
+    );
+    schemas::valid(
+        &schemas::validator("infra-mac-lifecycle-v1.json"),
+        &released,
+    );
+    let next = as_json(offer("2", "4GiB"));
+    let next_id = next["outcome"]["plan_id"].as_str().unwrap();
+    assert_ne!(next_id, id);
+    assert_eq!(apply(next_id).status.code(), Some(1));
+    let reused = as_json(apply(next_id));
+    let next_guest = reused["allocations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|allocation| allocation["record"]["allocation_id"] == next_id)
+        .unwrap();
+    assert_eq!(next_guest["record"]["phase"], "allocated");
+    assert_ne!(next_guest["live"]["guest"], first_guest);
+    let replayed_release = as_json(apply(release_id));
+    assert_eq!(replayed_release["allocations"], reused["allocations"]);
+    assert_eq!(replayed_release["consent"], released["consent"]);
+    mac_eligibility(&machine, "macbook", 1);
+    let _ = journal();
+    println!(
+        "mac-infra-recovery-evidence {}",
+        json!({
+            "case":"mac-infra-lifecycle-protocol", "substrate":"disposable_supervisor_fixture",
+            "disk_refusal":refused_disk, "cpu_refusal":refused_cpu, "lost_create_reply":lost_create_reply,
+            "recovered_create":applied, "enrollment":enrolled, "unavailable":disconnected,
+            "task_eligibility":eligible, "native_task_fixture":completed,
+            "reused_slot":reused, "release_replay":replayed_release,
+            "superseded":superseded, "lost_release_reply":releasing, "recovered_release":released,
+            "native_qualification":"not_run",
+        })
+    );
+}
