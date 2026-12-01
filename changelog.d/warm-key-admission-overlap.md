@@ -1,1 +1,0 @@
-- Count warm cache keys reached through a Project Store alias once during fleet cache admission.
