@@ -19,6 +19,322 @@ publish step — so everything it carried shipped in `0.9.0-rc.6`.
 Changes since the last release are notes under [`changelog.d/`](changelog.d/), one file per
 pull request; the release pull request collects them here.
 
+## [0.15.3-rc.5] - 2026-12-01
+
+### Authority compatibility
+
+Breaking combined Scenario/Ant and publication shapes: Scenario definitions/bundles 11, policy 8, pins/runs/list 12, Store 18 with retained driver 2 and typed bounded preflight waits; Ant definition 12, pin/tick 13, state/list 14, inspection 9; adapter request 8/response 3, workspace config 3/state 6 and GitHub journal 9, native Git candidate request/export 2. Nightly config/publish 2 and native nightly service/job/completion 1 retain separate release scope and external signing permission. Implementation startup scope 2 retains exact native scoped publication, finite progress and bounded repairs. Builtin backlog Actions settle native verified Documents and dispatch to receiver-owned native, GitHub, Markdown or Jira destinations. Markdown configuration and configured publication observations use version 2. Generic signed and performance authority stay separate. Direct cluster Task confirmations use version 3 and execution status uses version 7, execution version 3 and bundles version 4. Cluster Scenario Runs and child bindings use version 1. The RunEvent version 6 journal records the exact Gate Decision. Finish or discard prior-release state; no migration or replay of retired shapes. Review and commit authority and refresh its lock before adoption. Performance executor 5, history 2, equivalence 2 and schedule 3 remain required. Native Task kernel failures are execution_failed/kernel_execution (exit 8); Task state/status/findings 3, inspection 21 and report/checks 4 replace their earlier public formats. Scenario terminal outcome 2 carries that failure without repair or publication authority. CI Health Phase 1 retains typed accepted/refused diagnosis, exact-head evidence and report-only remedies. Its watchdog remains inactive. Mac host offer receipts use version 2. Mac lifecycle, journal and worker contracts use version 1. Mac supervisor requests use version 2 and bind native Task execution to guest boot proof. Placed Tasks capture separate run authority version 2.
+
+### Changes
+
+- Release of reviewed source `e13edfacefded5939154da5f12db5062a7d91c6e`; collected change notes follow.
+
+- Add read-only fleet visibility through `af infra` and `af cluster`. Pinned management contexts
+  show host headroom and allocation state. Text and JSON distinguish unknown storage pool
+  inventory from a known empty inventory. Obsolete cache records are ignored during broker
+  outages. Independently authorized Project readers show waiting Tasks and their pending Decisions.
+  [Fleet visibility decision](../docs/adr/2026-11-25-observe-fleet-and-project-origins-with-pinned-readers.md)
+- Exercise Fleet SSH authentication on macOS with disposable loopback endpoints that support
+  Apple's audit-session setup.
+- Read Project origins with read-only Store permissions after clean shutdown and while
+  committed Task events remain in the WAL, without creating sidecars in the Stores.
+- Keep fleet observation snapshots private to the origin reader, including the copied
+  database and WAL, even under a permissive umask.
+- Show reported disk charges for stopped VMs, preserve unknown broker values, and let each
+  management read finish independently under the shared deadline.
+- Count retained infrastructure observations against the machine storage budget and reclaim
+  expired caches and abandoned private origin snapshots.
+- Preserve the standalone wake account lookup and identity mismatch diagnostics when sharing
+  OS account resolution with Project origin readers.
+- Require the pinned OpenSSH fixture in fleet acceptance.
+
+- Fleet connect checks both pinned management capabilities concurrently within one 30-second
+  deadline. Infrastructure briefings keep their 20-second deadline and report when a management
+  reader times out while retaining any fresh sibling observation.
+
+- Fleet connect reports every failed management capability. Infrastructure and Project briefings
+  identify each command timeout alongside sibling outcomes and the highest-priority next action.
+  JSON briefings use `af/fleet-briefing@3` with a per-reading `timed_out` flag.
+
+- Project-origin readers include retained machine storage and live observations in the shared
+  Storage Budget before copying SQLite snapshots. Readers coordinate across temporary roots and
+  refuse to copy when overlapping telemetry cannot be measured. Admission reserves destination
+  allocation for the database, WAL and rebuilt index, and counts telemetry inside owned entries
+  of registered external Task Stores once.
+
+- Project origin reads bound SQLite snapshot allocation on the destination before copying,
+  including ext4 filesystems with allocation clusters larger than their filesystem blocks.
+  On the ext filesystem family, the reservation includes possible indirect and extent-tree
+  blocks for the database, WAL and rebuilt WAL index.
+  Destinations where the reader cannot establish a bound fail closed.
+
+- Fleet Project origins now read private, bounded SQLite images in memory, preserving live and
+  cold WAL commits without allocating snapshot files on macOS or Linux.
+
+- Fleet Project origins now respect SQLite's live WAL commit boundary, keeping unpublished
+  Task decisions out of the inbox until SQLite publishes them or recovers the cold WAL.
+
+- Fix macOS builds of the Project-origin reader by comparing SQLite WAL lock types using the
+  native `flock` field type on macOS and Linux.
+
+- Count committed and interrupted fleet cache writes across registered state roots and retained
+  warm keys across cache roots. Exclude Task Store writes while staging a fleet observation.
+  Keep serving live and last-known-good observations when a refresh cannot safely be cached.
+
+- Persist first-use fleet observations on macOS APFS within the machine storage budget, so
+  a later authenticated temporary refusal can return the original observation with its age.
+
+- Standalone AF commands can coordinate storage writes under restrictive umasks. They recover
+  inaccessible owner-private producer registries in place, preserving the account-wide lock.
+- The standalone installer refuses a storage registry replaced with a symlink during permission
+  repair and leaves the symlink target's permissions intact.
+
+- Restore ordinary AF commands on macOS after a restrictive umask leaves unreadable storage
+  registration links. Writers repair their registration links in place. Storage inventory and
+  prune previews report unreadable registrations without changing their permissions.
+
+- Fix the provider setup terminal test to check the auth lock in its own isolated state directory
+  while verifying directory and file permissions under a restrictive umask.
+
+- Keep integration-test homes in private scratch so AF storage registry links cannot invalidate
+  a reusable Cargo target, including when the test executable runs from a relocated target.
+  Keep standalone homes available to surviving children and independent AF clients after the
+  test parent exits. Reclaim interrupted executable staging from reusable Cargo targets.
+- Preserve startup for ordinary homes with test-fixture-shaped names, including symlinks and
+  homes under `TMPDIR`. Keep marked test homes leased when clients reach them through a symlink,
+  and refuse startup through either path while a claimed test home is being removed.
+- Check the missing-goal diagnostic in isolation and alongside the real stale-sandbox cleanup
+  notice, including when the diagnostic is returned as JSON.
+- Exercise the exact gate-retry refusal both with and without an abandoned sandbox, and report
+  exit status and both output streams when the registered Store or Git setup fixture fails.
+
+- Keep standalone test-home cleanup claims effective through Linux HOME aliases with exactly
+  40 symlink hops. Ordinary startup still works once cleanup finishes.
+
+- Fleet briefings preserve live readings and timeout diagnostics when optional cache access
+  stalls. OpenSSH connection timeouts use the same diagnostics as the command deadline.
+- Project origin readers hold at most 64 MiB of database and WAL snapshot buffers across
+  Project and Task replay.
+
+- Fleet connect and JSON briefings report macOS OpenSSH `Operation timed out` connection
+  errors as timeouts.
+
+- Keep fleet cache recall and refresh responsive when a sibling management reader stalls, and
+  measure independent storage trees concurrently during cache admission.
+  [Fleet observation decision](../docs/adr/2026-11-25-observe-fleet-and-project-origins-with-pinned-readers.md)
+
+- Count warm cache keys reached through a Project Store alias once during fleet cache admission.
+
+- Infrastructure reads can save observations on ext4 under smaller storage budgets. Cache
+  admission counts warm Workspaces and releases in registered XDG roots and refuses writes
+  when an install receipt cannot be read.
+
+- Count releases installed by bootstrap and by storage-command dispatch across XDG data homes.
+  On ext4, small fleet observations can be saved and recalled with a sub-GiB storage budget
+  when the staging directory starts inline.
+
+- The bootstrap installer restores owner access to private storage registries left with mode
+  `000` by a restrictive umask, so installation can proceed without replacing the lock inode.
+
+- Add opt-in Proxmox setup, allocation and release through a pinned management controller.
+- Reserve release consent capacity for each allocation, verify observed footprints and hold
+  disk admission until retained charges are known. Accept YAML setup manifests and expose
+  lifecycle recovery in linked status and allocation views.
+  Recover interrupted operations from a second client and inspect shutdown and retained disk
+  evidence independently of cluster enrollment. Keep quota reserved when the broker reports
+  `needs-review`, even if it reports that the VM is running.
+- List the six public infrastructure lifecycle commands and their effects in `af help --json`.
+- Describe every lifecycle argument in CLI help and the command catalog, including management
+  credentials, exact plan IDs, GiB inputs and disk retention on release.
+
+- The native Review replay fixture records separate Task engine and Review policy identities
+  and validates CLI replay against the current compiled graph contract.
+
+- Provider commands share one registration table for `--kind` validation, help and completion.
+  Adapters declare their CLI or SDK transport, discovery rules and supported login paths.
+- Provider registration rechecks the directory it authenticated before writing the registry.
+  Search-only auth directories remain eligible for `provider add` and `provider detect --apply`.
+- Provider discovery applies registrations in bounded batches so large scans can register logins
+  under a low open-file limit
+  ([ADR-0206](docs/adr/0206-detect-provider-logins-and-register-them-through-add.md)).
+- `provider detect --apply` reports `skipped_cli_off_path` and exits 4 if an authenticated
+  login's registry entry was removed during the scan and its CLI is off `PATH`.
+
+- Add reviewed Provider capability, discovery, planning and settlement conformance tests, plus
+  an opt-in [live smoke](../docs/test-classes.md#live-provider-smoke) for dedicated test profiles.
+  The conformance tests verify that piped setup refuses native login launches and discovery
+  retains absent profile rows. The smoke fixture isolates Linux wake Store inventory.
+
+- CLI Workers share process supervision and native stream decoders with Telemetry. Dropped
+  Telemetry frames do not affect replies, billing, model substitution refusals, or transcript
+  cleanup. Task planning uses Provider capabilities to preflight strict reply schemas.
+- The Telemetry dependency guard checks Cargo's resolved package IDs, including patched packages,
+  to enforce the `af-provider-api` leaf boundary.
+
+- Provider kind identifiers use one wire grammar. The compiled catalog determines which drivers
+  can register and execute, and Task model bindings carry closed, tagged authority proofs.
+- Provider registry v6 and the current Task plan, graph, engine and readiness contracts form a
+  coordinated cutover. Keep the pinned previous release with its Store for historical access
+  and recreate Provider registrations through the current CLI.
+- Provider discovery reports marker basenames and counts regular marker files by name.
+- Task dispatch checks the compiled Provider kind before looking up the machine-local registration.
+- Planning preserves binding-specific model diagnostics and checks the registration kind before
+  querying its model catalog.
+- The readiness context schema matches the fixed capability probe recorded by the runtime.
+- A test-only fifth Provider exercises discovery, registration, strict Task planning, execution
+  and replay through the compiled catalog.
+- The shared wire version inventory selects current Provider and Task cutover schemas for
+  `af schema show`, Rust schema parity checks and Python tools.
+- Durability load trials match identical suite files across staging directory names and pin
+  the adjacent Provider wire inventory.
+
+- Show lifecycle recovery in ordinary infrastructure status and allocation views when the
+  context identity can read the journal. Guide inventory-only clients to an authorized read.
+- Save broker footprint mismatches before follow-up verification and allow an exact release
+  plan for a verified VM while its oversized create remains pending.
+
+- Keep valid Proxmox footprint evidence from successful create replies with malformed VM
+  identity fields or duplicate resource fields, so quota on replay accounts for the largest
+  valid positive value seen for each dimension, even when another occurrence is smaller, zero
+  or malformed.
+
+- Report incomplete cluster metadata qualification when an outage sample or a required voter
+  readback is missing and all available evidence passes. Reject any history with a demonstrated
+  violation, even if some evidence is missing.
+
+- Add opt-in attachment to a pinned three-voter etcd metadata service, with separate cluster
+  metadata readiness from the pinned voter list and a linearizable read, fenced slot and budget
+  claims, durable dispatch readback and same-ID retry.
+  See the [cluster metadata runbook](docs/cluster-metadata.md).
+
+- Recognize `.af/cluster-task-inputs.json` as versioned project authority in `af help config`
+  and in the layout checks used by Task delivery.
+
+- Run cluster Work and required Gate checks with freshly verified artifact inputs. Admission
+  retries recheck the committed version and read lease in the same transaction as the receipt.
+
+- Default the standalone native cluster artifact fixture to checkout scratch when no scratch
+  directory is configured, so a small system temp volume does not prevent Work and Gate tests.
+
+- Wrap the Task artifact input schema entry in `af help json` to fit a 100-column terminal.
+
+- Fix the cluster artifact qualification driver so it can plan Work and Gate Tasks from a
+  read-only check Snapshot.
+
+- Bind cluster artifact dispatches to recorded Task Work and Gate nodes. The native Task runner
+  verifies the declared replica bytes before launching either operation and records Gate results
+  through Task acceptance. Exact retry reconciles a lost acknowledgement and reuses settled
+  Task results.
+
+- Add opt-in cluster artifact publication and verified fetch through pinned filesystem replicas
+  and the etcd metadata adapter, with repair, read leases and version-specific collection.
+- Check the artifact release contract and run the independent receipt judge in the functional
+  durability fixture, including exact cold downloads and reconciliation after a lost reply.
+- Ship version 2 cluster artifact and metadata responses, including version 2 dispatch records.
+- Bind cluster Work and Gate dispatches to exact artifact versions. Claims and acknowledgements
+  require a fresh verified replica read, and executors receive the verified bytes at handoff.
+- Describe the version and local file arguments in `af cluster artifacts` subcommand help.
+
+- Plan identical Proxmox VMs with `af infra plan --count N`. Approval binds the whole reservation
+  and its child operation IDs. Inspect child recovery, quota and per-VM release independently.
+- Inspect authenticated v1 Proxmox trial receipts with their original approved values. Current
+  reservations appear separately. An unverifiable historical receipt causes a journal error.
+  Retained disks continue to reserve quota rounded up to GiB after verified shutdown.
+
+Direct cluster Tasks queue and fence native compute and cold Gate execution, retain the sealed
+candidate across worker loss, and accept one owner Decision against the exact Gate receipt.
+
+- Read a confirmed direct cluster Task by its original ID from an authorized client with its own
+  TLS credential paths. `af help json` lists the version 2 cluster Task status schema.
+
+- Record confirmation of an exact native Task plan in its attached cluster namespace.
+  Read the pending confirmation by the original Task ID from a reconnected client.
+
+- Plan, confirm and inspect Tasks against a named cluster artifact context. The Task preview
+  shows the captured artifact digests and assigned worker epochs.
+
+- Capture opt-in cluster placement and required Worker or Gate host selectors in a native
+  implementation Task plan. Show the captured source, limits and placement on inspection.
+  Refuse local execution of these plans while direct cluster dispatch is unavailable.
+
+Cluster Task show reports the required host selectors with no eligible worker. Trusted
+operators can advertise worker availability under a short lease bound to the current
+worker epoch.
+
+- Keep diskless origin reads available while a distributed Task checkpoint waits for active
+  storage producers.
+
+- Keep other AF storage producers from consuming a direct Task checkpoint's admitted disk
+  headroom while the compute worker writes and verifies the checkpoint.
+
+- Direct cluster Tasks can recover completed compute from the worker's native journal if the
+  process stops before the candidate checkpoint is saved, preserving the original token
+  reservation and continuing to the Gate.
+
+- Direct Tasks recover a committed candidate after compute loss before the Gate is
+  queued. An accepted Gate Decision resumes the native Task and retains its final result
+  and run report. Required Mac placement has a separate live qualification mode.
+
+- Resume direct Task candidate publication from the compute worker's saved checkpoint after a
+  process loss or replica outage. Retry pre-provider finishing in the same worker epoch and
+  retain the original spend reservation when a post-Gate model reply is lost.
+- Version the closed native journal as `review.kernel/RunEvent@6` and its direct Task replica
+  bundles as `af/cluster-direct-bundle@4` for the typed Gate Decision.
+
+- Add offline `af report record` and private Project Report collection. A pinned native Scenario
+  keeps per-origin progress and supports recurring Ant runs. Collection and backlog intake
+  acknowledge independently, and recovered analysis retains its frozen cutoff, budget and every
+  source's provenance. Grant expansion sends newly authorized projections with separate receipts,
+  and a completed manual Run replays its recorded coverage. Report Collection uses Scenario and
+  bundle version 12. Scenario definitions and bundles from version 11 are refused.
+- Run the Report Collection quorum qualification with scratch space outside the read-only check
+  Snapshot. Resume interrupted analysis on the original Scenario Action intent and dispatch.
+
+- Add disabled cluster Ant registration and inspection for the pinned Report Collection Scenario,
+  including the reviewed schedule, grant and spending limits.
+
+- Enable scheduled Report Collection on an attached cluster profile. Cluster Ants retain
+  occurrence reservations across controller replacement, fence collection on acknowledged
+  pause, and record owner-confirmed schedule cutovers. Cluster Ant registration version 2
+  supersedes version 1.
+  The JSON command catalog lists `af ant cancel-active` as a token-free cluster state write.
+  See [cluster Ant admission](../docs/adr/2026-12-01-admit-cluster-report-collection-ants.md).
+
+- Route pinned direct-Task Scenarios through an explicit cluster context. Recover the original
+  child after controller loss, answer its Gate Decision through the cluster inbox, and fence
+  further child effects when the parent is cancelled.
+- Run the controller recovery and cancellation durability cases with a valid Scenario bundle
+  and an evaluator pin that matches the cancellation fixture. Validate both terminal records
+  and their child bindings against the shipped schemas.
+
+- Bind each Mac assignment to its intended Task through the dispatcher grant before claim
+  admission. Verify signed, access-controlled Mac worker epochs against cluster capacity.
+- Wrap the `af cluster artifacts bind-assignment` usage at 100 columns.
+
+- Recheck the enrolled Mac allocation and supervisor session before every placed Task dispatch
+  and retry. Require a guest-only execution SSH grant for placed Tasks and their Cluster
+  artifact claims.
+
+- Reuse a released Mac guest slot while preserving exact release replay and the fixed backing
+  image charge. Check a native Task's physical Mac placement with `af task eligibility`.
+
+- Native Task files can require a physical Mac host and macOS guest. Planning pins the enrolled
+  worker and supervisor session. Running the Task requires a fresh supervisor observation of the
+  executing guest's boot identity and the pinned AF runtime. Cluster artifact claims also check
+  the captured worker and session. Upgrade the controller and Mac supervisor together.
+
+- Require live guest proof to register or advance a reserved Mac worker epoch. Bind claims and
+  acknowledgements to the authenticated enrollment and captured Task placement.
+
+- Journal exact Apple silicon host allocation and release plans through the fleet lifecycle.
+  Verify the bounded guest and retained disk through its local supervisor, and enroll compute
+  workers with a separate macOS arm64 supervisor-session grant. The schema listing names the
+  Mac allocation lifecycle and worker readiness documents.
+
+- Add read-only macOS host offer preflight through a pinned fleet context. The receipt
+  compares the exact CPU, RAM and storage request with owner budgets and local restore-image
+  requirements, and reports unavailable allocation enforcement.
+
 ## [0.15.3-rc.4] - 2026-11-28
 
 ### Authority compatibility
