@@ -570,7 +570,7 @@ af/provider-setup@4, af/pi-provider-setup@4 and af/provider-models@6; none carri
 a credential or the Provider CLI's own words.
 
 One command prints JSON lines instead and takes no --json: `af task events ID` writes one
-af/task-event@4 document per line while it follows a Task, and its refusal or usage error is one
+af/task-event@5 document per line while it follows a Task, and its refusal or usage error is one
 af/error@2 line with the same exit code.
 
 Documents carry `kind@version` identifiers where they describe persisted records; a payload shape
@@ -656,7 +656,7 @@ The Task documents, each named by its `schema`:
   af task diff --json                  af/task-diff@1
   af task materialize --json           af/task-materialized@1
   af task status --json, wait --json   af/task-status@3
-  af task events                       JSON lines, no --json: one af/task-event@4 per event
+  af task events                       JSON lines, no --json: one af/task-event@5 per event
                                        of the Task's log, with the Store's gap-free
                                        `sequence` (--after N resumes), then one terminal
                                        record with the Task's state and exit_code
@@ -669,7 +669,7 @@ The Task documents, each named by its `schema`:
 af/task-inspection@24, af/task-collected-inspection@4, af/task-checks@4, each
 af/task-list-entry@5, the groups of af/task-attention@2, af/task-report@4, af/task-findings@3,
 af/task-status@3, af/task-detached@4, af/task-cancelled@3 and the terminal record of
-af/task-event@4 carry the Task's `state` (`af help task-states`), its `next_action` carrying the
+af/task-event@5 carry the Task's `state` (`af help task-states`), its `next_action` carrying the
 selectors the command was given (a report, pasted into a pull request, names no Store path); the
 diff, the materialized candidate and the refused selection describe no Task state. A previous
 version is refused, never read.
@@ -692,6 +692,18 @@ Fleet visibility:
   af cluster artifacts                   af/cluster-artifacts@4 (schemas/cluster-artifacts-v4.json)
   captured Task artifact inputs         af/cluster-task-inputs@1
                                          (schemas/cluster-task-inputs-v1.json)
+  captured Task cluster placement       af/cluster-task-placement@1
+                                         (schemas/cluster-task-placement-v1.json)
+  confirmed cluster Task run/show        af/cluster-task-status@6
+                                         (schemas/cluster-task-status-v6.json)
+  direct Task inbox                      af/cluster-direct-inbox@2
+                                         (schemas/cluster-direct-inbox-v2.json)
+  direct Task Decision answer            af/cluster-direct-decision@1
+                                         (schemas/cluster-direct-decision-v1.json)
+  direct Task replica package            af/cluster-direct-bundle@4
+                                         (schemas/cluster-direct-bundle-v4.json)
+  persisted worker availability          af/cluster-worker-presence@1
+                                         (schemas/cluster-worker-presence-v1.json)
   machine-local attach profile          af/cluster-profile@1 (schemas/cluster-profile-v1.json)
   metadata apply --request FILE         af/cluster-operation@1 (schemas/cluster-operation-v1.json)
   persisted etcd attachment identity    af/cluster-identity@1 (schemas/cluster-identity-v1.json)

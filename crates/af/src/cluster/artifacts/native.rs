@@ -4,8 +4,41 @@ use af_contracts::task::execution::TaskInvocationV1;
 use af_source_git::Manifest;
 use af_store::Cas;
 
-pub(crate) type TaskInputs = BTreeMap<String, BTreeMap<String, TaskInput>>;
+pub(crate) type NodeInputs = BTreeMap<String, TaskInput>;
+pub(crate) type TaskInputs = BTreeMap<String, NodeInputs>;
 pub(crate) const CONFIG: &str = ".af/cluster-task-inputs.json";
+
+/// Select an existing authority binding. This never retargets an artifact or creates a claim.
+pub(crate) fn select_context(
+    context: &str,
+    inputs: Option<&NodeInputs>,
+    check_profile: bool,
+) -> std::result::Result<(), String> {
+    if !label(context) {
+        return Err("Invalid cluster context name".into());
+    }
+    let inputs = inputs
+        .filter(|inputs| {
+            !inputs.is_empty() && inputs.values().all(|input| input.context == context)
+        })
+        .ok_or_else(|| {
+            format!("Task has no exclusive captured artifact binding to cluster context {context}")
+        })?;
+    if check_profile {
+        let profile = Profile::load(context).map_err(|_| {
+            format!("Cluster context {context} needs a valid owner-provided attach profile")
+        })?;
+        if inputs
+            .values()
+            .any(|input| !input.object.matches(&profile, &input.object.version))
+        {
+            return Err(format!(
+                "Cluster context {context} differs from the captured cluster, generation or namespace"
+            ));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +69,28 @@ impl TaskInput {
 
     pub(crate) fn is_work(&self) -> bool {
         matches!(self.kind, AdmissionKind::Work)
+    }
+
+    pub(crate) fn summary(&self, node: &str) -> [String; 2] {
+        [
+            format!(
+                "Cluster artifact {node} ({}) in {} / {} / {} / {}",
+                if self.is_work() { "Work" } else { "Gate" },
+                self.context,
+                self.object.cluster,
+                self.object.generation,
+                self.object.namespace
+            ),
+            format!(
+                "  {} {} ({} bytes), assignment {} to worker {} at epoch {}",
+                self.object.version,
+                self.object.content_id,
+                self.object.length,
+                self.assignment,
+                self.worker,
+                self.epoch
+            ),
+        ]
     }
 
     fn acknowledgement(&self) -> Operation {

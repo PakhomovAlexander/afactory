@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Answer to an exact direct Task Gate result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "result",
+    "choice"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/cluster-direct-decision@1"
+    },
+    "result": {
+      "$ref": "#/$defs/digest"
+    },
+    "choice": {
+      "enum": [
+        "accept",
+        "reject"
+      ]
+    }
+  },
+  "$defs": {
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    }
+  }
+}

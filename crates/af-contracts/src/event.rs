@@ -1,4 +1,4 @@
-//! `RunEvent@5` — the append-only source of truth.
+//! `RunEvent@6` — the append-only source of truth.
 
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +13,8 @@ pub enum EventType {
     TaskTransitionV7,
     #[serde(rename = "TaskExecutionStarted@1")]
     TaskExecutionStartedV1,
+    #[serde(rename = "TaskGateDecided@1")]
+    TaskGateDecidedV1,
     #[serde(rename = "TaskGateRetried@1")]
     TaskGateRetriedV1,
     #[serde(rename = "TaskProviderEvent@1")]
@@ -76,9 +78,10 @@ pub enum EventType {
 }
 
 impl EventType {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::TaskTransitionV7,
         Self::TaskExecutionStartedV1,
+        Self::TaskGateDecidedV1,
         Self::TaskGateRetriedV1,
         Self::TaskProviderEventV1,
         Self::CheckCompletedV1,
@@ -115,6 +118,7 @@ impl EventType {
         match self {
             Self::TaskTransitionV7 => "TaskTransition@7",
             Self::TaskExecutionStartedV1 => "TaskExecutionStarted@1",
+            Self::TaskGateDecidedV1 => "TaskGateDecided@1",
             Self::TaskGateRetriedV1 => "TaskGateRetried@1",
             Self::TaskProviderEventV1 => "TaskProviderEvent@1",
             Self::CheckCompletedV1 => "CheckCompleted@1",
@@ -152,6 +156,7 @@ impl EventType {
         match self {
             Self::TaskTransitionV7 => ("TaskTransition", 7),
             Self::TaskExecutionStartedV1 => ("TaskExecutionStarted", 1),
+            Self::TaskGateDecidedV1 => ("TaskGateDecided", 1),
             Self::TaskGateRetriedV1 => ("TaskGateRetried", 1),
             Self::TaskProviderEventV1 => ("TaskProviderEvent", 1),
             Self::CheckCompletedV1 => ("CheckCompleted", 1),
@@ -230,6 +235,7 @@ impl std::str::FromStr for EventType {
         match value {
             "TaskTransition@7" => Ok(Self::TaskTransitionV7),
             "TaskExecutionStarted@1" => Ok(Self::TaskExecutionStartedV1),
+            "TaskGateDecided@1" => Ok(Self::TaskGateDecidedV1),
             "TaskGateRetried@1" => Ok(Self::TaskGateRetriedV1),
             "TaskProviderEvent@1" => Ok(Self::TaskProviderEventV1),
             "CheckCompleted@1" => Ok(Self::CheckCompletedV1),
@@ -274,7 +280,7 @@ impl std::str::FromStr for EventType {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(
     tag = "schema",
-    rename = "review.kernel/RunEvent@5",
+    rename = "review.kernel/RunEvent@6",
     deny_unknown_fields
 )]
 pub struct RunEvent {
@@ -327,7 +333,7 @@ impl<'de> Deserialize<'de> for RunEvent {
         #[derive(Deserialize)]
         #[serde(tag = "schema")]
         enum Wire {
-            #[serde(rename = "review.kernel/RunEvent@5")]
+            #[serde(rename = "review.kernel/RunEvent@6")]
             Current(#[serde(with = "RunEventFields")] RunEvent),
         }
         match Wire::deserialize(deserializer)? {
@@ -338,7 +344,7 @@ impl<'de> Deserialize<'de> for RunEvent {
 
 impl RunEvent {
     /// The closed envelope identity written in JSON and in the event Store.
-    pub const SCHEMA: &'static str = "review.kernel/RunEvent@5";
+    pub const SCHEMA: &'static str = "review.kernel/RunEvent@6";
 
     /// Split `Type@N` into its name and version.
     pub fn typed(&self) -> (&'static str, u32) {
@@ -399,6 +405,12 @@ pub fn validate_event_payload(
                 .map_err(|error| format!("TaskGateRetried@1: {error}"))?
                 .validate()
                 .map_err(|error| format!("TaskGateRetried@1: {error}"))
+        }
+        EventType::TaskGateDecidedV1 => {
+            serde_json::from_value::<crate::task::gate_decision::TaskGateDecidedV1>(payload.clone())
+                .map_err(|error| format!("TaskGateDecided@1: {error}"))?
+                .validate()
+                .map_err(|error| format!("TaskGateDecided@1: {error}"))
         }
         EventType::TaskProviderEventV1 => serde_json::from_value::<
             crate::task::provider_event::TaskProviderEventV1,

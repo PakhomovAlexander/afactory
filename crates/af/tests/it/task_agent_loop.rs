@@ -4557,17 +4557,17 @@ fn bounded_follower(
     }
 }
 
-/// The lines of `af task events`, each one `af/task-event@4` document, its events numbered
+/// The lines of `af task events`, each one `af/task-event@5` document, its events numbered
 /// without a gap from `first` and at most one terminal record, the last line.
 fn event_lines(text: &str, first: u64) -> Vec<Value> {
-    let schema = schemas::validator("task-event-v4.json");
+    let schema = schemas::validator("task-event-v5.json");
     let lines: Vec<Value> = text
         .lines()
         .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("not one line: {line}")))
         .collect();
     for (at, line) in lines.iter().enumerate() {
         schemas::valid(&schema, line);
-        assert_eq!(line["schema"], "af/task-event@4", "{line}");
+        assert_eq!(line["schema"], "af/task-event@5", "{line}");
         if line["record"] == "terminal" {
             assert_eq!(
                 at + 1,
@@ -5109,7 +5109,7 @@ fn a_planned_task_whose_starting_run_died_is_refused_at_a_later_poll() {
     std::io::BufRead::read_line(&mut stdout, &mut first).unwrap();
     let first: Value = serde_json::from_str(&first)
         .unwrap_or_else(|_| panic!("not one line at the first poll: {first:?}"));
-    assert_eq!(first["schema"], "af/task-event@4", "{first}");
+    assert_eq!(first["schema"], "af/task-event@5", "{first}");
     assert_eq!(first["record"], "event", "{first}");
     run.kill().unwrap();
     run.wait().unwrap();

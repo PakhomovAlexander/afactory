@@ -2,9 +2,10 @@
 
 AF can attach a named profile to an existing three-voter etcd v3.7.4 deployment. The metadata
 capability has its own readiness result. An optional [artifact topology](cluster-artifacts.md) enables filesystem replicas.
-Distributed Task execution, worker enrollment and drain require later integration. Existing standalone Tasks keep using their
-local Store and can start without a cluster profile. `af cluster` and `af cluster inbox` retain
-their Project discovery behavior.
+[Direct Task confirmation](cluster-artifacts.md#confirm-direct-task-placement) records a
+native plan in the attached namespace. Leased advertisements expose whether required worker
+placement is currently available. Standalone Tasks use their local Store and can start without
+a cluster profile. `af cluster` and `af cluster inbox` retain their Project discovery behavior.
 
 ## Bootstrap and recovery
 

@@ -79,28 +79,44 @@ impl TaskRuntime<'_, '_> {
             through_sequence: state.next_sequence,
             nodes,
         };
-        value.validate()?;
-        let refs = value
-            .references()
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>();
-        let id = self
-            .cas
-            .put_artifact(
-                TASK_RUN_REPORT_V3,
-                producer,
-                refs.into_iter().collect(),
-                None,
-                serde_json::to_value(&value).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?
-            .0;
-        self.store
-            .lock()
-            .expect("Task Store")
-            .record_task_run_report(self.cas, &self.lease, &id)
-            .map_err(|e| e.to_string())?;
-        Ok(id)
+        publish_run_report(
+            self.cas,
+            &mut self.store.lock().expect("Task Store"),
+            &self.lease,
+            value,
+        )
     }
+}
+
+/// Retain a typed scheduler report at the current native journal position.
+pub fn publish_run_report(
+    cas: &Cas,
+    store: &mut EventStore,
+    lease: &TaskLease,
+    value: TaskRunReportV1,
+) -> Result<String, String> {
+    value.validate()?;
+    let refs = value
+        .references()
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    let id = cas
+        .put_artifact(
+            TASK_RUN_REPORT_V3,
+            Producer::KernelOperation {
+                run_id: task_run_id(lease.task_id()).map_err(|e| e.to_string())?,
+                node_id: None,
+                operation_id: "task-run-report@1".into(),
+            },
+            refs.into_iter().collect(),
+            None,
+            serde_json::to_value(&value).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?
+        .0;
+    store
+        .record_task_run_report(cas, lease, &id)
+        .map_err(|e| e.to_string())?;
+    Ok(id)
 }

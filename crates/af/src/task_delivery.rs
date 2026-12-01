@@ -970,13 +970,23 @@ pub(super) fn list(options: InspectOptions, sizes: bool, attention: bool) -> Res
     print_task_list(&options, tasks, store)
 }
 
-pub(super) fn show(options: InspectOptions, checks: bool) -> Result<(), String> {
+pub(super) fn show(
+    options: InspectOptions,
+    checks: bool,
+    cluster_context: Option<&str>,
+) -> Result<(), String> {
     let repository = std::fs::canonicalize(&options.repo)
         .map_err(|error| format!("opening repository {}: {error}", options.repo.display()))?;
     let state = resolve_task_state(&options.state, &repository)?;
     let task_id = options.task_id.as_deref().expect("validated by parser");
-    if super::task_commands::show_if_common(task_id, &state, options.json, checks)
+    if super::task_commands::show_if_common(task_id, &state, options.json, checks, cluster_context)
         .map_err(|error| super::store_release::explain(&state, error))?
+    {
+        return Ok(());
+    }
+    if !checks
+        && let Some(context) = cluster_context
+        && super::cluster::direct_task::show(context, task_id, None, options.json)?
     {
         return Ok(());
     }

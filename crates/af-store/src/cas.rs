@@ -816,6 +816,17 @@ impl Cas {
         Ok(())
     }
 
+    /// File a verified object from an authenticated Task transport without changing its identity.
+    pub fn restore_object(&self, digest: &str, bytes: &[u8]) -> Result<(), CasError> {
+        if canonical::blob_content_id(bytes) == digest {
+            self.put(bytes)?;
+        } else {
+            decode_artifact_bytes(digest, bytes)?;
+            self.put_artifact_bytes(digest, bytes)?;
+        }
+        Ok(())
+    }
+
     pub fn get(&self, digest: &str) -> Result<Vec<u8>, CasError> {
         self.get_bounded(digest, u64::MAX)
     }

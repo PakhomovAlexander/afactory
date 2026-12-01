@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Cluster worker session and presence announcement",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "worker", "epoch", "host", "capability", "os", "arch"],
+  "properties": {
+    "schema": {"const": "af/cluster-worker-presence@1"},
+    "worker": {"$ref": "#/$defs/label"},
+    "epoch": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+    "host": {"$ref": "#/$defs/label"},
+    "capability": {"enum": ["compute", "build"]},
+    "os": {"$ref": "#/$defs/label"},
+    "arch": {"$ref": "#/$defs/label"}
+  },
+  "$defs": {
+    "label": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"}
+  }
+}

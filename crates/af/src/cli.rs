@@ -1395,6 +1395,17 @@ af task plan --file ../ticket.json --uncommitted --json   # needs: a Task file"
         /// Versioned Task JSON/TOML file to capture (keep it outside the checkout)
         #[arg(long, value_name = "FILE")]
         file: PathBuf,
+        /// Capture a named cluster context for this Task
+        #[arg(long, value_name = "NAME", help_heading = "Selector")]
+        context: Option<String>,
+        /// Require a compiled Worker or local Gate to run on the named cluster host
+        #[arg(
+            long,
+            value_name = "NODE=HOST",
+            requires = "context",
+            help_heading = "Selector"
+        )]
+        require_host: Vec<String>,
         /// Capture local Worker tuning for this Task (default: the Workspace's bindings file)
         #[arg(long, value_name = "FILE")]
         bindings: Option<PathBuf>,
@@ -1584,6 +1595,14 @@ af task run NEW_ID --from TASK_ID   # needs: a finished reviewed Task TASK_ID\n 
     Run {
         /// Task id
         task_id: String,
+        /// Select the captured cluster context and confirm the exact plan there
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "confirm_plan",
+            conflicts_with = "wake_route"
+        )]
+        context: Option<String>,
         /// Plan TASK_ID as a new Task that continues the finished Task TASK from its reviewed
         /// candidate: that review round's candidate Snapshot is the new source, its reviewer
         /// findings and evaluator verdict the implementer's `findings` input, and TASK's Task
@@ -1702,7 +1721,7 @@ af task status TASK_ID --json   # needs: a Task"
     /// Follow a Task as JSON lines: each event of its log, then one terminal record
     #[command(
         long_about = "Print the events a Task's log records as JSON lines on stdout, one \
-`af/task-event@4` document per line, and follow the Task until it settles — no writer holds it \
+`af/task-event@5` document per line, and follow the Task until it settles — no writer holds it \
 and no run of this host is starting — then print one terminal record and exit with the Task's \
 exit code, as `af task wait` does: its outcome's (`af help exit-codes`), 4 for a Task that waits \
 for a person.\n\nAn event line (`record: event`) is one event of the Task's log, in the order \
@@ -2035,7 +2054,10 @@ of their whole diagnostic and stderr, and as the last line the one command to ru
 cold, its warm layer (key, lock, source groups, build and test phases, an eviction and its \
 cause), the step that stopped it, the wall the kernel stopped it at (`stopped at its 90 min wall \
 after 88 min`, and what to do next) or `never started`, its failing and flaky tests and the \
-last 40 lines of its stderr; with --json, one `af/task-checks@4` document.",
+last 40 lines of its stderr; with --json, one `af/task-checks@4` document.\n\n\
+With --context, a confirmed direct Task can be read from the attached cluster even when \
+this client has no local Task Store. --json prints one `af/cluster-task-status@6` document \
+for the cluster confirmation, observed placement, execution and Decision.",
         after_long_help = "Examples:\n  af task show pagination-cli   # needs: Task pagination-cli\n  \
 af task show pagination-cli --checks   # needs: Task pagination-cli\n  \
 af task show pagination-cli --json   # needs: Task pagination-cli"
@@ -2043,6 +2065,9 @@ af task show pagination-cli --json   # needs: Task pagination-cli"
     Show {
         /// Task id
         task_id: String,
+        /// Read the Task in this cluster context
+        #[arg(long, value_name = "NAME", help_heading = "Selector")]
+        context: Option<String>,
         /// Print the gate's last check receipt: each check, its failing tests and its stderr
         #[arg(long)]
         checks: bool,

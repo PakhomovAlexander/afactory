@@ -955,6 +955,7 @@ pub(crate) fn detach(
     wake_route: Option<&Path>,
 ) -> Result<i32, String> {
     let opened = open_task(id, &inspect.repo, inspect.state.as_deref())?;
+    crate::cluster::placement::refuse_local_execution(&opened.cas, &opened.task.revision)?;
     // Parent commits before creating any child. The child receives neither capability nor
     // registration flag. An interrupted launch remains intent only; no driver can respawn it.
     if let Some(grant) = wake_route {

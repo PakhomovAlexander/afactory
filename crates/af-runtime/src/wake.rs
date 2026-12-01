@@ -233,6 +233,8 @@ fn boundary(event: &RunEvent) -> WakeBoundaryV1 {
 fn policy_time(event: &RunEvent) -> Result<u64, StoreError> {
     if stored::is_execution_started(event) {
         Ok(stored::read_execution_started(event)?.now_unix_ms)
+    } else if event.event_type == af_contracts::EventType::TaskGateDecidedV1 {
+        Ok(stored::read_gate_decision(event)?.now_unix_ms)
     } else if stored::is_provider_event(event) {
         Ok(stored::read_provider_event(event)?.now_unix_ms)
     } else if stored::gate_retry::is_gate_retried(event) {

@@ -27,7 +27,9 @@ pub(super) const READ_SLOTS: usize = 8;
 const BUFFER: usize = 64 * 1024;
 const FORMAT: &str = "af/cluster-artifacts@4";
 
-pub(crate) use native::{TaskInput, TaskInputs, load_task_inputs, prepare_task_input};
+pub(crate) use native::{
+    NodeInputs, TaskInput, TaskInputs, load_task_inputs, prepare_task_input, select_context,
+};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -36,7 +38,7 @@ pub(super) struct Object {
     generation: String,
     namespace: String,
     pub(super) version: String,
-    content_id: String,
+    pub(super) content_id: String,
     length: u64,
 }
 
@@ -450,6 +452,7 @@ pub(crate) fn run(args: ArtifactArgs) -> i32 {
                             &record,
                             bytes.path(),
                             grants.write_key.as_deref().ok_or(Failure::Unauthorized)?,
+                            |_| Ok((vec![], vec![])),
                         )
                     }
                     Command::Release { .. } => {
@@ -592,6 +595,16 @@ impl Catalog<'_> {
     }
 
     fn publish(&self, version: &str, source: &Path, key: &Path) -> Result<Value> {
+        self.publish_with(version, source, key, |_| Ok((vec![], vec![])))
+    }
+
+    fn publish_with(
+        &self,
+        version: &str,
+        source: &Path,
+        key: &Path,
+        prepare_commit: impl Fn(&Object) -> Result<(Vec<Value>, Vec<Value>)>,
+    ) -> Result<Value> {
         use std::io::Read;
         transport::require_credential(key)?;
         let file = open_regular(source)?;
@@ -625,10 +638,16 @@ impl Catalog<'_> {
         if !matches!(record.state, State::Staging) {
             return Err(Failure::Conflict);
         }
-        self.commit(&record, snapshot.path(), key)
+        self.commit(&record, snapshot.path(), key, prepare_commit)
     }
 
-    fn commit(&self, record: &Record, source: &Path, key: &Path) -> Result<Value> {
+    fn commit(
+        &self,
+        record: &Record,
+        source: &Path,
+        key: &Path,
+        prepare_commit: impl Fn(&Object) -> Result<(Vec<Value>, Vec<Value>)>,
+    ) -> Result<Value> {
         let mut receipts = BTreeMap::new();
         let mut last_failure = Failure::MissingReplicaQuorum;
         for (replica, endpoint) in &self.topology.replicas {
@@ -645,9 +664,9 @@ impl Catalog<'_> {
         if receipts.len() < 2 {
             return Err(last_failure);
         }
-        let committed = self
-            .client
-            .commit_artifact(self.topology, record, receipts)?;
+        let committed =
+            self.client
+                .commit_artifact_with(self.topology, record, receipts, prepare_commit)?;
         self.validate(&committed)?;
         Ok(self.describe(&committed))
     }
@@ -778,7 +797,115 @@ impl Catalog<'_> {
     }
 }
 
-fn require_metadata_credentials(profile: &Profile) -> Result<()> {
+pub(super) fn bound_direct_package(length: u64) -> std::result::Result<(), String> {
+    if length > MAX_BYTES {
+        return Err("The direct Task package exceeds the artifact size limit".into());
+    }
+    Ok(())
+}
+
+pub(super) fn local_direct_digest(path: &Path) -> Result<String> {
+    let mut file = open_regular(path)?;
+    raw_id(&mut file, MAX_BYTES).map(|(digest, _)| digest)
+}
+
+pub(super) fn publish_direct(
+    context: &str,
+    profile: &Profile,
+    client: &Client<'_>,
+    version: &str,
+    source: &Path,
+) -> Result<Object> {
+    publish_direct_with(context, profile, client, version, source, |_| {
+        Ok((vec![], vec![]))
+    })
+}
+
+pub(super) fn publish_direct_with(
+    context: &str,
+    profile: &Profile,
+    client: &Client<'_>,
+    version: &str,
+    source: &Path,
+    prepare_commit: impl Fn(&Object) -> Result<(Vec<Value>, Vec<Value>)>,
+) -> Result<Object> {
+    let topology = Topology::load(context, profile)?.ok_or(Failure::NotAttached)?;
+    let grants = Grants::load(context)?;
+    let catalog = Catalog {
+        profile,
+        topology: &topology,
+        client,
+    };
+    catalog.publish_with(
+        version,
+        source,
+        grants.write_key.as_deref().ok_or(Failure::Unauthorized)?,
+        prepare_commit,
+    )?;
+    Ok(catalog.resolve(version)?.object)
+}
+
+pub(super) fn direct_object(
+    context: &str,
+    profile: &Profile,
+    client: &Client<'_>,
+    version: &str,
+) -> Result<Object> {
+    let topology = Topology::load(context, profile)?.ok_or(Failure::NotAttached)?;
+    let catalog = Catalog {
+        profile,
+        topology: &topology,
+        client,
+    };
+    Ok(catalog.resolve(version)?.object)
+}
+
+pub(super) fn read_direct<T>(
+    context: &str,
+    profile: &Profile,
+    client: &Client<'_>,
+    object: &Object,
+    read: impl FnOnce(&Path) -> T,
+) -> Result<T> {
+    let topology = Topology::load(context, profile)?.ok_or(Failure::NotAttached)?;
+    let grants = Grants::load(context)?;
+    let catalog = Catalog {
+        profile,
+        topology: &topology,
+        client,
+    };
+    let record = catalog.resolve(&object.version)?;
+    if &record.object != object {
+        return Err(Failure::IdentityMismatch);
+    }
+    let bytes = catalog.fetch(
+        &record,
+        grants.read_key.as_deref().ok_or(Failure::Unauthorized)?,
+        None,
+    )?;
+    Ok(read(bytes.path()))
+}
+
+pub(super) fn check_direct_object(
+    context: &str,
+    profile: &Profile,
+    client: &Client<'_>,
+    object: &Object,
+) -> Result<Vec<Value>> {
+    let topology = Topology::load(context, profile)?.ok_or(Failure::NotAttached)?;
+    let catalog = Catalog {
+        profile,
+        topology: &topology,
+        client,
+    };
+    let record = catalog.resolve(&object.version)?;
+    if &record.object != object {
+        return Err(Failure::IdentityMismatch);
+    }
+    client.check_direct_artifact(&topology, &record)
+}
+
+pub(super) fn require_metadata_credentials(profile: &Profile) -> Result<()> {
     let tls = &profile.tls;
     if [&tls.ca, &tls.certificate, &tls.private_key]
         .into_iter()

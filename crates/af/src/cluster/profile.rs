@@ -150,11 +150,28 @@ impl Profile {
     }
 
     pub fn plan_id(&self, context: &str) -> String {
+        let profile = serde_json::to_vec(self).expect("serializable cluster profile");
+        Self::profile_id(b"af/cluster-attach-plan@1", context, &profile)
+    }
+
+    /// Pin shared deployment configuration while allowing each client its own TLS grant.
+    pub fn namespace_id(&self, context: &str) -> String {
+        let mut profile = serde_json::to_value(self).expect("serializable cluster profile");
+        profile
+            .as_object_mut()
+            .expect("profile object")
+            .remove("tls");
+        let profile = serde_json::to_vec(&profile).expect("serializable cluster profile");
+        Self::profile_id(b"af/cluster-task-namespace@1", context, &profile)
+    }
+
+    fn profile_id(domain: &[u8], context: &str, profile: &[u8]) -> String {
         let mut digest = Sha256::new();
-        digest.update(b"af/cluster-attach-plan@1\0");
+        digest.update(domain);
+        digest.update(b"\0");
         digest.update(context);
         digest.update(b"\0");
-        digest.update(serde_json::to_vec(self).expect("serializable cluster profile"));
+        digest.update(profile);
         use std::fmt::Write;
         let mut plan = String::from("sha256:");
         for byte in digest.finalize() {

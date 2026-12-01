@@ -30,7 +30,7 @@ use af_contracts::{
 };
 use serde_json::{Value, json};
 
-const SCHEMAS: [&str; 281] = [
+const SCHEMAS: [&str; 282] = [
     "task-wake-traversal-v1.json",
     "task-wake-route-traversal-v1.json",
     "task-wake-pi-config-v1.json",
@@ -94,7 +94,7 @@ const SCHEMAS: [&str; 281] = [
     "task-status-v3.json",
     "task-detached-v4.json",
     "task-cancelled-v3.json",
-    "task-event-v4.json",
+    "task-event-v5.json",
     "task-run-process-v1.json",
     "task-cancel-request-v1.json",
     "task-delivery-proof-v1.json",
@@ -251,6 +251,7 @@ const SCHEMAS: [&str; 281] = [
     "task-transition-v7.json",
     "task-collected-v1.json",
     "task-gate-cleanup-v1.json",
+    "task-gate-decided-v1.json",
     "task-storage-sweep-v2.json",
     "task-execution-started-v1.json",
     "task-provider-event-v1.json",
@@ -290,7 +291,7 @@ const SCHEMAS: [&str; 281] = [
     "review-slice-v1.json",
     "reviewer-result-v2.json",
     "resolution-challenge-v1.json",
-    "run-event-v5.json",
+    "run-event-v6.json",
     "backlog-batch-audit-v3.json",
     "backlog-assessment-v2.json",
     "backlog-collected-batch-v3.json",
@@ -2031,14 +2032,14 @@ fn run_event_roundtrips() {
         payload: json!({ "severity": "major" }),
     };
     let value = serde_json::to_value(&event).unwrap();
-    assert_valid("run-event-v5.json", &value);
+    assert_valid("run-event-v6.json", &value);
     assert_eq!(serde_json::from_value::<RunEvent>(value).unwrap(), event);
     assert_eq!(event.typed(), ("FindingReported", 1));
 }
 
 #[test]
 fn run_event_schema_and_rust_vocabulary_are_identical() {
-    let schema = schema("run-event-v5.json");
+    let schema = schema("run-event-v6.json");
     let declared = schema["properties"]["type"]["enum"].as_array().unwrap();
     let rust: Vec<Value> = EventType::ALL
         .into_iter()
@@ -2669,7 +2670,7 @@ fn an_execution_marker_is_its_own_task_log_event() {
     };
     let wire = serde_json::to_value(&event).unwrap();
     assert_eq!(wire["type"], "TaskExecutionStarted@1");
-    assert_valid("run-event-v5.json", &wire);
+    assert_valid("run-event-v6.json", &wire);
     assert_eq!(
         serde_json::from_value::<RunEvent>(wire.clone()).unwrap(),
         event
@@ -2709,7 +2710,7 @@ fn an_execution_marker_is_its_own_task_log_event() {
         assert_invalid("task-execution-started-v1.json", &forged, why);
         let mut wrapped = wire.clone();
         wrapped["payload"] = forged.clone();
-        assert_invalid("run-event-v5.json", &wrapped, why);
+        assert_invalid("run-event-v6.json", &wrapped, why);
         assert!(
             af_contracts::event::validate_event_payload(EventType::TaskExecutionStartedV1, &forged)
                 .is_err(),
@@ -3195,7 +3196,7 @@ fn retired_warm_set_and_session_contracts_are_refused() {
         );
         assert!(serde_json::from_value::<EventType>(json!(retired)).is_err());
         let event = json!({
-            "schema": "review.kernel/RunEvent@5", "event_id": "b".repeat(26),
+            "schema": "review.kernel/RunEvent@6", "event_id": "b".repeat(26),
             "run_id": "run",
             "sequence": 8,
             "type": retired,
@@ -3203,7 +3204,7 @@ fn retired_warm_set_and_session_contracts_are_refused() {
             "artifact_refs": [],
             "payload": {},
         });
-        assert_invalid("run-event-v5.json", &event, retired);
+        assert_invalid("run-event-v6.json", &event, retired);
     }
     assert_eq!(
         af_contracts::contract::WARM_SET_V3,
@@ -3763,7 +3764,7 @@ fn a_provider_event_is_its_own_task_log_event() {
         })
         .unwrap();
         assert_eq!(wire["type"], "TaskProviderEvent@1");
-        assert_valid("run-event-v5.json", &wire);
+        assert_valid("run-event-v6.json", &wire);
     }
     let base = serde_json::to_value(TaskProviderEventV1::new(
         "cli-4242",
@@ -4026,13 +4027,13 @@ fn implementation_evaluation_input_requires_testing_and_closed_typed_envelopes()
 
 #[test]
 fn retired_campaign_bootstrap_and_prior_event_envelopes_fail_closed() {
-    let current = json!({"schema":"review.kernel/RunEvent@5","event_id":"a".repeat(26),"run_id":"run","sequence":0,"type":"SourceCaptured@1","occurred_at":"2026-11-10T00:00:00Z","payload":{}});
-    assert_valid("run-event-v5.json", &current);
+    let current = json!({"schema":"review.kernel/RunEvent@6","event_id":"a".repeat(26),"run_id":"run","sequence":0,"type":"SourceCaptured@1","occurred_at":"2026-11-10T00:00:00Z","payload":{}});
+    assert_valid("run-event-v6.json", &current);
     serde_json::from_value::<RunEvent>(current.clone()).unwrap();
     let mut unversioned = current.clone();
     unversioned.as_object_mut().unwrap().remove("schema");
     assert_invalid(
-        "run-event-v5.json",
+        "run-event-v6.json",
         &unversioned,
         "retired unversioned envelope",
     );
@@ -4042,10 +4043,11 @@ fn retired_campaign_bootstrap_and_prior_event_envelopes_fail_closed() {
         "review.kernel/RunEvent@2",
         "review.kernel/RunEvent@3",
         "review.kernel/RunEvent@4",
+        "review.kernel/RunEvent@5",
     ] {
         let mut value = current.clone();
         value["schema"] = json!(old);
-        assert_invalid("run-event-v5.json", &value, old);
+        assert_invalid("run-event-v6.json", &value, old);
         assert!(serde_json::from_value::<RunEvent>(value).is_err());
     }
     for old in [
@@ -4055,7 +4057,7 @@ fn retired_campaign_bootstrap_and_prior_event_envelopes_fail_closed() {
     ] {
         let mut value = current.clone();
         value["type"] = json!(old);
-        assert_invalid("run-event-v5.json", &value, old);
+        assert_invalid("run-event-v6.json", &value, old);
         assert!(serde_json::from_value::<RunEvent>(value).is_err());
     }
 }
@@ -4105,8 +4107,8 @@ fn scenario_template_pin_event_has_exact_reference_schema_parity() {
             false,
         ),
     ] {
-        let wire = json!({"schema":"review.kernel/RunEvent@5","event_id":"01jd8m4qz9k7v3n2p6r8t0w1xy","run_id":"scenario-template-fixture","sequence":0,"type":"ScenarioTemplatePinned@1","occurred_at":"2026-11-13T00:00:00Z","payload":payload});
-        assert_eq!(validator("run-event-v5.json").is_valid(&wire), accepted);
+        let wire = json!({"schema":"review.kernel/RunEvent@6","event_id":"01jd8m4qz9k7v3n2p6r8t0w1xy","run_id":"scenario-template-fixture","sequence":0,"type":"ScenarioTemplatePinned@1","occurred_at":"2026-11-13T00:00:00Z","payload":payload});
+        assert_eq!(validator("run-event-v6.json").is_valid(&wire), accepted);
         assert_eq!(
             af_contracts::event::validate_event_payload(
                 EventType::ScenarioTemplatePinnedV1,
@@ -4119,3 +4121,55 @@ fn scenario_template_pin_event_has_exact_reference_schema_parity() {
 }
 #[path = "schema_parity/ci_health.rs"]
 mod ci_health;
+
+#[test]
+fn native_gate_decision_is_closed_in_the_task_journal() {
+    use af_contracts::task::gate_decision::{GateChoice, TaskGateDecidedV1};
+
+    let receipt = format!("sha256:{}", "a".repeat(64));
+    for choice in [GateChoice::Accept, GateChoice::Reject] {
+        let decision = TaskGateDecidedV1 {
+            writer: "cluster-10".into(),
+            epoch: 3,
+            now_unix_ms: 100,
+            decision_id: "original-task".into(),
+            receipt_id: receipt.clone(),
+            choice,
+        };
+        let payload = serde_json::to_value(&decision).unwrap();
+        assert_valid("task-gate-decided-v1.json", &payload);
+        let wire = serde_json::to_value(RunEvent {
+            event_id: "a".repeat(26),
+            run_id: "task:original-task".into(),
+            sequence: 4,
+            event_type: EventType::TaskGateDecidedV1,
+            occurred_at: "2026-11-30T00:00:00Z".into(),
+            node_id: None,
+            attempt_id: None,
+            causation_id: None,
+            correlation_id: None,
+            artifact_refs: vec![receipt.clone()],
+            payload,
+        })
+        .unwrap();
+        assert_valid("run-event-v6.json", &wire);
+        for (field, bad) in [
+            ("decision_id", json!("-bad")),
+            ("receipt_id", json!("unspecified")),
+            ("choice", json!("retry")),
+            ("epoch", json!(0)),
+            ("unexpected", json!(true)),
+        ] {
+            let mut invalid = wire.clone();
+            invalid["payload"][field] = bad;
+            assert_invalid("run-event-v6.json", &invalid, field);
+            assert!(
+                af_contracts::event::validate_event_payload(
+                    EventType::TaskGateDecidedV1,
+                    &invalid["payload"]
+                )
+                .is_err()
+            );
+        }
+    }
+}

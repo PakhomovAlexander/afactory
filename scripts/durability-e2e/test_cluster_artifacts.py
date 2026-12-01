@@ -1,7 +1,9 @@
 """Check that the native artifact trial judge rejects planted false successes."""
 
+import argparse
 import base64
 import copy
+import fcntl
 import hashlib
 import json
 import os
@@ -18,7 +20,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_receipts as receipts  # noqa: E402
-from cluster_artifacts import FIXTURE, Trial, refused, success  # noqa: E402
+from cluster_artifacts import FIXTURE, NODES, Trial, copy_task_fixture, refused, success  # noqa: E402
 
 
 BINARY = os.environ.get("AF_CLUSTER_TEST_BINARY")
@@ -69,7 +71,7 @@ def replica_wire(root, args):
     return 0
 
 
-def offline_trial(root):
+def offline_trial(root, *, budget=10):
     curl = root / "curl"
     shutil.copyfile(Path(__file__).with_name("cluster_metadata_fixture.py"), curl)
     curl.chmod(0o700)
@@ -86,7 +88,7 @@ def offline_trial(root):
     for name in ("ca", "certificate", "private_key", "access"):
         (root / name).touch(mode=0o600)
     profile = {"schema": "af/cluster-profile@1", "etcd_version": "3.7.4", "cluster_id": "123",
-               "generation": "g1", "namespace": "work-build", "slots": 10, "budget": 10,
+               "generation": "g1", "namespace": "work-build", "slots": 10, "budget": budget,
                "tls": {name: str(root / name) for name in ("ca", "certificate", "private_key")},
                "recovery_ref": "fixture", "voters": voters}
     state = curl.with_suffix(".json")
@@ -256,6 +258,700 @@ class TrialJudge(unittest.TestCase):
 
 @unittest.skipUnless(BINARY, "set AF_CLUSTER_TEST_BINARY for the native wire fixture")
 class NativeAdmission(unittest.TestCase):
+    def test_direct_task_simulates_placement_and_survives_compute_loss(self):
+        self.direct_trial("accept")
+
+    def test_direct_task_records_native_rejection(self):
+        self.direct_trial("reject")
+
+    def test_candidate_upload_requires_replica_quorum_before_publishing(self):
+        for mode in ("before_candidate_staging", "candidate_without_quorum"):
+            with self.subTest(mode=mode):
+                self.direct_trial(mode)
+
+    def direct_trial(self, mode):
+        scratch_base = os.environ.get("AF_CHECK_SCRATCH") or os.environ.get("TMPDIR")
+        if not scratch_base:
+            scratch_base = Path(__file__).resolve().parents[2] / ".scratch"
+            scratch_base.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch_base) as scratch:
+            root = Path(scratch).resolve()
+            # No provider credentials are inherited by either native worker process.
+            env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
+            env.update(PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
+                       AF_TEST_WAKE_ACCOUNT_HOME=str(root))
+            with patch.dict(os.environ, env, clear=True):
+                self.check_direct_placement(offline_trial(root, budget=1500), mode)
+
+    def check_direct_placement(self, trial, mode):
+        repo = trial.root / "repo"
+        copy_task_fixture(repo)
+        ticket = repo / "ticket.json"
+        definition = json.loads(ticket.read_bytes())
+        task = definition["task_id"]
+        policy = repo / ".af/code-policy.toml"
+        text = policy.read_text(encoding="utf-8")
+        text = text.replace("import pagination; assert pagination",
+                            "import os, pagination; print('cold-gate-pid', os.getpid()); assert pagination")
+        policy.write_text(text, encoding="utf-8")
+        trial.commit_task_fixture(repo)
+        selectors = ("--repo", str(repo), "--state", str(trial.root / "native"))
+        plan = ("task", "plan", "--file", str(ticket), "--context", "lab")
+        gate = NODES["gate"]
+        host = ("--require-host", f"{gate}=macbook")
+        invalid = trial.invoke(*plan, "--require-host", "root.nodes.absent=macbook", *selectors)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("must name a compiled Worker or local Gate", invalid.stderr)
+        preview = trial.require(trial.invoke(*plan, *host, *selectors))
+        self.assertIn(f"{gate}: build, requires host=macbook", preview)
+        self.assertIn(f"{NODES['work']}: compute", preview)
+        self.assertIn("Task source Snapshot: sha256:", preview)
+        self.assertIn("tokens total", preview)
+        captured = json.loads(trial.require(trial.invoke(*plan, *host, "--json", *selectors)))
+        run = ("task", "run", task, "--confirm-plan", captured["plan_id"])
+        context = ("--context", "lab")
+        for args, message in (
+            (run, "require --context and --confirm-plan"),
+            ((*run, "--context", "elsewhere"), "captured cluster context lab"),
+            ((*run, *context), "not_attached"),
+            ((*run, *context, "--detach"), "needs foreground run with --confirm-plan"),
+            ((*plan, "--require-host", f"{gate}=different"), "different cluster placement"),
+        ):
+            result = trial.invoke(*args, *selectors)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(message, result.stderr)
+
+        success(trial.call("init", "--infra", "lab", "--apply", trial.plan["plan_id"]))
+        wrong_plan = trial.invoke("task", "run", task, "--confirm-plan", "sha256:" + "b" * 64,
+                                  *context, *selectors)
+        self.assertNotEqual(wrong_plan.returncode, 0)
+        self.assertIn("Plan confirmation differs", wrong_plan.stderr)
+        state_file = trial.root / "curl.json"
+        state = json.loads(state_file.read_bytes())
+        capacity_key = next(key for key in state["rows"] if key.endswith("/capacity"))
+        capacity = state["rows"][capacity_key]
+        key_suffix = f"/direct-tasks/{task}"
+        self.assertFalse(any(key.endswith(key_suffix) for key in state["rows"]))
+        state["drop"] = {"operation": task, "commit": True, "key_suffix": key_suffix}
+        state_file.write_text(json.dumps(state), encoding="utf-8")
+        lost = trial.invoke(*run, *context, *selectors)
+        self.assertNotEqual(lost.returncode, 0)
+        self.assertIn("ambiguous", lost.stderr)
+        state = json.loads(state_file.read_bytes())
+        self.assertTrue(state.pop("fault")["forwarded"])
+        del state["drop"]
+        state_file.write_text(json.dumps(state), encoding="utf-8")
+
+        # A new CLI process with neither checkout nor Store reads the original Task ID.
+        client_root = trial.root / "client"
+        client_root.mkdir()
+        cold = ("--repo", str(client_root), "--state", str(trial.root / "cold"))
+        show = ("task", "show", task, *context, "--json")
+        receipt = json.loads(trial.require(trial.invoke(*show, *cold)))
+        self.assertEqual(receipt["schema"], "af/cluster-task-status@6")
+        self.assertEqual(receipt["status"], "placement_wait")
+        self.assertEqual(receipt["missing_hosts"], {gate: "macbook"})
+        record = receipt["confirmation"]
+        self.assertEqual(record["task_id"], task)
+        self.assertEqual(record["plan_id"], captured["plan_id"])
+        self.assertEqual(record["steps"][gate], {"capability": "build", "required_host": "macbook"})
+        self.assertEqual(record["steps"][NODES["work"]],
+                         {"capability": "compute", "required_host": None})
+        self.assertEqual(json.loads(trial.require(trial.invoke(*show, *selectors))), receipt)
+        self.assertEqual(json.loads(trial.require(
+            trial.invoke(*run, *context, "--json", *cold))), receipt)
+        replay = json.loads(trial.require(trial.invoke(*run, *context, "--json", *selectors)))
+        self.assertEqual(replay, receipt)
+
+        # Reconnect using independent client credential references. The submitter's
+        # captured attach-plan confirmation still requires its original profile.
+        profile = trial.args.config / "af" / "clusters" / "lab.json"
+        original = json.loads(profile.read_bytes())
+        reconnect = copy.deepcopy(original)
+        for key, source in original["tls"].items():
+            destination = trial.root / f"reconnect-{key}"
+            shutil.copyfile(source, destination)
+            destination.chmod(0o600)
+            reconnect["tls"][key] = str(destination)
+        profile.write_text(json.dumps(reconnect), encoding="utf-8")
+        try:
+            self.assertEqual(json.loads(trial.require(trial.invoke(*show, *cold))), receipt)
+            refused_confirm = trial.invoke(*run, *context, *selectors)
+            self.assertNotEqual(refused_confirm.returncode, 0)
+            self.assertIn("attach profile differs", refused_confirm.stderr)
+            changed = copy.deepcopy(reconnect)
+            changed["voters"]["a"]["storage_ref"] = "different-disk"
+            profile.write_text(json.dumps(changed), encoding="utf-8")
+            refused_show = trial.invoke(*show, *cold)
+            self.assertNotEqual(refused_show.returncode, 0)
+            self.assertIn("invalid_response", refused_show.stderr)
+        finally:
+            profile.write_text(json.dumps(original), encoding="utf-8")
+
+        rows = json.loads(state_file.read_bytes())["rows"]
+        confirmation, = (row for key, row in rows.items() if key.endswith(key_suffix))
+        self.assertEqual(json.loads(base64.b64decode(confirmation["value"])), record)
+        self.assertEqual(confirmation["version"], "1")
+        self.assertEqual(rows[capacity_key], capacity)
+        dispatch, = (row for key, row in rows.items() if key.endswith(f"/direct-dispatch/{task}"))
+        self.assertEqual(json.loads(base64.b64decode(dispatch["value"]))["stage"],
+                         {"phase": "compute_queued"})
+        self.assertEqual(dispatch["mod_revision"], confirmation["mod_revision"])
+
+        # An independent Store with the same Task spelling cannot overwrite the receipt.
+        other = ("--repo", str(repo), "--state", str(trial.root / "other"))
+        alternate = json.loads(trial.require(trial.invoke(*plan, *host, "--json", *other)))
+        collision = trial.invoke("task", "run", task, "--confirm-plan", alternate["plan_id"],
+                                 *context, *other)
+        self.assertNotEqual(collision.returncode, 0)
+        self.assertIn("retry_mismatch", collision.stderr)
+
+        self.check_worker_presence(trial, show, cold, gate, record)
+        self.check_direct_execution(trial, task, show, cold, definition["limits"]["tokens"], mode)
+
+        state = json.loads(state_file.read_bytes())
+        state["outage"] = "a"
+        state_file.write_text(json.dumps(state), encoding="utf-8")
+        outage = trial.invoke(*show, *cold)
+        self.assertNotEqual(outage.returncode, 0)
+        self.assertIn("unavailable", outage.stderr)
+
+        changed = json.loads(profile.read_bytes())
+        changed["generation"] = "replacement"
+        profile.write_text(json.dumps(changed), encoding="utf-8")
+        result = trial.invoke(*run, "--context", "lab", *selectors)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("attach profile differs", result.stderr)
+        profile.unlink()
+        shown = trial.require(trial.invoke("task", "show", task, *selectors))
+        self.assertIn(captured["plan_id"], shown)
+        self.assertIn(f"{gate}: build, requires host=macbook", shown)
+        self.assertIn("Task token ceiling", shown)
+        inspected = json.loads(trial.require(trial.invoke(
+            "task", "show", task, "--json", *selectors)))
+        self.assertEqual(inspected["attempts"], 0)
+        self.assertIsNone(inspected["clock"]["started_unix_ms"])
+
+    def check_worker_presence(self, trial, show, cold, gate, record):
+        def advance(operation, worker, expected_epoch):
+            request = trial.request(operation, "advance_epoch", worker=worker,
+                                    expected_epoch=expected_epoch)
+            success(trial.metadata("apply", "--request", str(request)))
+
+        def advertise(worker, epoch, host, capability):
+            return trial.invoke("cluster", "worker", "advertise", "--context", "lab",
+                                "--worker", worker, "--epoch", str(epoch), "--host", host,
+                                "--capability", capability)
+
+        def status(expected, missing_hosts):
+            current = json.loads(trial.require(trial.invoke(*show, *cold)))
+            self.assertEqual(current["status"], expected)
+            self.assertEqual(current["missing_hosts"], missing_hosts)
+            self.assertEqual(current["confirmation"], record)
+
+        advance("start-not-mac", "not-mac", 0)
+        advance("start-other-capability", "other-capability", 0)
+        advance("start-mac", "mac", 0)
+        trial.require(advertise("not-mac", 1, "linux-builder", "build"))
+        trial.require(advertise("other-capability", 1, "macbook", "compute"))
+        status("placement_wait", {gate: "macbook"})
+
+        trial.require(advertise("mac", 1, "macbook", "build"))
+        status("compute_queued", {})
+        state_file = trial.root / "curl.json"
+        state = json.loads(state_file.read_bytes())
+        (presence,) = (row for key, row in state["rows"].items()
+                       if key.endswith("/worker-presence/mac"))
+        # Expire the lease in the wire fixture without a wall-clock sleep.
+        state["rows"] = {key: row for key, row in state["rows"].items()
+                         if row.get("lease") != presence["lease"]}
+        state["revision"] += 1
+        state_file.write_text(json.dumps(state), encoding="utf-8")
+        status("placement_wait", {gate: "macbook"})
+        changed = advertise("mac", 1, "different", "build")
+        self.assertNotEqual(changed.returncode, 0)
+        self.assertIn("retry_mismatch", changed.stderr)
+        trial.require(advertise("mac", 1, "macbook", "build"))
+        status("compute_queued", {})
+
+        advance("replace-mac-epoch", "mac", 1)
+        stale = advertise("mac", 1, "macbook", "build")
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn("stale_epoch", stale.stderr)
+        status("placement_wait", {gate: "macbook"})
+        trial.require(advertise("mac", 2, "macbook", "build"))
+        status("compute_queued", {})
+
+    def check_direct_execution(self, trial, task, show, cold, token_limit, mode):
+        root = trial.root
+        state_path = root / "curl.json"
+        worker = ("cluster", "worker")
+
+        def state():
+            return json.loads(state_path.read_bytes())
+
+        def save(data):
+            state_path.write_text(json.dumps(data), encoding="utf-8")
+
+        def row(data, suffix):
+            key, = (key for key in data["rows"] if key.endswith(suffix))
+            return data["rows"][key]
+
+        def status(phase):
+            receipt = json.loads(trial.require(trial.invoke(*show, *cold)))
+            self.assertEqual(receipt["status"], phase, receipt)
+            return receipt
+
+        def rejected(result, reason):
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(reason, result.stderr)
+
+        def run(machine, epoch, *args, worker_state=None, **kwargs):
+            return trial.invoke(*worker, "run", task, "--context", "lab",
+                                "--worker", machine, "--epoch", str(epoch), *args,
+                                worker_state=worker_state or root / f"worker-{machine}", **kwargs)
+
+        def advertise(machine, epoch, host, capability):
+            trial.require(trial.invoke(*worker, "advertise", "--context", "lab",
+                                      "--worker", machine, "--epoch", str(epoch),
+                                      "--host", host, "--capability", capability))
+
+        def wait_for(marker, child):
+            deadline = time.monotonic() + 40
+            while not marker.exists():
+                if child.poll() is not None:
+                    _, diagnostic = child.communicate()
+                    self.fail(f"AF exited before {marker}: {diagnostic}")
+                if time.monotonic() >= deadline:
+                    self.fail(f"AF failed to reach {marker}")
+                time.sleep(0.01)
+
+        def wait_at(barrier, child):
+            wait_for(barrier / "ready", child)
+
+        # The eligible build host goes to sleep after the placement-only checks above.
+        data = state()
+        mac = row(data, "/worker-presence/mac")
+        data["rows"] = {key: value for key, value in data["rows"].items()
+                        if value.get("lease") != mac["lease"]}
+        data["revision"] += 1
+        save(data)
+        status("placement_wait")
+
+        compute = trial.request("direct-compute-start", "advance_epoch",
+                                worker="compute", expected_epoch=0)
+        success(trial.metadata("apply", "--request", str(compute)))
+        advertise("compute", 1, "compute-host", "compute")
+        barriers = root / "direct-barriers"
+        def kill_at(point, epoch, challenge=None):
+            barrier = barriers / f"{point}-1"
+            barrier.mkdir(parents=True)
+
+            def terminate(child):
+                wait_at(barrier, child)
+                if challenge is not None:
+                    challenge()
+                child.kill()
+
+            with patch.dict(os.environ, {"AF_TEST_WAIT_OBSERVATION_BARRIER": str(barriers)}):
+                killed = run("compute", epoch, on_start=terminate)
+            self.assertEqual(killed.returncode, -9, killed.stderr)
+            (barrier / "proceed").touch()
+
+        def advance_compute(epoch):
+            request = trial.request(f"direct-compute-epoch-{epoch}", "advance_epoch",
+                                    worker="compute", expected_epoch=epoch)
+            success(trial.metadata("apply", "--request", str(request)))
+            advertise("compute", epoch + 1, "compute-host", "compute")
+
+        recovery = mode in ("before_candidate_staging", "candidate_without_quorum")
+        choice = "accept" if recovery else mode
+        if recovery:
+            if mode == "before_candidate_staging":
+                worker_home = root / "worker-compute"
+                kill_at("cluster-before-candidate-pack", 1)
+                journal, = worker_home.rglob("compute-1/events.sqlite")
+                self.assertFalse(list(worker_home.rglob("candidate-1*")))
+                claimed = state()
+
+                def allocated_bytes(directory):
+                    return sum(path.stat().st_blocks * 512
+                               for path in directory.rglob("*") if path.is_file())
+
+                used = allocated_bytes(worker_home)
+                near_ceiling = used + 4096
+                created = barriers / "cluster-candidate-pending-created-1"
+                created.mkdir()
+                (created / "proceed").touch()
+
+                def refuse_before_writing(epoch):
+                    with patch.dict(os.environ, {
+                        "AF_STORAGE__MAX_BYTES": str(near_ceiling),
+                        "AF_TEST_WAIT_OBSERVATION_BARRIER": str(barriers),
+                    }):
+                        rejected(run("compute", epoch),
+                                 "candidate checkpoint exceeds the machine storage budget")
+                    self.assertFalse((created / "ready").exists())
+                    self.assertFalse(list(worker_home.rglob("candidate-1*")))
+
+                refuse_before_writing(1)
+                self.assertTrue(journal.is_file())
+
+                # A second AF process attempts to write a separate counted Task Store
+                # while the checkpoint holds the headroom for the bundle and digest.
+                headroom = 2 * 1024 * 1024
+                admitted_ceiling = used + headroom
+                floor = 1024 * 1024 * 1024
+
+                def assert_free_floor():
+                    volume = os.statvfs(worker_home)
+                    self.assertGreaterEqual(volume.f_bavail * volume.f_frsize, floor)
+
+                with patch.dict(os.environ, {
+                    "AF_STORAGE__MAX_BYTES": str(admitted_ceiling),
+                    "AF_STORAGE__MIN_FREE_BYTES": str(floor),
+                    "AF_TEST_FREE_BYTES": str(floor + 4096),
+                    "AF_TEST_WAIT_OBSERVATION_BARRIER": str(barriers),
+                }):
+                    rejected(run("compute", 1), "insufficient_disk")
+                self.assertFalse((created / "ready").exists())
+
+                before_rename = barriers / "cluster-before-candidate-checkpoint-1"
+                before_rename.mkdir()
+                (created / "proceed").unlink()
+                blocked = root / "checkpoint-producer-blocked"
+                producer_store = root / "concurrent-store"
+                producer_home = root / "concurrent-state"
+
+                def interrupt_packer(packer):
+                    wait_at(created, packer)
+                    assert_free_floor()
+
+                    def kill_while_producer_waits(producer):
+                        wait_for(blocked, producer)
+                        self.assertFalse(producer_store.exists())
+                        (created / "proceed").touch()
+                        wait_at(before_rename, packer)
+                        self.assertIsNone(producer.poll())
+                        self.assertFalse(producer_store.exists())
+                        self.assertLessEqual(allocated_bytes(worker_home), admitted_ceiling)
+                        assert_free_floor()
+                        packer.kill()
+
+                    with patch.dict(os.environ, {"AF_TEST_STORAGE_PRODUCER_BLOCKED": str(blocked)}):
+                        repo = root / "repo"
+                        trial.require(trial.invoke(
+                            "task", "plan", "--file", str(repo / "ticket.json"),
+                            "--repo", str(repo), "--state", str(producer_store),
+                            worker_state=producer_home, on_start=kill_while_producer_waits,
+                        ))
+                    assert_free_floor()
+                    self.assertGreater(allocated_bytes(producer_store), 0)
+                    registry = producer_home / "af/stores.toml"
+                    self.assertIn(str(producer_store), registry.read_text(encoding="utf-8"))
+
+                with patch.dict(os.environ, {
+                    "AF_STORAGE__MAX_BYTES": str(admitted_ceiling),
+                    "AF_STORAGE__MIN_FREE_BYTES": str(floor),
+                    "AF_TEST_WAIT_OBSERVATION_BARRIER": str(barriers),
+                }):
+                    killed = run("compute", 1, on_start=interrupt_packer)
+                self.assertEqual(killed.returncode, -9, killed.stderr)
+                (before_rename / "proceed").touch()
+                self.assertTrue((created / "ready").is_file())
+                (created / "ready").unlink()
+                self.assertLessEqual(allocated_bytes(worker_home) + allocated_bytes(producer_store),
+                                     admitted_ceiling)
+                pending, = worker_home.rglob("candidate-1.pending/bundle.json")
+                packed = pending.read_bytes()
+                self.assertFalse(list(worker_home.rglob("candidate-1/bundle.json")))
+                self.assertTrue(journal.is_file())
+                for suffix in ("/capacity", f"/direct-dispatch/{task}"):
+                    self.assertEqual(row(state(), suffix), row(claimed, suffix))
+                # An interrupted pack can contain arbitrary partial bytes.
+                pending.write_bytes(packed[:len(packed) // 2])
+            else:
+                offline = [root / node / "offline" for node in ("c", "d")]
+                for path in offline:
+                    path.touch()
+                try:
+                    rejected(run("compute", 1), "missing_replica_quorum")
+                finally:
+                    for path in offline:
+                        path.unlink()
+            self.assertEqual(status("computing")["execution"]["stage"]["phase"], "computing")
+            data = state()
+            catalog = json.loads(base64.b64decode(row(data, "/artifact-index")["value"]))
+            staged = [entry for entry in catalog["versions"].values()
+                      if entry["state"]["kind"] == "staging"]
+            self.assertEqual(len(staged), int(mode == "candidate_without_quorum"))
+            if staged:
+                version = staged[0]["object"]["version"]
+                self.assertTrue((root / "a" / version).is_file())
+                self.assertFalse((root / "c" / version).exists())
+                self.assertFalse((root / "d" / version).exists())
+            if mode == "before_candidate_staging":
+                advance_compute(1)
+                rejected(run("compute", 1), "stale_epoch")
+                self.assertEqual(status("reconciliation_required")["execution"]["stage"]["phase"],
+                                 "computing")
+                compute_epoch = 2
+                self.assertTrue(pending.exists())
+                refuse_before_writing(compute_epoch)
+            else:
+                compute_epoch = 1
+            wrong_digest = ("--candidate-digest", "sha256:" + "b" * 64)
+            if mode == "before_candidate_staging":
+                repo = root / "repo"
+                origin_home = root / "origin-state"
+                trial.require(trial.invoke("task", "plan", "--file", "ticket.json", cwd=repo,
+                                           worker_state=origin_home))
+                project = json.loads(trial.require(trial.invoke(
+                    "project", "show", "--json", cwd=repo, worker_state=origin_home,
+                )))
+                waiting = barriers / "cluster-checkpoint-producer-wait-1"
+                waiting.mkdir()
+                (created / "proceed").touch()
+                # Act as a storage producer that must finish an origin read before releasing
+                # its shared lock. The packer must get past the same lock to save the bundle.
+                producer_fd = os.open(root / ".af-fleet-cache-roots.v1", os.O_RDONLY)
+                try:
+                    fcntl.flock(producer_fd, fcntl.LOCK_SH)
+
+                    def read_origin_then_release(packer):
+                        wait_at(waiting, packer)
+                        observed = json.loads(trial.require(trial.invoke(
+                            "cluster", "origin-read", "--scope", "lab", "--origin", "project",
+                            "--project", project["project_id"], "--workspace",
+                            project["workspaces"][0]["label"], "--principal", "owner",
+                            "--state-home", str(origin_home), worker_state=origin_home,
+                            on_start=lambda reader: reader.wait(timeout=15),
+                        )))
+                        self.assertEqual(observed["schema"], "af/fleet-origin@1")
+                        self.assertEqual(observed["origin"]["project_id"], project["project_id"])
+                        fcntl.flock(producer_fd, fcntl.LOCK_UN)
+                        (waiting / "proceed").touch()
+
+                    with patch.dict(os.environ, {"AF_TEST_WAIT_OBSERVATION_BARRIER": str(barriers)}):
+                        wrong = run("compute", compute_epoch, *wrong_digest,
+                                    on_start=read_origin_then_release)
+                finally:
+                    os.close(producer_fd)
+            else:
+                wrong = run("compute", compute_epoch, *wrong_digest)
+            rejected(wrong, "identity_mismatch")
+            checkpoint, = (root / "worker-compute").rglob("candidate-1/bundle.json")
+            preserved = checkpoint.read_bytes()
+            if mode == "before_candidate_staging":
+                self.assertEqual(preserved, packed)
+                self.assertFalse(pending.exists())
+            # Syntactically valid bytes with a different digest cannot replace the checkpoint.
+            checkpoint.write_bytes(preserved + b"\n")
+            try:
+                rejected(run("compute", compute_epoch), "identity_mismatch")
+            finally:
+                checkpoint.write_bytes(preserved)
+            kill_at("cluster-candidate-published", compute_epoch)
+            self.assertFalse(checkpoint.exists())
+            self.assertFalse(list((root / "worker-compute").rglob("compute-1")))
+        else:
+            compute_epoch = 1
+            kill_at("cluster-candidate-published", compute_epoch)
+
+        before_queue = status("placement_wait")
+        stage = before_queue["execution"]["stage"]
+        self.assertEqual(stage["phase"], "publishing")
+        candidate = stage["candidate"]
+        self.assertEqual(candidate["compute"]["worker"], "compute")
+        self.assertNotEqual(candidate["snapshot"], before_queue["confirmation"]["source_snapshot_id"])
+        digest = candidate["package"]["content_id"]
+        catalog = success(trial.artifact("fetch", candidate["package"]["version"],
+                                         str(root / "published-candidate.json")))
+        self.assertEqual(catalog["object"], candidate["package"])
+        self.assertEqual(candidate["compute"]["epoch"], 1)
+        if recovery:
+            self.assertEqual((root / "published-candidate.json").read_bytes(), preserved)
+        rejected(run("not-mac", 1), "unauthorized")
+        advance_compute(compute_epoch)
+        finish_epoch = compute_epoch + 1
+        rejected(run("compute", compute_epoch), "stale_epoch")
+
+        advertise("mac", 2, "macbook", "build")
+        copies = [root / node / candidate["package"]["version"]
+                  for node in trial.plan["topology"]["replicas"]]
+        originals = [replica.read_bytes() for replica in copies]
+        for replica in copies:
+            replica.write_bytes(b"invalid candidate bytes")
+        try:
+            rejected(run("mac", 2), "unreadable_bytes")
+            status("artifact_wait")
+            pending_work = json.loads(trial.require(trial.invoke(
+                "cluster", "inbox", "--context", "lab", "--json")))
+            self.assertEqual(pending_work["work"], [
+                {"task_id": task, "status": "artifact_wait", "missing_hosts": {}},
+            ])
+        finally:
+            for replica, original in zip(copies, originals, strict=True):
+                replica.write_bytes(original)
+
+        acceptance = barriers / "cluster-before-gate-acceptance-1"
+        acceptance.mkdir()
+        gate_args = ("--candidate-digest", digest)
+
+        def challenge_result(child):
+            wait_at(acceptance, child)
+            built = status("building")
+            self.assertEqual(built["execution"]["stage"]["builder"]["worker"], "mac")
+            rejected(run("mac", 1, *gate_args), "stale_epoch")
+            rejected(run("mac", 2, "--candidate-digest", "sha256:" + "b" * 64),
+                     "identity_mismatch")
+
+            # Change the exact candidate bound by the metadata row after the real Gate
+            # finished, before acceptance. The worker submits its original candidate.
+            data = state()
+            dispatch = row(data, f"/direct-dispatch/{task}")
+            self.original_dispatch = copy.deepcopy(dispatch)
+            planted = json.loads(base64.b64decode(dispatch["value"]))
+            planted["stage"]["candidate"]["package"]["content_id"] = "sha256:" + "b" * 64
+            data["revision"] += 1
+            dispatch.update(value=base64.b64encode(json.dumps(planted).encode()).decode(),
+                            mod_revision=str(data["revision"]),
+                            version=str(int(dispatch["version"]) + 1))
+            save(data)
+            (acceptance / "proceed").touch()
+
+        with patch.dict(os.environ, {"AF_TEST_WAIT_OBSERVATION_BARRIER": str(barriers)}):
+            rejected(run("mac", 2, *gate_args, on_start=challenge_result), "identity_mismatch")
+        rejected(run("mac", 2, "--candidate-digest", "sha256:" + "b" * 64),
+                 "not bound to this assignment")
+        data = state()
+        dispatch = row(data, f"/direct-dispatch/{task}")
+        data["revision"] += 1
+        dispatch.update(value=self.original_dispatch["value"], mod_revision=str(data["revision"]),
+                        version=str(int(dispatch["version"]) + 1))
+        save(data)
+        trial.require(run("mac", 2, *gate_args))
+        pending = status("awaiting_decision")
+        result = pending["execution"]["stage"]["result"]
+        self.assertEqual(result["candidate"], candidate)
+        # This fixture simulates the host label on the local machine.
+        self.assertEqual(result["builder"]["host"], "macbook")
+        self.assertTrue(result["passed"])
+        rejected(run("mac", 2, *gate_args), "already_assigned")
+
+        downloaded = root / "gate-receipt.json"
+        gate_package = result["package"]
+        fetched = trial.artifact("fetch", gate_package["version"], str(downloaded))
+        self.assertEqual(success(fetched)["object"], gate_package)
+        bundle = json.loads(downloaded.read_bytes())
+        objects = bundle["objects"]
+        native = json.loads(base64.b64decode(objects[result["receipt"]]))
+        self.assertEqual(native["type"], "af/TaskCheckReceipt@2")
+        self.assertEqual(native["payload"]["snapshot_id"], candidate["snapshot"])
+        check_id = native["payload"]["checks"]["pagination"]
+        check = json.loads(base64.b64decode(objects[check_id]))
+        self.assertEqual(check["status"], "passed")
+        stdout = base64.b64decode(objects[check["stdout"]])
+        self.assertIn(b"cold-gate-pid ", stdout)
+        self.assertEqual(sum(
+            json.loads(base64.b64decode(value)).get("type") == "af/TaskCheckReceipt@2"
+            for value in objects.values()
+            if base64.b64decode(value).startswith(b'{"artifact_id"')
+        ), 1)
+
+        inbox = ("cluster", "inbox", "--context", "lab", "--json")
+        decision = pending["decision"]
+        self.assertEqual(json.loads(trial.require(trial.invoke(*inbox)))["decisions"], [decision])
+        self.assertEqual(decision["result"], result["receipt"])
+
+        def answer(revision):
+            return trial.invoke("cluster", "decision", "answer", decision["id"], "--context", "lab",
+                                "--expected-revision", str(revision), "--choice", choice)
+
+        rejected(answer(int(decision["revision"]) - 1), "conflict")
+        reply = json.loads(trial.require(answer(decision["revision"])))
+        rejected(answer(decision["revision"]), "conflict")
+        queued = status("finish_queued")
+        self.assertEqual(reply, queued["answer"])
+        self.assertEqual(queued["execution"]["stage"]["result"], result)
+        if mode == "accept":
+            # A concurrent process in the same epoch cannot start a second execution.
+            kill_at("cluster-finishing-claimed", finish_epoch,
+                    lambda: rejected(run("compute", finish_epoch, worker_state=root / "other-xdg"),
+                                     "already_assigned"))
+            first = status("finishing")["execution"]["stage"]
+            self.assertFalse(first["provider_started"])
+            self.assertEqual(first["assignment"]["generation"], 1)
+            # Restart twice under the same live session before trying a successor.
+            kill_at("cluster-before-completion-publication", finish_epoch)
+            second = status("finishing")["execution"]["stage"]
+            self.assertFalse(second["provider_started"])
+            self.assertEqual(second["assignment"]["generation"], 2)
+            kill_at("cluster-completion-published", finish_epoch)
+            third = status("finishing")["execution"]["stage"]
+            self.assertEqual(third["assignment"]["generation"], 3)
+            self.assertIn("completion_package", third)
+            advance_compute(finish_epoch)
+            rejected(run("compute", finish_epoch), "stale_epoch")
+            final_epoch = finish_epoch + 1
+        else:
+            final_epoch = finish_epoch
+        trial.require(run("compute", final_epoch, "--candidate-digest", digest))
+        completed = status("completed" if choice == "accept" else "rejected")
+        completion = completed["execution"]["stage"]["completion"]
+        self.assertEqual(completion["accepted"], choice == "accept")
+        self.assertEqual(completion["assignment"]["worker"]["epoch"], finish_epoch)
+        final_package = completion["package"]
+        if mode == "accept":
+            self.assertEqual(final_package, third["completion_package"])
+        final_file = root / "native-completion.json"
+        fetched = success(trial.artifact("fetch", final_package["version"], str(final_file)))
+        self.assertEqual(fetched["object"], final_package)
+        final_bundle = json.loads(final_file.read_bytes())
+        self.assertEqual(final_bundle["schema"], "af/cluster-direct-bundle@4")
+        self.assertEqual(final_bundle["binding"]["answer"], reply)
+        self.assertEqual(final_bundle["binding"]["gate"], result)
+        self.assertEqual(final_bundle["events"][:len(bundle["events"])], bundle["events"])
+        changes = [event["payload"]["change"]
+                   for event in final_bundle["events"]
+                   if event["type"] == "TaskTransition@7"]
+        self.assertIn({"kind": "waiting", "reason": "needs_human"}, changes)
+        self.assertNotIn({"kind": "resumed"}, changes)
+        native_decision, = (event for event in final_bundle["events"]
+                            if event["type"] == "TaskGateDecided@1")
+        self.assertEqual(native_decision["schema"], "review.kernel/RunEvent@6")
+        self.assertEqual(native_decision["payload"]["decision_id"], decision["id"])
+        self.assertEqual(native_decision["payload"]["receipt_id"], result["receipt"])
+        self.assertEqual(native_decision["artifact_refs"], [result["receipt"]])
+        self.assertEqual(native_decision["payload"]["choice"], choice)
+        finished, = (event for event in final_bundle["events"]
+                     if event["payload"].get("change", {}).get("kind") == "finished")
+        self.assertLess(native_decision["sequence"], finished["sequence"])
+        if choice == "reject":
+            self.assertFalse(any(
+                event["payload"].get("change", {}).get("kind") == "execution_recorded"
+                for event in final_bundle["events"][native_decision["sequence"] + 1:]))
+        native_objects = final_bundle["objects"]
+        native_result = json.loads(base64.b64decode(native_objects[completion["result_id"]]))
+        if choice == "accept":
+            self.assertEqual(native_result["payload"]["acceptance"], "satisfied")
+            self.assertIn("verification", native_result["payload"]["outputs"])
+        else:
+            self.assertEqual(native_result["payload"]["acceptance"], "unsatisfied")
+            self.assertEqual(native_result["payload"]["domain_conclusion"], "gate_rejected")
+        self.assertIn(completion["report_id"], native_objects)
+        rejected(run("compute", final_epoch), "already_assigned")
+        self.assertEqual(reply, completed["answer"])
+        self.assertEqual(completed["answer"]["result"], result["receipt"])
+        self.assertIsNone(completed["decision"])
+        self.assertEqual(json.loads(trial.require(trial.invoke(*inbox)))["decisions"], [])
+        after = state()
+        answer_row = row(after, f"/direct-answers/{task}")
+        self.assertEqual(answer_row["version"], "1")
+        capacity = json.loads(base64.b64decode(row(after, "/capacity")["value"]))
+        self.assertEqual(capacity["budget"], 1500 - token_limit)
+        self.assertEqual(capacity["slots"], 10)
+
     def test_work_and_gate_require_verified_bytes_and_fence_the_dispatch(self):
         scratch_base = os.environ.get("AF_CHECK_SCRATCH") or os.environ.get("TMPDIR")
         if not scratch_base:
@@ -282,7 +978,12 @@ class NativeAdmission(unittest.TestCase):
         plain, _ = trial.admission_requests("work", "unbound")
         refused(trial.metadata("apply", "--request", str(plain)), "unauthorized")
         self.assertIsNone(success(trial.metadata("snapshot", "--operation", plain.stem))["receipt"])
-        trial.admit_pair(version, "healthy")
+        for kind in ("work", "gate"):
+            claim, acknowledgement = trial.admission_requests(kind, "healthy")
+            trial.plan_task(kind, version, claim)
+            self.check_context(trial, kind, version, claim)
+            trial.admit(kind, version, claim)
+            trial.execute(kind, version, acknowledgement)
         state = root / "curl.json"
         data = json.loads(state.read_text(encoding="utf-8"))
         data["isolated"] = "a"
@@ -417,8 +1118,187 @@ class NativeAdmission(unittest.TestCase):
         self.assertFalse(blocked.exists())
         self.assertNotIn("retire_on_replay", json.loads(state.read_text(encoding="utf-8")))
 
+    def check_context(self, trial, kind, version, claim):
+        assignment = f"{kind}-healthy"
+        task, node, selectors, plan, witness = trial.tasks[assignment]
+        ticket = trial.root / f"task-{assignment}" / "repo" / "ticket.json"
+        preview = trial.require(trial.invoke("task", "plan", "--file", str(ticket),
+                                             "--context", "lab", *selectors))
+        self.assertIn(f"Cluster artifact {node}", preview)
+        self.assertIn(trial.expected_object(version)["content_id"], preview)
+        self.assertIn(plan, preview)
+        self.assertIn("tokens total", preview)
+        for args in (
+            ("plan", "--file", str(ticket)),
+            ("run", task, "--confirm-plan", plan),
+            ("show", task),
+        ):
+            refused_context = trial.invoke("task", *args, "--context", "elsewhere", *selectors)
+            self.assertNotEqual(refused_context.returncode, 0)
+            self.assertIn("no exclusive captured artifact binding", refused_context.stderr)
+        self.assertFalse(witness.exists())
+        readback = success(trial.metadata("snapshot", "--operation", claim.stem))
+        self.assertIsNone(readback["receipt"])
+
+        # Show the exact captured bytes even if the submitting client lost its profile.
+        profile = trial.args.config / "af" / "clusters" / "lab.json"
+        original = profile.read_bytes()
+        changed = json.loads(original)
+        changed["generation"] = "replacement"
+        try:
+            profile.write_text(json.dumps(changed), encoding="utf-8")
+            refused_context = trial.invoke("task", "run", task, "--confirm-plan", plan,
+                                           "--context", "lab", *selectors)
+            self.assertNotEqual(refused_context.returncode, 0)
+            self.assertIn("differs from the captured cluster", refused_context.stderr)
+            profile.unlink()
+            shown = trial.require(trial.invoke("task", "show", task, "--context", "lab",
+                                               *selectors))
+            self.assertIn(f"Cluster artifact {node}", shown)
+            self.assertIn(trial.expected_object(version)["content_id"], shown)
+            self.assertIn(plan, shown)
+            self.assertIn("Task token ceiling", shown)
+        finally:
+            profile.write_bytes(original)
+        self.assertFalse(witness.exists())
+
+
+def qualify_live_mac(argv):
+    """Exercise a required Gate on an SSH-pinned, independently provisioned builder."""
+    parser = argparse.ArgumentParser(description=qualify_live_mac.__doc__)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--context", required=True)
+    parser.add_argument("--scratch", type=Path, required=True)
+    parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--task", required=True)
+    parser.add_argument("--compute-worker", required=True)
+    parser.add_argument("--compute-epoch", type=int, required=True)
+    parser.add_argument("--mac-worker", required=True)
+    parser.add_argument("--mac-epoch", type=int, required=True)
+    parser.add_argument("--mac-label", required=True)
+    parser.add_argument("--mac-hostname", required=True)
+    parser.add_argument("--mac-arch", choices=("arm64", "x86_64"), required=True)
+    parser.add_argument("--mac-binary", required=True)
+    parser.add_argument("--mac-config", required=True)
+    parser.add_argument("--ssh-config", type=Path, required=True)
+    parser.add_argument("--ssh-host", required=True)
+    args = parser.parse_args(argv)
+    args.binary = args.binary.resolve(strict=True)
+    args.config = args.config.resolve(strict=True)
+
+    def require(condition, message):
+        if not condition:
+            raise ValueError(message)
+
+    def remote(*command):
+        result = subprocess.run(
+            ["ssh", "-F", str(args.ssh_config), "-o", "BatchMode=yes",
+             "-o", "StrictHostKeyChecking=yes", "--", args.ssh_host, shlex.join(command)],
+            text=True, capture_output=True, check=True, timeout=300,
+        )
+        return result.stdout.strip()
+
+    def mac(*command):
+        return remote("env", "AF_SELF_OFFLINE=1", "AF_DISPATCHED_FROM=live-mac-qualification",
+                      f"XDG_CONFIG_HOME={args.mac_config}", args.mac_binary, *command)
+
+    with args.evidence.open("x", encoding="utf-8") as evidence:
+        with tempfile.TemporaryDirectory(dir=args.scratch) as scratch:
+            trial = Trial(args, Path(scratch))
+            record = {"mode": "live_mac"}
+            try:
+                alias = ("--context", args.context)
+                show = ("task", "show", args.task, *alias, "--json")
+
+                def status():
+                    return json.loads(trial.require(trial.invoke(*show)))
+
+                waiting = record["waiting"] = status()
+                stage = waiting["execution"]["stage"]
+                require(waiting["status"] == "placement_wait"
+                        and waiting["missing_hosts"] == {NODES["gate"]: args.mac_label}
+                        and stage["phase"] in {"publishing", "gate_queued"},
+                        "Expected the original Task's published candidate waiting for its Mac Gate")
+                package = stage["candidate"]["package"]
+                identity = record["ssh_identity"] = {
+                    "hostname": remote("/bin/hostname"),
+                    "kernel": remote("/usr/bin/uname", "-s"),
+                    "arch": remote("/usr/bin/uname", "-m"),
+                }
+                require(identity == {"hostname": args.mac_hostname, "kernel": "Darwin",
+                                     "arch": args.mac_arch}, "SSH peer differs from the pinned Mac")
+                compute_host = stage["candidate"]["compute"]["host"]
+                require(identity["hostname"] != os.uname().nodename
+                        and compute_host != args.mac_label
+                        and args.compute_worker != args.mac_worker,
+                        "Compute must use a separate provisioned worker and host")
+                mac_session = ("--worker", args.mac_worker, "--epoch", str(args.mac_epoch))
+                record["advertisement"] = mac("cluster", "worker", "advertise", *alias, *mac_session,
+                                              "--host", args.mac_label, "--capability", "build")
+                record["builder"] = mac("cluster", "worker", "run", args.task, *alias, *mac_session,
+                                        "--candidate-digest", package["content_id"])
+                pending = record["pending"] = status()
+                require(pending["status"] == "awaiting_decision", "The Mac did not settle the Gate")
+                result = pending["execution"]["stage"]["result"]
+                builder = result["builder"]
+                arch = "aarch64" if args.mac_arch == "arm64" else args.mac_arch
+                require(result["candidate"] == stage["candidate"] and result["passed"] and
+                        (builder["worker"], builder["epoch"], builder["host"],
+                         builder["os"], builder["arch"]) ==
+                        (args.mac_worker, args.mac_epoch, args.mac_label, "macos", arch),
+                        "The accepted Gate is not bound to the intended Mac and candidate")
+                gate_file = Path(scratch) / "gate.json"
+                gate = result["package"]
+                fetched = success(trial.artifact("fetch", gate["version"], str(gate_file)))
+                gate_bytes = gate_file.read_bytes()
+                require(fetched["object"] == gate and
+                        receipts.content_id(gate_bytes) == gate["content_id"],
+                        "Gate package identity mismatch")
+                bundle = json.loads(gate_bytes)
+
+                def read_object(digest):
+                    return base64.b64decode(bundle["objects"][digest], validate=True)
+
+                def read_blob(digest):
+                    raw = read_object(digest)
+                    require(receipts.content_id(raw) == digest, "Gate receipt blob identity mismatch")
+                    return raw
+
+                native = record["gate_receipt"] = json.loads(read_object(result["receipt"]))
+                require(native["artifact_id"] == result["receipt"] and
+                        native["type"] == "af/TaskCheckReceipt@2" and
+                        native["payload"]["snapshot_id"] == result["candidate"]["snapshot"],
+                        "Native Gate receipt names a different candidate")
+                check = record["check"] = json.loads(read_blob(native["payload"]["checks"]["pagination"]))
+                witness = f"cold-gate-host {args.mac_hostname} Darwin {args.mac_arch}"
+                stdout = record["gate_stdout"] = read_blob(check["stdout"]).decode()
+                require(check["status"] == "passed" and witness in stdout.splitlines(),
+                        "The Gate itself did not report execution on the SSH-verified Mac")
+                decision = pending["decision"]
+                require(decision["result"] == result["receipt"], "Decision names a different Gate")
+                record["answer"] = json.loads(trial.require(trial.invoke(
+                    "cluster", "decision", "answer", decision["id"], *alias,
+                    "--expected-revision", decision["revision"], "--choice", "accept",
+                )))
+                trial.require(trial.invoke(
+                    "cluster", "worker", "run", args.task, *alias, "--worker", args.compute_worker,
+                    "--epoch", str(args.compute_epoch), "--candidate-digest", package["content_id"],
+                ))
+                completed = record["completed"] = status()
+                require(completed["status"] == "completed" and
+                        completed["execution"]["stage"]["result"] == result and
+                        completed["execution"]["stage"]["completion"]["accepted"],
+                        "The original Task did not finish native acceptance")
+            finally:
+                json.dump(record, evidence, indent=2)
+                evidence.write("\n")
+
 
 if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--replica-wire":
         raise SystemExit(replica_wire(Path(sys.argv[2]), sys.argv[3:]))
-    unittest.main()
+    if len(sys.argv) >= 2 and sys.argv[1] == "--live-mac":
+        qualify_live_mac(sys.argv[2:])
+    else:
+        unittest.main()

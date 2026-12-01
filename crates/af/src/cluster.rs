@@ -1,7 +1,9 @@
 //! Opt-in attachment to the metadata service. Ordinary local commands never open this profile.
 
 pub(crate) mod artifacts;
+pub(crate) mod direct_task;
 mod etcd;
+pub(crate) mod placement;
 mod profile;
 mod transitions;
 
@@ -41,6 +43,7 @@ pub(crate) enum Failure {
     BoundsExceeded,
     MissingReplicaQuorum,
     UnreadableBytes,
+    ProviderReconciliationRequired,
 }
 
 #[derive(Debug, Args)]

@@ -53,6 +53,7 @@ pub(crate) fn run(command: cli::ReviewCommand) -> Result<i32, String> {
             checks,
             inspect,
         } => T::Show {
+            context: None,
             task_id,
             checks,
             inspect,
@@ -77,6 +78,7 @@ pub(crate) fn run(command: cli::ReviewCommand) -> Result<i32, String> {
             retry_gate,
             inspect,
         } => T::Run {
+            context: None,
             wake_route: None,
             task_id,
             from: None,
@@ -100,6 +102,7 @@ pub(crate) fn run(command: cli::ReviewCommand) -> Result<i32, String> {
             execute,
             inspect,
         } => T::Run {
+            context: None,
             wake_route: None,
             task_id,
             from: Some(from),
@@ -142,6 +145,7 @@ pub(crate) fn run(command: cli::ReviewCommand) -> Result<i32, String> {
 
 fn start(args: cli::RunArgs, plan_only: bool) -> Result<i32, String> {
     task_commands::start_review(task_commands::StartOptions {
+        cluster_context: None,
         review_inputs: None,
         input_json: vec![],
         file: args.task_file,

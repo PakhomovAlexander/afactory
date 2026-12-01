@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Client, Failure, Kv, Result, base64, compare, one, put, range, range_prefix};
+use super::{
+    Client, Failure, Kv, Result, base64, compare, leased_put, one, put, range, range_prefix,
+};
 use crate::cluster::artifacts::{MAX_VERSIONS, READ_SLOTS, Record, State, Topology};
 use crate::cluster::profile::{id, label};
 use serde::{Deserialize, Serialize};
@@ -13,12 +15,6 @@ const LEASE_SECS: u32 = 600;
 pub(in crate::cluster) struct ReadPin {
     slot: usize,
     lease: String,
-}
-
-fn leased_put(key: &str, lease: &str) -> Value {
-    let mut action = put(key, &lease);
-    action["request_put"]["lease"] = json!(lease);
-    action
 }
 
 fn delete(key: &str) -> Value {
@@ -153,7 +149,7 @@ impl Client<'_> {
             if index.versions.len() == MAX_VERSIONS {
                 return Err(Failure::BoundsExceeded);
             }
-            let lease = self.grant_artifact_lease()?;
+            let lease = self.grant_lease(LEASE_SECS)?;
             let stage = self.stage_key(version);
             let mut checks = checks;
             checks.push(compare(&stage, None));
@@ -163,7 +159,7 @@ impl Client<'_> {
                     checks,
                     vec![
                         put(&self.profile.key("artifact-index"), &index),
-                        leased_put(&stage, &lease),
+                        leased_put(&stage, &lease, &lease),
                     ],
                 )?
                 .is_some()
@@ -174,11 +170,12 @@ impl Client<'_> {
         Err(Failure::Conflict)
     }
 
-    pub(in crate::cluster) fn commit_artifact(
+    pub(in crate::cluster) fn commit_artifact_with(
         &self,
         topology: &Topology,
         record: &Record,
         receipts: BTreeMap<String, String>,
+        prepare_commit: impl Fn(&super::super::artifacts::Object) -> Result<(Vec<Value>, Vec<Value>)>,
     ) -> Result<Record> {
         topology.validate_receipts(&record.object, &receipts)?;
         let version = &record.object.version;
@@ -219,6 +216,9 @@ impl Client<'_> {
             };
             let committed = updated.clone();
             writes.push(put(&self.profile.key("artifact-index"), &index));
+            let (additional_checks, additional_writes) = prepare_commit(&record.object)?;
+            checks.extend(additional_checks);
+            writes.extend(additional_writes);
             if self.write(checks, writes)?.is_some() {
                 return Ok(committed);
             }
@@ -303,27 +303,6 @@ impl Client<'_> {
             .key(&format!("artifact-reads/{version}/{slot}"))
     }
 
-    fn grant_artifact_lease(&self) -> Result<String> {
-        let response = self.request("/v3/lease/grant", Some(&json!({"TTL": LEASE_SECS})))?;
-        self.header(&response)?;
-        let lease = response["ID"]
-            .as_str()
-            .filter(|lease| {
-                lease
-                    .parse::<i64>()
-                    .is_ok_and(|n| n > 0 && n.to_string() == *lease)
-            })
-            .ok_or(Failure::InvalidResponse)?;
-        if response["TTL"]
-            .as_str()
-            .and_then(|ttl| ttl.parse::<u32>().ok())
-            != Some(LEASE_SECS)
-        {
-            return Err(Failure::InvalidResponse);
-        }
-        Ok(lease.into())
-    }
-
     pub(in crate::cluster) fn admit_artifact_upload(
         &self,
         topology: &Topology,
@@ -358,7 +337,7 @@ impl Client<'_> {
         let keys: Vec<_> = (0..READ_SLOTS)
             .map(|slot| self.pin_key(version, slot))
             .collect();
-        let lease = self.grant_artifact_lease()?;
+        let lease = self.grant_lease(LEASE_SECS)?;
         for _ in 0..4 {
             let (index, mut checks) = self.load_artifact_index(topology)?;
             let current = index.versions.get(version).ok_or(Failure::NotAttached)?;
@@ -376,7 +355,10 @@ impl Client<'_> {
             }
             let (slot, key) = available.ok_or(Failure::BoundsExceeded)?;
             checks.push(compare(key, None));
-            if self.write(checks, vec![leased_put(key, &lease)])?.is_some() {
+            if self
+                .write(checks, vec![leased_put(key, &lease, &lease)])?
+                .is_some()
+            {
                 return Ok(ReadPin { slot, lease });
             }
         }
@@ -402,6 +384,22 @@ impl Client<'_> {
             return Err(Failure::NotAttached);
         }
         Ok(compare(&key, row))
+    }
+
+    pub(in crate::cluster) fn check_direct_artifact(
+        &self,
+        topology: &Topology,
+        record: &Record,
+    ) -> Result<Vec<Value>> {
+        let (index, checks) = self.load_artifact_index(topology)?;
+        let current = index
+            .versions
+            .get(&record.object.version)
+            .ok_or(Failure::NotAttached)?;
+        if current != record || !matches!(current.state, State::Committed { .. }) {
+            return Err(Failure::Conflict);
+        }
+        Ok(checks)
     }
 
     pub(in crate::cluster) fn check_artifact_admission(

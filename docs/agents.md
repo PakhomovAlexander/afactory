@@ -143,14 +143,14 @@ resumable with
 `af task run TASK_ID`.
 
 To follow the run instead of only waiting for it, `af task events TASK_ID` prints JSON lines on
-stdout, one `af/task-event@4` document per event of the Task's log: its `sequence`, the Store's
-own, gap-free from 0, what changed (`change`, and `detail` for an execution record, a wait or a
-Provider event), the node and Attempt it concerns, and a settled Attempt's `result` and exact
-`charged_tokens`. Once the Task settles it prints exactly one terminal record, `record:
-terminal`, with the Task's `state` (its outcome and `next_action`) and `exit_code`, and exits
-with that code as `af task wait` does. A follower that lost its connection passes the last
-`sequence` it read, `af task events TASK_ID --after N`, and gets only the rest; `--timeout S`
-stops without a terminal record, exit 124, and names on stderr the `--after` that continues.
+stdout, one `af/task-event@5` document per event of the Task's log: its `sequence`, the Store's
+own, gap-free from 0, what changed (`change`, and `detail` for an execution record, a wait, a
+Gate Decision or a Provider event), the node and Attempt it concerns, and a settled Attempt's
+`result` and exact `charged_tokens`. Once the Task settles it prints exactly one terminal
+record, `record: terminal`, with the Task's `state` (its outcome and `next_action`) and
+`exit_code`. It exits with that code as `af task wait` does. A follower that lost its connection
+passes the last `sequence` it read, `af task events TASK_ID --after N`, and gets only the rest.
+`--timeout S` stops without a terminal record, exits 124, and prints the continuation on stderr.
 The command takes no `--json`: every other command's `--json` stays one document, and a refusal
 here is one `af/error@2` line.
 

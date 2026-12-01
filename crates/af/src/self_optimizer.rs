@@ -923,6 +923,7 @@ pub(crate) fn run(mut options: Options) -> Result<i32, String> {
     serde_json::to_writer(&mut temporary, &file).map_err(|error| error.to_string())?;
     temporary.flush().map_err(|error| error.to_string())?;
     task_commands::start(task_commands::StartOptions {
+        cluster_context: None,
         review_inputs: None,
         review_selectors: None,
         input_json: Vec::new(),

@@ -2643,6 +2643,36 @@ AF_TOOLCHAIN_SNAPSHOT ",
         report: &RunReport,
     ) -> Result<TaskResultV1, String> {
         let execution = state.execution.as_ref().ok_or("Task has no execution")?;
+        let outcome = if execution.budget.breached()
+            || report.outcomes.iter().any(|(_, outcome)| {
+                matches!(
+                    outcome,
+                    NodeOutcome::Failed {
+                        class: Some(af_graph::NodeFailureClass::RunBudgetExhausted),
+                        ..
+                    }
+                )
+            }) {
+            TaskExecutionV1::Exhausted
+        } else if report
+            .outcomes
+            .iter()
+            .any(|(_, outcome)| matches!(outcome, NodeOutcome::Failed { .. }))
+        {
+            TaskExecutionV1::Incomplete
+        } else {
+            TaskExecutionV1::Completed
+        };
+        self.result_from_execution(cas, state, outcome)
+    }
+
+    pub fn result_from_execution(
+        &self,
+        cas: &Cas,
+        state: &TaskProjection,
+        outcome: TaskExecutionV1,
+    ) -> Result<TaskResultV1, String> {
+        let execution = state.execution.as_ref().ok_or("Task has no execution")?;
         let outputs = self
             .graph
             .outputs
@@ -2669,32 +2699,13 @@ AF_TOOLCHAIN_SNAPSHOT ",
             .collect();
         let mut result = TaskResultV1 {
             task_revision_id: state.revision_id.clone(),
-            execution: TaskExecutionV1::Completed,
+            execution: outcome,
             acceptance: TaskAcceptanceV1::Inconclusive,
             domain_conclusion: "incomplete".into(),
             outputs,
             evidence,
             missing_obligations: BTreeSet::new(),
         };
-        if execution.budget.breached()
-            || report.outcomes.iter().any(|(_, outcome)| {
-                matches!(
-                    outcome,
-                    NodeOutcome::Failed {
-                        class: Some(af_graph::NodeFailureClass::RunBudgetExhausted),
-                        ..
-                    }
-                )
-            })
-        {
-            result.execution = TaskExecutionV1::Exhausted;
-        } else if report
-            .outcomes
-            .iter()
-            .any(|(_, outcome)| matches!(outcome, NodeOutcome::Failed { .. }))
-        {
-            result.execution = TaskExecutionV1::Incomplete;
-        }
         self.assess(cas, &state.revision, &mut result)?;
         result.validate()?;
         Ok(result)
@@ -3384,6 +3395,14 @@ impl TaskDomain for CodeTaskDomain {
     ) -> Result<(), String> {
         let mut expected = result.clone();
         self.assess(cas, task, &mut expected)?;
+        // The Store checks the native Decision before admitting this conclusion. The Code
+        // domain still validates the receipt-derived outputs and missing obligations.
+        if result.domain_conclusion == "gate_rejected"
+            && result.execution != TaskExecutionV1::Completed
+        {
+            expected.acceptance = TaskAcceptanceV1::Unsatisfied;
+            expected.domain_conclusion = "gate_rejected".into();
+        }
         if expected != *result {
             return Err("Task result changed its receipt-derived acceptance".into());
         }

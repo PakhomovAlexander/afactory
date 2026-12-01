@@ -76,6 +76,7 @@ pub(super) fn doctor(args: crate::cli::DoctorArgs) -> Result<i32, String> {
     if matches!(projection.phase, TaskPhaseV1::Finished { .. }) {
         return Err("A finished Task cannot run another admission".into());
     }
+    crate::cluster::placement::refuse_local_execution(&cas, &projection.revision)?;
     let authority: RunAuthority = serde_json::from_value(
         cas.get_json(&projection.revision.authority.policy_id)
             .map_err(|e| e.to_string())?,

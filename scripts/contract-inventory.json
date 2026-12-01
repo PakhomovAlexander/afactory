@@ -70,6 +70,47 @@
       ]
     },
     {
+      "name": "cluster-task-placement",
+      "reader_writer": [
+        "crates/af/src/cluster/placement.rs",
+        "crates/af/src/task_commands.rs"
+      ],
+      "semantic_owner": [
+        "crates/af-contracts/src/task/cluster_placement.rs",
+        "crates/af-store/src/store/task.rs"
+      ],
+      "tests": [
+        "crates/af/src/cluster/placement.rs",
+        "scripts/durability-e2e/test_cluster_artifacts.py"
+      ],
+      "schemas": ["schemas/cluster-task-placement-v1.json"]
+    },
+    {
+      "name": "cluster-task-confirmation",
+      "reader_writer": [
+        "crates/af/src/cluster/direct_task.rs",
+        "crates/af/src/cluster/etcd/direct_task.rs",
+        "crates/af/src/cluster/direct_task/bundle.rs",
+        "crates/af/src/cluster/direct_task/execution.rs",
+        "crates/af/src/task_commands.rs"
+      ],
+      "semantic_owner": [
+        "crates/af/src/cluster/direct_task.rs",
+        "crates/af/src/cluster/profile.rs"
+      ],
+      "tests": [
+        "crates/af/src/cluster/direct_task.rs",
+        "scripts/durability-e2e/test_cluster_artifacts.py"
+      ],
+      "schemas": [
+        "schemas/cluster-task-status-v6.json",
+        "schemas/cluster-direct-bundle-v4.json",
+        "schemas/cluster-direct-decision-v1.json",
+        "schemas/cluster-direct-inbox-v2.json",
+        "schemas/cluster-worker-presence-v1.json"
+      ]
+    },
+    {
       "name": "laboratory",
       "reader_writer": [
         "scripts/performance/perflab/contracts.py"
@@ -407,7 +448,7 @@
         "schemas/reviewed-implementation-v1.json",
         "schemas/reviewer-result-v2-conformance.json",
         "schemas/reviewer-result-v2.json",
-        "schemas/run-event-v5.json",
+        "schemas/run-event-v6.json",
         "schemas/scenario-adapter-request-v8.json",
         "schemas/scenario-adapter-response-v3.json",
         "schemas/scenario-artifact-v1.json",
@@ -983,7 +1024,7 @@
         "schemas/task-diagnostic-v1.json",
         "schemas/task-diff-v1.json",
         "schemas/task-evaluation-v1.json",
-        "schemas/task-event-v4.json",
+        "schemas/task-event-v5.json",
         "schemas/task-execution-record-v5.json",
         "schemas/task-execution-started-v1.json",
         "schemas/task-file-v1.json",
@@ -991,6 +1032,7 @@
         "schemas/task-fix-receipt-v1.json",
         "schemas/task-fix-verification-v1.json",
         "schemas/task-gate-cleanup-v1.json",
+        "schemas/task-gate-decided-v1.json",
         "schemas/task-gate-retried-v1.json",
         "schemas/task-gc-v2.json",
         "schemas/task-input-bindings-v1.json",

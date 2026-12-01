@@ -22,7 +22,7 @@ pub const TASK_DETACHED_V4: &str = "af/task-detached@4";
 pub const TASK_CANCELLED_V3: &str = "af/task-cancelled@3";
 pub const TASK_RUN_PROCESS_V1: &str = "af/task-run-process@1";
 pub const TASK_CANCEL_REQUEST_V1: &str = "af/task-cancel-request@1";
-pub const TASK_EVENT_V4: &str = "af/task-event@4";
+pub const TASK_EVENT_V5: &str = "af/task-event@5";
 
 /// The longest text a document carries in one field: a reviewer's evidence, an evaluator's
 /// reason or a host name. Longer text is cut by its writer, never refused by its reader.
@@ -559,7 +559,7 @@ impl TaskEventV1 {
 }
 
 /// What one event of a Task's log records: the `kind` of its `TaskTransition@7` change, or the
-/// log's three other event kinds. Every kind the Store can record maps to exactly one.
+/// log's other event kinds. Every kind the Store can record maps to exactly one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskEventChangeV1 {
@@ -588,6 +588,8 @@ pub enum TaskEventChangeV1 {
     ExecutionStarted,
     /// `TaskGateRetried@1`: a gate retry reopened the finished Task.
     GateRetried,
+    /// The exact native Gate Decision was applied.
+    GateDecided,
     /// `TaskProviderEvent@1`: an Attempt waited, re-asked or probed its Provider again.
     ProviderEvent,
 }
@@ -625,6 +627,7 @@ impl TaskEventChangeV1 {
     pub fn event_type(self) -> &'static str {
         match self {
             Self::ExecutionStarted => "TaskExecutionStarted@1",
+            Self::GateDecided => "TaskGateDecided@1",
             Self::GateRetried => "TaskGateRetried@1",
             Self::ProviderEvent => "TaskProviderEvent@1",
             _ => "TaskTransition@7",
@@ -636,7 +639,7 @@ impl TaskEventChangeV1 {
     fn has_detail(self) -> bool {
         matches!(
             self,
-            Self::ExecutionRecorded | Self::Waiting | Self::ProviderEvent
+            Self::ExecutionRecorded | Self::Waiting | Self::GateDecided | Self::ProviderEvent
         )
     }
 }
@@ -680,7 +683,7 @@ pub struct TaskEventEntryV1 {
 
 impl TaskEventEntryV1 {
     pub fn validate(&self) -> Result<(), String> {
-        schema_is(&self.schema, TASK_EVENT_V4)?;
+        schema_is(&self.schema, TASK_EVENT_V5)?;
         require(
             is_name(&self.task_id)
                 && self.sequence <= crate::json::SAFE_INTEGER_MAX as u64
@@ -756,7 +759,7 @@ impl TaskEventTerminalV1 {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        schema_is(&self.schema, TASK_EVENT_V4)?;
+        schema_is(&self.schema, TASK_EVENT_V5)?;
         require(
             is_name(&self.task_id) && self.last_sequence <= crate::json::SAFE_INTEGER_MAX as u64,
             "A terminal record names its Task and the last sequence it covers",

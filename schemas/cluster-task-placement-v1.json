@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Cluster destination and required hosts captured by a native Task plan",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "context", "attach_plan_id", "required_hosts"],
+  "properties": {
+    "schema": {"const": "af/cluster-task-placement@1"},
+    "context": {"$ref": "#/$defs/label"},
+    "attach_plan_id": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "required_hosts": {
+      "type": "object",
+      "maxProperties": 128,
+      "propertyNames": {
+        "maxLength": 1024,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}(\\.[A-Za-z0-9][A-Za-z0-9_-]{0,127})*$"
+      },
+      "additionalProperties": {"$ref": "#/$defs/label"}
+    }
+  },
+  "$defs": {
+    "label": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"}
+  }
+}

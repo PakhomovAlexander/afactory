@@ -624,6 +624,22 @@ fn render_marked(
     );
     line(&mut out, &format!("PLAN  {plan_id}"));
     line(&mut out, &format!("STATE {status}"));
+    for row in cluster_input_lines(cas, revision)? {
+        line(&mut out, &row);
+    }
+    let cluster_placement = crate::cluster::placement::recorded(cas, revision)?;
+    if let Some(placement) = &cluster_placement {
+        if let Some(snapshot) = plan
+            .inputs
+            .get("source")
+            .and_then(|source| source.snapshot_id.as_ref())
+        {
+            line(&mut out, &format!("Task source Snapshot: {snapshot}"));
+        }
+        for row in crate::cluster::placement::lines(placement, graph) {
+            line(&mut out, &row);
+        }
+    }
     out.push('\n');
     if tree {
         tree_rows(&mut out, cas, plan, graph, "root", "", &mut marks)?;
@@ -814,7 +830,7 @@ fn render_marked(
     let selectors = super::store_selectors();
     if status == "finished" || status == "historical plan (not current)" {
         line(&mut out, "Recorded plan only; this preview starts no work.");
-    } else {
+    } else if cluster_placement.is_none() {
         if plan.requires_developer_approval() && status == "needs signed plan approval" {
             line(
                 &mut out,

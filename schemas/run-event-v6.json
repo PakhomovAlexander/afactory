@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:review-kernel:schema:run-event:5",
-  "title": "review.kernel/RunEvent@5 envelope",
+  "$id": "urn:review-kernel:schema:run-event:6",
+  "title": "review.kernel/RunEvent@6 envelope",
   "description": "The source of truth. One kernel sequencer allocates a monotonic per-run sequence while many reviewers execute concurrently. Events are never edited: a correction is a new compensating event. Large values live in content-addressed artifacts referenced by digest, never inline.",
   "type": "object",
   "additionalProperties": false,
@@ -34,6 +34,7 @@
       "enum": [
         "TaskTransition@7",
         "TaskExecutionStarted@1",
+        "TaskGateDecided@1",
         "TaskGateRetried@1",
         "TaskProviderEvent@1",
         "CheckCompleted@1",
@@ -100,7 +101,7 @@
       "type": "object"
     },
     "schema": {
-      "const": "review.kernel/RunEvent@5"
+      "const": "review.kernel/RunEvent@6"
     }
   },
   "allOf": [
@@ -205,6 +206,15 @@
           "payload": {
             "$ref": "urn:af:schema:task-execution-started:1"
           }
+        }
+      }
+    },
+    {
+      "if": {"properties": {"type": {"const": "TaskGateDecided@1"}}, "required": ["type"]},
+      "then": {
+        "properties": {
+          "payload": {"$ref": "urn:af:schema:task-gate-decided:1"},
+          "artifact_refs": {"minItems": 1, "maxItems": 1}
         }
       }
     },
