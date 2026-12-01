@@ -2062,7 +2062,7 @@ cause), the step that stopped it, the wall the kernel stopped it at (`stopped at
 after 88 min`, and what to do next) or `never started`, its failing and flaky tests and the \
 last 40 lines of its stderr; with --json, one `af/task-checks@4` document.\n\n\
 With --context, a confirmed direct Task can be read from the attached cluster even when \
-this client has no local Task Store. --json prints one `af/cluster-task-status@6` document \
+this client has no local Task Store. --json prints one `af/cluster-task-status@7` document \
 for the cluster confirmation, observed placement, execution and Decision.",
         after_long_help = "Examples:\n  af task show pagination-cli   # needs: Task pagination-cli\n  \
 af task show pagination-cli --checks   # needs: Task pagination-cli\n  \

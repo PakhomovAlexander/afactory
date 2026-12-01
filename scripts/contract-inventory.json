@@ -92,18 +92,23 @@
         "crates/af/src/cluster/etcd/direct_task.rs",
         "crates/af/src/cluster/direct_task/bundle.rs",
         "crates/af/src/cluster/direct_task/execution.rs",
-        "crates/af/src/task_commands.rs"
+        "crates/af/src/task_commands.rs",
+        "crates/af/src/cluster/etcd/scenario.rs"
       ],
       "semantic_owner": [
         "crates/af/src/cluster/direct_task.rs",
-        "crates/af/src/cluster/profile.rs"
+        "crates/af/src/cluster/profile.rs",
+        "crates/af/src/cluster/scenario.rs"
       ],
       "tests": [
         "crates/af/src/cluster/direct_task.rs",
-        "scripts/durability-e2e/test_cluster_artifacts.py"
+        "scripts/durability-e2e/test_cluster_artifacts.py",
+        "crates/af/tests/it/cluster_metadata.rs"
       ],
       "schemas": [
-        "schemas/cluster-task-status-v6.json",
+        "schemas/cluster-task-status-v7.json",
+        "schemas/cluster-scenario-run-v1.json",
+        "schemas/cluster-scenario-child-v1.json",
         "schemas/cluster-direct-bundle-v4.json",
         "schemas/cluster-direct-decision-v1.json",
         "schemas/cluster-direct-inbox-v2.json",

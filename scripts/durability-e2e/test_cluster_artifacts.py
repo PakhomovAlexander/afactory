@@ -10,10 +10,12 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -257,6 +259,326 @@ class TrialJudge(unittest.TestCase):
 
 
 @unittest.skipUnless(BINARY, "set AF_CLUSTER_TEST_BINARY for the native wire fixture")
+class NativeScenario(unittest.TestCase):
+    def test_cold_controller_recovers_exact_child_and_decision(self):
+        self.scenario_trial(cancel=False)
+
+    def test_parent_cancel_fences_an_inflight_worker(self):
+        self.scenario_trial(cancel=True)
+
+    def scenario_trial(self, *, cancel):
+        scratch = (os.environ.get("AF_DURABILITY_SCRATCH") or os.environ.get("AF_CHECK_SCRATCH")
+                   or os.environ.get("TMPDIR"))
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            root = Path(directory).resolve()
+            keep = ("PATH", "LANG", "LC_ALL", "AF_CLUSTER_SCENARIO_EVIDENCE")
+            env = {key: os.environ[key] for key in keep if key in os.environ}
+            env.update(PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
+                       AF_TEST_WAKE_ACCOUNT_HOME=str(root))
+            with patch.dict(os.environ, env, clear=True):
+                self.check_scenario(offline_trial(root, budget=1500), cancel)
+
+    def check_scenario(self, trial, cancel):
+        root = trial.root
+        repo = root / "repo"
+        copy_task_fixture(repo)
+        ticket = repo / "ticket.json"
+        definition = json.loads(ticket.read_bytes())
+        task = definition["task_id"]
+        definition["limits"]["wall_ms"] = 240_000
+        if cancel:
+            definition["limits"]["verification"]["wall_ms"] = 20_000
+            catalog = repo / ".af/task-catalog.toml"
+            catalog_text = catalog.read_text(encoding="utf-8")
+            package = tomllib.loads(catalog_text)["packages"]["fixture/evaluator"]
+            evaluator = repo / package["path"]
+            script = evaluator / "worker.py"
+            original = script.read_text(encoding="utf-8")
+            (evaluator / "inflight_evaluator.py").write_text(
+                original.replace("request=json.load(sys.stdin)",
+                                 "request=json.load(sys.stdin); import time; time.sleep(3)"),
+                encoding="utf-8",
+            )
+            worker = evaluator / "worker.toml"
+            settings = worker.read_text(encoding="utf-8")
+            worker.write_text(settings.replace("@package/worker.py", "@package/inflight_evaluator.py")
+                              .replace("wall_ms = 5000", "wall_ms = 15000"), encoding="utf-8")
+            digest = trial.require(trial.invoke("catalog", "digest", str(evaluator))).strip()
+            catalog.write_text(catalog_text.replace(package["digest"], digest), encoding="utf-8")
+        ticket.write_text(json.dumps(definition), encoding="utf-8")
+        trial.commit_task_fixture(repo)
+        success(trial.call("init", "--infra", "lab", "--apply", trial.plan["plan_id"]))
+
+        def read(*args, **options):
+            return json.loads(trial.require(trial.invoke(*args, "--json", **options)))
+
+        native = root / "native"
+        plan = read("task", "plan", "--file", str(ticket), "--context", "lab",
+                    "--repo", str(repo), "--state", str(native))
+        scenario = root / "scenario.json"
+        policy = root / "policy.json"
+        inputs = root / "inputs.json"
+        authority = {"task_plans": [plan["plan_id"]], "task_templates": [],
+                     "grants": [], "decision_owners": []}
+        limits = {"max_tokens": definition["limits"]["tokens"], "max_wall_ms": 240_000,
+                  "max_dispatches": 2}
+        target = {"repo": str(repo), "state": str(native), "task_id": task,
+                  "plan_id": plan["plan_id"], "revision_id": plan["revision_id"],
+                  "max_tokens": definition["limits"]["tokens"]}
+        bundle = {"schema": "af/scenario-bundle@12", "root": "main", "definitions": {
+            "main": {"schema": "af/scenario@12", "admission": None,
+                     "inputs": {}, "outputs": {"result": "task"},
+                     "steps": [{"id": "work", "operation": {"kind": "task", "target": target},
+                                "inputs": {}, "outputs": {"result": "task"}, "when": None,
+                                "timeout_ms": limits["max_wall_ms"], "max_attempts": 1,
+                                "on_timeout": "fail"}],
+                     "result": {"result": {"source": "step", "step": "work", "port": "result"}},
+                     "completion": [{"source": "literal",
+                                     "value": {"type": "boolean", "value": True}}],
+                     "authority": authority, "limits": limits}}}
+        scenario.write_text(json.dumps(bundle), encoding="utf-8")
+        policy.write_text(json.dumps({"schema": "af/scenario-policy@8", "adapters": {},
+                                      "task_plans": authority["task_plans"],
+                                      "task_templates": [], "file_roots": [],
+                                      "decision_keys": {}}), encoding="utf-8")
+        policy.chmod(0o600)
+        inputs.write_text("{}", encoding="utf-8")
+        pin_args = ("--file", str(scenario), "--authority", str(policy))
+        pin = read("scenario", "validate", *pin_args)["revision"]
+        start_args = (*pin_args, "--inputs", str(inputs), "--confirm-pin", pin, "--execute")
+        context = ("--context", "lab")
+        run = "scenario-trial"
+        start = ("scenario", "start", run, *context, *start_args)
+        show = ("scenario", "show", run, *context)
+        resume = ("scenario", "resume", run, *context)
+        stop = ("scenario", "cancel", run, *context, "--reason", "owner stopped fixture")
+        state_path = root / "curl.json"
+
+        def journal():
+            return json.loads(state_path.read_bytes())
+
+        def row(suffix):
+            match, = [value for key, value in journal()["rows"].items() if key.endswith(suffix)]
+            return match
+
+        def value(suffix):
+            return json.loads(base64.b64decode(row(suffix)["value"]))
+
+        def refused_command(args, diagnostic):
+            result = trial.invoke(*args)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(diagnostic, result.stderr)
+
+        def lose_reply(suffix):
+            data = journal()
+            data["drop"] = {"commit": True, "key_suffix": suffix, "operation": run}
+            state_path.write_text(json.dumps(data), encoding="utf-8")
+            refused_command(start, "ambiguous")
+            data = journal()
+            del data["drop"]
+            self.assertTrue(data.pop("fault")["forwarded"])
+            state_path.write_text(json.dumps(data), encoding="utf-8")
+
+        if cancel:
+            waiting = read(*start)
+        else:
+            lose_reply(f"/scenario-runs/{run}")
+            admitted = read(*show)["run"]
+            self.assertEqual(admitted["status"], "ready")
+            lose_reply(f"/direct-tasks/{task}")
+            waiting = read(*show)
+            self.assertEqual(waiting["run"]["execution_id"], admitted["execution_id"])
+            self.assertEqual(read(*start)["pending"], waiting["pending"])
+        binding = waiting["pending"]
+        self.assertEqual(waiting["run"]["status"], "waiting")
+        self.assertEqual(binding["pin_id"], pin)
+        self.assertEqual(binding["plan_id"], plan["plan_id"])
+        self.assertEqual(binding["revision_id"], plan["revision_id"])
+        self.assertEqual(binding, value(f"/direct-tasks/{task}")["parent"])
+        confirmation = row(f"/direct-tasks/{task}")
+        self.assertEqual(row(f"/direct-dispatch/{task}")["mod_revision"],
+                         confirmation["mod_revision"])
+
+        # The replacement controller cannot open either path pinned by the submitter.
+        repo.rename(root / "retired-controller-checkout")
+        native.rename(root / "retired-controller-store")
+
+        def worker(machine, *args, **options):
+            return trial.invoke("cluster", "worker", "run", task, *context,
+                                "--worker", machine, "--epoch", "1", *args,
+                                worker_state=root / f"worker-{machine}", **options)
+
+        for name, capability in (("compute", "compute"), ("builder", "build")):
+            epoch = trial.request(f"epoch-{name}", "advance_epoch", worker=name, expected_epoch=0)
+            success(trial.metadata("apply", "--request", str(epoch)))
+            trial.require(trial.invoke("cluster", "worker", "advertise", *context,
+                                       "--worker", name, "--epoch", "1",
+                                       "--host", name, "--capability", capability))
+        trial.require(worker("compute"))
+        trial.require(worker("builder"))
+        inbox = ("cluster", "inbox", *context)
+        decision, = read(*inbox)["decisions"]
+        self.assertEqual(decision["id"], task)
+
+        def answer():
+            return trial.invoke("cluster", "decision", "answer", decision["id"], *context,
+                                "--expected-revision", decision["revision"], "--choice", "accept")
+
+        if not cancel:
+            barriers = root / "barriers"
+            barrier = barriers / "cluster-scenario-child-wait-1"
+            barrier.mkdir(parents=True)
+
+            def kill_controller(child):
+                self.wait_for(child, lambda: (barrier / "ready").is_file())
+                self.assertEqual(read(*show)["pending"], binding)
+                child.kill()
+
+            with patch.dict(os.environ, {"AF_TEST_WAIT_OBSERVATION_BARRIER": str(barriers)}):
+                crashed = trial.invoke(*resume, on_start=kill_controller)
+            self.assertEqual(crashed.returncode, -9, crashed.stderr)
+            previous = read(*show)
+            recovered = read(*resume)
+            self.assertGreater(recovered["controller_epoch"], previous["controller_epoch"])
+            self.assertEqual(recovered["pending"], binding)
+            self.assertEqual(recovered["run"]["dispatches"], waiting["run"]["dispatches"])
+            self.assertEqual(recovered["run"]["task_charges"], waiting["run"]["task_charges"])
+            self.assertEqual(read(*inbox)["decisions"], [decision])
+        trial.require(answer())
+
+        if cancel:
+            dispatch = f"/direct-dispatch/{task}"
+            def cancel_with_running_worker(child):
+                def worker_pid():
+                    processes = subprocess.check_output(["ps", "-Ao", "pid=,ppid=,args="], text=True)
+                    rows = [line.strip().split(None, 2) for line in processes.splitlines()
+                            if line.strip()]
+                    parents = {int(pid): int(parent) for pid, parent, *_ in rows}
+                    for pid, _, *command in rows:
+                        if not command:
+                            continue
+                        invocation = command[0].split()
+                        if ("python" not in Path(invocation[0]).name.lower() or
+                                not invocation[-1].endswith("/inflight_evaluator.py")):
+                            continue
+                        ancestor = int(pid)
+                        while ancestor > 1:
+                            ancestor = parents.get(ancestor, 0)
+                            if ancestor == child.pid:
+                                return int(pid)
+                    return None
+
+                unsettled = self.wait_for(child, worker_pid)
+                self.assertEqual(value(dispatch)["stage"]["phase"], "finishing")
+                os.kill(unsettled, signal.SIGSTOP)
+                try:
+                    before = row(dispatch)
+                    stopped = read(*stop)
+                    self.assertEqual(stopped["run"]["status"], "cancelled")
+                    receipt = stopped["run"]["cancellation"]["child_requests"]["root/work"]
+                    self.assertEqual(receipt["state"], "confirmed")
+                    self.assertIn(binding["intent_id"], receipt["evidence"])
+                    self.assertEqual(row(dispatch), before)
+                finally:
+                    os.kill(unsettled, signal.SIGCONT)
+
+            fenced = worker("compute", on_start=cancel_with_running_worker)
+            self.assertNotEqual(fenced.returncode, 0, fenced.stdout)
+            self.assertIn("scenario_fenced", fenced.stderr)
+            stage = value(dispatch)["stage"]
+            self.assertEqual(stage["phase"], "finishing")
+            self.assertNotIn("completion_package", stage)
+            self.assertEqual(read(*show), read(*stop))
+            self.assertEqual(read(*resume)["run"]["status"], "cancelled")
+            self.assertEqual(read(*inbox), {"schema": "af/cluster-direct-inbox@2",
+                                           "decisions": [], "work": []})
+            witness = read(*show)
+        else:
+            trial.require(worker("compute"))
+            witness = read(*resume)
+            self.assertEqual(witness["run"]["status"], "succeeded")
+            self.assertIsNone(witness["pending"])
+            self.assertEqual(witness["settled"]["root/work"], binding)
+            completion = value(f"/direct-dispatch/{task}")["stage"]["completion"]
+            receipt = witness["run"]["frames"]["root"]["outputs"]["result"]["value"]
+            self.assertEqual(receipt["task_id"], task)
+            self.assertEqual(receipt["result_id"], completion["result_id"])
+            self.assertEqual(receipt["result"]["acceptance"], "satisfied")
+            destination = root / "completion.json"
+            package = completion["package"]
+            self.assertEqual(success(trial.artifact("fetch", package["version"], str(destination)))
+                             ["object"], package)
+            raw = destination.read_bytes()
+            self.assertEqual(receipts.content_id(raw), package["content_id"])
+            native_completion = json.loads(raw)
+            receipt_bytes = base64.b64decode(native_completion["objects"][receipt["result_id"]])
+            self.assertEqual(json.loads(receipt_bytes)["payload"], receipt["result"])
+            decisions = [event for event in native_completion["events"]
+                         if event["type"] == "TaskGateDecided@1"]
+            native_decision, = decisions
+            self.assertEqual(native_decision["payload"]["receipt_id"], decision["result"])
+            charge, = witness["run"]["task_charges"].values()
+            self.assertEqual(charge["charged"], receipt["charged_tokens"])
+            self.assertFalse(charge["unknown_usage"])
+            self.assertEqual(witness, read(*resume))
+            self.check_offline(trial, bundle, scenario, pin_args, inputs, state_path)
+        self.assertEqual(confirmation, row(f"/direct-tasks/{task}"))
+        self.assertEqual(value("/capacity")["budget"], 1500 - limits["max_tokens"])
+        evidence = os.environ.get("AF_CLUSTER_SCENARIO_EVIDENCE")
+        if evidence:
+            (Path(evidence) / f'{witness["run"]["status"]}.json').write_text(
+                json.dumps(witness), encoding="utf-8")
+
+    def check_offline(self, trial, bundle, scenario, pin_args, inputs, state_path):
+        # A genuinely local run uses no cluster credentials and sends no metadata request.
+        definition = bundle["definitions"]["main"]
+        definition["steps"][0]["when"] = {"source": "literal",
+                                          "value": {"type": "boolean", "value": False}}
+        definition["outputs"] = {"ok": "boolean"}
+        definition["result"] = {"ok": {"source": "literal",
+                                       "value": {"type": "boolean", "value": True}}}
+        scenario.write_text(json.dumps(bundle), encoding="utf-8")
+        profiles = trial.args.config / "af" / "clusters"
+        profiles.rename(profiles.with_name("no-credentials"))
+        denied = trial.root / "no-transport"
+        denied.mkdir()
+        contacted = denied / "contacted"
+        for program in ("curl", "ssh"):
+            command = denied / program
+            command.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(contacted))}\nexit 97\n",
+                               encoding="utf-8")
+            command.chmod(0o700)
+        before = state_path.read_bytes()
+        try:
+            with patch.dict(os.environ, {"PATH": f"{denied}{os.pathsep}{os.environ['PATH']}"}):
+                state = ("--state", str(trial.root / "standalone"))
+                validate = trial.invoke("scenario", "validate", *pin_args, "--json")
+                pin = json.loads(trial.require(validate))["revision"]
+                local = trial.invoke("scenario", "start", "local", *pin_args, "--inputs", str(inputs),
+                                     "--confirm-pin", pin, "--execute", "--json", *state)
+                record = json.loads(trial.require(local))
+                self.assertEqual(record["schema"], "af/scenario-run@12")
+                self.assertEqual(record["status"], "succeeded")
+                shown = trial.invoke("scenario", "show", "local", "--json", *state)
+                self.assertEqual(record, json.loads(trial.require(shown)))
+        finally:
+            profiles.with_name("no-credentials").rename(profiles)
+        self.assertEqual(state_path.read_bytes(), before)
+        self.assertFalse(contacted.exists())
+
+    def wait_for(self, child, observe):
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline:
+            value = observe()
+            if value:
+                return value
+            if child.poll() is not None:
+                self.fail(f"controller or Worker exited early: {child.communicate()}")
+            time.sleep(0.01)
+        self.fail("timed out observing cold process")
+
+
+@unittest.skipUnless(BINARY, "set AF_CLUSTER_TEST_BINARY for the native wire fixture")
 class NativeAdmission(unittest.TestCase):
     def test_direct_task_simulates_placement_and_survives_compute_loss(self):
         self.direct_trial("accept")
@@ -348,7 +670,7 @@ class NativeAdmission(unittest.TestCase):
         cold = ("--repo", str(client_root), "--state", str(trial.root / "cold"))
         show = ("task", "show", task, *context, "--json")
         receipt = json.loads(trial.require(trial.invoke(*show, *cold)))
-        self.assertEqual(receipt["schema"], "af/cluster-task-status@6")
+        self.assertEqual(receipt["schema"], "af/cluster-task-status@7")
         self.assertEqual(receipt["status"], "placement_wait")
         self.assertEqual(receipt["missing_hosts"], {gate: "macbook"})
         record = receipt["confirmation"]

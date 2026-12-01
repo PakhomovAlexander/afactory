@@ -207,6 +207,13 @@ read that Task without the submitter's checkout or Store. The inbox also lists r
 dispatches, including placement and artifact waits. Task show without a context
 can still read the local plan offline.
 
+A [cluster Scenario](scenarios.md#run-a-scenario-in-a-cluster) can own this confirmation.
+Controllers need access to the namespace's `scenario-runs/` keys alongside the direct
+confirmation and artifact grants. Direct workers and Decision clients need read access to
+those keys for parent-owned Tasks. Grant the Scenario metadata writes only to the authorized
+controller. The cluster inbox displays the same revision-bound
+Gate Decision for the child.
+
 Establish each worker's epoch with `cluster metadata apply`. On the assigned host,
 advertise a session and run the pending stage by its Task ID. For example, the compute
 worker runs these commands in its own account:
@@ -303,7 +310,7 @@ returns an error after dispatch and before completion commits, Task show reports
 Task show reports `completed`, `failed` or `rejected` only after verification of the
 replicated native history, run report and terminal result.
 
-Task show emits `af/cluster-task-status@6`. The receipt retains its confirmation, dispatch,
+Task show emits `af/cluster-task-status@7`. The receipt retains its confirmation, dispatch,
 candidate, Gate result and completion for reconnection. The offline wire regression
 simulates required host placement. The
 [artifact qualification runbook](../scripts/durability-e2e/README.md)

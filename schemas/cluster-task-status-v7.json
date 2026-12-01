@@ -1,11 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:cluster-task-status:7",
   "title": "Native direct Task confirmation, execution and Decision",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema","metadata_revision","status","missing_hosts","confirmation","execution","decision","answer"],
   "properties": {
-    "schema": {"const": "af/cluster-task-status@6"},
+    "schema": {"const": "af/cluster-task-status@7"},
     "metadata_revision": {"type": "string","pattern": "^[1-9][0-9]{0,19}$"},
     "status": {
       "enum": ["compute_queued","placement_wait","artifact_wait","computing","reconciliation_required","gate_queued","building","publishing","awaiting_decision","finish_queued","finishing","completed","failed","rejected"]
@@ -33,9 +34,9 @@
     "confirmation": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["schema","task_id","owner","plan_id","task_revision_id","source_snapshot_id","namespace_id","placement","authority","limits","steps"],
+      "required": ["schema","task_id","owner","plan_id","task_revision_id","source_snapshot_id","namespace_id","placement","authority","limits","steps","parent"],
       "properties": {
-        "schema": {"const": "af/cluster-task-confirmation@2"},
+        "schema": {"const": "af/cluster-task-confirmation@3"},
         "task_id": {"$ref": "#/$defs/name"},
         "owner": {"$ref": "#/$defs/digest"},
         "plan_id": {"$ref": "#/$defs/digest"},
@@ -92,6 +93,7 @@
             }
           }
         },
+        "parent": {"anyOf": [{"type": "null"}, {"$ref": "urn:af:schema:cluster-scenario-child:1"}]},
         "steps": {
           "type": "object",
           "minProperties": 1,

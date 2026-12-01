@@ -262,13 +262,26 @@ pub(super) fn publish(
     confirmation: &Confirmation,
     stage: &str,
     path: &Path,
+    parent: Option<&crate::cluster::scenario::Attachment>,
 ) -> Result<Object> {
-    artifacts::publish_direct(
+    if let Some(parent) = parent {
+        client.scenario_confirmation(confirmation, parent)?;
+    } else if let Some(binding) = confirmation.parent.as_ref() {
+        client.check_scenario_child(binding)?;
+    }
+    artifacts::publish_direct_with(
         context,
         profile,
         client,
         &version(confirmation, stage),
         path,
+        |_| {
+            let checks = match parent {
+                Some(parent) => vec![client.scenario_confirmation(confirmation, parent)?],
+                None => client.scenario_child_fence(confirmation)?,
+            };
+            Ok((checks, vec![]))
+        },
     )
 }
 
@@ -596,6 +609,9 @@ fn publish_candidate(
     let checkpoint = staged_candidate(directory, origin);
     let digest = checkpoint_digest(&checkpoint)?;
     Client::with(profile, None, |client| {
+        if let Some(binding) = &record.parent {
+            client.check_scenario_child(binding)?;
+        }
         artifacts::publish_direct_with(
             context,
             profile,
@@ -652,6 +668,17 @@ pub(super) fn run(
         Ok((presence, status))
     })
     .map_err(call_error)?;
+    let binding = status.record.parent.clone();
+    let fence = || {
+        if let Some(binding) = &binding {
+            Client::with(&profile, None, |client| {
+                client.check_scenario_child(binding)
+            })
+            .map_err(call_error)?;
+        }
+        Ok(())
+    };
+    fence()?;
     let mut storage_producer = if presence.capability == Capability::Compute {
         crate::storage::hold_storage_producer()?
     } else {
@@ -698,7 +725,7 @@ pub(super) fn run(
         }) {
             return Err(call_error(Failure::IdentityMismatch));
         }
-        return finish(context, &profile, task, &presence, status);
+        return finish(context, &profile, task, &presence, status, &fence);
     }
     let record = status.record;
     let run = status.execution.ok_or("Task has no durable dispatch")?;
@@ -860,6 +887,7 @@ pub(super) fn run(
         &repo,
         &identity,
         candidate.map(|value| value.snapshot.as_str()),
+        &fence,
     )?;
     let phase = if let Some(candidate) = candidate {
         let file = bundle::pack(
@@ -874,7 +902,15 @@ pub(super) fn run(
         )?;
         let (receipt, passed) = handoff.receipt.ok_or("Missing native Gate receipt")?;
         let package = Client::with(&profile, None, |client| {
-            publish(context, &profile, client, &record, "gate", &file.path())
+            publish(
+                context,
+                &profile,
+                client,
+                &record,
+                "gate",
+                &file.path(),
+                None,
+            )
         })
         .map_err(call_error)?;
         let result = GateResult {
@@ -929,6 +965,7 @@ fn finish(
     task: &str,
     presence: &WorkerPresence,
     status: super::Status,
+    fence: af_runtime::task::EffectFence<'_>,
 ) -> std::result::Result<i32, String> {
     use crate::task_commands::cluster_execution::{
         Identity, finish_task, read_completion, read_gate,
@@ -1035,8 +1072,12 @@ fn finish(
                     &repo,
                     &identity,
                     (&receipt, choice),
-                    &before_provider,
+                    (
+                        af_runtime::task::DirectTaskStage::Finish(&before_provider),
+                        fence,
+                    ),
                 )?;
+                fence()?;
                 let result = read_completion(&gate_cas, &gate_store, &identity, choice, &receipt)?;
                 let file = bundle::pack(
                     &gate_cas,
@@ -1097,4 +1138,66 @@ fn finish(
         presence.worker, presence.epoch
     );
     Ok(0)
+}
+
+impl super::Status {
+    pub(in crate::cluster) fn scenario_outcome(
+        &self,
+        profile: &Profile,
+    ) -> std::result::Result<
+        Option<crate::task_commands::cluster_execution::ScenarioCompletion>,
+        String,
+    > {
+        use crate::task_commands::cluster_execution::{Identity, scenario_outcome};
+        use af_contracts::task::gate_decision::GateChoice;
+
+        let Some(Stage::Finished { result, completion }) =
+            self.execution.as_ref().map(|run| &run.stage)
+        else {
+            return Ok(None);
+        };
+        let answer = self
+            .answer
+            .as_ref()
+            .ok_or("Direct completion lacks the cluster Decision")?;
+        let choice = match answer.choice {
+            Choice::Accept => GateChoice::Accept,
+            Choice::Reject => GateChoice::Reject,
+        };
+        let record = &self.record;
+        let context = &record.placement.context;
+        let binding = Binding::Completion {
+            gate: Box::new(result.clone()),
+            answer: answer.clone(),
+            assignment: completion.assignment.clone(),
+        };
+        let scratch = af_sandbox::attempt_directory().map_err(|error| error.to_string())?;
+        let state = scratch.path().join("state");
+        let (cas, store) = Client::with(profile, None, |client| {
+            artifacts::read_direct(context, profile, client, &completion.package, |path| {
+                bundle::unpack(path, &state, &record.task_id, &binding)
+            })
+        })
+        .map_err(|failure| diagnostic(context, failure))??;
+        let identity = Identity {
+            task: &record.task_id,
+            owner: &record.owner,
+            plan: &record.plan_id,
+            revision: &record.task_revision_id,
+        };
+        scenario_outcome(
+            state,
+            cas,
+            store,
+            &identity,
+            (
+                &completion.result_id,
+                &completion.report_id,
+                completion.accepted,
+            ),
+            choice,
+            &result.receipt,
+        )
+        .map(Some)
+    }
 }

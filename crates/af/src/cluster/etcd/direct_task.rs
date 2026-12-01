@@ -239,6 +239,7 @@ impl Client<'_> {
         &self,
         record: &Confirmation,
         run: &Execution,
+        parent: Option<&crate::cluster::scenario::Attachment>,
     ) -> Result<()> {
         record.validate(&record.task_id, self.profile)?;
         run.validate(self.profile, record)?;
@@ -266,6 +267,9 @@ impl Client<'_> {
             self.authority(&rows)?;
             let run_row = one(&rows[3], &run_key)?;
             if let Some(row) = one(&rows[2], &task_key)? {
+                if let Some(parent) = parent {
+                    self.scenario_child(parent)?.ok_or(Failure::RetryMismatch)?;
+                }
                 let current = self.confirmation(row, &record.task_id)?;
                 return if current == *record
                     && self
@@ -292,6 +296,9 @@ impl Client<'_> {
                 compare(&task_key, None),
                 compare(&run_key, None),
             ]);
+            if let Some(parent) = parent {
+                checks.push(self.scenario_confirmation(record, parent)?);
+            }
             if self
                 .write(checks, vec![put(&task_key, record), put(&run_key, run)])?
                 .is_some()
@@ -458,6 +465,7 @@ impl Client<'_> {
                 .ok_or(Failure::InvalidResponse)?;
             capacity.validate(self.profile)?;
             run.stage = Stage::GateQueued { candidate };
+            checks.extend(self.scenario_child_fence(&record)?);
             checks.extend([
                 compare(&identity_key, one(&rows[0], &identity_key)?),
                 compare(&capacity_key, one(&rows[1], &capacity_key)?),
@@ -572,23 +580,29 @@ impl Client<'_> {
         task: &str,
         expected: &FinishAssignment,
     ) -> Result<()> {
-        let (checks, _, _, _) =
-            self.prepare_direct_change(task, &expected.worker, false, &|_, run, _, _| {
-                if !matches!(&run.stage, Stage::Finishing {
+        for _ in 0..4 {
+            let (checks, _, _, _) =
+                self.prepare_direct_change(task, &expected.worker, false, &|_, run, _, _| {
+                    if !matches!(&run.stage, Stage::Finishing {
                     assignment,
                     provider_started: true,
                     provider_reconciliation: false,
                     completion_package: None,
                     ..
                 } if assignment == expected)
-                {
-                    return Err(Failure::StaleEpoch);
-                }
-                Ok((run.stage.clone(), None))
-            })?;
-        self.write(checks, vec![range(&self.profile.key("identity"))])?
-            .ok_or(Failure::Conflict)?;
-        Ok(())
+                    {
+                        return Err(Failure::StaleEpoch);
+                    }
+                    Ok((run.stage.clone(), None))
+                })?;
+            if self
+                .write(checks, vec![range(&self.profile.key("identity"))])?
+                .is_some()
+            {
+                return Ok(());
+            }
+        }
+        Err(Failure::Conflict)
     }
 
     pub(in crate::cluster) fn note_direct_finish_interrupted(
@@ -846,6 +860,7 @@ impl Client<'_> {
         run.artifact_unreadable = artifact_unreadable;
         run.validate(self.profile, &record)?;
         capacity.validate(self.profile)?;
+        checks.extend(self.scenario_child_fence(&record)?);
         checks.extend([
             compare(&identity_key, one(&rows[0], &identity_key)?),
             compare(&capacity_key, one(&rows[1], &capacity_key)?),
@@ -902,16 +917,15 @@ impl Client<'_> {
             result: result.receipt,
             choice,
         };
-        self.write(
-            vec![
-                compare(&identity_key, one(&rows[0], &identity_key)?),
-                compare(&task_key, Some(task_row)),
-                compare(&run_key, Some(run_row)),
-                compare(&answer_key, None),
-            ],
-            vec![put(&answer_key, &answer)],
-        )?
-        .ok_or(Failure::Conflict)?;
+        let mut checks = self.scenario_child_fence(&record)?;
+        checks.extend([
+            compare(&identity_key, one(&rows[0], &identity_key)?),
+            compare(&task_key, Some(task_row)),
+            compare(&run_key, Some(run_row)),
+            compare(&answer_key, None),
+        ]);
+        self.write(checks, vec![put(&answer_key, &answer)])?
+            .ok_or(Failure::Conflict)?;
         Ok(answer)
     }
 
@@ -968,6 +982,13 @@ impl Client<'_> {
                 answered,
                 reconciliation,
             );
+            if !matches!(status.phase(), "completed" | "failed" | "rejected") {
+                match self.scenario_child_fence(&status.record) {
+                    Ok(_) => {}
+                    Err(Failure::ScenarioFenced) => continue,
+                    Err(err) => return Err(err),
+                }
+            }
             if let Some(decision) = status.decision() {
                 decisions.push(decision);
             } else if !matches!(status.phase(), "completed" | "failed" | "rejected") {

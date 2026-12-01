@@ -211,6 +211,9 @@ pub enum DirectTaskStage<'a> {
     Finish(&'a (dyn Fn(bool) -> Result<(), String> + Sync)),
 }
 
+/// Recheck remote authority at each external node dispatch.
+pub type EffectFence<'a> = &'a (dyn Fn() -> Result<(), String> + Sync);
+
 #[derive(Default, PartialEq, Eq)]
 enum DirectProvider {
     #[default]
@@ -253,6 +256,7 @@ pub struct TaskRuntime<'store, 'host> {
     host: &'host dyn TaskOperatorHost,
     cancellation: Option<&'host AtomicBool>,
     direct_stage: Option<DirectTaskStage<'host>>,
+    effect_fence: Option<EffectFence<'host>>,
     direct_provider: Mutex<DirectProvider>,
     model_slots: BTreeSet<String>,
     /// Set by the heartbeat when this writer lost its lease (ADR-0209): the run records nothing
@@ -434,6 +438,7 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
             host,
             cancellation: None,
             direct_stage: None,
+            effect_fence: None,
             direct_provider: Mutex::default(),
             model_slots: plan
                 .bindings
@@ -475,6 +480,11 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
 
     pub fn with_cancellation(mut self, cancellation: &'host AtomicBool) -> Self {
         self.cancellation = Some(cancellation);
+        self
+    }
+
+    pub fn with_effect_fence(mut self, fence: EffectFence<'host>) -> Self {
+        self.effect_fence = Some(fence);
         self
     }
 
@@ -653,6 +663,18 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
                 self.cancellation,
             )
         };
+        if let Some(fence) = self.effect_fence
+            && let Err(error) = fence()
+        {
+            self.input_refusal
+                .lock()
+                .expect("Task input refusal")
+                .get_or_insert_with(|| error.clone());
+            if let Some(flag) = self.cancellation {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return control::refused(error);
+        }
         if let Some(DirectTaskStage::Finish(fence)) = self.direct_stage
             && self.calls_model_provider(&resolved.definition)
         {

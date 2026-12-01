@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:cluster-scenario-run:1",
+  "title": "Cluster Scenario Run v1",
+  "description": "A native Scenario Run with quorum-backed controller and child ownership.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "namespace_id", "controller_epoch", "run", "pending", "settled"],
+  "properties": {
+    "schema": {"const": "af/cluster-scenario-run@1"},
+    "namespace_id": {"$ref": "urn:af:schema:scenario:12#/$defs/digest"},
+    "controller_epoch": {"type": "integer", "minimum": 1},
+    "run": {"$ref": "urn:af:schema:scenario-run:12"},
+    "pending": {
+      "anyOf": [{"type": "null"}, {"$ref": "urn:af:schema:cluster-scenario-child:1"}]
+    },
+    "settled": {
+      "type": "object",
+      "additionalProperties": {"$ref": "urn:af:schema:cluster-scenario-child:1"}
+    }
+  }
+}

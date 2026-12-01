@@ -162,8 +162,8 @@ pub(crate) fn worker(args: WorkerArgs) -> std::result::Result<i32, String> {
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 enum Version {
-    #[serde(rename = "af/cluster-task-confirmation@2")]
-    V2,
+    #[serde(rename = "af/cluster-task-confirmation@3")]
+    V3,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -187,6 +187,8 @@ pub(super) struct Confirmation {
     authority: TaskAuthorityV1,
     pub limits: TaskLimitsV1,
     steps: BTreeMap<String, Step>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(super) parent: Option<super::scenario::Binding>,
 }
 
 impl Confirmation {
@@ -207,9 +209,25 @@ impl Confirmation {
         self.eligible(worker, worker.capability)
     }
 
+    pub(super) fn bound_to(&self, binding: &super::scenario::Binding) -> bool {
+        self.parent.as_ref() == Some(binding) && self.matches_child(binding)
+    }
+
+    fn matches_child(&self, binding: &super::scenario::Binding) -> bool {
+        binding.valid()
+            && self.task_id == binding.task_id
+            && self.plan_id == binding.plan_id
+            && self.task_revision_id == binding.revision_id
+            && self.namespace_id == binding.namespace_id
+    }
+
     pub fn validate(&self, task_id: &str, profile: &Profile) -> Result<()> {
         if !is_name(task_id)
             || self.task_id != task_id
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|binding| !self.matches_child(binding))
             || [
                 &self.owner,
                 &self.plan_id,
@@ -251,6 +269,7 @@ pub(crate) fn confirm(
     placement: ClusterTaskPlacementV1,
     graph: &CompiledTask,
     input_package: &std::path::Path,
+    parent: Option<&super::scenario::Attachment>,
 ) -> std::result::Result<Status, String> {
     let steps = graph
         .nodes
@@ -271,7 +290,7 @@ pub(crate) fn confirm(
         return Err("Cluster attach profile differs from the confirmed Task plan".into());
     }
     let record = Confirmation {
-        schema: Version::V2,
+        schema: Version::V3,
         task_id: task.task_id.clone(),
         owner,
         plan_id: task.plan_id.clone().ok_or("Task has no captured plan")?,
@@ -282,9 +301,14 @@ pub(crate) fn confirm(
         authority: plan.authority.clone(),
         limits: plan.limits.clone(),
         steps,
+        parent: parent.map(|attachment| attachment.binding.clone()),
     };
     Client::with(&profile, None, |client| {
-        if let Some(known) = client.confirmed_task(&record.task_id)? {
+        let known = match parent {
+            Some(parent) => client.scenario_child(parent)?,
+            None => client.confirmed_task(&record.task_id)?,
+        };
+        if let Some(known) = known {
             if known.record != record {
                 return Err(Failure::RetryMismatch);
             }
@@ -297,6 +321,7 @@ pub(crate) fn confirm(
             &record,
             "input",
             input_package,
+            parent,
         )?;
         let run = Execution {
             schema: execution::Version::V3,
@@ -304,7 +329,7 @@ pub(crate) fn confirm(
             stage: Stage::ComputeQueued,
             artifact_unreadable: false,
         };
-        client.confirm_task(&record, &run)?;
+        client.confirm_task(&record, &run, parent)?;
         client
             .confirmed_task(&record.task_id)?
             .ok_or(Failure::InvalidResponse)
@@ -312,7 +337,7 @@ pub(crate) fn confirm(
     .map_err(|failure| diagnostic(&record.placement.context, failure))
 }
 
-fn profile(context: &str) -> std::result::Result<Profile, String> {
+pub(super) fn profile(context: &str) -> std::result::Result<Profile, String> {
     let profile = Profile::load(context).map_err(|failure| diagnostic(context, failure))?;
     super::artifacts::require_metadata_credentials(&profile)
         .map_err(|failure| diagnostic(context, failure))?;
@@ -363,7 +388,7 @@ pub(crate) fn show(
 
 pub(crate) struct Status {
     revision: u64,
-    record: Confirmation,
+    pub(super) record: Confirmation,
     missing_hosts: BTreeMap<String, String>,
     execution: Option<Execution>,
     execution_revision: u64,
@@ -480,7 +505,7 @@ impl Status {
 
     fn document(&self) -> serde_json::Value {
         serde_json::json!({
-            "schema": "af/cluster-task-status@6",
+            "schema": "af/cluster-task-status@7",
             "metadata_revision": self.revision.to_string(),
             "status": self.phase(),
             "missing_hosts": self.missing_hosts,
@@ -542,10 +567,11 @@ impl Status {
     }
 }
 
-fn diagnostic(context: &str, failure: Failure) -> String {
+pub(super) fn diagnostic(context: &str, failure: Failure) -> String {
     let code = serde_json::to_value(failure).unwrap_or_default();
     let next = match failure {
         Failure::Ambiguous => "repeat the same request to reconcile its outcome",
+        Failure::ScenarioFenced => "inspect the parent Scenario Run",
         Failure::Unavailable => "check the pinned metadata quorum",
         Failure::Unauthorized => "ask the owner for the cluster metadata grant",
         Failure::NotAttached => "attach the exact cluster profile",
@@ -608,7 +634,7 @@ mod tests {
         let profile: Profile = serde_json::from_value(super::super::tests::profile()).unwrap();
         let digest = format!("sha256:{}", "a".repeat(64));
         let value = json!({
-            "schema": "af/cluster-task-confirmation@2",
+            "schema": "af/cluster-task-confirmation@3",
             "task_id": "original-task",
             "owner": digest,
             "plan_id": digest,
@@ -632,6 +658,7 @@ mod tests {
                 "deadline_unix_ms": 60_000,
                 "verification": {"attempts": 1, "tokens": 0, "wall_ms": 1000},
             },
+            "parent": null,
             "steps": {
                 "root.nodes.gate": {"capability": "build", "required_host": "macbook"},
                 "root.nodes.work": {"capability": "compute", "required_host": null},
@@ -645,10 +672,36 @@ mod tests {
         );
         assert_eq!(serde_json::to_value(&record).unwrap(), value);
         let schema: Value = serde_json::from_str(include_str!(
-            "../../../../schemas/cluster-task-status-v6.json"
+            "../../../../schemas/cluster-task-status-v7.json"
         ))
         .unwrap();
-        let validator = jsonschema::validator_for(&schema).unwrap();
+        let registry = jsonschema::Registry::new()
+            .add(
+                "urn:af:schema:cluster-scenario-child:1",
+                jsonschema::Resource::from_contents(
+                    serde_json::from_str::<Value>(include_str!(
+                        "../../../../schemas/cluster-scenario-child-v1.json"
+                    ))
+                    .unwrap(),
+                ),
+            )
+            .unwrap()
+            .add(
+                "urn:af:schema:task-primitives:1",
+                jsonschema::Resource::from_contents(
+                    serde_json::from_str::<Value>(include_str!(
+                        "../../../../schemas/task-primitives-v1.json"
+                    ))
+                    .unwrap(),
+                ),
+            )
+            .unwrap()
+            .prepare()
+            .unwrap();
+        let validator = jsonschema::options()
+            .with_registry(&registry)
+            .build(&schema)
+            .unwrap();
         let input: crate::cluster::artifacts::Object = serde_json::from_value(json!({
             "cluster": profile.cluster_id,
             "generation": profile.generation,
@@ -668,6 +721,32 @@ mod tests {
             .with_execution(42, execution, None, false)
             .document();
         assert!(validator.is_valid(&document));
+        let mut child = document.clone();
+        child["confirmation"]["parent"] = json!({
+            "schema": "af/cluster-scenario-child@1",
+            "run_id": "parent", "execution_id": digest, "pin_id": digest,
+            "namespace_id": profile.namespace_id("lab"),
+            "controller_epoch": 1, "step": "root/work", "intent_id": digest,
+            "task_id": "original-task", "plan_id": digest, "revision_id": digest,
+            "deadline_unix_ms": 60_000,
+        });
+        assert!(validator.is_valid(&child));
+        let bound: Confirmation = serde_json::from_value(child["confirmation"].clone()).unwrap();
+        assert_eq!(bound.validate("original-task", &profile), Ok(()));
+        child["confirmation"]["parent"]["task_id"] = json!("different-task");
+        let mismatched: Confirmation =
+            serde_json::from_value(child["confirmation"].take()).unwrap();
+        assert_eq!(
+            mismatched.validate("original-task", &profile),
+            Err(Failure::InvalidInput)
+        );
+        let mut unbound = document.clone();
+        unbound["confirmation"]
+            .as_object_mut()
+            .unwrap()
+            .remove("parent");
+        assert!(!validator.is_valid(&unbound));
+        assert!(serde_json::from_value::<Confirmation>(unbound["confirmation"].take()).is_err());
         assert_eq!(document["status"], "placement_wait");
         assert_eq!(
             document["missing_hosts"],
@@ -675,7 +754,7 @@ mod tests {
         );
 
         for (key, bad) in [
-            ("schema", json!("af/cluster-task-confirmation@1")),
+            ("schema", json!("af/cluster-task-confirmation@2")),
             ("namespace_id", json!(true)),
             ("unexpected", json!(true)),
         ] {

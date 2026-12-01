@@ -758,4 +758,5 @@ fn auth_header(path: &std::path::Path, scratch: &std::path::Path) -> Result<std:
 
 mod artifact;
 mod direct_task;
+mod scenario;
 pub(super) use artifact::ReadPin;

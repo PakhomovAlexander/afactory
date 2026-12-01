@@ -99,6 +99,50 @@ Successful command execution returns 0; Run status is data, including `waiting` 
 After startup, refusals return 1 with the common JSON error document when `--json` is given.
 A Storage Budget setup failure returns 1 with a diagnostic on stderr before the command starts.
 
+## Run a Scenario in a cluster
+
+Select an attached [direct Task profile](cluster-artifacts.md#execute-a-direct-task) explicitly
+with `--context`. Plan the child Tasks in that context, name their exact Task, revision and
+plan in the Scenario bundle, and review the pin with `af scenario validate` as usual. Each
+cluster Task step has one intent and a unique Task ID. Nested Scenarios can each be invoked
+once per bundle. This manual path supports pinned Task and nested Scenario steps. Use the
+standalone runtime for fresh templates, adapters, Ants and roadmap admission.
+
+```sh
+af scenario start example --file bundle.json --inputs inputs.json \
+  --authority ../scenario-policy.json --confirm-pin "$pin" --context lab --execute --json
+af scenario show example --context lab --json
+af cluster inbox --context lab --json
+af cluster decision answer "$child_id" --context lab \
+  --expected-revision "$decision_revision" --choice accept
+af scenario resume example --context lab --json
+af scenario cancel example --context lab --reason 'operator stopped this work' --json
+```
+
+Workers use the existing direct Task commands to run the compute, Gate and post-Decision
+stages. Resume observes the outcome and may prepare another pinned child. It returns while
+a child is still queued, running, waiting for artifacts, or awaiting its Decision. Show only
+reads the recorded Run. Cluster Runs use live time and the selected namespace and refuse
+`--now` and `--state`. Commands without `--context` use the standalone Store and can run
+offline. Cluster Run metadata is bounded to 192 KiB, with space reserved for cancellation.
+
+When a start reply is lost, repeat the same Run label, pin and inputs. The quorum retains the
+original Run and dispatch intent. It commits the direct Task confirmation with its immutable
+parent binding and first dispatch in one transaction. Each controller resume claims an epoch with
+a compare-and-swap. A later controller supersedes the earlier one while retaining the original
+child intent, admission epoch, Task and reserved allowance. Recovery after child confirmation
+needs the selected profile and its metadata and artifact read grants. Before confirmation, a
+replacement controller also needs the pinned Task Store and the exact attach profile authorized
+to replicate its input. Settled child bindings and native receipts remain in the Run inspected
+through `--json`.
+
+Cancellation commits the parent stop and its fence receipt at quorum. Worker and Decision
+transitions compare the live parent and child binding. Dispatches authorized before the fence
+may be in flight. Their later acceptance or publication cannot cross the fence. Previously
+committed evidence and unresolved budget exposure remain recorded. The fence receipt confirms
+quorum admission of the stop. In-flight calls may still finish, so their occupied capacity
+and unresolved usage stay reserved.
+
 ## Steps and recovery
 
 - Task: `operation.kind: task` names an existing Task by absolute `repo`, `state`, `task_id`,

@@ -533,6 +533,7 @@ the dedicated builder session, and checks the accepted Gate result and the Gate 
 machine witness in its replicated receipt. It answers the exact Decision and finishes the
 original Task on the compute worker. Keep the resulting JSON with the host provisioning
 evidence. The wire fixture and the live Mac trial produce separate results.
+
 ## Native Report Collection
 
 Run the cold-process qualification against a debug AF binary. The debug observation barrier lets
@@ -561,3 +562,32 @@ file exchange. With no explicit scratch directory, it uses the external gate tar
 For a standalone run, set `AF_DURABILITY_SCRATCH` outside the checkout on a volume that meets
 the native Task's free-disk floor. The e2e case exercises mounted collection, interrupted
 analysis, and Ant runs.
+
+### Cluster Scenario qualification
+
+The `NativeScenario` cases in `test_cluster_artifacts.py` use the existing metadata and
+artifact wire fixtures with cold AF processes. They drop Run admission and child confirmation
+replies after commit, remove the original controller's checkout and Store, and kill a
+replacement controller during the Gate Decision wait. The judge checks the original
+confirmation revision, immutable child identity, one reservation, native Decision and
+content-addressed Task result. A second case cancels the parent while its evaluator process is
+unsettled and checks the quorum receipt and refused completion. The offline case removes all
+cluster profile files and checks local Scenario execution and an untouched wire journal.
+
+```sh
+AF_CLUSTER_TEST_BINARY="$af_bin" AF_DURABILITY_SCRATCH="$scratch" \
+  python3 -IB "$suite/test_cluster_artifacts.py" NativeScenario
+```
+
+Set `AF_CLUSTER_SCENARIO_EVIDENCE` to an existing directory to retain `succeeded.json` and
+`cancelled.json`. The Rust integration test validates those records and their child bindings
+against the shipped cluster Scenario schemas. The cancellation case uses a private fixture
+copy and refreshes the evaluator pin with `af catalog digest` before planning the child Task.
+
+Live Scenario qualification requires a successful direct Task qualification receipt from the
+same attached cluster profile, including its namespace and generation, using the candidate
+binary. Check the retained direct confirmation, native passed Gate receipt and accepted
+completion before starting live Scenario work. An offline wire-fixture result cannot satisfy
+that prerequisite. Keep the live controller and Worker process evidence, the original
+confirmation and child binding, the Decision and acceptance receipts, and the acknowledged
+cancellation fence with the corresponding quorum revisions.

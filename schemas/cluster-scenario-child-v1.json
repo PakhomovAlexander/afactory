@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:cluster-scenario-child:1",
+  "title": "Cluster Scenario child binding v1",
+  "description": "The pinned grant, parent intent and direct Task that share one cluster confirmation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "run_id", "execution_id", "pin_id", "namespace_id", "controller_epoch",
+    "step", "intent_id", "task_id", "plan_id", "revision_id", "deadline_unix_ms"
+  ],
+  "properties": {
+    "schema": {"const": "af/cluster-scenario-child@1"},
+    "run_id": {"$ref": "urn:af:schema:task-primitives:1#/$defs/name"},
+    "execution_id": {"$ref": "urn:af:schema:task-primitives:1#/$defs/digest"},
+    "pin_id": {"$ref": "urn:af:schema:task-primitives:1#/$defs/digest"},
+    "namespace_id": {"$ref": "urn:af:schema:task-primitives:1#/$defs/digest"},
+    "controller_epoch": {"type": "integer", "minimum": 1},
+    "step": {"type": "string", "pattern": "^root/[A-Za-z0-9][A-Za-z0-9_-]{0,127}(/[A-Za-z0-9][A-Za-z0-9_-]{0,127})*$"},
+    "intent_id": {"$ref": "urn:af:schema:task-primitives:1#/$defs/digest"},
+    "task_id": {"$ref": "urn:af:schema:task-primitives:1#/$defs/name"},
+    "plan_id": {"$ref": "urn:af:schema:task-primitives:1#/$defs/digest"},
+    "revision_id": {"$ref": "urn:af:schema:task-primitives:1#/$defs/digest"},
+    "deadline_unix_ms": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+  }
+}

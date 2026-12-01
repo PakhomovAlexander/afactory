@@ -702,8 +702,13 @@ Fleet visibility:
                                          (schemas/cluster-task-inputs-v1.json)
   captured Task cluster placement       af/cluster-task-placement@1
                                          (schemas/cluster-task-placement-v1.json)
-  confirmed cluster Task run/show        af/cluster-task-status@6
-                                         (schemas/cluster-task-status-v6.json)
+  cluster Scenario start/show/resume/cancel
+    --context NAME --json                af/cluster-scenario-run@1
+                                         (schemas/cluster-scenario-run-v1.json)
+  persisted cluster Scenario binding     af/cluster-scenario-child@1
+                                         (schemas/cluster-scenario-child-v1.json)
+  confirmed cluster Task run/show        af/cluster-task-status@7
+                                         (schemas/cluster-task-status-v7.json)
   direct Task inbox                      af/cluster-direct-inbox@2
                                          (schemas/cluster-direct-inbox-v2.json)
   direct Task Decision answer            af/cluster-direct-decision@1

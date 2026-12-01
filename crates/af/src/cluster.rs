@@ -6,6 +6,7 @@ pub(crate) mod direct_task;
 mod etcd;
 pub(crate) mod placement;
 mod profile;
+pub(crate) mod scenario;
 mod transitions;
 
 use std::path::PathBuf;
@@ -41,6 +42,7 @@ pub(crate) enum Failure {
     CapacityExhausted,
     BudgetExhausted,
     StaleEpoch,
+    ScenarioFenced,
     AlreadyAssigned,
     MissingDispatch,
     BoundsExceeded,
