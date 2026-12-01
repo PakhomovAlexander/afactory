@@ -305,6 +305,7 @@ def run(binary, source, *, work_base=None, quorum_only=False):
         definition_body = json.loads((root / "collection-ant.json").read_bytes())
         definition_body["id"] = "scheduled-reports"
         definition_body["inputs"]["revision"]["value"] = current_grant
+        definition_body["inputs"]["body"]["value"] = "*"
         start = now_ms() + 3_000
         period = 8_000
         definition_body["schedule"].update(seconds=period // 1000, start_unix_ms=start)

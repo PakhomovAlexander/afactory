@@ -64,8 +64,10 @@ SCHEMA = 'af/telemetry-overhead@3'
 REPOSITORY = Path(__file__).resolve().parent.parent
 FIXTURES_DIR = REPOSITORY / 'fixtures' / 'telemetry-bench'
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(REPOSITORY / "scripts/performance"))
-from perflab import af_wire
+_AF_WIRE_SPEC = importlib.util.spec_from_file_location(
+    'af_wire', REPOSITORY / 'scripts/performance/perflab/af_wire.py')
+af_wire = importlib.util.module_from_spec(_AF_WIRE_SPEC)
+_AF_WIRE_SPEC.loader.exec_module(af_wire)
 _ACCOUNT_SPEC = importlib.util.spec_from_file_location(
     'measurement_account', REPOSITORY / 'scripts/performance/perflab/account_isolation.py')
 account = importlib.util.module_from_spec(_ACCOUNT_SPEC)

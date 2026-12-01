@@ -520,7 +520,7 @@ m.runtime()
         package.mkdir(parents=True)
         entries = []
         original = Path(ROOT) / "scripts/performance/perflab"
-        for path in sorted(original.rglob("*.py")):
+        for path in sorted([*original.rglob("*.py"), *original.rglob("*.tsv")]):
             relative = path.relative_to(original)
             (package / relative).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, package / relative)

@@ -3337,8 +3337,8 @@
   },
   {
    "path": "fixtures/performance/telemetry.toml",
-   "sha256": "sha256:34a1b18d3dd0726fb5f3fd1281d282225eb50c38b19c169d58b7c9be4c819dda",
-   "size": 5267
+   "sha256": "sha256:6ae1bf594fdd2df305a400d026a41c6656071370b9fa9f7d1c72a775b3151240",
+   "size": 5455
   },
   {
    "path": "fixtures/worker-development/rust/Cargo.lock",
@@ -4042,8 +4042,8 @@
   },
   {
    "path": "scripts/performance/tests/test_cohort_dispatch.py",
-   "sha256": "sha256:f370ec92b0c7d5748d08c62abfe7df50ad3ce0a4a48fec3194f74542e0a6a91f",
-   "size": 30729
+   "sha256": "sha256:4c5baf8cc99064726bc8714e24aa32def60f7caa0c3901a898cfa603a08a9bd8",
+   "size": 30758
   },
   {
    "path": "scripts/performance/tests/test_continuous.py",
@@ -4331,7 +4331,7 @@
    "size": 6781
   }
  ],
- "harness_digest": "sha256:06b1469471d8d6d7b6817b217662219c76267e2ca0d3ce8eb6aa6d77f9ef64c8",
+ "harness_digest": "sha256:514b30e77d88781bbc74caa8450d1dbd68ef31efedb8ac475a53c2bb6ef20411",
  "inner_metric": "pending",
  "inner_metric_reason": "the inner wall_ms metric is recorded in every Measurement but no staged objective selects it until the guard's real kernel integration and tampered-candidate tests are accepted on the sealed source and a reviewed human change installs and selects it",
  "objective_metric": "elapsed_ms",
