@@ -713,6 +713,42 @@ impl<'a> CapturedTaskHost<'a> {
         domain: &'a dyn TaskDomain,
         models: &BTreeMap<String, TaskModelBinding<'a>>,
     ) -> Result<Self, String> {
+        Self::capture_scoped(
+            cas,
+            compiler,
+            task,
+            plan,
+            graph,
+            environment,
+            domain,
+            Some(models),
+        )
+    }
+
+    /// Capture the Gate-side host with no Worker transports installed.
+    pub fn capture_gate(
+        cas: &Cas,
+        compiler: &TaskPlanCompiler,
+        task: &TaskRevisionV1,
+        plan: &ExecutionPlan,
+        graph: CompiledTask,
+        environment: &'a dyn TaskEnvironment,
+        domain: &'a dyn TaskDomain,
+    ) -> Result<Self, String> {
+        Self::capture_scoped(cas, compiler, task, plan, graph, environment, domain, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_scoped(
+        cas: &Cas,
+        compiler: &TaskPlanCompiler,
+        task: &TaskRevisionV1,
+        plan: &ExecutionPlan,
+        graph: CompiledTask,
+        environment: &'a dyn TaskEnvironment,
+        domain: &'a dyn TaskDomain,
+        models: Option<&BTreeMap<String, TaskModelBinding<'a>>>,
+    ) -> Result<Self, String> {
         compiler.validate_plan(cas, task, plan)?;
         if serde_json::to_value(&graph).map_err(|e| e.to_string())?
             != envelope(cas, &plan.compiled_graph_id)?.payload
@@ -729,7 +765,7 @@ impl<'a> CapturedTaskHost<'a> {
                 TaskWorkerRunner::Command { command } => WorkerTransport::Command(command.build()),
                 TaskWorkerRunner::Model { provider_kind, .. } => {
                     let model = models
-                        .get(slot)
+                        .and_then(|models| models.get(slot))
                         .ok_or("Model Worker requires its admitted Provider adapter")?;
                     if plan.bindings.get(slot) != Some(&model.binding)
                         || !matches!(&model.binding.execution, WorkerExecutionV4::Model {provider_kind:kind, model:model_id, effort, ..} if kind == provider_kind && kind == model.adapter.provider_kind() && model.adapter.model_settings().as_ref() == Some(&(model_id.clone(), effort.clone())))
@@ -769,7 +805,7 @@ impl<'a> CapturedTaskHost<'a> {
                 contract: std::sync::Arc::new(contract),
             }))
         };
-        for (id, node) in &graph.nodes {
+        for (id, node) in graph.nodes.iter().filter(|_| models.is_some()) {
             let CompiledOperator::Primitive { operator, .. } = &node.operator else {
                 continue;
             };
@@ -800,7 +836,7 @@ impl<'a> CapturedTaskHost<'a> {
             } => vec![baseline_slot, candidate_slot],
             _ => vec![],
         });
-        for slot in experimental_workers {
+        for slot in experimental_workers.filter(|_| models.is_some()) {
             if !slot_workers.contains_key(slot) {
                 slot_workers.insert(slot.clone(), capture_worker(slot)?);
             }

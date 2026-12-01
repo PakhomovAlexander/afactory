@@ -25,11 +25,23 @@ pub fn read_execution_started(
 pub fn is_execution_started(event: &RunEvent) -> bool {
     event.event_type == EventType::TaskExecutionStartedV1
 }
+pub fn read_gate_decision(
+    event: &RunEvent,
+) -> Result<af_contracts::task::gate_decision::TaskGateDecidedV1, StoreError> {
+    if event.event_type != EventType::TaskGateDecidedV1 {
+        return Err(conflict("Expected a Task Gate Decision"));
+    }
+    let decision: af_contracts::task::gate_decision::TaskGateDecidedV1 =
+        serde_json::from_value(event.payload.clone())?;
+    decision.validate().map_err(conflict)?;
+    Ok(decision)
+}
 /// Whether `event` of a Task log is one of its event kinds beside its transitions: a lease's
 /// execution marker (`TaskExecutionStarted@1`), a gate retry (`TaskGateRetried@1`) or what an
 /// Attempt did about its Provider (`TaskProviderEvent@1`).
 pub fn is_beside_transitions(event: &RunEvent) -> bool {
-    is_execution_started(event)
+    event.event_type == EventType::TaskGateDecidedV1
+        || is_execution_started(event)
         || super::gate_retry::is_gate_retried(event)
         || is_provider_event(event)
 }

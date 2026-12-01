@@ -121,6 +121,18 @@ fn put(key: &str, value: &impl Serialize) -> Value {
     json!({"request_put": {"key": base64(key), "value": STANDARD.encode(bytes)}})
 }
 
+fn valid_lease(lease: &str) -> bool {
+    lease
+        .parse::<i64>()
+        .is_ok_and(|number| number > 0 && number.to_string() == lease)
+}
+
+fn leased_put(key: &str, value: &impl Serialize, lease: &str) -> Value {
+    let mut action = put(key, value);
+    action["request_put"]["lease"] = json!(lease);
+    action
+}
+
 fn compare(key: &str, row: Option<&Kv>) -> Value {
     match row {
         Some(row) => json!({"key": base64(key), "target": "MOD", "mod_revision": row.mod_revision}),
@@ -315,6 +327,23 @@ impl<'a> Client<'a> {
             b"200" if code == Some(0) || (watch && code == Some(28)) => Ok(body.to_vec()),
             _ => Err(Failure::Unavailable),
         }
+    }
+
+    fn grant_lease(&self, seconds: u32) -> Result<String> {
+        let response = self.request("/v3/lease/grant", Some(&json!({"TTL": seconds})))?;
+        self.header(&response)?;
+        let lease = response["ID"]
+            .as_str()
+            .filter(|lease| valid_lease(lease))
+            .ok_or(Failure::InvalidResponse)?;
+        if response["TTL"]
+            .as_str()
+            .and_then(|ttl| ttl.parse::<u32>().ok())
+            != Some(seconds)
+        {
+            return Err(Failure::InvalidResponse);
+        }
+        Ok(lease.into())
     }
 
     fn read(&self, requests: Vec<Value>) -> Result<(Header, Vec<Range>)> {
@@ -726,4 +755,5 @@ fn auth_header(path: &std::path::Path, scratch: &std::path::Path) -> Result<std:
 }
 
 mod artifact;
+mod direct_task;
 pub(super) use artifact::ReadPin;

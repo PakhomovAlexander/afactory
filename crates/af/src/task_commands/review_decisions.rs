@@ -250,6 +250,7 @@ pub(crate) fn run(options: Options) -> Result<i32, String> {
     }
     start_kind_bytes(
         StartOptions {
+            cluster_context: None,
             review_inputs: Some(inputs),
             review_selectors: None,
             input_json: vec![],

@@ -496,3 +496,40 @@ failed commands, replay refusal at execution, read-pin expiry and catalog retire
 admission replay. Live disk persistence and
 physical host loss require the independently witnessed live cases. Provider failover and backup
 restore are outside this driver.
+
+### Required Mac placement for a direct Task
+
+The offline direct Task trial uses local processes and simulates the required host label.
+Use the separate live mode with an attached disposable cluster, a fresh namespace and a
+separately provisioned Mac running the candidate AF build. Pin its SSH host key and use a
+builder account with read and write grants for the cluster artifacts and no model credentials.
+Provision and advertise the compute session and provision the Mac epoch without advertising it.
+
+Confirm a direct Task using the pagination fixture with
+`--require-host root.nodes.check=macbook` and run its compute stage. In this copy of the
+fixture, make the pagination check print its machine witness before the existing assertion.
+Use the following Python statement in the check's `-c` argument:
+
+```python
+import os; print("cold-gate-host", os.uname().nodename, os.uname().sysname, os.uname().machine)
+```
+
+Start the live trial while Task show reports `placement_wait` for the published candidate on
+that Mac. Use absolute paths for binaries and config directories. The Mac config argument
+is the remote `XDG_CONFIG_HOME`.
+
+```sh
+python3 -IB "$suite/test_cluster_artifacts.py" --live-mac \
+  --binary "$af_bin" --config "$lab_config" --context lab --scratch "$scratch" \
+  --evidence "$trial_directory/direct-mac.json" --task "$task_id" \
+  --compute-worker compute --compute-epoch 1 --mac-worker builder --mac-epoch 1 \
+  --mac-label macbook --mac-hostname "$mac_hostname" --mac-arch arm64 \
+  --mac-binary "$mac_af_bin" --mac-config "$mac_config" \
+  --ssh-config "$ssh_config" --ssh-host "$mac_ssh_alias"
+```
+
+The trial independently reads the pinned SSH peer's hostname, OS and architecture, starts
+the dedicated builder session, and checks the accepted Gate result and the Gate process's
+machine witness in its replicated receipt. It answers the exact Decision and finishes the
+original Task on the compute worker. Keep the resulting JSON with the host provisioning
+evidence. The wire fixture and the live Mac trial produce separate results.

@@ -89,6 +89,7 @@ pub(crate) fn refresh(
         .task_projection(&cas, id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| task_not_found(&state, id))?;
+    let placement = crate::cluster::placement::recorded(&cas, &before.revision)?;
     if before.lease_until_unix_ms() > clock()? {
         return Err("Task has an active writer; refresh later".into());
     }
@@ -214,6 +215,9 @@ pub(crate) fn refresh(
                 selection::SelectionAssessment::Prepared(
                     selection::PreparedSelection::Selected(selected),
                 ) => {
+                    if let Some(placement) = &placement {
+                        crate::cluster::placement::validate_steps(placement, &selected.graph)?;
+                    }
                     let plan_id = planning::persist_plan(&cas, &selected.plan)?;
                     (selected.compiler, selected.revision_id, Some(plan_id), None)
                 }
@@ -223,6 +227,11 @@ pub(crate) fn refresh(
                         revision_id,
                     },
                 ) => {
+                    if placement.is_some() {
+                        return Err(
+                            "Cluster Tasks require a captured implementation Pipeline".into()
+                        );
+                    }
                     match planning::prepare_bootstrap(
                         &cas,
                         &authority,

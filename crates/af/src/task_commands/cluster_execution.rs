@@ -1,0 +1,511 @@
+//! Native execution for an authenticated direct Task package.
+
+use super::*;
+use af_contracts::task::gate_decision::GateChoice;
+use af_contracts::task::pipeline::{ReceiptOutcomeV1, TaskOperatorV1};
+use af_contracts::task::verification::{TASK_CHECK_RECEIPT_V2, TaskCheckReceiptV2};
+use af_graph::task::CompiledOperator;
+use af_runtime::task::DirectTaskStage;
+
+pub(crate) fn gate_node(graph: &CompiledTask) -> Result<&str, String> {
+    let mut gates = graph.nodes.iter().filter_map(|(name, node)| {
+        if let CompiledOperator::Primitive {
+            operator:
+                TaskOperatorV1::Check {
+                    checks,
+                    remote_checks,
+                },
+            ..
+        } = &node.operator
+        {
+            Some((name.as_str(), checks, remote_checks))
+        } else {
+            None
+        }
+    });
+    let (gate, checks, remote) = gates
+        .next()
+        .ok_or("Direct cluster execution requires a local Gate")?;
+    if checks.is_empty()
+        || !remote.is_empty()
+        || gates.next().is_some()
+        || !graph.owned_children.is_empty()
+        || !graph.experimental_slots.is_empty()
+    {
+        return Err(
+            "Direct cluster execution requires a static Pipeline with one named local Gate".into(),
+        );
+    }
+    Ok(gate)
+}
+
+pub(crate) struct Identity<'a> {
+    pub task: &'a str,
+    pub owner: &'a str,
+    pub plan: &'a str,
+    pub revision: &'a str,
+}
+
+pub(crate) struct Handoff {
+    pub snapshot: String,
+    pub receipt: Option<(String, bool)>,
+}
+
+impl Identity<'_> {
+    pub fn checked(&self, cas: &Cas, store: &EventStore) -> Result<TaskProjection, String> {
+        let projection = store
+            .task_projection(cas, self.task)
+            .map_err(|error| error.to_string())?
+            .ok_or("The package omitted the confirmed Task")?;
+        if projection.plan_id.as_deref() != Some(self.plan)
+            || projection.revision_id != self.revision
+            || domain::task_owner(
+                &store.database_path().ok_or("Missing Task package Store")?,
+                self.task,
+            )? != self.owner
+        {
+            return Err("The package differs from the confirmed Task, plan or owner".into());
+        }
+        Ok(projection)
+    }
+}
+
+fn gate_snapshot(projection: &TaskProjection, gate: &str) -> Result<String, String> {
+    projection
+        .execution
+        .as_ref()
+        .and_then(|execution| execution.invocations.get(gate))
+        .and_then(|(_, invocation)| invocation.inputs.get("source"))
+        .and_then(|source| source.snapshot_id.clone())
+        .ok_or_else(|| "The native Task did not reach its Gate with a sealed source".to_owned())
+}
+
+pub(crate) fn read_candidate(
+    cas: &Cas,
+    store: &EventStore,
+    identity: &Identity<'_>,
+) -> Result<String, String> {
+    let projection = identity.checked(cas, store)?;
+    if !projection.admitted {
+        return Err("The candidate did not admit the confirmed plan".into());
+    }
+    let plan: ExecutionPlan = artifact(cas, identity.plan, EXECUTION_PLAN_V6)?;
+    let graph: CompiledTask = artifact(cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
+    gate_snapshot(&projection, gate_node(&graph)?)
+}
+
+pub(crate) fn execute_stage(
+    cas: &Cas,
+    store: &mut EventStore,
+    state: &Path,
+    repo: &Path,
+    identity: &Identity<'_>,
+    expected_snapshot: Option<&str>,
+) -> Result<Handoff, String> {
+    let projection = identity.checked(cas, store)?;
+    let plan: ExecutionPlan = artifact(cas, identity.plan, EXECUTION_PLAN_V6)?;
+    let graph: CompiledTask = artifact(cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
+    let gate = gate_node(&graph)?.to_owned();
+    if let Some(snapshot) = expected_snapshot {
+        if !projection.admitted || gate_snapshot(&projection, &gate)? != snapshot {
+            return Err("The Gate input differs from the published candidate".into());
+        }
+    } else if projection.admitted {
+        return Err("The compute package already admitted execution".into());
+    }
+    let authority: RunAuthority = serde_json::from_value(
+        cas.get_json(&projection.revision.authority.policy_id)
+            .map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    if authority.review_policy_id.is_some() || authority.cluster_inputs.contains_key(identity.task)
+    {
+        return Err("Direct execution requires the native code implementation domain".into());
+    }
+
+    let mut compiler = planning::restore(cas, &projection, &authority)?;
+    let building = expected_snapshot.is_some();
+    let adapters = if building {
+        // Recompile from the captured, non-secret settings. A builder never probes or
+        // instantiates a model adapter. The only newly dispatchable native node is the Gate.
+        bind_captured_settings(&mut compiler, &plan, &graph)?;
+        BTreeMap::new()
+    } else {
+        bind_models(
+            cas,
+            &mut compiler,
+            &authority,
+            &projection.revision_id,
+            &graph.calls["root"].pipeline,
+        )?
+    };
+    let profile = TaskKindProfile::Implementation;
+    if selected_profile(&compiler, &authority, &projection.revision.kind, None)? != profile {
+        return Err("Direct execution requires the native implementation profile".into());
+    }
+    let inner = domain::code_domain(cas, authority.code_policy_id()?, graph.clone(), state, repo)?
+        .with_cache_source_resolver(crate::caches::resolve_kind);
+    let models = if building {
+        BTreeMap::new()
+    } else {
+        model_bindings(&plan, &graph, &adapters)?
+    };
+    let model_domain = ProviderTaskDomain {
+        graph: &graph,
+        models: &models,
+        inner: &inner,
+    };
+    let env = domain::environment(cas, &authority, profile)?;
+    let host = if building {
+        CapturedTaskHost::capture_gate(
+            cas,
+            &compiler,
+            &projection.revision,
+            &plan,
+            graph.clone(),
+            env.as_ref(),
+            &inner,
+        )?
+    } else {
+        CapturedTaskHost::capture_with_models(
+            cas,
+            &compiler,
+            &projection.revision,
+            &plan,
+            graph.clone(),
+            env.as_ref(),
+            &model_domain,
+            &models,
+        )?
+    };
+    let host = host.with_activity(state, identity.task);
+    let developer = developer::host(cas, &authority, None);
+    let trusted = CapturedTaskAuthority::new(&compiler, &host, developer.as_ref());
+    let stage = if building {
+        DirectTaskStage::GateOnly(&gate)
+    } else {
+        DirectTaskStage::ComputeBefore(&gate)
+    };
+    let lease = recovery::take_lease_checked(
+        cas,
+        store,
+        identity.task,
+        &format!("cluster-{}", writer_pid()),
+        |_, projection| {
+            if projection.plan_id.as_deref() != Some(identity.plan) {
+                return Err("The direct Task plan changed".into());
+            }
+            Ok(())
+        },
+    )?;
+    let ran = (|| {
+        if building {
+            admit_checks(cas, &authority, &inner, &projection.revision)?;
+        } else {
+            store
+                .admit_task_plan(cas, &lease, &trusted)
+                .map_err(|error| error.to_string())?;
+        }
+        let cancellation = std::sync::atomic::AtomicBool::new(false);
+        let runtime = TaskRuntime::new(store, cas, lease.clone(), &trusted, &host)?
+            .with_lease_timing(recovery::timing())
+            .with_cancellation(&cancellation)
+            .with_direct_stage(stage);
+        crate::interrupt::note_task(lease.task_id());
+        crate::interrupt::forwarding(&cancellation, || runtime.execute())?;
+        crate::interrupt::check()?;
+        if let Some(refusal) = runtime.execution_refusal() {
+            return Err(refusal);
+        }
+        let current = runtime.projection()?;
+        let snapshot = gate_snapshot(&current, &gate)?;
+        let receipt = if building {
+            Some(gate_receipt(
+                cas,
+                &current,
+                &gate,
+                &snapshot,
+                identity.plan,
+                &inner,
+            )?)
+        } else {
+            None
+        };
+        drop(runtime);
+        if building {
+            store
+                .wait_task(
+                    cas,
+                    &lease,
+                    af_contracts::task::TaskWaitingReasonV1::NeedsHuman,
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(Handoff { snapshot, receipt })
+    })();
+    release(cas, store, &lease, ran)
+}
+
+fn gate_receipt(
+    cas: &Cas,
+    projection: &TaskProjection,
+    gate: &str,
+    snapshot: &str,
+    plan: &str,
+    domain: &CodeTaskDomain,
+) -> Result<(String, bool), String> {
+    let output = projection
+        .execution
+        .as_ref()
+        .and_then(|execution| execution.outputs.get(gate))
+        .and_then(|(_, output)| output.outputs.get("result"))
+        .ok_or("The native Gate emitted no selected result")?;
+    let [id] = output.artifact_ids.as_slice() else {
+        return Err("The native Gate must emit one exact receipt".into());
+    };
+    let check: TaskCheckReceiptV2 = artifact(cas, id, TASK_CHECK_RECEIPT_V2)?;
+    let authority: RunAuthority = serde_json::from_value(
+        cas.get_json(&projection.revision.authority.policy_id)
+            .map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    if check.plan_id != plan
+        || check.snapshot_id != snapshot
+        || check.policy_id != authority.code_policy_id()?
+    {
+        return Err("Gate receipt differs from the bound plan, policy or candidate".into());
+    }
+    let passed = domain.check_receipt_outcome(cas, &check)? == ReceiptOutcomeV1::Passed;
+    Ok((id.clone(), passed))
+}
+
+pub(crate) fn read_gate(
+    cas: &Cas,
+    store: &EventStore,
+    identity: &Identity<'_>,
+    snapshot: &str,
+) -> Result<(String, bool), String> {
+    let projection = identity.checked(cas, store)?;
+    let plan: ExecutionPlan = artifact(cas, identity.plan, EXECUTION_PLAN_V6)?;
+    let graph: CompiledTask = artifact(cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
+    let gate = gate_node(&graph)?.to_owned();
+    let authority: RunAuthority = serde_json::from_value(
+        cas.get_json(&projection.revision.authority.policy_id)
+            .map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    let domain = CodeTaskDomain::captured(cas, authority.code_policy_id()?, graph)?;
+    gate_receipt(cas, &projection, &gate, snapshot, identity.plan, &domain)
+}
+
+fn bind_captured_settings(
+    compiler: &mut TaskPlanCompiler,
+    plan: &ExecutionPlan,
+    graph: &CompiledTask,
+) -> Result<(), String> {
+    for (slot, binding) in &plan.bindings {
+        compiler.bind_worker(
+            &graph.slots[slot].worker,
+            AdmittedWorkerSettings {
+                execution: binding.execution.clone(),
+                invocation_policy_id: binding.invocation_policy_id.clone(),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Apply the authorized Decision before any remaining native operators can run.
+pub(crate) fn finish_task(
+    cas: &Cas,
+    store: &mut EventStore,
+    state: &Path,
+    repo: &Path,
+    identity: &Identity<'_>,
+    (receipt, choice): (&str, GateChoice),
+    before_provider: &(dyn Fn(bool) -> Result<(), String> + Sync),
+) -> Result<(), String> {
+    let projection = identity.checked(cas, store)?;
+    if !matches!(
+        projection.phase,
+        TaskPhaseV1::Waiting {
+            reason: af_contracts::task::TaskWaitingReasonV1::NeedsHuman
+        }
+    ) {
+        return Err("The Gate package did not stop at the native Decision wait".into());
+    }
+    let plan: ExecutionPlan = artifact(cas, identity.plan, EXECUTION_PLAN_V6)?;
+    let graph: CompiledTask = artifact(cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
+    let authority: RunAuthority = serde_json::from_value(
+        cas.get_json(&projection.revision.authority.policy_id)
+            .map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    let mut compiler = planning::restore(cas, &projection, &authority)?;
+    let adapters = if choice == GateChoice::Accept {
+        bind_models(
+            cas,
+            &mut compiler,
+            &authority,
+            &projection.revision_id,
+            &graph.calls["root"].pipeline,
+        )?
+    } else {
+        bind_captured_settings(&mut compiler, &plan, &graph)?;
+        BTreeMap::new()
+    };
+    let models = if choice == GateChoice::Accept {
+        model_bindings(&plan, &graph, &adapters)?
+    } else {
+        BTreeMap::new()
+    };
+    let inner = domain::code_domain(cas, authority.code_policy_id()?, graph.clone(), state, repo)?
+        .with_cache_source_resolver(crate::caches::resolve_kind);
+    let model_domain = ProviderTaskDomain {
+        graph: &graph,
+        models: &models,
+        inner: &inner,
+    };
+    let env = domain::environment(cas, &authority, TaskKindProfile::Implementation)?;
+    let host = if choice == GateChoice::Accept {
+        CapturedTaskHost::capture_with_models(
+            cas,
+            &compiler,
+            &projection.revision,
+            &plan,
+            graph.clone(),
+            env.as_ref(),
+            &model_domain,
+            &models,
+        )?
+    } else {
+        CapturedTaskHost::capture_gate(
+            cas,
+            &compiler,
+            &projection.revision,
+            &plan,
+            graph.clone(),
+            env.as_ref(),
+            &inner,
+        )?
+    }
+    .with_activity(state, identity.task);
+    let developer = developer::host(cas, &authority, None);
+    let trusted = CapturedTaskAuthority::new(&compiler, &host, developer.as_ref());
+    let lease = recovery::take_lease_checked(
+        cas,
+        store,
+        identity.task,
+        &format!("cluster-{}", writer_pid()),
+        |_, current| {
+            if current.phase != projection.phase || current.plan_id != projection.plan_id {
+                return Err("The native Decision wait changed".into());
+            }
+            Ok(())
+        },
+    )?;
+    let ran = (|| {
+        store
+            .record_direct_gate_decision(cas, &lease, identity.task, receipt, choice, &trusted)
+            .map_err(|error| error.to_string())?;
+        if choice == GateChoice::Reject {
+            let rejected = identity.checked(cas, store)?;
+            return record_rejection(cas, store, &lease, &trusted, &inner, &rejected);
+        }
+        execute_with_stage(
+            cas,
+            store,
+            &lease,
+            &trusted,
+            &host,
+            &model_domain,
+            Some(DirectTaskStage::Finish(before_provider)),
+        )
+    })();
+    release(cas, store, &lease, ran)
+}
+
+fn record_rejection(
+    cas: &Cas,
+    store: &mut EventStore,
+    lease: &TaskLease,
+    authority: &CapturedTaskAuthority<'_>,
+    domain: &CodeTaskDomain,
+    projection: &TaskProjection,
+) -> Result<(), String> {
+    use af_contracts::task::run_report::{
+        TaskNodeOutcomeV1, TaskNodeReportV1, TaskRunReportV1, TaskSuppressionV1,
+    };
+    let execution = projection
+        .execution
+        .as_ref()
+        .ok_or("Missing rejected Task execution")?;
+    let report = TaskRunReportV1 {
+        task_revision_id: projection.revision_id.clone(),
+        plan_id: projection
+            .plan_id
+            .clone()
+            .ok_or("Missing rejected Task plan")?,
+        through_sequence: projection.next_sequence,
+        nodes: execution
+            .graph
+            .order
+            .iter()
+            .map(|node| TaskNodeReportV1 {
+                node: node.clone(),
+                outcome: execution.outputs.get(node).map_or(
+                    TaskNodeOutcomeV1::Suppressed {
+                        reason: TaskSuppressionV1::BranchNotSelected,
+                    },
+                    |(id, _)| TaskNodeOutcomeV1::Completed {
+                        output_id: id.clone(),
+                    },
+                ),
+            })
+            .collect(),
+    };
+    af_runtime::task::publish_run_report(cas, store, lease, report)?;
+    let outcome = if execution.budget.breached() {
+        TaskExecutionV1::Exhausted
+    } else {
+        TaskExecutionV1::Incomplete
+    };
+    let mut result = domain.result_from_execution(cas, projection, outcome)?;
+    result.acceptance = TaskAcceptanceV1::Unsatisfied;
+    result.domain_conclusion = "gate_rejected".into();
+    let id = capture_native_result(cas, result)?;
+    store
+        .finish_task(cas, lease, &id, authority)
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+pub(crate) fn read_completion(
+    cas: &Cas,
+    store: &EventStore,
+    identity: &Identity<'_>,
+    choice: GateChoice,
+    receipt: &str,
+) -> Result<(String, String, bool), String> {
+    let projection = identity.checked(cas, store)?;
+    if !projection.gate_decision.as_ref().is_some_and(|decision| {
+        decision.decision_id == identity.task
+            && decision.receipt_id == receipt
+            && decision.choice == choice
+    }) {
+        return Err("The completion omits the exact native Gate Decision".into());
+    }
+    let TaskPhaseV1::Finished { result_id } = projection.phase else {
+        return Err("The native Task has no final acceptance".into());
+    };
+    let report = projection
+        .run_reports
+        .last()
+        .ok_or("The native Task has no run report")?;
+    let result: TaskResultV1 = artifact(cas, &result_id, TASK_RESULT_V1)?;
+    Ok((
+        result_id,
+        report.clone(),
+        result.acceptance == af_contracts::task::TaskAcceptanceV1::Satisfied,
+    ))
+}

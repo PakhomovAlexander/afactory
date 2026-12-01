@@ -19,6 +19,17 @@ import artifact_receipts
 FIXTURE = Path(__file__).resolve().parents[2] / "fixtures/task-runtime/pagination"
 NODES = {"work": "root.nodes.implement", "gate": "root.nodes.check"}
 
+def copy_task_fixture(repo):
+    shutil.copytree(FIXTURE, repo)
+    # copytree preserves the read-only modes of AF's check inputs. Make only
+    # the private checkout writable, retaining the fixture's executable bits.
+    for directory, _, files in os.walk(repo):
+        directory = Path(directory)
+        directory.chmod(directory.stat().st_mode | 0o700)
+        for name in files:
+            path = directory / name
+            path.chmod(path.stat().st_mode | 0o600)
+
 def success(reply):
     if reply["outcome"]["ok"] is not True:
         raise ValueError(f"AF refused: {reply}")
@@ -44,7 +55,7 @@ class Trial:
         if self.plan["backend"] != "native-filesystem+etcd":
             raise ValueError("expected a configured artifact topology")
 
-    def invoke(self, *words, cwd=None, git=False, on_start=None):
+    def invoke(self, *words, cwd=None, git=False, on_start=None, worker_state=None):
         with tempfile.TemporaryDirectory(dir=self.root) as cold:
             env = {
                 **os.environ,
@@ -54,7 +65,7 @@ class Trial:
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "HOME": cold,
                 "TMPDIR": str(self.root),
-                "XDG_STATE_HOME": str(Path(cold) / "state"),
+                "XDG_STATE_HOME": str(worker_state or Path(cold) / "state"),
                 "XDG_CACHE_HOME": str(Path(cold) / "cache"),
                 "XDG_CONFIG_HOME": str(self.args.config),
                 "XDG_DATA_HOME": str(Path(cold) / "data"),
@@ -165,15 +176,7 @@ class Trial:
         assignment = operation["action"]["assignment"]
         root = self.root / f"task-{assignment}"
         repo, state, witness = root / "repo", root / "state", root / "witness"
-        shutil.copytree(FIXTURE, repo)
-        # copytree preserves the read-only modes of AF's check inputs. Make only
-        # the private checkout writable, retaining the fixture's executable bits.
-        for directory, _, files in os.walk(repo):
-            directory = Path(directory)
-            directory.chmod(directory.stat().st_mode | 0o700)
-            for name in files:
-                path = directory / name
-                path.chmod(path.stat().st_mode | 0o600)
+        copy_task_fixture(repo)
         task_id = f"artifact-{assignment}"
         ticket = repo / "ticket.json"
         task = json.loads(ticket.read_text(encoding="utf-8"))
@@ -219,18 +222,22 @@ with Path({str(witness)!r}).open("xb") as stream:
             policy = repo / ".af/code-policy.toml"
             text = policy.read_text(encoding="utf-8").split('value = "-c"', 1)[0]
             policy.write_text(text + 'value = "cluster_gate.py"\nprovenance = "literal"\n', encoding="utf-8")
+        self.commit_task_fixture(repo)
+        selectors = ("--repo", str(repo), "--state", str(state))
+        plan = json.loads(self.require(self.invoke(
+            "task", "plan", "--file", str(ticket), "--context", self.args.context,
+            "--json", *selectors,
+        )))
+        self.tasks[assignment] = (task_id, node, selectors, plan["plan_id"], witness)
+
+    def commit_task_fixture(self, repo):
         for words in (
             ("init", "-q", "-b", "main"),
             ("config", "user.name", "Artifact trial"),
             ("config", "user.email", "artifact-trial@example.invalid"),
-            ("add", "-A"), ("commit", "-qm", "Cluster input qualification"),
+            ("add", "-A"), ("commit", "-qm", "Cluster Task fixture"),
         ):
             self.require(self.invoke(*words, cwd=repo, git=True))
-        selectors = ("--repo", str(repo), "--state", str(state))
-        plan = json.loads(self.require(self.invoke(
-            "task", "plan", "--file", str(ticket), "--json", *selectors,
-        )))
-        self.tasks[assignment] = (task_id, node, selectors, plan["plan_id"], witness)
 
     @staticmethod
     def require(result):
@@ -276,12 +283,15 @@ with Path({str(witness)!r}).open("xb") as stream:
         operation = json.loads(request.read_text(encoding="utf-8"))
         task, node, selectors, plan, witness = self.tasks[operation["action"]["assignment"]]
         exists = witness.exists()
-        result = self.invoke("task", "run", task, "--confirm-plan", plan, "--json", *selectors)
+        context = ("--context", self.args.context)
+        result = self.invoke("task", "run", task, "--confirm-plan", plan, *context,
+                             "--json", *selectors)
         if error is not None:
             if not result.returncode or error not in result.stderr or witness.exists():
                 raise ValueError(f"expected pre-launch {error}: {result.stderr} {result.stdout}")
             return
-        shown = json.loads(self.require(self.invoke("task", "show", task, "--json", *selectors)))
+        shown = json.loads(self.require(self.invoke("task", "show", task, *context,
+                                                   "--json", *selectors)))
         conclusion = "changes_requested" if gate_fails else "verified"
         gate = "failed" if gate_fails else "passed"
         if (shown["plan_id"] != plan

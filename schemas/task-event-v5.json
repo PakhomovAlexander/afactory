@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:task-event:4",
-  "title": "Task event af/task-event@4",
+  "$id": "urn:af:schema:task-event:5",
+  "title": "Task event af/task-event@5",
   "$comment": "One line of `af task events ID` (ADR-0250): one event of the Task's log as the Store recorded it, with the Store's own gap-free sequence, or the one terminal record that ends the stream once the Task settled, carrying its state (outcome and next_action) and the exit code. `af task events ID --after N` prints only the events after sequence N. Read-only.",
   "type": "object",
   "required": [
@@ -17,7 +17,7 @@
       ]
     },
     "schema": {
-      "const": "af/task-event@4"
+      "const": "af/task-event@5"
     },
     "task_id": {
       "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
@@ -73,7 +73,7 @@
           "const": "event"
         },
         "schema": {
-          "const": "af/task-event@4"
+          "const": "af/task-event@5"
         },
         "task_id": {
           "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
@@ -89,6 +89,7 @@
           "enum": [
             "TaskTransition@7",
             "TaskExecutionStarted@1",
+            "TaskGateDecided@1",
             "TaskGateRetried@1",
             "TaskProviderEvent@1"
           ]
@@ -122,6 +123,7 @@
             "gate_cleanup",
             "storage_sweep",
             "execution_started",
+            "gate_decided",
             "gate_retried",
             "provider_event"
           ]
@@ -213,11 +215,16 @@
           }
         },
         {
+          "if": {"properties": {"change": {"const": "gate_decided"}}},
+          "then": {"properties": {"event_type": {"const": "TaskGateDecided@1"}}}
+        },
+        {
           "if": {
             "properties": {
               "change": {
                 "enum": [
                   "execution_started",
+                  "gate_decided",
                   "gate_retried",
                   "provider_event"
                 ]
@@ -239,6 +246,7 @@
                 "enum": [
                   "execution_recorded",
                   "waiting",
+                  "gate_decided",
                   "provider_event"
                 ]
               }
@@ -334,7 +342,7 @@
           "const": "terminal"
         },
         "schema": {
-          "const": "af/task-event@4"
+          "const": "af/task-event@5"
         },
         "task_id": {
           "$ref": "urn:af:schema:task-primitives:1#/$defs/name"

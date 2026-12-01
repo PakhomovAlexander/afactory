@@ -781,6 +781,7 @@ pub(crate) enum Detail<'a> {
 }
 
 const WARM_ROOTS: &str = ".af-warm-cache-roots.v1";
+pub(crate) const CLUSTER_WORKER_STATE: &str = "cluster-worker";
 const STATE_HOMES: &str = ".af-storage-state-homes.v1";
 const WORKSPACE_ROOTS: &str = ".af-storage-workspace-roots.v1";
 const VERSION_ROOTS: &str = ".af-storage-version-roots.v1";
@@ -874,6 +875,12 @@ pub(crate) fn inventory(roots: &Roots, detail: Detail<'_>) -> Inventory {
     if let Some(path) = &roots.wake_authority {
         tasks.insert(path.clone());
     }
+    let staging = roots.telemetry.state_root.join(CLUSTER_WORKER_STATE);
+    if staging.is_dir() {
+        measure_into(&mut inventory, roots, Kind::TaskStore, &staging, |_| {
+            (0, Some("direct Task worker recovery state".into()))
+        });
+    }
     let mut projects: BTreeSet<PathBuf> = BTreeSet::new();
     if let Detail::Admission { origin_state_home } = detail {
         let state = &roots.telemetry.state_root;
@@ -883,6 +890,12 @@ pub(crate) fn inventory(roots: &Roots, detail: Detail<'_>) -> Inventory {
         for other in homes.into_iter().map(|home| home.join("af")) {
             if other == *state {
                 continue;
+            }
+            let staging = other.join(CLUSTER_WORKER_STATE);
+            if staging.is_dir() {
+                measure_into(&mut inventory, roots, Kind::TaskStore, &staging, |_| {
+                    (0, Some("direct Task worker recovery state".into()))
+                });
             }
             projects.extend(listed(&mut inventory, &other.join("project")));
             tasks.extend(listed(&mut inventory, &other.join("task/local")));
@@ -1125,6 +1138,10 @@ pub(crate) fn accounted(roots: &Roots) -> (Vec<Accounted>, Option<String>) {
     let mut accounted = vec![
         Accounted::container(&roots.telemetry.state_root, "the state root"),
         Accounted::new(&roots.tasks, "the Task Store root"),
+        Accounted::new(
+            roots.telemetry.state_root.join(CLUSTER_WORKER_STATE),
+            "direct Task worker recovery state",
+        ),
         Accounted::new(&roots.campaigns, "the review campaign root"),
         Accounted::new(&roots.local_reviews, "the local review root"),
         Accounted::new(&roots.warm, "the warm check cache"),

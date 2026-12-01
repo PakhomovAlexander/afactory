@@ -199,6 +199,15 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ("af cluster metadata snapshot", READS),
     ("af cluster metadata reconcile", READS),
     ("af cluster metadata probe", READS),
+    ("af cluster worker advertise", writes(&[(Remote, None)])),
+    (
+        "af cluster worker run",
+        Effects {
+            tokens: Tokens::Charges(Some("a compute stage with a model Worker")),
+            ..writes(&[(Remote, None)])
+        },
+    ),
+    ("af cluster decision answer", writes(&[(Remote, None)])),
     ("af cluster artifacts publish", writes(&[(Remote, None)])),
     (
         "af cluster artifacts fetch",
@@ -326,7 +335,7 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
                 (Store, None),
                 (
                     Remote,
-                    Some("a pipeline with remote checks or captured cluster inputs"),
+                    Some("a pipeline with remote checks, cluster inputs, or cluster placement"),
                 ),
             ])
         },
@@ -1054,5 +1063,34 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn task_cluster_context_selectors_preserve_the_existing_command_effects() {
+        for verb in ["plan", "run", "show"] {
+            let catalog = document(&["task".into(), verb.into()]).unwrap();
+            let command = &catalog["commands"][0];
+            assert_eq!(command["command"], format!("af task {verb}"));
+            assert!(
+                command["arguments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|argument| { argument["long"] == "--context" })
+            );
+            assert_eq!(
+                command["arguments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|argument| argument["long"] == "--require-host"),
+                verb == "plan"
+            );
+        }
+        assert_eq!(
+            printed_writes("af task plan"),
+            [("store".into(), Value::Null)]
+        );
+        assert!(printed_writes("af task show").is_empty());
     }
 }

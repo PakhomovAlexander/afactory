@@ -142,13 +142,21 @@ Establish the worker epoch with `cluster metadata apply`. Submit each claim usin
 Store that will run the Task.
 
 ```sh
-af task plan --file ticket.json
+af task plan --file ticket.json --context lab
 af cluster artifacts --context lab admit-work version-one ./verified-work.bin \
   --request work-claim.json --task example --node root.nodes.implement
 af cluster artifacts --context lab admit-gate version-one ./verified-gate.bin \
   --request gate-claim.json --task example --node root.nodes.check
-af task run example --confirm-plan "$plan_id"
+af task run example --confirm-plan "$plan_id" --context lab
+af task show example --context lab
 ```
+
+For these artifact-bound Tasks, `--context` selects the named namespace already declared for
+all cluster input nodes. Planning and confirmation check the local profile against the
+captured cluster ID, generation and namespace. Text plan and Task views show the source
+Snapshot, token ceiling, artifact digests and assigned worker epochs. Inspection uses the
+captured Task Store and works with the profile offline. The native runner still executes on
+the machine running the Task. Worker dispatch and artifact claims use the commands above.
 
 The claim stores the immutable artifact input and the execution intent, including the Task's
 Store identity, exact plan and qualified node. The example's two calls require two distinct
@@ -176,3 +184,127 @@ with a fresh destination. Standalone Tasks without a declaration use their local
 no cluster setup.
 
 See the [artifact qualification runbook](../scripts/durability-e2e/README.md#cluster-artifact-qualification).
+
+## Execute a direct Task
+
+Direct execution uses a static implementation Pipeline with one local Gate and no remote
+Checks. Plan in the checkout with a named cluster context. A required host label applies
+to the named Worker or Gate and must match the session on which that stage is claimed.
+
+```sh
+af task plan --file ticket.json --context lab --require-host root.nodes.check=macbook
+af task run example --confirm-plan "$plan_id" --context lab
+af task show example --context lab --json
+```
+
+The plan binds the attach-profile digest, exact source Snapshot, captured Worker packages,
+token ceiling, Attempt limits and required placement. Confirmation replicates the exact
+Task input package and atomically records the original Task ID and compute dispatch in
+etcd. Use a project-specific namespace and grant access only to that Project's principals.
+If the confirmation reply is ambiguous, repeat the command or read the original Task
+ID with `task show --context`. Clients with their own authorized TLS credentials can
+read that Task without the submitter's checkout or Store. The inbox also lists retained
+dispatches, including placement and artifact waits. Task show without a context
+can still read the local plan offline.
+
+Establish each worker's epoch with `cluster metadata apply`. On the assigned host,
+advertise a session and run the pending stage by its Task ID. For example, the compute
+worker runs these commands in its own account:
+
+```sh
+af cluster worker advertise --context lab --worker compute --epoch 1 \
+  --host compute-a --capability compute
+af cluster worker run example --context lab --worker compute --epoch 1
+```
+
+The compute claim reserves one cluster slot and the confirmed token ceiling. Native
+Task admission and Attempt accounting remain in force. The worker writes the native
+journal and candidate objects under its private AF state home during compute. At the
+Gate boundary it sizes the encoded bundle in memory and verifies that the bundle, checksum
+and filesystem overhead fit the machine storage budget and free-space floor before creating
+the pending checkpoint directory. The compute worker excludes concurrent AF storage writes from
+that measurement through the final usage check and checkpoint rename or cleanup.
+While waiting for active storage producers to finish, it releases account admission so those
+producers can complete diskless origin reads.
+Restart `worker run` from the same host and state home after a process loss or replica
+outage. The same worker
+identity can recover under a newly advertised epoch. Recovery checks the native history
+against the confirmed input, clears interrupted pending checkpoints under the worker lock,
+rebuilds from the native journal when needed, and publishes with the original compute
+provenance and token reservation.
+
+After replica quorum, the artifact catalog and the `publishing` state commit in one
+metadata transaction fenced by the exact candidate Snapshot, package digest and current
+session. Any eligible worker can then queue the Gate from that package. The transaction
+releases the compute slot and retains the original spend exposure. An expired or fenced
+compute session without a committed candidate reports `reconciliation_required`. If the
+worker has neither a checkpoint nor a native journal that reached the Gate boundary,
+it requires reconciliation before any model replay.
+
+The build worker can use a fresh account with no model credentials. It needs the
+namespace's artifact read and write grants, its metadata grant and the local tools for
+its captured Check:
+
+```sh
+af cluster worker advertise --context lab --worker builder --epoch 1 \
+  --host macbook --capability build
+af cluster worker run example --context lab --worker builder --epoch 1
+```
+
+`placement_wait` identifies a required host without a live matching worker. A returning
+eligible worker can claim the retained Gate within the admitted Task wall. `artifact_wait`
+records a worker's failed attempt to read any committed copy. The queue stays available for a
+new verified read. Renew advertisements before their 90-second
+leases expire. The session binds its host, capability, OS and architecture for the epoch.
+Provision host labels through trusted operators. The builder checks the replicated
+package's exact digest and candidate Snapshot, then runs the captured local Gate via the
+native Task runtime. It records an independent Gate receipt and puts the native Task
+into a human wait. If publication succeeds and the metadata handoff fails, the same
+build session can retry `worker run` against that package. An optional `--candidate-digest` selects the exact package the
+operator inspected.
+
+Only the current assignment can advance the Task to `awaiting_decision`. The cluster
+compares the live worker session, epoch, exact dispatch and committed artifact record in
+the acceptance transaction. Read the resulting Decision revision and receipt digest from
+Task show or the inbox:
+
+```sh
+af cluster inbox --context lab --json
+af cluster decision answer example --context lab --expected-revision "$revision" --choice accept
+```
+
+Give the owner write access to the namespace's `direct-answers/` prefix. Workers read
+that prefix and write to `direct-dispatch/`. The answer transaction requires an absent
+answer and the supplied revision of the exact accepted Gate result. `accept` requires
+a passing Gate. Either answer queues a compute worker to apply it to the native Task:
+
+```sh
+af cluster worker run example --context lab --worker compute --epoch 1
+```
+
+The compute worker verifies the accepted Gate package and writes `TaskGateDecided@1`
+to the native journal with the Decision ID, choice and exact Gate receipt digest.
+Acceptance resumes the graph under the confirmed plan and original spend ceiling.
+Rejection records an unsatisfied native result and suppresses the remaining operators.
+
+When replica quorum commits a completion package, the same transaction binds it to the
+finishing assignment. An eligible successor can verify that package and complete the
+Task after the publishing epoch is lost. A successor can also take over an expired or
+fenced assignment from the exact Gate package if no post-Gate model call started. The
+original worker can also restart in the same epoch on the assigned host. A machine
+account lock excludes concurrent runs of that Task by the same worker, including
+processes with different XDG homes. The metadata transaction advances the finishing
+generation.
+
+The worker records provider dispatch under the active assignment. An ambiguous model
+failure with missing usage stops automatic retries. If the worker loses its session or
+returns an error after dispatch and before completion commits, Task show reports
+`reconciliation_required` and the original spend stays reserved.
+Task show reports `completed`, `failed` or `rejected` only after verification of the
+replicated native history, run report and terminal result.
+
+Task show emits `af/cluster-task-status@6`. The receipt retains its confirmation, dispatch,
+candidate, Gate result and completion for reconnection. The offline wire regression
+simulates required host placement. The
+[artifact qualification runbook](../scripts/durability-e2e/README.md)
+describes the separate live Mac qualification.

@@ -50,7 +50,11 @@ impl Retries {
         transient: Transient,
         result: &TaskWorkOutput,
         attempt: &PreparedTaskAttempt,
+        reconciliation: bool,
     ) -> Result<Duration, String> {
+        if reconciliation {
+            return Err("the dispatch requires Provider usage reconciliation".into());
+        }
         let retry = self.history.len() as u32 + 1;
         if retry > MAX_PROVIDER_RETRIES {
             return Err(format!("its {MAX_PROVIDER_RETRIES} retries are spent"));

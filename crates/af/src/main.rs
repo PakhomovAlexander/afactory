@@ -823,6 +823,7 @@ fn task_command(command: cli::TaskCommand) -> Result<i32, String> {
             json,
             workspace: _,
         } => task_commands::start(task_commands::StartOptions {
+            cluster_context: None,
             review_inputs: None,
             review_selectors: None,
             file,
@@ -841,6 +842,8 @@ fn task_command(command: cli::TaskCommand) -> Result<i32, String> {
             replace: false,
         }),
         cli::TaskCommand::Plan {
+            context,
+            require_host,
             file,
             bindings,
             source_bindings,
@@ -858,6 +861,10 @@ fn task_command(command: cli::TaskCommand) -> Result<i32, String> {
             // Model binding's verdict (ADR-0148).
             model_check::enable_plan_time();
             task_commands::start(task_commands::StartOptions {
+                cluster_context: context.map(|context| crate::cluster::placement::Selection {
+                    context,
+                    required_hosts: require_host,
+                }),
                 review_inputs: None,
                 review_selectors: None,
                 file,
@@ -961,6 +968,7 @@ fn task_command(command: cli::TaskCommand) -> Result<i32, String> {
         }),
         cli::TaskCommand::Run {
             task_id,
+            context,
             confirm_plan,
             execute,
             retry_gate,
@@ -975,6 +983,7 @@ fn task_command(command: cli::TaskCommand) -> Result<i32, String> {
             inspect.state.as_deref(),
             inspect.json,
             confirm_plan.as_deref(),
+            context.as_deref(),
             execute,
             retry_gate,
             quiet,
@@ -1131,6 +1140,7 @@ fn task_command(command: cli::TaskCommand) -> Result<i32, String> {
         ),
         cli::TaskCommand::Show {
             task_id,
+            context,
             checks,
             inspect,
         } => task_delivery::inspect_from_cli(
@@ -1139,7 +1149,7 @@ fn task_command(command: cli::TaskCommand) -> Result<i32, String> {
             inspect.state,
             inspect.json,
         )
-        .and_then(|options| task_delivery::show(options, checks))
+        .and_then(|options| task_delivery::show(options, checks, context.as_deref()))
         .map(|()| 0),
         cli::TaskCommand::Report {
             task_ids,
@@ -1170,6 +1180,7 @@ fn runs_task_work(command: &cli::Command) -> bool {
                     | cli::ReviewCommand::Decide { execute: true, .. }
             )
         }
+        cli::Command::Cluster(args) => args.executes_task(),
         cli::Command::Provider { command } => matches!(command, cli::ProviderCommand::Doctor(_)),
         // `af task run --detach` only starts the run that does the work, in the background.
         cli::Command::Task { command } => matches!(
@@ -1220,6 +1231,7 @@ fn recorded_run(command: &cli::Command) -> Option<af_runtime::telemetry::RunKind
         cli::Command::Provider {
             command: cli::ProviderCommand::Doctor(_),
         } => Some(RunKind::Review),
+        cli::Command::Cluster(args) if args.executes_task() => Some(RunKind::Task),
         cli::Command::Task {
             command:
                 cli::TaskCommand::Start { execute: true, .. }

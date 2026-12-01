@@ -655,6 +655,7 @@ pub(crate) fn plan(
         .to_owned();
     {
         let options = StartOptions {
+            cluster_context: None,
             review_inputs: None,
             review_selectors: None,
             input_json: Vec::new(),

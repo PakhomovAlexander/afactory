@@ -50,12 +50,12 @@ fn event_envelope_conflict() -> StoreError {
 
 // The SQLite layout version binds the database to the RunEvent envelope. The row
 // carries the full identity so replay also refuses a mixed or damaged log.
-const EVENT_LAYOUT_VERSION: u32 = 5;
+const EVENT_LAYOUT_VERSION: u32 = 6;
 
 // SQLite stores each CREATE statement in sqlite_schema without IF NOT EXISTS
 // or the terminating semicolon. Keep the spelling of the AF-produced layout.
 const EVENT_TABLE: &str = "CREATE TABLE events (
-                 envelope       TEXT NOT NULL CHECK (envelope = 'review.kernel/RunEvent@5'),
+                 envelope       TEXT NOT NULL CHECK (envelope = 'review.kernel/RunEvent@6'),
                  run_id         TEXT    NOT NULL,
                  sequence       INTEGER NOT NULL,
                  event_id       TEXT    NOT NULL UNIQUE,
@@ -799,6 +799,70 @@ impl EventStore {
             .ok_or_else(|| StoreError::Conflict("single-event append produced no event".into()))
     }
 
+    /// Restore an exact Task prefix into a new, private Store. The caller supplies
+    /// authenticated transport bytes and discards the scratch Store on any failure.
+    /// This imports history only. Normal Task admission and lease checks still grant
+    /// every invocation and Attempt that the receiving host starts.
+    pub fn restore_task_prefix(
+        &mut self,
+        cas: &Cas,
+        task_id: &str,
+        prefix: Vec<RunEvent>,
+    ) -> Result<(), StoreError> {
+        let run = task::task_run_id(task_id)?;
+        if prefix.is_empty() {
+            return Err(StoreError::Conflict("Task prefix is empty".into()));
+        }
+        let events = prefix
+            .into_iter()
+            .enumerate()
+            .map(|(index, event)| {
+                if event.run_id != run
+                    || event.sequence != index as u64
+                    || event.event_id != derive_event_id(&run, index as i64)
+                    || !matches!(
+                        event.event_type,
+                        EventType::TaskTransitionV7
+                            | EventType::TaskGateDecidedV1
+                            | EventType::TaskExecutionStartedV1
+                            | EventType::TaskGateRetriedV1
+                            | EventType::TaskProviderEventV1
+                    )
+                {
+                    return Err(StoreError::Conflict(
+                        "Invalid event in transported Task prefix".into(),
+                    ));
+                }
+                Ok(NewEvent {
+                    event_type: event.event_type,
+                    occurred_at: event.occurred_at,
+                    node_id: event.node_id,
+                    attempt_id: event.attempt_id,
+                    causation_id: event.causation_id,
+                    correlation_id: event.correlation_id,
+                    artifact_refs: event.artifact_refs,
+                    payload: event.payload,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.prepare_event_artifacts(cas, &events)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM events)", [], |row| {
+            row.get::<_, bool>(0)
+        })? {
+            return Err(StoreError::Conflict(
+                "Task prefix requires a fresh Store".into(),
+            ));
+        }
+        insert_events(&tx, cas, &run, &events, 0)?;
+        tx.commit()?;
+        self.task_projection(cas, task_id)?
+            .ok_or_else(|| StoreError::Conflict("Transported Task prefix did not replay".into()))?;
+        Ok(())
+    }
+
     /// Append only when the run is empty, under the same writer lock as the insert.
     /// `None` means another event already exists; callers must validate that history
     /// before treating creation as idempotent success.
@@ -919,6 +983,7 @@ impl EventStore {
             matches!(
                 e.event_type,
                 EventType::TaskTransitionV7
+                    | EventType::TaskGateDecidedV1
                     | EventType::TaskExecutionStartedV1
                     | EventType::TaskGateRetriedV1
                     | EventType::TaskProviderEventV1
@@ -2045,7 +2110,7 @@ mod tests {
         let replay = store.replay("run-a").unwrap();
         assert_eq!(replay, [first]);
         let mut envelope = serde_json::to_value(&replay[0]).unwrap();
-        assert_eq!(envelope["schema"], "review.kernel/RunEvent@5");
+        assert_eq!(envelope["schema"], "review.kernel/RunEvent@6");
         assert_eq!(
             serde_json::from_value::<RunEvent>(envelope.clone()).unwrap(),
             replay[0],
@@ -2138,7 +2203,7 @@ mod tests {
             ),
             (
                 "missing envelope check",
-                EVENT_TABLE.replace(" CHECK (envelope = 'review.kernel/RunEvent@5')", ""),
+                EVENT_TABLE.replace(" CHECK (envelope = 'review.kernel/RunEvent@6')", ""),
             ),
         ] {
             let directory = tempfile::tempdir().unwrap();
@@ -2283,7 +2348,7 @@ mod tests {
             let conn = Connection::open(&path).unwrap();
             conn.pragma_update(None, "journal_mode", "WAL").unwrap();
             conn.execute(
-                &EVENT_TABLE.replace(RunEvent::SCHEMA, "review.kernel/RunEvent@4"),
+                &EVENT_TABLE.replace(RunEvent::SCHEMA, "review.kernel/RunEvent@5"),
                 [],
             )
             .unwrap();
@@ -2293,11 +2358,11 @@ mod tests {
             {
                 conn.execute_batch(definition).unwrap();
             }
-            conn.pragma_update(None, "user_version", 4).unwrap();
+            conn.pragma_update(None, "user_version", 5).unwrap();
             if with_event {
                 conn.execute(
                     "INSERT INTO events (envelope, run_id, sequence, event_id, type, occurred_at, artifact_refs, payload)
-                     VALUES ('review.kernel/RunEvent@4', 'prior', 0, ?1, 'SourceCaptured@1', '2026-11-10T00:00:00Z', '[]', '{}')",
+                     VALUES ('review.kernel/RunEvent@5', 'prior', 0, ?1, 'SourceCaptured@1', '2026-11-10T00:00:00Z', '[]', '{}')",
                     [derive_event_id("prior", 0)],
                 )
                 .unwrap();
@@ -2384,12 +2449,12 @@ mod tests {
 
         let conn = Connection::open(path).unwrap();
         assert!(
-            conn.execute("UPDATE events SET envelope='review.kernel/RunEvent@4'", [])
+            conn.execute("UPDATE events SET envelope='review.kernel/RunEvent@5'", [])
                 .is_err()
         );
         conn.execute_batch(
             "PRAGMA ignore_check_constraints=ON;
-             UPDATE events SET envelope='review.kernel/RunEvent@4';",
+             UPDATE events SET envelope='review.kernel/RunEvent@5';",
         )
         .unwrap();
         assert!(
@@ -2569,7 +2634,7 @@ mod tests {
             for sequence in &sequences {
                 store.conn.execute(
                     "INSERT INTO events (envelope, run_id,sequence,event_id,type,occurred_at,artifact_refs,payload)
-                     VALUES ('review.kernel/RunEvent@5', 'pin',?1,?2,'SourceCaptured@1','2026-11-13T00:00:00Z','[]','{}')",
+                     VALUES ('review.kernel/RunEvent@6', 'pin',?1,?2,'SourceCaptured@1','2026-11-13T00:00:00Z','[]','{}')",
                     params![sequence, derive_event_id("pin", *sequence)],
                 ).unwrap();
             }
@@ -2787,7 +2852,7 @@ mod tests {
             "TaskReviewResultSelected@1",
         ] {
             let (_, store, _) = fixture();
-            store.conn.execute("INSERT INTO events (envelope, run_id,sequence,event_id,type,occurred_at,artifact_refs,payload) VALUES ('review.kernel/RunEvent@5', 'old',0,?1,?2,'2026-11-10T00:00:00Z','[]','{}')",params![derive_event_id("old",0),retired]).unwrap();
+            store.conn.execute("INSERT INTO events (envelope, run_id,sequence,event_id,type,occurred_at,artifact_refs,payload) VALUES ('review.kernel/RunEvent@6', 'old',0,?1,?2,'2026-11-10T00:00:00Z','[]','{}')",params![derive_event_id("old",0),retired]).unwrap();
             assert_eq!(
                 store.unknown_event_type().unwrap().as_deref(),
                 Some(retired)

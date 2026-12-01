@@ -133,6 +133,12 @@ pub(crate) struct ClusterArgs {
     json: bool,
 }
 
+impl ClusterArgs {
+    pub(crate) fn executes_task(&self) -> bool {
+        matches!(&self.command, Some(ClusterCommand::Worker(worker)) if worker.executes_task())
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum ClusterCommand {
     /// Plan or apply attachment to an explicitly configured etcd deployment
@@ -141,6 +147,10 @@ enum ClusterCommand {
     Status(crate::cluster::ConnectionArgs),
     /// Apply or read bounded AF metadata transitions
     Metadata(crate::cluster::MetadataArgs),
+    /// Advertise or execute work for a worker registered in cluster metadata
+    Worker(crate::cluster::direct_task::WorkerArgs),
+    /// Answer a pending direct Task Decision
+    Decision(crate::cluster::direct_task::DecisionArgs),
     /// Publish, fetch or claim Task inputs with verified bytes for a configured namespace
     Artifacts(crate::cluster::artifacts::ArtifactArgs),
     /// Serve the namespace and operation selected by a forced SSH command
@@ -195,11 +205,20 @@ pub(crate) fn cluster(args: ClusterArgs) -> Result<i32, String> {
         Some(ClusterCommand::Metadata(args)) => {
             return Ok(crate::cluster::metadata(args));
         }
+        Some(ClusterCommand::Worker(args)) => return crate::cluster::direct_task::worker(args),
+        Some(ClusterCommand::Decision(args)) => return crate::cluster::direct_task::decision(args),
         Some(ClusterCommand::Artifacts(args)) => return Ok(crate::cluster::artifacts::run(args)),
         Some(ClusterCommand::ArtifactServe(args)) => {
             return Ok(crate::cluster::artifacts::serve(args));
         }
-        Some(ClusterCommand::Inbox(read)) => (View::Inbox, read),
+        Some(ClusterCommand::Inbox(read)) => {
+            if let Some(context) = read.context.as_deref()
+                && crate::cluster::direct_task::configured(context)
+            {
+                return crate::cluster::direct_task::inbox(context, read.json);
+            }
+            (View::Inbox, read)
+        }
         None => (
             View::Cluster,
             ReadArgs {

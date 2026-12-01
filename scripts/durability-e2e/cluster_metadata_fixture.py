@@ -52,8 +52,9 @@ def update(state, body, header):
         return {"header": header}, False
 
     fault = state.get("drop")
+    suffix = fault and (fault.get("key_suffix") or "/operations/" + fault["operation"])
     if fault and not any(
-        field(request["request_put"], "key").endswith("/operations/" + fault["operation"])
+        field(request["request_put"], "key").endswith(suffix)
         for request in body.get("success", []) if "request_put" in request
     ):
         fault = None
@@ -94,7 +95,7 @@ def update(state, body, header):
             state.setdefault("events", []).append({"key": delete["key"], "mod_revision": revision})
             replies.append({"response_delete_range": {"deleted": "1", "header": {"revision": revision}}})
     if fault:
-        assert any(key.endswith("/operations/" + fault["operation"]) for key in rows)
+        assert any(key.endswith(suffix) for key in rows)
         state["fault"] = {"operation": fault["operation"], "forwarded": True, "revision": revision}
         return {}, True
     return {"header": header, "succeeded": True, "responses": replies}, False
