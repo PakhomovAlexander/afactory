@@ -616,6 +616,8 @@ Scenario and Ant documents (ADR-0274; `af help scenarios`):
   scenario validate: af/scenario-pin@12; start, show, resume, decide, cancel: af/scenario-run@12.
   scenario decision-payload: af/scenario-decision@1; list: af/scenario-list@12.
   ant validate: af/ant-pin@13; add, enable, pause, disable: af/ant-state@14;
+  Cluster Ant lifecycle and tick records: af/cluster-ant-registration@2.
+  Cluster ant show --occurrence: af/cluster-ant-occurrence@1.
   ant show: af/ant-inspection@9; ant scheduler status/stop: af/ant-scheduler@1;
   ant list: af/ant-list@14; tick: af/ant-tick@13.
   Result presentation: af/result-document@1; rendered metadata: af/result-snapshot@1.

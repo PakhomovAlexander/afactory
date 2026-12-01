@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:cluster-ant-occurrence:1",
+  "title": "Cluster Ant occurrence",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "af/cluster-ant-occurrence@1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "schedule_generation": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "scheduled_unix_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "proof": {
+      "$ref": "#/$defs/clock"
+    },
+    "outcome": {
+      "enum": [
+        "reserved",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "skipped_missing_time",
+        "skipped_paused",
+        "skipped_disabled",
+        "skipped_missed",
+        "skipped_busy",
+        "rejected_overlap"
+      ]
+    },
+    "reservation": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "run_id",
+            "reserved_tokens",
+            "analysis_budget"
+          ],
+          "properties": {
+            "run_id": {
+              "type": "string",
+              "pattern": "^ant-[0-9a-f]{64}$"
+            },
+            "reserved_tokens": {
+              "const": 0
+            },
+            "analysis_budget": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4096
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "clock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "earliest_unix_ms",
+        "latest_unix_ms"
+      ],
+      "properties": {
+        "earliest_unix_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "latest_unix_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      }
+    }
+  },
+  "required": [
+    "schema",
+    "id",
+    "schedule_generation",
+    "scheduled_unix_ms",
+    "proof",
+    "outcome",
+    "reservation"
+  ]
+}

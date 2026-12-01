@@ -161,7 +161,7 @@ pub(crate) fn run(command: Command, repo: Option<&Path>) -> Result<i32> {
     print_document(&collection.view()?)
 }
 
-fn destination(project_id: &str) -> Result<String> {
+pub(crate) fn destination(project_id: &str) -> Result<String> {
     require(
         af_contracts::is_digest(project_id),
         "Invalid Report collection Project",
@@ -280,6 +280,32 @@ pub(crate) fn run_action(
     grant: &Grant,
     cancellation: &AtomicBool,
 ) -> Result<Option<String>> {
+    run_action_guarded(run, dispatch, grant, cancellation, || Ok(()))
+}
+
+pub(crate) fn recorded_action_evidence(
+    dispatch: &state::Dispatch,
+    grant: &Grant,
+) -> Result<Option<String>> {
+    let project = dispatch.inputs["subject"].as_text()?;
+    require(
+        destination(project)? == grant.destination,
+        "Report collection Project does not match the pinned destination",
+    )?;
+    let store = ProjectStore::open_read_only(&crate::xdg_state_root()?, project)?;
+    let collection = Collection::open(&store, dispatch.inputs["revision"].as_text()?)?;
+    Ok(collection
+        .recorded_evidence(&dispatch.intent.id)
+        .map(str::to_owned))
+}
+
+pub(crate) fn run_action_guarded(
+    run: &state::Run,
+    dispatch: &state::Dispatch,
+    grant: &Grant,
+    cancellation: &AtomicBool,
+    authorize: impl Fn() -> Result<()>,
+) -> Result<Option<String>> {
     let project_id = dispatch.inputs["subject"].as_text()?;
     require(
         destination(project_id)? == grant.destination,
@@ -318,6 +344,7 @@ pub(crate) fn run_action(
         Err(af_project::Unopened::Locked) => return Ok(None),
         Err(error) => return Err(error.message()),
     };
+    authorize()?;
     let mut collection = Collection::open(&store, grant_id)?;
     collection
         .run(
@@ -326,10 +353,12 @@ pub(crate) fn run_action(
             batch,
             deadline,
             cancellation,
-            || {
-                #[cfg(debug_assertions)]
-                crate::task_commands::runs::observation_barrier("report-collection-analysis")?;
-                Ok(())
+            |before_analysis| {
+                if before_analysis {
+                    #[cfg(debug_assertions)]
+                    crate::task_commands::runs::observation_barrier("report-collection-analysis")?;
+                }
+                authorize()
             },
         )
         .map(Some)

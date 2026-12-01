@@ -1202,7 +1202,7 @@ fn runs_task_work(command: &cli::Command) -> bool {
         ),
         cli::Command::Ant { command } => matches!(
             command,
-            scenario::AntCommand::Tick { .. }
+            scenario::AntCommand::Tick { context: None, .. }
                 | scenario::AntCommand::Scheduler {
                     command: scenario::SchedulerCommand::Run { .. }
                 }

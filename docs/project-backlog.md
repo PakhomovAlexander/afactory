@@ -1218,6 +1218,60 @@ Scenario requires zero tokens and one dispatch. Review the Ant pin and use the u
 `af ant add`, `enable`, `pause` and `tick` controls in the destination's state home.
 See [Scenarios and Ants](scenarios.md).
 
+Attach a [metadata profile](cluster-metadata.md) to run the exact Report Collection Scenario
+through cluster Ants. Controllers must use the same pinned destination and authoritative Project
+Store, with working shared locking and the installed collection grant. Run a direct Task and the
+manual Report Collection Scenario before enabling the collector. Review the pinned Scenario,
+schedule, overlap policy, Run limits and per-batch analysis budget with the owner.
+For a cluster Ant use `*` for an occurrence-specific batch or `.` for collection only.
+
+```sh
+af ant validate --context lab --file collect.json --authority policy.json --json
+af ant add --context lab --file collect.json --authority policy.json --confirm-pin "$CONFIRMATION"
+af ant enable --context lab scheduled-reports --json
+af ant tick --context lab --ant scheduled-reports --json
+af ant show --context lab scheduled-reports --json
+```
+
+Use the `confirmation` from validation. Add registers the Ant disabled, and an exact retry
+recovers the registration after a lost reply. Use `tick --context lab` to drive up to 128
+registered Ants in the profile, or supply `--ant` to select one. Each tick can advance one schedule position per Ant and
+recover its active Run. `show` reports the incarnation, schedule generation, next cursor,
+active child and reservation, and recent outcomes. Use
+`af ant show --context lab scheduled-reports --occurrence "$OCCURRENCE_ID" --json`
+to read an exact older occurrence, including a missed or paused one.
+
+Pause with `af ant pause --context lab scheduled-reports --json`. Acknowledgement means the
+pause was committed and the destination Store lock drained. A concurrent tick can leave a
+previously reserved Run visible. Resume with `af ant enable --context lab scheduled-reports`.
+Repeated ticks record due instants suppressed by pause and the schedule's lateness limit. Local
+Report capture continues during pause and quorum loss. The next eligible Run delivers pending
+Reports with their original signed identities and per-origin cursors. To cancel a reserved
+child permanently, use
+`af ant cancel-active --context lab scheduled-reports --run-id "$RUN_ID" --reason "$REASON"`.
+Cancellation drains the collection fence and retains effects already recorded.
+
+The first instant of a repeated daily local time is eligible. A nonexistent local time is
+recorded as skipped at a marker just before the transition. Cluster validation and add accept
+`--overlap skip` (default), `forbid` or `queue`. Skip records a busy occurrence. Forbid records an explicit overlap refusal.
+Queue preserves the due position while a Run is active and reconsiders it under the same
+lateness bound.
+
+To replace a schedule or standing grant, finish any active Run and review the changed
+definition with the owner. Repeat validate and add above with `--replace` on both commands and
+use the new confirmation. The replacement retains the Ant incarnation and earlier receipts,
+records the cutover and old cursor, and installs the new generation paused. New-generation
+instants begin strictly after the cutover bound. Enable again once the new grant is installed.
+
+If quorum becomes unavailable, restore access to the pinned profile and inspect or retry the same
+operation. Keep the original destination Store so recovery can reconcile the exact signed
+collection intent. A restored metadata generation needs fresh owner-reviewed registrations.
+Check `chronyc tracking` on the controller if the clock is uncertain. Enable, schedule
+replacement and tick require a fresh normal chrony report from a trusted external time source.
+AF bounds uncertainty to 500 ms and waits until the earliest proven UTC time reaches the due
+instant. Repair synchronization before retrying. Pause can be recorded during clock uncertainty
+when quorum is available. See [cluster Ant admission](adr/2026-12-01-admit-cluster-report-collection-ants.md).
+
 `freeze BATCH_ID` can prepare a window separately. `analyze BATCH_ID REVISION` processes
 its recorded membership, cutoff and budget. Analysis reserves its revision and split before
 grouping. Repeating it after interruption resumes the same reservation and batch. The built-in policy groups exact equal observed facts, keeping each source

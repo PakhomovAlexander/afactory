@@ -1,5 +1,6 @@
 //! Opt-in attachment to the metadata service. Ordinary local commands never open this profile.
 
+pub(crate) mod ant;
 pub(crate) mod artifacts;
 pub(crate) mod direct_task;
 mod etcd;
@@ -34,6 +35,8 @@ pub(crate) enum Failure {
     InvalidResponse,
     NotAttached,
     Conflict,
+    ClockUncertain,
+    AntBusy,
     RetryMismatch,
     CapacityExhausted,
     BudgetExhausted,

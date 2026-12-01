@@ -306,17 +306,9 @@ pub(crate) fn dispatch(
             let Some(evidence) = evidence else {
                 return Ok(Settlement::Uncertain(pending.into()));
             };
-            Ok(Settlement::Done(BTreeMap::from([(
-                "result".into(),
-                Datum::Action(ActionReceipt {
-                    intent_id: dispatch.intent.id.clone(),
-                    operation: grant.operation,
-                    destination: grant.destination.clone(),
-                    subject: dispatch.inputs["subject"].as_text()?.into(),
-                    revision: dispatch.inputs["revision"].as_text()?.into(),
-                    evidence,
-                }),
-            )])))
+            Ok(Settlement::Done(super::report_collection::receipt(
+                dispatch, grant, evidence,
+            )?))
         }
         Kind::Action { grant, .. } if grant.adapter == "builtin" => file_action(dispatch, grant),
         Kind::Action { grant, .. } => {

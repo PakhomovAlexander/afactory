@@ -1,5 +1,7 @@
 """Qualify native Project Report collection with cold clients and durable witnesses."""
 import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -30,15 +32,19 @@ def task_witness(task, database):
     }
 
 
-def qualify_quorum(binary, root, capture_during_outage):
+def qualify_quorum(cluster, capture_during_outage, register):
     """Run cold AF clients through quorum loss and restoration."""
     # Use the native metadata CLI against the three-voter etcd wire fixture. Only
     # the survivor remains reachable and it cannot serve linearizable operations.
-    cluster = offline_trial(binary, root)
     context = ("--context", cluster.context)
-    success(cluster.call("init", "--infra", cluster.context, "--apply", cluster.plan["plan_id"]))
     healthy = success(cluster.call("status", *context))
     assert healthy["metadata"] == "ready"
+    client_env = {name: cluster.env[name] for name in ("PATH", "XDG_CONFIG_HOME")}
+    registration = register(context, client_env, lose_reply=True)
+    journal = json.loads(cluster.hook.with_suffix(".json").read_bytes())
+    ant_key = f"/af/distributed/{cluster.profile['namespace']}/v1/ants/outage-reports"
+    recorded = journal["rows"][ant_key]
+    assert recorded["version"] == "1" and recorded["mod_revision"] == recorded["create_revision"]
     voter, *stopped = cluster.voters
     request = cluster.operation("during-outage", "advance_epoch", worker="report-witness",
                                 expected_epoch=0)
@@ -55,19 +61,20 @@ def qualify_quorum(binary, root, capture_during_outage):
         outage_write = cluster.apply(request, voter)
         refused(outage_read, "unavailable")
         refused(outage_write, "ambiguous", "unavailable")
-        client_env = {name: cluster.env[name] for name in ("PATH", "XDG_CONFIG_HOME")}
         during = capture_during_outage(client_env)
     finally:
         cluster.control("restore")
     restored = success(cluster.call("status", *context))
     assert restored["metadata"] == "ready"
+    assert register(context, client_env) == registration
+    assert json.loads(cluster.hook.with_suffix(".json").read_bytes())["rows"][ant_key] == recorded
     assert success(cluster.snapshot(voter, request["id"]))["receipt"] is None
     success(cluster.apply(request, voter))
     assert success(cluster.snapshot(voter, request["id"]))["receipt"] is not None
     return {
         "healthy": healthy, "sample": sample, "survivor": reachable,
         "status": outage_status, "read": outage_read, "write": outage_write,
-        "restored": restored, "during": during,
+        "restored": restored, "during": during, "registration": registration,
     }
 
 
@@ -75,6 +82,12 @@ def run(binary, source, *, work_base=None, quorum_only=False):
     root, task_af, base_env, _, _ = prepare(
         binary, source, "green", work_base=work_base, debug_account=True)
     repo = root / "repo"
+    cluster = offline_trial(Path(binary), root / "quorum")
+    context = ("--context", cluster.context)
+    success(cluster.call("init", "--infra", cluster.context, "--apply", cluster.plan["plan_id"]))
+    assert success(cluster.call("status", *context))["metadata"] == "ready"
+    client_env = {name: cluster.env[name] for name in ("PATH", "XDG_CONFIG_HOME")}
+    base_env.update(client_env)
     task = "pagination-cli"
     task_plan = json.loads((root / "task-plan.json").read_bytes())
     task_af("task-run", "task-state", "task", "run", task,
@@ -192,6 +205,59 @@ def run(binary, source, *, work_base=None, quorum_only=False):
         af(name, "backlog", "ack", exchange, "--json")
 
     def observe_quorum():
+        ant_path = root / "collection-ant.json"
+        policy_path = root / "collection-ant-policy.json"
+        write_json(ant_path, {
+            "schema": "af/ant@12",
+            "id": "outage-reports",
+            "scenario": definition["bundle"],
+            "inputs": {port: {"type": "text", "value": value} for port, value in {
+                "subject": project, "revision": pin, "body": "*",
+                "key": str(keys["authority"]["path"]),
+            }.items()},
+            "schedule": {"kind": "interval", "seconds": 60, "start_unix_ms": 1_800_000_000_000},
+            "owner": "test-owner",
+            "notification": "test-report-inbox",
+            "execution": {
+                "overlap": "skip", "missed": "skip", "lateness_ms": 500,
+                "per_run": {"max_tokens": 0, "max_wall_ms": 120_000, "max_dispatches": 1},
+                "rolling_tokens": 0, "rolling_window_ms": 60_000,
+            },
+        })
+        write_json(policy_path, {
+            "schema": "af/scenario-policy@8", "adapters": {}, "task_plans": [],
+            "task_templates": [], "decision_keys": {}, "nightly_releases": {},
+            "performance_publications": {}, "file_roots": [str(stores["authority"])],
+            "implementation_startup": None,
+        })
+        policy_path.chmod(0o600)
+
+        def register(context, client_env, *, lose_reply=False):
+            def ant(*args, fail=None):
+                return af("authority", "ant", *args, *context, "--json",
+                          environment=client_env, fail=fail)
+
+            flags = ("--file", ant_path, "--authority", policy_path)
+            plan = ant("validate", *flags)
+            assert plan["mode"] == "disabled" and plan["analysis_budget"] == 3
+            ant("add", *flags, "--confirm-pin", plan["pin"]["revision"],
+                fail="confirm the exact cluster Ant registration")
+            args = ("add", *flags, "--confirm-pin", plan["confirmation"])
+            if lose_reply:
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    lost = subprocess.run(argv("ant", *args, *context, "--json"),
+                                          cwd=repo, env={**env("authority"), **client_env},
+                                          stdout=write_fd, stderr=subprocess.PIPE, timeout=30)
+                finally:
+                    os.close(write_fd)
+                assert lost.returncode != 0
+                assert ant("show", "outage-reports") == plan
+            assert ant(*args) == plan
+            assert ant("show", "outage-reports") == plan
+            return plan
+
         def capture_during_outage(client_env):
             capture("second", "offline-capture", environment=client_env)
             assert "offline-capture" in outbox("second")
@@ -199,8 +265,173 @@ def run(binary, source, *, work_base=None, quorum_only=False):
             assert native_during == native_before
             return native_during
 
-        quorum = qualify_quorum(Path(binary), root / "quorum", capture_during_outage)
+        quorum = qualify_quorum(cluster, capture_during_outage, register)
         write_json(root / "quorum-witness.json", quorum)
+
+    def qualify_schedule():
+        clock = cluster.hook.with_name("chronyc")
+        correction = clock.with_suffix(".offset")
+        correction.write_text("4")
+        clock.write_text(
+            "#!/usr/bin/python3\n"
+            "import pathlib, sys, time\n"
+            "assert sys.argv[1:] == ['-n', '-c', 'tracking']\n"
+            "offset = pathlib.Path(__file__).with_suffix('.offset').read_text()\n"
+            "print(f'ABCDEF12,192.0.2.1,2,{time.time():.6f},{offset},0,0,0,0,0,0,0,32,Normal')\n"
+        )
+        clock.chmod(0o700)
+
+        # Observe the native Task first and complete the pinned manual Scenario before Ant work.
+        assert witness("schedule-task-prerequisite") == native_before
+        current_grant = collection[-1]
+        manual = central("run", *authority_key, "--run-id", "schedule-prerequisite",
+                         environment=client_env)
+        assert manual["grant_id"] == current_grant and manual["paid_inference_calls"] == 0
+        write_json(root / "schedule-manual-prerequisite.json", manual)
+        assert outbox("second") == []
+
+        def ant(*args, fail=None):
+            return af("authority", "ant", *args, *context, "--json", environment=client_env, fail=fail)
+
+        def now_ms():
+            return time.time_ns() // 1_000_000
+
+        def wait_past(ms):
+            while (remaining := ms - now_ms()) > 0:
+                time.sleep(remaining / 1000)
+
+        policy_path = root / "collection-ant-policy.json"
+        ant_path = root / "scheduled-report-definition.json"
+        definition_body = json.loads((root / "collection-ant.json").read_bytes())
+        definition_body["id"] = "scheduled-reports"
+        definition_body["inputs"]["revision"]["value"] = current_grant
+        start = now_ms() + 3_000
+        period = 8_000
+        definition_body["schedule"].update(seconds=period // 1000, start_unix_ms=start)
+        definition_body["execution"]["lateness_ms"] = period - 250
+        write_json(ant_path, definition_body)
+        flags = ("--file", ant_path, "--authority", policy_path)
+        plan = ant("validate", *flags)
+        ant("add", *flags, "--confirm-pin", plan["confirmation"])
+        ant_id = "scheduled-reports"
+        tick = ("tick", "--ant", ant_id)
+        assert ant("show", ant_id)["mode"] == "disabled"
+        correction.write_text("0")
+        assert ant("enable", ant_id)["mode"] == "enabled"
+
+        baseline_analyses = len(central("show")["analyses"])
+        prefix = f"/af/distributed/{cluster.profile['namespace']}/v1/"
+        state_file = cluster.hook.with_suffix(".json")
+
+        def records(kind):
+            return {key: (row, json.loads(base64.b64decode(row["value"])))
+                    for key, row in json.loads(state_file.read_bytes())["rows"].items()
+                    if key.startswith(prefix + kind + "/")}
+
+        # Replace the leader before the due instant. Its controller reports a clock
+        # correction outside the admitted bound, so it cannot spend the standing grant.
+        cluster.control("isolate_leader", voter="a")
+        correction.write_text("4")
+        assert now_ms() < start
+        ant(*tick, fail="clock uncertainty")
+        assert records("ant-runs") == {}
+        correction.write_text("0")
+        assert {record["pin"]["definition"]["id"] for record in ant("tick")} == {
+            "outage-reports", "scheduled-reports",
+        }
+        assert records("ant-runs") == {}
+
+        # Lose the reply on both sides of the linearization point. The second
+        # fault exposes the independently observed atomic reservation and child.
+        wait_past(start + 550)
+        for commit in (False, True):
+            cluster.control("arm_reply_loss", operation="report-admission", commit=commit,
+                            key_prefix=prefix + "ant-occurrences/")
+            ant(*tick, fail="acknowledgement lost")
+            assert cluster.control("disarm_reply_loss")["forwarded"] == commit
+            assert len(records("ant-runs")) == int(commit)
+        reserved = ant("show", ant_id)["active"]
+        (occurrence_row, occurrence), = records("ant-occurrences").values()
+        (run_row, run), = records("ant-runs").values()
+        assert occurrence == reserved and occurrence["outcome"] == "reserved"
+        assert run_row["create_revision"] == occurrence_row["create_revision"]
+        assert run["id"] == reserved["reservation"]["run_id"] and run["dispatches"] == 1
+        assert reserved["reservation"]["reserved_tokens"] == 0
+        cluster.control("isolate_leader", voter="b")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(lambda _: ant(*tick), range(2)))
+        assert ant("show", ant_id)["active"] is None
+        (_, child), = records("ant-runs").values()
+        assert child["id"] == run["id"] and child["status"] == "succeeded"
+        assert child["execution_id"] == run["execution_id"] and child["dispatches"] == 1
+        assert child["task_charges"] == {}
+        ledger = central("show")
+        assert len(ledger["analyses"]) == baseline_analyses + 1
+        assert all(item["paid_inference_calls"] == 0 for item in ledger["analyses"])
+
+        # Race a cold tick with pause and require acknowledgement before the next due instant.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            racing = pool.submit(ant, *tick)
+            paused = pool.submit(ant, "pause", ant_id).result()
+            racing.result()
+        assert paused["mode"] == "paused" and now_ms() < start + period
+        capture("second", "captured-while-paused", environment=client_env)
+        assert "captured-while-paused" in outbox("second")
+        wait_past(start + period + 550)
+        skipped = ant(*tick)[0]["recent"][-1]
+        assert skipped["outcome"] == "skipped_paused" and skipped["reservation"] is None
+        assert ant("show", ant_id, "--occurrence", skipped["id"]) == skipped
+        assert len(records("ant-runs")) == 1 and central("show") == ledger
+
+        # Change the schedule while a cold controller tries to tick another
+        # due instant from the paused generation.
+        wait_past(start + 2 * period + 550)
+        replacement_start = now_ms() + 2_500
+        definition_body["schedule"]["start_unix_ms"] = replacement_start
+        write_json(ant_path, definition_body)
+        replacement_flags = (*flags, "--replace")
+        replacement = ant("validate", *replacement_flags)
+        unconfirmed = ("add", *replacement_flags, "--confirm-pin", plan["confirmation"])
+        ant(*unconfirmed, fail="confirm the exact cluster Ant replacement")
+        confirmed = ("add", *replacement_flags, "--confirm-pin", replacement["confirmation"])
+        def race_tick():
+            result = subprocess.run(argv("ant", *tick, *context, "--json"), cwd=repo,
+                                    env={**env("authority"), **client_env}, capture_output=True,
+                                    text=True, timeout=30)
+            if result.returncode:
+                assert "Cluster Ant state changed" in result.stderr, result
+            else:
+                (state,) = json.loads(result.stdout)
+                assert state["mode"] == "paused"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            racing = pool.submit(race_tick)
+            installed = pool.submit(ant, *confirmed).result()
+            racing.result()
+        installed = ant("show", ant_id)
+        assert ant(*confirmed) == installed
+        assert installed["ant_incarnation"] == plan["ant_incarnation"]
+        assert installed["schedule_generation"] == 2 and installed["mode"] == "paused"
+        assert installed["cutover"]["latest_unix_ms"] < replacement_start
+        assert ant("show", ant_id, "--occurrence", skipped["id"]) == skipped
+        assert sorted(binding["schedule_generation"] for _, binding in
+                      records("ant-generations").values()
+                      if binding["ant_incarnation"] == plan["ant_incarnation"]) == [1, 2]
+        ant("enable", ant_id)
+        wait_past(replacement_start + 550)
+        ant(*tick)
+        ant(*tick)
+        assert len(records("ant-runs")) == 2
+        collected = central("show")
+        assert outbox("second") == []
+        assert len(collected["analyses"]) == baseline_analyses + 2
+        assert all(analysis["paid_inference_calls"] == 0 for analysis in collected["analyses"])
+        assert sum(row["source"]["report_id"] == "captured-while-paused"
+                   for row in collected["ledger"]) == 1
+        assert witness("schedule-native-after") == native_before
+        write_json(root / "schedule-witness.json", {
+            "initial": plan, "admission": reserved, "run": child, "paused": skipped,
+            "replacement": installed, "ending": ant("show", ant_id), "collection": collected,
+        })
 
     if quorum_only:
         assert outbox("second") == ["report-b"]
@@ -234,6 +465,7 @@ def run(binary, source, *, work_base=None, quorum_only=False):
         assert expanded["body"]["sequence"] == "2" and receipt["body"]["sequence"] == "1"
         assert updated["fields"] == {**row["fields"], "title": "Fixture fault"}
         assert witness("native-after-catch-up") == native_before
+        qualify_schedule()
         return root
 
     native_delivery("first", "report-a")
@@ -372,6 +604,8 @@ def run(binary, source, *, work_base=None, quorum_only=False):
     assert paused["started"] == []
     write_json(root / "ant-tick.json", tick)
     write_json(root / "ant-paused.json", paused)
+
+    qualify_schedule()
 
     # A current grant without the second origin suppresses that origin and its joint items.
     grant["origins"].pop()

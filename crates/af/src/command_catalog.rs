@@ -472,6 +472,7 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ("af ant enable", writes(&[(Store, None)])),
     ("af ant pause", writes(&[(Store, None)])),
     ("af ant disable", writes(&[(Store, None)])),
+    ("af ant cancel-active", writes(&[(Remote, None)])),
     (
         "af ant tick",
         Effects {
@@ -963,6 +964,20 @@ mod tests {
         assert_eq!(
             effects("driver-status"),
             json!({"tokens": "free", "charges_when": null, "writes": [], "human": []})
+        );
+    }
+
+    #[test]
+    fn ant_cancel_active_only_writes_cluster_state() {
+        let document = document(&["ant".into(), "cancel-active".into()]).unwrap();
+        assert_eq!(
+            document["commands"][0]["effects"],
+            json!({
+                "tokens": "free",
+                "charges_when": null,
+                "writes": [{"state": "remote", "when": null}],
+                "human": [],
+            })
         );
     }
 

@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:cluster-ant-registration:2",
+  "title": "Cluster Ant registration and schedule cursor",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "profile_pin",
+    "pin",
+    "analysis_budget",
+    "ant_incarnation",
+    "schedule_generation",
+    "confirmation",
+    "replaces",
+    "overlap",
+    "mode",
+    "cursor",
+    "cutover",
+    "previous_cursor",
+    "enabled_after",
+    "last_clock",
+    "active",
+    "recent"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/cluster-ant-registration@2"
+    },
+    "profile_pin": {
+      "$ref": "#/$defs/digest"
+    },
+    "pin": {
+      "$ref": "urn:af:schema:ant-pin:13"
+    },
+    "analysis_budget": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4096
+    },
+    "ant_incarnation": {
+      "$ref": "#/$defs/digest"
+    },
+    "schedule_generation": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "confirmation": {
+      "$ref": "#/$defs/digest"
+    },
+    "replaces": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/digest"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "overlap": {
+      "enum": [
+        "forbid",
+        "skip",
+        "queue"
+      ]
+    },
+    "mode": {
+      "enum": [
+        "disabled",
+        "enabled",
+        "paused"
+      ]
+    },
+    "cursor": {
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "cutover": {
+      "anyOf": [
+        {
+          "$ref": "urn:af:schema:cluster-ant-occurrence:1#/$defs/clock"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "previous_cursor": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "enabled_after": {
+      "anyOf": [
+        {
+          "$ref": "urn:af:schema:cluster-ant-occurrence:1#/$defs/clock"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "last_clock": {
+      "anyOf": [
+        {
+          "$ref": "urn:af:schema:cluster-ant-occurrence:1#/$defs/clock"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "active": {
+      "anyOf": [
+        {
+          "$ref": "urn:af:schema:cluster-ant-occurrence:1"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "recent": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "$ref": "urn:af:schema:cluster-ant-occurrence:1"
+      }
+    }
+  },
+  "$defs": {
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    }
+  }
+}
