@@ -440,6 +440,17 @@ impl<'a> Session<'a> {
                         *value = updated.clone();
                     }
                 }
+                if let Some(text) = update
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.first())
+                    .and_then(|item| item.get("content"))
+                    .and_then(|content| content.get("text"))
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                {
+                    call.content_text = Some(text.to_owned());
+                }
             }
             _ => {}
         }
@@ -470,6 +481,7 @@ impl<'a> Session<'a> {
             _ => return false,
         };
         let mut path_count = 0;
+        let mut saw_input_object = false;
         for value in call
             .get("locations")
             .into_iter()
@@ -499,12 +511,28 @@ impl<'a> Session<'a> {
             if raw.is_null() {
                 continue;
             }
+            saw_input_object = true;
             let Some(paths) = self.input_paths(raw, execute) else {
                 return false;
             };
             path_count += paths;
         }
-        execute || path_count > 0
+        // Kimi 2.7.2 streams tool arguments in `tool_call_update.content[0].content.text`
+        // before `session/request_permission` and emits `rawInput`/`locations` only after
+        // approval. Parse that streamed JSON object through the same strict path checks.
+        if !saw_input_object
+            && path_count == 0
+            && let Some(text) = tracked.and_then(|call| call.content_text.as_deref())
+            && let Ok(parsed) = serde_json::from_str::<Value>(text)
+            && parsed.is_object()
+        {
+            saw_input_object = true;
+            let Some(paths) = self.input_paths(&parsed, execute) else {
+                return false;
+            };
+            path_count += paths;
+        }
+        execute || path_count > 0 || (kind == "search" && saw_input_object)
     }
 
     fn input_paths(&self, raw: &Value, execute: bool) -> Option<usize> {
@@ -598,6 +626,7 @@ struct ToolCall {
     title: Value,
     locations: Value,
     raw_input: Value,
+    content_text: Option<String>,
 }
 
 fn option_id<'a>(options: &'a Value, kind: &str) -> Option<&'a str> {
