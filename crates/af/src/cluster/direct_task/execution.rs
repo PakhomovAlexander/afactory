@@ -453,7 +453,10 @@ fn preserve_candidate(
     let volume = nix::sys::statvfs::statvfs(directory)
         .map_err(|error| format!("Measuring the direct Task checkpoint volume: {error}"))?;
     #[allow(clippy::useless_conversion)]
-    let block = u64::from(volume.block_size().max(volume.fragment_size()));
+    let block = allocation_block_size(
+        u64::from(volume.fragment_size()),
+        u64::from(volume.block_size()),
+    );
     let required = checkpoint_allocation(bytes.len() as u64, block);
     let exceeds_budget = "The direct Task candidate checkpoint exceeds the machine storage budget";
     let used = storage::observation_storage_used(&state_home)?;
@@ -519,6 +522,16 @@ fn preserve_candidate(
 
 const CHECKPOINT_DIGEST_BYTES: u64 = 71;
 
+fn allocation_block_size(fragment_size: u64, block_size: u64) -> u64 {
+    // POSIX `f_frsize` is the fundamental filesystem allocation unit; `f_bsize` is preferred I/O
+    // transfer size (1 MiB on macOS APFS) and would over-reserve small checkpoints.
+    if fragment_size > 0 {
+        fragment_size
+    } else {
+        block_size
+    }
+}
+
 fn checkpoint_allocation(bundle_bytes: u64, filesystem_block: u64) -> u64 {
     // Round each file separately and leave room for the directory, parent entry and metadata.
     let block = filesystem_block.max(64 * 1024);
@@ -533,6 +546,8 @@ fn checkpoint_allocation(bundle_bytes: u64, filesystem_block: u64) -> u64 {
 #[test]
 fn checkpoint_reservation_rounds_files_and_includes_metadata() {
     let minimum = 64 * 1024;
+    assert_eq!(allocation_block_size(4096, 1024 * 1024), 4096);
+    assert_eq!(allocation_block_size(0, 4096), 4096);
     assert_eq!(checkpoint_allocation(minimum, 4096), 6 * minimum);
     assert_eq!(checkpoint_allocation(minimum + 1, 4096), 7 * minimum);
     assert_eq!(
