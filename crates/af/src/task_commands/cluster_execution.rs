@@ -5,7 +5,95 @@ use af_contracts::task::gate_decision::GateChoice;
 use af_contracts::task::pipeline::{ReceiptOutcomeV1, TaskOperatorV1};
 use af_contracts::task::verification::{TASK_CHECK_RECEIPT_V2, TaskCheckReceiptV2};
 use af_graph::task::CompiledOperator;
-use af_runtime::task::DirectTaskStage;
+use af_runtime::task::{DirectTaskStage, EffectFence};
+
+use crate::cluster::{direct_task, scenario::Attachment};
+use af_contracts::task::cluster_placement::ClusterTaskPlacementV1;
+use af_scenario::contract::TaskTarget;
+
+pub(super) fn confirm_plan(
+    cas: &Cas,
+    store: &mut EventStore,
+    state: &Path,
+    id: &str,
+    expected: &str,
+    placement: ClusterTaskPlacementV1,
+    parent: Option<&Attachment>,
+) -> Result<direct_task::Status, String> {
+    let plan: ExecutionPlan = artifact(cas, expected, EXECUTION_PLAN_V6)?;
+    if plan.preparation.is_some() || plan.requires_developer_approval() {
+        return Err("Cluster confirmation requires a captured static execution plan".into());
+    }
+    let graph = artifact(cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
+    gate_node(&graph)?;
+    let owner = domain::task_owner(&state.join("events.sqlite"), id)?;
+    let require_ready = |current: &TaskProjection| -> Result<(), String> {
+        if current.plan_id.as_deref() != Some(expected)
+            || current.revision_id != plan.task_revision_id
+            || !matches!(current.phase, TaskPhaseV1::Ready {})
+            || current.plan_decision(expected).is_some()
+        {
+            return Err("Cluster confirmation requires the current ready static Task plan".into());
+        }
+        Ok(())
+    };
+    let lease = recovery::take_lease_checked(
+        cas,
+        store,
+        id,
+        &format!("cluster-confirm-{}", writer_pid()),
+        |_, current| require_ready(current),
+    )?;
+    let outcome = (|| {
+        let current = store
+            .task_projection(cas, id)
+            .map_err(|e| e.to_string())?
+            .ok_or("Unknown Task")?;
+        require_ready(&current)?;
+        let input = crate::cluster::direct_task::pack_input(cas, store, id, expected)?;
+        crate::cluster::direct_task::confirm(
+            &current,
+            owner,
+            &plan,
+            placement,
+            &graph,
+            &input.path(),
+            parent,
+        )
+    })();
+    release(cas, store, &lease, outcome)
+}
+
+pub(crate) fn confirm_scenario_child(
+    target: &TaskTarget,
+    context: &str,
+    parent: &Attachment,
+) -> Result<direct_task::Status, String> {
+    let (_, state) = state_path(&target.repo, Some(&target.state))?;
+    require_store(&state)?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
+    let mut store = EventStore::open(state.join("events.sqlite")).map_err(|e| e.to_string())?;
+    let task = store
+        .task_projection(&cas, &target.task_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("Missing pinned child Task")?;
+    if task.revision_id != target.revision_id {
+        return Err("Child Task revision differs from the Scenario pin".into());
+    }
+    let placement = crate::cluster::placement::recorded(&cas, &task.revision)?
+        .ok_or("Child Task has no direct cluster placement")?;
+    crate::cluster::placement::require_context(&placement, context)?;
+    confirm_plan(
+        &cas,
+        &mut store,
+        &state,
+        &target.task_id,
+        &target.plan_id,
+        placement,
+        Some(parent),
+    )
+}
 
 pub(crate) fn gate_node(graph: &CompiledTask) -> Result<&str, String> {
     let mut gates = graph.nodes.iter().filter_map(|(name, node)| {
@@ -101,6 +189,7 @@ pub(crate) fn execute_stage(
     repo: &Path,
     identity: &Identity<'_>,
     expected_snapshot: Option<&str>,
+    fence: EffectFence<'_>,
 ) -> Result<Handoff, String> {
     let projection = identity.checked(cas, store)?;
     let plan: ExecutionPlan = artifact(cas, identity.plan, EXECUTION_PLAN_V6)?;
@@ -210,7 +299,8 @@ pub(crate) fn execute_stage(
         let runtime = TaskRuntime::new(store, cas, lease.clone(), &trusted, &host)?
             .with_lease_timing(recovery::timing())
             .with_cancellation(&cancellation)
-            .with_direct_stage(stage);
+            .with_direct_stage(stage)
+            .with_effect_fence(fence);
         crate::interrupt::note_task(lease.task_id());
         crate::interrupt::forwarding(&cancellation, || runtime.execute())?;
         crate::interrupt::check()?;
@@ -323,7 +413,7 @@ pub(crate) fn finish_task(
     repo: &Path,
     identity: &Identity<'_>,
     (receipt, choice): (&str, GateChoice),
-    before_provider: &(dyn Fn(bool) -> Result<(), String> + Sync),
+    direct: (DirectTaskStage<'_>, EffectFence<'_>),
 ) -> Result<(), String> {
     let projection = identity.checked(cas, store)?;
     if !matches!(
@@ -419,7 +509,7 @@ pub(crate) fn finish_task(
             &trusted,
             &host,
             &model_domain,
-            Some(DirectTaskStage::Finish(before_provider)),
+            Some(direct),
         )
     })();
     release(cas, store, &lease, ran)
@@ -508,4 +598,69 @@ pub(crate) fn read_completion(
         report.clone(),
         result.acceptance == af_contracts::task::TaskAcceptanceV1::Satisfied,
     ))
+}
+
+pub(crate) struct ScenarioCompletion {
+    pub outcome: af_scenario::task_outcome::TaskOutcome,
+    pub outputs: BTreeMap<String, af_contracts::ArtifactEnvelope>,
+}
+
+pub(crate) fn scenario_outcome(
+    state: PathBuf,
+    cas: Cas,
+    store: EventStore,
+    identity: &Identity<'_>,
+    completion: (&str, &str, bool),
+    choice: GateChoice,
+    receipt: &str,
+) -> Result<ScenarioCompletion, String> {
+    let (result_id, report_id, accepted) =
+        read_completion(&cas, &store, identity, choice, receipt)?;
+    if (result_id.as_str(), report_id.as_str(), accepted) != completion {
+        return Err("Direct completion metadata differs from the native Task journal".into());
+    }
+    let task = identity.checked(&cas, &store)?;
+    let result = artifact(&cas, &result_id, TASK_RESULT_V1)?;
+    let execution = task
+        .execution
+        .as_ref()
+        .ok_or("Missing native execution accounting")?;
+    let charged_tokens =
+        u64::try_from(execution.budget.committed_tokens()).map_err(|_| "Native charge overflow")?;
+    let unknown_usage = execution
+        .attempt_accounting()
+        .iter()
+        .any(|a| a.unknown_usage.is_some());
+    let opened = OpenedTask {
+        state,
+        cas,
+        store,
+        task,
+        view_artifacts: std::cell::RefCell::new(BTreeSet::new()),
+        view_runs: std::cell::RefCell::new(BTreeMap::new()),
+    };
+    let outcome = scenario_template::terminal_outcome(
+        &opened,
+        af_scenario::contract::TaskReceipt {
+            task_id: identity.task.into(),
+            plan_id: identity.plan.into(),
+            revision_id: identity.revision.into(),
+            result_id,
+            charged_tokens,
+            result,
+        },
+        unknown_usage,
+    )?;
+    let mut outputs = BTreeMap::new();
+    if outcome.accepted() {
+        for (port, output) in &outcome.receipt.result.outputs {
+            if output.artifact_type == af_contracts::ci_health::DIAGNOSIS_TYPE {
+                outputs.insert(
+                    port.clone(),
+                    crate::scenario::host::accepted_task_output(&opened, &outcome.receipt, port)?,
+                );
+            }
+        }
+    }
+    Ok(ScenarioCompletion { outcome, outputs })
 }

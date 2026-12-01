@@ -201,11 +201,14 @@ af scenario experiment-source --file source.json --repo /project \\\n    --task-
     },
     /// Record a Run of the reviewed pin; --execute drives it until it settles or waits
     #[command(
-        override_usage = "af scenario start <RUN_ID> --file FILE --authority POLICY\n                  --inputs FILE --confirm-pin REVISION [OPTIONS]"
+        override_usage = "af scenario start <RUN_ID> --file FILE --authority POLICY\n                  --inputs FILE --confirm-pin REVISION [--context NAME] [OPTIONS]"
     )]
     Start {
-        /// Local Run label in the selected Scenario Store
+        /// Run label in the selected local Store or cluster namespace
         run_id: String,
+        /// Explicit cluster profile for distributed Scenario Runs
+        #[arg(long, conflicts_with_all = ["state", "now"])]
+        context: Option<String>,
         #[command(flatten)]
         definition: Definition,
         /// JSON object of concrete typed root inputs (receipts cannot be supplied as root inputs)
@@ -228,8 +231,11 @@ af scenario experiment-source --file source.json --repo /project \\\n    --task-
     },
     /// Inspect a durable Run, including pinned definitions, intents, child progress and evidence
     Show {
-        /// Local Run label in the selected Scenario Store
+        /// Run label in the selected local Store or cluster namespace
         run_id: String,
+        /// Explicit cluster profile for distributed Scenario Runs
+        #[arg(long, conflicts_with_all = ["state", "now"])]
+        context: Option<String>,
         #[command(flatten)]
         inspect: Inspect,
     },
@@ -240,8 +246,11 @@ af scenario experiment-source --file source.json --repo /project \\\n    --task-
     },
     /// Resume the pinned Run, reconciling any uncertain effects before retrying
     Resume {
-        /// Local Run label in the selected Scenario Store
+        /// Run label in the selected local Store or cluster namespace
         run_id: String,
+        /// Explicit cluster profile for distributed Scenario Runs
+        #[arg(long, conflicts_with_all = ["state", "now"])]
+        context: Option<String>,
         #[command(flatten)]
         inspect: Inspect,
     },
@@ -264,8 +273,11 @@ af scenario experiment-source --file source.json --repo /project \\\n    --task-
     },
     /// Stop new dispatch and request active Task cancellation; retains effects and receipts
     Cancel {
-        /// Local Run label in the selected Scenario Store
+        /// Run label in the selected local Store or cluster namespace
         run_id: String,
+        /// Explicit cluster profile for distributed Scenario Runs
+        #[arg(long, conflicts_with_all = ["state", "now"])]
+        context: Option<String>,
         /// Accountable cancellation reason retained with the Run
         #[arg(long)]
         reason: String,
@@ -654,6 +666,14 @@ fn normalize_targets(bundle: &mut Bundle) -> Result<()> {
     }
     Ok(())
 }
+fn print_cluster_run(record: &crate::cluster::scenario::Record, inspect: &Inspect) -> Result<i32> {
+    if inspect.json {
+        print(record, inspect)
+    } else {
+        print(&record.run, inspect)
+    }
+}
+
 fn print(value: &impl serde::Serialize, inspect: &Inspect) -> Result<i32> {
     let value = serde_json::to_value(value).map_err(|e| e.to_string())?;
     if inspect.json {
@@ -842,6 +862,7 @@ pub(crate) fn scenario(command: ScenarioCommand) -> Result<i32> {
         } => print(&pin(&definition)?, &inspect),
         ScenarioCommand::Start {
             run_id,
+            context,
             definition,
             inputs,
             confirm_pin,
@@ -859,6 +880,13 @@ pub(crate) fn scenario(command: ScenarioCommand) -> Result<i32> {
                 !require_startup_scope || pin.policy.implementation_startup.is_some(),
                 "Implementation startup scope is required but absent",
             )?;
+            if context.is_some() {
+                require(
+                    pin.policy.implementation_startup.is_none()
+                        && poll_ms == af_scenario::driver::DEFAULT_POLL_MS,
+                    "Cluster Scenario start supports manual resume and no startup scope",
+                )?;
+            }
             af_scenario::driver::validate_schedule(&pin, poll_ms)?;
             require(
                 !backlog::reserved(&run_id),
@@ -874,6 +902,10 @@ pub(crate) fn scenario(command: ScenarioCommand) -> Result<i32> {
                 at(&inspect)?,
                 None,
             )?;
+            if let Some(context) = context {
+                let record = crate::cluster::scenario::start(&context, run, execute)?;
+                return print_cluster_run(&record, &inspect);
+            }
             let store = Store::open(Arc::new(AfHost), inspect.state.as_deref(), true)?;
             runtime::reconcile_pending(&store, run.created_unix_ms)?;
             let run = store.update(|world| {
@@ -895,7 +927,17 @@ pub(crate) fn scenario(command: ScenarioCommand) -> Result<i32> {
             };
             print(&run, &inspect)
         }
-        ScenarioCommand::Show { run_id, inspect } => {
+        ScenarioCommand::Show {
+            run_id,
+            context,
+            inspect,
+        } => {
+            if let Some(context) = context {
+                return print_cluster_run(
+                    &crate::cluster::scenario::show(&context, &run_id)?,
+                    &inspect,
+                );
+            }
             let world = Store::inspect(Arc::new(AfHost), inspect.state.as_deref())?;
             print(
                 world.runs.get(&run_id).ok_or("Scenario Run not found")?,
@@ -909,7 +951,17 @@ pub(crate) fn scenario(command: ScenarioCommand) -> Result<i32> {
                 &inspect,
             )
         }
-        ScenarioCommand::Resume { run_id, inspect } => {
+        ScenarioCommand::Resume {
+            run_id,
+            context,
+            inspect,
+        } => {
+            if let Some(context) = context {
+                return print_cluster_run(
+                    &crate::cluster::scenario::resume(&context, &run_id)?,
+                    &inspect,
+                );
+            }
             let store = Store::open(Arc::new(AfHost), inspect.state.as_deref(), false)?;
             let scoped = store
                 .read()?
@@ -959,9 +1011,16 @@ pub(crate) fn scenario(command: ScenarioCommand) -> Result<i32> {
         }
         ScenarioCommand::Cancel {
             run_id,
+            context,
             reason,
             inspect,
         } => {
+            if let Some(context) = context {
+                return print_cluster_run(
+                    &crate::cluster::scenario::cancel(&context, &run_id, reason)?,
+                    &inspect,
+                );
+            }
             let store = Store::open(Arc::new(AfHost), inspect.state.as_deref(), false)?;
             print(
                 &runtime::cancel(&store, &run_id, reason, at(&inspect)?)?,

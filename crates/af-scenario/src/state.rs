@@ -1448,6 +1448,19 @@ impl Run {
         step_id: &str,
         outputs: BTreeMap<String, Datum>,
     ) -> Result<()> {
+        self.complete_with_task_outputs(path, step_id, outputs, |target, receipt, port| {
+            host.task_output(target, receipt, port)
+        })
+    }
+
+    /// Settle a dispatch using the authenticated native Task output reader for its Store.
+    pub fn complete_with_task_outputs(
+        &mut self,
+        path: &str,
+        step_id: &str,
+        outputs: BTreeMap<String, Datum>,
+        mut read: impl FnMut(&TaskTarget, &TaskReceipt, &str) -> Result<af_contracts::ArtifactEnvelope>,
+    ) -> Result<()> {
         let frame = self.frames.get(path).ok_or("Unknown completion frame")?;
         let step = self.pin.bundle.definitions[&frame.scenario]
             .steps
@@ -1461,7 +1474,7 @@ impl Run {
         ) {
             for value in outputs.values() {
                 if let Some(receipt) = super::task_output::accepted_receipt(value)? {
-                    captured.extend(super::task_output::capture(host, self, receipt)?);
+                    captured.extend(super::task_output::capture(self, receipt, &mut read)?);
                 }
             }
         }

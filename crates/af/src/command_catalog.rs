@@ -393,7 +393,7 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
             writes: &[
                 (Store, None),
                 (Files, Some("authorized file action")),
-                (Remote, Some("authorized publication adapter")),
+                (Remote, Some("--context or authorized publication adapter")),
             ],
             human: &[(Approval, Some("exact pin confirmation"))],
         },
@@ -408,7 +408,7 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
             writes: &[
                 (Store, None),
                 (Files, Some("authorized file action")),
-                (Remote, Some("authorized publication adapter")),
+                (Remote, Some("--context or authorized publication adapter")),
             ],
             human: &[],
         },
@@ -426,7 +426,10 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
         },
     ),
     ("af scenario driver-status", READS),
-    ("af scenario cancel", writes(&[(Store, None)])),
+    (
+        "af scenario cancel",
+        writes(&[(Store, None), (Remote, Some("--context"))]),
+    ),
     ("af scenario decision-payload", writes(&[(Files, None)])),
     (
         "af scenario decide",
@@ -957,14 +960,30 @@ mod tests {
             document(&["scenario".into(), command.into()]).unwrap()["commands"][0]["effects"]
                 .clone()
         };
-        let drive = effects("drive");
-        assert_eq!(drive, effects("resume"));
-        assert_eq!(drive["tokens"], "charges");
-        assert_eq!(drive["human"], json!([]));
-        assert_eq!(
-            effects("driver-status"),
-            json!({"tokens": "free", "charges_when": null, "writes": [], "human": []})
-        );
+        for (command, remote_when) in [
+            ("drive", "authorized publication adapter"),
+            ("resume", "--context or authorized publication adapter"),
+        ] {
+            assert_eq!(
+                effects(command),
+                json!({
+                    "tokens": "charges", "charges_when": null, "human": [],
+                    "writes": [
+                        {"state": "store", "when": null},
+                        {"state": "files", "when": "authorized file action"},
+                        {"state": "remote", "when": remote_when},
+                    ],
+                }),
+                "{command}"
+            );
+        }
+        for command in ["driver-status", "show"] {
+            assert_eq!(
+                effects(command),
+                json!({"tokens": "free", "charges_when": null, "writes": [], "human": []}),
+                "{command}"
+            );
+        }
     }
 
     #[test]

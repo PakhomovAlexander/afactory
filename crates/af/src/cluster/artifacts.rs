@@ -809,18 +809,6 @@ pub(super) fn local_direct_digest(path: &Path) -> Result<String> {
     raw_id(&mut file, MAX_BYTES).map(|(digest, _)| digest)
 }
 
-pub(super) fn publish_direct(
-    context: &str,
-    profile: &Profile,
-    client: &Client<'_>,
-    version: &str,
-    source: &Path,
-) -> Result<Object> {
-    publish_direct_with(context, profile, client, version, source, |_| {
-        Ok((vec![], vec![]))
-    })
-}
-
 pub(super) fn publish_direct_with(
     context: &str,
     profile: &Profile,

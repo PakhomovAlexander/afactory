@@ -3598,14 +3598,17 @@ fn execute_with_stage(
     authority: &CapturedTaskAuthority<'_>,
     host: &CapturedTaskHost<'_>,
     domain: &dyn TaskDomain,
-    stage: Option<af_runtime::task::DirectTaskStage<'_>>,
+    direct: Option<(
+        af_runtime::task::DirectTaskStage<'_>,
+        af_runtime::task::EffectFence<'_>,
+    )>,
 ) -> Result<(), String> {
     let cancellation = std::sync::atomic::AtomicBool::new(false);
     let runtime = TaskRuntime::new(store, cas, lease.clone(), authority, host)?
         .with_cancellation(&cancellation)
         .with_lease_timing(recovery::timing());
-    let runtime = match stage {
-        Some(stage) => runtime.with_direct_stage(stage),
+    let runtime = match direct {
+        Some((stage, fence)) => runtime.with_direct_stage(stage).with_effect_fence(fence),
         None => runtime,
     };
     crate::interrupt::note_task(lease.task_id());
@@ -3895,49 +3898,8 @@ pub(super) fn run(
         if retry_gate {
             return Err("Cluster confirmation cannot retry a Gate".into());
         }
-        let plan: ExecutionPlan = artifact(&cas, expected, EXECUTION_PLAN_V6)?;
-        if plan.preparation.is_some() || plan.requires_developer_approval() {
-            return Err("Cluster confirmation requires a captured static execution plan".into());
-        }
-        let graph = artifact(&cas, &plan.compiled_graph_id, COMPILED_TASK_V5)?;
-        cluster_execution::gate_node(&graph)?;
-        let owner = domain::task_owner(&state.join("events.sqlite"), id)?;
-        let require_ready = |current: &TaskProjection| -> Result<(), String> {
-            if current.plan_id.as_deref() != Some(expected)
-                || current.revision_id != plan.task_revision_id
-                || !matches!(current.phase, TaskPhaseV1::Ready {})
-                || current.plan_decision(expected).is_some()
-            {
-                return Err(
-                    "Cluster confirmation requires the current ready static Task plan".into(),
-                );
-            }
-            Ok(())
-        };
-        let lease = recovery::take_lease_checked(
-            &cas,
-            &mut store,
-            id,
-            &format!("cluster-confirm-{}", writer_pid()),
-            |_, current| require_ready(current),
-        )?;
-        let outcome = (|| {
-            let current = store
-                .task_projection(&cas, id)
-                .map_err(|e| e.to_string())?
-                .ok_or("Unknown Task")?;
-            require_ready(&current)?;
-            let input = crate::cluster::direct_task::pack_input(&cas, &store, id, expected)?;
-            crate::cluster::direct_task::confirm(
-                &current,
-                owner,
-                &plan,
-                placement,
-                &graph,
-                &input.path(),
-            )
-        })();
-        release(&cas, &mut store, &lease, outcome)?.present(json);
+        cluster_execution::confirm_plan(&cas, &mut store, &state, id, expected, placement, None)?
+            .present(json);
         return Ok(0);
     }
     if let Some(context) = cluster_context {
