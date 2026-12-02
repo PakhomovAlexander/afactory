@@ -287,6 +287,10 @@ present once the Task ended and `cause` once that outcome is not `verified`. Und
 the `state` object: `phase`, `outcome`, `cause` and `next_action`, `null` where absent
 (`af help task-states` prints the same tables).
 
+A completed Task with inconclusive goal evidence ends `changes_requested/evaluator_rejected`;
+`af task show ID` lets the operator inspect its result and missing obligations. This is not budget
+exhaustion, and its next action does not recommend `--fit`.
+
 A native operation that fails before review completes, such as binding a candidate identical to
 its Diff Base, ends `execution_failed/kernel_execution`, with exit 8. `af task show ID` names
 the failed node and its diagnostic; inspect and correct the Task inputs or pipeline before
@@ -313,7 +317,7 @@ diagnostic does not establish budget exhaustion.
 | Outcome | Exit code of `af task run` | Meaning |
 | --- | ---: | --- |
 | `verified` | 0 | all declared acceptance obligations met; inspect the domain conclusion |
-| `changes_requested` | 3 | the review or the evaluator ran to completion and asked for changes |
+| `changes_requested` | 3 | the review or evaluator did not accept the result |
 | `gate_failed` | 5 | a required check of the gate failed or could not run |
 | `execution_failed` | 8 | a kernel operation failed before execution could complete |
 | `provider_failed` | 6 | a Worker's Provider or process failed, or its reply was not admissible |

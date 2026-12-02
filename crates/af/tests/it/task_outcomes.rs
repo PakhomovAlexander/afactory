@@ -8,7 +8,7 @@
 
 use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
 use af_contracts::schema_versions::TASK_INSPECTION_FILE;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Output;
 
@@ -128,6 +128,15 @@ fn rejecting_evaluator(fixture: &Fixture) {
     fixture.write(
         ".af/task-packages/fixture/evaluator/worker.py",
         "import json,sys\nrequest=json.load(sys.stdin)\nprint(json.dumps({'schema':'af.worker-reply/1','outputs':{'result':[{'outcome':'failed','reason':'Offsets are off by one'}]}}))\n",
+    );
+    fixture.commit();
+}
+
+/// The evaluator cannot accept the result without further goal evidence.
+fn inconclusive_evaluator(fixture: &Fixture) {
+    fixture.write(
+        ".af/task-packages/fixture/evaluator/worker.py",
+        "import json,sys\nrequest=json.load(sys.stdin)\nprint(json.dumps({'schema':'af.worker-reply/1','outputs':{'result':[{'outcome':'inconclusive','reason':'Missing goal evidence'}]}}))\n",
     );
     fixture.commit();
 }
@@ -446,6 +455,14 @@ fn every_rendering_prints_the_same_state_for_each_outcome() {
             code: 3,
         },
         Case {
+            name: "inconclusive_goal",
+            setup: inconclusive_evaluator,
+            label: "finished/changes_requested/evaluator_rejected",
+            next: "af task show pagination-cli",
+            group: "findings",
+            code: 3,
+        },
+        Case {
             name: "provider_failed",
             setup: malformed_implementer,
             label: "finished/provider_failed/malformed_reply",
@@ -455,7 +472,11 @@ fn every_rendering_prints_the_same_state_for_each_outcome() {
         },
     ];
     for case in cases {
-        let fixture = fixture("pagination");
+        let fixture = fixture(if case.name == "inconclusive_goal" {
+            "embedded-review"
+        } else {
+            "pagination"
+        });
         (case.setup)(&fixture);
         let file = fixture.task_file("ticket.json", |_| {});
         let file = file.to_str().unwrap();
@@ -494,6 +515,13 @@ fn every_rendering_prints_the_same_state_for_each_outcome() {
         let again = fixture.af(&["task", "run", TASK, "--json"]);
         assert_eq!(again.status.code(), Some(case.code), "{}", case.name);
         let document: Value = serde_json::from_slice(&again.stdout).unwrap();
+        if case.name == "inconclusive_goal" {
+            assert_eq!(document["result"]["execution"], "completed");
+            assert_eq!(document["result"]["acceptance"], "inconclusive");
+            assert_eq!(document["result"]["domain_conclusion"], "incomplete");
+            assert_eq!(document["result"]["missing_obligations"], json!(["goal"]));
+            assert_eq!(document["review_rounds"][0]["outcome"], "passed");
+        }
         assert_eq!(
             document["state"]["next_action"].as_str(),
             Some(expected.as_str()),
@@ -1870,6 +1898,12 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':tokens,'cached
     assert_eq!(done["state"]["phase"], "finished");
     assert_eq!(done["state"]["outcome"], "exhausted");
     assert_eq!(done["state"]["cause"], "budget");
+    assert!(
+        done["state"]["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("--fit")
+    );
     assert_eq!(done["result"]["execution"], "exhausted");
     assert_eq!(done["result"]["acceptance"], "inconclusive");
     assert_eq!(done["result"]["domain_conclusion"], "incomplete");
