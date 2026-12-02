@@ -789,19 +789,31 @@ fn check_runtime(
     (elapsed, cache)
 }
 
-/// The one-line detail `af task show` prints after a failed Task's state: `check kernel, 2
-/// tests: a::b, c::d`, or a failed node and its first error line.
-pub(crate) fn summary(view: &TaskView) -> Option<String> {
-    summary_with(view, true)
+/// The explanation unique to a `verify` Task that completed and verified its subject.
+pub(crate) fn completed_verification(kind: &str, state: &TaskStateV1) -> Option<&'static str> {
+    (kind == "verify"
+        && state.phase == TaskStatePhaseV1::Finished
+        && state.outcome == Some(TaskOutcomeV1::Verified))
+    .then_some("verification Task completed and verified its subject")
+}
+
+/// The one-line detail `af task show` prints after a Task's state: a verified verification
+/// Task's completed verification, `check kernel, 2 tests: a::b, c::d`, or a failed node and its
+/// first error line.
+pub(crate) fn summary(view: &TaskView, kind: &str) -> Option<String> {
+    summary_with(view, true, kind)
 }
 
 /// The same line as `af task report` prints it in a pull request: a failed node is named with
 /// its cause, never with its diagnostic, which may quote a Provider or a Worker.
-pub(crate) fn report_summary(view: &TaskView) -> Option<String> {
-    summary_with(view, false)
+pub(crate) fn report_summary(view: &TaskView, kind: &str) -> Option<String> {
+    summary_with(view, false, kind)
 }
 
-fn summary_with(view: &TaskView, diagnostics: bool) -> Option<String> {
+fn summary_with(view: &TaskView, diagnostics: bool, kind: &str) -> Option<String> {
+    if let Some(completed) = completed_verification(kind, &view.state) {
+        return Some(completed.into());
+    }
     match view.state.outcome {
         None | Some(TaskOutcomeV1::Verified) => None,
         Some(TaskOutcomeV1::GateFailed) => {
@@ -1631,8 +1643,8 @@ mod tests {
             "check markdownlint: not_run: Task check deadline expired"
         );
         let summary = format!("{wall}; also not passed: markdownlint; {WALL_NEXT}");
-        assert_eq!(summary_with(&task, true).unwrap(), summary);
-        assert_eq!(report_summary(&task).unwrap(), summary);
+        assert_eq!(summary_with(&task, true, "implement").unwrap(), summary);
+        assert_eq!(report_summary(&task, "implement").unwrap(), summary);
         let document = checks_document("t", &task);
         assert_eq!(
             document["receipt"]["checks"][0]["stop"],
@@ -2011,6 +2023,45 @@ mod tests {
             native_failure_cause(&cas, &quota).is_none(),
             "an earlier call's evidence cannot replace the final call"
         );
+    }
+
+    #[test]
+    fn only_a_verified_verification_task_states_that_verification_completed() {
+        let view = |state| TaskView {
+            state,
+            gate: None,
+            checks: None,
+            failures: vec![],
+        };
+        let verified =
+            TaskStateV1::ended(TaskStatePhaseV1::Finished, TaskOutcomeV1::Verified, None);
+        let completed = "verification Task completed and verified its subject";
+        assert_eq!(completed_verification("verify", &verified), Some(completed));
+        let verified_view = view(verified.clone());
+        assert_eq!(
+            summary(&verified_view, "verify").as_deref(),
+            Some(completed)
+        );
+        assert_eq!(
+            report_summary(&verified_view, "verify").as_deref(),
+            Some(completed)
+        );
+        for kind in ["implement", "design", "research", "verification"] {
+            assert_eq!(completed_verification(kind, &verified), None, "{kind}");
+            assert_eq!(summary(&verified_view, kind), None, "{kind}");
+        }
+
+        let unverified = TaskStateV1::ended(
+            TaskStatePhaseV1::Finished,
+            TaskOutcomeV1::ChangesRequested,
+            Some(TaskCauseV1::EvaluatorRejected),
+        )
+        .with_next("af task show t");
+        assert_eq!(completed_verification("verify", &unverified), None);
+        assert_eq!(summary(&view(unverified), "verify"), None);
+        let running = TaskStateV1::new(TaskStatePhaseV1::Running);
+        assert_eq!(completed_verification("verify", &running), None);
+        assert_eq!(summary(&view(running), "verify"), None);
     }
 
     #[test]

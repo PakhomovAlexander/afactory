@@ -325,7 +325,8 @@ fn report_detail(
     state: &TaskProjection,
     view: &state::TaskView,
 ) -> Result<Option<String>, String> {
-    let summary = state::report_summary(view).map(|detail| preview::text(&detail));
+    let summary =
+        state::report_summary(view, &state.revision.kind).map(|detail| preview::text(&detail));
     let reviewed = super::continuation::recorded(cas, &state.revision)?.map(|(_, record)| {
         format!(
             "continues {} round {}",
