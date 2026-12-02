@@ -40,6 +40,8 @@ impl TaskOutcome {
             && !self.unknown_usage
             && self.receipt.result.execution != TaskExecutionV1::Exhausted
             && self.repair.is_some()
+            && (self.cause != Some(TaskCauseV1::EvaluatorRejected)
+                || self.receipt.result.acceptance == TaskAcceptanceV1::Unsatisfied)
             && matches!(
                 (self.outcome, self.cause),
                 (
@@ -202,6 +204,33 @@ mod tests {
             Projection::AcceptedTask
                 .apply(Datum::TaskOutcome(value))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn evaluator_repair_requires_explicit_rejection_even_with_continuation() {
+        let mut value = terminal();
+        value.outcome = Outcome::ChangesRequested;
+        value.cause = Some(Cause::EvaluatorRejected);
+        value.receipt.result.execution = TaskExecutionV1::Completed;
+        value.receipt.result.acceptance = TaskAcceptanceV1::Inconclusive;
+        value.receipt.result.domain_conclusion = "incomplete".into();
+        value.validate().unwrap();
+        assert!(!value.repairable());
+        assert_eq!(
+            Projection::TaskRepairable
+                .apply(Datum::TaskOutcome(value.clone()))
+                .unwrap(),
+            Datum::Boolean(false)
+        );
+        value.receipt.result.acceptance = TaskAcceptanceV1::Unsatisfied;
+        value.validate().unwrap();
+        assert!(value.repairable());
+        assert_eq!(
+            Projection::TaskRepairable
+                .apply(Datum::TaskOutcome(value))
+                .unwrap(),
+            Datum::Boolean(true)
         );
     }
 

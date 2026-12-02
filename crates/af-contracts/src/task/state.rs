@@ -124,9 +124,7 @@ impl TaskOutcomeV1 {
             Self::Verified => {
                 "all declared acceptance obligations met; inspect the domain conclusion"
             }
-            Self::ChangesRequested => {
-                "the review or the evaluator ran to completion and asked for changes"
-            }
+            Self::ChangesRequested => "the review or evaluator did not accept the result",
             Self::GateFailed => "a required check of the gate failed or could not run",
             Self::ProviderFailed => {
                 "a Worker's Provider or process failed, or its reply was not admissible"
