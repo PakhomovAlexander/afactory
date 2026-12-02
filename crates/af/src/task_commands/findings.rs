@@ -508,8 +508,9 @@ fn coverage_line(coverage: &handoff::CoverageV1) -> String {
 }
 
 /// The text: the round and its reviewers, the findings grouped by severity (blocker first),
-/// the evaluator's verdict, and the next command last.
-pub(super) fn lines(document: &TaskFindingsV2) -> Vec<String> {
+/// the evaluator's verdict, and the next command last. A verified verification Task also states
+/// that its verification already completed.
+pub(super) fn lines(document: &TaskFindingsV2, kind: &str) -> Vec<String> {
     let id = &document.task_id;
     let mut lines = Vec::new();
     let conclusion = |conclusion| {
@@ -610,6 +611,9 @@ pub(super) fn lines(document: &TaskFindingsV2) -> Vec<String> {
             }
         }
     }
+    if let Some(completed) = state::completed_verification(kind, &document.state) {
+        lines.push(format!("why: {completed}"));
+    }
     lines.push(String::new());
     match &document.evaluation {
         Some(evaluation) => {
@@ -682,7 +686,7 @@ pub(crate) fn print(
         ),
         (_, Some(Format::Sarif)) => crate::sarif::print(&sarif(&document))?,
         (_, Some(Format::Text) | None) => {
-            for line in lines(&document) {
+            for line in lines(&document, &opened.task.revision.kind) {
                 println!("{line}");
             }
         }
@@ -788,7 +792,7 @@ mod tests {
     fn findings_are_grouped_by_severity_with_their_evidence_and_fix() {
         let document = document(false);
         document.validate().unwrap();
-        let text = lines(&document).join("\n");
+        let text = lines(&document, "implement").join("\n");
         let major = text.find("\nmajor\n").expect(&text);
         let minor = text.find("\nminor\n").expect(&text);
         assert!(major < minor, "{text}");
@@ -809,6 +813,31 @@ mod tests {
         let prompt = &document.round.as_ref().unwrap().reviewers[0].findings[1].agent_prompt;
         assert_eq!(prompt.requested_change, "Raise ValueError.");
         assert_eq!(prompt.verification, handoff::TASK_VERIFICATION);
+    }
+
+    #[test]
+    fn findings_explain_completed_verification_only_for_a_verified_verification_task() {
+        let document = document(false);
+        let completed = "verification Task completed and verified its subject";
+        let text = lines(&document, "verify").join("\n");
+        assert!(text.contains(&format!("why: {completed}")), "{text}");
+        assert!(!text.contains("ready for review"), "{text}");
+        assert!(!text.contains("ready for verification"), "{text}");
+
+        let implementation = lines(&document, "implement");
+        assert!(!implementation.iter().any(|line| line.contains(completed)));
+        assert_eq!(implementation, lines(&document, "design"));
+        assert_eq!(implementation, lines(&document, "research"));
+
+        let mut unverified = document;
+        unverified.state = TaskStateV1::ended(
+            TaskStatePhaseV1::Finished,
+            TaskOutcomeV1::ChangesRequested,
+            Some(TaskCauseV1::EvaluatorRejected),
+        )
+        .with_next("af task show t");
+        let text = lines(&unverified, "verify").join("\n");
+        assert!(!text.contains(completed), "{text}");
     }
 
     /// Acceptance: a reviewer that never ran is reported as not reviewed, not as no findings —
@@ -832,7 +861,7 @@ mod tests {
             round.coverage.paths[0].state,
             handoff::PathCoverageStateV1::PartiallyReviewed
         );
-        let text = lines(&document).join("\n");
+        let text = lines(&document, "implement").join("\n");
         assert!(
             text.contains("  correctness: not reviewed: it did not run"),
             "{text}"

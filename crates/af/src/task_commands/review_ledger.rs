@@ -45,7 +45,7 @@ pub(crate) fn print(
             serde_json::to_string(&ledger).map_err(|e| e.to_string())?
         ),
         (_, Format::Text) => {
-            for line in findings::lines(&ledger.inspection) {
+            for line in findings::lines(&ledger.inspection, &opened.task.revision.kind) {
                 println!("{line}");
             }
             if let Some(set) = &ledger.finding_set {

@@ -5322,8 +5322,8 @@ fn exit_code(state: &TaskProjection, view: &state::TaskView) -> i32 {
     }
 }
 
-/// `af task show ID` as text: the state, then what the Store recorded about it, then each
-/// failed node and the failing tests of a failed gate, and as the last line the next command.
+/// `af task show ID` as text: the state and its explanation, then what the Store recorded about
+/// it, each failed node and the failing tests of a failed gate, and the next command last.
 fn show_lines(
     cas: &Cas,
     value: &serde_json::Value,
@@ -5337,7 +5337,7 @@ fn show_lines(
         preview::text(&state.task_id),
         view.state.label()
     )];
-    if let Some(summary) = state::summary(view) {
+    if let Some(summary) = state::summary(view, &state.revision.kind) {
         lines.push(format!("why: {}", preview::text(&summary)));
     } else if view.state.phase == af_contracts::task::state::TaskStatePhaseV1::Abandoned
         && let Some(abandoned) = recovery::abandoned(state, clock()?)
@@ -7132,6 +7132,6 @@ pub(crate) fn recorded_findings_lines(state: &Path, id: &str) -> Result<Vec<Stri
     Ok(if document.rounds == 0 {
         vec![]
     } else {
-        findings::lines(&document)
+        findings::lines(&document, &opened.task.revision.kind)
     })
 }

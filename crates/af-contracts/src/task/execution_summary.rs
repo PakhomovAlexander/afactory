@@ -235,9 +235,10 @@ pub struct TaskReportEntryV3 {
     /// The state `af task show`, `af task list` and `af task run` print for the Task: its phase,
     /// outcome, cause and next command ([`super::state`]).
     pub state: super::state::TaskStateV1,
-    /// Why a Task that did not verify ended as it did, in one line: the failed check and its
-    /// failing tests (`check kernel, 2 tests: a::b, c::d`), or the failed node and its first
-    /// error line. Absent for a verified, unfinished or collected Task.
+    /// A verified `verify` Task's completed verification, or why a Task that did not verify ended
+    /// as it did, in one line: the failed check and its failing tests (`check kernel, 2 tests:
+    /// a::b, c::d`), or the failed node and its first error line. Absent for an unfinished or
+    /// collected Task, and for other verified Tasks.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

@@ -104,6 +104,32 @@ fn verified() -> af_contracts::task::state::TaskStateV1 {
 }
 
 #[test]
+fn a_report_states_completed_verification_only_for_a_verified_verification_task() {
+    let completed = "verification Task completed and verified its subject";
+    let mut verification = entry("verified", "gpt-6-sol");
+    verification.kind = "verify".into();
+    verification.detail =
+        super::state::completed_verification(&verification.kind, &verification.state)
+            .map(str::to_owned);
+    let text = markdown(&report(vec![verification.clone()]));
+    assert!(
+        text.contains(&format!(
+            "| 1 | verified | finished/verified: {completed} |"
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("ready for review"), "{text}");
+    assert!(!text.contains("ready for verification"), "{text}");
+
+    let text = markdown(&report(vec![entry("implementation", "gpt-6-sol")]));
+    assert!(!text.contains(completed), "{text}");
+    verification.state = state_of("verified", "changes_requested");
+    verification.detail = None;
+    let text = markdown(&report(vec![verification]));
+    assert!(!text.contains(completed), "{text}");
+}
+
+#[test]
 fn pr_body_receipt_precedes_pipeline_and_rounds_with_recorded_values() {
     let mut task = entry("a", "gpt-6-sol");
     task.attempts.as_mut().unwrap().unknown_usage = 1;
