@@ -3,6 +3,6 @@
   "contract": "native-task-review@1",
   "receipt": "af/TaskCheckReceipt@2",
   "schema": "af.dev-release-contract/1",
-  "source": "e8fb187d5a4bbf30047e2f1b6b79aafebbfd7105",
-  "version": "0.15.3-rc.7"
+  "source": "4c66a994d5624219d5922102cc0258dc8807bbcf",
+  "version": "0.15.3-rc.8"
 }
