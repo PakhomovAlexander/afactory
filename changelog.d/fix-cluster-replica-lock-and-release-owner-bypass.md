@@ -1,0 +1,2 @@
+- Fix cluster artifact replica lock contention under parallel Tasks by using shared read locks for `Fetch` and bounded waits for exclusive `Store`/`Delete` locks instead of immediate non-blocking failures.
+- Allow the repository owner `User` as the sole `pull_request` bypass actor on `main` ruleset checks in `scripts/dev-release.py`.

@@ -260,7 +260,7 @@ if a[0]=='api':
  d.setdefault('api_requests',[]).append(request);save()
  if request=='repos/o/r/':
   print('HTTP 404: malformed repository endpoint',file=sys.stderr);sys.exit(1)
- if request=='repos/o/r': out({'full_name':'o/r','permissions':{'push':not d.get('deny')}})
+ if request=='repos/o/r': out({'full_name':'o/r','owner':d.get('repo_owner',{'id':42,'type':'User','login':'o'}),'permissions':{'push':not d.get('deny')}})
  endpoint=request.split('repos/o/r/',1)[1]
  if endpoint.startswith('actions/secrets'):
   rows=d.get('secret_rows',[{'name':n} for n in ([] if d.get('no_secrets') else (['MINISIGN_SECRET_KEY'] if d.get('no_pin') else ['MINISIGN_SECRET_KEY','RELEASE_PIN_TOKEN']))])
@@ -300,7 +300,7 @@ if a[0]=='api':
    batch=[];d['release_stale_after_create']=False;save()
   out(batch)
  if endpoint.startswith('rules/branches/main'): out([] if d.get('no_strict') else [{'type':'required_status_checks','ruleset_id':1,'ruleset_source_type':'Repository','parameters':{'strict_required_status_checks_policy':bool(d.get('strict_policy',False)),'required_status_checks':[{'context':'validation / lint'}]}}])
- if endpoint=='rulesets/1': out({'enforcement':'active','bypass_actors':[{}] if d.get('bypass') else []})
+ if endpoint=='rulesets/1': out({'enforcement':'active','bypass_actors':d['bypass_actors'] if 'bypass_actors' in d else ([{}] if d.get('bypass') else [])})
  if endpoint=='actions/workflows/release.yml': out({'id':339974639,'path':'.github/workflows/release.yml'})
  if endpoint=='actions/workflows/ci.yml': out({'id':339965080,'state':'disabled_manually' if d.get('ci_disabled') else 'active','path':'.github/workflows/ci.yml'})
  if endpoint.startswith('actions/artifacts?'):
@@ -2870,9 +2870,43 @@ class ReleaseCLI(unittest.TestCase):
             self.assertIn('expected_base_prerequisite', self.cli('plan', ok=False).stderr)
             self.assertEqual(self.data().get('effects', []), [])
             self.data(**{flag: False})
-        # Active required_status_checks with strict_required_status_checks_policy=False is accepted.
+        # Only the repository owner User with pull_request bypass mode is permitted.
+        for bad_actors in (
+            [{'actor_id': 42, 'actor_type': 'User', 'bypass_mode': 'always'}],
+            [{'actor_id': 99, 'actor_type': 'User', 'bypass_mode': 'pull_request'}],
+            [{'actor_id': 42, 'actor_type': 'RepositoryRole', 'bypass_mode': 'pull_request'}],
+            [
+                {'actor_id': 42, 'actor_type': 'User', 'bypass_mode': 'pull_request'},
+                {'actor_id': 99, 'actor_type': 'User', 'bypass_mode': 'pull_request'},
+            ],
+        ):
+            self.data(bypass_actors=bad_actors)
+            self.assertIn('expected_base_prerequisite', self.cli('plan', ok=False).stderr)
+            self.assertEqual(self.data().get('effects', []), [])
+        self.data(
+            repo_owner={'id': 42, 'type': 'Organization', 'login': 'o'},
+            bypass_actors=[{'actor_id': 42, 'actor_type': 'User', 'bypass_mode': 'pull_request'}],
+        )
+        self.assertIn('expected_base_prerequisite', self.cli('plan', ok=False).stderr)
+        self.data(
+            repo_owner={'id': 42, 'type': 'User', 'login': 'o'},
+            bypass_actors=[],
+        )
+        # Active required_status_checks with empty bypass and strict_required_status_checks_policy=False is accepted.
         plan = json.loads(self.cli('plan', '--format', 'json').stdout)
         self.assertEqual(plan['status'], 'planned')
+
+    def test_server_owner_pull_request_bypass_is_accepted_on_plan_and_merge(self):
+        self.data(
+            repo_owner={'id': 42, 'type': 'User', 'login': 'o'},
+            bypass_actors=[{'actor_id': 42, 'actor_type': 'User', 'bypass_mode': 'pull_request'}],
+        )
+        plan = json.loads(self.cli('plan', '--format', 'json').stdout)
+        self.assertEqual(plan['status'], 'planned')
+        self.assertEqual(self.data()['api_requests'].count('repos/o/r'), 1)
+        # Drive an RC through merge (which rechecks merge_prerequisite without preflight).
+        self.cli('rc')
+        self.assertEqual(self.state_value()['receipts']['merge']['status'], 'complete')
 
     def assert_cheap_local_commands_reach_ci_wait(self, profile):
         self.data(checks='pending')
