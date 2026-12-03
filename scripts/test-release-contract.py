@@ -1292,6 +1292,95 @@ class HarnessRecords(unittest.TestCase):
     def after_merge(self, checkout, run, harness):
         pass
 
+    def check_shallow_perf_preflight(self, checkout, run, git, source, prepared, version, digest):
+        workflow = (checkout / '.github/workflows/validate.yml').read_text()
+        checkout_step = workflow_text.steps(workflow_text.jobs(workflow)['classes'])[0]
+        self.assertIn('actions/checkout@', checkout_step[0])
+        self.assertIn('          persist-credentials: false', checkout_step)
+        depth = next((line.split()[1] for line in checkout_step
+                      if line.strip().startswith('fetch-depth:')), '1')
+        # Use the real class CLI, catalog, and harness subprocess. Supply a small inventory
+        # and end at the preflight so the fixture needs neither a second AF build nor benchmarks.
+        driver = checkout.parent / 'class-preflight.py'
+        driver.write_text('''
+import os
+import runpy
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+for destination in ('AF_CHECK_REPORT', 'AF_CI_METRICS', 'GITHUB_STEP_SUMMARY'):
+    os.environ.pop(destination, None)
+
+runner = runpy.run_path('scripts/test-classes.py')
+main = runner['main']
+call = runner['call']
+
+def preflight(command, label, stage='tests'):
+    if label == 'class-build':
+        output = Path(command[command.index('--output') + 1])
+        runner['write'](output / 'nextest-list.json', {'rust-suites': {
+            'af-runtime::perf_probe': {'testcases': {'calibration_build_case': {'ignored': False}}},
+        }})
+    elif label == 'performance-kernel-harness':
+        try:
+            call(command, label, stage)
+        except subprocess.CalledProcessError as error:
+            sys.exit(error.returncode)
+        sys.exit(0)
+    elif command[1] != 'scripts/test-class-python.py' and label != 'performance-schemas':
+        raise AssertionError(f'Missing class harness preflight before {label}')
+
+sys.argv[0] = 'scripts/test-classes.py'
+with patch.dict(main.__globals__, call=preflight, quarantine=lambda *args: {}):
+    main()
+raise AssertionError('Class completed without its harness preflight')
+''')
+        annotation = checkout.parent / 'tag-annotation.txt'
+        annotation.write_text('prepared release fixture\n')
+        git('tag', '-a', f'v{version}', '-F', str(annotation), prepared)
+        git('branch', 'fixture-prepared', prepared)
+        git('switch', '-qc', 'fixture-integrated', source)
+        git('merge', '-q', '--no-ff', '--no-edit', prepared)
+        integrated = git('rev-parse', 'HEAD')
+        git('switch', '--detach', '-q', prepared)
+
+        def check(ref, expected_head, *, depth, context, status=0, pr_base='', exact=False):
+            with self.subTest(ref=ref, depth=depth, context=context):
+                with tempfile.TemporaryDirectory(dir=checkout.parent) as temporary:
+                    shallow = Path(temporary) / 'shallow'
+                    run(['git', 'clone', '--quiet', '--depth', depth, '--branch', ref,
+                         checkout.as_uri(), str(shallow)], cwd=checkout)
+                    self.assertEqual(run(['git', 'rev-parse', 'HEAD'], cwd=shallow).stdout.strip(),
+                                     expected_head)
+                    self.assertEqual(run(['git', 'rev-parse', '--is-shallow-repository'],
+                                         cwd=shallow).stdout.strip(), 'true')
+                    plan = shallow / 'target/plan.json'
+                    selection = (['plan', '--context', 'release_pr', '--label', 'release:full']
+                                 if pr_base else ['release-plan', '--annotation', str(annotation)])
+                    run(['python3', '-I', 'scripts/test-classes.py', *selection, '--sha', expected_head,
+                         '--version', version, '--output', str(plan)], cwd=shallow)
+                    self.assertIn('perf', json.loads(plan.read_text())['selected'])
+                    result = run([sys.executable, '-I', str(driver), 'run', '--plan', str(plan),
+                                  '--class', 'perf', '--output', 'target/class-evidence'],
+                                 cwd=shallow, status=status)
+                    if status:
+                        self.assertIn('release harness Git check failed', result.stderr)
+                        self.assertIn(source, result.stderr)
+                    else:
+                        self.assertIn(digest, result.stdout.splitlines())
+                        # The analogous base job adds a trusted PR base or exact release mode.
+                        base_preflight = self.gate_harnesses(shallow, 'base-check')['release-harness']
+                        self.assertEqual(run(base_preflight, cwd=shallow, pr_base=pr_base,
+                                             exact=exact).stdout.strip(), digest)
+
+        check(f'v{version}', prepared, depth='1', context='release', status=2)
+        check(f'v{version}', prepared, depth=depth, context='release', exact=True)
+        check('fixture-prepared', prepared, depth=depth, context='release', exact=True)
+        check('fixture-integrated', integrated, depth=depth, context='release_pr', pr_base=source)
+        check('fixture-integrated', integrated, depth=depth, context='release', exact=True)
+
     def gate_harnesses(self, cwd, goal):
         # Exercise the harness invocations selected by Make without running the whole gate.
         dry_run = subprocess.check_output(['make', '-n', goal], cwd=cwd, text=True)
@@ -1571,10 +1660,11 @@ class HarnessRecords(unittest.TestCase):
             manifest.write_text(re.sub(r'^version = "[^"]+"', f'version = "{version}"',
                                        manifest.read_text(), count=1, flags=re.M))
             run(['python3', '-I', 'scripts/release-contract.py', '--prepare', source])
-            run([*harness, '--prepare-release', source])
+            digest = run([*harness, '--prepare-release', source]).stdout.strip()
             git('add', '--', 'Cargo.toml', guard.RELEASE_CONTRACT, *guard.RELEASE_FILES)
             git('commit', '-qm', 'prepare a successor release for sealed verification')
             prepared = git('rev-parse', 'HEAD')
+            self.check_shallow_perf_preflight(checkout, run, git, source, prepared, version, digest)
             for command in self.gate_harnesses(checkout, 'check').values():
                 run(command, exact=True)
             authority = {'git_dir': str(checkout / '.git'), 'release_commit': prepared}
