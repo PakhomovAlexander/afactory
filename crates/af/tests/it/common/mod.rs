@@ -1103,6 +1103,7 @@ mod tests {
         let report = af_sandbox::sweep_stale_sandboxes_in(scratch);
         assert_eq!((report.live, report.removed, report.failed), (1, 0, 0));
         assert!(home.is_dir());
+        let canonical_home = std::fs::canonicalize(&home).unwrap();
         drop(producer);
         let deadline = Instant::now() + Duration::from_secs(60);
         while home.exists() {
@@ -1125,7 +1126,7 @@ mod tests {
             .unwrap()
             .map(|entry| std::fs::read_link(entry.unwrap().path()).unwrap())
             .collect();
-        assert_eq!(state_homes, [home.join(".local/state")]);
+        assert_eq!(state_homes, [canonical_home.join(".local/state")]);
     }
 
     #[test]
