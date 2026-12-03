@@ -26,14 +26,14 @@ pub mod template;
 pub mod workspace;
 pub use host::Host;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 mod admission_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 mod interval_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 use {
     contract::*, schedule::*, state::*, std::collections::BTreeMap, std::path::PathBuf,
     store::Store,

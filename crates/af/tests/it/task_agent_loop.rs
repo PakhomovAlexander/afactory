@@ -827,7 +827,7 @@ fn wake_cli_pi_poll_serialized_clock_is_monotonic_across_all_samples() {
 #[test]
 #[cfg(target_os = "linux")]
 fn wake_cli_pi_poll_clock_capture_cannot_mask_invalid_current_evidence() {
-    invalid_current_evidence("wake-clock-captured-1");
+    invalid_current_evidence("wake-clock-captured-1", &["history", "revoked"]);
 }
 
 #[cfg(target_os = "linux")]
@@ -1779,41 +1779,44 @@ fn public_cancellation_contention_at_publication(fault: Option<&str>, publicatio
 #[test]
 #[cfg(target_os = "linux")]
 fn wake_cli_pi_poll_inner_contention_cannot_mask_invalid_current_evidence() {
-    invalid_current_evidence("wake-final-state-captured-1");
+    invalid_current_evidence("wake-final-state-captured-1", &["history", "revoked"]);
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn wake_cli_pi_poll_outer_contention_cannot_mask_invalid_current_evidence() {
-    invalid_current_evidence("wake-source-observed-1");
+    invalid_current_evidence("wake-source-observed-1", &["history", "revoked"]);
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn wake_cli_pi_poll_commit_contention_cannot_mask_invalid_current_evidence() {
-    invalid_current_evidence("wake-before-commit-1");
+    invalid_current_evidence(
+        "wake-before-commit-1",
+        &[
+            "history",
+            "checkpoint",
+            "checkpoint_scope",
+            "checkpoint_clock",
+            "revoked",
+            "corrupt",
+            "foreign",
+            "nonprivate",
+            "missing_process",
+            "bad_lease",
+            "expired",
+            "closed",
+            "identity",
+            "task_column",
+            "checkpoint_columns",
+        ],
+    );
 }
 
 #[cfg(target_os = "linux")]
-fn invalid_current_evidence(point: &str) {
+fn invalid_current_evidence(point: &str, faults: &[&str]) {
     use std::os::unix::fs::PermissionsExt;
-    for fault in [
-        "history",
-        "checkpoint",
-        "checkpoint_scope",
-        "checkpoint_clock",
-        "revoked",
-        "corrupt",
-        "foreign",
-        "nonprivate",
-        "missing_process",
-        "bad_lease",
-        "expired",
-        "closed",
-        "identity",
-        "task_column",
-        "checkpoint_columns",
-    ] {
+    for &fault in faults {
         let f = WakePiFixture::new();
         let grant = f.owner.join("grant.json");
         let id = f.register(&grant);

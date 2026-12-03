@@ -69,6 +69,8 @@ perf-control = ["af-runtime/perf-control"]
 # The calibration loop inside the `af` process of slowdown trials only (ADR-0181); off in every
 # shipped binary, which refuses the loop's control.
 perf-calibration = ["af-contracts/perf-calibration", "af-runtime/perf-calibration"]
+# Scenario tests are opt-in while the Scenario subsystem is being rewritten.
+scenario-tests = ["af-scenario/scenario-tests"]
 
 [dev-dependencies]
 jsonschema = { version = "0.58.4", default-features = false }

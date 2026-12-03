@@ -162,8 +162,8 @@
   },
   {
    "path": "crates/af-scenario/Cargo.toml",
-   "sha256": "sha256:6dc8e604698572517e475b82594ebcc32b6804300e327d50b00bffbcf2bf9553",
-   "size": 934
+   "sha256": "sha256:752aa0d52f5012207f4f663ee630df0a342b3598b57b0e3ff1ab11b41f020e24",
+   "size": 966
   },
   {
    "path": "crates/af-source-git/Cargo.toml",
@@ -187,8 +187,8 @@
   },
   {
    "path": "crates/af/Cargo.toml",
-   "sha256": "sha256:edf2f2eb0ed1b4c97c429b1d6ddec1329c28d7b2abed14a39eb2f1d5f38f5e52",
-   "size": 3700
+   "sha256": "sha256:95a8ef7c36e7bc22e79a9f55a558bfa32837448030941f250cec6d8b059c9707",
+   "size": 3825
   },
   {
    "path": "crates/af/build.rs",
@@ -4336,7 +4336,7 @@
    "size": 6781
   }
  ],
- "harness_digest": "sha256:810ac9c1036af4777ceaccf2e7ac89b7e28839e834f03165d6d9e41c52aa2b3b",
+ "harness_digest": "sha256:a36457b1554e6354014d36bf0212377a8640ac833a78ae9d9291ffbcf63c4b07",
  "inner_metric": "pending",
  "inner_metric_reason": "the inner wall_ms metric is recorded in every Measurement but no staged objective selects it until the guard's real kernel integration and tampered-candidate tests are accepted on the sealed source and a reviewed human change installs and selects it",
  "objective_metric": "elapsed_ms",

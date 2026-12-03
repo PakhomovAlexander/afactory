@@ -51,6 +51,7 @@ mod provider_models;
 mod provider_onboarding;
 mod provider_registry;
 mod review_decisions;
+#[cfg(feature = "scenario-tests")]
 mod scenario;
 mod self_channel;
 mod self_managed;

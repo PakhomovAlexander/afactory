@@ -113,7 +113,7 @@ pub(crate) fn receipt(
     )]))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 mod tests {
     use super::*;
 

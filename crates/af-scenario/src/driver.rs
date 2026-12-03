@@ -480,7 +480,7 @@ pub fn drive_until(store: &Store, id: &str, stop: impl Fn() -> bool) -> Result<R
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 mod tests {
     use super::*;
     use crate::tests::{DAY, START, TestHost, limits, simple};

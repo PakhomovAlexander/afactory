@@ -29,3 +29,6 @@ minisign = "0.10.0"
 
 [lints]
 workspace = true
+
+[features]
+scenario-tests = []

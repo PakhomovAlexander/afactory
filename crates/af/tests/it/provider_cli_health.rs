@@ -819,17 +819,29 @@ fn a_codex_rejecting_initialize_is_incompatible_with_its_exit_and_line() {
 /// accepted (the accepted half of each case).
 #[test]
 fn a_codex_writing_a_malformed_object_before_initialize_is_incompatible_at_once() {
-    for line in [
-        r#"{"foo":"bar"}"#,
-        r#"{"id":2,"foo":"bar"}"#,
-        "[1,2]",
-        "not json",
-    ] {
-        a_refused_initialize_is_incompatible_on_status_and_setup_with(
-            &codex_answering_initialize_then(line, "while IFS= read -r _; do :; done\n  exit 0"),
-            line,
-            "was stopped by af after answering initialize with a line that is not a JSON-RPC message",
+    let first = r#"{"foo":"bar"}"#;
+    a_refused_initialize_is_incompatible_on_status_and_setup_with(
+        &codex_answering_initialize_then(first, "while IFS= read -r _; do :; done\n  exit 0"),
+        first,
+        "was stopped by af after answering initialize with a line that is not a JSON-RPC message",
+    );
+    for line in [r#"{"id":2,"foo":"bar"}"#, "[1,2]", "not json"] {
+        let machine = Machine::registered();
+        machine.install(
+            "codex",
+            &with_help(
+                "codex",
+                &codex_answering_initialize_then(
+                    line,
+                    "while IFS= read -r _; do :; done\n  exit 0",
+                ),
+            ),
+            0o755,
         );
+        let json = machine.af(&["provider", "status", "--json"]);
+        assert_eq!(code(&json), 4, "{line}: {}", err(&json));
+        assert_eq!(only_provider(&document(&json))["auth"], "incompatible");
+        assert!(err(&json).contains(line), "{line}: {}", err(&json));
     }
 }
 

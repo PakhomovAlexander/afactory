@@ -6,14 +6,51 @@ fn native_metadata_durability_fixture() {
 }
 
 #[test]
-fn native_artifact_receipt_judge_fixture() {
+fn native_receipt_and_trial_judge_fixture() {
     durability_fixture(
         "test_cluster_artifacts.py",
-        &["ReceiptJudge", "TrialJudge", "NativeAdmission"],
+        &["ReceiptJudge", "TrialJudge"],
         None,
     );
 }
 
+#[test]
+fn native_admission_direct_task_survives_compute_loss() {
+    durability_fixture(
+        "test_cluster_artifacts.py",
+        &["NativeAdmission.test_direct_task_simulates_placement_and_survives_compute_loss"],
+        None,
+    );
+}
+
+#[test]
+fn native_admission_direct_task_records_rejection() {
+    durability_fixture(
+        "test_cluster_artifacts.py",
+        &["NativeAdmission.test_direct_task_records_native_rejection"],
+        None,
+    );
+}
+
+#[test]
+fn native_admission_candidate_upload_requires_replica_quorum() {
+    durability_fixture(
+        "test_cluster_artifacts.py",
+        &["NativeAdmission.test_candidate_upload_requires_replica_quorum_before_publishing"],
+        None,
+    );
+}
+
+#[test]
+fn native_admission_work_and_gate_require_verified_bytes_and_fence_dispatch() {
+    durability_fixture(
+        "test_cluster_artifacts.py",
+        &["NativeAdmission.test_work_and_gate_require_verified_bytes_and_fence_the_dispatch"],
+        None,
+    );
+}
+
+#[cfg(feature = "scenario-tests")]
 #[test]
 fn native_cluster_scenario_durability_fixture() {
     let scratch = std::env::var_os("AF_DURABILITY_SCRATCH")

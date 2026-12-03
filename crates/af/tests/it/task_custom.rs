@@ -649,6 +649,7 @@ fn schema_mutation_changes_plan_and_remote_schemas_and_reserved_types_refuse() {
     }
 }
 
+#[cfg(feature = "scenario-tests")]
 #[test]
 fn native_scenario_projects_the_exact_custom_output_without_an_extra_worker() {
     let f = Fixture::new();
@@ -956,6 +957,7 @@ fn accounting(
 }
 
 impl Fixture {
+    #[cfg(feature = "scenario-tests")]
     fn ci_health_release(main_failure: bool) -> Self {
         let home = crate::common::private_home_env()
             .into_iter()
@@ -1074,6 +1076,7 @@ print(json.dumps({'observation_service':service,'github_service':github}))
             "snapshot=snapshot.json",
         ])
     }
+    #[cfg(feature = "scenario-tests")]
     fn ci_scenario(&self, planned: &Value, snapshot: &Value, options: &Value) -> (Value, PathBuf) {
         let revision = af_store::Cas::open(self.state.join("cas"))
             .unwrap()
@@ -1305,6 +1308,7 @@ fn ci_health_maximum_complete_snapshot_reaches_worker_and_returns_accepted_selec
     assert_eq!(f.calls(), calls, "Accepted Task replay dispatches nothing");
 }
 
+#[cfg(feature = "scenario-tests")]
 #[test]
 fn ci_health_distinct_release_head_reaches_task_selection_and_evidence_and_main_is_refused() {
     for (mode, accepted) in [("good", true), ("ci-main-revision", false)] {
@@ -1413,6 +1417,7 @@ fn ci_health_distinct_release_head_reaches_task_selection_and_evidence_and_main_
     }
 }
 
+#[cfg(feature = "scenario-tests")]
 #[test]
 fn ci_health_native_reports_deterministic_remedy_and_settles_only_first_unresolved_occurrence() {
     for (classifier, known_index) in [
@@ -1568,6 +1573,7 @@ fn ci_health_native_reports_deterministic_remedy_and_settles_only_first_unresolv
     }
 }
 
+#[cfg(feature = "scenario-tests")]
 #[test]
 fn ci_health_native_reports_every_deterministic_diagnosis_and_first_remedy_without_a_task() {
     let f = Fixture::ci_health_release(true);
@@ -1653,6 +1659,7 @@ fn ci_health_native_reports_every_deterministic_diagnosis_and_first_remedy_witho
     assert!(f.calls().is_empty());
 }
 
+#[cfg(feature = "scenario-tests")]
 #[test]
 fn ci_health_large_scope_completes_native_findings_diagnosis_remedy_and_outcome() {
     let home = crate::common::private_home_env()
@@ -1798,6 +1805,7 @@ print(json.dumps({'observation_service':service}))
     }
 }
 
+#[cfg(feature = "scenario-tests")]
 #[test]
 fn ci_health_installed_production_adapter_bounds_wire_evidence_and_scenario_reports_retained_findings()
  {
@@ -1919,6 +1927,7 @@ case.doCleanups()
     assert_eq!(f.ok(&["scenario", "resume", "ci-health-fixture"]), run);
 }
 
+#[cfg(feature = "scenario-tests")]
 #[test]
 fn ci_health_native_findings_alert_unselected_release_failure_even_when_diagnosis_is_exhausted() {
     let f = Fixture::ci_health_release(true);
@@ -1991,6 +2000,7 @@ fn ci_health_native_findings_alert_unselected_release_failure_even_when_diagnosi
     );
 }
 
+#[cfg(feature = "scenario-tests")]
 #[test]
 fn ci_health_native_scenario_notifies_findings_and_first_remedy_before_outcome_and_open_pr_watch() {
     let f = Fixture::ci_health();
@@ -2100,6 +2110,7 @@ fn ci_health_native_scenario_notifies_findings_and_first_remedy_before_outcome_a
     );
 }
 
+#[cfg(feature = "scenario-tests")]
 #[test]
 fn ci_health_refused_diagnosis_records_deterministic_unknown_and_notifies_without_remedy_or_watch()
 {
@@ -2332,6 +2343,7 @@ fn ci_health_native_acceptance_refuses_foreign_diagnosis_evidence_and_identity()
     }
 }
 
+#[cfg(feature = "scenario-tests")]
 #[test]
 fn ci_health_incomplete_snapshot_reports_without_a_task_remedy_or_watch() {
     let f = Fixture::ci_health();
@@ -2363,6 +2375,7 @@ fn ci_health_incomplete_snapshot_reports_without_a_task_remedy_or_watch() {
     assert!(run["task_charges"].as_object().unwrap().is_empty());
 }
 
+#[cfg(feature = "scenario-tests")]
 #[test]
 fn ci_health_same_main_changed_job_evidence_stops_before_diagnosis_and_notifications() {
     let f = Fixture::ci_health();

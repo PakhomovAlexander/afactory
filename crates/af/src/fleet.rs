@@ -25,6 +25,27 @@ use transport::{ALLOCATIONS, POOLS, ReadFailure, Target};
 const COMMAND_WALL: Duration = Duration::from_secs(20);
 const CONNECT_WALL: Duration = Duration::from_secs(30);
 
+fn deadline_override(default: Duration, env_name: &str) -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var(env_name)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|ms| (200..=120_000).contains(ms))
+    {
+        return Duration::from_millis(ms);
+    }
+    let _ = env_name;
+    default
+}
+
+pub(crate) fn command_wall() -> Duration {
+    deadline_override(COMMAND_WALL, "AF_TEST_FLEET_COMMAND_DEADLINE_MS")
+}
+
+pub(crate) fn connect_wall() -> Duration {
+    deadline_override(CONNECT_WALL, "AF_TEST_FLEET_CONNECT_DEADLINE_MS")
+}
+
 type PoolsRead = Result<Inventory, ReadFailure>;
 type AllocationsRead = Result<Vec<Allocation>, ReadFailure>;
 
@@ -371,7 +392,7 @@ fn connect(
     let (pools, allocations) = ManagementReader {
         target: &binding.descriptor.management,
         key: config.management_key(&binding.credential_ref),
-        deadline: Instant::now() + CONNECT_WALL,
+        deadline: Instant::now() + connect_wall(),
     }
     .both()?;
     let failures: Vec<_> = [("pools", pools.err()), ("allocations", allocations.err())]
@@ -467,7 +488,7 @@ fn brief(
     let descriptor = &binding.descriptor;
     briefing.scope = Some(descriptor.scope.clone());
     briefing.cluster = descriptor.cluster;
-    let deadline = Instant::now() + COMMAND_WALL;
+    let deadline = Instant::now() + command_wall();
     let mut readings = Vec::new();
     let mut journal = None;
     if matches!(view, View::Infra | View::Status | View::Allocations) {

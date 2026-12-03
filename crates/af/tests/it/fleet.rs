@@ -1200,6 +1200,7 @@ fn stalled_cache_persistence_releases_live_results_at_the_command_deadline() {
         .af(&["infra", "--json"])
         .env("AF_FIXTURE_SSH_TIMEOUT", "allocations")
         .env("AF_TEST_FLEET_CACHE_PAUSE_BEFORE_INVENTORY", &marker)
+        .env("AF_TEST_FLEET_COMMAND_DEADLINE_MS", "4000")
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -1245,6 +1246,7 @@ fn a_stalled_allocation_read_does_not_starve_cached_pools() {
         machine
             .af(&["infra", "--json"])
             .env("AF_FIXTURE_MIXED_READ", "stale")
+            .env("AF_TEST_FLEET_COMMAND_DEADLINE_MS", "1500")
             .output()
             .unwrap(),
     );
@@ -1394,7 +1396,7 @@ exec /bin/sleep 90
 "#,
     );
     let connect = |alias| {
-        machine.af(&[
+        let mut command = machine.af(&[
             "infra",
             "connect",
             "--context",
@@ -1403,7 +1405,9 @@ exec /bin/sleep 90
             "lab.afcontext",
             "--credential-ref",
             "operator",
-        ])
+        ]);
+        command.env("AF_TEST_FLEET_CONNECT_DEADLINE_MS", "1500");
+        command
     };
     let started = Instant::now();
     let failed: Vec<_> = ["pools", "allocations"]
@@ -1454,6 +1458,7 @@ exec /bin/sleep 90
         .flat_map(|args| {
             [true, false].map(|json| {
                 let mut command = machine.af(args);
+                command.env("AF_TEST_FLEET_COMMAND_DEADLINE_MS", "1500");
                 if json {
                     command.arg("--json");
                 }
@@ -3180,7 +3185,7 @@ if [ -e {} ]; then exec /bin/cat {}; fi
     let allocations_operation = "control-api http://localhost/dynamic/allocations";
     fs::write(machine.path("first-reader"), allocations_operation).unwrap();
     let first = {
-        let _hold = PoolsHold::start(&machine, 22);
+        let _hold = PoolsHold::start(&machine, 2);
         success(connect("lab", "lab.afcontext"))
     };
     let requests = fs::read_to_string(machine.path("requests")).unwrap();
@@ -3332,8 +3337,14 @@ if [ -e {} ]; then exec /bin/cat {}; fi
     ] {
         let previous = fs::metadata(machine.path("requests")).unwrap().len() as usize;
         fs::write(machine.path("first-reader"), first).unwrap();
-        let hold = PoolsHold::start(&machine, 40);
-        let partial = machine.json(&["infra", "--context", "lab", "--json"]);
+        let hold = PoolsHold::start(&machine, 5);
+        let partial = as_json(
+            machine
+                .af(&["infra", "--context", "lab", "--json"])
+                .env("AF_TEST_FLEET_COMMAND_DEADLINE_MS", "2500")
+                .output()
+                .unwrap(),
+        );
         drop(hold);
         let requests = fs::read_to_string(machine.path("requests")).unwrap();
         assert_eq!(

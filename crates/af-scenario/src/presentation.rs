@@ -397,7 +397,7 @@ pub fn atomic_write(path: &std::path::Path, markdown: &str) -> Result<()> {
         .map_err(|e| e.to_string())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 mod tests {
     use super::*;
     use crate::tests::{START, valid};

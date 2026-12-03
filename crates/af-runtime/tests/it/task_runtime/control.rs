@@ -231,14 +231,10 @@ fn unix_ms() -> u64 {
 
 /// The cadence ADR-0128 measured these cases under: a 15 s lease renewed with 10 s left, a 4 s
 /// reserve and a 1 s tick. Production renews a 60 s lease on the same rule (ADR-0209).
-fn adr_0128(cancellation: &AtomicBool) -> af_runtime::task::lease::HeartbeatControl<'_> {
+#[test]
+fn adr_0128_lease_timing_matches_spec() {
     let timing = af_runtime::task::lease::LeaseTiming::for_lease(15_000);
     assert_eq!(timing.renew_below_ms(), 10_000);
-    af_runtime::task::lease::HeartbeatControl {
-        cancellation: Some(cancellation),
-        writer_lost: None,
-        timing,
-    }
 }
 
 // Issue #134: the heartbeat renewed only through the connection the work was holding, so a
@@ -247,10 +243,12 @@ fn adr_0128(cancellation: &AtomicBool) -> af_runtime::task::lease::HeartbeatCont
 // section until a second after that lease would have expired.
 #[test]
 fn a_live_writer_keeps_its_lease_while_its_work_holds_the_store_past_the_renewal_margin() {
+    const LEASE_MS: u64 = 1_500;
+    let timing = af_runtime::task::lease::LeaseTiming::for_test_lease(LEASE_MS, 200);
     let mut f = Fixture::new(SUCCESS);
     let lease = f
         .store
-        .open_task(&f.cas, &f.revision_id, "writer", 15_000)
+        .open_task(&f.cas, &f.revision_id, "writer", LEASE_MS)
         .unwrap();
     let original = f.store.task_lease_state(&lease).unwrap();
     let cancellation = AtomicBool::new(false);
@@ -259,10 +257,14 @@ fn a_live_writer_keeps_its_lease_while_its_work_holds_the_store_past_the_renewal
         &shared,
         &f.cas,
         &lease,
-        adr_0128(&cancellation),
+        af_runtime::task::lease::HeartbeatControl {
+            cancellation: Some(&cancellation),
+            writer_lost: None,
+            timing,
+        },
         || {
             let held = shared.lock().unwrap();
-            while unix_ms() < original + 1_000 {
+            while unix_ms() < original + 200 {
                 std::thread::sleep(Duration::from_millis(10));
             }
             drop(held);
@@ -270,7 +272,7 @@ fn a_live_writer_keeps_its_lease_while_its_work_holds_the_store_past_the_renewal
             let mut store = shared.lock().unwrap();
             let until = store.task_lease_state(&lease).map_err(|e| e.to_string())?;
             store
-                .renew_task_lease(&f.cas, &lease, 15_000)
+                .renew_task_lease(&f.cas, &lease, LEASE_MS)
                 .map_err(|e| e.to_string())?;
             Ok(until)
         },
@@ -391,11 +393,13 @@ fn wait_until_unix_ms(time: u64) {
 #[test]
 fn a_live_writer_keeps_its_lease_while_the_store_holds_the_sqlite_write_lock_past_the_old_reserve()
 {
+    const LEASE_MS: u64 = 2_400;
+    let timing = af_runtime::task::lease::LeaseTiming::for_test_lease(LEASE_MS, 200);
     let mut f = Fixture::new(SUCCESS);
     let path = f._directory.path().join("events.sqlite");
     let lease = f
         .store
-        .open_task(&f.cas, &f.revision_id, "writer", 15_000)
+        .open_task(&f.cas, &f.revision_id, "writer", LEASE_MS)
         .unwrap();
     let original = f.store.task_lease_state(&lease).unwrap();
     let cancellation = AtomicBool::new(false);
@@ -404,30 +408,34 @@ fn a_live_writer_keeps_its_lease_while_the_store_holds_the_sqlite_write_lock_pas
         &shared,
         &f.cas,
         &lease,
-        adr_0128(&cancellation),
+        af_runtime::task::lease::HeartbeatControl {
+            cancellation: Some(&cancellation),
+            writer_lost: None,
+            timing,
+        },
         || {
             let held = shared.lock().unwrap();
-            wait_until_unix_ms(original - 4_800);
+            wait_until_unix_ms(original - 900);
             let lock = sqlite_write_lock(&path);
             let locked = Instant::now();
-            wait_until_unix_ms(original - 2_200);
+            wait_until_unix_ms(original - 400);
             let observer = af_store::EventStore::open_read_only(&path).unwrap();
             let before_release = observer.task_lease_state(&lease).unwrap();
             let held_for = locked.elapsed();
             lock.execute_batch("ROLLBACK").unwrap();
-            wait_until_unix_ms(original + 1_000);
+            wait_until_unix_ms(original + 200);
             drop(held);
             let mut store = shared.lock().unwrap();
             let until = store.task_lease_state(&lease).map_err(|e| e.to_string())?;
             store
-                .renew_task_lease(&f.cas, &lease, 15_000)
+                .renew_task_lease(&f.cas, &lease, LEASE_MS)
                 .map_err(|e| e.to_string())?;
             Ok((before_release, held_for, until))
         },
     );
     let (before_release, held_for, until) =
         result.expect("a live writer must not be fenced by a held SQLite write lock");
-    assert!(held_for > Duration::from_secs(2), "{held_for:?}");
+    assert!(held_for > Duration::from_millis(400), "{held_for:?}");
     assert_eq!(
         before_release, original,
         "nothing renewed while the write lock was held"
@@ -618,7 +626,7 @@ fn cancellation_between_successful_work_and_selection_retains_spend_but_refuses_
 #[test]
 fn a_writer_keeps_its_lease_while_its_work_blocks_for_three_lease_lengths() {
     use af_runtime::task::lease::{HeartbeatControl, LeaseTiming};
-    const LEASE_MS: u64 = 9_000;
+    const LEASE_MS: u64 = 1_500;
     let mut f = Fixture::new(SUCCESS);
     let lease = f
         .store
@@ -635,7 +643,7 @@ fn a_writer_keeps_its_lease_while_its_work_blocks_for_three_lease_lengths() {
         HeartbeatControl {
             cancellation: Some(&cancellation),
             writer_lost: Some(&writer_lost),
-            timing: LeaseTiming::for_lease(LEASE_MS),
+            timing: LeaseTiming::for_test_lease(LEASE_MS, 200),
         },
         || {
             let held = shared.lock().unwrap();

@@ -1286,6 +1286,18 @@ fn probe_all(
     (binaries, rows)
 }
 
+fn detect_probe_timeout() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("AF_TEST_DETECT_PROBE_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|ms| (1_000..=MAX_TEST_PROBE_TIMEOUT_MS).contains(ms))
+    {
+        return Duration::from_millis(ms);
+    }
+    probe_timeout(DETECT_PROBE_TIMEOUT)
+}
+
 /// Bind the directory before the auth probe and retain that identity for locked publication.
 fn probe_candidate(
     binary: &Binary,
@@ -1315,7 +1327,7 @@ fn probe_candidate(
         probe_path,
         cancelled,
         UsageProbe::Skip,
-        Some(probe_timeout(DETECT_PROBE_TIMEOUT)),
+        Some(detect_probe_timeout()),
     );
     let context = context.filter(|_| status.status == "authenticated");
     (status, answer, context)

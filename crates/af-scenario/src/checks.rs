@@ -94,7 +94,7 @@ impl Outcome {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 mod tests {
     use super::*;
     use serde_json::json;

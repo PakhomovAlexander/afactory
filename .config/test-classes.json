@@ -109,7 +109,12 @@
     "af-source-git::it capture::dirty_capture_large_tree_measurement": "perf",
     "af-store cas::tests::bench_put_throughput": "perf",
     "af::it telemetry_bench::telemetry_final_child_cannot_open_external_account_authority": "e2e",
+    "af::it telemetry_bench::telemetry_final_child_cannot_open_external_account_authority_extra_paths": "e2e",
     "af::it telemetry_bench::unstarted_check_keeps_its_original_disk_refusal_without_empty_runtime_evidence": "e2e",
+    "af::it cluster_metadata::native_admission_direct_task_survives_compute_loss": "e2e",
+    "af::it cluster_metadata::native_admission_direct_task_records_rejection": "e2e",
+    "af::it cluster_metadata::native_admission_candidate_upload_requires_replica_quorum": "e2e",
+    "af::it cluster_metadata::native_admission_work_and_gate_require_verified_bytes_and_fence_dispatch": "e2e",
     "af-scenario tests::ci_health_near_maximum_snapshot_and_maximal_refusal_diagnostics_complete_native_lifecycle": "e2e",
     "af-scenario tests::ci_health_watchdog_reads_native_journal_without_a_tick_or_a_report": "e2e"
   },
