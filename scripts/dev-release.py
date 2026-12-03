@@ -685,7 +685,7 @@ class Controller:
         missing = {'MINISIGN_SECRET_KEY'} - names
         if missing:
             raise Refusal('runner_configuration: missing observable secret names ' + ', '.join(sorted(missing)))
-        self.merge_prerequisite()
+        self.merge_prerequisite(repository)
         self.validation_policy(source, policy)
         profile = self.state['plan']['profile'] if self.state else (self.args.profile or 'fast')
         if profile == 'full':
@@ -719,22 +719,49 @@ class Controller:
                 return rows
         raise Refusal('observation_budget: API collection exceeds 1000 entries')
 
-    def merge_prerequisite(self):
+    def merge_prerequisite(self, repository=None):
         rules = self.pages('rules/branches/main')
         if not any(r.get('type') == 'required_status_checks'
                    and r.get('parameters', {}).get('required_status_checks') for r in rules):
             raise Refusal('expected_base_prerequisite: administrator must configure an active main '
                           'ruleset with required status checks; '
-                          'release actor must have no bypass. See docs/dev-release.md')
+                          'only the repository owner pull_request bypass may be configured. '
+                          'See docs/dev-release.md')
         # Effective branch rules do not describe bypass actors. Inspect their owning
-        # rulesets too, refusing any bypass rather than assuming this token cannot use it.
+        # rulesets too, allowing either no bypass actors or the repository owner User
+        # as the sole pull_request bypass actor.
         for rule_id in {r['ruleset_id'] for r in rules if r.get('type') == 'required_status_checks'}:
             rule = next(r for r in rules if r.get('ruleset_id') == rule_id)
             if rule.get('ruleset_source_type') != 'Repository':
                 raise Refusal('expected_base_prerequisite: repository-owned observable ruleset required')
             details = self.api('rulesets/' + str(rule_id))
-            if details.get('bypass_actors') != [] or details.get('enforcement') != 'active':
-                raise Refusal('expected_base_prerequisite: active ruleset without bypass actors required')
+            if details.get('enforcement') != 'active':
+                raise Refusal('expected_base_prerequisite: active ruleset without unauthorized bypass actors required')
+            bypass_actors = details.get('bypass_actors')
+            if bypass_actors == []:
+                continue
+            if repository is None:
+                repository = self.api('')
+            owner = repository.get('owner')
+            owner_id = owner.get('id') if isinstance(owner, dict) else None
+            owner_allowed = (
+                isinstance(owner, dict)
+                and owner.get('type') == 'User'
+                and isinstance(owner_id, int)
+                and not isinstance(owner_id, bool)
+                and isinstance(bypass_actors, list)
+                and len(bypass_actors) == 1
+                and isinstance(bypass_actors[0], dict)
+                and not isinstance(bypass_actors[0].get('actor_id'), bool)
+                and bypass_actors == [{
+                    'actor_id': owner_id,
+                    'actor_type': 'User',
+                    'bypass_mode': 'pull_request',
+                }]
+            )
+            if not owner_allowed:
+                raise Refusal('expected_base_prerequisite: active ruleset allows only no bypass '
+                              'or the repository owner pull_request bypass')
 
     def validation_policy(self, source, policy):
         declaration = policy.get('pr_validation', {})

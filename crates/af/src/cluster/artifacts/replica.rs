@@ -1,6 +1,8 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use af_store::{Cas, CasError};
 use clap::{Args, ValueEnum};
@@ -11,6 +13,15 @@ use crate::cluster::{
     etcd::{Client, ReadPin},
     profile::Profile,
 };
+
+const LOCK_WAIT: Duration = Duration::from_secs(15);
+const LOCK_POLL: Duration = Duration::from_millis(25);
+
+#[derive(Clone, Copy)]
+enum LockMode {
+    Shared,
+    Exclusive,
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -138,9 +149,9 @@ fn serve_request(args: ServeArgs) -> Result<()> {
             serde_json::to_writer(stdout, &endpoint.placement).map_err(|_| Failure::Unavailable)
         }
         Request::Store { object } if args.grant == Grant::Write => {
-            // A namespace-scoped lock serializes repair with readers and protects a version from
-            // concurrent local replacement. Acquire it before checking the catalog.
-            let _lock = mount.lock()?;
+            // A namespace-scoped lock serializes repair and writes with readers and protects a
+            // version from concurrent local replacement. Acquire it before checking the catalog.
+            let _lock = mount.lock(LockMode::Exclusive)?;
             admit(&profile, &topology, &object, Admission::Upload)?;
             let root = mount.path().join(&object.version);
             mount.check_tree(&root)?;
@@ -156,7 +167,7 @@ fn serve_request(args: ServeArgs) -> Result<()> {
             serde_json::to_writer(stdout, &signature).map_err(|_| Failure::Unavailable)
         }
         Request::Fetch { object, pin } if args.grant == Grant::Read => {
-            let _lock = mount.lock()?;
+            let _lock = mount.lock(LockMode::Shared)?;
             admit(&profile, &topology, &object, Admission::Read(&pin))?;
             let root = mount.path().join(&object.version);
             mount.check_tree(&root)?;
@@ -179,7 +190,7 @@ fn serve_request(args: ServeArgs) -> Result<()> {
             stdout.flush().map_err(|_| Failure::Unavailable)
         }
         Request::Delete { object } if args.grant == Grant::Gc => {
-            let _lock = mount.lock()?;
+            let _lock = mount.lock(LockMode::Exclusive)?;
             admit(&profile, &topology, &object, Admission::Delete)?;
             let root = mount.path().join(&object.version);
             mount.check_tree(&root)?;
@@ -340,10 +351,8 @@ impl Mount {
         PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
     }
 
-    fn lock(&self) -> Result<File> {
-        let file = File::open(self.path()).map_err(|_| Failure::Unavailable)?;
-        fs2::FileExt::try_lock_exclusive(&file).map_err(|_| Failure::Unavailable)?;
-        Ok(file)
+    fn lock(&self, mode: LockMode) -> Result<File> {
+        acquire_lock(&self.path(), mode, LOCK_WAIT)
     }
 
     #[cfg(target_os = "linux")]
@@ -402,6 +411,30 @@ impl Mount {
             }
         }
         Ok(())
+    }
+}
+
+fn acquire_lock(path: &Path, mode: LockMode, timeout: Duration) -> Result<File> {
+    let file = File::open(path).map_err(|_| Failure::Unavailable)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let attempt = match mode {
+            LockMode::Shared => fs2::FileExt::try_lock_shared(&file),
+            LockMode::Exclusive => fs2::FileExt::try_lock_exclusive(&file),
+        };
+        match attempt {
+            Ok(()) => return Ok(file),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(Failure::Unavailable);
+                };
+                if remaining.is_zero() {
+                    return Err(Failure::Unavailable);
+                }
+                thread::sleep(remaining.min(LOCK_POLL));
+            }
+            Err(_) => return Err(Failure::Unavailable),
+        }
     }
 }
 
@@ -591,6 +624,63 @@ mod tests {
         assert_eq!(
             admit(&profile, &topology, &object, Admission::Read(&pin)),
             Err(Failure::Unauthorized)
+        );
+    }
+
+    #[test]
+    fn replica_lock_allows_concurrent_reads_serializes_writes_and_bounds_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+
+        // Concurrent readers acquire shared locks without blocking each other.
+        let reader_a = acquire_lock(&path, LockMode::Shared, Duration::from_millis(50)).unwrap();
+        let reader_b = acquire_lock(&path, LockMode::Shared, Duration::from_millis(50)).unwrap();
+
+        // A writer blocks while readers hold shared locks and proceeds once they release.
+        let writer_path = path.clone();
+        let writer = thread::spawn(move || {
+            let started = Instant::now();
+            let guard = acquire_lock(&writer_path, LockMode::Exclusive, Duration::from_secs(2))
+                .expect("writer should acquire after readers release");
+            let waited = started.elapsed();
+            drop(guard);
+            waited
+        });
+        thread::sleep(Duration::from_millis(60));
+        drop(reader_a);
+        drop(reader_b);
+        let writer_waited = writer.join().unwrap();
+        assert!(writer_waited >= Duration::from_millis(40));
+
+        // Multiple concurrent writers and readers serialize cleanly without Failure::Unavailable.
+        let mut handles = Vec::new();
+        for idx in 0..6 {
+            let p = path.clone();
+            let mode = if idx % 2 == 0 {
+                LockMode::Exclusive
+            } else {
+                LockMode::Shared
+            };
+            handles.push(thread::spawn(move || {
+                let guard = acquire_lock(&p, mode, Duration::from_secs(5))
+                    .expect("concurrent replica operation should not fail with Unavailable");
+                thread::sleep(Duration::from_millis(20));
+                drop(guard);
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        // A lock held past the bounded wait still fails closed with Failure::Unavailable.
+        let _held = acquire_lock(&path, LockMode::Exclusive, Duration::from_millis(50)).unwrap();
+        assert_eq!(
+            acquire_lock(&path, LockMode::Exclusive, Duration::from_millis(60)).err(),
+            Some(Failure::Unavailable)
+        );
+        assert_eq!(
+            acquire_lock(&path, LockMode::Shared, Duration::from_millis(60)).err(),
+            Some(Failure::Unavailable)
         );
     }
 }

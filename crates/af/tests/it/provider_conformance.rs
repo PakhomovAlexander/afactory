@@ -336,6 +336,7 @@ fn kimi_detect_requires_local_login_evidence_in_the_default_profile() {
     write_kimi_profile(&machine.auth);
     let default = machine.root.path().join(".kimi-code");
     fs::rename(&machine.auth, &default).unwrap();
+    let canonical_default = fs::canonicalize(&default).unwrap();
     let detect = || {
         document(
             &machine.command(&["detect", "--kind", "kimi", "--json"]),
@@ -345,7 +346,11 @@ fn kimi_detect_requires_local_login_evidence_in_the_default_profile() {
     };
     let scan = detect();
     let row = &scan["candidates"][0];
-    assert_eq!(row["auth_dir"], default.to_str().unwrap(), "{scan}");
+    assert_eq!(
+        row["auth_dir"],
+        canonical_default.to_str().unwrap(),
+        "{scan}"
+    );
     assert_eq!(row["markers"], json!(["device_id"]), "{scan}");
     assert_eq!(row["auth"], "authenticated", "{scan}");
 

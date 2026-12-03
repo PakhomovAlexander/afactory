@@ -1,1 +1,0 @@
-- Fix GitHub issue #1212: show completed Tasks with inconclusive goal evidence as unaccepted, not budget exhausted.

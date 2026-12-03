@@ -25,10 +25,13 @@ function setup(t, scenario = 'idle', temporary = os.tmpdir(), nested = '') {
 function retain(f) {
   fs.writeFileSync(path.join(f.root, 'inbox.json'), canonical(f.p) + '\n', { mode: 0o600 });
 }
-function withRecordingFs(hooks, action) {
+function withRecordingFs(hooks, action, { physicalSync = true } = {}) {
   const original = Object.fromEntries(Object.keys(hooks).map(key => [key, mutableFs[key]]));
+  // High-volume journal loops model persistence boundaries without host crash evidence.
+  // Targeted crash cases retain real flushes, including before post-flush exceptions.
+  const recording = physicalSync ? original : { ...original, fsyncSync: () => {} };
   try {
-    for (const key of Object.keys(hooks)) mutableFs[key] = (...args) => hooks[key](original[key], ...args);
+    for (const key of Object.keys(hooks)) mutableFs[key] = (...args) => hooks[key](recording[key], ...args);
     syncBuiltinESMExports();
     return action();
   } finally {
@@ -71,7 +74,7 @@ function recordingJournal(f) {
           if (files.includes(file)) contents.set(file, fs.readFileSync(file));
           if (file === f.root) entries = new Set(files.filter(file => fs.existsSync(file)));
         },
-      }, action);
+      }, action, { physicalSync: false });
     },
     powerLoss() {
       // Model file contents and leaf directory entries independently. Unsynced complete
