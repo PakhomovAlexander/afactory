@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-crates-af-scenario-src-store-rs-4220787b08cf",
+  "name": "release-feature-crates-af-scenario-src-store-rs-4220787b08cf",
+  "kind": "docs",
+  "title": "release-feature crates/af-scenario/src/store.rs",
+  "body": "[\"af/scenario-store@18\", \"run_capacity\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "crates/af-scenario/src/store.rs"
+  }
+}

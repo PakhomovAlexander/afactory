@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-it-telemetry_bench-unstarted_check_keeps_its_original_disk_refusal_wi-6e06ea979a81",
+  "name": "tests-exact-af-it-telemetry_bench-unstarted_check_keeps_its_original_disk_refusal_wi-6e06ea979a81",
+  "kind": "docs",
+  "title": "tests-exact af::it telemetry_bench::unstarted_check_keeps_its_original_disk_refusal_without_empty_runtime_evidence",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af::it telemetry_bench::unstarted_check_keeps_its_original_disk_refusal_without_empty_runtime_evidence"
+  }
+}

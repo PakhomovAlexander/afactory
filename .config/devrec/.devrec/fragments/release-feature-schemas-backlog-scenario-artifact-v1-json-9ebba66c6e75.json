@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-backlog-scenario-artifact-v1-json-9ebba66c6e75",
+  "name": "release-feature-schemas-backlog-scenario-artifact-v1-json-9ebba66c6e75",
+  "kind": "docs",
+  "title": "release-feature schemas/backlog-scenario-artifact-v1.json",
+  "body": "[\"af/backlog-scenario-artifact@1\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/backlog-scenario-artifact-v1.json"
+  }
+}

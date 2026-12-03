@@ -16,11 +16,15 @@ import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
-CATALOG = ROOT / '.config/test-classes.json'
+CATALOG_ROOT = ROOT
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import devrec_records  # noqa: E402
 QUARANTINE = ROOT / '.config/test-quarantine.json'
 TASK_GATE = ROOT / '.config/task-gate.json'
 TASK_GATE_SCHEMA = 'af.task-gate/1'
 CLASSES = ('functional', 'e2e', 'uix', 'perf')
+IGNORED_REASONS = ('live-container', 'live-provider', 'namespace-child',
+                   'manual-measurement', 'subprocess-helper')
 FAST = list(CLASSES[:3])
 KNOWN_LABELS = frozenset({*(f'test:{c}' for c in CLASSES), *(f'no-{c}' for c in CLASSES),
                           'release:fast', 'release:full'})
@@ -56,12 +60,40 @@ def write(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + '\n')
 
 
-def catalog():
-    value = read(CATALOG)
-    if set(value) != {'schema', 'binaries', 'modules', 'overrides', 'scripts', 'utilities',
-                      'always_on_scripts', 'exact', 'ignored', 'hosted_checks'} or value['schema'] != 'af.test-catalog/1':
-        raise ValueError('unsupported test catalog')
+def catalog(root=None, *, projected=None):
+    groups = ('binaries', 'modules', 'overrides', 'scripts', 'utilities',
+              'always_on_scripts', 'exact', 'ignored', 'hosted_checks')
+    records = devrec_records.project(root or CATALOG_ROOT) if projected is None else projected
+    unknown = {family for family in records if family.startswith('tests-')} - {'tests-' + group for group in groups}
+    if unknown:
+        raise ValueError(f'unknown test catalog record families: {sorted(unknown)}')
+    value = {'schema': 'af.test-catalog/1'}
+    for group in groups:
+        entries = devrec_records.bodies(records, 'tests-' + group)
+        if group in ('utilities', 'always_on_scripts'):
+            if any(type(order) is not int or order < 0 for order in entries.values()):
+                raise ValueError(f'invalid {group} test catalog order')
+            entries = sorted(entries, key=lambda key: (entries[key], key))
+        else:
+            allowed = IGNORED_REASONS if group == 'ignored' else CLASSES
+            if any(classification not in allowed for classification in entries.values()):
+                raise ValueError(f'unknown {group} class or reason in test catalog')
+        if group in ('modules', 'overrides'):
+            nested = {}
+            for key, classification in sorted(entries.items()):
+                binary, _, selector = key.partition(' ')
+                if not binary or not selector or ' ' in selector:
+                    raise ValueError(f'invalid {group} test catalog selector: {key!r}')
+                nested.setdefault(binary, {})[selector] = classification
+            entries = nested
+        value[group] = entries
     return value
+
+
+def catalog_bytes(root=None, *, projected=None):
+    if projected is not None:
+        return devrec_records.json_bytes(catalog(root, projected=projected))
+    return devrec_records.json_bytes(catalog(root) if root is not None else catalog())
 
 
 def quarantine_today():
@@ -111,7 +143,7 @@ def quarantine(cat=None, today=None, value=None, *, allow_expired=False):
             raise ValueError(f'{where}: {identity}: {problem}; fix: {fix}')
         if not re.fullmatch(r'[A-Za-z0-9_:./-]+ [A-Za-z0-9_:]+', identity):
             refuse('not a `<binary_id> <test name>` nextest identity',
-                   'name the test the way .config/test-classes.json `exact` does')
+                   'name the test the way the DevRec tests-exact records does')
         binary, name = identity.split(' ')
         for label, (selected, pattern) in FEATURE_SELECTORS.items():
             if binary == selected and pattern in name:
@@ -186,8 +218,7 @@ def schema_documents():
     cat = obj({'schema': {'const': 'af.test-catalog/1'}, 'binaries': primary,
                'modules': mapping(primary), 'overrides': mapping(primary), 'scripts': primary,
                'utilities': names, 'always_on_scripts': names, 'exact': primary, 'hosted_checks': primary,
-               'ignored': mapping({'enum': ['live-container', 'live-provider', 'namespace-child',
-                                           'manual-measurement', 'subprocess-helper']})})
+               'ignored': mapping({'enum': list(IGNORED_REASONS)})})
     plan = obj({'schema': {'const': SCHEMA}, 'profile': {'enum': ['full', 'fast', 'custom']},
                 'context': {'enum': list(CONTEXTS)}, 'sha': nullable, 'version': nullable,
                 'labels': names, 'selected': {'type': 'array', 'items': kind,
@@ -293,7 +324,7 @@ def resolve(labels=(), context='local', sha=None, version=None):
         raise ValueError('empty test selection')
     return {'schema': SCHEMA, 'profile': profile, 'context': context, 'sha': sha,
             'version': version, 'labels': labels, 'selected': selected,
-            'catalog_sha256': hashlib.sha256(CATALOG.read_bytes()).hexdigest(),
+            'catalog_sha256': hashlib.sha256(catalog_bytes()).hexdigest(),
             'classes': {c: {'selected': c in selected,
                             'reason': e2e_reason if c == 'e2e' and e2e_reason else
                             'release:full' if full else
@@ -908,7 +939,7 @@ def run_class(plan, kind, out, threads, build_scope='class'):
                       str(out / (script + '.xml'))], Path(script).stem)
         if kind == 'perf':
             call([sys.executable, 'scripts/performance/schemas.py'], 'performance-schemas')
-            call([sys.executable, 'scripts/performance/cli.py', 'harness-digest', '--check'], 'performance-kernel-harness')
+            call([sys.executable, 'scripts/performance/cli.py', 'harness-digest', '--preflight'], 'performance-kernel-harness')
         expected = {(e['binary'], e['test']) for e in entries if e['class'] == kind and not e['ignored']}
         if not expected:
             raise ValueError(f'{kind}: no runnable Rust tests')
@@ -961,6 +992,7 @@ def main():
     tg.add_argument('--output', required=True)
     tg.add_argument('--skip-steps-output')
     sub.add_parser('audit')
+    sub.add_parser('catalog', help='print the complete projected class catalog')
     schema = sub.add_parser('schemas')
     schema.add_argument('--write', action='store_true')
     measurement = sub.add_parser('measurement-scope')
@@ -1033,6 +1065,8 @@ def main():
                 stream.write('perf=' + str('perf' in value['selected']).lower() + '\n')
     elif args.command == 'audit':
         audit_source()
+    elif args.command == 'catalog':
+        print(catalog_bytes().decode(), end='')
     elif args.command == 'task-gate':
         audit_source()
         resolved, excluded = task_gate(path=args.config, labels=args.label,

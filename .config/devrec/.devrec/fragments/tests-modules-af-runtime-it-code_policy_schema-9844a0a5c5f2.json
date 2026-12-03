@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-runtime-it-code_policy_schema-9844a0a5c5f2",
+  "name": "tests-modules-af-runtime-it-code_policy_schema-9844a0a5c5f2",
+  "kind": "docs",
+  "title": "tests-modules af-runtime::it code_policy_schema",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-runtime::it code_policy_schema"
+  }
+}

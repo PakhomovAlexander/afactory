@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-issue-workflows-task-packages-issue-internal-codex-light-evalua-d8cce9837b46",
+  "name": "contract-requests-fixtures-issue-workflows-task-packages-issue-internal-codex-light-evalua-d8cce9837b46",
+  "kind": "docs",
+  "title": "contract-requests fixtures/issue-workflows/task-packages/issue-internal/codex-light-evaluator/worker.toml",
+  "body": "{\"worker\": \"fixtures/issue-workflows/task-packages/issue-internal/codex-light-evaluator/worker.toml\", \"outputs\": {\"result\": \"fixtures/issue-workflows/task-packages/issue-internal/codex-light-evaluator/outputs/result.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"result\": \"schemas/task-evaluation-v1.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/issue-workflows/task-packages/issue-internal/codex-light-evaluator/worker.toml"
+  }
+}

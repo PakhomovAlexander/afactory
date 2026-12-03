@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-telemetry_content-10d287ceccc4",
+  "name": "tests-modules-af-it-telemetry_content-10d287ceccc4",
+  "kind": "docs",
+  "title": "tests-modules af::it telemetry_content",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it telemetry_content"
+  }
+}

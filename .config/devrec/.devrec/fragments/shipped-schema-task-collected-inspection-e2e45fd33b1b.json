@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-task-collected-inspection-e2e45fd33b1b",
+  "name": "shipped-schema-task-collected-inspection-e2e45fd33b1b",
+  "kind": "docs",
+  "title": "shipped-schema task-collected-inspection",
+  "body": "{\"path\": \"task-collected-inspection-v4.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "task-collected-inspection"
+  }
+}

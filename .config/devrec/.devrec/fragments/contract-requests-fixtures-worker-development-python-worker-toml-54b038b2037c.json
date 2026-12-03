@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-worker-development-python-worker-toml-54b038b2037c",
+  "name": "contract-requests-fixtures-worker-development-python-worker-toml-54b038b2037c",
+  "kind": "docs",
+  "title": "contract-requests fixtures/worker-development/python/worker.toml",
+  "body": "{\"worker\": \"fixtures/worker-development/python/worker.toml\", \"outputs\": {\"report\": \"fixtures/worker-development/python/outputs/report.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"report\": \"fixtures/worker-development/python/outputs/report.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/worker-development/python/worker.toml"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-fleet-4d391081756b",
+  "name": "tests-modules-af-it-fleet-4d391081756b",
+  "kind": "docs",
+  "title": "tests-modules af::it fleet",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it fleet"
+  }
+}

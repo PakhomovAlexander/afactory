@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-provider_cli-8d3026f8b82e",
+  "name": "tests-modules-af-it-provider_cli-8d3026f8b82e",
+  "kind": "docs",
+  "title": "tests-modules af::it provider_cli",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it provider_cli"
+  }
+}

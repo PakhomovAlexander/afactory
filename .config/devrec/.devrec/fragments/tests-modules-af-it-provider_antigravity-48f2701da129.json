@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-provider_antigravity-48f2701da129",
+  "name": "tests-modules-af-it-provider_antigravity-48f2701da129",
+  "kind": "docs",
+  "title": "tests-modules af::it provider_antigravity",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it provider_antigravity"
+  }
+}

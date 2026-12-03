@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-kernel-report-task-packages-kernel-report-verifier-worker-toml-cfc062cec63f",
+  "name": "contract-requests-fixtures-kernel-report-task-packages-kernel-report-verifier-worker-toml-cfc062cec63f",
+  "kind": "docs",
+  "title": "contract-requests fixtures/kernel-report/task-packages/kernel/report-verifier/worker.toml",
+  "body": "{\"worker\": \"fixtures/kernel-report/task-packages/kernel/report-verifier/worker.toml\", \"outputs\": {\"result\": \"fixtures/kernel-report/task-packages/kernel/report-verifier/outputs/result.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"result\": \"schemas/report-evaluation-v1.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/kernel-report/task-packages/kernel/report-verifier/worker.toml"
+  }
+}

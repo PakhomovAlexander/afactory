@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-task-diff-310c6c544ab8",
+  "name": "shipped-schema-task-diff-310c6c544ab8",
+  "kind": "docs",
+  "title": "shipped-schema task-diff",
+  "body": "{\"path\": \"task-diff-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "task-diff"
+  }
+}

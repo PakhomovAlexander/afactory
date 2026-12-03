@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-task_acceptance-94f409a8814e",
+  "name": "tests-modules-af-it-task_acceptance-94f409a8814e",
+  "kind": "docs",
+  "title": "tests-modules af::it task_acceptance",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it task_acceptance"
+  }
+}

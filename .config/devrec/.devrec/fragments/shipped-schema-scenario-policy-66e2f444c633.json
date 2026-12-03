@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-scenario-policy-66e2f444c633",
+  "name": "shipped-schema-scenario-policy-66e2f444c633",
+  "kind": "docs",
+  "title": "shipped-schema scenario-policy",
+  "body": "{\"path\": \"scenario-policy-v8.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "scenario-policy"
+  }
+}

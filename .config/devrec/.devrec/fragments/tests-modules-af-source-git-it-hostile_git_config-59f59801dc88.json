@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-source-git-it-hostile_git_config-59f59801dc88",
+  "name": "tests-modules-af-source-git-it-hostile_git_config-59f59801dc88",
+  "kind": "docs",
+  "title": "tests-modules af-source-git::it hostile_git_config",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-source-git::it hostile_git_config"
+  }
+}

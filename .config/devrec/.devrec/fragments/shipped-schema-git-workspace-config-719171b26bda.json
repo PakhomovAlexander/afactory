@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-git-workspace-config-719171b26bda",
+  "name": "shipped-schema-git-workspace-config-719171b26bda",
+  "kind": "docs",
+  "title": "shipped-schema git-workspace-config",
+  "body": "{\"path\": \"git-workspace-config-v3.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "git-workspace-config"
+  }
+}

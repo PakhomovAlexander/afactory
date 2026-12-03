@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-ant-tick-ed748cdf7f24",
+  "name": "shipped-schema-ant-tick-ed748cdf7f24",
+  "kind": "docs",
+  "title": "shipped-schema ant-tick",
+  "body": "{\"path\": \"ant-tick-v13.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "ant-tick"
+  }
+}

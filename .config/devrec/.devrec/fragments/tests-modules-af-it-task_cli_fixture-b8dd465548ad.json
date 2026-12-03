@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-task_cli_fixture-b8dd465548ad",
+  "name": "tests-modules-af-it-task_cli_fixture-b8dd465548ad",
+  "kind": "docs",
+  "title": "tests-modules af::it task_cli_fixture",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it task_cli_fixture"
+  }
+}

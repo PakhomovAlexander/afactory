@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-task-status-8d913e2443c5",
+  "name": "shipped-schema-task-status-8d913e2443c5",
+  "kind": "docs",
+  "title": "shipped-schema task-status",
+  "body": "{\"path\": \"task-status-v3.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "task-status"
+  }
+}

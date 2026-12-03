@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-crates-af-src-task_commands-scenario_template-rs-95c3d408130e",
+  "name": "release-feature-crates-af-src-task_commands-scenario_template-rs-95c3d408130e",
+  "kind": "docs",
+  "title": "release-feature crates/af/src/task_commands/scenario_template.rs",
+  "body": "[\"validate_pin(&store, &cas, template)?\", \"restore_compiler(&cas, &authority, &settings)?\", \"recorded_bindings != template.bindings\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "crates/af/src/task_commands/scenario_template.rs"
+  }
+}

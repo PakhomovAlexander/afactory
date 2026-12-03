@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-runner-claude-it-task_model_usage-3d901f7c747f",
+  "name": "tests-modules-af-runner-claude-it-task_model_usage-3d901f7c747f",
+  "kind": "docs",
+  "title": "tests-modules af-runner-claude::it task_model_usage",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-runner-claude::it task_model_usage"
+  }
+}

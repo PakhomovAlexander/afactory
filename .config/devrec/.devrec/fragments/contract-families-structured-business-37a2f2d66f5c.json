@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-families-structured-business-37a2f2d66f5c",
+  "name": "contract-families-structured-business-37a2f2d66f5c",
+  "kind": "docs",
+  "title": "contract-families structured-business",
+  "body": "{\"name\": \"structured-business\", \"reader_writer\": [\"crates/af-contracts/src/task/structured.rs\", \"crates/af-pipeline-config/src/task/structured.rs\"], \"semantic_owner\": [\"crates/af-runtime/src/task/structured.rs\"], \"tests\": [\"crates/af/tests/it/task_custom.rs\", \"crates/af-runner/tests/contract_inventory.rs\"], \"schemas\": [\"schemas/custom-issue-input-v1.json\", \"schemas/custom-issue-triage-v2.json\", \"schemas/structured-contract-v2.json\", \"schemas/structured-validation-v1.json\"]}",
+  "metadata": {
+    "family": "contract-families",
+    "key": "structured-business"
+  }
+}

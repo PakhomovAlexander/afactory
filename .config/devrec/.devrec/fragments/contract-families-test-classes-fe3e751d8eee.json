@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-families-test-classes-fe3e751d8eee",
+  "name": "contract-families-test-classes-fe3e751d8eee",
+  "kind": "docs",
+  "title": "contract-families test-classes",
+  "body": "{\"name\": \"test-classes\", \"reader_writer\": [\"scripts/test-classes.py\"], \"semantic_owner\": [\"scripts/test-classes.py\"], \"tests\": [\"scripts/test-test-classes.py\"], \"schemas\": [\"schemas/task-gate-v1.json\", \"schemas/test-class-catalog-v1.json\", \"schemas/test-class-plan-v3.json\", \"schemas/test-class-receipt-v3.json\", \"schemas/test-quarantine-confirm-v1.json\", \"schemas/test-quarantine-v1.json\"]}",
+  "metadata": {
+    "family": "contract-families",
+    "key": "test-classes"
+  }
+}

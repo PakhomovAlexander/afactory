@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-workspace-fixtures-py-9d2eabbfe1a5",
+  "name": "tests-scripts-test-workspace-fixtures-py-9d2eabbfe1a5",
+  "kind": "docs",
+  "title": "tests-scripts test-workspace-fixtures.py",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-workspace-fixtures.py"
+  }
+}

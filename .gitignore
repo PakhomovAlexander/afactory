@@ -2,3 +2,5 @@
 /.scratch/
 *.key
 __pycache__/
+
+/.config/devrec/.devrec/lock

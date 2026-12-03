@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Prepare only the repository af pin from an explicitly selected signed published release."""
 import argparse
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -63,7 +65,76 @@ def owned(path, directory=False):
     return metadata
 
 
+LEASE = 'AF_PIN_LEASE_FD'
+
+
+@contextmanager
+def checkout_lease(inherited=None):
+    """Serialize refreshes across linked worktrees without creating a lock file."""
+    if any(name in os.environ for name in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE',
+                                           'GIT_COMMON_DIR')):
+        raise ValueError('redirected Git checkout metadata')
+    dot_git = ROOT / '.git'
+    owned(dot_git, directory=dot_git.is_dir())
+    git_dir, common_dir = map(Path, command([
+        'git', 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'
+    ]).decode().splitlines())
+    for path in (git_dir, common_dir):
+        if not path.is_absolute() or (path.is_relative_to(ROOT) and not path.is_relative_to(dot_git)):
+            raise ValueError('unexpected Git metadata directory')
+        owned(path, directory=True)
+    metadata = common_dir.stat()
+    fd = inherited if inherited is not None else os.open(
+        common_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino) != (metadata.st_dev, metadata.st_ino):
+            raise ValueError('Git metadata directory changed')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require_idle_git(git_dir)
+        yield git_dir, fd
+    finally:
+        if inherited is None:
+            os.close(fd)
+
+
+def require_idle_git(git_dir):
+    for name in ('index.lock', 'HEAD.lock', 'MERGE_HEAD', 'CHERRY_PICK_HEAD',
+                 'REVERT_HEAD', 'rebase-apply', 'rebase-merge', 'sequencer'):
+        if os.path.lexists(git_dir / name):
+            raise ValueError('another Git operation is in progress')
+
+
+def checkout_commit(git_dir, base, version, paths):
+    """Build the pin commit without ever staging files in the checkout index."""
+    with tempfile.TemporaryDirectory(prefix='af-pin-', dir=git_dir) as scratch:
+        env = {**os.environ, 'GIT_INDEX_FILE': str(Path(scratch) / 'index')}
+
+        def git(*args):
+            return subprocess.check_output(['git', *args], env=env).decode().strip()
+
+        git('read-tree', base)
+        git('add', '--', *paths)
+        expected = '\n'.join([f'M\t{paths[0]}', *(f'A\t{path}' for path in paths[1:])])
+        if git('diff', '--cached', '--name-status', '--no-renames', base) != expected:
+            raise ValueError('staged pin commit differs from reviewed paths')
+        tree = git('write-tree')
+        # Git attributes/filters must not change the bytes we just authenticated.
+        for path in paths:
+            staged = subprocess.check_output(['git', 'show', f'{tree}:{path}'])
+            if staged != Path(path).read_bytes():
+                raise ValueError('staged pin bytes differ from the checkout')
+        return git('commit-tree', tree, '-p', base, '-m', f'Pin af {version} in .af/af.lock',
+                   '-m', 'Signed release digests; only the af pin moved. CI and human merge are required.')
+
+
 def prepare(version, repo, check=False, check_exact=False):
+    inherited = os.environ.get(LEASE)
+    with checkout_lease(int(inherited) if inherited is not None else None) as (git_dir, _):
+        prepare_locked(version, repo, check, check_exact, git_dir)
+
+
+def prepare_locked(version, repo, check, check_exact, git_dir):
     if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?', version):
         raise ValueError('expected exact release version')
     if not re.fullmatch(r'[A-Za-z0-9-]+/[A-Za-z0-9_.-]+', repo):
@@ -79,12 +150,14 @@ def prepare(version, repo, check=False, check_exact=False):
         before = stream.read(1024 * 1024 + 1)
     if len(before) > 1024 * 1024:
         raise ValueError('lock exceeds byte budget')
-    owned(ROOT / 'crates/af/keys/release.pub')
-    targets = pin.targets()
-    if not targets or len(targets) != len(set(targets)):
-        raise ValueError('invalid release target inventory')
+    key_path = ROOT / pin.RELEASE_KEY
+    owned(key_path)
+    key = pin.read_release_file(key_path)
+    policy = pin.release_policy
+    sections = policy.release_sections((ROOT / pin.CHANGELOG).read_text())
+    targets = policy.release_targets(sections, version)
     tag = 'v' + version
-    archives = {'af-' + tag + '-' + target + '.tar.gz': target for target in targets}
+    archives = pin.release_archives(version, targets)
     release = json.loads(command(['gh', 'api', 'repos/' + repo + '/releases/tags/' + tag]))
     if (release['tag_name'] != tag or release['draft'] is not False
             or release['html_url'] != 'https://github.com/' + repo + '/releases/tag/' + tag):
@@ -103,22 +176,13 @@ def prepare(version, repo, check=False, check_exact=False):
         raise ValueError('release asset inventory differs')
     with tempfile.TemporaryDirectory(prefix='af-pin-') as scratch:
         scratch = Path(scratch)
-        for name in ('SHA256SUMS', 'SHA256SUMS.minisig', *sorted(expected - set(archives))):
+        for name in (*pin.CHECKSUM_FILES, *sorted(expected - set(archives))):
             asset = next(asset for asset in assets if asset['name'] == name)
             data = command(['gh', 'api', 'repos/' + repo + '/releases/assets/' + str(asset['id']),
-                            '-H', 'Accept: application/octet-stream'], limit=64 * 1024)
+                            '-H', 'Accept: application/octet-stream'], limit=pin.CHECKSUM_LIMIT)
             (scratch / name).write_bytes(data)
-        command(['minisign', '-V', '-q', '-m', str(scratch / 'SHA256SUMS'),
-                 '-p', str(ROOT / 'crates/af/keys/release.pub')])
-        signature = (scratch / 'SHA256SUMS.minisig').read_text().splitlines()
-        if len(signature) != 4 or signature[2] != 'trusted comment: af ' + tag:
-            raise ValueError('signed release version comment differs')
-        sums = {}
-        for line in (scratch / 'SHA256SUMS').read_text().splitlines():
-            match = re.fullmatch(r'([0-9a-f]{64})  (?:\./)?([A-Za-z0-9_.-]+)', line)
-            if not match or match[2] in sums:
-                raise ValueError('malformed or duplicate signed checksum')
-            sums[match[2]] = match[1]
+        evidence = tuple((scratch / name).read_bytes() for name in pin.CHECKSUM_FILES)
+        sums = pin.signed_checksums(version, archives, evidence, key)
         if set(sums) != expected:
             raise ValueError('signed complete target inventory differs')
         if 'release-provenance.json' in expected:
@@ -134,7 +198,23 @@ def prepare(version, repo, check=False, check_exact=False):
                 raise ValueError('signed release provenance identity differs')
     text = before.decode('utf-8')
     existing = tomli.loads(text)['af']
-    signed_digests = {target: 'sha256:' + sums[name] for name, target in archives.items()}
+    digests = {target: sums[name] for name, target in archives.items()}
+    historical = policy.PUBLISHED_DIGESTS.get(version)
+    if historical is not None and digests != historical:
+        raise ValueError('signed checksums differ from the historical release pin')
+    directory = None if historical is not None else ROOT / pin.evidence_path(version)
+    existing_evidence = False
+    if directory is not None and (directory.exists() or directory.is_symlink()):
+        owned(directory.parent, directory=True)
+        owned(directory, directory=True)
+        for name in pin.CHECKSUM_FILES:
+            owned(directory / name)
+        if pin.read_evidence(ROOT, version) != evidence:
+            raise ValueError('retained checksum evidence differs from the published release')
+        existing_evidence = True
+    if directory is not None and (check or check_exact or existing['version'] == version) and not existing_evidence:
+        raise ValueError('existing pin requires its original signed checksum evidence')
+    signed_digests = {target: 'sha256:' + digest for target, digest in digests.items()}
     if check:
         if existing != {'version': version, 'digests': signed_digests}:
             raise ValueError('existing pin differs from signed release')
@@ -159,29 +239,74 @@ def prepare(version, repo, check=False, check_exact=False):
         return
     if check_exact:
         raise ValueError('existing pin differs from signed release')
-    temporary = None
-    try:
-        fd, temporary = tempfile.mkstemp(prefix='.af-pin-', dir=lock.parent)
-        with os.fdopen(fd, 'wb') as stream:
+    if git_dir.stat().st_dev != lock.parent.stat().st_dev:
+        raise ValueError('pin staging and lock require the same filesystem')
+    # An abrupt kill can strand private staging here. Each invocation atomically
+    # claims a fresh directory and does not discover, reuse or delete stale names.
+    with tempfile.TemporaryDirectory(prefix='af-pin-', dir=git_dir) as scratch:
+        temporary = Path(scratch) / 'lock'
+        with temporary.open('xb') as stream:
             os.fchmod(stream.fileno(), stat.S_IMODE(metadata.st_mode))
             stream.write(after)
             stream.flush()
             os.fsync(stream.fileno())
-        owned(lock.parent, directory=True)
+        require_idle_git(git_dir)
+        if directory is not None and not existing_evidence:
+            directory.parent.mkdir(mode=0o755, exist_ok=True)
+            if owned(directory.parent, directory=True).st_dev != metadata.st_dev:
+                raise ValueError('pin staging and evidence require the same filesystem')
+            retain_evidence(directory, evidence, Path(scratch))
+            sync_directory(lock.parent)
         if owned(lock).st_ino != metadata.st_ino or lock.read_bytes() != before:
             raise ValueError('lock changed before replacement')
         os.replace(temporary, lock)
-        fd = os.open(lock.parent, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        sync_directory(lock.parent)
+
+
+def retain_evidence(directory, evidence, scratch):
+    staged = scratch / 'evidence'
+    staged.mkdir(mode=0o755)
+    for name, body in zip(pin.CHECKSUM_FILES, evidence):
+        fd = os.open(staged / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+    sync_directory(staged)
+    if os.path.lexists(directory):
+        raise ValueError('release evidence appeared during preparation')
+    staged.rename(directory)
+    sync_directory(directory.parent)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
     finally:
-        if temporary and os.path.exists(temporary):
-            os.unlink(temporary)
+        os.close(fd)
 
 
 def main():
+    if sys.argv[1:2] == ['--run-wrapper']:
+        try:
+            with checkout_lease() as (_, fd):
+                os.set_inheritable(fd, True)
+                os.environ[LEASE] = str(fd)
+                os.execvp('bash', ['bash', '-c', 'source "$1" "${@:2}"', 'pin-release',
+                                   str(ROOT / 'scripts/pin-release.sh'), *sys.argv[2:]])
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            print('pin-release: cannot acquire the private checkout lease; check ownership '
+                  'and concurrent refreshes', file=sys.stderr)
+            return 1
+    if sys.argv[1:2] == ['--commit']:
+        try:
+            with checkout_lease(int(os.environ[LEASE])) as (git_dir, _):
+                print(checkout_commit(git_dir, *sys.argv[2:4], sys.argv[4:]))
+            return 0
+        except (ValueError, OSError, KeyError, subprocess.SubprocessError):
+            print('pin-release: could not build the pin-only commit', file=sys.stderr)
+            return 1
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('version')
     parser.add_argument('--repo', required=True)

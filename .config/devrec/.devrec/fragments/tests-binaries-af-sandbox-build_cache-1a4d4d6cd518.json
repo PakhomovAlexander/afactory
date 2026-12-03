@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-sandbox-build_cache-1a4d4d6cd518",
+  "name": "tests-binaries-af-sandbox-build_cache-1a4d4d6cd518",
+  "kind": "docs",
+  "title": "tests-binaries af-sandbox::build_cache",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-sandbox::build_cache"
+  }
+}

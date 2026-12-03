@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-telemetry_streams-4f9724f1d0cf",
+  "name": "tests-modules-af-it-telemetry_streams-4f9724f1d0cf",
+  "kind": "docs",
+  "title": "tests-modules af::it telemetry_streams",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it telemetry_streams"
+  }
+}

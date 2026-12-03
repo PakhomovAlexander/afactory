@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-contracts-b143636ba8da",
+  "name": "tests-binaries-af-contracts-b143636ba8da",
+  "kind": "docs",
+  "title": "tests-binaries af-contracts",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-contracts"
+  }
+}

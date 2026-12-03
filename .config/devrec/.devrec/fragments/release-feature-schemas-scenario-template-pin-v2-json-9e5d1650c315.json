@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-scenario-template-pin-v2-json-9e5d1650c315",
+  "name": "release-feature-schemas-scenario-template-pin-v2-json-9e5d1650c315",
+  "kind": "docs",
+  "title": "release-feature schemas/scenario-template-pin-v2.json",
+  "body": "[\"af/scenario-template-pin@2\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/scenario-template-pin-v2.json"
+  }
+}

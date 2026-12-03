@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-issue-triage-ac31c14727d0",
+  "name": "shipped-schema-issue-triage-ac31c14727d0",
+  "kind": "docs",
+  "title": "shipped-schema issue-triage",
+  "body": "{\"path\": \"issue-triage-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "issue-triage"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-implementation-startup-failure-v1-json-6041ce450d37",
+  "name": "release-feature-schemas-implementation-startup-failure-v1-json-6041ce450d37",
+  "kind": "docs",
+  "title": "release-feature schemas/implementation-startup-failure-v1.json",
+  "body": "[\"af/implementation-startup-failure@1\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/implementation-startup-failure-v1.json"
+  }
+}

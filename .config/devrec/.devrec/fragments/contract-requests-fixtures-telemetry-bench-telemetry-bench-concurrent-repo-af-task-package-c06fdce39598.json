@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-telemetry-bench-telemetry-bench-concurrent-repo-af-task-package-c06fdce39598",
+  "name": "contract-requests-fixtures-telemetry-bench-telemetry-bench-concurrent-repo-af-task-package-c06fdce39598",
+  "kind": "docs",
+  "title": "contract-requests fixtures/telemetry-bench/telemetry-bench-concurrent/repo/.af/task-packages/bench/gamma/worker.toml",
+  "body": "{\"worker\": \"fixtures/telemetry-bench/telemetry-bench-concurrent/repo/.af/task-packages/bench/gamma/worker.toml\", \"outputs\": {\"result\": \"fixtures/telemetry-bench/telemetry-bench-concurrent/repo/.af/task-packages/bench/gamma/outputs/result.schema.json\"}, \"strict\": false, \"reason\": \"array without typed items has no strict projection; whole request retains kernel validation\", \"canonical\": {\"result\": \"fixtures/telemetry-bench/telemetry-bench-concurrent/repo/.af/task-packages/bench/gamma/outputs/result.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/telemetry-bench/telemetry-bench-concurrent/repo/.af/task-packages/bench/gamma/worker.toml"
+  }
+}

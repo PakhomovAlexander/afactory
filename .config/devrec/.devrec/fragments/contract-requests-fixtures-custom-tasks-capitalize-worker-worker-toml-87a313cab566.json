@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-custom-tasks-capitalize-worker-worker-toml-87a313cab566",
+  "name": "contract-requests-fixtures-custom-tasks-capitalize-worker-worker-toml-87a313cab566",
+  "kind": "docs",
+  "title": "contract-requests fixtures/custom-tasks/capitalize/worker/worker.toml",
+  "body": "{\"worker\": \"fixtures/custom-tasks/capitalize/worker/worker.toml\", \"outputs\": {\"capitalized\": \"fixtures/custom-tasks/capitalize/worker/outputs/capitalized.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"capitalized\": \"fixtures/custom-tasks/capitalize/worker/outputs/capitalized.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/custom-tasks/capitalize/worker/worker.toml"
+  }
+}

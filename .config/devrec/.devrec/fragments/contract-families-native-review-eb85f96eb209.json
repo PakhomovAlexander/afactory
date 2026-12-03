@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-families-native-review-eb85f96eb209",
+  "name": "contract-families-native-review-eb85f96eb209",
+  "kind": "docs",
+  "title": "contract-families native-review",
+  "body": "{\"name\": \"native-review\", \"reader_writer\": [\"crates/af-contracts/src/lib.rs\", \"crates/af-store/src/store/task.rs\"], \"semantic_owner\": [\"crates/af-runtime/src/task/review.rs\", \"crates/af-store/src/store/task.rs\"], \"tests\": [\"crates/af-contracts/tests/schema_parity.rs\", \"crates/af-store/tests/it/canonical_identity.rs\"], \"schemas\": [\"schemas/change-attestation-v1.json\", \"schemas/change-set-v1-conformance.json\", \"schemas/change-set-v1.json\", \"schemas/demand-set-v1.json\", \"schemas/demand-v1.json\", \"schemas/demand-waiver-v1.json\", \"schemas/evidence-reuse-admission-v1.json\", \"schemas/evidence-satisfaction-v1.json\", \"schemas/evidence-v1.json\", \"schemas/finding-disposition-v1.json\", \"schemas/finding-grouping-v1.json\", \"schemas/finding-report-v1-conformance.json\", \"schemas/finding-report-v1.json\", \"schemas/finding-resolution-v1.json\", \"schemas/finding-set-v1.json\", \"schemas/review-decision-context-v1.json\", \"schemas/review-decisions-v1.json\", \"schemas/review-history-v1.json\", \"schemas/review-ledger-v3.json\", \"schemas/review-slice-v1.json\", \"schemas/semantic-closure-v1.json\", \"schemas/shard-set-v1.json\", \"schemas/slice-set-v1.json\", \"schemas/subject-v1.json\", \"schemas/task-review-accounting-v1.json\", \"schemas/task-review-assignment-v1.json\", \"schemas/task-review-claims-v1.json\", \"schemas/task-review-commit-v1.json\", \"schemas/task-review-conclusion-v1.json\", \"schemas/task-review-continuation-v1.json\", \"schemas/task-review-findings-v1.json\", \"schemas/task-review-integration-v1.json\", \"schemas/task-review-proposal-v1.json\", \"schemas/task-review-round-v1.json\", \"schemas/task-review-subject-v3.json\"]}",
+  "metadata": {
+    "family": "contract-families",
+    "key": "native-review"
+  }
+}

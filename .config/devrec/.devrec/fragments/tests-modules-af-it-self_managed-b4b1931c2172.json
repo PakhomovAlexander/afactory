@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-self_managed-b4b1931c2172",
+  "name": "tests-modules-af-it-self_managed-b4b1931c2172",
+  "kind": "docs",
+  "title": "tests-modules af::it self_managed",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it self_managed"
+  }
+}

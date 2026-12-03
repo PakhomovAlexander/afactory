@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-source-git-it-tree_diff-ab58472f8334",
+  "name": "tests-modules-af-source-git-it-tree_diff-ab58472f8334",
+  "kind": "docs",
+  "title": "tests-modules af-source-git::it tree_diff",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-source-git::it tree_diff"
+  }
+}

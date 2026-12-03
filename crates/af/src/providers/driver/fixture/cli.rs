@@ -69,35 +69,36 @@ impl Machine {
 
     fn cli(&self, cwd: &Path, args: &[&str]) -> Output {
         let root = self.root.path();
-        Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", CHILD, "--nocapture"])
-            .current_dir(cwd)
-            .env_clear()
-            .env(ARGV_ENV, json!(args).to_string())
-            .env("HOME", &self.home)
-            .env("AF_TEST_WAKE_ACCOUNT_HOME", &self.home)
-            .env("USER", "fixture")
-            .env("XDG_CONFIG_HOME", root.join("config"))
-            .env("XDG_CACHE_HOME", root.join("cache"))
-            .env("XDG_DATA_HOME", root.join("data"))
-            .env("XDG_STATE_HOME", root.join("state-home"))
-            .env("TMPDIR", root)
-            .env(
-                "PATH",
-                std::env::join_paths([
-                    self.bin.as_path(),
-                    Path::new("/usr/bin"),
-                    Path::new("/bin"),
-                ])
-                .unwrap(),
-            )
-            .env("AF_PROVIDERS_FILE", &self.registry)
-            .env("AF_SELF_OFFLINE", "1")
-            .env("AF_TEST_DETECT_SYSTEM_DIRS", "")
-            .env("AF_TEST_PROVIDER_PROBE_TIMEOUT_MS", "120000")
-            .env("AF_STORAGE__MIN_FREE_BYTES", "0B")
-            .output()
-            .unwrap()
+        af_process::reap::output(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CHILD, "--nocapture"])
+                .current_dir(cwd)
+                .env_clear()
+                .env(ARGV_ENV, json!(args).to_string())
+                .env("HOME", &self.home)
+                .env("AF_TEST_WAKE_ACCOUNT_HOME", &self.home)
+                .env("USER", "fixture")
+                .env("XDG_CONFIG_HOME", root.join("config"))
+                .env("XDG_CACHE_HOME", root.join("cache"))
+                .env("XDG_DATA_HOME", root.join("data"))
+                .env("XDG_STATE_HOME", root.join("state-home"))
+                .env("TMPDIR", root)
+                .env(
+                    "PATH",
+                    std::env::join_paths([
+                        self.bin.as_path(),
+                        Path::new("/usr/bin"),
+                        Path::new("/bin"),
+                    ])
+                    .unwrap(),
+                )
+                .env("AF_PROVIDERS_FILE", &self.registry)
+                .env("AF_SELF_OFFLINE", "1")
+                .env("AF_TEST_DETECT_SYSTEM_DIRS", "")
+                .env("AF_TEST_PROVIDER_PROBE_TIMEOUT_MS", "120000")
+                .env("AF_STORAGE__MIN_FREE_BYTES", "0B"),
+        )
+        .unwrap()
     }
 
     fn provider(&self, args: &[&str]) -> Output {
@@ -330,13 +331,14 @@ fn fixture_repo(root: &Path, projection: Projection) -> PathBuf {
         ],
     ] {
         success(
-            &Command::new("git")
-                .current_dir(&repo)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .args(args)
-                .output()
-                .unwrap(),
+            &af_process::reap::output(
+                Command::new("git")
+                    .current_dir(&repo)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .args(args),
+            )
+            .unwrap(),
         );
     }
     repo

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-scenario-driver-6d54d689715e",
+  "name": "shipped-schema-scenario-driver-6d54d689715e",
+  "kind": "docs",
+  "title": "shipped-schema scenario-driver",
+  "body": "{\"path\": \"scenario-driver-v2.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "scenario-driver"
+  }
+}

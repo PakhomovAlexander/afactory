@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-error-ca00fccfb408",
+  "name": "shipped-schema-error-ca00fccfb408",
+  "kind": "docs",
+  "title": "shipped-schema error",
+  "body": "{\"path\": \"error-v2.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "error"
+  }
+}

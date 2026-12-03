@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_initial_range-ee612f9149ff",
+  "name": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_initial_range-ee612f9149ff",
+  "kind": "docs",
+  "title": "tests-exact af::bin/af self_optimizer::optimization_adapters::tests::codex_initial_range_attributes_no_unscoped_count_or_span_before_session_metadata",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af::bin/af self_optimizer::optimization_adapters::tests::codex_initial_range_attributes_no_unscoped_count_or_span_before_session_metadata"
+  }
+}

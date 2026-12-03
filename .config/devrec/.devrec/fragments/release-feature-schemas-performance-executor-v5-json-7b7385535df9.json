@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-performance-executor-v5-json-7b7385535df9",
+  "name": "release-feature-schemas-performance-executor-v5-json-7b7385535df9",
+  "kind": "docs",
+  "title": "release-feature schemas/performance-executor-v5.json",
+  "body": "[\"af.perf-executor/5\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/performance-executor-v5.json"
+  }
+}

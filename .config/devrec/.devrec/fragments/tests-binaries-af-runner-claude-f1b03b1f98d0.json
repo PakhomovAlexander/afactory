@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-runner-claude-f1b03b1f98d0",
+  "name": "tests-binaries-af-runner-claude-f1b03b1f98d0",
+  "kind": "docs",
+  "title": "tests-binaries af-runner-claude",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-runner-claude"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-scenario-roadmap-proposal-3f242f5ad449",
+  "name": "shipped-schema-scenario-roadmap-proposal-3f242f5ad449",
+  "kind": "docs",
+  "title": "shipped-schema scenario-roadmap-proposal",
+  "body": "{\"path\": \"scenario-roadmap-proposal-v2.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "scenario-roadmap-proposal"
+  }
+}

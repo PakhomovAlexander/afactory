@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-ant-state-8125eac81a46",
+  "name": "shipped-schema-ant-state-8125eac81a46",
+  "kind": "docs",
+  "title": "shipped-schema ant-state",
+  "body": "{\"path\": \"ant-state-v14.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "ant-state"
+  }
+}

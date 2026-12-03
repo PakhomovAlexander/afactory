@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-process-8d9df6568625",
+  "name": "tests-binaries-af-process-8d9df6568625",
+  "kind": "docs",
+  "title": "tests-binaries af-process",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-process"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-parallel-b63268e46862",
+  "name": "tests-binaries-af-parallel-b63268e46862",
+  "kind": "docs",
+  "title": "tests-binaries af-parallel",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-parallel"
+  }
+}

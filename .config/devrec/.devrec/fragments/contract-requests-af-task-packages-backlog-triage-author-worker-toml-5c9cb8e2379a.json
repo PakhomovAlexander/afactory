@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-af-task-packages-backlog-triage-author-worker-toml-5c9cb8e2379a",
+  "name": "contract-requests-af-task-packages-backlog-triage-author-worker-toml-5c9cb8e2379a",
+  "kind": "docs",
+  "title": "contract-requests .af/task-packages/backlog/triage-author/worker.toml",
+  "body": "{\"worker\": \".af/task-packages/backlog/triage-author/worker.toml\", \"outputs\": {\"draft\": \".af/task-packages/backlog/triage-author/outputs/draft.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"draft\": \"schemas/document-draft-v3.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": ".af/task-packages/backlog/triage-author/worker.toml"
+  }
+}

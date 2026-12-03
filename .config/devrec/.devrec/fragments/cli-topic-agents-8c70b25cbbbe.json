@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "cli-topic-agents-8c70b25cbbbe",
+  "name": "cli-topic-agents-8c70b25cbbbe",
+  "kind": "docs",
+  "title": "cli-topic agents",
+  "body": "{\"order\": 11, \"description\": \"Driving af from an agent: plan, run, findings, diff, materialize, deliver, report\", \"constant\": \"AGENTS\"}",
+  "metadata": {
+    "family": "cli-topic",
+    "key": "agents"
+  }
+}

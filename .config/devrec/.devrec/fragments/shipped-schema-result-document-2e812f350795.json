@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-result-document-2e812f350795",
+  "name": "shipped-schema-result-document-2e812f350795",
+  "kind": "docs",
+  "title": "shipped-schema result-document",
+  "body": "{\"path\": \"result-document-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "result-document"
+  }
+}

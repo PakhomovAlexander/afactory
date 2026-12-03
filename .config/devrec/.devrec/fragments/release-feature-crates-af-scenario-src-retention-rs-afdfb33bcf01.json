@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-crates-af-scenario-src-retention-rs-afdfb33bcf01",
+  "name": "release-feature-crates-af-scenario-src-retention-rs-afdfb33bcf01",
+  "kind": "docs",
+  "title": "release-feature crates/af-scenario/src/retention.rs",
+  "body": "[\"settlement\", \"capacity\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "crates/af-scenario/src/retention.rs"
+  }
+}

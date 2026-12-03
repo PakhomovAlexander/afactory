@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_cumulative_sn-d9d714115f9d",
+  "name": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_cumulative_sn-d9d714115f9d",
+  "kind": "docs",
+  "title": "tests-exact af::bin/af self_optimizer::optimization_adapters::tests::codex_cumulative_snapshots_report_exact_session_maxima_and_spans_without_content",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af::bin/af self_optimizer::optimization_adapters::tests::codex_cumulative_snapshots_report_exact_session_maxima_and_spans_without_content"
+  }
+}

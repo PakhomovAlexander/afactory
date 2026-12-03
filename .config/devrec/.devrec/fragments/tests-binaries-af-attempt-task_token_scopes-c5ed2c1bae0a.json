@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-attempt-task_token_scopes-c5ed2c1bae0a",
+  "name": "tests-binaries-af-attempt-task_token_scopes-c5ed2c1bae0a",
+  "kind": "docs",
+  "title": "tests-binaries af-attempt::task_token_scopes",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-attempt::task_token_scopes"
+  }
+}

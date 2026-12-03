@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-ant-list-ece3899e7ec0",
+  "name": "shipped-schema-ant-list-ece3899e7ec0",
+  "kind": "docs",
+  "title": "shipped-schema ant-list",
+  "body": "{\"path\": \"ant-list-v14.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "ant-list"
+  }
+}

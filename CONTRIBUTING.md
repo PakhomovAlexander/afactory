@@ -449,7 +449,7 @@ classes are reported as NOT RUN. `no-perf` also exempts the separate Performance
 based on the whole change and record the coverage decision for reviewers.
 
 Every integration module/binary and Python test script needs a reviewed entry in
-`.config/test-classes.json`; new internal modules of registered unit binaries follow their documented
+[the test-class records](.config/devrec/README.md); new internal modules of registered binaries follow their documented
 component default unless overridden. Tests of help/errors/navigation belong to uix; complete workflows
 belong to e2e even if they assert output. Keep nextest exclusive scheduling independent of class.
 A test listed in `.config/test-quarantine.json` classifies as `quarantine`, which no plan selects,
@@ -498,9 +498,14 @@ After the release PR merges and publication succeeds, the release workflow opens
 PR from `release/pin-vVERSION` to `main`. **Review its CI and merge that PR too**: publication
 alone does not pin this repository. The pin binds every target's exact signed archive digest;
 only `.af/af.lock`'s `[af]` and `[af.digests]` may change. No release automation pushes to main.
+Release-target records select the next build matrix. Release preparation records that matrix's
+target inventory in the new version's changelog section, and the release resolver checks it
+against the reviewed release source. The offline pin check uses the inventory for the pinned
+version. The cold check uses release metadata and byte-identical DevRec inputs from the reviewed
+PR base. A PR that changes DevRec inputs uses ordinary validation.
 `scripts/prepare-release-pin.py` reads the explicitly selected published release through GitHub,
 verifies `SHA256SUMS` with the repository's trusted Minisign key and its signed version comment,
-and checks the complete target inventory. Archive-only signed releases such as RC3 are supported;
+and checks the complete inventory recorded for that version. Archive-only signed releases are supported;
 when provenance is declared, its signed digest and repository/version identity must also match.
 It atomically replaces only the two pin tables, preserving all other lock bytes, policy, catalog
 and Worker pins. It never runs `af onboard`, requires a managed receipt, or installs or activates
@@ -528,9 +533,15 @@ current main as parent and exact equality to a fresh signed release refresh. Clo
 PRs are refused, never recreated. Main moving before branch creation restarts preparation up to
 three times; an existing branch on older main, or main moving after branch publication, requires
 human review/rebase of the one PR. The script never force-pushes. If main already has the complete
-pin, rerunning is a no-op; a newer main pin is never downgraded. Without `--pr`, `scripts/pin-release.sh VERSION` prepares the lock in a
-clean checkout for a manual PR; it does not publish. Merge the pin PR before another release would
-put the lock more than one non-yanked release behind (`scripts/af-pin.py --check`).
+pin, rerunning is a no-op. A newer main pin is never downgraded. Without `--pr`,
+`scripts/pin-release.sh VERSION` prepares the lock in a clean checkout for a manual PR.
+Rerun the same command after an interruption, or rerun the manual command before committing.
+The retry verifies the exact publication and any retained checksum evidence. An automated retry
+with pending files must still be on the detached main snapshot selected by the previous run.
+Concurrent refreshes, staged changes and unrelated working-tree changes are refused. Temporary
+staging lives in private Git metadata, so interrupted staging does not dirty the checkout.
+Merge the pin PR before another release would put the lock more than one non-yanked release
+behind (`scripts/af-pin.py --check`).
 
 See [the complete class design](docs/test-classes.md) for precedence, catalog policy, retained evidence
 and `scripts/test-classes.py report --replay` commands. Real class timing reports keep wall time,

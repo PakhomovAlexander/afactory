@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_repeated_decl-7f5721b0cca4",
+  "name": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_repeated_decl-7f5721b0cca4",
+  "kind": "docs",
+  "title": "tests-exact af::bin/af self_optimizer::optimization_adapters::tests::codex_repeated_declared_metadata_does_not_clear_quarantine_before_a_foreign_count",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af::bin/af self_optimizer::optimization_adapters::tests::codex_repeated_declared_metadata_does_not_clear_quarantine_before_a_foreign_count"
+  }
+}

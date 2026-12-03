@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-ignored-af-store-cas-tests-bench_put_throughput-e7445d8da1c1",
+  "name": "tests-ignored-af-store-cas-tests-bench_put_throughput-e7445d8da1c1",
+  "kind": "docs",
+  "title": "tests-ignored af-store cas::tests::bench_put_throughput",
+  "body": "\"manual-measurement\"",
+  "metadata": {
+    "family": "tests-ignored",
+    "key": "af-store cas::tests::bench_put_throughput"
+  }
+}

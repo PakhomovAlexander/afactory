@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-provider_live_smoke-85e18ff48ee6",
+  "name": "tests-modules-af-it-provider_live_smoke-85e18ff48ee6",
+  "kind": "docs",
+  "title": "tests-modules af::it provider_live_smoke",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it provider_live_smoke"
+  }
+}

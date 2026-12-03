@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-hosted_checks-telemetry-runtime-smoke-7e197a01b083",
+  "name": "tests-hosted_checks-telemetry-runtime-smoke-7e197a01b083",
+  "kind": "docs",
+  "title": "tests-hosted_checks telemetry-runtime-smoke",
+  "body": "\"perf\"",
+  "metadata": {
+    "family": "tests-hosted_checks",
+    "key": "telemetry-runtime-smoke"
+  }
+}

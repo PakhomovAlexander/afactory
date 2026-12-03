@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-backlog-collected-batch-e2ccc9f2c3a6",
+  "name": "shipped-schema-backlog-collected-batch-e2ccc9f2c3a6",
+  "kind": "docs",
+  "title": "shipped-schema backlog-collected-batch",
+  "body": "{\"path\": \"backlog-collected-batch-v3.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "backlog-collected-batch"
+  }
+}

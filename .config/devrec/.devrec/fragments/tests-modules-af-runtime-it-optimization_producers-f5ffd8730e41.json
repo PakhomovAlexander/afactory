@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-runtime-it-optimization_producers-f5ffd8730e41",
+  "name": "tests-modules-af-runtime-it-optimization_producers-f5ffd8730e41",
+  "kind": "docs",
+  "title": "tests-modules af-runtime::it optimization_producers",
+  "body": "\"perf\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-runtime::it optimization_producers"
+  }
+}

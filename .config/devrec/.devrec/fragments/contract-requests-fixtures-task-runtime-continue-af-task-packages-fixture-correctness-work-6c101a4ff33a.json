@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-task-runtime-continue-af-task-packages-fixture-correctness-work-6c101a4ff33a",
+  "name": "contract-requests-fixtures-task-runtime-continue-af-task-packages-fixture-correctness-work-6c101a4ff33a",
+  "kind": "docs",
+  "title": "contract-requests fixtures/task-runtime/continue/.af/task-packages/fixture/correctness/worker.toml",
+  "body": "{\"worker\": \"fixtures/task-runtime/continue/.af/task-packages/fixture/correctness/worker.toml\", \"outputs\": {\"result\": \"fixtures/task-runtime/continue/.af/task-packages/fixture/correctness/outputs/result.schema.json\"}, \"strict\": false, \"reason\": \"array without typed items has no strict projection; whole request retains kernel validation\", \"canonical\": {\"result\": \"fixtures/task-runtime/continue/.af/task-packages/fixture/correctness/outputs/result.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/task-runtime/continue/.af/task-packages/fixture/correctness/worker.toml"
+  }
+}

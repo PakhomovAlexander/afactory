@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-undeclared_af_paths-fd7de34a1641",
+  "name": "tests-modules-af-it-undeclared_af_paths-fd7de34a1641",
+  "kind": "docs",
+  "title": "tests-modules af::it undeclared_af_paths",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it undeclared_af_paths"
+  }
+}

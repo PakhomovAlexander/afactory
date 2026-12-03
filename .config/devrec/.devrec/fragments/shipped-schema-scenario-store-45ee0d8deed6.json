@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-scenario-store-45ee0d8deed6",
+  "name": "shipped-schema-scenario-store-45ee0d8deed6",
+  "kind": "docs",
+  "title": "shipped-schema scenario-store",
+  "body": "{\"path\": \"scenario-store-v18.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "scenario-store"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-source-git-it-git_deadline-106e300da679",
+  "name": "tests-modules-af-source-git-it-git_deadline-106e300da679",
+  "kind": "docs",
+  "title": "tests-modules af-source-git::it git_deadline",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-source-git::it git_deadline"
+  }
+}

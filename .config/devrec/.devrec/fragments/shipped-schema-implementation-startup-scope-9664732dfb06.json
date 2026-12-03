@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-implementation-startup-scope-9664732dfb06",
+  "name": "shipped-schema-implementation-startup-scope-9664732dfb06",
+  "kind": "docs",
+  "title": "shipped-schema implementation-startup-scope",
+  "body": "{\"path\": \"implementation-startup-scope-v2.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "implementation-startup-scope"
+  }
+}

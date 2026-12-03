@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-lock_af_version-f9778e268e89",
+  "name": "tests-modules-af-it-lock_af_version-f9778e268e89",
+  "kind": "docs",
+  "title": "tests-modules af::it lock_af_version",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it lock_af_version"
+  }
+}

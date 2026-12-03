@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-self-optimizer-catalog-optimization-check-candidate-worker-toml-6e4d6e778cc7",
+  "name": "contract-requests-fixtures-self-optimizer-catalog-optimization-check-candidate-worker-toml-6e4d6e778cc7",
+  "kind": "docs",
+  "title": "contract-requests fixtures/self-optimizer/catalog/optimization-check-candidate/worker.toml",
+  "body": "{\"worker\": \"fixtures/self-optimizer/catalog/optimization-check-candidate/worker.toml\", \"outputs\": {\"receipt\": \"fixtures/self-optimizer/catalog/optimization-check-candidate/outputs/receipt.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"receipt\": \"fixtures/self-optimizer/catalog/optimization-check-candidate/outputs/receipt.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/self-optimizer/catalog/optimization-check-candidate/worker.toml"
+  }
+}

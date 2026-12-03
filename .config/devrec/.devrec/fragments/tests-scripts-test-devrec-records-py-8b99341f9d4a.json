@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-devrec-records-py-8b99341f9d4a",
+  "name": "tests-scripts-test-devrec-records-py-8b99341f9d4a",
+  "kind": "docs",
+  "title": "tests-scripts test-devrec-records.py",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-devrec-records.py"
+  }
+}

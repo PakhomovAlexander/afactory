@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-ant-inspection-v9-json-7804c6ee8f35",
+  "name": "release-feature-schemas-ant-inspection-v9-json-7804c6ee8f35",
+  "kind": "docs",
+  "title": "release-feature schemas/ant-inspection-v9.json",
+  "body": "[\"af/ant-inspection@9\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/ant-inspection-v9.json"
+  }
+}

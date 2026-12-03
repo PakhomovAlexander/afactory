@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-target-x86_64-unknown-linux-musl",
+  "name": "release-target-x86_64-unknown-linux-musl",
+  "kind": "docs",
+  "title": "release-target x86_64-unknown-linux-musl",
+  "body": "{\"cross\": \"zig\", \"order\": 20, \"os\": \"ubuntu-24.04\"}",
+  "metadata": {
+    "family": "release-target",
+    "key": "x86_64-unknown-linux-musl"
+  }
+}

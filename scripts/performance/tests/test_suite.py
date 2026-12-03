@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import unittest
 
@@ -187,7 +188,10 @@ class Registry(unittest.TestCase):
             if recipe["builder"] == "cargo_zigbuild":
                 self.assertEqual((recipe["cargo_zigbuild"], recipe["zig"]), (zigbuild, zig))
         shipping = self.suite.doc["recipes"]["linux_musl_shipping"]
-        self.assertIn(shipping["target"], release)
+        self.assertIn('fromJSON(needs.resolve.outputs.build_matrix)', release)
+        targets = json.loads(subprocess.check_output(
+            [sys.executable, "-I", os.path.join(ROOT, "scripts/release_policy.py"), "--matrix"]))
+        self.assertIn(shipping["target"], [row["target"] for row in targets["include"]])
 
     def test_product_constraints_match_the_production_source(self):
         lease = read(os.path.join(ROOT, "crates/af-runtime/src/task/lease.rs")).decode()

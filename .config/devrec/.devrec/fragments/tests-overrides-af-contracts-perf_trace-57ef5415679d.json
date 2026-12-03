@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-overrides-af-contracts-perf_trace-57ef5415679d",
+  "name": "tests-overrides-af-contracts-perf_trace-57ef5415679d",
+  "kind": "docs",
+  "title": "tests-overrides af-contracts perf_trace::",
+  "body": "\"perf\"",
+  "metadata": {
+    "family": "tests-overrides",
+    "key": "af-contracts perf_trace::"
+  }
+}

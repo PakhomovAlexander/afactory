@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-task_selection-8f4dbc395e8a",
+  "name": "tests-modules-af-it-task_selection-8f4dbc395e8a",
+  "kind": "docs",
+  "title": "tests-modules af::it task_selection",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it task_selection"
+  }
+}

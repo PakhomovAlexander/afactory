@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-ci-observe-occurrence-3128f33e60d2",
+  "name": "shipped-schema-ci-observe-occurrence-3128f33e60d2",
+  "kind": "docs",
+  "title": "shipped-schema ci-observe-occurrence",
+  "body": "{\"path\": \"ci-observe-occurrence-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "ci-observe-occurrence"
+  }
+}

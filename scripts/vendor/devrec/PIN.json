@@ -1,0 +1,21 @@
+{
+  "repository": "https://github.com/PakhomovAlexander/devrec",
+  "commit": "c6b232a9fff61617d7b0a72398582113405adee3",
+  "git_blobs": {
+    "Cargo.toml": "3f61f1e5058abd4222b40520c2f1f91bebb7f441",
+    "integration/reconciliation/kind/kind.toml": "1bafc126a2d31c0ff5264a4de4438ada773f93aa",
+    "integration/reconciliation/kind/structured.json": "efe486d0d33a1c7c3d6e209fa7e09876e27bd25a",
+    "integration/reconciliation/pipeline/pipeline.toml": "e86b0bc0fc1751c31d9359828ca0d6c619279c24",
+    "integration/reconciliation/worker/input.schema.json": "7a40830c0710e5df7bc2cf8bed7e7fecac4888e2",
+    "integration/reconciliation/worker/instructions.md": "55269bec014ce5a5c3d68cb01f36716637c0f083",
+    "integration/reconciliation/worker/outputs/reconciliation.schema.json": "2a7546d6e4b8d316dc8c33e55161649e898314e0",
+    "integration/reconciliation/worker/worker.toml": "0b2bd4e9d2c67df98d1781b326152599f27a772c",
+    "src/af.rs": "3f6213e68d8276eaf2a9077f23028e75754b692a",
+    "src/bundle.rs": "0da87f5c44dea65049bdacdf49592d83e7159025",
+    "src/core.rs": "da47d0428f0afeabb52b8e20628c416c897a4652",
+    "src/lib.rs": "f2006fe57d40be3ac54f3c721bcb92d9f837e8f2",
+    "src/main.rs": "7e567ae7f261e5b7255250660dfdfa2c21b0def8",
+    "src/release.rs": "e9f7ee125af1dc9b2f78d415647d8cbc51f31ae4",
+    "src/store.rs": "74bf66f4723ffe16ffb9e99470d2d433ed7c4c59"
+  }
+}

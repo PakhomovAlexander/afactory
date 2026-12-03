@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "cli-topic-layers-e3b816898ca5",
+  "name": "cli-topic-layers-e3b816898ca5",
+  "kind": "docs",
+  "title": "cli-topic layers",
+  "body": "{\"order\": 3, \"description\": \"The configuration ladder and where each file lives\", \"constant\": \"LAYERS\"}",
+  "metadata": {
+    "family": "cli-topic",
+    "key": "layers"
+  }
+}

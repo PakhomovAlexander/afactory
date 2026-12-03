@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-hosted_checks-telemetry-build-smoke-e3f3f0846197",
+  "name": "tests-hosted_checks-telemetry-build-smoke-e3f3f0846197",
+  "kind": "docs",
+  "title": "tests-hosted_checks telemetry-build-smoke",
+  "body": "\"perf\"",
+  "metadata": {
+    "family": "tests-hosted_checks",
+    "key": "telemetry-build-smoke"
+  }
+}

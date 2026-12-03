@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-telemetry-it-subscriber-a1b9fa92dbc9",
+  "name": "tests-modules-af-telemetry-it-subscriber-a1b9fa92dbc9",
+  "kind": "docs",
+  "title": "tests-modules af-telemetry::it subscriber",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-telemetry::it subscriber"
+  }
+}

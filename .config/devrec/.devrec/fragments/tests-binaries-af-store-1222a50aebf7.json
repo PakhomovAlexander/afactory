@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-store-1222a50aebf7",
+  "name": "tests-binaries-af-store-1222a50aebf7",
+  "kind": "docs",
+  "title": "tests-binaries af-store",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-store"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-worker-knowledge-worker-toml-522fcecaaea1",
+  "name": "contract-requests-fixtures-worker-knowledge-worker-toml-522fcecaaea1",
+  "kind": "docs",
+  "title": "contract-requests fixtures/worker-knowledge/worker.toml",
+  "body": "{\"worker\": \"fixtures/worker-knowledge/worker.toml\", \"outputs\": {\"output\": \"fixtures/worker-knowledge/outputs/output.schema.json\", \"knowledge_query\": \"fixtures/worker-knowledge/outputs/knowledge_query.schema.json\", \"notes\": \"fixtures/worker-knowledge/outputs/notes.schema.json\"}, \"strict\": false, \"reason\": \"notes: open map remains kernel-owned\", \"canonical\": {\"output\": \"fixtures/worker-knowledge/outputs/output.schema.json\", \"knowledge_query\": \"schemas/knowledge-query-v1.json\", \"notes\": \"fixtures/worker-knowledge/outputs/notes.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/worker-knowledge/worker.toml"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-task_outcomes-dd947192e185",
+  "name": "tests-modules-af-it-task_outcomes-dd947192e185",
+  "kind": "docs",
+  "title": "tests-modules af::it task_outcomes",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it task_outcomes"
+  }
+}

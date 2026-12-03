@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-backlog-configured-state-v2-json-f080f54bd9a9",
+  "name": "release-feature-schemas-backlog-configured-state-v2-json-f080f54bd9a9",
+  "kind": "docs",
+  "title": "release-feature schemas/backlog-configured-state-v2.json",
+  "body": "[\"af/backlog-configured-state@2\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/backlog-configured-state-v2.json"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-crates-af-scenario-src-template-rs-e2b1f8e3d09b",
+  "name": "release-feature-crates-af-scenario-src-template-rs-e2b1f8e3d09b",
+  "kind": "docs",
+  "title": "release-feature crates/af-scenario/src/template.rs",
+  "body": "[\"af/scenario-task-template@2\", \"pub authority_id: String\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "crates/af-scenario/src/template.rs"
+  }
+}

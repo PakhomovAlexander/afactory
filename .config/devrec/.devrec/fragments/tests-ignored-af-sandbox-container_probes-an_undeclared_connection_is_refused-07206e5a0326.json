@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-ignored-af-sandbox-container_probes-an_undeclared_connection_is_refused-07206e5a0326",
+  "name": "tests-ignored-af-sandbox-container_probes-an_undeclared_connection_is_refused-07206e5a0326",
+  "kind": "docs",
+  "title": "tests-ignored af-sandbox::container_probes an_undeclared_connection_is_refused",
+  "body": "\"live-container\"",
+  "metadata": {
+    "family": "tests-ignored",
+    "key": "af-sandbox::container_probes an_undeclared_connection_is_refused"
+  }
+}

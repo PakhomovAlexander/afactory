@@ -472,8 +472,11 @@ def project(base, *, script=True):
     for name in names:
         shutil.copyfile(ROOT / 'scripts' / name, repo / 'scripts' / name)
     # The test recipe starts nextest through the quarantine exclusion, which reads these.
-    for name in ('nextest.toml', 'test-classes.json'):
-        shutil.copyfile(ROOT / '.config' / name, repo / '.config' / name)
+    shutil.copyfile(ROOT / '.config/nextest.toml', repo / '.config/nextest.toml')
+    shutil.copyfile(ROOT / 'scripts/devrec_records.py', repo / 'scripts/devrec_records.py')
+    shutil.copytree(ROOT / '.config/devrec', repo / '.config/devrec')
+    shutil.copytree(ROOT / 'scripts/vendor/devrec', repo / 'scripts/vendor/devrec')
+    shutil.copyfile(ROOT / 'rust-toolchain.toml', repo / 'rust-toolchain.toml')
     # An empty quarantine, not this repository's: its identities name binaries this project
     # does not have.
     (repo / '.config' / 'test-quarantine.json').write_text(
@@ -496,6 +499,14 @@ def environment(base, exit_code, junit_path=None):
     """A clean environment whose `cargo` is the stand-in, exiting with `exit_code`."""
     env = {'PATH': f'{base / "bin"}{os.pathsep}{os.environ["PATH"]}', 'LC_ALL': 'C',
            'HOME': str(base), 'FAKE_EXIT': str(exit_code)}
+    env.update(CARGO=shutil.which(os.environ.get('CARGO', 'cargo')),
+               CARGO_HOME=os.environ.get('CARGO_HOME', str(Path.home() / '.cargo')),
+               RUSTUP_HOME=os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup')),
+               AF_DEVREC_TARGET_DIR=(os.environ.get('AF_DEVREC_TARGET_DIR') or os.environ.get('AF_GATE_TARGET_DIR')
+                                     or os.environ.get('CARGO_TARGET_DIR')
+                                     or os.environ.get('AF_CHECK_SCRATCH') or str(ROOT / 'target')))
+    if 'CARGO_NET_OFFLINE' in os.environ:
+        env['CARGO_NET_OFFLINE'] = os.environ['CARGO_NET_OFFLINE']
     if junit_path:
         env['FAKE_JUNIT'] = str(junit_path)
     return env

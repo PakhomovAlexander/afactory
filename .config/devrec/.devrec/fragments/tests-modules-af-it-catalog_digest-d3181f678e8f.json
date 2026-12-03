@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-catalog_digest-d3181f678e8f",
+  "name": "tests-modules-af-it-catalog_digest-d3181f678e8f",
+  "kind": "docs",
+  "title": "tests-modules af::it catalog_digest",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it catalog_digest"
+  }
+}

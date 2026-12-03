@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-task-findings-71fd8646bb43",
+  "name": "shipped-schema-task-findings-71fd8646bb43",
+  "kind": "docs",
+  "title": "shipped-schema task-findings",
+  "body": "{\"path\": \"task-findings-v3.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "task-findings"
+  }
+}

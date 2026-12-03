@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "cli-topic-self-06c604b332b3",
+  "name": "cli-topic-self-06c604b332b3",
+  "kind": "docs",
+  "title": "cli-topic self",
+  "body": "{\"order\": 12, \"description\": \"Installing, updating, pinning, and removing af\", \"constant\": \"SELF_TOPIC\"}",
+  "metadata": {
+    "family": "cli-topic",
+    "key": "self"
+  }
+}

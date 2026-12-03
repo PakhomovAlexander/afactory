@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-release-contract-py-25142cf7f63d",
+  "name": "tests-scripts-test-release-contract-py-25142cf7f63d",
+  "kind": "docs",
+  "title": "tests-scripts test-release-contract.py",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-release-contract.py"
+  }
+}

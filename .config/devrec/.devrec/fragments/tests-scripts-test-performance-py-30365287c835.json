@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-performance-py-30365287c835",
+  "name": "tests-scripts-test-performance-py-30365287c835",
+  "kind": "docs",
+  "title": "tests-scripts test-performance.py",
+  "body": "\"perf\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-performance.py"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-self-optimizer-catalog-optimization-light-propose-worker-toml-5ddfe1df2f06",
+  "name": "contract-requests-fixtures-self-optimizer-catalog-optimization-light-propose-worker-toml-5ddfe1df2f06",
+  "kind": "docs",
+  "title": "contract-requests fixtures/self-optimizer/catalog/optimization-light-propose/worker.toml",
+  "body": "{\"worker\": \"fixtures/self-optimizer/catalog/optimization-light-propose/worker.toml\", \"outputs\": {\"proposal\": \"fixtures/self-optimizer/catalog/optimization-light-propose/outputs/proposal.schema.json\"}, \"strict\": false, \"reason\": \"proposal: local reference/definitions remain kernel-owned\", \"canonical\": {\"proposal\": \"fixtures/self-optimizer/catalog/optimization-light-propose/outputs/proposal.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/self-optimizer/catalog/optimization-light-propose/worker.toml"
+  }
+}

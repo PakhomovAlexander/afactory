@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-git-candidate-source-request-v2-json-37b4a7efd0f5",
+  "name": "release-feature-schemas-git-candidate-source-request-v2-json-37b4a7efd0f5",
+  "kind": "docs",
+  "title": "release-feature schemas/git-candidate-source-request-v2.json",
+  "body": "[\"af/git-candidate-source-request@2\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/git-candidate-source-request-v2.json"
+  }
+}

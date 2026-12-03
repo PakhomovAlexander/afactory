@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_declared_sess-7a9d4d378539",
+  "name": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_declared_sess-7a9d4d378539",
+  "kind": "docs",
+  "title": "tests-exact af::bin/af self_optimizer::optimization_adapters::tests::codex_declared_session_usage_with_malformed_project_evidence_keeps_the_quarantine",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af::bin/af self_optimizer::optimization_adapters::tests::codex_declared_session_usage_with_malformed_project_evidence_keeps_the_quarantine"
+  }
+}

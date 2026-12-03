@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-backlog-jira-destination-v1-json-9a041adaaa83",
+  "name": "release-feature-schemas-backlog-jira-destination-v1-json-9a041adaaa83",
+  "kind": "docs",
+  "title": "release-feature schemas/backlog-jira-destination-v1.json",
+  "body": "[\"af/backlog-jira-destination@1\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/backlog-jira-destination-v1.json"
+  }
+}

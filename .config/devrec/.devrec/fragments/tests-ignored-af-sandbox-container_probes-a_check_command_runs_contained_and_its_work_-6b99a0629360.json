@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-ignored-af-sandbox-container_probes-a_check_command_runs_contained_and_its_work_-6b99a0629360",
+  "name": "tests-ignored-af-sandbox-container_probes-a_check_command_runs_contained_and_its_work_-6b99a0629360",
+  "kind": "docs",
+  "title": "tests-ignored af-sandbox::container_probes a_check_command_runs_contained_and_its_work_lands_in_the_sandbox",
+  "body": "\"live-container\"",
+  "metadata": {
+    "family": "tests-ignored",
+    "key": "af-sandbox::container_probes a_check_command_runs_contained_and_its_work_lands_in_the_sandbox"
+  }
+}

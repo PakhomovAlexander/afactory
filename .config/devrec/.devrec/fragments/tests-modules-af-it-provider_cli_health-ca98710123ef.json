@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-provider_cli_health-ca98710123ef",
+  "name": "tests-modules-af-it-provider_cli_health-ca98710123ef",
+  "kind": "docs",
+  "title": "tests-modules af::it provider_cli_health",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it provider_cli_health"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-always_on_scripts-test-dev-release-py-d69131396ba6",
+  "name": "tests-always_on_scripts-test-dev-release-py-d69131396ba6",
+  "kind": "docs",
+  "title": "tests-always_on_scripts test-dev-release.py",
+  "body": "7",
+  "metadata": {
+    "family": "tests-always_on_scripts",
+    "key": "test-dev-release.py"
+  }
+}

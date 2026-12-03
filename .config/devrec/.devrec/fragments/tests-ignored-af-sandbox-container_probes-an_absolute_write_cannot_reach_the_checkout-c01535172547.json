@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-ignored-af-sandbox-container_probes-an_absolute_write_cannot_reach_the_checkout-c01535172547",
+  "name": "tests-ignored-af-sandbox-container_probes-an_absolute_write_cannot_reach_the_checkout-c01535172547",
+  "kind": "docs",
+  "title": "tests-ignored af-sandbox::container_probes an_absolute_write_cannot_reach_the_checkout",
+  "body": "\"live-container\"",
+  "metadata": {
+    "family": "tests-ignored",
+    "key": "af-sandbox::container_probes an_absolute_write_cannot_reach_the_checkout"
+  }
+}

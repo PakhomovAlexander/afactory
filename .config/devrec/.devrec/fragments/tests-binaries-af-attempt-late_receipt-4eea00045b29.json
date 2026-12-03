@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-attempt-late_receipt-4eea00045b29",
+  "name": "tests-binaries-af-attempt-late_receipt-4eea00045b29",
+  "kind": "docs",
+  "title": "tests-binaries af-attempt::late_receipt",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-attempt::late_receipt"
+  }
+}

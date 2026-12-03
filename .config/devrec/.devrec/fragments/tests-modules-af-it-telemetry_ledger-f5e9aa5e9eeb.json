@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-telemetry_ledger-f5e9aa5e9eeb",
+  "name": "tests-modules-af-it-telemetry_ledger-f5e9aa5e9eeb",
+  "kind": "docs",
+  "title": "tests-modules af::it telemetry_ledger",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it telemetry_ledger"
+  }
+}

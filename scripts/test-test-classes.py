@@ -35,6 +35,23 @@ def shipped_today(value):
     return max(days, default=tc.dt.date(2026, 10, 29)).isoformat()
 
 
+def devrec_env():
+    offline = ({'CARGO_NET_OFFLINE': os.environ['CARGO_NET_OFFLINE']}
+               if 'CARGO_NET_OFFLINE' in os.environ else {})
+    return {'AF_DEVREC_TARGET_DIR': str(tc.devrec_records.target_base()),
+            'CARGO': shutil.which(os.environ.get('CARGO', 'cargo')),
+            'CARGO_HOME': os.environ.get('CARGO_HOME', str(Path.home() / '.cargo')),
+            'RUSTUP_HOME': os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup')),
+            **offline}
+
+
+def copy_catalog_sources(root):
+    shutil.copytree(ROOT / tc.devrec_records.STATE, root / tc.devrec_records.STATE)
+    shutil.copytree(ROOT / 'scripts/vendor/devrec', root / 'scripts/vendor/devrec')
+    shutil.copyfile(ROOT / 'scripts/devrec_records.py', root / 'scripts/devrec_records.py')
+    shutil.copyfile(ROOT / 'rust-toolchain.toml', root / 'rust-toolchain.toml')
+
+
 def setUpModule():
     # Every test reads a test-local, empty quarantine file unless it is about quarantine, so
     # the suite passes whatever entries the shipped file holds. The `test-classes.py`
@@ -436,14 +453,16 @@ class LabelSetup(unittest.TestCase):
     def test_release_linux_builds_pin_ubuntu24_for_static_qemu_execution(self):
         text = (ROOT / '.github/workflows/release.yml').read_text()
         build = text[text.index('  build:'):text.index('  publish:')]
-        matrix = tc.re.findall(r'- target: (\S+)\n +os: (\S+)\n +cross: (\S+)', build)
-        self.assertEqual(matrix, [
+        from release_policy import build_matrix
+        self.assertIn('matrix: ${{ fromJSON(needs.resolve.outputs.build_matrix) }}', build)
+        matrix = {(row['target'], row['os'], row['cross']) for row in build_matrix(ROOT)['include']}
+        self.assertLessEqual({
             ('aarch64-apple-darwin', 'macos-latest', 'none'),
             ('x86_64-unknown-linux-musl', 'ubuntu-24.04', 'zig'),
-            ('aarch64-unknown-linux-musl', 'ubuntu-24.04', 'zig-qemu')])
+            ('aarch64-unknown-linux-musl', 'ubuntu-24.04', 'zig-qemu')}, matrix)
         self.assertIn("if: matrix.cross == 'zig-qemu'", build)
         self.assertIn('sudo apt-get install -y --no-install-recommends qemu-user-static', build)
-        self.assertIn('exec qemu-aarch64-static', build)
+        self.assertIn('scripts/release_policy.py --write-package-runner "$run" "$target" "$RUNNER_LABEL" "$CROSS"', build)
         self.assertIn('scripts/release-smoke.sh "$run" "$RUNNER_TEMP/smoke"', build)
         self.assertIn('ref: ${{ github.sha }}', build)
         self.assertIn('"release_key": "embedded"', build)
@@ -687,7 +706,7 @@ if mode == 'malformed':
                 if source.name != 'test-classes.py':
                     shutil.copy2(source, scripts / source.name)
             (root / '.config').mkdir()
-            shutil.copy2(ROOT / '.config/test-classes.json', root / '.config/test-classes.json')
+            copy_catalog_sources(root)
             # Copy bytes, not sealed 0444 permissions: the reconfiguration cases below rewrite this file.
             shutil.copyfile(ROOT / '.config/task-gate.json', root / '.config/task-gate.json')
             tc.write(root / '.config/test-quarantine.json', EMPTY_QUARANTINE)
@@ -722,7 +741,8 @@ if mode == 'malformed':
                    if not k.startswith(('AF_', 'CARGO_', 'GH_', 'GITHUB_'))}
             target = root / 'owned output'
             env.update(PATH=str(tools) + os.pathsep + env['PATH'],
-                       AF_GATE_TARGET_DIR=str(target), CALLS=str(calls), STATUS='0')
+                       AF_GATE_TARGET_DIR=str(target), CALLS=str(calls), STATUS='0',
+                       **devrec_env())
             for args, expected in [([], ['check']),
                                    (['--profile', 'full'], ['check']),
                                    (['--test-plan', str(plan)], ['check-classes', f'TEST_PLAN={plan}'])]:
@@ -973,6 +993,7 @@ if mode == 'malformed':
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             shutil.copy2(ROOT / 'Makefile', root / 'Makefile')
+            shutil.copyfile(ROOT / 'rust-toolchain.toml', root / 'rust-toolchain.toml')
             shutil.copytree(ROOT / 'scripts', root / 'scripts')
             for directory in ('.config', 'schemas', '.github'):
                 shutil.copytree(ROOT / directory, root / directory)
@@ -1058,7 +1079,7 @@ ET.ElementTree(root).write(path, encoding='unicode')
             report, builds = root / 'check.jsonl', root / 'builds.jsonl'
             env.update(PATH=str(tools) + os.pathsep + env['PATH'],
                        AF_GATE_TARGET_DIR=str(root / 'output'), AF_CHECK_REPORT=str(report),
-                       BUILDS=str(builds))
+                       BUILDS=str(builds), **devrec_env())
             full = list(tc.CLASSES)
             scenarios = [('native', selected, selected[0], failed)
                          for selected in (['functional'], ['perf'], full)
@@ -1367,6 +1388,20 @@ class Catalog(unittest.TestCase):
         self.assertEqual(tc.classify('af::it', 'cli_surface::usage_errors_name_only_the_failing_command'), 'uix')
         self.assertEqual(tc.classify('af::it', 'project::workflow'), 'e2e')
         self.assertEqual(tc.classify('af::bin/af', 'tui::tests::navigation'), 'uix')
+
+    def test_main_cluster_and_telemetry_assignments_are_exact_e2e_records(self):
+        catalog = tc.catalog()
+        names = (
+            'cluster_metadata::native_admission_direct_task_survives_compute_loss',
+            'cluster_metadata::native_admission_direct_task_records_rejection',
+            'cluster_metadata::native_admission_candidate_upload_requires_replica_quorum',
+            'cluster_metadata::native_admission_work_and_gate_require_verified_bytes_and_fence_dispatch',
+            'telemetry_bench::telemetry_final_child_cannot_open_external_account_authority_extra_paths',
+        )
+        for name in names:
+            with self.subTest(name=name):
+                self.assertEqual(catalog['exact']['af::it ' + name], 'e2e')
+                self.assertEqual(tc.classify('af::it', name, catalog), 'e2e')
 
     def test_unknown_module_binary_and_overlap_refused(self):
         for b, n in [('new::binary', 'test'), ('af::it', 'new_module::test')]:
@@ -2095,7 +2130,7 @@ class TaskGateConfig(unittest.TestCase):
                 (scripts / shell_name).chmod(0o755)
             shutil.copyfile(ROOT / 'scripts/test-classes.py', scripts / 'real-test-classes.py')
             (root / '.config').mkdir()
-            shutil.copyfile(ROOT / '.config/test-classes.json', root / '.config/test-classes.json')
+            copy_catalog_sources(root)
             tc.write(root / '.config/test-quarantine.json', EMPTY_QUARANTINE)
             tc.write(root / '.config/task-gate.json', {
                 'schema': 'af.task-gate/1',
@@ -2151,7 +2186,7 @@ class TaskGateConfig(unittest.TestCase):
             base_env = {k: v for k, v in os.environ.items()
                         if not k.startswith(('AF_', 'GH_', 'GITHUB_', 'CARGO_', 'RUST', 'MAKE', 'TEST_'))}
             base_env.update(PATH=str(tools) + os.pathsep + base_env['PATH'],
-                            AF_GATE_TARGET_DIR=str(root / 'output'))
+                            AF_GATE_TARGET_DIR=str(root / 'output'), **devrec_env())
             hostile_flags = ('_ACTIVE_SKIP_RELEASE_STEPS=dev-release-tests '
                              'AF_GATE_SKIP_RELEASE_STEPS=dev-release-tests')
             commands = (

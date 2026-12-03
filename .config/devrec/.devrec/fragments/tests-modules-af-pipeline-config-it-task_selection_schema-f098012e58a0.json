@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-pipeline-config-it-task_selection_schema-f098012e58a0",
+  "name": "tests-modules-af-pipeline-config-it-task_selection_schema-f098012e58a0",
+  "kind": "docs",
+  "title": "tests-modules af-pipeline-config::it task_selection_schema",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-pipeline-config::it task_selection_schema"
+  }
+}

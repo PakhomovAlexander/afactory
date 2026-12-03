@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-perf_kernel_measure-6d55ec1b17c9",
+  "name": "tests-modules-af-it-perf_kernel_measure-6d55ec1b17c9",
+  "kind": "docs",
+  "title": "tests-modules af::it perf_kernel_measure",
+  "body": "\"perf\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it perf_kernel_measure"
+  }
+}

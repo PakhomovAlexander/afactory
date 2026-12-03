@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-telemetry-it-schemas-233a1c842166",
+  "name": "tests-modules-af-telemetry-it-schemas-233a1c842166",
+  "kind": "docs",
+  "title": "tests-modules af-telemetry::it schemas",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-telemetry::it schemas"
+  }
+}

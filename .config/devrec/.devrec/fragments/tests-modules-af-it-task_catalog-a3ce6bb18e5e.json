@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-task_catalog-a3ce6bb18e5e",
+  "name": "tests-modules-af-it-task_catalog-a3ce6bb18e5e",
+  "kind": "docs",
+  "title": "tests-modules af::it task_catalog",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it task_catalog"
+  }
+}

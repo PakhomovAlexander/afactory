@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-performance-publication-activation-7ecb479b351d",
+  "name": "shipped-schema-performance-publication-activation-7ecb479b351d",
+  "kind": "docs",
+  "title": "shipped-schema performance-publication-activation",
+  "body": "{\"path\": \"performance-publication-activation-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "performance-publication-activation"
+  }
+}

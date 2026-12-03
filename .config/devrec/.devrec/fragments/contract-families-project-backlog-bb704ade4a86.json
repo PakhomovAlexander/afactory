@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-families-project-backlog-bb704ade4a86",
+  "name": "contract-families-project-backlog-bb704ade4a86",
+  "kind": "docs",
+  "title": "contract-families project-backlog",
+  "body": "{\"name\": \"project-backlog\", \"reader_writer\": [\"crates/af/src/backlog.rs\", \"crates/af/src/scenario/backlog.rs\", \"crates/af-contracts/src/backlog.rs\", \"crates/af-contracts/src/backlog/batch.rs\", \"crates/af-contracts/src/backlog/batch/assessment.rs\", \"crates/af-contracts/src/backlog/intake.rs\", \"crates/af/src/task_commands/scenario_portable/backlog.rs\", \"crates/af-project/src/backlog/batch/native/github.rs\", \"crates/af-project/src/backlog/batch/native/destinations.rs\", \"crates/af-project/src/backlog/batch/native/destinations/jira.rs\", \"crates/af-project/src/backlog/batch/native/destinations/markdown.rs\", \"crates/af-project/src/backlog/batch/provider_index.rs\"], \"semantic_owner\": [\"crates/af-project/src/backlog.rs\", \"crates/af-project/src/backlog/batch.rs\", \"crates/af-project/src/backlog/batch/native.rs\", \"scripts/project-backlog-jira.py\", \"crates/af-project/src/backlog/intake.rs\", \"crates/af-scenario/src/schedule.rs\", \"crates/af-runtime/src/task/report_domain.rs\"], \"tests\": [\"crates/af-contracts/tests/schema_parity/backlog.rs\", \"crates/af/tests/it/project.rs\", \"crates/af/tests/it/scenario/portable.rs\", \"scripts/test-project-backlog-jira.py\"], \"schemas\": [\"schemas/backlog-assessment-v2.json\", \"fixtures/project-backlog/assessment.schema.json\", \"schemas/backlog-batch-audit-v3.json\", \"schemas/backlog-batch-policy-v2.json\", \"schemas/backlog-batch-record-v6.json\", \"schemas/backlog-schedule-v3.json\", \"schemas/backlog-batch-reference-v1.json\", \"schemas/backlog-collected-batch-v3.json\", \"schemas/backlog-github-state-v1.json\", \"schemas/backlog-configured-state-v2.json\", \"schemas/backlog-jira-destination-v1.json\", \"schemas/backlog-markdown-destination-v2.json\", \"schemas/backlog-provider-index-pin-v1.json\", \"schemas/backlog-intake-policy-v1.json\", \"schemas/backlog-intake-record-v1.json\", \"schemas/backlog-record-v2.json\", \"schemas/backlog-signed-receipt-v1.json\", \"schemas/backlog-signed-submission-v1.json\", \"schemas/backlog-v2.json\"]}",
+  "metadata": {
+    "family": "contract-families",
+    "key": "project-backlog"
+  }
+}

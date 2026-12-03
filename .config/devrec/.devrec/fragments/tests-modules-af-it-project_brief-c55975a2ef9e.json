@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-project_brief-c55975a2ef9e",
+  "name": "tests-modules-af-it-project_brief-c55975a2ef9e",
+  "kind": "docs",
+  "title": "tests-modules af::it project_brief",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it project_brief"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-task-materialized-a0fe5ede31f9",
+  "name": "shipped-schema-task-materialized-a0fe5ede31f9",
+  "kind": "docs",
+  "title": "shipped-schema task-materialized",
+  "body": "{\"path\": \"task-materialized-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "task-materialized"
+  }
+}

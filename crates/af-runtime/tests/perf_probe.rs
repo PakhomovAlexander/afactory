@@ -255,9 +255,14 @@ fn waiter_fixture_uses_public_writes_exact_event_history_counts_and_a_fresh_norm
         // Exercise the actual writer with a short log; registry/contract parity below keeps
         // the larger event and history scales declared without adding 50,000 gate writes.
         let fixture = authority::build_waiter(&scratch, padding, 262, 2).unwrap();
+        // Inspection opens the Store with Provider authority, which also checks the
+        // engine descriptor and compiled graph lineage for this command-only plan.
+        let reader_cas = af_store::Cas::open_existing(scratch.join("cas"))
+            .unwrap()
+            .with_provider_catalog(&Default::default());
         let state = fixture
             .store
-            .task_projection(&fixture.cas, authority::TASK_ID)
+            .task_projection(&reader_cas, authority::TASK_ID)
             .unwrap()
             .unwrap();
         assert!(state.admitted);

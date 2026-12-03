@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-runtime-task-development-tests-source_symlinks_are_refused_before_any-f31b63f36263",
+  "name": "tests-exact-af-runtime-task-development-tests-source_symlinks_are_refused_before_any-f31b63f36263",
+  "kind": "docs",
+  "title": "tests-exact af-runtime task::development::tests::source_symlinks_are_refused_before_any_development_tool_dispatch",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af-runtime task::development::tests::source_symlinks_are_refused_before_any_development_tool_dispatch"
+  }
+}

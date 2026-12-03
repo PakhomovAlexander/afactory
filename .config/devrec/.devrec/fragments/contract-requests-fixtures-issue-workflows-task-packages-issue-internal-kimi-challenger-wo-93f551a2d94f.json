@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-issue-workflows-task-packages-issue-internal-kimi-challenger-wo-93f551a2d94f",
+  "name": "contract-requests-fixtures-issue-workflows-task-packages-issue-internal-kimi-challenger-wo-93f551a2d94f",
+  "kind": "docs",
+  "title": "contract-requests fixtures/issue-workflows/task-packages/issue-internal/kimi-challenger/worker.toml",
+  "body": "{\"worker\": \"fixtures/issue-workflows/task-packages/issue-internal/kimi-challenger/worker.toml\", \"outputs\": {\"result\": \"fixtures/issue-workflows/task-packages/issue-internal/kimi-challenger/outputs/result.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"result\": \"schemas/report-evaluation-v1.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/issue-workflows/task-packages/issue-internal/kimi-challenger/worker.toml"
+  }
+}

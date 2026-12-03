@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-store-it-canonical_identity-c3ddd53597cb",
+  "name": "tests-modules-af-store-it-canonical_identity-c3ddd53597cb",
+  "kind": "docs",
+  "title": "tests-modules af-store::it canonical_identity",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-store::it canonical_identity"
+  }
+}

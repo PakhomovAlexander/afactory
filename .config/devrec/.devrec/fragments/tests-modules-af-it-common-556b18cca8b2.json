@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-common-556b18cca8b2",
+  "name": "tests-modules-af-it-common-556b18cca8b2",
+  "kind": "docs",
+  "title": "tests-modules af::it common",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it common"
+  }
+}

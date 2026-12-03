@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-telemetry_phases-daf48a3428d9",
+  "name": "tests-modules-af-it-telemetry_phases-daf48a3428d9",
+  "kind": "docs",
+  "title": "tests-modules af::it telemetry_phases",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it telemetry_phases"
+  }
+}

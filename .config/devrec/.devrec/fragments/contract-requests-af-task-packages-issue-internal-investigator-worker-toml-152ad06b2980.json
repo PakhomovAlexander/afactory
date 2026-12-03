@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-af-task-packages-issue-internal-investigator-worker-toml-152ad06b2980",
+  "name": "contract-requests-af-task-packages-issue-internal-investigator-worker-toml-152ad06b2980",
+  "kind": "docs",
+  "title": "contract-requests .af/task-packages/issue-internal/investigator/worker.toml",
+  "body": "{\"worker\": \".af/task-packages/issue-internal/investigator/worker.toml\", \"outputs\": {\"draft\": \".af/task-packages/issue-internal/investigator/outputs/draft.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"draft\": \"schemas/document-draft-v3.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": ".af/task-packages/issue-internal/investigator/worker.toml"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "cli-topic-task-file-1db1ccfe61cb",
+  "name": "cli-topic-task-file-1db1ccfe61cb",
+  "kind": "docs",
+  "title": "cli-topic task-file",
+  "body": "{\"order\": 10, \"description\": \"The Task file: its fields, defaults, context and continuing a reviewed Task\", \"constant\": \"TASK_FILE\"}",
+  "metadata": {
+    "family": "cli-topic",
+    "key": "task-file"
+  }
+}

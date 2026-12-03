@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-runtime-it-telemetry_processes-b26e698f99ea",
+  "name": "tests-modules-af-runtime-it-telemetry_processes-b26e698f99ea",
+  "kind": "docs",
+  "title": "tests-modules af-runtime::it telemetry_processes",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-runtime::it telemetry_processes"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-store-it-report_scope-c206c0272007",
+  "name": "tests-modules-af-store-it-report_scope-c206c0272007",
+  "kind": "docs",
+  "title": "tests-modules af-store::it report_scope",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-store::it report_scope"
+  }
+}

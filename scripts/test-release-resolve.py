@@ -44,6 +44,29 @@ print(json.dumps(pages[page - 1] if page <= len(pages) else []))
         self.git('config', 'user.name', 'Fixture')
         self.git('config', 'user.email', 'fixture@example.invalid')
         self.git('remote', 'add', 'origin', str(self.remote))
+        (self.repo / 'scripts').mkdir()
+        perflab = Path('scripts/performance/perflab')
+        (self.repo / perflab).mkdir(parents=True)
+        for name in ('__init__.py', 'kernel_guard.py', 'values.py'):
+            shutil.copyfile(SCRIPT.parent.parent / perflab / name, self.repo / perflab / name)
+        # Isolate version/tag reconciliation from the full AF schema and fixture tree.
+        # test-release-contract.py exercises the production preflight and checks its fingerprint.
+        (self.repo / 'scripts/release-contract.py').write_text(
+            'import json,sys\n'
+            'from pathlib import Path\n'
+            'doc=json.loads(Path("scripts/release-contract.json").read_text())\n'
+            'assert sys.argv[1:] == ["--verify-bound"]\n'
+            'assert doc["capabilities"] == "sha256:" + "a"*64\n')
+        (self.repo / 'scripts/release_policy.py').write_text(
+            'import sys\n'
+            'from pathlib import Path\n'
+            'assert sys.argv[1:] == ["--verify-release-targets", '
+            'Path("CHANGELOG.md").read_text().split("[", 1)[1].split("]", 1)[0]]\n')
+        self.measure = Path('fixtures/performance/kernel-measure')
+        (self.repo / self.measure).mkdir(parents=True)
+        (self.repo / self.measure / 'README.md').write_text('ordinary fixture\n')
+        (self.repo / self.measure / 'inventory.json').write_text('reviewed inventory\n')
+        (self.repo / 'unrelated.rs').write_text('ordinary source\n')
         self.commit('1.0.0')
         self.base = self.git('rev-parse', 'HEAD')
         self.commit('1.0.1')
@@ -58,7 +81,8 @@ print(json.dumps(pages[page - 1] if page <= len(pages) else []))
             source = self.git('rev-parse', 'HEAD')
             (self.repo / 'scripts').mkdir(exist_ok=True)
             (self.repo / 'scripts/release-contract.json').write_text(json.dumps({
-                'schema': 'af.dev-release-contract/1', 'version': version, 'source': source}))
+                'schema': 'af.dev-release-contract/2', 'version': version, 'source': source,
+                'capabilities': 'sha256:' + 'a' * 64}))
         (self.repo / 'Cargo.toml').write_text('[workspace.package]\nversion = "' + version + '"\n')
         (self.repo / 'CHANGELOG.md').write_text('## [' + version + '] - today\n')
         self.git('add', '.')
@@ -104,14 +128,14 @@ print(json.dumps(pages[page - 1] if page <= len(pages) else []))
                          self.release)
 
     def test_advanced_main_or_unrelated_paths_never_tag(self):
-        (self.repo / 'unrelated.rs').write_text('not release metadata')
+        (self.repo / 'unrelated.rs').write_text('changed source')
         self.git('add', '.')
         self.git('commit', '--amend', '--no-edit', '-q')
         result, _ = self.resolve()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('outside approved metadata', result.stderr)
+        self.assertIn('release candidate changed paths outside approved metadata', result.stderr)
         self.assertEqual(self.git('ls-remote', '--tags', 'origin'), '')
-        (self.repo / 'unrelated.rs').unlink()
+        (self.repo / 'unrelated.rs').write_text('ordinary source\n')
         self.git('add', '.')
         self.git('commit', '--amend', '--no-edit', '-q')
         declaration = self.repo / 'scripts/release-contract.json'
@@ -124,6 +148,43 @@ print(json.dumps(pages[page - 1] if page <= len(pages) else []))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('approved first parent', result.stderr)
         self.assertEqual(self.git('ls-remote', '--tags', 'origin'), '')
+
+    def test_only_named_harness_artifacts_and_changelog_notes_are_release_metadata(self):
+        for name in ('code-policy-measures.toml', 'inventory.json', 'release-binding.json'):
+            (self.repo / self.measure / name).write_text(f'{name} fixture\n')
+        notes = self.repo / 'changelog.d'
+        notes.mkdir()
+        (notes / 'reviewed\nnote.md').write_text('reviewed note\n')
+        self.git('add', '.')
+        self.git('commit', '--amend', '--no-edit', '-q')
+        result, values = self.resolve()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(values['tag'], 'v1.0.1')
+
+    def test_unapproved_fixture_edits_modes_and_rename_sides_refuse(self):
+        ordinary = self.repo / self.measure / 'README.md'
+        mutations = (
+            lambda: ordinary.write_text('changed fixture\n'),
+            lambda: (self.repo / 'unrelated.rs').chmod(0o755),
+            lambda: ordinary.rename(self.repo / self.measure / 'code-policy-measures.toml'),
+            lambda: (self.repo / self.measure / 'inventory.json').rename(
+                self.repo / self.measure / 'renamed.json'),
+        )
+        for index, mutate in enumerate(mutations):
+            with self.subTest(mutation=index):
+                self.git('reset', '--hard', self.release)
+                mutate()
+                self.git('add', '.')
+                self.git('commit', '--amend', '--no-edit', '-q')
+                result, _ = self.resolve()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('outside approved metadata', result.stderr)
+                self.assertEqual(self.git('ls-remote', '--tags', 'origin'), '')
+                # A pushed tag must also be refused before it can resolve for publication.
+                result, values = self.resolve('tag', 'v1.0.1')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('outside approved metadata', result.stderr)
+                self.assertEqual(values, {})
 
     def test_later_main_commit_cannot_win_even_when_it_runs_first(self):
         self.git('commit', '--allow-empty', '-qm', 'later PR')

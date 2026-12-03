@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-scenario-evidence-source-bc80d2a66241",
+  "name": "shipped-schema-scenario-evidence-source-bc80d2a66241",
+  "kind": "docs",
+  "title": "shipped-schema scenario-evidence-source",
+  "body": "{\"path\": \"scenario-evidence-source-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "scenario-evidence-source"
+  }
+}

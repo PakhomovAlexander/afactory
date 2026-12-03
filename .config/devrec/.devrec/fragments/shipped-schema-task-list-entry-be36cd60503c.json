@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-task-list-entry-be36cd60503c",
+  "name": "shipped-schema-task-list-entry-be36cd60503c",
+  "kind": "docs",
+  "title": "shipped-schema task-list-entry",
+  "body": "{\"path\": \"task-list-entry-v5.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "task-list-entry"
+  }
+}

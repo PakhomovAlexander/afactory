@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-task-checks-d9c8e87ee036",
+  "name": "shipped-schema-task-checks-d9c8e87ee036",
+  "kind": "docs",
+  "title": "shipped-schema task-checks",
+  "body": "{\"path\": \"task-checks-v4.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "task-checks"
+  }
+}

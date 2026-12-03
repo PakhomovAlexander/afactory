@@ -5,7 +5,7 @@ from pathlib import Path
 def _constants():
     inventory = Path(__file__).with_name("af_wire_versions.tsv")
     constants = {}
-    for row in inventory.read_text(encoding="utf-8").splitlines():
+    for row in __loader__.get_data(str(inventory)).decode("utf-8").splitlines():
         _, family, field, value = row.split("\t")
         key = family, field
         if key in constants or field not in ("schema", "version", "artifact", "resource"):

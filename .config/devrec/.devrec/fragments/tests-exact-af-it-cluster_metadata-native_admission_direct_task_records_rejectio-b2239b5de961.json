@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-it-cluster_metadata-native_admission_direct_task_records_rejectio-b2239b5de961",
+  "name": "tests-exact-af-it-cluster_metadata-native_admission_direct_task_records_rejectio-b2239b5de961",
+  "kind": "docs",
+  "title": "tests-exact af::it cluster_metadata::native_admission_direct_task_records_rejection",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af::it cluster_metadata::native_admission_direct_task_records_rejection"
+  }
+}

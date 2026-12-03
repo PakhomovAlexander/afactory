@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-scripts-scenario-git-workspace-py-71133c4e6d12",
+  "name": "release-feature-scripts-scenario-git-workspace-py-71133c4e6d12",
+  "kind": "docs",
+  "title": "release-feature scripts/scenario-git-workspace.py",
+  "body": "[\"publish_implementation_pr_v1\", \"implementation_live\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "scripts/scenario-git-workspace.py"
+  }
+}

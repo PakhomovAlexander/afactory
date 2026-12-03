@@ -26,6 +26,8 @@ jobs:
     if: github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'nobuild')
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      RUSTC_WRAPPER: ""
     outputs:
       plan: ${{ steps.plan.outputs.plan }}
       selected: ${{ steps.plan.outputs.selected }}
@@ -39,6 +41,8 @@ jobs:
         with:
           python-version: '3.x'
           check-latest: true
+      - name: Install pinned Rust toolchain for DevRec
+        run: rustup toolchain install 1.88.0 --profile minimal --component clippy,rustfmt
       - name: Resolve exact class selection
         id: plan
         env:
@@ -76,6 +80,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2 # the harness preflight verifies the exact PR merge base
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.x'
@@ -131,6 +136,8 @@ jobs:
       - name: Always-on format, lint, policy and binary smoke
         env:
           AF_CI_METRICS: target/base-metrics.jsonl
+          AF_HARNESS_PR_BASE: ${{ github.event.pull_request.base.sha }}
+          AF_HARNESS_EXACT_RELEASE: ${{ inputs.release && github.event_name != 'pull_request' }}
         run: |
           make fmt lint base-check
           python3 scripts/ci-step.py --stage release cli-smoke cargo run --locked --bin af -- --version
@@ -352,15 +359,39 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      RUSTC_WRAPPER: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2 # the nobuild check needs the reviewed PR base
+      - name: Install pinned Rust toolchain for DevRec
+        if: env.NOBUILD != 'true'
+        run: rustup toolchain install 1.88.0 --profile minimal --component clippy,rustfmt
       - name: Check pin metadata for the nobuild exemption
         if: env.NOBUILD == 'true'
+        env:
+          AF_PIN_TARGET_BASE: ${{ github.event.pull_request.base.sha }}
+          GIT_ALLOW_PROTOCOL: ""
+          GIT_NO_LAZY_FETCH: "1"
+          GIT_NO_REPLACE_OBJECTS: "1"
         run: |
-          set -eu
-          python3 -I scripts/af-pin.py --check
+          set -euo pipefail
+          checker_paths=(
+            scripts/af-pin.py scripts/release_policy.py scripts/devrec_records.py
+            scripts/performance/perflab/__init__.py scripts/performance/perflab/_vendor
+          )
+          if ! git diff --quiet --no-ext-diff "$AF_PIN_TARGET_BASE" HEAD -- \
+            "${checker_paths[@]}" scripts/vendor/devrec; then
+            echo 'Pin validation code differs from the reviewed PR base. Use ordinary validation.' >&2
+            exit 1
+          fi
+          checker="$(mktemp -d)"
+          trap 'rm -rf "$checker"' EXIT
+          git archive --format=tar "$AF_PIN_TARGET_BASE" -- "${checker_paths[@]}" \
+            | tar -xf - -C "$checker"
+          python3 -I "$checker/scripts/af-pin.py" --check --no-build
           echo 'Build, tests and binary smoke: NOT RUN (nobuild PR exemption).' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: env.NOBUILD != 'true'
@@ -406,6 +437,8 @@ jobs:
         os: ${{ fromJSON(inputs.release && (github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'nobuild')) && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    env:
+      RUSTC_WRAPPER: ""
     steps:
       - name: Report the nobuild exemption
         if: env.NOBUILD == 'true'
@@ -420,6 +453,9 @@ jobs:
         with:
           python-version: '3.x'
           check-latest: true
+      - name: Install pinned Rust toolchain for DevRec
+        if: env.NOBUILD != 'true'
+        run: rustup toolchain install 1.88.0 --profile minimal --component clippy,rustfmt
       - name: Fetch selected class receipts
         if: env.NOBUILD != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

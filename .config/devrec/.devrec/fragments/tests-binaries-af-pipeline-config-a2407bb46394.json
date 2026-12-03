@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-pipeline-config-a2407bb46394",
+  "name": "tests-binaries-af-pipeline-config-a2407bb46394",
+  "kind": "docs",
+  "title": "tests-binaries af-pipeline-config",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-pipeline-config"
+  }
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pin a published release using its verified signed digests, changing only .af/af.lock.
+# Pin a published release and retain its signed checksum evidence.
 #
 #   scripts/pin-release.sh X.Y.Z [--pr]
 #
@@ -19,6 +19,9 @@ usage() {
   exit 2
 }
 
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+cd "$root"
+prepare=(python3 -I scripts/prepare-release-pin.py)
 version=""
 pr=0
 while [[ $# -gt 0 ]]; do
@@ -32,13 +35,32 @@ done
 [[ -n "$version" ]] || usage
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || { echo "pin-release: $version is not X.Y.Z or X.Y.Z-rc.N" >&2; exit 2; }
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-cd "$root"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  options=("$version")
+  if [[ "$pr" -eq 1 ]]; then options+=(--pr); fi
+  exec "${prepare[@]}" --run-wrapper "${options[@]}"
+fi
+
 pin_repo="${GH_REPO:-PakhomovAlexander/afactory}"
 lock=.af/af.lock
+evidence="$(python3 -I scripts/af-pin.py --evidence-path "$version")"
+pin_paths=("$lock")
+worktree_changes=" M $lock"
+commit_changes=$'M\t'"$lock"
+interrupted_refresh=""
+if [[ -n "$evidence" ]]; then
+  for name in SHA256SUMS SHA256SUMS.minisig; do
+    path="$evidence/$name"
+    pin_paths+=("$path")
+    worktree_changes+=$'\n'"?? $path"
+    commit_changes+=$'\nA\t'"$path"
+    interrupted_refresh+="?? $path"$'\n'
+  done
+  interrupted_refresh="${interrupted_refresh%$'\n'}"
+fi
 
 pinned() {
-  python3 -I - "$lock" <<'PYPIN'
+  python3 -I - "${1:-$lock}" 3<&0 <<'PYPIN'
 import pathlib, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(pathlib.Path('scripts/performance').resolve()))
@@ -47,32 +69,60 @@ print(tomli.loads(pathlib.Path(sys.argv[1]).read_text())['af']['version'])
 PYPIN
 }
 
-# Rewrite the pin in the clean checkout at HEAD, and prove nothing else moved.
-refresh() {
-  python3 -I scripts/prepare-release-pin.py "$version" --repo "$pin_repo"
-  local changed
-  changed="$(git status --porcelain)"
-  if [[ "$changed" != " M $lock" ]]; then
-    echo "pin-release: the refresh changed more than $lock:" >&2
-    echo "$changed" >&2
-    exit 1
-  fi
-  python3 scripts/af-pin.py --only-pin-moved HEAD "$version"
+working_status() {
+  git --no-optional-locks status --porcelain --untracked-files=all
 }
 
-[[ -z "$(git status --porcelain)" ]] || { echo "pin-release: the working tree is not clean" >&2; exit 1; }
+# Exact status excludes staged changes. The shared guard then rejects changes
+# to non-pin bytes or retained history, and the helper checks publication bytes.
+require_pin_changes() {
+  [[ "$(working_status)" == "$worktree_changes" && -z "$(git diff --summary HEAD -- "$lock")" ]] || {
+    echo "pin-release: the working tree does not match the expected pin refresh" >&2
+    exit 1
+  }
+  python3 -I scripts/af-pin.py --only-pin-moved HEAD "$version"
+}
+
+refresh() {
+  local current
+  current="$(working_status)"
+  case "$current" in
+    "$worktree_changes")
+      require_pin_changes
+      "${prepare[@]}" "$version" --repo "$pin_repo" --check-exact
+      ;;
+    ""|"$interrupted_refresh")
+      "${prepare[@]}" "$version" --repo "$pin_repo"
+      ;;
+    *)
+      echo "pin-release: the working tree is not clean" >&2
+      exit 1
+      ;;
+  esac
+  require_pin_changes
+}
+
+status="$(working_status)"
+if [[ -n "$status" && "$status" != "$worktree_changes" &&
+      ( -z "$interrupted_refresh" || "$status" != "$interrupted_refresh" ) ]]; then
+  echo "pin-release: the working tree is not clean" >&2
+  exit 1
+fi
 
 if [[ "$pr" -eq 0 ]]; then
-  if [[ "$(pinned)" == "$version" ]]; then
-    python3 -I scripts/prepare-release-pin.py "$version" --repo "$pin_repo" --check
+  if [[ -z "$status" && "$(pinned)" == "$version" ]]; then
+    "${prepare[@]}" "$version" --repo "$pin_repo" --check
     echo "pin-release: $lock already pins af $version"
     exit 0
   fi
   refresh
-  git --no-pager diff --stat
+  if [[ "$status" == "$worktree_changes" ]]; then
+    echo "pin-release: $lock already pins af $version"
+  else
+    git --no-pager diff --stat
+  fi
   exit 0
 fi
-
 
 # Require a credential whose pushes and PR events start CI. Never fall back to GITHUB_TOKEN,
 # checkout's persisted credentials, an SSH bypass key, or the operator's credential helper.
@@ -125,17 +175,8 @@ print('pin-release: pin PR awaiting CI and human merge: ' + rows[0]['url'])
 PYPR
 }
 
-for attempt in 1 2 3; do
-  remote_git fetch -q "$remote_url" refs/heads/main:refs/remotes/origin/main
-  git checkout -q --detach origin/main
-  base="$(git rev-parse HEAD)"
-  if [[ "$(pinned)" == "$version" ]]; then
-    # Even the idempotent path verifies every signed target digest.
-    python3 -I scripts/prepare-release-pin.py "$version" --repo "$pin_repo" --check
-    echo "pin-release: $lock on main already pins af $version"
-    exit 0
-  fi
-  python3 - "$(pinned)" "$version" <<'PYORDER'
+require_upgrade() {
+  python3 - "$1" "$version" <<'PYORDER'
 import re, sys
 def order(version):
     match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?", version)
@@ -147,6 +188,51 @@ if order(sys.argv[1]) > order(sys.argv[2]):
     sys.exit('pin-release: main pins newer af %s; refusing downgrade to %s'
              % (sys.argv[1], sys.argv[2]))
 PYORDER
+}
+
+commit_refresh() {
+  local base="$1" commit
+  refresh
+  commit="$("${prepare[@]}" --commit "$base" "$version" "${pin_paths[@]}")"
+  require_pin_changes
+  [[ "$(git rev-parse HEAD)" == "$base" ]] && ! git symbolic-ref -q HEAD || {
+    echo "pin-release: checkout changed during commit preparation" >&2; exit 1;
+  }
+  # The files already match the commit. Advance detached HEAD and its index
+  # without rewriting any working-tree files or staging an intermediate edit.
+  git reset -q --mixed "$commit"
+  [[ -z "$(working_status)" ]] || { echo "pin-release: checkout changed during commit" >&2; exit 1; }
+}
+
+# A dirty automated retry is only admissible on the detached main snapshot
+# selected by the prior invocation. Verify and finish it before switching tips.
+resumed_base=""
+if [[ -n "$status" ]]; then
+  resumed_base="$(git rev-parse --verify HEAD)"
+  if git symbolic-ref -q HEAD || [[ "$(git rev-parse --verify origin/main)" != "$resumed_base" ]]; then
+    echo "pin-release: the working tree is not clean on the detached main snapshot" >&2
+    exit 1
+  fi
+  require_upgrade "$(git show "$resumed_base:$lock" | pinned /dev/fd/3)"
+  commit_refresh "$resumed_base"
+fi
+
+for attempt in 1 2 3; do
+  remote_git fetch -q "$remote_url" refs/heads/main:refs/remotes/origin/main
+  base="$(git rev-parse origin/main)"
+  if [[ "$resumed_base" != "$base" ]]; then
+    git checkout -q --detach "$base"
+    resumed_base=""
+  fi
+  if [[ -z "$resumed_base" && "$(pinned)" == "$version" ]]; then
+    # Even the idempotent path verifies every signed target digest.
+    "${prepare[@]}" "$version" --repo "$pin_repo" --check
+    echo "pin-release: $lock on main already pins af $version"
+    exit 0
+  fi
+  if [[ -z "$resumed_base" ]]; then
+    require_upgrade "$(pinned)"
+  fi
   prs="$(find_pr)" || { echo "pin-release: cannot inspect pin PRs; repository is not pinned" >&2; exit 1; }
   existing="$(remote_git ls-remote --heads "$remote_url" "refs/heads/$branch")"
   if [[ -n "$existing" ]]; then
@@ -156,13 +242,14 @@ PYORDER
       echo "pin-release: existing $branch is not based on current main; review/rebase its PR by hand; repository is not pinned" >&2
       exit 1
     }
-    [[ "$(git diff --name-only "$base" HEAD)" == "$lock" ]] || {
+    [[ "$(git diff --name-status --no-renames "$base" HEAD)" == "$commit_changes" &&
+        -z "$(git diff --summary "$base" HEAD -- "$lock")" ]] || {
       echo "pin-release: existing branch is not pin-only" >&2; exit 1;
     }
-    python3 scripts/af-pin.py --only-pin-moved "$base" "$version"
+    python3 -I scripts/af-pin.py --only-pin-moved "$base" "$version"
     # A branch is reusable only if its bytes equal a fresh signed release refresh, not
     # merely because its digests look well-formed. Do not repair or rewrite a published ref.
-    if ! python3 -I scripts/prepare-release-pin.py "$version" --repo "$pin_repo" --check-exact; then
+    if ! "${prepare[@]}" "$version" --repo "$pin_repo" --check-exact; then
       echo "pin-release: existing branch does not match the signed release refresh; review by hand; repository is not pinned" >&2
       exit 1
     fi
@@ -172,10 +259,10 @@ PYORDER
     }
   else
     [[ "$prs" == '[]' ]] || { echo "pin-release: a pin PR already exists without its branch; review it by hand" >&2; exit 1; }
-    refresh
-    git add "$lock"
-    git commit -q -m "Pin af $version in .af/af.lock" \
-      -m "Signed release digests; only the af pin moved. CI and human merge are required."
+    if [[ -z "$resumed_base" ]]; then
+      commit_refresh "$base"
+    fi
+    resumed_base=""
     remote_git fetch -q "$remote_url" refs/heads/main:refs/remotes/origin/main
     if [[ "$(git rev-parse origin/main)" != "$base" ]]; then
       echo "pin-release: main moved during attempt $attempt; starting over" >&2
@@ -201,7 +288,7 @@ PYORDER
   fi
   body="Pin af $version using the published release's signed archive digests.
 
-Only .af/af.lock's [af] and [af.digests] tables change. The refresh and only-pin-moved checks passed. The complete diff changes only this release pin, so default fast validation (functional, e2e, uix) applies. Perf-class validation is NOT RUN under fast; the separate Performance measurement retains its normal policy. Human merge after CI is required; publication alone has not pinned the repository.
+The refresh changes .af/af.lock's [af] and [af.digests] tables and adds the original signed checksum evidence for releases that require it. The refresh and only-pin-moved checks passed. The complete diff changes only this release pin, so default fast validation (functional, e2e, uix) applies. Perf-class validation is NOT RUN under fast; the separate Performance measurement retains its normal policy. Human merge after CI is required; publication alone has not pinned the repository.
 
 <!-- af-pr-lines:v1 -->
 <!-- /af-pr-lines -->"

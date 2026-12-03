@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-runtime-perf_probe-792906333b37",
+  "name": "tests-binaries-af-runtime-perf_probe-792906333b37",
+  "kind": "docs",
+  "title": "tests-binaries af-runtime::perf_probe",
+  "body": "\"perf\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-runtime::perf_probe"
+  }
+}

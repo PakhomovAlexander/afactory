@@ -264,8 +264,10 @@ def main():
                      'ci-step.py', 'test-time-report.py', 'test-classes.py']:
             shutil.copyfile(ROOT / 'scripts' / name, repo / 'scripts' / name)
         # The test recipe starts nextest through the quarantine exclusion, which reads these.
-        for name in ['nextest.toml', 'test-classes.json']:
-            shutil.copyfile(ROOT / '.config' / name, repo / '.config' / name)
+        shutil.copyfile(ROOT / '.config/nextest.toml', repo / '.config/nextest.toml')
+        shutil.copyfile(ROOT / 'scripts/devrec_records.py', repo / 'scripts/devrec_records.py')
+        shutil.copytree(ROOT / '.config/devrec', repo / '.config/devrec')
+        shutil.copytree(ROOT / 'scripts/vendor/devrec', repo / 'scripts/vendor/devrec')
         # An empty quarantine, not this repository's: its identities name binaries this
         # miniature crate does not build, and nextest refuses a `binary_id` that matches none.
         (repo / '.config' / 'test-quarantine.json').write_text(
@@ -313,6 +315,9 @@ def main():
                'TMPDIR': str(base / 'tmp')}
         # Keep HOME/cache isolated without hiding the installed pinned toolchain
         # from rustup proxies. No ambient compiler flags or wrappers are inherited.
+        env['CARGO'] = shutil.which('cargo')
+        env['AF_DEVREC_TARGET_DIR'] = (os.environ.get('AF_DEVREC_TARGET_DIR') or os.environ.get('CARGO_TARGET_DIR')
+                                       or os.environ.get('AF_CHECK_SCRATCH') or str(ROOT / 'target'))
         for name, default in [('RUSTUP_HOME', '.rustup'), ('CARGO_HOME', '.cargo')]:
             env[name] = os.environ.get(name, str(Path.home() / default))
         Path(env['HOME']).mkdir()

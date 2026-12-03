@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-graph-owned_children-32bf16f15fc3",
+  "name": "tests-binaries-af-graph-owned_children-32bf16f15fc3",
+  "kind": "docs",
+  "title": "tests-binaries af-graph::owned_children",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-graph::owned_children"
+  }
+}

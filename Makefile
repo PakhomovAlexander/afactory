@@ -108,12 +108,15 @@ telemetry-gate:
 # `make check-full` and `make check-classes` force `_ACTIVE_SKIP_RELEASE_STEPS :=` so ambient
 # environment variables or MAKEFLAGS can never weaken full, fast or CI validation.
 override _ACTIVE_SKIP_RELEASE_STEPS :=
+# Git preflight projects feature inputs and checks the exact staged pair at
+# release boundaries. The Task gate explicitly selects sealed development.
+override _HARNESS_CHECK := --preflight
 
 release-check:
 	@if [ "$(_ACTIVE_SKIP_RELEASE_STEPS)" = "__MISSING_SKIP_STEPS_FILE__" ]; then echo "missing AF_TASK_GATE_SKIP_STEPS_FILE: $(AF_TASK_GATE_SKIP_STEPS_FILE)" >&2; exit 2; fi
 	$(if $(filter contract-inventory,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/contract-inventory: NOT RUN ===",$(CI_STEP) --stage release contract-inventory python3 -I scripts/contract-inventory.py)
 	$(if $(filter contract-inventory-tests,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/contract-inventory-tests: NOT RUN ===",$(CI_STEP) --stage release contract-inventory-tests python3 scripts/test-class-python.py test-contract-inventory.py "$(BASE_EVIDENCE)/test-contract-inventory.py.xml")
-	$(if $(filter release-harness,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/release-harness: NOT RUN ===",$(CI_STEP) --stage release release-harness python3 scripts/performance/cli.py harness-digest --check)
+	$(if $(filter release-harness,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/release-harness: NOT RUN ===",$(CI_STEP) --stage release release-harness python3 scripts/performance/cli.py harness-digest $(_HARNESS_CHECK))
 	$(if $(filter release-contract,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/release-contract: NOT RUN ===",$(CI_STEP) --stage release release-contract python3 scripts/release-contract.py)
 	$(if $(filter release-contract-tests,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/release-contract-tests: NOT RUN ===",$(CI_STEP) --stage release release-contract-tests python3 scripts/test-class-python.py test-release-contract.py "$(BASE_EVIDENCE)/test-release-contract.py.xml")
 	$(if $(filter dev-release-tests,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/dev-release-tests: NOT RUN ===",$(CI_STEP) --stage release dev-release-tests python3 scripts/test-class-python.py test-dev-release.py "$(BASE_EVIDENCE)/test-dev-release.py.xml")
@@ -122,7 +125,7 @@ release-check:
 	$(if $(filter changelog-notes,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/changelog-notes: NOT RUN ===",$(CI_STEP) --stage release changelog-notes python3 scripts/changelog-notes.py --check)
 	$(if $(filter quarantine-scan-tests,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/quarantine-scan-tests: NOT RUN ===",$(CI_STEP) --stage release quarantine-scan-tests python3 scripts/test-class-python.py test-test-quarantine.py "$(BASE_EVIDENCE)/test-test-quarantine.py.xml")
 	$(if $(filter af-pin-tests,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/af-pin-tests: NOT RUN ===",$(CI_STEP) --stage release af-pin-tests python3 scripts/test-class-python.py test-af-pin.py "$(BASE_EVIDENCE)/test-af-pin.py.xml")
-	$(if $(filter af-pin,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/af-pin: NOT RUN ===",$(CI_STEP) --stage release af-pin python3 scripts/af-pin.py --check)
+	$(if $(filter af-pin,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/af-pin: NOT RUN ===",$(CI_STEP) --stage release af-pin env AF_PIN_TARGET_BASE="$${AF_HARNESS_PR_BASE-}" python3 scripts/af-pin.py --check)
 	$(if $(filter telemetry-contract,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/telemetry-contract: NOT RUN ===",$(CI_STEP) --stage release telemetry-contract python3 -I scripts/test-performance.py --module test_telemetry_bench_contracts)
 
 # Offline advisory orchestration checks against the native inspection fixture, the pull
@@ -147,7 +150,7 @@ preflight-check:
 	$(CI_STEP) --stage preflight test-catalog python3 scripts/test-classes.py audit
 	$(CI_STEP) --stage preflight workspace-fixtures python3 scripts/test-workspace-fixtures.py
 	$(CI_STEP) --stage preflight performance-schemas python3 scripts/performance/schemas.py
-	$(CI_STEP) --stage preflight --fix 'python3 -I scripts/performance/cli.py harness-digest --write' performance-kernel-harness python3 scripts/performance/cli.py harness-digest --check
+	$(CI_STEP) --stage preflight performance-kernel-harness python3 scripts/performance/cli.py harness-digest $(_HARNESS_CHECK)
 
 # Credential-free GitHub adapter and manual merge watcher integration belong after the Rust build/test
 # receipt. Selective gates run the same script in its audited e2e class.
@@ -208,6 +211,7 @@ endif
 endif
 
 task-gate-check: override _ACTIVE_SKIP_RELEASE_STEPS = $(if $(AF_TASK_GATE_SKIP_STEPS_FILE),$(shell test -f "$(AF_TASK_GATE_SKIP_STEPS_FILE)" && tr '\n' ' ' < "$(AF_TASK_GATE_SKIP_STEPS_FILE)" || echo __MISSING_SKIP_STEPS_FILE__),)
+task-gate-check: override _HARNESS_CHECK := --development-preflight
 task-gate-check: base-check fmt lint
 	python3 scripts/test-classes.py execute --plan "$(TEST_PLAN)" --threads $(TEST_THREADS)
 

@@ -28,7 +28,7 @@ modules/scripts and the actual nextest inventory, never from historical run tota
 | uix | CLI/TUI interaction, output, help, errors and navigation | `cli_surface`, `help_hygiene`, `task_file_errors`, `tui` |
 | perf | Measurement, the performance laboratory and expensive performance integration checks | `perf_kernel_measure` refusal checks, `perf_probe`, optimizer and telemetry overhead tests |
 
-`.config/test-classes.json` is the versioned, reviewable ownership catalog. Consolidated integration
+The [DevRec test-class records](../.config/devrec/README.md) define the reviewed catalog. Consolidated integration
 binaries list every top-level module explicitly, including fixture-only modules. Adding or removing
 a module requires a catalog update even when that module currently has no tests. Standalone binaries
 are registered explicitly. A newly introduced binary fails the compiled inventory audit. Registered

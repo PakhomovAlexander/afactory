@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-runner-codex-it-fake_codex-1a63e1eefd85",
+  "name": "tests-modules-af-runner-codex-it-fake_codex-1a63e1eefd85",
+  "kind": "docs",
+  "title": "tests-modules af-runner-codex::it fake_codex",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-runner-codex::it fake_codex"
+  }
+}

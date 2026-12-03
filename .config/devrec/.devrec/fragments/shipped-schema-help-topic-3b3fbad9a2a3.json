@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-help-topic-3b3fbad9a2a3",
+  "name": "shipped-schema-help-topic-3b3fbad9a2a3",
+  "kind": "docs",
+  "title": "shipped-schema help-topic",
+  "body": "{\"path\": \"help-topic-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "help-topic"
+  }
+}

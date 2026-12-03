@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-families-infra-lifecycle-2a1f686b06ac",
+  "name": "contract-families-infra-lifecycle-2a1f686b06ac",
+  "kind": "docs",
+  "title": "contract-families infra-lifecycle",
+  "body": "{\"name\": \"infra-lifecycle\", \"reader_writer\": [\"crates/af-contracts/src/fleet/lifecycle.rs\", \"crates/af/src/fleet/lifecycle.rs\", \"crates/af/src/fleet/lifecycle/controller.rs\"], \"semantic_owner\": [\"crates/af/src/fleet/lifecycle/broker.rs\", \"crates/af/src/fleet/lifecycle/controller.rs\"], \"tests\": [\"crates/af/tests/it/fleet.rs\"], \"schemas\": [\"schemas/infra-config-v1.json\", \"schemas/infra-journal-v2.json\", \"schemas/infra-lifecycle-v2.json\", \"schemas/infra-observation-v1.json\", \"schemas/infra-request-v1.json\"]}",
+  "metadata": {
+    "family": "contract-families",
+    "key": "infra-lifecycle"
+  }
+}

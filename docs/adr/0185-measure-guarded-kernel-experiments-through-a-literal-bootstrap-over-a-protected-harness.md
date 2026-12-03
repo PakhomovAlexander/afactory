@@ -1,6 +1,8 @@
 # ADR-0185: Measure guarded kernel experiments through a literal bootstrap over a protected harness
 
-**Status:** accepted (2026-10-21). Implements package p7 of the
+**Status:** accepted (2026-10-21). Partially superseded by [ADR-2026-11-30](2026-11-30-project-af-development-records-with-devrec.md) for clause 3's development check of the staged policy and inventory.
+
+Implements package p7 of the
 [continuous performance laboratory](../design/continuous-performance.md) (design §13, §15) on
 [ADR-0132](0132-measure-and-compare-source-candidates-in-the-kernel.md)'s `measure` and
 `compare` operators, and repairs the eight reconciled findings on
@@ -9,6 +11,9 @@ source. The accepted design is unchanged. ADR-0177 to ADR-0184 stand except wher
 amends them; ADR-0184's statements that costs count distinct source pairs, that a prefetched
 Cargo home is a warm cache, and that shipping pools samples by environment label are
 superseded here.
+
+Development validation checks the reviewed binding and renders a scratch projection of the
+combined source.
 
 | Contract | Version | What changed |
 | --- | --- | --- |

@@ -2,11 +2,15 @@
 """Offline release preflight regressions, with no binary, benchmark or GitHub access."""
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -19,10 +23,22 @@ from perflab import contracts, telemetry_lab  # noqa: E402
 from tests import test_workflow as workflow_text  # noqa: E402
 
 PREFLIGHT = telemetry_lab.script_module('scripts/release-contract.py')
+RISCV = 'riscv64gc-unknown-linux-musl'
+POWERPC = 'powerpc64le-unknown-linux-musl'
+I686 = 'i686-unknown-linux-musl'
+
+
+def reviewed_policy():
+    sys.path.insert(0, str(ROOT / 'scripts'))
+    import release_policy
+    resolver = telemetry_lab.script_module(str(ROOT / 'scripts/test-classes.py'))
+    return release_policy.declaration(ROOT, resolver.catalog_bytes)
 
 
 def copy_inputs(source, destination):
     """Keep the source seal; only disposable fixtures receive write permission."""
+    shutil.copytree(source / PREFLIGHT.devrec_records.STATE,
+                    destination / PREFLIGHT.devrec_records.STATE)
     (destination / 'scripts').mkdir()
     shutil.copyfile(source / 'scripts/telemetry-overhead.py',
                     destination / 'scripts/telemetry-overhead.py')
@@ -35,17 +51,33 @@ def copy_inputs(source, destination):
         shutil.copyfile(source / helper, destination / helper)
     # copyfile does not preserve read-only file modes, unlike copy/copy2. copytree
     # still preserves the directory mode; schemas is a flat directory we also mutate.
-    declaration = json.loads((source / 'scripts/release-contract.json').read_text())
-    declaration['version'] = '0.15.1-rc.3'
-    (destination / 'scripts/release-contract.json').write_text(json.dumps(declaration))
+    prior = json.loads((source / 'scripts/release-contract.json').read_text())
+    declaration = {'schema': 'af.dev-release-contract/2', 'version': '0.15.1-rc.3',
+                   'source': prior['source']}
     for fixture in (source / 'fixtures').glob('telemetry-bench'):
-        shutil.copytree(fixture, destination / 'fixtures' / fixture.name, copy_function=shutil.copyfile)
+        copied = shutil.copytree(fixture, destination / 'fixtures' / fixture.name,
+                                 copy_function=shutil.copyfile)
+        copied.chmod(copied.stat().st_mode | stat.S_IWUSR)
     schemas = destination / 'schemas'
     shutil.copytree(source / 'schemas', schemas, copy_function=shutil.copyfile)
     schemas.chmod(schemas.stat().st_mode | stat.S_IRWXU)
+    # The disposable contract describes the copied inputs, which may have changed
+    # in development since the source checkout's retained release.
+    declaration['capabilities'] = PREFLIGHT.capabilities(destination)
+    (destination / 'scripts/release-contract.json').write_text(json.dumps(declaration))
 
 
 class HostedReleaseDependencies(unittest.TestCase):
+    def test_current_checkout_release_contract_matrix_and_pin(self):
+        for command in (['scripts/release-contract.py'],
+                        ['scripts/release_policy.py', '--matrix'],
+                        ['scripts/af-pin.py', '--check']):
+            with self.subTest(command=command):
+                env = {**os.environ, 'AF_PIN_TARGET_BASE': ''}
+                result = subprocess.run([sys.executable, '-I', *command], cwd=ROOT,
+                                        env=env, capture_output=True, text=True, timeout=300)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_nobuild_release_pr_runs_only_metadata_and_named_summaries(self):
         workflows = ROOT / '.github/workflows'
         source = (workflows / 'validate.yml').read_text()
@@ -70,15 +102,432 @@ class HostedReleaseDependencies(unittest.TestCase):
                 exemption = active[-1]
                 self.assertIn("        if: env.NOBUILD == 'true'", exemption)
                 recipe = workflow_text.block(exemption, 'run')
-                if gate == 'lint':
-                    self.assertIn('python3 -I scripts/af-pin.py --check', recipe)
                 summary = Path(directory) / 'summary'
-                subprocess.run(['bash', '-e', '-c', recipe], cwd=ROOT, check=True,
-                               env={'PATH': str(Path(sys.executable).parent) + ':/usr/bin:/bin',
-                                    'GITHUB_STEP_SUMMARY': str(summary)})
+                if gate == 'lint':
+                    self.assertIn('python3 -I "$checker/scripts/af-pin.py" --check --no-build', recipe)
+                    self.check_nobuild_recipe(recipe, Path(directory), summary)
+                else:
+                    subprocess.run(['bash', '-e', '-c', recipe], cwd=ROOT, check=True,
+                                   env={**os.environ, 'GITHUB_STEP_SUMMARY': str(summary)})
                 self.assertIn('NOT RUN (nobuild PR exemption)', summary.read_text())
         self.assertIn('labeled, unlabeled', (workflows / 'ci.yml').read_text())
         self.assertNotIn('nobuild', (workflows / 'pr-report.yml').read_text())
+
+    def check_nobuild_recipe(self, recipe, scratch, summary):
+        records = PREFLIGHT.devrec_records
+        root = scratch / 'checkout'
+        for path in ('rust-toolchain.toml', 'scripts/af-pin.py',
+                     'scripts/changelog-notes.py', 'scripts/prepare-release-pin.py', 'scripts/pin-release.sh',
+                     'scripts/devrec_records.py', 'scripts/release_policy.py',
+                     'scripts/performance/perflab/__init__.py'):
+            destination = root / path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / path, destination)
+        for path in (Path('scripts/performance/perflab/_vendor'),
+                     Path('scripts/vendor/devrec')):
+            shutil.copytree(ROOT / path, root / path, ignore=shutil.ignore_patterns('__pycache__'),
+                            copy_function=shutil.copyfile)
+        fragments = root / records.RECORDS
+        fragments.mkdir(parents=True)
+
+        lock = root / '.af/af.lock'
+        lock.parent.mkdir()
+        # Use the exact published digests for the fixture's starting pin.
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        import release_policy
+        shipped_digests = release_policy.PUBLISHED_DIGESTS['0.15.3-rc.3']
+        lock.write_text('version = 1\n\n[af]\nversion = "0.15.3-rc.3"\n\n[af.digests]\n'
+                        + ''.join(f'{target} = "sha256:{digest}"\n'
+                                  for target, digest in sorted(shipped_digests.items()))
+                        + '\n[workers.bugs]\nversion = "1.0.0"\n')
+        (root / 'CHANGELOG.md').write_text('# Changelog\n\n## [Unreleased]\n\n'
+                                           '## [0.15.3-rc.4] - 2026-11-28\n\n'
+                                           '- Fixture publication.\n\n'
+                                           '## [0.15.3-rc.3] - 2026-11-27\n\n'
+                                           '- Fixture publication.\n')
+        original_bytes = lock.read_bytes()
+        original = original_bytes.decode()
+        original_changelog = (root / 'CHANGELOG.md').read_bytes()
+        shipped = set(shipped_digests)
+        bin_dir = scratch / 'bin'
+        bin_dir.mkdir()
+        for name in ('cargo', 'rustc', 'rustup', 'devrec', 'cc', 'curl', 'wget', 'gh',
+                     'npm', 'npx', 'apt-get', 'brew', 'minisign'):
+            stub = bin_dir / name
+            stub.write_text('#!/bin/sh\nprintf "%s\\n" "$0 $*" >> "$BUILD_LOG"\nexit 99\n')
+            stub.chmod(0o755)
+        env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', GIT_ALLOW_PROTOCOL='',
+                   CARGO_NET_OFFLINE='true', AF_DEVREC_TARGET_DIR=str(records.target_base()),
+                   AF_PIN_TARGET_BASE='')
+        build_log = scratch / 'build.log'
+        cold = scratch / 'cold-target'
+        cold_env = {**env, 'GITHUB_STEP_SUMMARY': str(summary), 'BUILD_LOG': str(build_log),
+                    'PATH': str(bin_dir) + os.pathsep + env['PATH'],
+                    'CARGO': str(bin_dir / 'cargo'), 'RUSTC': str(bin_dir / 'rustc'),
+                    'AF_DEVREC_TARGET_DIR': str(cold), 'GIT_NO_REPLACE_OBJECTS': '1'}
+
+        def git(*args):
+            return subprocess.check_output(
+                ['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', *args],
+                cwd=root, env=env, text=True).strip()
+
+        def run(command, status=0, diagnostic='', *, environment=env):
+            result = subprocess.run(command, cwd=root, env=environment, capture_output=True, text=True)
+            self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+            self.assertIn(diagnostic, result.stdout + result.stderr)
+            return result.stdout, result.stderr
+
+        def check(base, status=0, diagnostic='pins af'):
+            result = run(['bash', '-e', '-c', recipe], status, diagnostic,
+                         environment={**cold_env, 'AF_PIN_TARGET_BASE': base})
+            self.assertFalse(build_log.exists())
+            self.assertFalse(cold.exists())
+            return result
+
+        pin = ['python3', '-I', 'scripts/af-pin.py', '--check']
+        matrix = ['python3', '-I', 'scripts/release_policy.py', '--matrix']
+        devrec = [str(records.executable()), '--root', '.config/devrec']
+
+        def expect_targets(expected):
+            body, _ = run(matrix)
+            self.assertEqual({row['target']: row for row in json.loads(body)['include']}, expected)
+            return body
+
+        def target_record(id_, target, order, runner='ubuntu-24.04', cross='zig-qemu', **fields):
+            return {
+                'schema_version': 1, 'id': id_, 'title': id_, 'kind': 'docs',
+                'metadata': {'family': 'release-target', 'key': target},
+                'body': json.dumps({'os': runner, 'cross': cross, 'order': order}), **fields,
+            }
+
+        def add_record(id_, target, order, **fields):
+            path = records.RECORDS / (id_ + '.json')
+            (root / path).write_bytes(records.json_bytes(target_record(id_, target, order, **fields)))
+            return path.as_posix()
+
+        def new_row(target):
+            return {'target': target, 'os': 'ubuntu-24.04', 'cross': 'zig-qemu'}
+
+        # Start the merge replay with a fixed inventory spanning compacted and
+        # pending records. The live checkout has its own matrix and pin checks.
+        starting_targets = (
+            ('aarch64-apple-darwin', 'macos-latest', 'none'),
+            ('x86_64-unknown-linux-musl', 'ubuntu-24.04', 'zig'),
+            ('aarch64-unknown-linux-musl', 'ubuntu-24.04', 'zig-qemu'),
+        )
+        compacted = {}
+        for index, (target, runner, cross) in enumerate(starting_targets, 1):
+            id_ = f'release-target-{target}'
+            if index == 1:
+                compacted[id_] = target_record(id_, target, index * 10, runner, cross)
+            else:
+                add_record(id_, target, index * 10, runner=runner, cross=cross)
+        (root / records.BASELINE).write_bytes(records.json_bytes({'schema_version': 1, 'records': compacted}))
+        initial_matrix = {target: {'target': target, 'os': runner, 'cross': cross}
+                          for target, runner, cross in starting_targets}
+
+        git('init', '-q', '-b', 'main')
+        git('add', '.')
+        git('commit', '-qm', 'reviewed policy')
+        base = git('rev-parse', 'HEAD')
+        left, right, extra = RISCV, POWERPC, I686
+        expect_targets(initial_matrix)
+        run(pin)
+        check(base)
+        run([*pin, '--no-build'], 1, 'requires the reviewed PR base commit SHA',
+            environment={**cold_env, 'AF_PIN_TARGET_BASE': ''})
+        shadow = root / 'scripts/json.py'
+        shadow.write_text('raise SystemExit("unreviewed checker import")\n')
+        check(base)
+        shadow.unlink()
+        baseline_path = root / records.BASELINE
+        reviewed_baseline = baseline_path.read_bytes()
+        baseline_path.write_bytes(reviewed_baseline + b'\n')
+        check(base, 1, 'DevRec record inputs differ from the reviewed PR base')
+        baseline_path.write_bytes(reviewed_baseline)
+        git('switch', '-q', '-c', 'checker-change', base)
+        with (root / 'scripts/af-pin.py').open('a') as stream:
+            stream.write('\n# A change to pin-check code.\n')
+        git('add', 'scripts/af-pin.py')
+        git('commit', '-qm', 'change the pin-check code')
+        check(base, 1, 'Pin validation code differs from the reviewed PR base')
+        git('switch', '-q', '--detach', base)
+        for target in sorted(shipped):
+            digest_line = next(line for line in original.splitlines() if line.startswith(target + ' = '))
+            for replacement in ('', f'{target} = "sha256:invalid"'):
+                with self.subTest(target=target, replacement=replacement):
+                    lock.write_text(original.replace(digest_line, replacement))
+                    check(base, 1, f'no digest for {target}')
+        lock.write_text(original)
+
+        features = [('left', left, 40), ('right', right, 50)]
+        for branch, target, order in features:
+            git('switch', '-q', '-c', branch, base)
+            record = add_record(branch, target, order)
+            git('add', record)
+            git('commit', '-qm', branch)
+            self.assertEqual(git('diff', '--name-only', base, 'HEAD'), record)
+            check(base, 1, 'DevRec record inputs differ from the reviewed PR base')
+            expect_targets({**initial_matrix, target: new_row(target)})
+            run(pin, environment={**env, 'AF_PIN_TARGET_BASE': base})
+            self.assertEqual(lock.read_bytes(), original_bytes)
+            self.assertEqual((root / 'CHANGELOG.md').read_bytes(), original_changelog)
+            self.assertEqual(git('status', '--porcelain'), '')
+
+        rendered = []
+        selected = {**initial_matrix, left: new_row(left), right: new_row(right)}
+        for order in (features, list(reversed(features))):
+            git('switch', '-q', '--detach', base)
+            for branch, _, _ in order:
+                previous = git('rev-parse', 'HEAD')
+                git('merge', '-q', '--no-ff', '--no-edit', branch)
+                check(previous, 1, 'DevRec record inputs differ from the reviewed PR base')
+            combined = git('rev-parse', 'HEAD')
+            self.assertEqual(set(git('diff', '--name-only', base, combined).splitlines()),
+                             {(records.RECORDS / f'{side}.json').as_posix() for side in ('left', 'right')})
+            # Future PRs against the merged base can use the cold path.
+            (root / 'README.md').write_text('Documentation-only change.\n')
+            git('add', 'README.md')
+            git('commit', '-qm', 'ordinary non-policy PR')
+            self.assertEqual(check(combined), run(pin))
+            self.assertEqual(lock.read_bytes(), original_bytes)
+            rendered.append((expect_targets(selected), run([*devrec, 'render', '--nightly'])[0]))
+            digest_line = next(line for line in original.splitlines() if line.startswith(sorted(shipped)[0] + ' = '))
+            lock.write_text(original.replace(digest_line, ''))
+            diagnostic = f'no digest for {sorted(shipped)[0]}'
+            check(combined, 1, diagnostic)
+            run(pin, 1, diagnostic)
+            lock.write_text(original)
+        self.assertEqual(*rendered)
+        self.check_release_pin_transition(root, scratch, env, selected, right, extra, pin, git, run, check)
+        git('reset', '--hard', combined)
+
+        # Untracked records also change the capture. Malformed input cannot claim the exemption.
+        bad = fragments / 'malformed.json'
+        bad.write_text('{')
+        check(combined, 1, 'DevRec record inputs differ from the reviewed PR base')
+        run(pin, 1, 'DevRec refused records')
+        bad.unlink()
+
+        duplicate = add_record('duplicate-left', left, 41)
+        run(matrix, 1, 'competing AF records require an explicit successor')
+        (root / duplicate).unlink()
+
+        add_record('left-a', left, 41, revises='left', revision=2)
+        add_record('left-b', left, 42, revises='left', revision=2)
+        run(matrix, 1, 'competing revisions')
+        add_record('left-resolved', left, 42, revises='left-a', revision=3,
+                   supersedes=['left-a', 'left-b'])
+        add_record('right-retired', right, 50, revises='right', revision=2, retired=True)
+        git('add', records.RECORDS)
+        git('commit', '-qm', 'resolve competing revisions and retire the other target')
+        expect_targets({**initial_matrix, left: new_row(left)})
+        check(combined, 1, 'DevRec record inputs differ from the reviewed PR base')
+        revised = git('rev-parse', 'HEAD')
+        self.assertEqual(check(revised), run(pin))
+
+    def check_release_pin_transition(self, root, scratch, env, selected, omitted, extra, pin, git,
+                                     run, check):
+        assets = scratch / 'assets'
+        assets.mkdir()
+        bin_dir = scratch / 'release-bin'
+        bin_dir.mkdir()
+        gh = bin_dir / 'gh'
+        gh.write_text('#!' + sys.executable + '\n' + """import json, os, sys
+from pathlib import Path
+endpoint = sys.argv[2]
+root = Path(os.environ['FIXTURE_ASSETS'])
+release = json.loads((root / 'release.json').read_text())
+if endpoint == 'repos/fixture/repo/releases/tags/' + release['tag_name']:
+    print(json.dumps(release))
+else:
+    prefix = 'repos/fixture/repo/releases/assets/'
+    assert endpoint.startswith(prefix)
+    asset = next(asset for asset in release['assets'] if asset['id'] == int(endpoint[len(prefix):]))
+    sys.stdout.buffer.write((root / asset['name']).read_bytes())
+""")
+        gh.chmod(0o755)
+        key = root / 'crates/af/keys/release.pub'
+        key.parent.mkdir(parents=True)
+        secret = scratch / 'release.key'
+        run(['minisign', '-G', '-W', '-p', str(key), '-s', str(secret)])
+        git('remote', 'add', 'origin', 'https://github.com/fixture/repo.git')
+        git('add', 'crates/af/keys/release.pub')
+        git('commit', '-qm', 'fixture release verification key')
+        signed_env = {**env, 'FIXTURE_ASSETS': str(assets), 'GH_REPO': 'fixture/repo',
+                      'PATH': str(bin_dir) + os.pathsep + env['PATH']}
+        lock = root / '.af/af.lock'
+
+        def sign_release(version, digests, *, missing=None):
+            tag = f'v{version}'
+            rows = {target: f'af-{tag}-{target}.tar.gz' for target in digests}
+            (assets / 'SHA256SUMS').write_text(''.join(
+                f'{digest}  {rows[target]}\n' for target, digest in sorted(digests.items())
+                if target != missing))
+            (assets / 'SHA256SUMS.minisig').unlink(missing_ok=True)
+            run(['minisign', '-S', '-q', '-m', str(assets / 'SHA256SUMS'), '-s', str(secret),
+                 '-t', 'af ' + tag])
+            names = [*rows.values(), 'SHA256SUMS', 'SHA256SUMS.minisig', 'install.sh']
+            (assets / 'release.json').write_text(json.dumps({
+                'tag_name': tag, 'draft': False, 'html_url': f'https://github.com/fixture/repo/releases/tag/{tag}',
+                'assets': [{'id': number, 'name': name} for number, name in enumerate(names, 1)],
+            }))
+
+        # The source still pins RC3. First finish the outstanding RC4 pin with its
+        # released archive hashes, as the next-release check requires in production.
+        import release_policy
+
+        rc4 = '0.15.3-rc.4'
+        sign_release(rc4, release_policy.PUBLISHED_DIGESTS[rc4])
+        refresh = ['bash', 'scripts/pin-release.sh']
+        run([*refresh, rc4], environment=signed_env)
+        git('add', '.af/af.lock')
+        git('commit', '-qm', 'verified outstanding release pin')
+        run(pin)
+        run([*refresh, rc4], diagnostic=f'already pins af {rc4}', environment=signed_env)
+        self.assertEqual(git('status', '--porcelain'), '')
+        version = '0.15.3-rc.5'
+        run([*pin[:-1], '--check-next', version])
+        before = git('rev-parse', 'HEAD')
+        recording_base = before
+        (root / 'changelog.d').mkdir()
+        prepare = ['python3', 'scripts/changelog-notes.py', '--write-release', f'## [{version}] - today\n']
+        run(prepare)
+        verify = ['python3', '-I', 'scripts/release_policy.py', '--verify-release-targets', version]
+        run(verify)
+        changelog = root / 'CHANGELOG.md'
+        generated = changelog.read_text()
+        expected = f"<!-- af-release-targets:v1 {' '.join(sorted(selected))} -->"
+        self.assertIn(expected, generated)
+        incomplete = f"<!-- af-release-targets:v1 {' '.join(sorted(selected.keys() - {omitted}))} -->"
+        changelog.write_text(generated.replace(expected, incomplete))
+        run(verify, 1, 'snapshot differs from the reviewed matrix')
+        git('restore', 'CHANGELOG.md')
+        run(prepare)
+        self.assertEqual(changelog.read_text(), generated)
+        run(pin, environment={**env, 'AF_PIN_TARGET_BASE': before})
+        git('add', 'CHANGELOG.md')
+        git('commit', '-qm', 'prepare next release with both new targets')
+        changelog.write_text(generated.replace(expected, incomplete))
+        run(pin, 1, 'release target history changed', environment={**env, 'AF_PIN_TARGET_BASE': git('rev-parse', 'HEAD')})
+        changelog.write_text(generated)
+
+        # Even newer reviewed policy must not alter the expected inventory of the
+        # release being pinned. Archive bytes and signatures are real fixture data.
+        path = root / PREFLIGHT.devrec_records.RECORDS / 'post-release-target.json'
+        path.write_text(json.dumps({
+            'schema_version': 1, 'id': 'post-release-target', 'title': 'Later target', 'kind': 'docs',
+            'metadata': {'family': 'release-target', 'key': extra},
+            'body': json.dumps({'os': 'ubuntu-24.04', 'cross': 'zig-qemu', 'order': 90}),
+        }))
+        prepared = git('rev-parse', 'HEAD')
+        git('add', str(path.relative_to(root)))
+        git('commit', '-qm', 'new target for a later release')
+        self.assertEqual(git('diff', '--name-only', prepared, 'HEAD'), path.relative_to(root).as_posix())
+        archive_dir = scratch / 'archives'
+        archive_dir.mkdir()
+        digests = {}
+        for target in sorted(selected):
+            archive = archive_dir / f'af-v{version}-{target}.tar.gz'
+            payload = archive_dir / 'target'
+            payload.write_text(target + '\n')
+            run(['tar', '-czf', str(archive), '-C', str(archive_dir), 'target'])
+            digests[target] = hashlib.sha256(archive.read_bytes()).hexdigest()
+        before = lock.read_bytes()
+        base = git('rev-parse', 'HEAD')
+        based = {**env, 'AF_PIN_TARGET_BASE': base}
+        evidence = root / '.af/release-checksums' / f'v{version}'
+        sign_release(version, digests, missing=omitted)
+        run([*refresh, version], 1, 'signed release pin preparation refused', environment=signed_env)
+        self.assertEqual(lock.read_bytes(), before)
+        self.assertFalse(evidence.exists())
+        sign_release(version, digests)
+        run([*refresh, version], environment=signed_env)
+        pinned = lock.read_text()
+        self.assertEqual(pinned.split('[workers.bugs]')[1], before.decode().split('[workers.bugs]')[1])
+        self.assertEqual(
+            dict(re.findall(r'^([a-z0-9_-]+) = "sha256:([0-9a-f]{64})"$',
+                            pinned.split('[workers.bugs]')[0], re.M)), digests)
+        run(pin)
+        run(pin, environment=based)
+        check(base, 1, 'a changed release pin requires ordinary signed validation')
+        run(pin, 1, 'release already recorded at the reviewed PR base',
+            environment={**env, 'AF_PIN_TARGET_BASE': recording_base})
+        target = sorted(digests)[0]
+        wrong = pinned.replace(digests[target], '0' * 64)
+        lock.write_text(wrong)
+        run(pin, 1, 'differs from the published digests')
+        run(pin, 1, 'differs from the published digests', environment=based)
+        check(base, 1, 'a changed release pin requires ordinary signed validation')
+        lock.write_text(pinned)
+        files = [evidence / name for name in ('SHA256SUMS', 'SHA256SUMS.minisig')]
+        original_evidence = {path: path.read_bytes() for path in files}
+        for path, body in original_evidence.items():
+            self.assertEqual(body, (assets / path.name).read_bytes())
+        files[1].unlink()
+        run(pin, 1, 'missing or unexpected signed release checksum evidence')
+        files[1].write_bytes(original_evidence[files[1]])
+        files[0].write_bytes(original_evidence[files[0]] + b'tamper')
+        run(pin, 1, 'signature does not verify')
+        run(pin, 1, 'signature does not verify', environment=based)
+        release_metadata = (assets / 'release.json').read_bytes()
+        sign_release('0.15.3-rc.6', digests)
+        for path in files:
+            shutil.copyfile(assets / path.name, path)
+        run(pin, 1, 'signed release version comment differs')
+        for path, body in original_evidence.items():
+            path.write_bytes(body)
+            (assets / path.name).write_bytes(body)
+        (assets / 'release.json').write_bytes(release_metadata)
+        reviewed_key = key.read_bytes()
+        key.write_bytes(reviewed_key + b'\n')
+        run(pin, 1, 'release verification key differs from the reviewed PR base', environment=based)
+        key.write_bytes(reviewed_key)
+        git('add', '.af/af.lock', str(evidence.relative_to(root)))
+        git('commit', '-qm', 'pin the exact signed fixture')
+        run(pin, environment=based)
+        run([*refresh, version], diagnostic=f'already pins af {version}', environment=signed_env)
+        self.assertEqual(git('status', '--porcelain'), '')
+        self.assertEqual(lock.read_text(), pinned)
+        merged = git('rev-parse', 'HEAD')
+        check(merged)
+        lock.write_text(wrong)
+        check(merged, 1, 'changed published digests without moving the release version')
+        lock.write_text(pinned)
+        files[0].write_bytes(original_evidence[files[0]] + b'tamper')
+        check(merged, 1, 'signed release checksum evidence differs')
+        files[0].write_bytes(original_evidence[files[0]])
+        key.write_bytes(reviewed_key + b'\n')
+        check(merged, 1, 'release verification key differs from the reviewed PR base')
+        key.write_bytes(reviewed_key)
+        for target in digests:
+            lock.write_text(pinned.replace(f'{target} = "sha256:{digests[target]}"\n', ''))
+            run(pin, 1, f'no digest for {target}')
+        lock.write_text(pinned)
+        stray = evidence.parent / 'unrelated'
+        stray.write_bytes(b'not release evidence')
+        run(pin, 1, 'release evidence may only be added', environment={**env, 'AF_PIN_TARGET_BASE': merged})
+        check(merged, 1, 'release evidence may only be added')
+        stray.unlink()
+
+        # A later prepared release and a fresh feature PR can both carry the same
+        # reviewed pin. The extra target applies only to that later release.
+        later = '0.15.3-rc.6'
+        run(['python3', 'scripts/changelog-notes.py', '--write-release', f'## [{later}] - today\n'])
+        run(['python3', '-I', 'scripts/release_policy.py', '--verify-release-targets', later])
+        run(pin, environment={**env, 'AF_PIN_TARGET_BASE': merged})
+        git('add', 'CHANGELOG.md')
+        git('commit', '-qm', 'prepare a later release without moving the published pin')
+        feature_base = git('rev-parse', 'HEAD')
+        (root / 'README.md').write_text('Fresh feature after later release preparation.\n')
+        git('add', 'README.md')
+        git('commit', '-qm', 'feature after the pin merge')
+        run(pin, environment={**env, 'AF_PIN_TARGET_BASE': feature_base})
+        check(feature_base)
+        run([*refresh, version], diagnostic=f'already pins af {version}', environment=signed_env)
+        self.assertEqual(git('status', '--porcelain'), '')
+        self.assertEqual({path: path.read_bytes() for path in files}, original_evidence)
 
     def test_base_installs_real_signature_dependency_before_release_checks(self):
         workflow = (ROOT / '.github/workflows/validate.yml').read_text()
@@ -113,19 +562,154 @@ class HostedReleaseDependencies(unittest.TestCase):
                         self.assertEqual(result.returncode, exit_code, result.stderr)
                         self.assertEqual(log.read_text().splitlines(),
                                          commands if exit_code == 0 else commands[:1])
-        policy = json.loads((ROOT / 'scripts/release-policy.json').read_text())
+        policy = reviewed_policy()
         self.assertEqual(policy['pr_validation']['source_files']['.github/workflows/validate.yml'],
                          hashlib.sha256(workflow.strip().encode()).hexdigest())
 
     def test_reviewed_release_validation_binds_the_current_source_files(self):
-        policy = json.loads((ROOT / 'scripts/release-policy.json').read_text())
+        policy = reviewed_policy()
         for path, checksum in policy['pr_validation']['source_files'].items():
             with self.subTest(path=path):
-                self.assertEqual(hashlib.sha256((ROOT / path).read_text().strip().encode()).hexdigest(),
+                if path == 'devrec:test-catalog':
+                    resolver = telemetry_lab.script_module(str(ROOT / 'scripts/test-classes.py'))
+                    source = resolver.catalog_bytes().decode()
+                else:
+                    source = (ROOT / path).read_text()
+                self.assertEqual(hashlib.sha256(source.strip().encode()).hexdigest(),
                                  checksum)
 
+    def test_release_workflow_packages_with_the_admitted_runner(self):
+        import release_policy
+
+        workflow = (ROOT / '.github/workflows/release.yml').read_text()
+        steps = workflow_text.steps(workflow_text.jobs(workflow)['build'])
+        package = next(step for step in steps if step[0].endswith('Prove, plan, and package'))
+        build = next(step for step in steps if step[0].endswith('name: Build'))
+        self.assertEqual(workflow_text.env(package), {
+            'AF_SELF_OFFLINE': '"1"', 'RELEASE_TAG': '${{ needs.resolve.outputs.tag }}',
+            'TARGET': '${{ matrix.target }}', 'RUNNER_LABEL': '${{ matrix.os }}',
+            'CROSS': '${{ matrix.cross }}',
+        })
+        self.assertEqual(workflow_text.env(build)['TARGET'], '${{ matrix.target }}')
+        self.assertEqual(workflow_text.env(build)['CROSS'], '${{ matrix.cross }}')
+        recipe = workflow_text.block(package, 'run')
+        smoke_args = ['onboard', 'with space', '', '"quoted"', '$literal; *']
+        supported = (
+            ('aarch64-apple-darwin', 'macos-latest', 'none', None),
+            ('x86_64-unknown-linux-musl', 'ubuntu-24.04', 'zig', None),
+            ('aarch64-unknown-linux-musl', 'ubuntu-24.04', 'zig-qemu', 'qemu-aarch64-static'),
+            (RISCV, 'ubuntu-24.04', 'zig-qemu', 'qemu-riscv64-static'),
+            (POWERPC, 'ubuntu-24.04', 'zig-qemu', 'qemu-ppc64le-static'),
+            (I686, 'ubuntu-24.04', 'zig-qemu', 'qemu-i386-static'),
+        )
+
+        with tempfile.TemporaryDirectory(prefix="release's $checkout ") as directory:
+            root = Path(directory)
+            scripts = root / 'scripts'
+            scripts.mkdir()
+            for name in ('release_policy.py', 'devrec_records.py'):
+                shutil.copyfile(ROOT / 'scripts' / name, scripts / name)
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            runner_temp = root / 'runner temp'
+            runner_temp.mkdir()
+            log = root / 'commands.jsonl'
+            env = {**os.environ, 'PATH': str(bin_dir) + os.pathsep + os.environ['PATH'],
+                   'RUNNER_TEMP': str(runner_temp), 'RELEASE_TAG': 'v1.2.3',
+                   'COMMAND_LOG': str(log), 'BINARY_EXIT': '0'}
+
+            def executable(path, body):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('#!' + sys.executable + '\n'
+                                'import json, os, sys\n'
+                                'from pathlib import Path\n'
+                                'with open(os.environ["COMMAND_LOG"], "a") as stream:\n'
+                                '    print(json.dumps(sys.argv), file=stream)\n' + body)
+                path.chmod(0o755)
+
+            executable(scripts / 'release-smoke.sh',
+                       'os.execv(sys.argv[1], [sys.argv[1], *' + repr(smoke_args) + '])\n')
+            executable(scripts / 'ci-step.py', '')
+
+            def run(body, target, runner, cross, **overrides):
+                log.write_text('')
+                result = subprocess.run(['bash', '-c', body], cwd=root, capture_output=True,
+                                        text=True, timeout=30, env={
+                                            **env, 'TARGET': target, 'RUNNER_LABEL': runner,
+                                            'CROSS': cross, **overrides,
+                                        })
+                return result, [json.loads(line) for line in log.read_text().splitlines()]
+
+            for target, runner, cross, emulator in supported:
+                with self.subTest(target=target, cross=cross):
+                    binary = root / 'target' / target / 'release/af'
+                    executable(binary, '''args = sys.argv[1:]
+if args == ['--version']:
+    print('af 1.2.3')
+elif args == ['--version', '--json']:
+    print(json.dumps({'release_key': 'embedded'}))
+sys.exit(int(os.environ['BINARY_EXIT']))
+''')
+                    if emulator:
+                        executable(bin_dir / emulator, 'os.execv(sys.argv[1], sys.argv[1:])\n')
+                    result, calls = run(workflow_text.block(build, 'run'), target, runner, cross)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(calls, [[
+                        'scripts/ci-step.py', 'release-build', 'cargo',
+                        'build' if cross == 'none' else 'zigbuild',
+                        '--release', '--locked', '--bin', 'af', '--target', target,
+                    ]])
+                    result, calls = run(recipe, target, runner, cross)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    wrapper = runner_temp / 'run-af'
+                    expected = []
+                    for args in (['--version'], ['--version', '--json'], smoke_args,
+                                 *(['completions', shell] for shell in
+                                   ('bash', 'zsh', 'fish', 'elvish', 'powershell')),
+                                 ['self', 'man', 'dist/man']):
+                        if args == smoke_args:
+                            expected.append(['scripts/release-smoke.sh', str(wrapper),
+                                             str(runner_temp / 'smoke')])
+                        if emulator:
+                            expected.append([str(bin_dir / emulator), str(binary), *args])
+                        expected.append([str(binary), *args])
+                    self.assertEqual(calls, expected)
+                    archive = root / f'af-v1.2.3-{target}.tar.gz'
+                    with tarfile.open(archive) as bundled:
+                        self.assertEqual(bundled.extractfile('af').read(), binary.read_bytes())
+                    archive.unlink()
+                    result, calls = run(recipe, target, runner, cross, BINARY_EXIT='29')
+                    self.assertEqual(result.returncode, 29, result.stderr)
+                    self.assertEqual(calls, expected[:2 if emulator else 1])
+                    self.assertFalse(archive.exists())
+
+            for target, runner, cross in (
+                (RISCV, 'ubuntu-24.04', 'zig'), (POWERPC, 'ubuntu-24.04', 'none'),
+                ('aarch64-unknown-linux-musl', 'ubuntu-24.04', 'zig'),
+                ('x86_64-unknown-linux-musl', 'ubuntu-24.04', 'zig-qemu'),
+                (RISCV, 'ubuntu-24.04-arm', 'zig-qemu'),
+                ('aarch64-apple-darwin', 'ubuntu-24.04', 'none'),
+                ('aarch64-apple-darwin', 'macos-latest', 'zig-qemu'),
+                ('x86_64-apple-darwin', 'macos-latest', 'none'),
+                ('riscv64-unknown-linux-musl', 'ubuntu-24.04', 'zig-qemu'),
+                ('s390x-unknown-linux-musl', 'ubuntu-24.04', 'zig-qemu'),
+                ('$invalid; target', 'ubuntu-24.04', 'zig-qemu'),
+            ):
+                with self.subTest(target=target, runner=runner, cross=cross):
+                    wrapper.unlink(missing_ok=True)
+                    projected = {'release-target': {target: {'body': json.dumps({
+                        'os': runner, 'cross': cross, 'order': 0,
+                    })}}}
+                    with self.assertRaisesRegex(ValueError, 'invalid release build target'):
+                        release_policy.build_matrix(root, projected=projected)
+                    result, calls = run(recipe, target, runner, cross)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn('invalid release build target', result.stderr)
+                    self.assertEqual(calls, [])
+                    self.assertFalse(wrapper.exists())
+
     def test_release_build_installs_private_account_dependencies_for_each_linux_target(self):
-        import re
+        from release_policy import build_matrix
         workflow = (ROOT / '.github/workflows/release.yml').read_text()
         build = workflow.split('\n  build:\n', 1)[1].split('\n  publish:\n', 1)[0]
         self.assertIn('scripts/release-smoke.sh "$run" "$RUNNER_TEMP/smoke"', build)
@@ -142,9 +726,12 @@ class HostedReleaseDependencies(unittest.TestCase):
         self.assertIn('runs-on: ubuntu-24.04', proof)
         self.assertIn('run: bash scripts/prepare-linux-release-smoke.sh', proof)
         self.assertIn('persist-credentials: false', proof)
-        matrix = re.findall(r'- target: (\S+)\n\s+os: (\S+)\n\s+cross: (\S+)', build)
-        linux = [(target, cross) for target, runner, cross in matrix if runner.startswith('ubuntu-')]
-        self.assertEqual({cross for _, cross in linux}, {'zig', 'zig-qemu'})
+        self.assertIn('matrix: ${{ fromJSON(needs.resolve.outputs.build_matrix) }}', build)
+        linux = [row for row in build_matrix(ROOT)['include'] if row['os'].startswith('ubuntu-')]
+        self.assertLessEqual({
+            ('x86_64-unknown-linux-musl', 'zig'),
+            ('aarch64-unknown-linux-musl', 'zig-qemu'),
+        }, {(row['target'], row['cross']) for row in linux})
         self.assertIn('in_private_account_namespace()', script)
         self.assertIn('assert os.geteuid() != 0', script)
         self.assertIn("python3 -I -B - <<'PY'", script)
@@ -173,7 +760,8 @@ if [[ "$FAIL_AT" == probe ]]; then exit 23; fi
             (root / 'dirname').symlink_to(shutil.which('dirname'))
             packaged = '/usr/share/apparmor/extra-profiles/bwrap-userns-restrict'
             active = '/etc/apparmor.d/bwrap-userns-restrict'
-            for target, _ in linux:
+            for row in linux:
+                target = row['target']
                 for exists in (0, 1):
                     commands = ['sudo apt-get update',
                         'sudo apt-get install -y --no-install-recommends bubblewrap apparmor-profiles',
@@ -246,16 +834,47 @@ class ReleaseContract(unittest.TestCase):
         self.assertEqual(stat.S_IMODE((source / 'schemas').stat().st_mode), 0o555)
 
     def version(self, version):
-        (self.root / 'Cargo.toml').write_text('[workspace.package]\nversion = "%s"\n' % version)
+        (self.root / 'Cargo.toml').write_text(
+            '[workspace]\nexclude = ["scripts/vendor/devrec"]\n[workspace.package]\nversion = "%s"\n' % version)
 
     def test_explicit_compatible_version_passes(self):
-        self.assertEqual(PREFLIGHT.check(self.root), '0.15.1-rc.3')
+        self.assertEqual(PREFLIGHT.check(self.root, verify_bound=True), '0.15.1-rc.3')
         for version in ('0.15.1-rc.4', '9.0.0'):
             self.version(version)
-            PREFLIGHT.prepare(self.root, 'a' * 40)
-            self.assertEqual(PREFLIGHT.check(self.root), version)
+            with patch.object(PREFLIGHT, 'source_identity', return_value='a' * 40), \
+                    patch.object(PREFLIGHT, 'verify_clean_inputs'):
+                PREFLIGHT.prepare(self.root, 'a' * 40)
+            self.assertEqual(PREFLIGHT.check(self.root, verify_bound=True), version)
             declaration = json.loads((self.root / 'scripts/release-contract.json').read_text())
             self.assertEqual(declaration['source'], 'a' * 40)
+
+    def test_published_adoption_contract_can_only_be_retained_or_advanced(self):
+        guard = PREFLIGHT.kernel_guard
+        published = (ROOT / guard.RELEASE_CONTRACT).read_bytes()
+        if json.loads(published)['version'] != guard.DEVREC_ADOPTION_VERSION:
+            self.skipTest('checkout has prepared a subsequent release')
+        self.assertEqual(guard._sha(published), guard.DEVREC_ADOPTION_CONTRACT)
+        path = self.root / guard.RELEASE_CONTRACT
+        path.write_bytes(published)
+        self.version(guard.DEVREC_ADOPTION_VERSION)
+        self.assertEqual(PREFLIGHT.check(self.root), guard.DEVREC_ADOPTION_VERSION)
+        with self.assertRaisesRegex(ValueError, 'requires a prepared release'):
+            PREFLIGHT.check(self.root, verify_bound=True)
+        path.write_bytes(published + b'\n')
+        with self.assertRaisesRegex(ValueError, 'exact DevRec migration base and contract'):
+            PREFLIGHT.check(self.root)
+        path.write_bytes(published)
+        with patch.object(PREFLIGHT, 'source_identity', return_value='a' * 40), \
+                patch.object(PREFLIGHT, 'verify_clean_inputs'):
+            with self.assertRaisesRegex(ValueError, 'must advance'):
+                PREFLIGHT.prepare(self.root, 'a' * 40)
+            self.assertEqual(path.read_bytes(), published)
+            self.version('0.15.3-rc.10')
+            self.assertEqual(PREFLIGHT.prepare(self.root, 'a' * 40), guard.DEVREC_ADOPTION_VERSION)
+        prepared = json.loads(path.read_bytes())
+        self.assertEqual(prepared['schema'], 'af.dev-release-contract/2')
+        self.assertEqual(prepared['source'], 'a' * 40)
+        self.assertEqual(PREFLIGHT.check(self.root, verify_bound=True), '0.15.3-rc.10')
 
     def test_current_graph_artifact_version_is_checked_independently_of_payload_schema(self):
         path = self.root / 'schemas' / PREFLIGHT.af_wire.current_schema_filename('compiled-task')
@@ -264,7 +883,7 @@ class ReleaseContract(unittest.TestCase):
         document['title'] = f'CompiledTask@4 ({payload_schema})'
         path.write_text(json.dumps(document))
         with self.assertRaisesRegex(ValueError, 'differs from the Python wire identity'):
-            PREFLIGHT.check(self.root)
+            PREFLIGHT.check(self.root, verify_bound=True)
 
     def test_current_graph_filename_follows_the_payload_inventory(self):
         family = 'compiled-task'
@@ -278,7 +897,7 @@ class ReleaseContract(unittest.TestCase):
         new.write_text(json.dumps(document))
 
         with self.assertRaisesRegex(ValueError, 'differs from the latest published schema'):
-            PREFLIGHT.check(self.root)
+            PREFLIGHT.check(self.root, verify_bound=True)
         declaration = self.root / 'scripts/release-contract.json'
         bound = json.loads(declaration.read_bytes())
         old.write_text('{}')
@@ -286,13 +905,13 @@ class ReleaseContract(unittest.TestCase):
         declaration.write_text(json.dumps(bound))
         with patch.dict(PREFLIGHT.af_wire.CONSTANTS, {(family, 'schema'): next_schema}):
             self.assertEqual(PREFLIGHT.af_wire.current_schema_filename(family), new.name)
-            self.assertEqual(PREFLIGHT.check(self.root), '0.15.1-rc.3')
+            self.assertEqual(PREFLIGHT.check(self.root, verify_bound=True), '0.15.1-rc.3')
             new.unlink()
             with self.assertRaisesRegex(ValueError, 'differs from the latest published schema'):
-                PREFLIGHT.check(self.root)
+                PREFLIGHT.check(self.root, verify_bound=True)
 
     def test_current_scenario_contracts_are_declared_and_drift_is_refused(self):
-        policy = json.loads((ROOT / 'scripts/release-policy.json').read_text())
+        policy = reviewed_policy()
         # Independent expectations: do not infer the current generation from either the
         # declaration or the schemas being checked. Both can drift together.
         expected = {'scenario-store': 18, 'scenario-driver': 2,
@@ -316,23 +935,23 @@ class ReleaseContract(unittest.TestCase):
                     document['properties']['schema']['const'] = invalid
                     path.write_text(json.dumps(document))
                     with self.assertRaisesRegex(ValueError, 'capabilities differ'):
-                        PREFLIGHT.check(self.root)
+                        PREFLIGHT.check(self.root, verify_bound=True)
                     path.write_bytes(original)
                 retired = self.root / ('schemas/%s-v%s.json' % (name, version - 1))
                 self.assertFalse(retired.exists(), 'retired schema must not remain published')
                 self.assertNotIn(retired.relative_to(self.root).as_posix(), policy['required_features'])
                 retired.write_bytes(original)
                 with self.assertRaisesRegex(ValueError, 'capabilities differ'):
-                    PREFLIGHT.check(self.root)
+                    PREFLIGHT.check(self.root, verify_bound=True)
                 retired.unlink()
         template = json.loads((self.root / 'schemas/scenario-task-template-v2.json').read_text())
         self.assertIn('authority_id', template['required'])
         self.assertIn('bindings', template['required'])
-        self.assertEqual(PREFLIGHT.check(self.root), '0.15.1-rc.3')
+        self.assertEqual(PREFLIGHT.check(self.root, verify_bound=True), '0.15.1-rc.3')
 
     def test_combined_contracts_are_bound_by_one_declaration(self):
         # Neither merge parent's capability pin covers the combined schema closure.
-        policy = json.loads((ROOT / 'scripts/release-policy.json').read_text())
+        policy = reviewed_policy()
         expected = {
             'task-wake-route-v1.json': 'af/task-wake-route@1',
             'task-wake-status-v2.json': 'af/task-wake-status@2',
@@ -363,7 +982,7 @@ class ReleaseContract(unittest.TestCase):
             'performance-supervisor-request-v5.json': 'af.perf-supervisor-request/5',
             'performance-supervisor-result-v6.json': 'af.perf-supervisor-result/6',
         }
-        self.assertEqual(PREFLIGHT.check(self.root), '0.15.1-rc.3')
+        self.assertEqual(PREFLIGHT.check(self.root, verify_bound=True), '0.15.1-rc.3')
         for name, identity in expected.items():
             path = self.root / 'schemas' / name
             original = path.read_bytes()
@@ -384,9 +1003,9 @@ class ReleaseContract(unittest.TestCase):
                 # Even a semantically harmless byte change must invalidate the pin.
                 path.write_bytes(original + b'\n')
                 with self.assertRaisesRegex(ValueError, 'stale|capabilities differ'):
-                    PREFLIGHT.check(self.root)
+                    PREFLIGHT.check(self.root, verify_bound=True)
             path.write_bytes(original)
-        self.assertEqual(PREFLIGHT.check(self.root), '0.15.1-rc.3')
+        self.assertEqual(PREFLIGHT.check(self.root, verify_bound=True), '0.15.1-rc.3')
 
     def test_project_backlog_schema_bytes_are_bound_by_the_release_contract(self):
         for name in ('backlog-v2.json', 'backlog-record-v2.json',
@@ -397,20 +1016,80 @@ class ReleaseContract(unittest.TestCase):
                 path.write_bytes(original + b'\n')
                 try:
                     with self.assertRaisesRegex(ValueError, 'capabilities differ'):
-                        PREFLIGHT.check(self.root)
+                        PREFLIGHT.check(self.root, verify_bound=True)
                 finally:
                     path.write_bytes(original)
-        self.assertEqual(PREFLIGHT.check(self.root), '0.15.1-rc.3')
+        self.assertEqual(PREFLIGHT.check(self.root, verify_bound=True), '0.15.1-rc.3')
 
-    def test_preparation_refuses_changed_capabilities(self):
-        self.version('0.15.1-rc.4')
+    def test_binding_matches_schema_and_refuses_unknown_fields(self):
+        schema = json.loads((ROOT / 'scripts/release-contract-binding-v2.schema.json').read_bytes())
         path = self.root / 'scripts/release-contract.json'
-        original = path.read_bytes()
-        fixture = next((self.root / 'fixtures').glob('telemetry-bench/*/repo/bench.json'))
-        fixture.write_text('{}')
-        with self.assertRaisesRegex(ValueError, 'capabilities differ'):
+        value = json.loads(path.read_bytes())
+        self.assertEqual(set(value), set(schema['required']))
+        self.assertEqual(set(value), set(schema['properties']))
+        for key, contract in schema['properties'].items():
+            if 'const' in contract:
+                self.assertEqual(value[key], contract['const'])
+            else:
+                self.assertRegex(value[key], contract['pattern'])
+        value['receipt'] = 'af/TaskCheckReceipt@2'
+        path.write_text(json.dumps(value))
+        with self.assertRaisesRegex(ValueError, 'invalid release contract identity'):
+            PREFLIGHT.check(self.root)
+
+    def test_preparation_binds_combined_capabilities_and_retries_identically(self):
+        sealed = self.root / 'sealed'
+        sealed.mkdir()
+        copy_inputs(ROOT, sealed)
+        fixtures = sealed / 'fixtures/telemetry-bench'
+        fixtures.chmod(0o555)
+        self.addCleanup(fixtures.chmod, 0o755)
+        self.root = self.root / 'checkout'
+        self.root.mkdir()
+        copy_inputs(sealed, self.root)
+        self.version('0.15.1-rc.3')
+        # Use a disposable source checkout. A review can merge fixture additions, but a
+        # working-tree edit to those same files must not enter the release binding.
+        def git(*argv):
+            return subprocess.check_output(
+                ['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                 '-c', 'core.hooksPath=/dev/null', *argv], cwd=self.root, text=True).strip()
+
+        git('init', '-q')
+        first = self.root / 'fixtures/telemetry-bench/combined-a'
+        second = self.root / 'fixtures/telemetry-bench/combined-b'
+        first.write_text('independent A')
+        second.write_text('independent B')
+        git('add', '.')
+        git('commit', '-qm', 'combined source')
+        source = git('rev-parse', 'HEAD')
+        self.version('9.0.0')
+        path = self.root / 'scripts/release-contract.json'
+        before = path.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'checked-out source'):
             PREFLIGHT.prepare(self.root, 'a' * 40)
-        self.assertEqual(path.read_bytes(), original)
+        first.write_text('dirty')
+        with self.assertRaisesRegex(ValueError, 'inputs differ'):
+            PREFLIGHT.prepare(self.root, source)
+        self.assertEqual(path.read_bytes(), before)
+        first.write_text('independent A')
+        (self.root / '.git/info/exclude').write_text('**/unreviewed.key\n')
+        ignored = first.with_name('unreviewed.key')
+        ignored.write_text('not captured')
+        with self.assertRaisesRegex(ValueError, 'inputs differ'):
+            PREFLIGHT.prepare(self.root, source)
+        ignored.unlink()
+        self.assertEqual(PREFLIGHT.prepare(self.root, source), '0.15.1-rc.3')
+        prepared = path.read_bytes()
+        self.assertEqual(json.loads(prepared)['source'], source)
+        self.assertEqual(PREFLIGHT.prepare(self.root, source), '9.0.0')
+        self.assertEqual(path.read_bytes(), prepared)
+        self.assertEqual(PREFLIGHT.check(self.root, verify_bound=True), '9.0.0')
+        second.write_text('changed')
+        with self.assertRaisesRegex(ValueError, 'capabilities differ'):
+            PREFLIGHT.check(self.root, verify_bound=True)
+        self.assertFalse((fixtures / 'combined-a').exists())
+        self.assertEqual(stat.S_IMODE(fixtures.stat().st_mode), 0o555)
 
     def test_undeclared_and_incompatible_versions_fail(self):
         for version in ('9.0.0', '0.13.0', '0.11.9', '0.0.0', '0.14.0',
@@ -420,7 +1099,7 @@ class ReleaseContract(unittest.TestCase):
                         '0.14.0-nightly.20261102', '0.14.0-rc.5+unknown', '0.14.0-rc.7+unknown'):
             self.version(version)
             with self.assertRaises(ValueError):
-                PREFLIGHT.check(self.root)
+                PREFLIGHT.check(self.root, verify_bound=True)
 
     def test_declared_release_cannot_select_a_retired_workload_or_receipt(self):
         path = self.root / 'scripts/telemetry-overhead.py'
@@ -432,7 +1111,7 @@ class ReleaseContract(unittest.TestCase):
             with self.subTest(retired=retired):
                 path.write_text(current.replace(old, retired))
                 with self.assertRaisesRegex(ValueError, 'current committed fixtures'):
-                    PREFLIGHT.check(self.root)
+                    PREFLIGHT.check(self.root, verify_bound=True)
 
     def test_stale_missing_and_retired_lab_schemas_fail(self):
         name = next(iter(contracts.schema_documents()))
@@ -440,21 +1119,21 @@ class ReleaseContract(unittest.TestCase):
         original = path.read_bytes()
         path.write_text('{}')
         with self.assertRaisesRegex(ValueError, 'stale'):
-            PREFLIGHT.check(self.root)
+            PREFLIGHT.check(self.root, verify_bound=True)
         path.unlink()
         with self.assertRaisesRegex(ValueError, 'missing'):
-            PREFLIGHT.check(self.root)
+            PREFLIGHT.check(self.root, verify_bound=True)
         path.write_bytes(original)
         (path.parent / 'performance-retired-v0.json').write_text('{}')
         with self.assertRaisesRegex(ValueError, 'retired or unowned'):
-            PREFLIGHT.check(self.root)
+            PREFLIGHT.check(self.root, verify_bound=True)
 
     def test_only_the_four_rust_owned_schemas_are_excluded(self):
         self.assertEqual(len(contracts.RUST_OWNED_SCHEMAS), 4)
         for name in contracts.RUST_OWNED_SCHEMAS:
             self.assertTrue((self.root / 'schemas' / name).is_file())
             self.assertNotIn(name, contracts.lab_schema_names(self.root / 'schemas'))
-        PREFLIGHT.check(self.root)
+        PREFLIGHT.check(self.root, verify_bound=True)
 
     def test_missing_smoke_artifact_names_captured_stderr(self):
         smoke = telemetry_lab.script_module('scripts/performance/tests/telemetry_runtime_smoke.py')
@@ -525,13 +1204,17 @@ class ReleaseContract(unittest.TestCase):
 
     def test_real_preflight_cli_and_schema_writer_refuse_drift(self):
         shutil.copy(ROOT / 'scripts/release-contract.py', self.root / 'scripts')
+        shutil.copy(ROOT / 'scripts/devrec_records.py', self.root / 'scripts')
+        shutil.copytree(ROOT / 'scripts/vendor/devrec', self.root / 'scripts/vendor/devrec')
+        shutil.copyfile(ROOT / 'rust-toolchain.toml', self.root / 'rust-toolchain.toml')
+        env = dict(os.environ, AF_DEVREC_TARGET_DIR=str(PREFLIGHT.devrec_records.target_base()))
         lab = self.root / 'scripts/performance'
         lab.mkdir(exist_ok=True)
         shutil.copytree(ROOT / 'scripts/performance/perflab', lab / 'perflab', dirs_exist_ok=True)
         shutil.copy(ROOT / 'scripts/performance/schemas.py', lab)
         def run(script, *args):
             return subprocess.run([sys.executable, '-I', str(self.root / script), *args],
-                                  capture_output=True, text=True, cwd=self.root)
+                                  capture_output=True, text=True, cwd=self.root, env=env)
         result = run('scripts/release-contract.py')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.version('0.15.1-rc.3')
@@ -561,6 +1244,8 @@ class ReleaseContract(unittest.TestCase):
         recipe = make.split('release-check:\n', 1)[1].split('\n\n', 1)[0]
         self.assertIn('scripts/release-contract.py', recipe)
         self.assertIn('base-check: release-check', make)
+        self.assertIn('override _HARNESS_CHECK := --preflight', make)
+        self.assertIn('task-gate-check: override _HARNESS_CHECK := --development-preflight', make)
         validate = (ROOT / '.github/workflows/validate.yml').read_text()
         self.assertIn('make fmt lint base-check', validate)
         release = (ROOT / 'scripts/release.sh').read_text()
@@ -569,6 +1254,342 @@ class ReleaseContract(unittest.TestCase):
         self.assertIn("'scripts/release-contract.py', '--prepare'", controller)
         self.assertIn('harness-digest', controller)
 
+
+class HarnessRecords(unittest.TestCase):
+    def run_step(self, argv, cwd, env, status, timeout):
+        result = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+                                env=env)
+        evidence = [line for line in (result.stdout + result.stderr).splitlines()
+                    if line.startswith(('sha256:', 'invalid harness:', 'stale:'))]
+        print(f'$ {shlex.join(argv)} -> {result.returncode}\n'
+              + '\n'.join(evidence), flush=True)
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        return result
+
+    def check_feature(self, run, harness, **kwargs):
+        commands = self.gate_harnesses(kwargs['cwd'], 'check')
+        self.assertEqual(set(commands), {'performance-kernel-harness', 'release-harness'})
+        for command in commands.values():
+            run(command, **kwargs)
+
+    def after_merge(self, checkout, run, harness):
+        pass
+
+    def gate_harnesses(self, cwd, goal):
+        # Exercise the harness invocations selected by Make without running the whole gate.
+        dry_run = subprocess.check_output(['make', '-n', goal], cwd=cwd, text=True)
+        commands = {}
+        for line in dry_run.splitlines():
+            if ' scripts/performance/cli.py harness-digest ' not in line:
+                continue
+            argv = shlex.split(line)
+            position = argv.index('harness-digest')
+            label = argv[position - 3]
+            self.assertNotIn(label, commands)
+            commands[label] = argv[position - 2:]
+        return commands
+
+    def check_sealed_tampering(self, sealed, run, harness, integration, **authority):
+        from perflab import kernel_guard as guard
+
+        pin = sealed / guard.RELEASE_BINDING
+        pair = {path: (sealed / path).read_bytes() for path in guard.STAGED_FILES}
+        tampered = {guard.STAGED_POLICY: pair[guard.STAGED_POLICY] + b'# replaced\n',
+                    guard.STAGED_INVENTORY: pair[guard.STAGED_INVENTORY] + b'\n'}
+        contract = (sealed / guard.RELEASE_CONTRACT).read_bytes()
+        pristine = pin.read_bytes()
+        for action in ('--check', '--preflight'):
+            def check(*, status=0):
+                return run([*harness, action], cwd=sealed, status=status, **authority)
+
+            check()
+            for field, value in (('schema', 'af.perf-kernel-release-binding/1'), ('extra', True)):
+                document = json.loads(pristine)
+                document[field] = value
+                pin.write_bytes(PREFLIGHT.devrec_records.json_bytes(document))
+                check(status=2)
+            for path, data in tampered.items():
+                (sealed / path).write_bytes(data)
+            pin.write_bytes(guard._binding_bytes(contract, tampered, integration))
+            error = ('differ from the trusted prepared release commit' if integration is None
+                     else 'is not what the protected harness')
+            self.assertIn(error, check(status=2 if integration is None else 1).stderr)
+            pin.write_bytes(pristine)
+            for path, data in {**pair, guard.RELEASE_BINDING: pristine}.items():
+                artifact = sealed / path
+                artifact.unlink()
+                self.assertIn(path, check(status=2).stderr)
+                artifact.write_bytes(data)
+
+    def test_independent_harness_records_and_release_preflight(self):
+        from tests.test_kernel_guard import measured_copy
+        from perflab import kernel_guard as guard
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = Path(measured_copy(root / 'source'))
+            for path in checkout.rglob('*'):
+                if path.is_file() and (ROOT / path.relative_to(checkout)).stat().st_mode & stat.S_IXUSR:
+                    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+            def run(argv, *, status=0, pr_base='', exact=False, cwd=checkout, timeout=180,
+                    git_dir='', release_commit=''):
+                env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+                env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
+                           AF_HARNESS_PR_BASE=pr_base, AF_HARNESS_EXACT_RELEASE=str(exact).lower(),
+                           AF_HARNESS_RELEASE_GIT_DIR=git_dir,
+                           AF_HARNESS_RELEASE_COMMIT=release_commit,
+                           AF_DEVREC_TARGET_DIR=str(PREFLIGHT.devrec_records.target_base()))
+                return self.run_step(argv, cwd, env, status, timeout)
+
+            def git(*args):
+                return run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                            '-c', 'core.hooksPath=/dev/null', *args]).stdout.strip()
+
+            git('init', '-q', '-b', 'main')
+            pin = checkout / guard.RELEASE_BINDING
+            integration = json.loads(pin.read_bytes())['integration']
+            pin.unlink()
+            git('add', '-A')
+            git('commit', '-qm', 'protected inputs')
+            integration_base = git('rev-parse', 'HEAD')
+            harness = ['python3', '-I', 'scripts/performance/cli.py', 'harness-digest']
+            original = run([*harness, '--write']).stdout.strip()
+            contract = (checkout / guard.RELEASE_CONTRACT).read_bytes()
+            staged = {path: (checkout / path).read_bytes() for path in guard.STAGED_FILES}
+            if integration is not None:
+                integration['protected_digest'] = original
+            pin.write_bytes(guard._binding_bytes(contract, staged, integration))
+            git('add', '--', *guard.RELEASE_FILES)
+            git('commit', '-qm', 'reviewed integration projection')
+            base = git('rev-parse', 'HEAD')
+            self.assertEqual(run([*harness, '--check']).stdout.strip(), original)
+            preflight = self.gate_harnesses(checkout, 'base-check')['release-harness']
+            self.assertEqual(preflight[-1], '--preflight')
+            tracked = {path: (checkout / path).read_bytes() for path in guard.RELEASE_FILES}
+            binding = json.loads(tracked[guard.RELEASE_BINDING])
+            schema = json.loads((checkout / guard.STAGED_DIR / 'release-binding.schema.json').read_bytes())
+            self.assertEqual(set(binding), set(schema['required']))
+            self.assertEqual(binding['schema'], schema['properties']['schema']['const'])
+            self.assertEqual(set(binding['artifacts']), set(schema['properties']['artifacts']['required']))
+
+            git('switch', '--detach', '-q', integration_base)
+            git('merge', '-q', '--no-ff', '--no-edit', base)
+            self.assertIn('requires the exact DevRec migration base and contract',
+                          run(preflight, pr_base=integration_base, status=2).stderr)
+
+            store = checkout / '.config/devrec'
+            records = PREFLIGHT.devrec_records
+            suffix = base[:12]
+
+            def add_record(name, family, key, body):
+                pending = store / 'pending.json'
+                pending.write_bytes(records.json_bytes({
+                    'schema_version': 1, 'id': name, 'title': name, 'kind': 'docs',
+                    'metadata': {'family': family, 'key': key}, 'body': json.dumps(body),
+                }))
+                records.run(store, 'new', pending.name)
+                pending.unlink()
+                path = (records.RECORDS / (name + '.json')).as_posix()
+                git('add', '--', path)
+                return path
+
+            def measure(branch):
+                return {'instance': 'canonical_serialize_small__package_small_envelope',
+                        'metric': 'wall_ms', 'provenance': f'independent {branch} review'}
+
+            for branch, family, key, body in (
+                ('left', 'performance-measure', f'perf_independent_left_{suffix}',
+                 measure('left')),
+                ('right', 'performance-measure', f'perf_independent_right_{suffix}',
+                 measure('right')),
+                ('unrelated', 'tests-exact', f'af::it fixture::independent_assignment_{suffix}', 'uix'),
+            ):
+                git('switch', '-q', '-c', branch, base)
+                path = add_record(f'independent-{branch}-{suffix}', family, key, body)
+                git('commit', '-qm', branch)
+                self.assertEqual(git('diff', '--name-only', base, branch), path)
+                self.assertEqual(git('status', '--porcelain'), '')
+                print(f'{branch} changes only {path} {guard._sha((checkout / path).read_bytes())}',
+                      flush=True)
+                self.check_feature(run, harness, cwd=checkout)
+                git('switch', '--detach', '-q', base)
+                git('merge', '-q', '--no-ff', '--no-edit', branch)
+                run(preflight, pr_base=base)
+
+            projections = []
+            for index, branches in enumerate((('left', 'right', 'unrelated'),
+                                               ('unrelated', 'right', 'left'))):
+                git('switch', '--detach', '-q', base)
+                for branch in branches:
+                    previous = git('rev-parse', 'HEAD')
+                    git('merge', '-q', '--no-ff', '--no-edit', branch)
+                    run(preflight, pr_base=previous)
+                self.check_feature(run, harness, cwd=checkout, pr_base=previous)
+                self.assertEqual(git('status', '--porcelain'), '')
+                self.assertEqual({path: (checkout / path).read_bytes() for path in tracked}, tracked)
+                self.assertIn('is not what the protected harness',
+                              run([*harness, '--check'], status=1).stderr)
+                output = str(root / f'projection-{index}')
+                digest = run([*harness, '--write', '--output', output]).stdout.strip()
+                projected = {path: (Path(output) / path).read_bytes() for path in guard.STAGED_FILES}
+                for branch in ('left', 'right'):
+                    self.assertIn(f'[measures.perf_independent_{branch}_{suffix}]'.encode(),
+                                  projected[guard.STAGED_POLICY])
+                print(f'Order {branches} at {git("rev-parse", "HEAD")} renders {digest} '
+                      f'from tree {git("rev-parse", "HEAD^{tree}")}', flush=True)
+                for path, body in projected.items():
+                    print(f'{path} {guard._sha(body)}', flush=True)
+                projections.append((digest, projected, git('rev-parse', 'HEAD^{tree}')))
+            self.assertEqual(*projections)
+            self.assertNotEqual(projections[0][0], original)
+
+            self.after_merge(checkout, run, harness)
+
+            for path, data in tracked.items():
+                artifact = checkout / path
+                artifact.unlink()
+                self.assertIn(path, run(preflight, status=2).stderr)
+                artifact.write_bytes(data + b'\n')
+                self.assertIn('differ from the reviewed release binding', run(preflight, status=2).stderr)
+                artifact.write_bytes(data)
+            policy = checkout / guard.STAGED_POLICY
+            pin = checkout / guard.RELEASE_BINDING
+            policy.write_bytes(tracked[guard.STAGED_POLICY] + b'# replaced\n')
+            contract = (checkout / guard.RELEASE_CONTRACT).read_bytes()
+            pin.write_bytes(guard._binding_bytes(contract, {
+                path: (checkout / path).read_bytes() for path in guard.STAGED_FILES}, integration))
+            self.assertIn('differ from the reviewed checkout', run(preflight, status=2).stderr)
+            self.assertIn('must carry the reviewed release harness unchanged',
+                          run(preflight, status=2, pr_base=git('rev-parse', 'HEAD^1')).stderr)
+            policy.write_bytes(tracked[guard.STAGED_POLICY])
+            pin.write_bytes(tracked[guard.RELEASE_BINDING])
+            manifest = checkout / 'Cargo.toml'
+            approved_manifest = manifest.read_bytes()
+            manifest.write_bytes(re.sub(rb'^version = "[^"]+"', b'version = "1.0.0"',
+                                        approved_manifest, count=1, flags=re.M))
+            self.assertIn('wrong workspace version', run(preflight, status=2).stderr)
+            manifest.write_bytes(approved_manifest)
+            installed = checkout / '.af/code-policy.toml'
+            approved = installed.read_bytes()
+            installed.write_bytes(f'[measures.perf_independent_left_{suffix}.command]\nprogram = "changed"\n'.encode())
+            self.assertIn(f'measure perf_independent_left_{suffix} differs', run(preflight, status=1).stderr)
+            self.assertIn(f'measure perf_independent_left_{suffix} differs',
+                          run([*harness, '--check'], status=1).stderr)
+            installed.write_bytes(approved)
+
+            def export(name):
+                sealed = root / name
+                for path in git('ls-files', '-z').rstrip('\0').split('\0'):
+                    destination = sealed / path
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy(checkout / path, destination)
+                self.assertFalse((sealed / '.git').exists())
+                return sealed
+
+            def check_sealed_development(name, expected, reviewed, *, release_authority=None):
+                sealed = export(name)
+                command = self.gate_harnesses(sealed, 'task-gate-check')['release-harness']
+                self.assertEqual(command[-1], '--development-preflight')
+                self.assertNotEqual(expected, json.loads(reviewed[guard.STAGED_INVENTORY])['harness_digest'])
+                is_adoption = json.loads(reviewed[guard.RELEASE_BINDING])['integration'] is not None
+
+                def check(*argv, **kwargs):
+                    paths = [*sealed.rglob('*'), sealed]
+                    modes = {path: stat.S_IMODE(path.stat().st_mode) for path in paths}
+                    try:
+                        for path, mode in modes.items():
+                            path.chmod(mode & ~0o222)
+                        return run(list(argv) or command, cwd=sealed, **kwargs)
+                    finally:
+                        for path, mode in modes.items():
+                            path.chmod(mode)
+
+                self.assertEqual(check().stdout.strip(), expected)
+                self.assertEqual({path: (sealed / path).read_bytes() for path in reviewed}, reviewed)
+                self.assertIn('development preflight cannot perform exact release validation',
+                              check(exact=True, status=2).stderr)
+                if is_adoption:
+                    self.assertIn('is not what the protected harness',
+                                  check(*preflight, status=1).stderr)
+                else:
+                    for exact in (False, True):
+                        self.assertIn('sealed release requires AF_HARNESS_RELEASE_GIT_DIR',
+                                      check(*preflight, exact=exact, status=2).stderr)
+                if release_authority is not None:
+                    self.assertIn('is not what the protected harness',
+                                  check(*preflight, exact=True, status=1, **release_authority).stderr)
+                    self.assertIn('development preflight cannot perform exact release validation',
+                                  check(status=2, **release_authority).stderr)
+                for path, data in reviewed.items():
+                    artifact = sealed / path
+                    artifact.unlink()
+                    self.assertIn(path, check(status=2).stderr)
+                    artifact.write_bytes(data + b'\n')
+                    error = ('requires the exact DevRec migration base and contract'
+                             if path == guard.RELEASE_CONTRACT and is_adoption
+                             else 'differ from the reviewed release binding')
+                    self.assertIn(error, check(status=2).stderr)
+                    artifact.write_bytes(data)
+
+            check_sealed_development('sealed-source-feature', projections[0][0],
+                                     {guard.RELEASE_CONTRACT: contract, **tracked})
+
+            if integration is not None:
+                sealed = export('sealed-adoption')
+                self.assertIn('is not what the protected harness',
+                              run(preflight, cwd=sealed, status=1).stderr)
+                found = run([*harness, '--write'], cwd=sealed).stdout.strip()
+                self.assertEqual(found, projections[0][0])
+                pair = {path: (sealed / path).read_bytes() for path in guard.STAGED_FILES}
+                sealed_integration = {**integration, 'protected_digest': found}
+                (sealed / guard.RELEASE_BINDING).write_bytes(
+                    guard._binding_bytes(contract, pair, sealed_integration))
+                self.check_sealed_tampering(sealed, run, harness, sealed_integration)
+
+            source = git('rev-parse', 'HEAD')
+            major, minor, patch_number = json.loads(contract)['version'].split('-')[0].split('.')
+            version = f'{major}.{minor}.{int(patch_number) + 1}-rc.1'
+            manifest = checkout / 'Cargo.toml'
+            manifest.write_text(re.sub(r'^version = "[^"]+"', f'version = "{version}"',
+                                       manifest.read_text(), count=1, flags=re.M))
+            run(['python3', '-I', 'scripts/release-contract.py', '--prepare', source])
+            run([*harness, '--prepare-release', source])
+            git('add', '--', 'Cargo.toml', guard.RELEASE_CONTRACT, *guard.RELEASE_FILES)
+            git('commit', '-qm', 'prepare a successor release for sealed verification')
+            prepared = git('rev-parse', 'HEAD')
+            for command in self.gate_harnesses(checkout, 'check').values():
+                run(command, exact=True)
+            authority = {'git_dir': str(checkout / '.git'), 'release_commit': prepared}
+            sealed = export('sealed-release')
+            for action in ('--check', '--preflight'):
+                self.assertIn('sealed release requires AF_HARNESS_RELEASE_GIT_DIR',
+                              run([*harness, action], cwd=sealed, status=2).stderr)
+                self.assertIn('differ from the trusted prepared release commit',
+                              run([*harness, action], cwd=sealed, status=2,
+                                  git_dir=authority['git_dir'], release_commit=source).stderr)
+            self.check_sealed_tampering(sealed, run, harness, integration=None, **authority)
+
+            reviewed = {path: (checkout / path).read_bytes()
+                        for path in (guard.RELEASE_CONTRACT, *guard.RELEASE_FILES)}
+            feature_branches = []
+            for side in ('left', 'right'):
+                branch = f'post-release-{side}-{suffix}'
+                git('switch', '-q', '-c', branch, prepared)
+                add_record(branch, 'performance-measure', f'perf_post_release_{side}_{suffix}',
+                           measure(side))
+                git('commit', '-qm', branch)
+                for command in self.gate_harnesses(checkout, 'check').values():
+                    run(command)
+                feature_branches.append(branch)
+            git('switch', '-q', '--detach', prepared)
+            for branch in feature_branches:
+                previous = git('rev-parse', 'HEAD')
+                git('merge', '-q', '--no-ff', '--no-edit', branch)
+                run(preflight, pr_base=previous)
+            digest = run([*harness, '--write', '--output', str(root / 'post-release')]).stdout.strip()
+            check_sealed_development('sealed-release-feature', digest, reviewed,
+                                     release_authority=authority)
 
 
 if __name__ == '__main__':

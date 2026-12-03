@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-check-schema_parity-cb9123727cc0",
+  "name": "tests-binaries-af-check-schema_parity-cb9123727cc0",
+  "kind": "docs",
+  "title": "tests-binaries af-check::schema_parity",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-check::schema_parity"
+  }
+}

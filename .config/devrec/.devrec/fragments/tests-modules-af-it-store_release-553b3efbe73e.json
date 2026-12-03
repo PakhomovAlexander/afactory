@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-store_release-553b3efbe73e",
+  "name": "tests-modules-af-it-store_release-553b3efbe73e",
+  "kind": "docs",
+  "title": "tests-modules af::it store_release",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it store_release"
+  }
+}

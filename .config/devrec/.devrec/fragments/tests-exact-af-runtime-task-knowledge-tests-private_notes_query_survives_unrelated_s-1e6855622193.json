@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-runtime-task-knowledge-tests-private_notes_query_survives_unrelated_s-1e6855622193",
+  "name": "tests-exact-af-runtime-task-knowledge-tests-private_notes_query_survives_unrelated_s-1e6855622193",
+  "kind": "docs",
+  "title": "tests-exact af-runtime task::knowledge::tests::private_notes_query_survives_unrelated_source_change_and_delivers_current_delta",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af-runtime task::knowledge::tests::private_notes_query_survives_unrelated_source_change_and_delivers_current_delta"
+  }
+}

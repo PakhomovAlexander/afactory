@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-self_channel-182c0907d296",
+  "name": "tests-modules-af-it-self_channel-182c0907d296",
+  "kind": "docs",
+  "title": "tests-modules af::it self_channel",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it self_channel"
+  }
+}

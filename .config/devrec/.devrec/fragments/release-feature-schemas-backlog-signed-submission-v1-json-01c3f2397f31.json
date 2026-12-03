@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-backlog-signed-submission-v1-json-01c3f2397f31",
+  "name": "release-feature-schemas-backlog-signed-submission-v1-json-01c3f2397f31",
+  "kind": "docs",
+  "title": "release-feature schemas/backlog-signed-submission-v1.json",
+  "body": "[\"af/backlog-signed-submission@1\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/backlog-signed-submission-v1.json"
+  }
+}

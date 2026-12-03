@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-install_script-e5fb17e7ce4b",
+  "name": "tests-modules-af-it-install_script-e5fb17e7ce4b",
+  "kind": "docs",
+  "title": "tests-modules af::it install_script",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it install_script"
+  }
+}

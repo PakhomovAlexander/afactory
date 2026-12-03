@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-scenario-policy-v8-json-6c83e65d2bc6",
+  "name": "release-feature-schemas-scenario-policy-v8-json-6c83e65d2bc6",
+  "kind": "docs",
+  "title": "release-feature schemas/scenario-policy-v8.json",
+  "body": "[\"af/scenario-policy@8\", \"implementation_startup\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/scenario-policy-v8.json"
+  }
+}

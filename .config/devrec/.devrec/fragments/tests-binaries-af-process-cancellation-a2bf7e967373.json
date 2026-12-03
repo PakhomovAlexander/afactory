@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-process-cancellation-a2bf7e967373",
+  "name": "tests-binaries-af-process-cancellation-a2bf7e967373",
+  "kind": "docs",
+  "title": "tests-binaries af-process::cancellation",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-process::cancellation"
+  }
+}

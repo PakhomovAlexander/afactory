@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-af-pin-py-6fbe06752735",
+  "name": "tests-scripts-test-af-pin-py-6fbe06752735",
+  "kind": "docs",
+  "title": "tests-scripts test-af-pin.py",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-af-pin.py"
+  }
+}

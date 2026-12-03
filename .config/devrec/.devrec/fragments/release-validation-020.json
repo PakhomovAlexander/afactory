@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-validation-020",
+  "name": "release-validation-020",
+  "kind": "docs",
+  "title": "release-validation 020",
+  "body": "[\"python3\", \"-I\", \"scripts/performance/cli.py\", \"harness-digest\", \"--check\"]",
+  "metadata": {
+    "family": "release-validation",
+    "key": "020"
+  }
+}

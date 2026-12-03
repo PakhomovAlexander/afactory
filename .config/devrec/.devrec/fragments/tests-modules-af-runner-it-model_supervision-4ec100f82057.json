@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-runner-it-model_supervision-4ec100f82057",
+  "name": "tests-modules-af-runner-it-model_supervision-4ec100f82057",
+  "kind": "docs",
+  "title": "tests-modules af-runner::it model_supervision",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-runner::it model_supervision"
+  }
+}

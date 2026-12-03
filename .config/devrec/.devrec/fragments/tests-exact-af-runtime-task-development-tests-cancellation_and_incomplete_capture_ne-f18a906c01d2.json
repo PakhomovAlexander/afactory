@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-runtime-task-development-tests-cancellation_and_incomplete_capture_ne-f18a906c01d2",
+  "name": "tests-exact-af-runtime-task-development-tests-cancellation_and_incomplete_capture_ne-f18a906c01d2",
+  "kind": "docs",
+  "title": "tests-exact af-runtime task::development::tests::cancellation_and_incomplete_capture_never_publish_a_partial_continuation",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af-runtime task::development::tests::cancellation_and_incomplete_capture_never_publish_a_partial_continuation"
+  }
+}

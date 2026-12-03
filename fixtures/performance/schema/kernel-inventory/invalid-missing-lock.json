@@ -1,6 +1,6 @@
 {
   "schema": "af.perf-kernel-inventory/1",
-  "harness_digest": "sha256:fedc1b37cc81738d4847498e7a9e897e99806ec71c0ff7c80d1462efe89a6cd5",
+  "harness_digest": "sha256:8f0afc047447776e76210f2dd8f16300c1d56f051794ecf83e8c45222b0e692a",
   "files": [
     {
       "path": "Cargo.toml",
@@ -51,6 +51,11 @@
       "path": "rust-toolchain.toml",
       "size": 26,
       "sha256": "sha256:000000000000000000000000000000000000000000000000000000000000000b"
+    },
+    {
+      "path": "scripts/devrec_records.py",
+      "size": 28,
+      "sha256": "sha256:000000000000000000000000000000000000000000000000000000000000000d"
     },
     {
       "path": "scripts/performance/cli.py",

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-it-cluster_metadata-native_admission_candidate_upload_requires_re-05c766deacac",
+  "name": "tests-exact-af-it-cluster_metadata-native_admission_candidate_upload_requires_re-05c766deacac",
+  "kind": "docs",
+  "title": "tests-exact af::it cluster_metadata::native_admission_candidate_upload_requires_replica_quorum",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af::it cluster_metadata::native_admission_candidate_upload_requires_replica_quorum"
+  }
+}

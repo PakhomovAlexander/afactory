@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-attempt-task_budget-b7c538480ba3",
+  "name": "tests-binaries-af-attempt-task_budget-b7c538480ba3",
+  "kind": "docs",
+  "title": "tests-binaries af-attempt::task_budget",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-attempt::task_budget"
+  }
+}
