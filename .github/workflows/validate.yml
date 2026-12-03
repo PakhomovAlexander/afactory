@@ -189,7 +189,7 @@ jobs:
       - uses: ./.github/actions/sccache-cache
         id: sccache-cache
         with:
-          scope: test
+          scope: class-${{ matrix.class }}
       - name: Probe optional compiler cache
         shell: bash
         run: |
@@ -296,7 +296,7 @@ jobs:
       - uses: ./.github/actions/sccache-cache
         id: sccache-cache
         with:
-          scope: test
+          scope: container-probes
       - name: Probe optional compiler cache
         shell: bash
         run: |
