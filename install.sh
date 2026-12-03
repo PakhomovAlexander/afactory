@@ -367,10 +367,10 @@ sub registry {
         # Repair in place to preserve the inode used for flock. A concurrent process
         # with the same UID can replace the name even in this private parent.
         if ($^O eq "darwin") {
-            # Darwin fchmodat with AT_SYMLINK_NOFOLLOW, as in the native registry.
-            my ($fchmodat, $nofollow) = (467, 0x0020);
-            syscall($fchmodat, fileno($home), $name, 0700, $nofollow) == 0
-                or die "af: repairing $account/$name: $!\n";
+            # Darwin Perl on macOS 26 removes syscall(); /bin/chmod -h invokes
+            # fchmodat(AT_SYMLINK_NOFOLLOW) in the pinned $home working directory.
+            system("/bin/chmod", "-h", "0700", "./$name") == 0
+                or die "af: repairing $account/$name: chmod exited $?\n";
         } else {
             # The working directory is pinned by $home. Linux O_PATH is usable even
             # for a mode-000 directory. Keep the descriptor live through the final open.

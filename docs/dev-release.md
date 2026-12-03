@@ -286,7 +286,7 @@ partial pages cannot establish completion. Additional formally required statuses
 Reruns use their latest attempt, rechecked after observation, never earlier successful attempts.
 Before accepting evidence, the controller re-observes the complete matching run collection and
 waits if the selected run or attempt is no longer latest under these rules. This client observation
-is not atomic with merging; server-side required status checks (with no bypass) and
+is not atomic with merging; server-side required status checks (with no non-owner bypass) and
 `--match-head-commit` protect the candidate head, while pre-merge `unchanged_main`, post-merge tree
 and exact first-parent checks, and `scripts/resolve-release.sh`'s first-parent check refuse
 concurrent `main` advances.
@@ -320,11 +320,13 @@ the [event reference](https://docs.github.com/en/actions/reference/workflows-and
 describes job `GITHUB_SHA`. Neither substitutes for exact candidate/base/plan binding.
 
 Before any expensive work or publication effect, `plan` and `rc` require an observable active
-repository main ruleset with `required_status_checks`, a nonempty required check list, and no
-bypass actors. `strict_required_status_checks_policy: false` is permitted and is the repository's
+repository main ruleset with `required_status_checks`, a nonempty required check list, and either
+no bypass actors or the repository owner `User` as the sole `pull_request` bypass actor.
+`strict_required_status_checks_policy: false` is permitted and is the repository's
 persistent setting on `main-release-base-safety`. An administrator must select **Require status
 checks to pass** for `main`, include the stable `validation / lint` check (and any other
-repository-required checks), and leave the bypass list empty. The CLI only reads this setup; it
+repository-required checks), and leave the bypass list empty or limited to the repository owner
+with `pull_request` bypass mode. The CLI only reads this setup; it
 never configures it. Missing setup produces `expected_base_prerequisite` with these instructions,
 including in read-only plan. The target repository's previously observed rules without required
 statuses do not satisfy this prerequisite. The owner must approve any administrator setup
