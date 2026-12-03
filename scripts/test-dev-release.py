@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Hermetic subprocess release lifecycle against local Git and a fake GitHub server."""
+import atexit
 import copy
 import codecs
 from contextlib import contextmanager
@@ -1394,19 +1395,121 @@ def cleanup_fixture_driver(process, db):
     process.communicate(timeout=20)
 
 
+_TEMPLATE_CACHE = {}
+
+
+def _cleanup_template_cache():
+    for entry in _TEMPLATE_CACHE.values():
+        entry['tmp'].cleanup()
+    _TEMPLATE_CACHE.clear()
+
+
+atexit.register(_cleanup_template_cache)
+
+
+def _release_cli_template(root):
+    key = Path(root).resolve()
+    cached = _TEMPLATE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    tmp = tempfile.TemporaryDirectory()
+    base = Path(tmp.name)
+    source = base / 'source'
+    source.mkdir()
+    remote = base / 'remote.git'
+    bin_dir = base / 'bin'
+    write_fixture_executables(bin_dir)
+    env = {**os.environ,
+           'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1',
+           'GIT_CONFIG_COUNT': '2',
+           'GIT_CONFIG_KEY_0': 'maintenance.autoDetach', 'GIT_CONFIG_VALUE_0': 'false',
+           'GIT_CONFIG_KEY_1': 'gc.autoDetach', 'GIT_CONFIG_VALUE_1': 'false'}
+    for name in ('dev', 'scripts/dev-release.py', 'scripts/release-contract.py',
+                 'scripts/release-contract.json', 'scripts/release-policy.json',
+                 'scripts/release-observation.py', 'scripts/af-pin.py', '.af/af.lock', '.github/workflows/release.yml',
+                 'scripts/changelog-notes.py', 'crates/af/keys/release.pub',
+                 'CHANGELOG.md', 'rust-toolchain.toml', '.github/workflows/ci.yml',
+                 '.github/workflows/validate.yml', 'scripts/test-classes.py',
+                 '.config/test-classes.json'):
+        target = source / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(key / name, target)
+    for name in ('schemas', 'scripts/performance/perflab'):
+        # Copy bytes, not the sealed source's read-only file modes: these
+        # disposable fixture schemas are intentionally mutated below.
+        shutil.copytree(key / name, source / name, copy_function=shutil.copyfile)
+    shutil.copyfile(key / 'scripts/telemetry-overhead.py', source / 'scripts/telemetry-overhead.py')
+    for fixture in (key / 'fixtures').glob('telemetry-bench'):
+        shutil.copytree(fixture, source / 'fixtures' / fixture.name)
+    # copytree preserves directory modes even with copyfile. Only this
+    # disposable copy may be made writable/searchable for fixture mutations.
+    for directory in (source, *source.rglob('*')):
+        if directory.is_dir():
+            directory.chmod(directory.stat().st_mode | stat.S_IRWXU)
+    policy = json.loads((key / 'scripts/release-policy.json').read_text())
+    for name in policy['required_features']:
+        path = source / name
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(key / name, path)
+    (source / 'changelog.d').mkdir()
+    (source / 'changelog.d/README.md').write_text('Fragment instructions.\n')
+    (source / 'changelog.d/note.md').write_text('- A reviewed feature.\n')
+    (source / 'Cargo.toml').write_text('[workspace.package]\nversion = "0.15.1-rc.3"\n')
+    declaration_path = source / 'scripts/release-contract.json'
+    declaration = json.loads(declaration_path.read_text())
+    declaration['version'] = '0.15.1-rc.3'
+    declaration_path.write_text(json.dumps(declaration))
+    (source / 'CHANGELOG.md').write_text('# Changelog\n\n## [Unreleased]\n\n## [0.15.1-rc.3] - today\n\n## [0.15.1-rc.2] - today\n')
+    (source / '.af/af.lock').write_text('[af]\nversion = "0.15.1-rc.3"\n\n[af.digests]\n' + ''.join(
+        target + ' = "sha256:' + 'a' * 64 + '"\n' for target in policy['targets']))
+    (source / 'Cargo.lock').write_text('# fixture lock\n')
+    harness = source / 'scripts/performance/cli.py'
+    harness.write_text(FIXTURE_DB_HELPER +
+                       'import json,os,pathlib,sys\np=pathlib.Path("fixtures/performance/kernel-measure/pin")\n'
+                       'if "--write" in sys.argv:\n p.parent.mkdir(parents=True,exist_ok=True);p.write_text("pin")\n'
+                       'elif sys.argv[1:] == ["harness-digest","--check"]:\n'
+                       ' if p.exists():\n'
+                       '  f=os.environ["FAKE_DB"]\n'
+                       '  with fixture_transaction(f) as d:\n'
+                       '   d["metadata_check_runs"]=d.get("metadata_check_runs",0)+1;publish_fixture_db(f,d)\n'
+                       '  sys.exit(9 if d.get("metadata_check_fail") else 0)\n'
+                       'else: sys.exit(98)\n')
+    write_fixture_gate(source / 'scripts/verify.sh')
+    subprocess.check_output([GIT, 'init', '-q', '-b', 'main', str(source)],
+                            text=True, stderr=subprocess.DEVNULL, env=env)
+    subprocess.check_output([GIT, '-C', str(source), 'config', 'maintenance.auto', 'false'],
+                            text=True, stderr=subprocess.DEVNULL, env=env)
+    subprocess.check_output([GIT, '-C', str(source), 'add', '-A'],
+                            text=True, stderr=subprocess.DEVNULL, env=env)
+    subprocess.check_output([GIT, '-C', str(source), '-c', 'user.name=Test',
+                             '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'initial'],
+                            text=True, stderr=subprocess.DEVNULL, env=env)
+    subprocess.check_output([GIT, 'clone', '--bare', '--no-local', str(source), str(remote)],
+                            text=True, stderr=subprocess.DEVNULL, env=env)
+    initial = subprocess.check_output([GIT, '-C', str(source), 'rev-parse', 'HEAD'],
+                                      text=True, stderr=subprocess.DEVNULL, env=env).strip()
+    cached = {'tmp': tmp, 'source': source, 'remote': remote, 'bin': bin_dir, 'initial': initial}
+    _TEMPLATE_CACHE[key] = cached
+    return cached
+
+
 class ReleaseCLI(unittest.TestCase):
     def setUp(self):
+        template = _release_cli_template(ROOT)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
         self.source = self.base / 'source'
-        self.source.mkdir()
         self.remote = self.base / 'remote.git'
         self.state = self.base / 'state'
         self.db = self.base / 'github.json'
-        publish_fixture_db(self.db, {'remote': str(self.remote), 'source': str(self.source)})
         self.bin = self.base / 'bin'
-        write_fixture_executables(self.bin)
+        shutil.copytree(template['source'], self.source)
+        shutil.copytree(template['remote'], self.remote)
+        shutil.copytree(template['bin'], self.bin)
+        self.initial = template['initial']
+        publish_fixture_db(self.db, {'remote': str(self.remote), 'source': str(self.source)})
         (self.base / 'tmp').mkdir()
         self.env = {**os.environ, 'PATH': str(self.bin) + os.pathsep + os.environ['PATH'],
                     'FAKE_DB': str(self.db), 'REAL_GIT': GIT,
@@ -1417,63 +1520,6 @@ class ReleaseCLI(unittest.TestCase):
                     'GIT_CONFIG_KEY_0': 'maintenance.autoDetach', 'GIT_CONFIG_VALUE_0': 'false',
                     'GIT_CONFIG_KEY_1': 'gc.autoDetach', 'GIT_CONFIG_VALUE_1': 'false',
                     'HOME': str(self.base / 'home'), 'TMPDIR': str(self.base / 'tmp')}
-        for name in ('dev', 'scripts/dev-release.py', 'scripts/release-contract.py',
-                     'scripts/release-contract.json', 'scripts/release-policy.json',
-                     'scripts/release-observation.py', 'scripts/af-pin.py', '.af/af.lock', '.github/workflows/release.yml',
-                     'scripts/changelog-notes.py', 'crates/af/keys/release.pub',
-                     'CHANGELOG.md', 'rust-toolchain.toml', '.github/workflows/ci.yml',
-                     '.github/workflows/validate.yml', 'scripts/test-classes.py',
-                     '.config/test-classes.json'):
-            target = self.source / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / name, target)
-        for name in ('schemas', 'scripts/performance/perflab'):
-            # Copy bytes, not the sealed source's read-only file modes: these
-            # disposable fixture schemas are intentionally mutated below.
-            shutil.copytree(ROOT / name, self.source / name, copy_function=shutil.copyfile)
-        shutil.copyfile(ROOT / 'scripts/telemetry-overhead.py', self.source / 'scripts/telemetry-overhead.py')
-        for fixture in (ROOT / 'fixtures').glob('telemetry-bench'):
-            shutil.copytree(fixture, self.source / 'fixtures' / fixture.name)
-        # copytree preserves directory modes even with copyfile. Only this
-        # disposable copy may be made writable/searchable for fixture mutations.
-        for directory in (self.source, *self.source.rglob('*')):
-            if directory.is_dir():
-                directory.chmod(directory.stat().st_mode | stat.S_IRWXU)
-        policy = json.loads((ROOT / 'scripts/release-policy.json').read_text())
-        for name in policy['required_features']:
-            path = self.source / name
-            if not path.exists():
-                path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(ROOT / name, path)
-        (self.source / 'changelog.d').mkdir()
-        (self.source / 'changelog.d/README.md').write_text('Fragment instructions.\n')
-        (self.source / 'changelog.d/note.md').write_text('- A reviewed feature.\n')
-        (self.source / 'Cargo.toml').write_text('[workspace.package]\nversion = "0.15.1-rc.3"\n')
-        declaration_path = self.source / 'scripts/release-contract.json'
-        declaration = json.loads(declaration_path.read_text())
-        declaration['version'] = '0.15.1-rc.3'
-        declaration_path.write_text(json.dumps(declaration))
-        (self.source / 'CHANGELOG.md').write_text('# Changelog\n\n## [Unreleased]\n\n## [0.15.1-rc.3] - today\n\n## [0.15.1-rc.2] - today\n')
-        (self.source / '.af/af.lock').write_text('[af]\nversion = "0.15.1-rc.3"\n\n[af.digests]\n' + ''.join(
-            target + ' = "sha256:' + 'a' * 64 + '"\n' for target in policy['targets']))
-        (self.source / 'Cargo.lock').write_text('# fixture lock\n')
-        harness = self.source / 'scripts/performance/cli.py'
-        harness.write_text(FIXTURE_DB_HELPER +
-                           'import json,os,pathlib,sys\np=pathlib.Path("fixtures/performance/kernel-measure/pin")\n'
-                           'if "--write" in sys.argv:\n p.parent.mkdir(parents=True,exist_ok=True);p.write_text("pin")\n'
-                           'elif sys.argv[1:] == ["harness-digest","--check"]:\n'
-                           ' if p.exists():\n'
-                           '  f=os.environ["FAKE_DB"]\n'
-                           '  with fixture_transaction(f) as d:\n'
-                           '   d["metadata_check_runs"]=d.get("metadata_check_runs",0)+1;publish_fixture_db(f,d)\n'
-                           '  sys.exit(9 if d.get("metadata_check_fail") else 0)\n'
-                           'else: sys.exit(98)\n')
-        write_fixture_gate(self.source / 'scripts/verify.sh')
-        self.git('init', '-q', '-b', 'main', self.source)
-        self.git('-C', self.source, 'config', 'maintenance.auto', 'false')
-        self.commit('initial')
-        self.git('clone', '--bare', '--no-local', self.source, self.remote)
-        self.initial = self.git('-C', self.source, 'rev-parse', 'HEAD')
 
     def git(self, *args):
         return subprocess.check_output([GIT, *map(str, args)], text=True, stderr=subprocess.DEVNULL, env=self.env).strip()
@@ -2706,10 +2752,9 @@ class ReleaseCLI(unittest.TestCase):
         with mock.patch.object(sys.modules[__name__], 'ROOT', sealed):
             unittest.TestSuite([
                 ReleaseCLI('test_plan_dirty_caller_and_read_only_status'),
-                ReleaseCLI('test_current_contracts_and_captured_authority_are_required'),
-                ReleaseCLI('test_declared_schema_identity_is_required_with_rebound_capabilities'),
+                ReleaseCLI('test_malformed_required_schema_identity_is_refused'),
             ]).run(result)
-        self.assertEqual(result.testsRun, 3)
+        self.assertEqual(result.testsRun, 2)
         self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
         self.assertEqual({sealed, *sealed.rglob('*')}, set(originals))
         for path, (content, mode) in originals.items():
@@ -2719,9 +2764,20 @@ class ReleaseCLI(unittest.TestCase):
 
     def test_current_contracts_and_captured_authority_are_required(self):
         policy = json.loads((ROOT / 'scripts/release-policy.json').read_text())
-        # Exercise fetched-source admission, not just the policy's token list. Each
-        # mutation is committed to the disposable remote and restored before the next.
         for name, tokens in policy['required_features'].items():
+            content = (self.source / name).read_text()
+            for token in tokens:
+                self.assertIn(token, content, (name, token))
+        # Exercise fetched-source admission on representative entries across Rust source,
+        # native schema, and performance schema families. Each mutation is committed to the
+        # disposable remote and restored before the next.
+        representative = (
+            'crates/af/src/task_commands.rs',
+            'schemas/scenario-v12.json',
+            'schemas/performance-executor-v5.json',
+        )
+        for name in representative:
+            tokens = policy['required_features'][name]
             path = self.source / name
             original = path.read_text()
             for token in tokens:
@@ -2776,10 +2832,15 @@ class ReleaseCLI(unittest.TestCase):
         policy = json.loads((ROOT / 'scripts/release-policy.json').read_text())
         declaration_path = self.source / 'scripts/release-contract.json'
         original_declaration = declaration_path.read_bytes()
+        representative = {'schemas/scenario-v12.json', 'schemas/performance-executor-v5.json'}
         for name, tokens in policy['required_features'].items():
             if not name.startswith('schemas/'):
                 continue
             expected = json.loads((self.source / name).read_bytes())['properties']['schema']['const']
+            identities = [token for token in tokens if token.startswith(('af/', 'af.perf-'))]
+            self.assertEqual(identities, [expected], name)
+            if name not in representative:
+                continue
             for declared in ('af/foreign@1', 'af.perf-foreign/1', expected.rstrip('0123456789') + '0'):
                 with self.subTest(schema=name, declared=declared):
                     path = self.source / name

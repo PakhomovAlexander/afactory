@@ -646,7 +646,7 @@ impl AntState {
         self.changes.push((now, state));
         Ok(())
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "scenario-tests"))]
     pub fn tick(
         &mut self,
         host: &dyn crate::Host,
@@ -825,7 +825,7 @@ impl AntState {
 
 /// Plan each Ant independently under the caller's transaction. A refused timezone horizon or
 /// clock on one binding cannot block another binding, and leaves no partial admission behind.
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 pub fn tick_all(
     host: &dyn crate::Host,
     ants: &mut BTreeMap<String, AntState>,
@@ -875,7 +875,7 @@ pub fn tick_all_with_capacity(
     (started, refused)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 mod occurrence_tests {
     use super::*;
 

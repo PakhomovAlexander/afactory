@@ -744,13 +744,12 @@ fn a_hanging_cli_is_cut_at_the_probe_timeout() {
     let output = machine
         .command(&["provider", "detect"])
         .env_remove(crate::common::PROBE_TIMEOUT_SETTING)
+        .env("AF_TEST_DETECT_PROBE_TIMEOUT_MS", "1000")
         .output()
         .unwrap();
     assert_eq!(code(&output), 0, "{}", err(&output));
-    // Both probes run at once and each ends at 10 s; the margin is for a loaded machine's
-    // process start-up (ADR-0114), well below Claude's 30 s.
     let elapsed = started.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(25), "{elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
     let stdout = out(&output);
     for (prefix, dir) in [
         ("codex  ~/.codex-acme ", "~/.codex-acme"),
@@ -763,7 +762,7 @@ fn a_hanging_cli_is_cut_at_the_probe_timeout() {
         assert!(row.contains("unavailable"), "{stdout}");
         assert!(
             stdout.contains(&format!(
-                "{dir}: unavailable: provider status probe timed out after 10 seconds"
+                "{dir}: unavailable: provider status probe timed out after 1 seconds"
             )),
             "{stdout}"
         );
@@ -773,6 +772,7 @@ fn a_hanging_cli_is_cut_at_the_probe_timeout() {
     let json = machine
         .command(&["provider", "detect", "--json"])
         .env_remove(crate::common::PROBE_TIMEOUT_SETTING)
+        .env("AF_TEST_DETECT_PROBE_TIMEOUT_MS", "1000")
         .output()
         .unwrap();
     let document = detected(&json);
@@ -782,7 +782,7 @@ fn a_hanging_cli_is_cut_at_the_probe_timeout() {
         assert_eq!(row["auth_cause"], "timeout", "{row}");
         assert_eq!(
             row["auth_detail"],
-            "provider status probe timed out after 10 seconds"
+            "provider status probe timed out after 1 seconds"
         );
     }
 }

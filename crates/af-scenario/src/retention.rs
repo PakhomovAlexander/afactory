@@ -517,7 +517,7 @@ pub(crate) fn prepare_run(
     Ok(None)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 mod tests {
     use super::*;
     use crate::{store::Store, tests::*};

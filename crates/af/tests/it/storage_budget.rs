@@ -219,6 +219,7 @@ fn a_run_refused_before_any_work_still_holds_af_to_its_budget() {
     assert!(newer.exists());
 }
 
+#[cfg(feature = "scenario-tests")]
 #[test]
 fn action_only_scenario_start_resume_and_ant_tick_install_and_sweep_the_storage_budget() {
     use serde_json::json;
@@ -1854,6 +1855,7 @@ fn a_version_1_store_registry_is_replaced_once_and_said_once() {
     assert!(text.contains("kind = \"project\""), "{text}");
 }
 
+#[cfg(feature = "scenario-tests")]
 #[test]
 fn roadmap_journal_is_registered_counted_and_retained_by_the_machine_storage_budget() {
     let machine = Machine::new();

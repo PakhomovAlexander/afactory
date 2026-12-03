@@ -51,6 +51,8 @@ pub struct LeaseTiming {
     lease_ms: u64,
     renew_below_ms: u64,
     reserve_ms: u64,
+    own_busy_timeout: Duration,
+    reserve_floor_ms: u64,
     tick: Duration,
 }
 
@@ -77,6 +79,35 @@ impl LeaseTiming {
             lease_ms,
             renew_below_ms,
             reserve_ms,
+            own_busy_timeout: OWN_BUSY_TIMEOUT,
+            reserve_floor_ms: RESERVE_FLOOR_MS,
+            tick: Duration::from_millis(tick_ms),
+        }
+    }
+
+    /// Shortened lease cadence for debug tests that exercise multi-lease heartbeat behavior.
+    #[cfg(debug_assertions)]
+    pub const fn for_test_lease(lease_ms: u64, own_busy_timeout_ms: u64) -> Self {
+        let lease_ms = if lease_ms < 600 { 600 } else { lease_ms };
+        let own_busy_timeout_ms = if own_busy_timeout_ms < 50 {
+            50
+        } else {
+            own_busy_timeout_ms
+        };
+        let renew_below_ms = lease_ms / 3 * 2;
+        let reserve_ms = renew_below_ms / 2;
+        let reserve_floor_ms = own_busy_timeout_ms + 100;
+        let tick_ms = if lease_ms / 15 < 10 {
+            10
+        } else {
+            lease_ms / 15
+        };
+        Self {
+            lease_ms,
+            renew_below_ms,
+            reserve_ms,
+            own_busy_timeout: Duration::from_millis(own_busy_timeout_ms),
+            reserve_floor_ms,
             tick: Duration::from_millis(tick_ms),
         }
     }
@@ -229,7 +260,7 @@ pub fn with_heartbeat_supervised<T>(
         }
         // A Store that cannot be reopened, such as one with no database file, keeps the shared
         // connection as its only path, exactly as before ADR-0128.
-        shared.reopen(OWN_BUSY_TIMEOUT).ok()
+        shared.reopen(timing.own_busy_timeout).ok()
     };
     let stopped = (Mutex::new(false), Condvar::new());
     std::thread::scope(|scope| {
@@ -308,7 +339,7 @@ fn beat_through_own(
                 Err(TryLockError::WouldBlock) => {}
             }
             let now = now_ms()?;
-            if lease_until <= now.saturating_add(RESERVE_FLOOR_MS) {
+            if lease_until <= now.saturating_add(timing.reserve_floor_ms) {
                 // Too little lease is left for another wait on the write lock to commit
                 // before expiry: fail while this writer still holds authority.
                 return Err(last_error.unwrap_or_else(|| {

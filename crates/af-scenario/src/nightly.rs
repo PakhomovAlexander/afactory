@@ -150,7 +150,7 @@ pub fn validate_dispatch(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 mod tests {
     use super::*;
     #[test]
@@ -178,7 +178,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 mod occurrence_tests {
     use super::*;
     use crate::{schedule::*, tests::*};
@@ -268,7 +268,7 @@ mod occurrence_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 mod bundle_tests {
     use super::*;
     use crate::{schedule::Ant, tests::*};

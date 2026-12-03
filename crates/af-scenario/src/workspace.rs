@@ -213,7 +213,7 @@ pub fn validate_preparation(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 mod tests {
     use super::*;
     use crate::tests::valid;
@@ -314,7 +314,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 mod composition_tests {
     use super::*;
     #[test]

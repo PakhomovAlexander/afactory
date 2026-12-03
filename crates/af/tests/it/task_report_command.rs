@@ -1050,6 +1050,7 @@ fn a_refresh_that_recovers_a_pending_attempt_is_neither_a_run_nor_active_time() 
         let mut command = crate::common::af();
         command
             .current_dir(&repo)
+            .env("AF_TEST_TASK_LEASE_MS", "6000")
             .args(args)
             .arg("--state")
             .arg(&state);
@@ -1296,6 +1297,7 @@ fn a_refresh_that_binds_a_node_to_another_worker_charges_each_attempt_to_its_own
         let mut command = crate::common::af();
         command
             .current_dir(&repo)
+            .env("AF_TEST_TASK_LEASE_MS", "6000")
             .env("HOME", &home)
             .env("USER", "fixture")
             .env("PATH", &path)

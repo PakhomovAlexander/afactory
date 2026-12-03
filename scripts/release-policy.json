@@ -317,7 +317,7 @@
       ".github/workflows/ci.yml": "27944b207fc1e97dcde3b3647647b0c6666f0ddaa21ae7c32ce895dba8bcbe6b",
       ".github/workflows/validate.yml": "7bed3a4f0ed7a56e6c924f19fc76571fe7f02576b2232aa7c4f33432133b5bd6",
       "scripts/test-classes.py": "499257255511c410e370f8779d69fa3134d796dc707a23d1ecbc35689e9ecaa0",
-      ".config/test-classes.json": "9e6f0a391d5aa78ba8d00eeb463262837f6feaa2395c797d4122b9dfd10af5ae"
+      ".config/test-classes.json": "89776afac37015fe4e0c05305a7460d12eb5912e1e1a445570d4fbc054b9ac77"
     }
   }
 }

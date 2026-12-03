@@ -317,12 +317,20 @@ fn a_codex_rejecting_initialize_is_refused_at_admission() {
 /// by the same line grammar.
 #[test]
 fn a_codex_writing_a_malformed_object_before_initialize_is_refused_at_admission() {
-    for line in [
-        r#"{"foo":"bar"}"#,
-        r#"{"id":2,"foo":"bar"}"#,
-        "[1,2]",
-        "not json",
-    ] {
+    for line in [r#"{"foo":"bar"}"#, r#"{"id":2,"foo":"bar"}"#] {
+        native_model_drift_case_with(
+            false,
+            true,
+            None,
+            ClientUpdate::None,
+            Some(Incompatible::InitializeMalformed(line)),
+        );
+    }
+}
+
+#[test]
+fn a_codex_writing_non_object_or_prose_before_initialize_is_refused_at_admission() {
+    for line in ["[1,2]", "not json"] {
         native_model_drift_case_with(
             false,
             true,

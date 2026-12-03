@@ -349,6 +349,7 @@ fn interrupted_fix_verification_resumes_same_continuation_and_charges_the_lost_a
     let said = directory.path().join("interrupted-run.stderr");
     let mut child = crate::common::af()
         .current_dir(&repo)
+        .env("AF_TEST_TASK_LEASE_MS", "6000")
         .args([
             "task",
             "run",

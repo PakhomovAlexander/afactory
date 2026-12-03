@@ -110,7 +110,7 @@ impl TaskOutcome {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 mod tests {
     use super::*;
     use af_contracts::task::state::{TaskCauseV1 as Cause, TaskOutcomeV1 as Outcome};

@@ -781,7 +781,7 @@ pub fn tick(store: &Store, now: u64, clock: Option<u64>) -> Result<Tick> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 mod tests {
     use super::*;
     use crate::tests::{START, TestHost, limits, simple};

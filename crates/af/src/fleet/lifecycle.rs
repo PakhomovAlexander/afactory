@@ -223,7 +223,7 @@ fn run(config: &Config, args: ClientArgs, command: Operation) -> Result<i32, Str
         &binding,
         credential_ref,
         command,
-        Instant::now() + super::CONNECT_WALL,
+        Instant::now() + super::connect_wall(),
     )?;
     let code = i32::from(view.status.diagnostic());
     // Print the exact plan and target in both modes so text-mode approvals have the same evidence.

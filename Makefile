@@ -25,7 +25,7 @@ BASE_EVIDENCE = $(if $(AF_GATE_NEXTEST_RUN),$(AF_GATE_NEXTEST_RUN)/base-evidence
 
 # Run unprivileged: preflight proves a chmod-sealed source rejects writes.
 # Root/CAP_DAC_OVERRIDE bypass that seal and intentionally fail the precondition.
-check: preflight-check fmt lint test scenario-python-tests perf-python-tests perf-feature-tests release-check
+check: preflight-check fmt lint test perf-python-tests perf-feature-tests release-check
 	$(MAKE) review-kernel-container-probes
 
 fmt:

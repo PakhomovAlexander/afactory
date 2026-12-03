@@ -150,117 +150,172 @@ fn private_catalog_copy_is_writable_and_preserves_read_only_source() {
     );
 }
 
-#[test]
-fn catalog_contracts_and_all_nine_native_plans_preserve_roles_gates_and_stage_dataflow() {
-    let profile = model_profile();
-    let (sol, astra) = (profile.sol.as_str(), profile.astra.as_str());
-    let temp = tempfile::tempdir().unwrap();
-    let (repo, state) = crate::task_report::starter(temp.path());
-    let original = std::process::Command::new("git")
-        .current_dir(&repo)
-        .args(["rev-parse", "HEAD"])
-        .output()
+struct CatalogHarness {
+    profile: ModelProfile,
+    temp: tempfile::TempDir,
+    repo: PathBuf,
+    state: PathBuf,
+    original: String,
+    report: Value,
+    report_task: String,
+    home: PathBuf,
+    sdk: PathBuf,
+    path: std::ffi::OsString,
+    bin: PathBuf,
+    auth: PathBuf,
+    selections: Value,
+}
+
+impl CatalogHarness {
+    fn new(run_catalog_test: bool) -> Self {
+        let profile = model_profile();
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, state) = crate::task_report::starter(temp.path());
+        let original = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let original = String::from_utf8(original.stdout).unwrap();
+        install(&repo);
+        // A real, independently accepted command-fixture Report Task on this exact source.
+        // Its old authority chooses only hermetic command Workers; no production policy is weakened.
+        let report = common::af()
+            .current_dir(&repo)
+            .args([
+                "task",
+                "start",
+                "--execute",
+                "--file",
+                "report.json",
+                "--authority",
+                original.trim(),
+                "--json",
+            ])
+            .arg("--state")
+            .arg(&state)
+            .output()
+            .unwrap();
+        assert!(report.status.success(), "{}", text(&report));
+        let report: Value = serde_json::from_slice(&report.stdout).unwrap();
+        assert_eq!(report["result"]["acceptance"], "satisfied");
+        let report_task = report["task_id"].as_str().unwrap().to_owned();
+        if run_catalog_test {
+            let o = common::af()
+                .current_dir(&repo)
+                .args([
+                    "catalog",
+                    "test",
+                    "--source",
+                    ".",
+                    "--manifest",
+                    "fixtures/issue-workflows/catalog.toml",
+                    "--json",
+                ])
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}", text(&o));
+            let tested: Value = serde_json::from_slice(&o.stdout).unwrap();
+            assert_eq!(tested["attempts"], 0);
+            assert_eq!(tested["contract_fixtures"], "passed");
+        }
+        let home = temp.path().join("home");
+        let (sdk, path, _) = fake_models::install_pi(temp.path(), &home, "kimi-document");
+        let sdk_text = std::fs::read_to_string(&sdk)
+            .unwrap()
+            .replace("id: 'k3'", "id: 'k3.1-pro'");
+        std::fs::write(&sdk, sdk_text).unwrap();
+        let bin = PathBuf::from(&path);
+        let auth = home.join("codex");
+        install_profile_codex(&bin, &auth, &profile);
+        for (name, source) in [("env", "/usr/bin/env"), ("bash", "/bin/bash")] {
+            std::os::unix::fs::symlink(source, bin.join(name)).unwrap();
+        }
+        std::fs::write(bin.join("npx"), "#!/bin/sh\nexit 99\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join("npx"), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        std::fs::write(
+            home.join("providers.toml"),
+            toml::to_string(&json!({"version":PROVIDER_REGISTRY_VERSION,"providers":[
+          {"id":"pi-personal","kind":"pi","backend":"kimi-coding","auth_dir":home,"sdk_entrypoint":sdk},
+          {"id":"codex-personal","kind":"codex","auth_dir":auth}]}))
+            .unwrap(),
+        )
         .unwrap();
-    let original = String::from_utf8(original.stdout).unwrap();
-    install(&repo);
-    // A real, independently accepted command-fixture Report Task on this exact source.
-    // Its old authority chooses only hermetic command Workers; no production policy is weakened.
-    let report = common::af()
-        .current_dir(&repo)
-        .args([
-            "task",
-            "start",
-            "--execute",
-            "--file",
-            "report.json",
-            "--authority",
-            original.trim(),
-            "--json",
-        ])
-        .arg("--state")
-        .arg(&state)
-        .output()
+        let selections: Value = serde_json::from_slice(
+            &std::fs::read(repo.join("fixtures/issue-workflows/selections.json")).unwrap(),
+        )
         .unwrap();
-    assert!(report.status.success(), "{}", text(&report));
-    let report: Value = serde_json::from_slice(&report.stdout).unwrap();
-    assert_eq!(report["result"]["acceptance"], "satisfied");
-    let report_task = report["task_id"].as_str().unwrap();
-    let o = common::af()
-        .current_dir(&repo)
-        .args([
-            "catalog",
-            "test",
-            "--source",
-            ".",
-            "--manifest",
-            "fixtures/issue-workflows/catalog.toml",
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(o.status.success(), "{}", text(&o));
-    let tested: Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert_eq!(tested["attempts"], 0);
-    assert_eq!(tested["contract_fixtures"], "passed");
-    let home = temp.path().join("home");
-    let (sdk, path, _) = fake_models::install_pi(temp.path(), &home, "kimi-document");
-    let sdk_text = std::fs::read_to_string(&sdk)
-        .unwrap()
-        .replace("id: 'k3'", "id: 'k3.1-pro'");
-    std::fs::write(&sdk, sdk_text).unwrap();
-    let bin = PathBuf::from(&path);
-    let auth = home.join("codex");
-    install_profile_codex(&bin, &auth, &profile);
-    for (name, source) in [("env", "/usr/bin/env"), ("bash", "/bin/bash")] {
-        std::os::unix::fs::symlink(source, bin.join(name)).unwrap();
+        Self {
+            profile,
+            temp,
+            repo,
+            state,
+            original,
+            report,
+            report_task,
+            home,
+            sdk,
+            path,
+            bin,
+            auth,
+            selections,
+        }
     }
-    std::fs::write(bin.join("npx"), "#!/bin/sh\nexit 99\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(bin.join("npx"), std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    std::fs::write(
-        home.join("providers.toml"),
-        toml::to_string(&json!({"version":PROVIDER_REGISTRY_VERSION,"providers":[
-      {"id":"pi-personal","kind":"pi","backend":"kimi-coding","auth_dir":home,"sdk_entrypoint":sdk},
-      {"id":"codex-personal","kind":"codex","auth_dir":auth}]}))
-        .unwrap(),
-    )
-    .unwrap();
-    let selections: Value = serde_json::from_slice(
-        &std::fs::read(repo.join("fixtures/issue-workflows/selections.json")).unwrap(),
-    )
-    .unwrap();
-    let example = |file: &str| -> Value {
+
+    fn example(&self, file: &str) -> Value {
         serde_json::from_slice(
-            &std::fs::read(repo.join("fixtures/issue-workflows").join(file)).unwrap(),
+            &std::fs::read(self.repo.join("fixtures/issue-workflows").join(file)).unwrap(),
         )
         .unwrap()
-    };
-    let plan_document = |mut task: Value, id: &str, evidence: bool| {
-        let file = temp.path().join(format!("{id}.json"));
+    }
+
+    fn plan_document(&self, mut task: Value, id: &str, evidence: bool) -> std::process::Output {
+        let file = self.temp.path().join(format!("{id}.json"));
         task["task_id"] = json!(id);
         if evidence {
-            task["inputs"] = json!({"research_report":{"task":report_task,"port":"report"}});
+            task["inputs"] = json!({"research_report":{"task":&self.report_task,"port":"report"}});
         }
         std::fs::write(&file, serde_json::to_vec(&task).unwrap()).unwrap();
         common::af()
-            .current_dir(&repo)
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join("config"))
-            .env("XDG_CACHE_HOME", home.join("cache"))
-            .env("AF_PI_HOST_MODULE", &sdk)
-            .env("AF_PROVIDERS_FILE", home.join("providers.toml"))
-            .env("PATH", &path)
+            .current_dir(&self.repo)
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join("config"))
+            .env("XDG_CACHE_HOME", self.home.join("cache"))
+            .env("AF_PI_HOST_MODULE", &self.sdk)
+            .env("AF_PROVIDERS_FILE", self.home.join("providers.toml"))
+            .env("PATH", &self.path)
             .args(["task", "plan", "--file"])
             .arg(file)
             .arg("--state")
-            .arg(&state)
+            .arg(&self.state)
             .arg("--json")
             .output()
             .unwrap()
-    };
-    let default = plan_document(
+    }
+
+    fn plan(&self, name: &str, id: &str, evidence: bool) -> std::process::Output {
+        let file = match name {
+            "issue-internal/report" => "diagnose.json",
+            "design/astra-kimi" => "design.json",
+            "issue-internal/kimi-report" => "diagnose.json",
+            "issue-internal/verification" => "verify.json",
+            _ if name.contains("research") || name.contains("design") => "research-fix.json",
+            _ => "known-fix.json",
+        };
+        let mut task = self.example(file);
+        task["pipeline"]["name"] = json!(name);
+        self.plan_document(task, id, evidence && file == "research-fix.json")
+    }
+}
+
+#[test]
+fn catalog_contracts_and_shipped_examples_validate_and_plan() {
+    let h = CatalogHarness::new(true);
+    let default = h.plan_document(
         json!({"task_id": "default", "kind": "implement", "goal": "A bounded known fix"}),
         "three-field-default",
         false,
@@ -271,12 +326,12 @@ fn catalog_contracts_and_all_nine_native_plans_preserve_roles_gates_and_stage_da
         default["selection"]["assessment"]["decision"]["pipeline"],
         "bugfix/light-kimi-terra-sol"
     );
-    let mut unlinked = example("known-fix.json");
+    let mut unlinked = h.example("known-fix.json");
     unlinked["requirements"]
         .as_object_mut()
         .unwrap()
         .remove("issue_url");
-    let unlinked = plan_document(unlinked, "unlinked-local", false);
+    let unlinked = h.plan_document(unlinked, "unlinked-local", false);
     assert!(unlinked.status.success(), "{}", text(&unlinked));
     // Exercise the shipped documents with only Task identity and accepted evidence replaced.
     for (i, file) in [
@@ -292,9 +347,9 @@ fn catalog_contracts_and_all_nine_native_plans_preserve_roles_gates_and_stage_da
     .into_iter()
     .enumerate()
     {
-        let task = example(file);
+        let task = h.example(file);
         let evidence = matches!(file, "research-fix.json" | "performance-kimi.json");
-        let o = plan_document(task.clone(), &format!("example-{i}"), evidence);
+        let o = h.plan_document(task.clone(), &format!("example-{i}"), evidence);
         assert!(o.status.success(), "{file}: {}", text(&o));
         let v: Value = serde_json::from_slice(&o.stdout).unwrap();
         assert_eq!(v["attempts"], 0);
@@ -304,12 +359,12 @@ fn catalog_contracts_and_all_nine_native_plans_preserve_roles_gates_and_stage_da
         ) {
             let mut missing = task.clone();
             missing.as_object_mut().unwrap().remove("facts");
-            let o = plan_document(missing, &format!("example-missing-facts-{i}"), evidence);
+            let o = h.plan_document(missing, &format!("example-missing-facts-{i}"), evidence);
             assert!(!o.status.success(), "{file}: missing facts must refuse");
             assert!(text(&o).contains("needs facts: standard"), "{}", text(&o));
         }
         if evidence {
-            let o = plan_document(task, "example-missing-research", false);
+            let o = h.plan_document(task, "example-missing-research", false);
             assert!(
                 !o.status.success(),
                 "{file}: missing accepted Document must refuse"
@@ -317,22 +372,69 @@ fn catalog_contracts_and_all_nine_native_plans_preserve_roles_gates_and_stage_da
             assert!(text(&o).contains("research_report"), "{}", text(&o));
         }
     }
-    // Reuse those documents for the other catalog selections without synthesizing facts,
-    // strategies, limits or verification settings that could conceal example omissions.
-    let plan = |name: &str, id: &str, evidence: bool| {
-        let file = match name {
-            "issue-internal/report" => "diagnose.json",
-            "design/astra-kimi" => "design.json",
-            "issue-internal/kimi-report" => "diagnose.json",
-            "issue-internal/verification" => "verify.json",
-            _ if name.contains("research") || name.contains("design") => "research-fix.json",
-            _ => "known-fix.json",
-        };
-        let mut task = example(file);
-        task["pipeline"]["name"] = json!(name);
-        plan_document(task, id, evidence && file == "research-fix.json")
-    };
-    for (i, (name, _)) in selections["selections"]
+    for (i, old) in [
+        "default/implementation",
+        "default-light/implementation",
+        "pi-light/implementation",
+        "warm/implementation-reviewed",
+        "kernel/implementation-reviewed",
+        "owner-default/implementation",
+        "impl/design-codex",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let o = h.plan(old, &format!("old-{i}"), false);
+        assert!(!o.status.success(), "{old} unexpectedly selectable");
+    }
+    for (i, name) in [
+        "bugfix/research-fix-codex",
+        "perf/research-kimi-codex",
+        "perf/research-experiment-codex",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let o = h.plan(name, &format!("missing-{i}"), false);
+        assert!(
+            !o.status.success(),
+            "missing accepted Document must refuse: {name}"
+        );
+    }
+    // Exact artifacts cannot impersonate an accepted native report predecessor.
+    let mut raw: Value =
+        serde_json::from_slice(&std::fs::read(h.temp.path().join("missing-0.json")).unwrap())
+            .unwrap();
+    raw["task_id"] = json!("raw-research");
+    raw["inputs"] = json!({"research_report":{"artifact":h.report["result"]["outputs"]["report"]["artifact_ids"][0]}});
+    let file = h.temp.path().join("raw.json");
+    std::fs::write(&file, serde_json::to_vec(&raw).unwrap()).unwrap();
+    let refused = common::af()
+        .current_dir(&h.repo)
+        .args(["task", "plan", "--file"])
+        .arg(file)
+        .arg("--state")
+        .arg(&h.state)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(text(&refused).contains("only a recorded Task"));
+    assert_eq!(fake_models::turns(&h.auth), "");
+}
+
+#[test]
+fn catalog_non_design_selections_preserve_roles_gates_and_reconcile() {
+    let h = CatalogHarness::new(false);
+    let (sol, astra) = (h.profile.sol.as_str(), h.profile.astra.as_str());
+    let mut unlinked = h.example("known-fix.json");
+    unlinked["requirements"]
+        .as_object_mut()
+        .unwrap()
+        .remove("issue_url");
+    let unlinked = h.plan_document(unlinked, "unlinked-local", false);
+    assert!(unlinked.status.success(), "{}", text(&unlinked));
+    for (i, (name, _)) in h.selections["selections"]
         .as_object()
         .unwrap()
         .iter()
@@ -341,7 +443,7 @@ fn catalog_contracts_and_all_nine_native_plans_preserve_roles_gates_and_stage_da
         if name.starts_with("design/") {
             continue; // Compiled with report stages below; no implementation or code gates.
         }
-        let o = plan(name, &format!("selection-{i}"), true);
+        let o = h.plan(name, &format!("selection-{i}"), true);
         assert!(o.status.success(), "{name}: {}", text(&o));
         let v: Value = serde_json::from_slice(&o.stdout).unwrap();
         let bindings = v["plan"]["bindings"].as_object().unwrap();
@@ -409,7 +511,9 @@ fn catalog_contracts_and_all_nine_native_plans_preserve_roles_gates_and_stage_da
             );
         }
         if name.starts_with("perf/") {
-            let stages = selections["selections"][name]["stages"].as_array().unwrap();
+            let stages = h.selections["selections"][name]["stages"]
+                .as_array()
+                .unwrap();
             let internal = [
                 ("baseline", "root.nodes.baseline"),
                 ("implementation", "root.nodes.implement"),
@@ -439,7 +543,7 @@ fn catalog_contracts_and_all_nine_native_plans_preserve_roles_gates_and_stage_da
         }
         // Follow real checked inspection IDs into the native Store. This proves the script
         // reads actual revision, Requirements, Snapshot and origin shapes, not invented fields.
-        let native_inspection = temp.path().join(format!("native-{i}.json"));
+        let native_inspection = h.temp.path().join(format!("native-{i}.json"));
         std::fs::write(&native_inspection, serde_json::to_vec(&v).unwrap()).unwrap();
         let isolated = common::af();
         let mut probe = std::process::Command::new("python3");
@@ -553,21 +657,21 @@ else:
 "#,
             ])
             .arg(workspace().join("scripts/issue-workflows.py"))
-            .arg(&state)
-            .arg(&repo)
+            .arg(&h.state)
+            .arg(&h.repo)
             .arg(isolated.get_program())
             .arg(&native_inspection)
             .arg(name)
             .output()
             .unwrap();
         assert!(checked.status.success(), "{name}: {}", text(&checked));
-        let inspection = temp.path().join("inspection.json");
+        let inspection = h.temp.path().join("inspection.json");
         std::fs::write(&inspection, serde_json::to_vec(&v).unwrap()).unwrap();
         let checked = std::process::Command::new("python3")
             .arg("-I")
             .arg(workspace().join("scripts/issue-workflows.py"))
             .arg("--state")
-            .arg(&state)
+            .arg(&h.state)
             .args(["check-plan", name])
             .arg(&inspection)
             .output()
@@ -589,7 +693,7 @@ else:
                     .arg("-I")
                     .arg(workspace().join("scripts/issue-workflows.py"))
                     .arg("--state")
-                    .arg(&state)
+                    .arg(&h.state)
                     .args(["check-plan", name])
                     .arg(&inspection)
                     .output()
@@ -644,7 +748,7 @@ else:
                     "plan-metadata" => altered["plan"]["limits"]["tokens"] = json!(1),
                     "graph-id" => altered["plan"]["compiled_graph_id"] = v["plan_id"].clone(),
                     "plan-id" => altered["plan_id"] = v["revision_id"].clone(),
-                    "revision" => altered["revision_id"] = report["revision_id"].clone(),
+                    "revision" => altered["revision_id"] = h.report["revision_id"].clone(),
                     "task" => altered["task_id"] = json!("another-task"),
                     "json-type" => altered["graph"]["max_parallel"] = json!(true),
                     _ => unreachable!(),
@@ -655,7 +759,7 @@ else:
                     .arg("-I")
                     .arg(workspace().join("scripts/issue-workflows.py"))
                     .arg("--state")
-                    .arg(&state)
+                    .arg(&h.state)
                     .args(["check-plan", name])
                     .arg(&inspection)
                     .output()
@@ -678,7 +782,7 @@ else:
                     .arg("-I")
                     .arg(workspace().join("scripts/issue-workflows.py"))
                     .arg("--state")
-                    .arg(&state)
+                    .arg(&h.state)
                     .args(["check-plan", name])
                     .arg(&inspection)
                     .output()
@@ -695,7 +799,7 @@ else:
                 .arg("-I")
                 .arg(workspace().join("scripts/issue-workflows.py"))
                 .arg("--state")
-                .arg(&state)
+                .arg(&h.state)
                 .args(["check-plan", name])
                 .arg(&inspection)
                 .output()
@@ -704,20 +808,24 @@ else:
         }
         assert_eq!(v["attempts"], 0);
     }
-    for (i, old) in [
-        "default/implementation",
-        "default-light/implementation",
-        "pi-light/implementation",
-        "warm/implementation-reviewed",
-        "kernel/implementation-reviewed",
-        "owner-default/implementation",
-        "impl/design-codex",
-    ]
-    .into_iter()
-    .enumerate()
+    assert_eq!(fake_models::turns(&h.auth), "");
+}
+
+#[test]
+fn catalog_stage_selections_and_composed_route_pins() {
+    let h = CatalogHarness::new(false);
+    let (sol, astra) = (h.profile.sol.as_str(), h.profile.astra.as_str());
+    for (i, (name, _)) in h.selections["selections"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .enumerate()
     {
-        let o = plan(old, &format!("old-{i}"), false);
-        assert!(!o.status.success(), "{old} unexpectedly selectable");
+        if name.starts_with("design/") {
+            continue;
+        }
+        let o = h.plan(name, &format!("selection-{i}"), true);
+        assert!(o.status.success(), "{name}: {}", text(&o));
     }
     for (i, name) in [
         "issue-internal/report",
@@ -728,16 +836,16 @@ else:
     .into_iter()
     .enumerate()
     {
-        let o = plan(name, &format!("stage-{i}"), false);
+        let o = h.plan(name, &format!("stage-{i}"), false);
         assert!(o.status.success(), "{name}: {}", text(&o));
         let v: Value = serde_json::from_slice(&o.stdout).unwrap();
-        let file = temp.path().join(format!("stage-plan-{i}.json"));
+        let file = h.temp.path().join(format!("stage-plan-{i}.json"));
         std::fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
         let checked = std::process::Command::new("python3")
             .arg("-I")
             .arg(workspace().join("scripts/issue-workflows.py"))
             .arg("--state")
-            .arg(&state)
+            .arg(&h.state)
             .args(["check-plan", name])
             .arg(file)
             .output()
@@ -804,7 +912,7 @@ else:
             // Report planning legitimately admits but the issue-workflow relationship refuses.
             let mut inspections = vec![v.clone()];
             for case in ["missing", "goal", "acceptance", "empty", "issue-url"] {
-                let mut task = example(if name.starts_with("design/") {
+                let mut task = h.example(if name.starts_with("design/") {
                     "design.json"
                 } else {
                     "diagnose.json"
@@ -830,14 +938,15 @@ else:
                     }
                     _ => unreachable!(),
                 }
-                let o = plan_document(task, &format!("stage-{i}-{case}"), false);
+                let o = h.plan_document(task, &format!("stage-{i}-{case}"), false);
                 assert!(o.status.success(), "{name} {case}: {}", text(&o));
                 inspections.push(serde_json::from_slice(&o.stdout).unwrap());
             }
             // Run the hermetic starter Report on this exact already-recorded Snapshot.
             // Separate captures can have distinct Snapshot identities; bind, do not infer.
             let mut unrelated: Value =
-                serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
+                serde_json::from_slice(&std::fs::read(h.repo.join("report.json")).unwrap())
+                    .unwrap();
             unrelated["task_id"] = json!(format!("unrelated-report-{i}"));
             unrelated["inputs"]["source"] =
                 json!({"artifact": v["plan"]["inputs"]["source"]["artifact_ids"][0]});
@@ -845,20 +954,20 @@ else:
                 "goal": "another issue on the exact same source",
                 "requirements": {"acceptance": ["unrelated acceptance"]}, "acceptance": null
             }});
-            let file = temp.path().join(format!("unrelated-report-{i}.json"));
+            let file = h.temp.path().join(format!("unrelated-report-{i}.json"));
             std::fs::write(&file, serde_json::to_vec(&unrelated).unwrap()).unwrap();
             let accepted = common::af()
-                .current_dir(&repo)
+                .current_dir(&h.repo)
                 .args(["task", "start", "--execute", "--file"])
                 .arg(file)
-                .args(["--authority", original.trim(), "--json"])
+                .args(["--authority", h.original.trim(), "--json"])
                 .arg("--state")
-                .arg(&state)
+                .arg(&h.state)
                 .output()
                 .unwrap();
             assert!(accepted.status.success(), "{}", text(&accepted));
             inspections.push(serde_json::from_slice(&accepted.stdout).unwrap());
-            let file = temp.path().join(format!("stage-records-{i}.json"));
+            let file = h.temp.path().join(format!("stage-records-{i}.json"));
             std::fs::write(&file, serde_json::to_vec(&inspections).unwrap()).unwrap();
             let checked = std::process::Command::new("python3")
                 .args([
@@ -885,37 +994,23 @@ assert values[-1]['result']['acceptance'] == 'satisfied'
 "#,
                 ])
                 .arg(workspace().join("scripts/issue-workflows.py"))
-                .arg(&state)
+                .arg(&h.state)
                 .arg(&file)
-                .arg(repo.join("fixtures/issue-workflows/known-fix.json"))
+                .arg(h.repo.join("fixtures/issue-workflows/known-fix.json"))
                 .output()
                 .unwrap();
             assert!(checked.status.success(), "{name}: {}", text(&checked));
         }
     }
-    for (i, name) in [
-        "bugfix/research-fix-codex",
-        "perf/research-kimi-codex",
-        "perf/research-experiment-codex",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let o = plan(name, &format!("missing-{i}"), false);
-        assert!(
-            !o.status.success(),
-            "missing accepted Document must refuse: {name}"
-        );
-    }
     // Capture real template pins, compose every public route, and ask the native Scenario
     // validator to check the full typed dataflow and authority. No Scenario is executed.
     let commit = std::process::Command::new("git")
-        .current_dir(&repo)
+        .current_dir(&h.repo)
         .args(["rev-parse", "HEAD"])
         .output()
         .unwrap();
     let commit = String::from_utf8(commit.stdout).unwrap();
-    for (i, (name, choice)) in selections["selections"]
+    for (i, (name, choice)) in h.selections["selections"]
         .as_object()
         .unwrap()
         .iter()
@@ -944,36 +1039,36 @@ assert values[-1]['result']['acceptance'] == 'satisfied'
         let mut ids = Vec::new();
         for (j, file) in stages.iter().enumerate() {
             let mut document: Value =
-                serde_json::from_slice(&std::fs::read(temp.path().join(file)).unwrap()).unwrap();
+                serde_json::from_slice(&std::fs::read(h.temp.path().join(file)).unwrap()).unwrap();
             document.as_object_mut().unwrap().remove("inputs");
             document["base"] = json!({"commit":commit.trim()});
-            let file = temp.path().join(format!("template-{i}-{j}.json"));
+            let file = h.temp.path().join(format!("template-{i}-{j}.json"));
             std::fs::write(&file, serde_json::to_vec(&document).unwrap()).unwrap();
             let pinned = common::af()
-                .current_dir(&repo)
-                .env("HOME", &home)
-                .env("AF_PROVIDERS_FILE", home.join("providers.toml"))
-                .env("PATH", &path)
+                .current_dir(&h.repo)
+                .env("HOME", &h.home)
+                .env("AF_PROVIDERS_FILE", h.home.join("providers.toml"))
+                .env("PATH", &h.path)
                 .args(["scenario", "template-pin", "--file"])
                 .arg(file)
                 .arg("--repo")
-                .arg(&repo)
+                .arg(&h.repo)
                 .arg("--task-state")
-                .arg(&state)
+                .arg(&h.state)
                 .args(["--authority-commit", commit.trim(), "--json"])
                 .output()
                 .unwrap();
             assert!(pinned.status.success(), "{name}: {}", text(&pinned));
             let value: Value = serde_json::from_slice(&pinned.stdout).unwrap();
             ids.push(value["template_id"].clone());
-            let pin = temp.path().join(format!("pin-{i}-{j}.json"));
+            let pin = h.temp.path().join(format!("pin-{i}-{j}.json"));
             std::fs::write(&pin, pinned.stdout).unwrap();
             pins.push(pin);
         }
         let output = std::process::Command::new("python3")
-            .env("HOME", &home)
-            .env("AF_PROVIDERS_FILE", home.join("providers.toml"))
-            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", &h.home)
+            .env("AF_PROVIDERS_FILE", h.home.join("providers.toml"))
+            .env("PATH", format!("{}:/usr/bin:/bin", h.bin.display()))
             .arg("-I")
             .arg(workspace().join("scripts/issue-workflows.py"))
             .arg("--af")
@@ -1008,24 +1103,24 @@ assert values[-1]['result']['acceptance'] == 'satisfied'
                     }
                     _ => unreachable!(),
                 }
-                let file = temp.path().join(format!("bad-template-{i}-{case}.json"));
+                let file = h.temp.path().join(format!("bad-template-{i}-{case}.json"));
                 std::fs::write(&file, serde_json::to_vec(&document).unwrap()).unwrap();
                 let pinned = common::af()
-                    .current_dir(&repo)
-                    .env("HOME", &home)
-                    .env("AF_PROVIDERS_FILE", home.join("providers.toml"))
-                    .env("PATH", &path)
+                    .current_dir(&h.repo)
+                    .env("HOME", &h.home)
+                    .env("AF_PROVIDERS_FILE", h.home.join("providers.toml"))
+                    .env("PATH", &h.path)
                     .args(["scenario", "template-pin", "--file"])
                     .arg(file)
                     .arg("--repo")
-                    .arg(&repo)
+                    .arg(&h.repo)
                     .arg("--task-state")
-                    .arg(&state)
+                    .arg(&h.state)
                     .args(["--authority-commit", commit.trim(), "--json"])
                     .output()
                     .unwrap();
                 assert!(pinned.status.success(), "{name} {case}: {}", text(&pinned));
-                let bad_pin = temp.path().join(format!("bad-pin-{i}-{case}.json"));
+                let bad_pin = h.temp.path().join(format!("bad-pin-{i}-{case}.json"));
                 std::fs::write(&bad_pin, pinned.stdout).unwrap();
                 let refused = std::process::Command::new("python3")
                     .arg("-I")
@@ -1048,9 +1143,9 @@ assert values[-1]['result']['acceptance'] == 'satisfied'
                 );
             }
         }
-        let bundle = temp.path().join(format!("bundle-{i}.json"));
+        let bundle = h.temp.path().join(format!("bundle-{i}.json"));
         std::fs::write(&bundle, output.stdout).unwrap();
-        let policy = temp.path().join(format!("policy-{i}.json"));
+        let policy = h.temp.path().join(format!("policy-{i}.json"));
         std::fs::write(&policy,serde_json::to_vec(&json!({"schema":"af/scenario-policy@8","adapters":{},"task_plans":[],"task_templates":ids,"file_roots":[],"decision_keys":{}})).unwrap()).unwrap();
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1066,51 +1161,38 @@ assert values[-1]['result']['acceptance'] == 'satisfied'
             .unwrap();
         assert!(validated.status.success(), "{name}: {}", text(&validated));
     }
-    // Exact artifacts cannot impersonate an accepted native report predecessor.
-    let mut raw: Value =
-        serde_json::from_slice(&std::fs::read(temp.path().join("missing-0.json")).unwrap())
-            .unwrap();
-    raw["task_id"] = json!("raw-research");
-    raw["inputs"] = json!({"research_report":{"artifact":report["result"]["outputs"]["report"]["artifact_ids"][0]}});
-    let file = temp.path().join("raw.json");
-    std::fs::write(&file, serde_json::to_vec(&raw).unwrap()).unwrap();
-    let refused = common::af()
-        .current_dir(&repo)
-        .args(["task", "plan", "--file"])
-        .arg(file)
-        .arg("--state")
-        .arg(&state)
-        .arg("--json")
-        .output()
-        .unwrap();
-    assert!(!refused.status.success());
-    assert!(text(&refused).contains("only a recorded Task"));
+    assert_eq!(fake_models::turns(&h.auth), "");
+}
+
+#[test]
+fn catalog_policy_and_comparison_mutations_refuse_capture_and_reconciliation() {
+    let h = CatalogHarness::new(false);
     // Change only the native Review gate, keeping every package and code check byte.
     // Both inspection admission and reconciliation must reject the actual captured Task.
-    let catalog_file = repo.join(".af/task-catalog.toml");
+    let catalog_file = h.repo.join(".af/task-catalog.toml");
     let catalog_bytes = std::fs::read(&catalog_file).unwrap();
-    let code_bytes = std::fs::read(repo.join(".af/code-policy.toml")).unwrap();
+    let code_bytes = std::fs::read(h.repo.join(".af/code-policy.toml")).unwrap();
     let weakened = String::from_utf8(catalog_bytes.clone())
         .unwrap()
         .replace("\"gate\" = \"major\"", "\"gate\" = \"blocker\"");
     assert_ne!(weakened.as_bytes(), catalog_bytes);
     std::fs::write(&catalog_file, weakened).unwrap();
-    git(&repo, &["add", ".af/task-catalog.toml"]);
-    git(&repo, &["commit", "-qm", "negative Review gate fixture"]);
+    git(&h.repo, &["add", ".af/task-catalog.toml"]);
+    git(&h.repo, &["commit", "-qm", "negative Review gate fixture"]);
     assert_eq!(
-        std::fs::read(repo.join(".af/code-policy.toml")).unwrap(),
+        std::fs::read(h.repo.join(".af/code-policy.toml")).unwrap(),
         code_bytes
     );
-    let planned = plan("bugfix/default-codex", "weakened-review-gate", false);
+    let planned = h.plan("bugfix/default-codex", "weakened-review-gate", false);
     assert!(planned.status.success(), "{}", text(&planned));
     let weak: Value = serde_json::from_slice(&planned.stdout).unwrap();
-    let inspection = temp.path().join("weakened-review-gate.json");
+    let inspection = h.temp.path().join("weakened-review-gate.json");
     std::fs::write(&inspection, planned.stdout).unwrap();
     let checked = std::process::Command::new("python3")
         .arg("-I")
         .arg(workspace().join("scripts/issue-workflows.py"))
         .arg("--state")
-        .arg(&state)
+        .arg(&h.state)
         .args(["check-plan", "bugfix/default-codex"])
         .arg(&inspection)
         .output()
@@ -1125,17 +1207,17 @@ assert values[-1]['result']['acceptance'] == 'satisfied'
         text(&checked)
     );
     let commit = std::process::Command::new("git")
-        .current_dir(&repo)
+        .current_dir(&h.repo)
         .args(["rev-parse", "HEAD"])
         .output()
         .unwrap();
     let commit = String::from_utf8(commit.stdout).unwrap();
-    let manifest = temp.path().join("weakened-review-pilot.json");
+    let manifest = h.temp.path().join("weakened-review-pilot.json");
     std::fs::write(
         &manifest,
         serde_json::to_vec(&json!({
             "schema": "af.issue-workflow-pilot/1",
-            "issue": example("known-fix.json")["requirements"]["issue_url"],
+            "issue": h.example("known-fix.json")["requirements"]["issue_url"],
             "pull_request": null, "source_commit": commit.trim(),
             "selection": "bugfix/default-codex", "tasks": [weak["task_id"]]
         }))
@@ -1155,9 +1237,9 @@ assert values[-1]['result']['acceptance'] == 'satisfied'
         .arg("--af")
         .arg(isolated.get_program())
         .arg("--repo")
-        .arg(&repo)
+        .arg(&h.repo)
         .arg("--state")
-        .arg(&state)
+        .arg(&h.state)
         .arg("reconcile")
         .arg(&manifest)
         .output()
@@ -1172,20 +1254,20 @@ assert values[-1]['result']['acceptance'] == 'satisfied'
         text(&checked)
     );
     std::fs::write(&catalog_file, &catalog_bytes).unwrap();
-    git(&repo, &["add", ".af/task-catalog.toml"]);
-    git(&repo, &["commit", "-qm", "restore approved Review gate"]);
+    git(&h.repo, &["add", ".af/task-catalog.toml"]);
+    git(&h.repo, &["commit", "-qm", "restore approved Review gate"]);
     // Same catalog, changed real policy: native planning may admit it, but every launcher
     // path must refuse it. Only this private repository is changed; no gate is executed.
-    let policy_file = repo.join(".af/code-policy.toml");
+    let policy_file = h.repo.join(".af/code-policy.toml");
     let approved_bytes = std::fs::read(&policy_file).unwrap();
     let approved: toml::Value =
         toml::from_str(std::str::from_utf8(&approved_bytes).unwrap()).unwrap();
-    let catalog_bytes = std::fs::read(repo.join(".af/task-catalog.toml")).unwrap();
+    let catalog_bytes = std::fs::read(h.repo.join(".af/task-catalog.toml")).unwrap();
     for (i, case) in ["settings", "command", "removed", "remote"]
         .into_iter()
         .enumerate()
     {
-        let settings_file = repo.join(".af/af.toml");
+        let settings_file = h.repo.join(".af/af.toml");
         let settings_bytes =
             std::fs::read(workspace().join("fixtures/issue-workflows/replacement-af.toml"))
                 .unwrap();
@@ -1223,24 +1305,24 @@ assert values[-1]['result']['acceptance'] == 'satisfied'
         } else {
             std::fs::write(&policy_file, toml::to_string(&changed).unwrap()).unwrap();
         }
-        git(&repo, &["add", ".af/code-policy.toml", ".af/af.toml"]);
+        git(&h.repo, &["add", ".af/code-policy.toml", ".af/af.toml"]);
         git(
-            &repo,
+            &h.repo,
             &["commit", "-qm", "negative same-catalog policy fixture"],
         );
         assert_eq!(
-            std::fs::read(repo.join(".af/task-catalog.toml")).unwrap(),
+            std::fs::read(h.repo.join(".af/task-catalog.toml")).unwrap(),
             catalog_bytes
         );
         let changed_commit = std::process::Command::new("git")
-            .current_dir(&repo)
+            .current_dir(&h.repo)
             .args(["rev-parse", "HEAD"])
             .output()
             .unwrap();
         let changed_commit = String::from_utf8(changed_commit.stdout).unwrap();
         if case == "settings" {
             assert_eq!(std::fs::read(&policy_file).unwrap(), approved_bytes);
-            let refused = plan_document(
+            let refused = h.plan_document(
                 json!({"task_id": "retired", "kind": "implement", "goal": "A bounded known fix"}),
                 "retired-three-field-default",
                 false,
@@ -1250,13 +1332,13 @@ assert values[-1]['result']['acceptance'] == 'satisfied'
                 .arg("-I")
                 .arg(workspace().join("scripts/issue-workflows.py"))
                 .arg("--repo")
-                .arg(&repo)
+                .arg(&h.repo)
                 .arg("--state")
-                .arg(&state)
+                .arg(&h.state)
                 .args(["plan", "bugfix/default-codex", "--file"])
-                .arg(repo.join("fixtures/issue-workflows/known-fix.json"))
+                .arg(h.repo.join("fixtures/issue-workflows/known-fix.json"))
                 .arg("--routing")
-                .arg(repo.join("fixtures/issue-workflows/routing-known.json"))
+                .arg(h.repo.join("fixtures/issue-workflows/routing-known.json"))
                 .output()
                 .unwrap();
             assert!(!launcher.status.success());
@@ -1265,28 +1347,29 @@ assert values[-1]['result']['acceptance'] == 'satisfied'
         if matches!(case, "command" | "settings") {
             let mut pins = Vec::new();
             for (j, file) in ["known-fix.json", "verify.json"].into_iter().enumerate() {
-                let mut document = example(file);
+                let mut document = h.example(file);
                 document["base"] = json!({"commit": changed_commit.trim()});
-                let file = temp
+                let file = h
+                    .temp
                     .path()
                     .join(format!("changed-policy-template-{j}.json"));
                 std::fs::write(&file, serde_json::to_vec(&document).unwrap()).unwrap();
                 let pinned = common::af()
-                    .current_dir(&repo)
-                    .env("HOME", &home)
-                    .env("AF_PROVIDERS_FILE", home.join("providers.toml"))
-                    .env("PATH", &path)
+                    .current_dir(&h.repo)
+                    .env("HOME", &h.home)
+                    .env("AF_PROVIDERS_FILE", h.home.join("providers.toml"))
+                    .env("PATH", &h.path)
                     .args(["scenario", "template-pin", "--file"])
                     .arg(file)
                     .arg("--repo")
-                    .arg(&repo)
+                    .arg(&h.repo)
                     .arg("--task-state")
-                    .arg(&state)
+                    .arg(&h.state)
                     .args(["--authority-commit", changed_commit.trim(), "--json"])
                     .output()
                     .unwrap();
                 assert!(pinned.status.success(), "{}", text(&pinned));
-                let file = temp.path().join(format!("changed-policy-pin-{j}.json"));
+                let file = h.temp.path().join(format!("changed-policy-pin-{j}.json"));
                 std::fs::write(&file, pinned.stdout).unwrap();
                 pins.push(file);
             }
@@ -1313,15 +1396,15 @@ assert values[-1]['result']['acceptance'] == 'satisfied'
                 text(&composed)
             );
         }
-        let o = plan("bugfix/default-codex", &format!("policy-{i}"), false);
+        let o = h.plan("bugfix/default-codex", &format!("policy-{i}"), false);
         if o.status.success() && case != "settings" {
-            let inspection = temp.path().join(format!("policy-inspection-{i}.json"));
+            let inspection = h.temp.path().join(format!("policy-inspection-{i}.json"));
             std::fs::write(&inspection, o.stdout).unwrap();
             let checked = std::process::Command::new("python3")
                 .arg("-I")
                 .arg(workspace().join("scripts/issue-workflows.py"))
                 .arg("--state")
-                .arg(&state)
+                .arg(&h.state)
                 .args(["check-plan", "bugfix/default-codex"])
                 .arg(&inspection)
                 .output()
@@ -1358,18 +1441,23 @@ for check in (lambda: w.installed_authority(repo),
 "#,
             ])
             .arg(workspace().join("scripts/issue-workflows.py"))
-            .arg(&repo)
+            .arg(&h.repo)
             .arg(changed_commit.trim())
             .output()
             .unwrap();
         assert!(checked.status.success(), "{case}: {}", text(&checked));
     }
     std::fs::write(&policy_file, approved_bytes).unwrap();
-    git(&repo, &["add", ".af/code-policy.toml", ".af/af.toml"]);
-    git(&repo, &["commit", "-qm", "restore approved fixture policy"]);
+    git(&h.repo, &["add", ".af/code-policy.toml", ".af/af.toml"]);
+    git(
+        &h.repo,
+        &["commit", "-qm", "restore approved fixture policy"],
+    );
     // Delete actual comparison evidence in copied fixture authority, then re-pin that copy.
     // No gate assertion, model contract, production authority or historical Task is relaxed.
-    let trial = repo.join(".af/task-packages/issue-internal/experiment-trial/pipeline.toml");
+    let trial = h
+        .repo
+        .join(".af/task-packages/issue-internal/experiment-trial/pipeline.toml");
     let mut definition: toml::Value =
         toml::from_str(&std::fs::read_to_string(&trial).unwrap()).unwrap();
     definition["nodes"]
@@ -1377,7 +1465,7 @@ for check in (lambda: w.installed_authority(repo),
         .unwrap()
         .retain(|n| n["id"].as_str() != Some("compare"));
     std::fs::write(&trial, toml::to_string(&definition).unwrap()).unwrap();
-    let catalog = repo.join(".af/task-catalog.toml");
+    let catalog = h.repo.join(".af/task-catalog.toml");
     let mut installed: toml::Value =
         toml::from_str(&std::fs::read_to_string(&catalog).unwrap()).unwrap();
     installed["packages"]["issue-internal/experiment-trial"]["digest"] = toml::Value::String(
@@ -1388,16 +1476,16 @@ for check in (lambda: w.installed_authority(repo),
         .unwrap(),
     );
     std::fs::write(catalog, toml::to_string(&installed).unwrap()).unwrap();
-    git(&repo, &["add", "-A"]);
-    git(&repo, &["commit", "-qm", "negative comparison fixture"]);
-    let refused = plan("perf/research-experiment-codex", "missing-comparison", true);
+    git(&h.repo, &["add", "-A"]);
+    git(&h.repo, &["commit", "-qm", "negative comparison fixture"]);
+    let refused = h.plan("perf/research-experiment-codex", "missing-comparison", true);
     assert!(!refused.status.success());
     assert!(
         text(&refused).contains("Condition must refer to another declared receipt producer"),
         "{}",
         text(&refused)
     );
-    assert_eq!(fake_models::turns(&auth), "");
+    assert_eq!(fake_models::turns(&h.auth), "");
 }
 
 #[test]

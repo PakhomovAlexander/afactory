@@ -184,7 +184,7 @@ impl Store {
     ) -> Result<World> {
         Self::open_inner(host, requested, false, true).map(|(_, world)| world)
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "scenario-tests"))]
     pub fn isolated(path: &Path) -> Result<Self> {
         Self::open_inner(
             std::sync::Arc::new(crate::tests::TestHost::default()),
@@ -678,7 +678,7 @@ fn in_checkout(path: &Path) -> bool {
         .any(|p| p.join(".git").symlink_metadata().is_ok())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 mod tests {
     use super::*;
     use crate::tests::{START, TestHost, limits};
@@ -751,7 +751,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 mod scheduler_race_tests {
     use super::*;
     use crate::tests::START;

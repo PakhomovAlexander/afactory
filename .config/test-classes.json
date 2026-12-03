@@ -110,6 +110,10 @@
     "af-store cas::tests::bench_put_throughput": "perf",
     "af::it telemetry_bench::telemetry_final_child_cannot_open_external_account_authority": "e2e",
     "af::it telemetry_bench::unstarted_check_keeps_its_original_disk_refusal_without_empty_runtime_evidence": "e2e",
+    "af::it cluster_metadata::native_admission_direct_task_survives_compute_loss": "e2e",
+    "af::it cluster_metadata::native_admission_direct_task_records_rejection": "e2e",
+    "af::it cluster_metadata::native_admission_candidate_upload_requires_replica_quorum": "e2e",
+    "af::it cluster_metadata::native_admission_work_and_gate_require_verified_bytes_and_fence_dispatch": "e2e",
     "af-scenario tests::ci_health_near_maximum_snapshot_and_maximal_refusal_diagnostics_complete_native_lifecycle": "e2e",
     "af-scenario tests::ci_health_watchdog_reads_native_journal_without_a_tick_or_a_report": "e2e"
   },
@@ -371,7 +375,6 @@
     "test-gate-owner.py": "functional",
     "test-native-infra-recovery.py": "functional",
     "test-nextest-gate.py": "functional",
-    "test-performance-scenario.py": "functional",
     "test-performance.py": "perf",
     "test-pi-host.py": "e2e",
     "test-pr-lines.py": "functional",
@@ -380,8 +383,6 @@
     "test-project-backlog-jira.py": "functional",
     "test-provider-auth-host.py": "functional",
     "test-release-resolve.py": "functional",
-    "test-scenario-github-adapter.py": "e2e",
-    "test-scenario-git-workspace.py": "e2e",
     "test-stress-proof.py": "e2e",
     "test-task-preflight.py": "functional",
     "test-test-classes.py": "functional",
@@ -390,7 +391,6 @@
     "test-worker-development.py": "e2e",
     "test-workspace-fixtures.py": "functional",
     "test-workspace-fixture-benchmark.py": "perf",
-    "test-scenario-merge-watch.py": "e2e",
     "test-task-wake-probe.py": "functional",
     "test-dev-release.py": "e2e",
     "test-contract-inventory.py": "functional",
@@ -402,6 +402,10 @@
     "test-time-report.py",
     "test-class-python.py",
     "test-labels.py",
-    "test-quarantine.py"
+    "test-quarantine.py",
+    "test-performance-scenario.py",
+    "test-scenario-github-adapter.py",
+    "test-scenario-git-workspace.py",
+    "test-scenario-merge-watch.py"
   ]
 }

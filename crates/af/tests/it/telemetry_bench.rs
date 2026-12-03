@@ -1317,6 +1317,17 @@ fn telemetry_stream_json_cost_gate() {
 #[test]
 #[cfg(target_os = "linux")]
 fn telemetry_final_child_cannot_open_external_account_authority() {
+    assert_external_account_authority_isolated(&["tmp", "split-tmp"], true);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn telemetry_final_child_cannot_open_external_account_authority_extra_paths() {
+    assert_external_account_authority_isolated(&["home", "var", "usr-local"], false);
+}
+
+#[cfg(target_os = "linux")]
+fn assert_external_account_authority_isolated(families: &[&str], check_wrappers: bool) {
     use af_store::{Cas, EventStore};
     use std::os::unix::fs::PermissionsExt;
     let machine = Machine::new();
@@ -1364,7 +1375,8 @@ fn telemetry_final_child_cannot_open_external_account_authority() {
         .output()
         .unwrap();
     assert_eq!(refused.status.code(), Some(94), "{}", text(&refused));
-    let program = r#"
+    if check_wrappers {
+        let program = r#"
 import importlib.util, pathlib, subprocess, sys
 sys.dont_write_bytecode = True
 root, af, work = pathlib.Path(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3])
@@ -1379,60 +1391,61 @@ for name in ('telemetry-overhead.py', 'telemetry-invocation-cost.py', 'telemetry
     assert child.returncode == 0, (name, child.returncode, child.stderr)
     assert b'"schema"' in child.stdout, child.stdout
 "#;
-    let output = Command::new("python3")
-        .args(["-I", "-c", program])
-        .arg(workspace())
-        .arg(crate::common::af_binary())
-        .arg(machine.root.join("work"))
-        .env("HOME", machine.root.join("home"))
-        .env("AF_TEST_WAKE_ACCOUNT_HOME", machine.root.join("home"))
-        .env("LD_PRELOAD", &resolver)
-        .env("WAKE_FIXTURE_ACCOUNT_MODE", "home")
-        .env("WAKE_FIXTURE_ACCOUNT_HOME", &external)
-        .env("WAKE_FIXTURE_FORBID_OPEN", &external)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{}", text(&output));
-    // Release-shaped execution: remove the debug override, use the real libc NSS
-    // resolver inside the namespace and retain the external-account open tripwire.
-    let private_os_home = machine.root.join("os-account");
-    af_store::local_fs::create_private_dir_all(&private_os_home).unwrap();
-    let private_authority = private_os_home
-        .join(".local/state/af/task/local")
-        .join(identity.strip_prefix("sha256:").unwrap());
-    af_store::local_fs::create_private_dir_all(&private_authority).unwrap();
-    Cas::open(private_authority.join("cas")).unwrap();
-    EventStore::open(private_authority.join("events.sqlite"))
-        .unwrap()
-        .admit_wake_incarnation()
-        .unwrap();
-    let isolated = Command::new("python3")
-        .args(["-I", "-B"])
-        .arg(workspace().join("scripts/performance/perflab/account_isolation.py"))
-        .arg(&private_os_home)
-        .arg(crate::common::af_binary())
-        .args(["storage", "--json"])
-        .env_remove("AF_TEST_WAKE_ACCOUNT_HOME")
-        .env("HOME", machine.root.join("home"))
-        .env("XDG_STATE_HOME", machine.root.join("state"))
-        .env("XDG_CONFIG_HOME", machine.root.join("config"))
-        .env("XDG_DATA_HOME", machine.root.join("data"))
-        .env("XDG_CACHE_HOME", machine.root.join("cache"))
-        .env("LD_PRELOAD", &resolver)
-        .env("WAKE_FIXTURE_ACCOUNT_MODE", "passthrough")
-        .env("WAKE_FIXTURE_FORBID_OPEN", &external)
-        .output()
-        .unwrap();
-    assert!(isolated.status.success(), "{}", text(&isolated));
-    assert!(
-        String::from_utf8_lossy(&isolated.stdout).contains(private_authority.to_str().unwrap()),
-        "the actual private OS-account authority must remain inventoried: {}",
-        text(&isolated)
-    );
+        let output = Command::new("python3")
+            .args(["-I", "-c", program])
+            .arg(workspace())
+            .arg(crate::common::af_binary())
+            .arg(machine.root.join("work"))
+            .env("HOME", machine.root.join("home"))
+            .env("AF_TEST_WAKE_ACCOUNT_HOME", machine.root.join("home"))
+            .env("LD_PRELOAD", &resolver)
+            .env("WAKE_FIXTURE_ACCOUNT_MODE", "home")
+            .env("WAKE_FIXTURE_ACCOUNT_HOME", &external)
+            .env("WAKE_FIXTURE_FORBID_OPEN", &external)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+        // Release-shaped execution: remove the debug override, use the real libc NSS
+        // resolver inside the namespace and retain the external-account open tripwire.
+        let private_os_home = machine.root.join("os-account");
+        af_store::local_fs::create_private_dir_all(&private_os_home).unwrap();
+        let private_authority = private_os_home
+            .join(".local/state/af/task/local")
+            .join(identity.strip_prefix("sha256:").unwrap());
+        af_store::local_fs::create_private_dir_all(&private_authority).unwrap();
+        Cas::open(private_authority.join("cas")).unwrap();
+        EventStore::open(private_authority.join("events.sqlite"))
+            .unwrap()
+            .admit_wake_incarnation()
+            .unwrap();
+        let isolated = Command::new("python3")
+            .args(["-I", "-B"])
+            .arg(workspace().join("scripts/performance/perflab/account_isolation.py"))
+            .arg(&private_os_home)
+            .arg(crate::common::af_binary())
+            .args(["storage", "--json"])
+            .env_remove("AF_TEST_WAKE_ACCOUNT_HOME")
+            .env("HOME", machine.root.join("home"))
+            .env("XDG_STATE_HOME", machine.root.join("state"))
+            .env("XDG_CONFIG_HOME", machine.root.join("config"))
+            .env("XDG_DATA_HOME", machine.root.join("data"))
+            .env("XDG_CACHE_HOME", machine.root.join("cache"))
+            .env("LD_PRELOAD", &resolver)
+            .env("WAKE_FIXTURE_ACCOUNT_MODE", "passthrough")
+            .env("WAKE_FIXTURE_FORBID_OPEN", &external)
+            .output()
+            .unwrap();
+        assert!(isolated.status.success(), "{}", text(&isolated));
+        assert!(
+            String::from_utf8_lossy(&isolated.stdout).contains(private_authority.to_str().unwrap()),
+            "the actual private OS-account authority must remain inventoried: {}",
+            text(&isolated)
+        );
+    }
     // Required e2e coverage, rather than author-only release-smoke commands. Exercise
     // actual AF inventory, provider selection and Task planning under both path families,
     // including search-only foreign ancestry and enough siblings to overflow old argv.
-    for family in ["tmp", "home", "var", "usr-local", "split-tmp"] {
+    for &family in families {
         for case in ["ordinary", "search-only", "populated"] {
             let home = machine.root.join(family).join(case).join("os-account");
             let authority = home
@@ -1460,7 +1473,7 @@ for name in ('telemetry-overhead.py', 'telemetry-invocation-cost.py', 'telemetry
         .unwrap();
     // The helper prepares each launch outside its one user namespace. It composes
     // aliases/split filesystems there and maps even a root caller to non-root AF.
-    for family in ["tmp", "home", "var", "usr-local", "split-tmp"] {
+    for &family in families {
         let native = Command::new("python3")
             .args(["-I", "-B"])
             .arg(workspace().join("scripts/performance/tests/account_namespace_smoke.py"))

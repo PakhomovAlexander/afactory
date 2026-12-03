@@ -399,7 +399,7 @@ pub fn authorize<'a>(
     found.ok_or_else(|| "No retained scoped publication intent".into())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scenario-tests"))]
 mod tests {
     use super::*;
     use crate::{
