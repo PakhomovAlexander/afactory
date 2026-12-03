@@ -119,6 +119,57 @@ e2e job on Linux; missing Docker fails it. `make review-kernel-container-probes`
 existing probe selections, including their ignored tests. They remain outside default local
 `make check`, as before; selective e2e execution includes them and requires a live daemon.
 
+## Authoring classification records
+
+Add an independent DevRec fragment for each new catalog entry. Use the nextest binary ID and
+the test or module name exactly as nextest reports them. Use the script filename without
+`scripts/` for top-level Python tests.
+
+| `metadata.family` | `metadata.key` | JSON value in `body` |
+| --- | --- | --- |
+| `tests-modules` | `<binary-id> <top-level-module>` for a consolidated integration binary | Class |
+| `tests-binaries` | `<binary-id>` for a standalone binary or a component binary with a default class | Class |
+| `tests-overrides` | `<binary-id> <test-name-prefix>` within a component binary | Class |
+| `tests-exact` | `<binary-id> <full-test-name>` for a single-test override | Class |
+| `tests-scripts` | `<script-filename>` | Class |
+| `tests-ignored` | `<binary-id> <full-test-name>` | Reviewed ignore reason |
+
+Classes are `functional`, `e2e`, `uix` and `perf`. Every ignored test needs both a class
+through the normal rules and a `tests-ignored` record. The allowed reasons are
+`live-container`, `live-provider`, `namespace-child`, `manual-measurement` and
+`subprocess-helper`. For example, set `"body": "\"live-provider\""` for a reviewed
+live-provider test.
+
+For example, to classify a new `module_name` integration module as functional, save this as a
+temporary input named `.config/devrec/classification-input.json`:
+
+```json
+{
+  "schema_version": 1,
+  "kind": "docs",
+  "title": "Classify the module_name integration module",
+  "body": "\"functional\"",
+  "metadata": {"family": "tests-modules", "key": "af::it module_name"}
+}
+```
+
+From the AF repository root, use the pinned DevRec CLI:
+
+```sh
+devrec="$(python3 -I scripts/devrec_records.py)"
+"$devrec" --root .config/devrec new classification-input.json
+"$devrec" --root .config/devrec check
+python3 -I scripts/test-classes.py catalog
+```
+
+Remove the temporary input and commit the generated file under
+`.config/devrec/.devrec/fragments/`. To change an existing entry, keep its family and key,
+set `revises` to the current record ID and `revision` to its revision plus one, and use
+`revise` in place of `new`. The [DevRec record guide](../.config/devrec/README.md)
+covers offline provisioning and conflict resolution. Run `python3 -I scripts/test-classes.py audit`
+to check source declarations. Validation also checks the projected classifications and ignore
+reasons against the compiled nextest inventory.
+
 ## Quarantine
 
 A test shown flaky in the gates leaves every plan until it is fixed

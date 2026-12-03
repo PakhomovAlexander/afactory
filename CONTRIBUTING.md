@@ -448,9 +448,10 @@ classes are reported as NOT RUN. `no-perf` also exempts the separate Performance
 `test:perf` opts into it. Label changes rerun both workflows and cancel earlier PR work. Choose classes
 based on the whole change and record the coverage decision for reviewers.
 
-Every integration module/binary and Python test script needs a reviewed entry in
-[the test-class records](.config/devrec/README.md); new internal modules of registered binaries follow their documented
-component default unless overridden. Tests of help/errors/navigation belong to uix; complete workflows
+Add independent [DevRec classification records](docs/test-classes.md#authoring-classification-records)
+for new integration modules, standalone binaries, Python test scripts and each ignored test's reason.
+New internal modules of registered binaries follow their documented component default unless
+overridden. Tests of help/errors/navigation belong to uix. Complete workflows
 belong to e2e even if they assert output. Keep nextest exclusive scheduling independent of class.
 A test listed in `.config/test-quarantine.json` classifies as `quarantine`, which no plan selects,
 until a fix removes its entry or the entry expires

@@ -43,7 +43,8 @@ Of the 280 touched files, **275 (98%)** lay outside the 5 dedicated Antigravity 
 - `crates/af-runner-antigravity/src/task.rs` is ~1,150 lines, much of which duplicates generic CLI-stream supervision already written in `af-runner-claude` and `af-runner-codex` (process-group timeout/cancellation, bounded stderr capture/redaction, stream pumping, and `init.model` substitution verification), interleaved with genuinely provider-specific invocation, staging, confinement, and cleanup rules.
 
 ### 5. Bespoke integration tests and no opt-in live-CLI conformance harness
-- Each provider writes bespoke integration tests and requires explicit `.config/test-classes.json` entries (in addition to `Cargo.toml`/`Cargo.lock` and protected performance harness digest updates).
+- Each provider writes bespoke integration tests with explicit reviewed
+  [DevRec classification records](../test-classes.md#authoring-classification-records).
 - Fake-CLI tests validate our assumptions rather than the real binary's flag/settings validation—live testing against real `agy 1.5.18` caught `Error: --settings: unknown setting "sandbox"`, which all fake-CLI unit and integration tests passed.
 
 ---
@@ -111,10 +112,10 @@ The Telemetry source guard checks resolved Cargo package IDs across all features
 It allows `af-telemetry` to depend on `af-provider-api` and enforces that `af-provider-api`
 itself has no workspace dependencies, including dependencies resolved through Cargo patches.
 
-The new crate has an explicit functional entry in `.config/test-classes.json`.
-Release validation pins the SHA-256 of that catalog's stripped UTF-8 text in
-`pr_validation.source_files` in `scripts/release-policy.json`. Changes to Cargo
-manifests or the lockfile also require a [protected harness re-pin](../../fixtures/performance/kernel-measure/README.md#re-pinning).
+The new crate has an explicit functional `tests-binaries` record keyed by its nextest binary
+ID. Release validation derives the catalog fingerprint from the combined DevRec projection.
+Changes to Cargo manifests or the lockfile also require
+[protected harness validation](../../fixtures/performance/kernel-measure/README.md#re-pinning).
 
 1. **Dependency-neutral identity & capability leaf (`af-provider-api`)**:
    - Consolidate validated `ProviderKindId`, pure effort/capability metadata (`requires_strict_schema_preflight`, `model_validation_policy`, `transport_kind`), and decoded stream event types in `af-provider-api`.
@@ -168,9 +169,13 @@ describe the reviewed test ownership, token-free preflight and separately opted-
      - CLI & SDK capability parity, exit-4/exit-6 classification, model-switch refusal, token accounting (including dropped/disabled Telemetry invariance), `distinct_principals` enforcement, schema parity, and strict-schema preflight planning (both valid and malformed projection refusal + kernel-only mode).
      - Discovery (`detect` read-only scans, unreadable registries, stale rows, conflicting IDs, `detect` == `add` admission) and login/handoff parity (terminal-only and unsupported cases).
      - Pi-specific invariants: wrong-kind config field refusal, SDK/model authority currentness, prompt withholding on recheck failure, and preservation of kernel-granted readable roots.
-   - Do **not** weaken `.config/test-classes.json` with a blanket `af-runner-*` wildcard; keep explicit reviewed ownership for new crates, binaries, e2e modules, and ignored tests, and verify complete, disjoint partitioning via `scripts/test-classes.py`.
+   - Keep explicit reviewed DevRec records for new binaries, e2e modules and ignored tests.
+     Use the exact binary ID for each new adapter and verify complete, disjoint partitioning
+     via `scripts/test-classes.py audit`.
 2. **Opt-in live smoke harness (token-free preflight + explicitly opted-in paid smoke)**:
-   - Register an explicit reviewed ignore policy for the `#[ignore]` live smoke test (`AF_LIVE_PROVIDER_SMOKE=<kind>`).
+   - Add a `tests-ignored` record keyed by the binary ID and full test name, with the
+     `live-provider` reason, for the `#[ignore]` live smoke test
+     (`AF_LIVE_PROVIDER_SMOKE=<kind>`).
    - Separate into:
      1. **Token-free preflight**: read-only `detect`, `status`, and `models` against a dedicated, preauthenticated test profile (never invoking interactive terminal login under ADR-0112).
      2. **Explicitly opted-in paid smoke**: binds that preauthenticated test profile to a committed trusted fixture with a bounded Task, runs `af task plan` → `af task run --confirm-plan <PLAN_ID>` → `af task output` in an isolated temp config/Store, and verifies real CLI settings/schema acceptance, terminal outcome/output, exact or explicitly unknown usage, and cleanup under the selected transcript policy.
@@ -181,7 +186,9 @@ describe the reviewed test ownership, token-free preflight and separately opted-
 
 - Adding a hypothetical 5th CLI provider that fits an existing authority shape requires only:
   - Creating `crates/af-runner-<kind>` implementing `CliProtocol` + `HarnessStreamParser` + `ProviderDescriptor`.
-  - Explicit workspace/binary linkage (`Cargo.toml`, `crates/af/Cargo.toml`, `Cargo.lock`, `.config/test-classes.json`, and protected performance harness digest if build manifests are guarded) plus **one** registration entry in `ALL_PROVIDERS`.
+  - Explicit workspace/binary linkage (`Cargo.toml`, `crates/af/Cargo.toml`, `Cargo.lock`),
+    reviewed DevRec classification records and protected harness validation when build
+    manifests change, plus **one** registration entry in `ALL_PROVIDERS`.
   - Adding ADR/docs/changelog.
 - Verified by linking and exercising a 5th test driver (including strict-schema preflight planning, CLI `--kind` parsing/refusal, and normal Task execution) through normal CLI and Task entry points.
 - **Zero** edits to unrelated Task schemas, existing non-provider tests/fixtures, `detect.rs`, `compatibility.rs`, `models.rs`, `task.rs`, `af-telemetry/src/stream.rs`, or `af-pipeline-config` for subsequent providers after the Phase 3 one-time cutover.
