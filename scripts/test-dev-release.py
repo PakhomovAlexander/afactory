@@ -2762,22 +2762,12 @@ class ReleaseCLI(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), content, str(path))
             self.assertEqual(path.stat().st_mode, mode, str(path))
 
-    def test_current_contracts_and_captured_authority_are_required(self):
+    def _check_current_contracts_and_captured_authority_slice(self, part, total):
         policy = json.loads((ROOT / 'scripts/release-policy.json').read_text())
-        for name, tokens in policy['required_features'].items():
-            content = (self.source / name).read_text()
-            for token in tokens:
-                self.assertIn(token, content, (name, token))
-        # Exercise fetched-source admission on representative entries across Rust source,
-        # native schema, and performance schema families. Each mutation is committed to the
-        # disposable remote and restored before the next.
-        representative = (
-            'crates/af/src/task_commands.rs',
-            'schemas/scenario-v12.json',
-            'schemas/performance-executor-v5.json',
-        )
-        for name in representative:
-            tokens = policy['required_features'][name]
+        # Exercise fetched-source admission on every policy-listed file and token across shards.
+        # Each mutation is committed to the disposable remote and restored before the next.
+        items = list(policy['required_features'].items())[part::total]
+        for name, tokens in items:
             path = self.source / name
             original = path.read_text()
             for token in tokens:
@@ -2793,17 +2783,30 @@ class ReleaseCLI(unittest.TestCase):
                     self.assertFalse(self.data().get('effects'))
                     path.write_text(original)
             self.commit('restore feature')
-        # Missing required schema paths must also fail before materialization.
-        path = self.source / 'schemas/scenario-task-template-v2.json'
-        original = path.read_bytes()
-        path.unlink()
-        self.commit('absent template contract')
-        self.git('-C', self.source, 'push', str(self.remote), 'main')
-        self.cli('plan', ok=False)
-        self.assertFalse((self.state / 'candidate').exists())
-        self.assertFalse(self.data().get('effects'))
-        path.write_bytes(original)
-        self.assertEqual(path.read_bytes(), original)
+        if part == 0:
+            # Missing required schema paths must also fail before materialization.
+            path = self.source / 'schemas/scenario-task-template-v2.json'
+            original = path.read_bytes()
+            path.unlink()
+            self.commit('absent template contract')
+            self.git('-C', self.source, 'push', str(self.remote), 'main')
+            self.cli('plan', ok=False)
+            self.assertFalse((self.state / 'candidate').exists())
+            self.assertFalse(self.data().get('effects'))
+            path.write_bytes(original)
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_current_contracts_and_captured_authority_are_required_0(self):
+        self._check_current_contracts_and_captured_authority_slice(0, 4)
+
+    def test_current_contracts_and_captured_authority_are_required_1(self):
+        self._check_current_contracts_and_captured_authority_slice(1, 4)
+
+    def test_current_contracts_and_captured_authority_are_required_2(self):
+        self._check_current_contracts_and_captured_authority_slice(2, 4)
+
+    def test_current_contracts_and_captured_authority_are_required_3(self):
+        self._check_current_contracts_and_captured_authority_slice(3, 4)
 
     def test_exact_native_and_performance_schema_identities_are_admitted(self):
         policy = json.loads((ROOT / 'scripts/release-policy.json').read_text())
@@ -2824,7 +2827,7 @@ class ReleaseCLI(unittest.TestCase):
         self.assertFalse((self.state / 'candidate').exists())
         self.assertFalse(self.data().get('effects'))
 
-    def test_declared_schema_identity_is_required_with_rebound_capabilities(self):
+    def _check_declared_schema_identity_slice(self, part, total):
         import importlib.util
         spec = importlib.util.spec_from_file_location('release_contract', ROOT / 'scripts/release-contract.py')
         contract = importlib.util.module_from_spec(spec)
@@ -2832,15 +2835,10 @@ class ReleaseCLI(unittest.TestCase):
         policy = json.loads((ROOT / 'scripts/release-policy.json').read_text())
         declaration_path = self.source / 'scripts/release-contract.json'
         original_declaration = declaration_path.read_bytes()
-        representative = {'schemas/scenario-v12.json', 'schemas/performance-executor-v5.json'}
-        for name, tokens in policy['required_features'].items():
-            if not name.startswith('schemas/'):
-                continue
+        schemas = [(name, tokens) for name, tokens in policy['required_features'].items()
+                   if name.startswith('schemas/')][part::total]
+        for name, tokens in schemas:
             expected = json.loads((self.source / name).read_bytes())['properties']['schema']['const']
-            identities = [token for token in tokens if token.startswith(('af/', 'af.perf-'))]
-            self.assertEqual(identities, [expected], name)
-            if name not in representative:
-                continue
             for declared in ('af/foreign@1', 'af.perf-foreign/1', expected.rstrip('0123456789') + '0'):
                 with self.subTest(schema=name, declared=declared):
                     path = self.source / name
@@ -2872,6 +2870,24 @@ class ReleaseCLI(unittest.TestCase):
         self.commit('restore reviewed schemas')
         self.git('-C', self.source, 'push', str(self.remote), 'main')
         self.cli('plan')
+
+    def test_declared_schema_identity_is_required_with_rebound_capabilities_0(self):
+        self._check_declared_schema_identity_slice(0, 6)
+
+    def test_declared_schema_identity_is_required_with_rebound_capabilities_1(self):
+        self._check_declared_schema_identity_slice(1, 6)
+
+    def test_declared_schema_identity_is_required_with_rebound_capabilities_2(self):
+        self._check_declared_schema_identity_slice(2, 6)
+
+    def test_declared_schema_identity_is_required_with_rebound_capabilities_3(self):
+        self._check_declared_schema_identity_slice(3, 6)
+
+    def test_declared_schema_identity_is_required_with_rebound_capabilities_4(self):
+        self._check_declared_schema_identity_slice(4, 6)
+
+    def test_declared_schema_identity_is_required_with_rebound_capabilities_5(self):
+        self._check_declared_schema_identity_slice(5, 6)
 
     def test_malformed_required_schema_identity_is_refused(self):
         for name in ('schemas/scenario-v12.json', 'schemas/performance-executor-v5.json'):
