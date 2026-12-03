@@ -23,7 +23,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_receipts as receipts  # noqa: E402
-from cluster_artifacts import FIXTURE, NODES, Trial, copy_task_fixture, refused, success  # noqa: E402
+from cluster_artifacts import FIXTURE, NODES, Trial, copy_task_fixture, install_curl_fixture, refused, success  # noqa: E402
 
 
 BINARY = os.environ.get("AF_CLUSTER_TEST_BINARY")
@@ -105,10 +105,9 @@ def mac_wire(root, identity, command):
 
 def offline_trial(root, *, budget=10):
     curl = root / "curl"
-    shutil.copyfile(Path(__file__).with_name("cluster_metadata_fixture.py"), curl)
-    curl.chmod(0o700)
+    install_curl_fixture(curl)
     ssh = root / "ssh"
-    program = [sys.executable, "-IB", str(Path(__file__).resolve()), "--replica-wire", str(root)]
+    program = [sys.executable, "-IBS", str(Path(__file__).resolve()), "--replica-wire", str(root)]
     ssh.write_text(f'#!/bin/sh\nexec {shlex.join(program)} "$@"\n', encoding="utf-8")
     ssh.chmod(0o700)
     voters = {

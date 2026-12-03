@@ -38,8 +38,15 @@ def version_digest(version, target):
     return hashlib.sha256(f'{version}/{target}'.encode()).hexdigest()
 
 
-FAKE_GH = r'''#!/usr/bin/env python3
-import json, os, pathlib, subprocess, sys
+def _python_shebang():
+    python = Path(sys.executable).resolve(strict=True)
+    line = '#!' + str(python) + ' -IS\n'
+    if len(line.encode()) > 127 or any(c.isspace() for c in str(python)):
+        return '#!/usr/bin/env python3\n'
+    return line
+
+
+FAKE_GH = r'''import json, os, pathlib, subprocess, sys
 state = pathlib.Path(os.environ['FAKE_PR_STATE'])
 args = sys.argv[1:]
 if args[0] == 'api':
@@ -112,8 +119,7 @@ else:
 
 # Keep the production HTTPS admission and credential selection real; substitute only the
 # transport with the disposable bare repository after checking its URL and PAT helper.
-FAKE_GIT = r'''#!/usr/bin/env python3
-import os, subprocess, sys
+FAKE_GIT_PY = r'''import os, subprocess, sys
 args = sys.argv[1:]
 url = 'https://github.com/fixture/repo.git'
 if url in args:
@@ -140,6 +146,16 @@ elif any(arg in ('fetch', 'push', 'ls-remote') for arg in args):
     if target != os.environ.get('FAKE_GIT_REMOTE'):
         sys.exit('unexpected Git network transport in pin fixture')
 sys.exit(subprocess.run([os.environ['REAL_GIT'], *args]).returncode)
+'''
+
+FAKE_GIT = '''#!/bin/sh
+for a in "$@"; do
+  case "$a" in
+    https://github.com/fixture/repo.git|fetch|push|ls-remote)
+      exec "$(dirname "$0")/_git.py" "$@" ;;
+  esac
+done
+exec "$REAL_GIT" "$@"
 '''
 
 
@@ -172,11 +188,13 @@ class Repository(unittest.TestCase):
             for key in ('FAKE_AF_MOVE_MAIN', 'FAKE_PR_REFUSE', 'FAKE_PR_RACE',
                         'RELEASE_PIN_TOKEN', 'GH_TOKEN'):
                 self.env.pop(key, None)
+            (bin_dir / '_git.py').write_text(_python_shebang() + FAKE_GIT_PY)
+            (bin_dir / '_git.py').chmod(0o755)
             (bin_dir / 'git').write_text(FAKE_GIT)
             (bin_dir / 'git').chmod(0o755)
             self.env['REAL_GIT'] = GIT
             self.env['FAKE_GIT_CALLS'] = str(self.root / 'git-calls')
-            (bin_dir / 'gh').write_text(FAKE_GH)
+            (bin_dir / 'gh').write_text(_python_shebang() + FAKE_GH)
             (bin_dir / 'gh').chmod(0o755)
             self.env['PATH'] = str(bin_dir) + os.pathsep + os.environ['PATH']
             self.env['FAKE_PR_STATE'] = str(self.root / 'prs.json')

@@ -315,7 +315,7 @@
     "workflow": "ci.yml",
     "source_files": {
       ".github/workflows/ci.yml": "27944b207fc1e97dcde3b3647647b0c6666f0ddaa21ae7c32ce895dba8bcbe6b",
-      ".github/workflows/validate.yml": "7bed3a4f0ed7a56e6c924f19fc76571fe7f02576b2232aa7c4f33432133b5bd6",
+      ".github/workflows/validate.yml": "b7151eb5bfa620f1f4a873ab07633a034ec7fe29a00e8a2dc9233fc62c937439",
       "scripts/test-classes.py": "499257255511c410e370f8779d69fa3134d796dc707a23d1ecbc35689e9ecaa0",
       ".config/test-classes.json": "b9be55ec17e68a97127d50acf0b8c285bce041ab12e3b75b52e7e242f1fdb88a"
     }
