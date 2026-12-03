@@ -19,6 +19,30 @@ publish step — so everything it carried shipped in `0.9.0-rc.6`.
 Changes since the last release are notes under [`changelog.d/`](changelog.d/), one file per
 pull request; the release pull request collects them here.
 
+## [0.15.3-rc.9] - 2026-12-03
+
+### Authority compatibility
+
+Breaking combined Scenario/Ant and publication shapes: Scenario definitions/bundles 11, policy 8, pins/runs/list 12, Store 18 with retained driver 2 and typed bounded preflight waits; Ant definition 12, pin/tick 13, state/list 14, inspection 9; adapter request 8/response 3, workspace config 3/state 6 and GitHub journal 9, native Git candidate request/export 2. Nightly config/publish 2 and native nightly service/job/completion 1 retain separate release scope and external signing permission. Implementation startup scope 2 retains exact native scoped publication, finite progress and bounded repairs. Builtin backlog Actions settle native verified Documents and dispatch to receiver-owned native, GitHub, Markdown or Jira destinations. Markdown configuration and configured publication observations use version 2. Generic signed and performance authority stay separate. Direct cluster Task confirmations use version 3 and execution status uses version 7, execution version 3 and bundles version 4. Cluster Scenario Runs and child bindings use version 1. The RunEvent version 6 journal records the exact Gate Decision. Finish or discard prior-release state; no migration or replay of retired shapes. Review and commit authority and refresh its lock before adoption. Performance executor 5, history 2, equivalence 2 and schedule 3 remain required. Native Task kernel failures are execution_failed/kernel_execution (exit 8); Task state/status/findings 3, inspection 21 and report/checks 4 replace their earlier public formats. Scenario terminal outcome 2 carries that failure without repair or publication authority. CI Health Phase 1 retains typed accepted/refused diagnosis, exact-head evidence and report-only remedies. Its watchdog remains inactive. Mac host offer receipts use version 2. Mac lifecycle, journal and worker contracts use version 1. Mac supervisor requests use version 2 and bind native Task execution to guest boot proof. Placed Tasks capture separate run authority version 2.
+
+### Changes
+
+- Release of reviewed source `38ed26f7459a302854b58a220d34852b29545d9d`; collected change notes follow.
+
+- For GitHub issue #1215, the `af task show`, `af task findings`, `af task report`, and
+  `af review ledger` outputs now use the status label `finished/verified` when a verification
+  Task has finished and verified its subject, rather than placing verification downstream.
+
+- Fix GitHub issue #1212: show completed Tasks with inconclusive goal evidence as unaccepted, not budget exhausted.
+
+- Keep the Pi wake recording tests within their macOS deadline by modeling fsync boundaries in
+  high-volume recording loops without physical disk flushes, while preserving real post-flush crash
+  coverage and every durability, crash-consistency and no-resend assertion.
+
+- Fix cluster artifact replica lock contention under parallel Tasks by using shared read locks for `Fetch` and bounded waits for exclusive `Store`/`Delete` locks instead of immediate non-blocking failures.
+- Allow the repository owner `User` as the sole `pull_request` bypass actor on `main` ruleset checks in `scripts/dev-release.py`.
+- Replace deprecated Perl `syscall()` in `install.sh` macOS registry repair with `/bin/chmod -h` so installation works on macOS 26.
+
 ## [0.15.3-rc.8] - 2026-12-02
 
 ### Authority compatibility
