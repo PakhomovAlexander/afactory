@@ -109,6 +109,10 @@ assertion or deadline changes.
 Standalone `make test` retains both Rust runner modes. The selected class entry and its timing
 attribution remain unchanged; the phase repair applies to full `make check` and the fast Task gate.
 
+When a local Task gate selects perf, the perf class uses the same development harness preflight
+as the Task's base checks. This verifies the reviewed binding and checks a scratch projection
+of the sealed source. Ordinary and release validation retain release-aware harness preflight.
+
 Ignored tests retain the previous policy. Benchmarks, child-process helpers and namespace-only probes
 are inventoried as ignored, never silently promoted or discarded. Live container probes are an explicit
 e2e job on Linux; missing Docker fails it. `make review-kernel-container-probes` runs exactly the three

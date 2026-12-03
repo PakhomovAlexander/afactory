@@ -1085,6 +1085,8 @@ ET.ElementTree(root).write(path, encoding='unicode')
                          for selected in (['functional'], ['perf'], full)
                          for failed in (('none', 'default', 'trace', 'calibration')
                                         if 'perf' in selected else ('none', 'default'))]
+            scenarios += [('task', ['perf'], 'perf', 'none'),
+                          ('release', ['perf'], 'perf', 'none')]
             # Hosted jobs retain the full plan in receipts but compile only their class.
             # A broken perf variant cannot block any hosted non-perf job.
             scenarios += [('hosted', full, kind, failed) for kind in tc.CLASSES
@@ -1095,16 +1097,27 @@ ET.ElementTree(root).write(path, encoding='unicode')
                     builds.unlink(missing_ok=True)
                     shutil.rmtree(root / 'output', ignore_errors=True)
                     out = root / 'output/hosted'
-                    plan = tc.resolve(['test:' + c for c in selected])
+                    labels = ['test:' + c for c in selected]
+                    if entry == 'task':
+                        plan, _ = tc.task_gate(labels=labels)
+                        self.assertFalse((root / '.git').exists())
+                    elif entry == 'release':
+                        plan = tc.resolve(labels, 'tagged_release_pr', 'a' * 40, '1.2.3-rc.1')
+                    else:
+                        plan = tc.resolve(labels)
                     tc.write(root / 'plan.json', plan)
                     env['FAIL_VARIANT'] = failed
-                    command = (['bash', 'scripts/verify.sh', '--test-plan', str(root / 'plan.json')]
-                               if entry == 'native' else [sys.executable, 'scripts/test-classes.py',
-                               'run', '--plan', str(root / 'plan.json'), '--class', kind,
-                               '--output', str(out)])
+                    env['AF_HARNESS_EXACT_RELEASE'] = str(entry == 'release').lower()
+                    if entry == 'task':
+                        command = ['bash', 'scripts/verify.sh', '--profile', 'task', '--label', 'test:perf']
+                    elif entry == 'native':
+                        command = ['bash', 'scripts/verify.sh', '--test-plan', str(root / 'plan.json')]
+                    else:
+                        command = [sys.executable, 'scripts/test-classes.py', 'run', '--plan',
+                                   str(root / 'plan.json'), '--class', kind, '--output', str(out)]
                     result = subprocess.run(command, cwd=root, env=env, capture_output=True,
                                             text=True, timeout=60)
-                    includes_perf = 'perf' in selected if entry == 'native' else kind == 'perf'
+                    includes_perf = 'perf' in selected if entry != 'hosted' else kind == 'perf'
                     required = ['default', 'trace', 'calibration'] if includes_perf else ['default']
                     failed_required = failed in required
                     self.assertEqual(result.returncode == 0, not failed_required,
@@ -1119,14 +1132,15 @@ ET.ElementTree(root).write(path, encoding='unicode')
                             self.assertLessEqual(len(argument), 1024)
                             self.assertFalse(any(ord(c) < 32 or 127 <= ord(c) <= 159
                                                  for c in argument))
-                    # At each compilation in the first class there is still no build
-                    # receipt, including when compiling its last feature variant.
+                    # No class-build receipt is emitted before its last feature variant.
+                    # The Task route has already recorded the shared test-build.
                     variants = required
                     if failed_required:
                         variants = variants[:variants.index(failed) + 1]
                     self.assertEqual([r['variant'] for r in compiled[:len(variants)]], variants)
                     for r in compiled[:len(variants)]:
-                        self.assertFalse(any(s['stage'] == 'build' for s in r['records']))
+                        prior_builds = [s['label'] for s in r['records'] if s['stage'] == 'build']
+                        self.assertEqual(prior_builds, ['test-build'] if entry == 'task' else [])
                     build = next(r for r in records if r['label'] == 'class-build')
                     self.assertEqual(build['stage'], 'build')
                     if failed_required:
@@ -1142,6 +1156,11 @@ ET.ElementTree(root).write(path, encoding='unicode')
                         continue
                     if entry == 'hosted':
                         self.assertEqual([r['variant'] for r in compiled], required)
+                    class_harness = [r['command'][-1] for r in records
+                                     if r['label'] == 'performance-kernel-harness'
+                                     and r['stage'] == 'tests']
+                    mode = '--development-preflight' if entry == 'task' else '--preflight'
+                    self.assertEqual(class_harness, [mode] if includes_perf else [])
                     self.assertEqual(build['exit_code'], 0)
                     suites = [r for r in records if r['stage'] == 'tests']
                     self.assertTrue(suites)
@@ -1151,7 +1170,7 @@ ET.ElementTree(root).write(path, encoding='unicode')
                     self.assertTrue(inventories)
                     self.assertTrue(all(tc.read(p) == inventory for p in inventories))
                     receipts = list((root / 'output').rglob('receipt.json'))
-                    self.assertEqual(len(receipts), len(selected) if entry == 'native' else 1)
+                    self.assertEqual(len(receipts), len(selected) if entry in ('native', 'task') else 1)
                     for receipt in receipts:
                         self.assertEqual(tc.read(receipt)['plan'], plan)
                     for p in (root / 'output').rglob('feature-*-list.json'):

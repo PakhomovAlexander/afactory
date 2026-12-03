@@ -145,7 +145,7 @@ def main():
     for side, rows in runs.items():
         print(json.dumps({'side': side, 'median_seconds': {
             phase: statistics.median(row[phase]['seconds'] for row in rows)
-            for phase in ('plan', 'isolated_54')}}))
+            for phase in rows[0] if phase == 'plan' or phase.startswith('isolated_')}}))
 
 
 if __name__ == '__main__':

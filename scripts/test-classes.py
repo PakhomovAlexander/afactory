@@ -887,7 +887,7 @@ def build_inventory(plan, kind, out, build_scope):
                            stdout=stream, check=True, cwd=ROOT)
 
 
-def run_class(plan, kind, out, threads, build_scope='class'):
+def run_class(plan, kind, out, threads, build_scope='class', *, development_preflight=False):
     validate_plan(plan)
     audit_source()
     if kind not in plan['selected']:
@@ -939,7 +939,9 @@ def run_class(plan, kind, out, threads, build_scope='class'):
                       str(out / (script + '.xml'))], Path(script).stem)
         if kind == 'perf':
             call([sys.executable, 'scripts/performance/schemas.py'], 'performance-schemas')
-            call([sys.executable, 'scripts/performance/cli.py', 'harness-digest', '--preflight'], 'performance-kernel-harness')
+            mode = '--development-preflight' if development_preflight else '--preflight'
+            call([sys.executable, 'scripts/performance/cli.py', 'harness-digest', mode],
+                 'performance-kernel-harness')
         expected = {(e['binary'], e['test']) for e in entries if e['class'] == kind and not e['ignored']}
         if not expected:
             raise ValueError(f'{kind}: no runnable Rust tests')
@@ -1009,6 +1011,7 @@ def main():
     run.add_argument('--output', required=True)
     run.add_argument('--threads', type=int, default=max(4, (os.cpu_count() or 4) // 2))
     run.add_argument('--build-scope', choices=('class', 'plan'), default='class')
+    run.add_argument('--development-preflight', action='store_true')
     build = sub.add_parser('build-inventory')
     build.add_argument('--plan', required=True)
     build.add_argument('--output', required=True)
@@ -1017,6 +1020,7 @@ def main():
     execute = sub.add_parser('execute')
     execute.add_argument('--plan', required=True)
     execute.add_argument('--threads', type=int, default=4)
+    execute.add_argument('--development-preflight', action='store_true')
     release = sub.add_parser('release-plan')
     release.add_argument('--annotation', required=True)
     release.add_argument('--sha', required=True)
@@ -1095,7 +1099,7 @@ def main():
         write(args.output, partition(read(args.path)))
     elif args.command == 'run':
         run_class(read(args.plan), args.kind, Path(args.output).resolve(), args.threads,
-                  args.build_scope)
+                  args.build_scope, development_preflight=args.development_preflight)
     elif args.command == 'build-inventory':
         build_inventory(read(args.plan), args.kind, Path(args.output), args.build_scope)
     elif args.command == 'execute':
@@ -1103,9 +1107,12 @@ def main():
         evidence_root = (Path(os.environ['AF_GATE_NEXTEST_RUN']) / 'classes'
                          if os.getenv('AF_GATE_NEXTEST_RUN') else ROOT / 'target/test-classes/local')
         for kind in plan['selected']:
-            call([sys.executable, str(Path(__file__)), 'run', '--plan', args.plan,
-                  '--class', kind, '--output', str(evidence_root / kind),
-                  '--threads', str(args.threads), '--build-scope', 'plan'], 'class-' + kind)
+            command = [sys.executable, str(Path(__file__)), 'run', '--plan', args.plan,
+                       '--class', kind, '--output', str(evidence_root / kind),
+                       '--threads', str(args.threads), '--build-scope', 'plan']
+            if args.development_preflight and kind == 'perf':
+                command.append('--development-preflight')
+            call(command, 'class-' + kind)
             print(summary(read(evidence_root / kind / 'report.json')))
         if 'e2e' in plan['selected']:
             call(['make', 'review-kernel-container-probes'], 'container-probes')

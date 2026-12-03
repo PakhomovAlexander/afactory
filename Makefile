@@ -213,7 +213,7 @@ endif
 task-gate-check: override _ACTIVE_SKIP_RELEASE_STEPS = $(if $(AF_TASK_GATE_SKIP_STEPS_FILE),$(shell test -f "$(AF_TASK_GATE_SKIP_STEPS_FILE)" && tr '\n' ' ' < "$(AF_TASK_GATE_SKIP_STEPS_FILE)" || echo __MISSING_SKIP_STEPS_FILE__),)
 task-gate-check: override _HARNESS_CHECK := --development-preflight
 task-gate-check: base-check fmt lint
-	python3 scripts/test-classes.py execute --plan "$(TEST_PLAN)" --threads $(TEST_THREADS)
+	python3 scripts/test-classes.py execute --plan "$(TEST_PLAN)" --threads $(TEST_THREADS) $(_HARNESS_CHECK)
 
 .PHONY: test-labels
 test-labels:

@@ -1256,6 +1256,23 @@ class ReleaseContract(unittest.TestCase):
 
 
 class HarnessRecords(unittest.TestCase):
+    def test_preflight_evidence_driver_compares_all_required_features(self):
+        driver = ROOT / 'docs/performance-evidence/release-preflight-batch.py'
+        result = subprocess.run([sys.executable, '-I', str(driver), str(ROOT), str(ROOT)],
+                                capture_output=True, text=True, timeout=180)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        _, *rows = map(json.loads, result.stdout.splitlines())
+        runs, medians = rows[:6], rows[6:]
+        self.assertEqual([(row['pair'], row['side']) for row in runs],
+                         [(1, 'parent'), (1, 'candidate'), (2, 'candidate'),
+                          (2, 'parent'), (3, 'parent'), (3, 'candidate')])
+        self.assertEqual([row['side'] for row in medians], ['parent', 'candidate'])
+        phase = f"isolated_{len(reviewed_policy()['required_features'])}"
+        for row in runs:
+            self.assertEqual(row[phase]['exit'], 0)
+        for row in medians:
+            self.assertEqual(set(row['median_seconds']), {'plan', phase})
+
     def run_step(self, argv, cwd, env, status, timeout):
         result = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout,
                                 env=env)

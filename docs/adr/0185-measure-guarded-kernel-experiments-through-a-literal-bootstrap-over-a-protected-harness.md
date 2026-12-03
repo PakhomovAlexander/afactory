@@ -12,9 +12,6 @@ amends them; ADR-0184's statements that costs count distinct source pairs, that 
 Cargo home is a warm cache, and that shipping pools samples by environment label are
 superseded here.
 
-Development validation checks the reviewed binding and renders a scratch projection of the
-combined source.
-
 | Contract | Version | What changed |
 | --- | --- | --- |
 | Builds | `af.perf-builds/6` | `build_cache`: the observed compiled cache, a warm build's priming; `/5` is refused |
