@@ -1,17 +1,20 @@
 //! SQLite persistence for the single-host AFL reducer.
 //!
 //! Callers supply reducer-produced identities, canonical signed argument bytes and
-//! a conservative host time for expiry checks. Receipt signature verification and
-//! remote dispatch belong to callers.
+//! a conservative host time for expiry checks. The approval module authenticates
+//! decisions before they can reach the atomic reservation transaction.
 
 mod path;
 mod schema;
+
+#[cfg(test)]
+mod tests;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{io, path::Path};
 
 /// On-disk format identity.
-pub const STORE_ID: &str = "afl/store@20";
+pub const STORE_ID: &str = "afl/store@21";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -21,7 +24,7 @@ pub enum Error {
     AlreadyExists,
     #[error("expected a private Store owned by the current user")]
     NotPrivate,
-    #[error("unrecognized or malformed afl/store@20 database")]
+    #[error("unrecognized or malformed afl/store@21 database")]
     Unrecognized,
     #[error("invalid {0}")]
     Invalid(&'static str),
@@ -119,7 +122,7 @@ pub struct DecisionKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingDecision {
+pub(crate) struct PendingDecision {
     pub key: DecisionKey,
     pub expires_at_ms: i64,
     /// The reducer-selected choice that can endorse this consumer.
@@ -128,13 +131,14 @@ pub struct PendingDecision {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecisionReceipt {
+pub(crate) struct DecisionReceipt {
     /// Identity of the exact signed receipt, supplied after signature verification.
     pub receipt_id: String,
+    pub signed_bytes: Vec<u8>,
     pub decision: DecisionKey,
     pub pin_digest: String,
     pub expires_at_ms: i64,
-    pub choice: String,
+    pub prepared_choice: String,
     pub consumer: ConsumerBinding,
 }
 
@@ -142,6 +146,7 @@ pub struct DecisionReceipt {
 pub enum DecisionStatus {
     Pending,
     Revoked,
+    Denied,
     Consumed {
         receipt_id: String,
         effect: EffectKey,
@@ -224,16 +229,20 @@ impl Store {
         read_checkpoint(&self.conn, run_id, frame)
     }
 
-    pub fn record_pending_decision(&mut self, decision: &PendingDecision) -> Result<()> {
+    pub(crate) fn record_pending_decision(
+        &mut self,
+        decision: &PendingDecision,
+        preimage: &[u8],
+    ) -> Result<()> {
         let tx = self.writer()?;
         let key = &decision.key;
         if let Some((saved, _)) = read_decision(&tx, key)? {
-            if saved != *decision {
+            if saved != *decision || read_preimage(&tx, key)?.as_deref() != Some(preimage) {
                 return Err(Error::Conflict("decision instance"));
             }
         } else if tx.execute(
-            "INSERT INTO decisions VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)
-             ON CONFLICT (run_id, frame_key, step_id) WHERE revoked = 0 DO NOTHING",
+            "INSERT INTO decisions VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, NULL)
+             ON CONFLICT (run_id, frame_key, step_id) WHERE revoked <> 1 DO NOTHING",
             params![
                 key.run_id,
                 key.frame.as_str(),
@@ -242,7 +251,8 @@ impl Store {
                 decision.expires_at_ms,
                 decision.consuming_choice,
                 decision.consumer.op_id,
-                decision.consumer.args_jcs
+                decision.consumer.args_jcs,
+                preimage
             ],
         )? == 0
         {
@@ -252,8 +262,83 @@ impl Store {
         Ok(())
     }
 
-    pub fn decision(&self, key: &DecisionKey) -> Result<Option<(PendingDecision, DecisionStatus)>> {
+    pub(crate) fn decision(
+        &self,
+        key: &DecisionKey,
+    ) -> Result<Option<(PendingDecision, DecisionStatus)>> {
         read_decision(&self.conn, key)
+    }
+
+    pub(crate) fn decision_preimage(&self, key: &DecisionKey) -> Result<Option<Vec<u8>>> {
+        read_preimage(&self.conn, key)
+    }
+
+    pub(crate) fn current_decision_key(
+        &self,
+        run_id: &str,
+        frame: &FrameKey,
+        step: &str,
+    ) -> Result<Option<DecisionKey>> {
+        Ok(self.conn.query_row(
+            "SELECT nonce FROM decisions WHERE run_id = ?1 AND frame_key = ?2 AND step_id = ?3 AND revoked <> 1",
+            params![run_id, frame.as_str(), step],
+            |row| Ok(DecisionKey {
+                run_id: run_id.into(), frame: frame.clone(), step_id: step.into(), nonce: row.get(0)?,
+            }),
+        ).optional()?)
+    }
+
+    pub(crate) fn record_challenge(&mut self, nonce: &str, bytes: &[u8]) -> Result<()> {
+        let tx = self.writer()?;
+        tx.execute(
+            "INSERT INTO requester_challenges VALUES (?1, ?2, NULL)",
+            params![nonce, bytes],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn challenge(&self, nonce: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT challenge FROM requester_challenges WHERE nonce = ?1 AND proof IS NULL",
+                [nonce],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn requester_admitted(&self, nonce: &str, challenge: &[u8]) -> Result<bool> {
+        Ok(self.conn.prepare(
+            "SELECT 1 FROM requester_challenges WHERE nonce = ?1 AND challenge = ?2 AND proof IS NOT NULL",
+        )?.exists(params![nonce, challenge])?)
+    }
+
+    pub(crate) fn start_with_challenge(
+        &mut self,
+        nonce: &str,
+        challenge: &[u8],
+        run_id: &str,
+        header: &RunHeader,
+        proof: &[u8],
+    ) -> Result<()> {
+        let tx = self.writer()?;
+        if tx.execute(
+            "UPDATE requester_challenges SET proof = ?3 WHERE nonce = ?1 AND challenge = ?2 AND proof IS NULL",
+            params![nonce, challenge, proof],
+        )? != 1 {
+            return Err(Error::ReceiptUsed);
+        }
+        if tx.execute(
+            "INSERT INTO runs VALUES (?1, ?2, ?3) ON CONFLICT (run_id) DO NOTHING",
+            params![run_id, header.pin_digest, header.bytes],
+        )? != 1
+        {
+            return Err(Error::Conflict("run header"));
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Retires an unused decision and retains its nonce as a tombstone.
@@ -264,7 +349,7 @@ impl Store {
             .1
         {
             DecisionStatus::Consumed { .. } => return Err(Error::ReceiptUsed),
-            DecisionStatus::Revoked => {}
+            DecisionStatus::Revoked | DecisionStatus::Denied => {}
             DecisionStatus::Pending => {
                 tx.execute(
                     "UPDATE decisions SET revoked = 1
@@ -277,6 +362,52 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn deny_decision(
+        &mut self,
+        key: &DecisionKey,
+        now_ms: i64,
+        receipt: &[u8],
+    ) -> Result<()> {
+        let tx = self.writer()?;
+        let (pending, status) = read_decision(&tx, key)?.ok_or(Error::Missing("decision"))?;
+        match status {
+            DecisionStatus::Denied => return Ok(()),
+            DecisionStatus::Consumed { .. } => return Err(Error::ReceiptUsed),
+            DecisionStatus::Revoked => return Err(Error::StaleDecision),
+            DecisionStatus::Pending if now_ms >= pending.expires_at_ms => {
+                return Err(Error::StaleDecision);
+            }
+            DecisionStatus::Pending => {}
+        }
+        tx.execute(
+            "UPDATE decisions SET revoked = 2, denial_receipt = ?5
+             WHERE run_id = ?1 AND frame_key = ?2 AND step_id = ?3 AND nonce = ?4",
+            params![
+                key.run_id,
+                key.frame.as_str(),
+                key.step_id,
+                key.nonce,
+                receipt
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn signed_decision(&self, key: &DecisionKey) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT coalesce(u.signed_receipt, d.denial_receipt)
+             FROM decisions d LEFT JOIN decision_uses u USING (run_id, frame_key, step_id, nonce)
+             WHERE d.run_id = ?1 AND d.frame_key = ?2 AND d.step_id = ?3 AND d.nonce = ?4",
+                decision_params(key),
+                |row| row.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     /// Reserves an effect that requires no decision receipt according to the reducer.
     pub fn reserve_effect(&mut self, effect: &EffectRequest) -> Result<Reservation> {
         self.reserve(effect, None)
@@ -285,7 +416,7 @@ impl Store {
     /// Consumes the exact receipt and reserves its effect in one durable transaction.
     /// The reducer must verify the signature and live policy before calling this method.
     /// `now_ms` is the conservative UTC upper bound used to check freshness.
-    pub fn consume_and_reserve(
+    pub(crate) fn consume_and_reserve(
         &mut self,
         receipt: &DecisionReceipt,
         effect: &EffectRequest,
@@ -307,6 +438,10 @@ impl Store {
             {
                 return Err(Error::Conflict("effect reservation"));
             }
+        } else if endorsement.is_none()
+            && crate::approval::GIT_OPS.contains(&effect.consumer.op_id.as_str())
+        {
+            return Err(Error::Invalid("Git mutation requires signed approval"));
         } else if tx.execute(
             "INSERT INTO effects VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'reserved', NULL)
              ON CONFLICT (authority_id, idem) DO NOTHING",
@@ -437,15 +572,25 @@ fn read_decision(
                             effect_id: row.get(7)?,
                         },
                     }
-                } else if row.get(4)? {
-                    DecisionStatus::Revoked
                 } else {
-                    DecisionStatus::Pending
+                    match row.get::<_, i64>(4)? {
+                        1 => DecisionStatus::Revoked,
+                        2 => DecisionStatus::Denied,
+                        _ => DecisionStatus::Pending,
+                    }
                 };
                 Ok((pending, status))
             },
         )
         .optional()?)
+}
+
+fn read_preimage(conn: &Connection, key: &DecisionKey) -> Result<Option<Vec<u8>>> {
+    Ok(conn.query_row(
+        "SELECT preimage FROM decisions WHERE run_id = ?1 AND frame_key = ?2 AND step_id = ?3 AND nonce = ?4",
+        decision_params(key),
+        |row| row.get(0),
+    ).optional()?)
 }
 
 fn read_effect(conn: &Connection, key: &EffectKey) -> Result<Option<StoredEffect>> {
@@ -495,7 +640,7 @@ fn bind_receipt(
     if effect.run_id != key.run_id
         || run.pin_digest != receipt.pin_digest
         || pending.expires_at_ms != receipt.expires_at_ms
-        || pending.consuming_choice != receipt.choice
+        || pending.consuming_choice != receipt.prepared_choice
         || pending.consumer != receipt.consumer
         || effect.consumer != receipt.consumer
     {
@@ -508,7 +653,7 @@ fn bind_receipt(
             effect: used,
         } if replay && receipt_id == receipt.receipt_id && used == effect.key => return Ok(()),
         DecisionStatus::Consumed { .. } => return Err(Error::ReceiptUsed),
-        DecisionStatus::Revoked => return Err(Error::StaleDecision),
+        DecisionStatus::Revoked | DecisionStatus::Denied => return Err(Error::StaleDecision),
         DecisionStatus::Pending if now_ms >= pending.expires_at_ms => {
             return Err(Error::StaleDecision);
         }
@@ -516,10 +661,11 @@ fn bind_receipt(
     }
     if replay
         || conn.execute(
-            "INSERT INTO decision_uses VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO decision_uses VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT (receipt_id) DO NOTHING",
             params![
                 receipt.receipt_id,
+                receipt.signed_bytes,
                 key.run_id,
                 key.frame.as_str(),
                 key.step_id,
