@@ -4,7 +4,8 @@ use crate::storage::{RunHeader, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-const CHALLENGE: &str = "afl/auth-challenge@1";
+const CHALLENGE: &str = "afl/auth-challenge-preimage@1";
+const LOCAL_PROOF: &[u8] = br#"{"schema":"afl/local-actor-proof@1"}"#;
 const TTL_MS: i64 = 300_000;
 
 /// Host-resolved context. `started_by` is the authenticated local actor,
@@ -36,6 +37,14 @@ pub struct AuthChallenge {
 impl AuthChallenge {
     pub fn nonce(&self) -> &str {
         &self.nonce
+    }
+
+    pub fn run(&self) -> &RunContext {
+        &self.run
+    }
+
+    pub fn expires_at_ms(&self) -> i64 {
+        self.expires_at_ms.0
     }
 
     pub fn signing_bytes(&self) -> Result<Vec<u8>> {
@@ -126,7 +135,33 @@ pub fn admit_requester(
     Ok(())
 }
 
-pub(super) fn read_run(store: &Store, run_id: &str, trust: &VerifiedTrust) -> Result<RunContext> {
+/// Admit the local actor already authenticated by the embedding host.
+pub fn admit_local_actor(
+    store: &mut Store,
+    run: RunContext,
+    trust: &VerifiedTrust,
+    revoked: &BTreeSet<String>,
+    now_ms: i64,
+) -> Result<()> {
+    if run.started_by != run.on_behalf_of {
+        return Err(Error::Challenge);
+    }
+    let challenge = issue_auth_challenge(store, run, trust, revoked, now_ms)?;
+    let header = RunHeader {
+        pin_digest: challenge.run.pin_digest.clone(),
+        bytes: challenge.signing_bytes()?,
+    };
+    store.start_with_challenge(
+        challenge.nonce(),
+        &header.bytes,
+        &challenge.run.run_id,
+        &header,
+        LOCAL_PROOF,
+    )?;
+    Ok(())
+}
+
+pub fn read_run(store: &Store, run_id: &str, trust: &VerifiedTrust) -> Result<RunContext> {
     let header = store.run(run_id)?.ok_or(Error::Challenge)?;
     let challenge: AuthChallenge = serde_json::from_slice(&header.bytes)?;
     if challenge.schema != CHALLENGE
@@ -135,14 +170,33 @@ pub(super) fn read_run(store: &Store, run_id: &str, trust: &VerifiedTrust) -> Re
         || challenge.run.trust_digest != trust.digest
         || challenge.run.trust_serial != trust.serial()
         || header.bytes != challenge.signing_bytes()?
-        || !store.requester_admitted(&challenge.nonce, &header.bytes)?
     {
         return Err(Error::Challenge);
+    }
+    let proof = store
+        .requester_proof(&challenge.nonce, &header.bytes)?
+        .ok_or(Error::Challenge)?;
+    if proof == LOCAL_PROOF {
+        if challenge.run.started_by != challenge.run.on_behalf_of {
+            return Err(Error::Challenge);
+        }
+    } else {
+        let parsed: Proof = serde_json::from_slice(&proof)?;
+        if proof != canonical(&parsed)? {
+            return Err(Error::Challenge);
+        }
+        challenge.verify(
+            &challenge.run,
+            &parsed,
+            trust,
+            &BTreeSet::new(),
+            challenge.issued_at_ms.0,
+        )?;
     }
     Ok(challenge.run)
 }
 
-pub(super) fn check_run(
+pub fn check_run(
     run: &RunContext,
     trust: &VerifiedTrust,
     revoked: &BTreeSet<String>,

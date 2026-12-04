@@ -25,6 +25,7 @@ const LOCK_SCHEMA: &str = "afl-lock/1";
 pub enum LockMode<'a> {
     Generate,
     Check,
+    Require,
     Pinned(&'a str),
 }
 
@@ -167,6 +168,10 @@ impl LoadedSource {
         Ok(())
     }
 
+    pub fn source_digest(&self) -> String {
+        crate::source_digest(&self.source)
+    }
+
     pub fn lock_bytes(&self) -> Vec<u8> {
         let mut bytes = serde_json::to_vec_pretty(&self.lock).expect("lock serializes");
         bytes.push(b'\n');
@@ -186,7 +191,8 @@ pub fn load(file: &Path, mode: LockMode<'_>) -> Result<LoadedSource> {
     let loaded = resolve(Some(&root), source, matches!(mode, LockMode::Generate))?;
     if !matches!(mode, LockMode::Generate) {
         let lock_path = Relative::name(LOCK);
-        let required = !loaded.resolved_imports.is_empty() || matches!(mode, LockMode::Pinned(_));
+        let required = !loaded.resolved_imports.is_empty()
+            || matches!(mode, LockMode::Require | LockMode::Pinned(_));
         match root.text(&lock_path) {
             Ok(bytes) => {
                 let lock: Lock = serde_json::from_str(&bytes)

@@ -7,7 +7,8 @@ mod trust;
 
 pub use encoding::{Bindable, ManifestRef};
 pub use requester::{
-    AuthChallenge, RunContext, admit_requester, inspect_auth_challenge, issue_auth_challenge,
+    AuthChallenge, RunContext, admit_local_actor, admit_requester, check_run,
+    inspect_auth_challenge, issue_auth_challenge, read_run,
 };
 pub use trust::{KeyQuorum, Proof, TrustAnchor, VerifiedTrust, WorkflowPolicy};
 
@@ -235,6 +236,27 @@ impl PreparedDecision {
             step_id: self.preimage.decide_step_id.clone(),
             nonce: self.preimage.nonce.clone(),
         })
+    }
+
+    pub fn choices(&self) -> &BTreeSet<String> {
+        &self.choices
+    }
+
+    pub fn expires_at_ms(&self) -> i64 {
+        self.preimage.expires_at_ms.0
+    }
+
+    /// The byte identity of the cumulative patch in a prepared Git subject.
+    pub fn diff_digest(&self) -> Result<Option<String>> {
+        let binding: Value = serde_json::from_str(&self.preimage.consumer_binding.args_jcs)?;
+        if binding["git"].is_null() {
+            return Ok(None);
+        }
+        let value = binding["git"]["cumulative_diff_digest"]["$digest"]
+            .as_str()
+            .ok_or(Error::Binding)?;
+        digest(value)?;
+        Ok(Some(value.into()))
     }
 
     /// Exact RFC 8785 bytes sent to the external signing tool.
@@ -553,6 +575,86 @@ pub fn prepare(
     }
 }
 
+pub const STRUCTURAL_DECISION_OP: &str = "@std/control@1.decide@1";
+
+pub fn waiting_decision(store: &Store, run: &str) -> Result<Option<DecisionKey>> {
+    Ok(store.waiting_decision(run)?)
+}
+
+pub(crate) fn current_decision(
+    store: &Store,
+    run_id: &str,
+    frame: &FrameKey,
+    step: &str,
+) -> Result<Option<DecisionKey>> {
+    Ok(store.current_decision_key(run_id, frame, step)?)
+}
+
+/// Apply the local decision transition. Its consumer is entirely captured by the
+/// prepared record and cannot authorize connector dispatch.
+pub fn apply_structural_decision(
+    store: &mut Store,
+    key: &DecisionKey,
+    choice: &str,
+    receipt: &SignedDecision,
+    admission: &Admission<'_>,
+) -> Result<Outcome> {
+    let (prepared, _) = inspect(store, key)?;
+    if prepared.preimage.consumer_binding.op_id != STRUCTURAL_DECISION_OP {
+        return Err(Error::Binding);
+    }
+    let run = requester::read_run(store, &key.run_id, admission.trust)?;
+    let effect_id = hash(prepared.preimage.nonce.as_bytes());
+    record_verified(
+        store,
+        &prepared,
+        &run,
+        VerifiedConsumption {
+            choice,
+            receipt,
+            frame: key.frame.clone(),
+            effect: EffectKey {
+                authority_instance_id: run.pin_digest.clone(),
+                effect_id: effect_id.clone(),
+            },
+            idempotency_key: effect_id,
+        },
+        admission,
+    )
+}
+
+pub(crate) fn structural_choice(
+    store: &mut Store,
+    key: &DecisionKey,
+    admission: &Admission<'_>,
+) -> Result<Option<String>> {
+    let (prepared, status) = inspect(store, key)?;
+    let DecisionStatus::Consumed { effect, .. } = status else {
+        return Ok(None);
+    };
+    if prepared.preimage.consumer_binding.op_id != STRUCTURAL_DECISION_OP {
+        return Err(Error::Binding);
+    }
+    let receipt = inspect_receipt(store, key)?.ok_or(Error::Binding)?;
+    let preimage: Preimage = serde_json::from_str(&receipt.canonical_preimage_jcs)?;
+    let run = requester::read_run(store, &key.run_id, admission.trust)?;
+    // Consumption checked the receipt's deadline before committing. A later
+    // structural replay still verifies its signature with the live revocations.
+    let replay = Admission {
+        now_ms: prepared.issued_at_ms.0,
+        ..*admission
+    };
+    if !prepared.verify(&preimage.choice, &receipt, &run, &replay)? {
+        return Err(Error::Binding);
+    }
+    let (request, _) = store.effect(&effect)?.ok_or(Error::Binding)?;
+    store.record_reconciliation(
+        &request,
+        &crate::storage::EffectState::Completed(canonical(&json!({"choice": preimage.choice}))?),
+    )?;
+    Ok(Some(preimage.choice))
+}
+
 pub fn inspect(store: &Store, key: &DecisionKey) -> Result<(PreparedDecision, DecisionStatus)> {
     let bytes = store.decision_preimage(key)?.ok_or(Error::Binding)?;
     let prepared: PreparedDecision = serde_json::from_slice(&bytes)?;
@@ -603,17 +705,48 @@ pub fn consume(
     let (prepared, _) = inspect(store, request.key)?;
     let run = requester::read_run(store, &request.key.run_id, admission.trust)?;
     prepared.check_consumer(request.current, &run, admission.trust)?;
-    let approved = prepared.verify(request.choice, request.receipt, &run, admission)?;
+    record_verified(
+        store,
+        &prepared,
+        &run,
+        VerifiedConsumption {
+            choice: request.choice,
+            receipt: request.receipt,
+            frame: request.current.frame.clone(),
+            effect: request.effect,
+            idempotency_key: request.idempotency_key,
+        },
+        admission,
+    )
+}
+
+struct VerifiedConsumption<'a> {
+    choice: &'a str,
+    receipt: &'a SignedDecision,
+    frame: FrameKey,
+    effect: EffectKey,
+    idempotency_key: String,
+}
+
+fn record_verified(
+    store: &mut Store,
+    prepared: &PreparedDecision,
+    run: &RunContext,
+    request: VerifiedConsumption<'_>,
+    admission: &Admission<'_>,
+) -> Result<Outcome> {
+    let key = prepared.key()?;
+    let approved = prepared.verify(request.choice, request.receipt, run, admission)?;
     let signed_bytes = canonical(request.receipt)?;
     if !approved {
-        store.deny_decision(request.key, admission.now_ms, &signed_bytes)?;
+        store.deny_decision(&key, admission.now_ms, &signed_bytes)?;
         return Ok(Outcome::Denied);
     }
     let consumer = ConsumerBinding::from(&prepared.preimage.consumer_binding);
     let effect = EffectRequest {
         key: request.effect,
-        run_id: run.run_id,
-        frame: request.current.frame.clone(),
+        run_id: run.run_id.clone(),
+        frame: request.frame,
         idempotency_key: request.idempotency_key,
         consumer: consumer.clone(),
     };
@@ -621,10 +754,10 @@ pub fn consume(
     let receipt = DecisionReceipt {
         receipt_id: hash(request.receipt.canonical_preimage_jcs.as_bytes()),
         signed_bytes,
-        decision: request.key.clone(),
-        pin_digest: run.pin_digest,
+        decision: key,
+        pin_digest: run.pin_digest.clone(),
         expires_at_ms: prepared.preimage.expires_at_ms.0,
-        prepared_choice: prepared.preimage.choice,
+        prepared_choice: prepared.preimage.choice.clone(),
         consumer,
     };
     Ok(Outcome::Approved(store.consume_and_reserve(

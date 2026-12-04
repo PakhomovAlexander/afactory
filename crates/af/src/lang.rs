@@ -1,4 +1,4 @@
-//! Source-only AFL commands. Dispatch before self-management and storage setup.
+//! AFL commands. Dispatch before legacy self-management and storage setup.
 
 use std::path::PathBuf;
 
@@ -7,6 +7,7 @@ use clap::{Args, Subcommand, ValueEnum};
 
 mod config;
 mod guide;
+mod lifecycle;
 mod scaffold;
 mod simulation;
 
@@ -45,6 +46,22 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Create a disposable development trust document
+    TrustDevInit(lifecycle::TrustDevInit),
+    /// Issue a single-use requester challenge for exact inputs
+    AuthChallenge(lifecycle::Challenge),
+    /// Verify and pin a workflow and its authority
+    Pin(lifecycle::PinArgs),
+    /// Admit and run an exact pinned workflow
+    Start(lifecycle::Start),
+    /// Report the latest durable run state without advancing the run
+    Status(lifecycle::RunId),
+    /// Observe a run at its current completion or external wait boundary
+    Wait(lifecycle::RunId),
+    /// Inspect a waiting decision or submit its detached signed receipt on stdin
+    Decide(lifecycle::Decide),
+    /// Revalidate the pin and replay the run
+    Resume(lifecycle::Resume),
     /// Report availability of restarting a live run
     Restart {
         run_id: PathBuf,
@@ -142,6 +159,14 @@ enum Optimizer {
 
 pub(crate) fn run(command: &Command) -> i32 {
     match command {
+        Command::TrustDevInit(args) => lifecycle::trust_dev_init(args),
+        Command::AuthChallenge(args) => lifecycle::auth_challenge(args),
+        Command::Pin(args) => lifecycle::pin(args),
+        Command::Start(args) => lifecycle::start(args),
+        Command::Status(args) => lifecycle::observe(args, "status"),
+        Command::Wait(args) => lifecycle::observe(args, "wait"),
+        Command::Decide(args) => lifecycle::decide(args),
+        Command::Resume(args) => lifecycle::resume(args),
         Command::Init(args) => init(args),
         Command::Test(args) => simulation::run(args),
         Command::Pkg {

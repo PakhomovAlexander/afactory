@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{io, path::Path};
 
 /// On-disk format identity.
-pub const STORE_ID: &str = "afl/store@21";
+pub const STORE_ID: &str = "afl/store@22";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -24,7 +24,7 @@ pub enum Error {
     AlreadyExists,
     #[error("expected a private Store owned by the current user")]
     NotPrivate,
-    #[error("unrecognized or malformed afl/store@21 database")]
+    #[error("unrecognized or malformed afl/store@22 database")]
     Unrecognized,
     #[error("invalid {0}")]
     Invalid(&'static str),
@@ -289,6 +289,30 @@ impl Store {
         ).optional()?)
     }
 
+    pub(crate) fn waiting_decision(&self, run_id: &str) -> Result<Option<DecisionKey>> {
+        let mut query = self.conn.prepare(
+            "SELECT frame_key, step_id, nonce FROM decisions AS d
+             WHERE run_id = ?1 AND revoked <> 1 AND NOT EXISTS (
+               SELECT 1 FROM checkpoints AS c WHERE c.run_id = d.run_id
+                 AND c.frame_key = d.frame_key
+             ) LIMIT 2",
+        )?;
+        let mut rows = query.query([run_id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let key = DecisionKey {
+            run_id: run_id.into(),
+            frame: FrameKey::new(row.get::<_, String>(0)?)?,
+            step_id: row.get(1)?,
+            nonce: row.get(2)?,
+        };
+        if rows.next()?.is_some() {
+            return Err(Error::Conflict("multiple active decisions"));
+        }
+        Ok(Some(key))
+    }
+
     pub(crate) fn record_challenge(&mut self, nonce: &str, bytes: &[u8]) -> Result<()> {
         let tx = self.writer()?;
         tx.execute(
@@ -310,10 +334,12 @@ impl Store {
             .optional()?)
     }
 
-    pub(crate) fn requester_admitted(&self, nonce: &str, challenge: &[u8]) -> Result<bool> {
-        Ok(self.conn.prepare(
-            "SELECT 1 FROM requester_challenges WHERE nonce = ?1 AND challenge = ?2 AND proof IS NOT NULL",
-        )?.exists(params![nonce, challenge])?)
+    pub(crate) fn requester_proof(&self, nonce: &str, challenge: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.conn.query_row(
+            "SELECT proof FROM requester_challenges WHERE nonce = ?1 AND challenge = ?2 AND proof IS NOT NULL",
+            params![nonce, challenge],
+            |row| row.get::<_, Vec<u8>>(0),
+        ).optional()?)
     }
 
     pub(crate) fn start_with_challenge(

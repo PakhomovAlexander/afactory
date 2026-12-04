@@ -293,6 +293,7 @@ fn owner_approves_exact_bytes_and_crash_replay_can_only_reconcile() {
     start(&mut store, &fixture, &run, &admission);
     let spec = spec(&run, &["src/main.rs"]);
     let first = approval::prepare(&mut store, &spec, &admission).unwrap();
+    assert_eq!(first.diff_digest().unwrap(), Some(digest('4')));
     let receipt = signed(&first, "open_pr", |bytes| {
         vec![proof(OWNER, &fixture.owner, bytes)]
     });
@@ -643,10 +644,10 @@ fn requester_challenge_is_durable_single_use_and_binds_principal_and_inputs() {
         challenge.verify(&run, &response, &trust, &revoked, NOW + 300_000),
         Err(Error::Challenge)
     ));
-    schema_valid("auth-challenge-v1", &challenge);
+    schema_valid("auth-challenge-preimage-v1", &challenge);
     let mut bad = serde_json::to_value(&challenge).unwrap();
-    bad["schema"] = json!("afl/auth-challenge@0");
-    assert!(!schema_is_valid("auth-challenge-v1", &bad));
+    bad["schema"] = json!("afl/auth-challenge-preimage@0");
+    assert!(!schema_is_valid("auth-challenge-preimage-v1", &bad));
     drop(store);
     let mut store = Store::open(&path).unwrap();
     let read: AuthChallenge = approval::inspect_auth_challenge(&store, challenge.nonce()).unwrap();
@@ -733,6 +734,7 @@ fn schema_valid(name: &str, value: &impl Serialize) {
 fn public_wire_fixture_and_typed_encoding_are_canonical() {
     let fixture = include_str!("../../../fixtures/afl-approval/decision.json");
     let prepared: PreparedDecision = serde_json::from_str(fixture).unwrap();
+    assert_eq!(prepared.diff_digest().unwrap(), None);
     let bytes = prepared.signing_bytes("open_pr").unwrap();
     assert_eq!(
         bytes,

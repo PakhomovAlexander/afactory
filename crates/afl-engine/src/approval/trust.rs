@@ -10,12 +10,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Root of admission provisioned by the host independently of the Pin and repository.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrustAnchor {
     pub minimum_serial: i64,
     pub roots: KeyQuorum,
     pub policy_admins: KeyQuorum,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeyQuorum {
     pub threshold: usize,
     pub keys: BTreeMap<String, String>,
@@ -222,6 +226,33 @@ impl VerifiedTrust {
         self.body.serial
     }
 
+    pub fn owners(&self) -> &afl_ir::OwnerGroups {
+        &self.body.owners
+    }
+
+    pub fn check_workflow(&self, workflow: &str) -> Result<()> {
+        if !self.body.workflows.contains_key(workflow) {
+            return Err(Error::Trust("workflow outside signed scope"));
+        }
+        Ok(())
+    }
+
+    pub fn repository(&self, workflow: &str, requested: Option<&str>) -> Result<String> {
+        let policy = self
+            .body
+            .workflows
+            .get(workflow)
+            .ok_or(Error::Trust("workflow outside signed scope"))?;
+        if let Some(requested) = requested {
+            self.workflow(workflow, requested)?;
+            return Ok(requested.into());
+        }
+        if policy.repositories.len() != 1 {
+            return Err(Error::Trust("run requires an exact repository input"));
+        }
+        Ok(policy.repositories.first().expect("one repository").clone())
+    }
+
     pub(super) fn live(&self, now_ms: i64) -> Result<()> {
         if now_ms < 0 || now_ms >= self.expires_at_ms {
             return Err(Error::Trust("trust expired"));
@@ -248,7 +279,7 @@ impl VerifiedTrust {
         self.body.principals.contains_key(name)
     }
 
-    pub(super) fn verify_principal(&self, proof: &Proof, bytes: &[u8]) -> Result<()> {
+    pub fn verify_principal(&self, proof: &Proof, bytes: &[u8]) -> Result<()> {
         let key = &self
             .body
             .principals
@@ -290,6 +321,8 @@ impl VerifiedTrust {
     pub(super) fn check_operation(&self, op_id: &str) -> Result<()> {
         let (_, ceiling, operation) = self.package(op_id)?;
         if !ceiling.allowed_ops.contains(operation)
+            || (op_id == super::STRUCTURAL_DECISION_OP
+                && !ceiling.allowed_effect_classes.contains(&EffectClass::Pure))
             || (super::GIT_OPS.contains(&op_id)
                 && !ceiling
                     .allowed_effect_classes

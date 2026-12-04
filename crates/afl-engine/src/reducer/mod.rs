@@ -3,6 +3,7 @@
 //! This layer has no dispatch authority. Effectful boundaries require an
 //! executor that has independently admitted the operation and its arguments.
 
+mod decision;
 mod expression;
 
 use std::collections::BTreeMap;
@@ -12,7 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::storage::{self, FrameKey, RunHeader, Store};
+use crate::{
+    approval,
+    storage::{self, DecisionKey, FrameKey, RunHeader, Store},
+};
 use expression::{array, boolean};
 
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +29,10 @@ pub enum Error {
     AdapterUnavailable(String),
     #[error("AFL signed decision required at {0}")]
     DecisionRequired(String),
+    #[error("AFL run awaits a signed decision")]
+    Waiting(DecisionKey),
+    #[error(transparent)]
+    Approval(#[from] approval::Error),
     #[error("E0901: AFL opcode {0} is unavailable in this reducer")]
     Unavailable(String),
     #[error("AFL program, closure or input differs from the stored run pin")]
@@ -47,7 +55,15 @@ pub struct Program {
 
 impl Program {
     pub fn compile(source: &LoadedSource, file: &str) -> Result<Self> {
-        let compilation = source.compile(file, None).map_err(|error| {
+        Self::compile_with_owners(source, file, None)
+    }
+
+    fn compile_with_owners(
+        source: &LoadedSource,
+        file: &str,
+        owners: Option<&afl_ir::OwnerGroups>,
+    ) -> Result<Self> {
+        let compilation = source.compile(file, owners).map_err(|error| {
             Error::Compile(
                 error
                     .diagnostics
@@ -63,6 +79,43 @@ impl Program {
         })
     }
 
+    /// Compile against the owner groups already authenticated by the host.
+    pub fn compile_pinned(
+        source: &LoadedSource,
+        file: &str,
+        owners: &afl_ir::OwnerGroups,
+    ) -> Result<Self> {
+        Self::compile_with_owners(source, file, Some(owners))
+    }
+
+    pub fn ir(&self) -> &Ir {
+        &self.ir
+    }
+
+    pub fn validate_bindings(&self, inputs: &Value, policy: &Value, env: &Value) -> Result<()> {
+        self.bind_with_env(inputs, policy, env).map(drop)
+    }
+
+    /// Evaluate using the same journal as the structural reducer, in an admitted run.
+    pub fn replay_admitted(
+        &self,
+        store: &mut Store,
+        run_id: &str,
+        inputs: &Value,
+        policy: &Value,
+        env: &Value,
+        admission: &approval::Admission<'_>,
+    ) -> Result<Outcome> {
+        let run = approval::read_run(store, run_id, admission.trust)?;
+        approval::check_run(&run, admission.trust, admission.revoked, admission.now_ms)?;
+        let mut state = self.bind_with_env(inputs, policy, env)?;
+        state.values.insert(
+            "run".into(),
+            json!({"started_by": run.started_by, "on_behalf_of": run.on_behalf_of}),
+        );
+        self.reduce(store, run_id, state, Some(admission))
+    }
+
     /// Persist the exact program and bindings identity before evaluating frames.
     pub fn start(
         &self,
@@ -74,7 +127,7 @@ impl Program {
         let header = self.header(inputs, policy)?;
         let state = self.bind(inputs, policy)?;
         store.record_run(run_id, &header)?;
-        self.reduce(store, run_id, state)
+        self.reduce(store, run_id, state, None)
     }
 
     /// Replay the recorded values against the same compiler-produced program.
@@ -88,6 +141,7 @@ impl Program {
             store,
             run_id,
             self.bind(&bindings.inputs, &bindings.policy)?,
+            None,
         )
     }
 
@@ -108,8 +162,66 @@ impl Program {
         })
     }
 
+    /// Validate that concrete config supplies the symbolic bindings referenced by the IR.
+    pub fn validate_config(
+        &self,
+        policy: &Value,
+        env: &Value,
+        policy_supplied: bool,
+    ) -> Result<()> {
+        fn visit(value: &Value, policy: &Value, env: &Value) -> Result<()> {
+            match value {
+                Value::Array(values) => {
+                    for value in values {
+                        visit(value, policy, env)?;
+                    }
+                }
+                Value::Object(fields) => {
+                    for (key, value) in fields {
+                        if matches!(key.as_str(), "ref" | "within")
+                            && let Some(path) = value.as_str()
+                            && let Some((root, field)) = path.split_once('.')
+                        {
+                            let config = match root {
+                                "policy" => Some(policy),
+                                "env" => Some(env),
+                                _ => None,
+                            };
+                            if let Some(config) = config
+                                && field
+                                    .split('.')
+                                    .try_fold(config, |value, part| value.get(part))
+                                    .is_none()
+                            {
+                                return Err(Error::Reference(path.into()));
+                            }
+                        }
+                        visit(value, policy, env)?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        for opcode in &self.ir.opcodes {
+            if opcode.op == "decide" && !policy_supplied {
+                return Err(Error::Invalid("--policy required for policy owner groups"));
+            }
+            visit(&opcode.operands, policy, env)?;
+        }
+        for input in &self.ir.inputs {
+            visit(input, policy, env)?;
+        }
+        Ok(())
+    }
+
     fn bind(&self, inputs: &Value, policy: &Value) -> Result<State> {
+        self.bind_with_env(inputs, policy, &json!({}))
+    }
+
+    fn bind_with_env(&self, inputs: &Value, policy: &Value, env: &Value) -> Result<State> {
         let mut state = State::default();
+        state.values.insert("env".into(), env.clone());
         if !policy.is_object() {
             return Err(Error::Invalid("policy bindings"));
         }
@@ -135,19 +247,32 @@ impl Program {
         Ok(state)
     }
 
-    fn reduce(&self, store: &mut Store, run_id: &str, mut state: State) -> Result<Outcome> {
+    fn reduce(
+        &self,
+        store: &mut Store,
+        run_id: &str,
+        mut state: State,
+        admission: Option<&approval::Admission<'_>>,
+    ) -> Result<Outcome> {
         let ops: Vec<_> = self
             .ir
             .opcodes
             .iter()
             .map(|op| Step {
                 path: &op.path,
-                opcode: op.op,
+                opcode: &op.op,
                 operands: &op.operands,
             })
             .collect();
-        let mut journal = Some(Journal { store, run_id });
-        let control = Reducer.block(&ops, "", &mut state, &mut journal)?;
+        let mut journal = Some(Journal {
+            store,
+            run_id,
+            admission,
+        });
+        let control = match Reducer.block(&ops, "", &mut state, &mut journal) {
+            Err(Error::Waiting(key)) => return Ok(Outcome::Waiting(key)),
+            other => other?,
+        };
         match control {
             Control::Next => Ok(Outcome::Succeeded(
                 state.values.remove("$outputs").unwrap_or_else(|| json!({})),
@@ -202,6 +327,16 @@ fn decode_input(ty: &Value, value: &Value) -> Result<Value> {
                 "Int" => value.is_i64(),
                 "Bool" => value.is_boolean(),
                 "Text" => value.is_string(),
+                "@af/git@1.RepoSlug" => value.as_str().is_some_and(|repo| {
+                    repo.split_once('/').is_some_and(|(owner, name)| {
+                        [owner, name].iter().all(|part| {
+                            !matches!(*part, "" | "." | "..")
+                                && part.bytes().all(|byte| {
+                                    byte.is_ascii_alphanumeric() || b"_.-".contains(&byte)
+                                })
+                        })
+                    })
+                }),
                 _ => return Err(Error::Invalid("unsupported input scalar type")),
             };
             if !valid {
@@ -222,6 +357,7 @@ fn decode_input(ty: &Value, value: &Value) -> Result<Value> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
+    Waiting(DecisionKey),
     Succeeded(Value),
     Cancelled(String),
     Escalated(String),
@@ -282,6 +418,7 @@ const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@1";
 struct Journal<'a> {
     store: &'a mut Store,
     run_id: &'a str,
+    admission: Option<&'a approval::Admission<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -437,7 +574,7 @@ impl Reducer {
                     string(&args["operation"])?.into(),
                 ));
             }
-            "decide" => return Err(Error::DecisionRequired(path.into())),
+            "decide" => self.decision(path, args, state, journal)?,
             _ => return Err(Error::Unavailable(opcode.into())),
         })
     }

@@ -1,0 +1,200 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+};
+
+use afl_engine::approval::{KeyQuorum, Proof, TrustAnchor, VerifiedTrust};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ed25519_dalek::{Signer, SigningKey};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::{Result, TrustDevInit, emit, refused, text};
+
+const HOST_ADMISSION: &str = "/etc/af/host-admission.toml";
+const DEV_SCHEMA: &str = "afl/unsafe-local-trust@1";
+const DEV_PRINCIPAL: &str = "principal:afl-local-dev";
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Host {
+    #[serde(default)]
+    allow_unsafe_local_trust: bool,
+    anchor: Option<TrustAnchor>,
+    #[serde(default)]
+    actors: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(super) revoked_principals: BTreeSet<String>,
+    #[serde(default)]
+    pub(super) require_inputs_signature: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DevTrust {
+    schema: String,
+    anchor: TrustAnchor,
+    trust: String,
+}
+
+impl Host {
+    pub(super) fn load() -> Result<Self> {
+        #[cfg(test)]
+        if let Some(path) = std::env::var_os("AF_TEST_AFL_HOST_FILE") {
+            let file = File::open(path).map_err(refused)?;
+            return toml::from_str(&text(file)?).map_err(refused);
+        }
+        let path = match fs::canonicalize(HOST_ADMISSION) {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => return Err(refused(error)),
+        };
+        for directory in path.ancestors().skip(1) {
+            let metadata = fs::symlink_metadata(directory).map_err(refused)?;
+            if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+                return Err(refused(
+                    "host admission requires root-controlled directories",
+                ));
+            }
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
+            .open(path)
+            .map_err(refused)?;
+        let metadata = file.metadata().map_err(refused)?;
+        if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+            return Err(refused(
+                "host admission requires a root-controlled regular file",
+            ));
+        }
+        toml::from_str(&text(file)?).map_err(refused)
+    }
+
+    pub(super) fn actor(&self, unsafe_local: bool) -> Result<String> {
+        if unsafe_local {
+            return Ok(DEV_PRINCIPAL.into());
+        }
+        self.actors
+            .get(&nix::unistd::geteuid().as_raw().to_string())
+            .cloned()
+            .ok_or_else(|| refused("the host has no principal for this effective user"))
+    }
+
+    pub(super) fn verify(
+        &self,
+        bytes: &str,
+        opt_in: bool,
+        now: i64,
+    ) -> Result<(VerifiedTrust, bool)> {
+        let value: toml::Table = toml::from_str(bytes).map_err(refused)?;
+        if value.get("schema").and_then(toml::Value::as_str) == Some(DEV_SCHEMA) {
+            if !opt_in || !self.allow_unsafe_local_trust {
+                return Err(refused(
+                    "unsafe local trust requires host admission and --allow-unsafe-local-trust",
+                ));
+            }
+            let dev: DevTrust = value.try_into().map_err(refused)?;
+            return Ok((
+                VerifiedTrust::verify(&dev.trust, &dev.anchor, now).map_err(refused)?,
+                true,
+            ));
+        }
+        let anchor = self
+            .anchor
+            .as_ref()
+            .ok_or_else(|| refused("no host AFL trust anchor is configured"))?;
+        Ok((
+            VerifiedTrust::verify(bytes, anchor, now).map_err(refused)?,
+            false,
+        ))
+    }
+}
+
+pub(super) fn init(args: &TrustDevInit) -> Result<()> {
+    let mut seed = [0; 32];
+    getrandom::fill(&mut seed).map_err(refused)?;
+    let signing_key = SigningKey::from_bytes(&seed);
+    let public = format!(
+        "ed25519:{}",
+        af_contracts::hex::encode(signing_key.verifying_key().as_bytes())
+    );
+    let mut body = format!(
+        r#"schema = "afl-trust/1"
+serial = 1
+expires_at = "2100-01-01T00:00:00Z"
+packages = {{}}
+
+[principals."{DEV_PRINCIPAL}"]
+pubkey = "{public}"
+
+[owners]
+local_dev = ["{DEV_PRINCIPAL}"]
+
+[workflows.local_dev]
+repositories = ["local/dev"]
+allowed_ops = ["structural"]
+allow_self_approval = true
+sole_operator = "{DEV_PRINCIPAL}"
+quorum_group = "local_dev"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+"#
+    );
+    let preimage = VerifiedTrust::signing_bytes(&body).map_err(refused)?;
+    let proof = Proof {
+        signer: "local-dev".into(),
+        signature: format!(
+            "ed25519:{}",
+            URL_SAFE_NO_PAD.encode(signing_key.sign(&preimage).to_bytes())
+        ),
+    };
+    let mut value: toml::Table = toml::from_str(&body).map_err(refused)?;
+    for name in ["root_signatures", "policy_admin_signatures"] {
+        value.insert(
+            name.into(),
+            toml::Value::try_from([&proof]).map_err(refused)?,
+        );
+    }
+    body = toml::to_string(&value).map_err(refused)?;
+    let quorum = || KeyQuorum {
+        threshold: 1,
+        keys: BTreeMap::from([(proof.signer.clone(), public.clone())]),
+    };
+    let dev = DevTrust {
+        schema: DEV_SCHEMA.into(),
+        anchor: TrustAnchor {
+            minimum_serial: 1,
+            roots: quorum(),
+            policy_admins: quorum(),
+        },
+        trust: body,
+    };
+    let bytes = toml::to_string(&dev).map_err(refused)?;
+    write_new(&args.out, bytes.as_bytes())?;
+    emit(
+        args.json,
+        &json!({"trust": args.out}),
+        &format!("Created {}", args.out.display()),
+    )
+}
+
+pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(refused)?;
+    file.write_all(bytes).map_err(refused)?;
+    file.as_file().sync_all().map_err(refused)?;
+    file.persist_noclobber(path).map_err(refused)?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(refused)
+}
