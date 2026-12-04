@@ -833,3 +833,173 @@ fn receipt_identity_is_single_use_across_decision_instances() {
         Reservation::Send
     );
 }
+
+fn write_private(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn wal_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push("-wal");
+    name.into()
+}
+
+#[test]
+fn malformed_wal_is_refused_without_changing_store_entries() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let source = dir.path().join("source.sqlite");
+    drop(Store::create(&path).unwrap());
+    let mut writer = Store::create(&source).unwrap();
+    writer.record_run("committed", &header()).unwrap();
+    let valid = fs::read(wal_path(&source)).unwrap();
+    drop(writer);
+    fs::remove_file(source).unwrap();
+
+    let mut header_checksum = valid.clone();
+    header_checksum[24] ^= 1;
+    let mut frame_checksum = valid.clone();
+    frame_checksum[32 + 16] ^= 1;
+    let mut frame_salt = valid;
+    frame_salt[32 + 8] ^= 0x80;
+    for bytes in [
+        &b"foreign"[..],
+        &[0; 32],
+        &header_checksum,
+        &frame_checksum,
+        &frame_salt,
+    ] {
+        write_private(&wal_path(&path), bytes);
+        let before = fingerprint(dir.path());
+        assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));
+        assert_eq!(fingerprint(dir.path()), before);
+    }
+}
+
+#[test]
+fn recovery_replays_commits_and_ignores_spills_and_partial_frames() {
+    let source_dir = tempdir().unwrap();
+    let source = source_dir.path().join("store.sqlite");
+    drop(Store::create(&source).unwrap());
+    let writer = Connection::open(&source).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             INSERT INTO runs VALUES ('committed', 'fixture-pin', x'686561646572');",
+        )
+        .unwrap();
+    let committed = fs::metadata(wal_path(&source)).unwrap().len() as usize;
+    writer
+        .execute_batch(
+            "PRAGMA cache_size = 4;
+             BEGIN IMMEDIATE;
+             INSERT INTO runs VALUES ('unfinished', 'fixture-pin', zeroblob(1048576));",
+        )
+        .unwrap();
+    let mut wal = fs::read(wal_path(&source)).unwrap();
+    let page_size = u32::from_be_bytes(wal[8..12].try_into().unwrap()) as usize;
+    assert!(wal.len() > committed + (page_size + 24) * 2);
+    wal.truncate(committed + page_size + 24 + 113);
+    let live = Store::open(&source).unwrap();
+    assert_eq!(live.run("committed").unwrap(), Some(header()));
+    assert_eq!(live.run("unfinished").unwrap(), None);
+    drop(live);
+    let snapshot = fingerprint(source_dir.path());
+    writer.execute_batch("ROLLBACK").unwrap();
+
+    let crash = tempdir().unwrap();
+    let path = crash.path().join("store.sqlite");
+    write_private(&path, &snapshot[std::ffi::OsStr::new("store.sqlite")].bytes);
+    write_private(&wal_path(&path), &wal);
+    let recovered = Store::open(&path).unwrap();
+    assert_eq!(recovered.run("committed").unwrap(), Some(header()));
+    assert_eq!(recovered.run("unfinished").unwrap(), None);
+    drop(recovered);
+    assert_eq!(
+        Store::open(&path).unwrap().run("committed").unwrap(),
+        Some(header())
+    );
+}
+
+#[test]
+fn recovery_accepts_checkpointed_and_reused_wal_storage() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    drop(Store::create(&path).unwrap());
+    let writer = Connection::open(&path).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             INSERT INTO runs VALUES ('first', 'fixture-pin', zeroblob(1048576));
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    assert_eq!(fs::metadata(wal_path(&path)).unwrap().len(), 0);
+    assert!(Store::open(&path).unwrap().run("first").unwrap().is_some());
+
+    writer
+        .execute_batch(
+            "INSERT INTO runs VALUES ('second', 'fixture-pin', zeroblob(1048576));
+             PRAGMA wal_checkpoint(PASSIVE);
+             INSERT INTO runs VALUES ('third', 'fixture-pin', x'686561646572');",
+        )
+        .unwrap();
+    let wal = fs::read(wal_path(&path)).unwrap();
+    let frame_size = u32::from_be_bytes(wal[8..12].try_into().unwrap()) as usize + 24;
+    assert!(
+        wal[32..]
+            .chunks_exact(frame_size)
+            .any(|frame| frame[8..16] != wal[16..24])
+    );
+    let store = Store::open(&path).unwrap();
+    assert!(store.run("second").unwrap().is_some());
+    assert_eq!(store.run("third").unwrap(), Some(header()));
+}
+
+#[test]
+fn live_large_wal_opens_without_a_writable_temp_directory() {
+    fn large_header() -> RunHeader {
+        RunHeader {
+            bytes: vec![0xa5; 5 * 1024 * 1024],
+            ..header()
+        }
+    }
+
+    const CHILD_STORE: &str = "AFL_TEST_LARGE_WAL_STORE";
+    if let Some(path) = std::env::var_os(CHILD_STORE) {
+        assert!(
+            tempdir().is_err(),
+            "the test must deny temporary allocation"
+        );
+        for _ in 0..3 {
+            let reader = Store::open(&path).unwrap();
+            assert_eq!(reader.run("large").unwrap(), Some(large_header()));
+        }
+        return;
+    }
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut writer = Store::create(&path).unwrap();
+    let reader = Connection::open(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM runs;")
+        .unwrap();
+    writer.record_run("large", &large_header()).unwrap();
+    assert!(fs::metadata(wal_path(&path)).unwrap().len() > 5 * 1024 * 1024);
+    assert!(fs::metadata(&path).unwrap().len() < 64 * 1024);
+
+    let unusable = dir.path().join("file-instead-of-directory");
+    fs::write(&unusable, b"").unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "live_large_wal_opens_without_a_writable_temp_directory",
+        ])
+        .env(CHILD_STORE, &path)
+        .env("TMPDIR", unusable)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}

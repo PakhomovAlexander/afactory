@@ -1,38 +1,39 @@
-# AFL Store relocation validation
+# AFL Store admission validation
 
-## Local macOS runs
+AFL retains the admitted parent directory while SQLite holds the Store open. Its private
+VFS keeps the directory anchor in SQLite's path and verifies the main file's open descriptor.
+The bundled Unix VFS supplies POSIX locking, live shared memory and no-follow leaf opens.
 
-Both runs used macOS 27.0.1 (build 26A434) on arm64, Cargo 1.88.0 and
-cargo-nextest 0.9.132, from the repository root on 2026-12-04 UTC.
+Admission checks the WAL header and frame checksum chain before asking SQLite to recover the
+committed view with a private in-memory WAL index. The probe opens main and WAL read-only,
+uses no on-disk scratch and leaves the live SHM alone. If main or WAL changes during the probe,
+admission discards the result and retries. An empty WAL, older frames left over after a
+checkpoint reset, and an incomplete or uncommitted tail can represent valid recovery.
 
-The sandbox checkout was in the macOS user temporary tree. Its
-`target/afl-store-mac-tmp` directory provided writable scratch under that tree
-for the `/var` alias fixture during the `/tmp` run.
+Admission permits a main database of up to 1 GiB and a WAL of up to 256 MiB. It reads WAL
+frames in order with a 64 KiB buffer and one frame of up to 64 KiB plus its header. SQLite
+recovers the WAL into at most 4 MiB of private index pages and checks the database in place.
+Contention retries, frame validation and SQLite query progress share a five-second deadline.
+
+## macOS and Linux regression commands
+
+Use the pinned Rust toolchain and the repository's nextest gate profile. On macOS, run the
+same filter with writable physical and ordinary alias spellings of the temporary directory.
+The latter example assumes the checkout is already in the physical macOS user temporary
+tree and was entered through its physical path.
 
 ```sh
 mkdir -p target/afl-store-mac-tmp
 export AF_CHECK_SCRATCH="$PWD/target/afl-store-mac-tmp"
-TMPDIR="${PWD#/private}/target/afl-store-mac-tmp" \
-  cargo nextest run --workspace --locked --profile ci \
-  -E 'binary_id(afl-engine::storage) | (package(afl-engine) & test(/^storage::schema::tests::/))'
-TMPDIR=/tmp cargo nextest run --workspace --locked --profile ci \
-  -E 'binary_id(afl-engine::storage) | (package(afl-engine) & test(/^storage::schema::tests::/))'
+TMPDIR="$AF_CHECK_SCRATCH" cargo nextest run --workspace --locked --profile ci \
+  -E 'binary_id(afl-engine::storage) | (package(afl-engine) & test(/^storage::/))'
+TMPDIR="${AF_CHECK_SCRATCH#/private}" cargo nextest run --workspace --locked --profile ci \
+  -E 'binary_id(afl-engine::storage) | (package(afl-engine) & test(/^storage::/))'
 ```
 
-- The `/var` run used
-  `/var/folders/f9/yd4dw2z57px3y_30m61l4r_c0000gn/T/af-sandbox-63827-TLTRCe/tree/target/afl-store-mac-tmp`
-  at 19:58:11 UTC. Nextest exited 0 and reported
-  `Summary [   0.368s] 18 tests run: 18 passed, 0 skipped`.
-- The `/tmp` run used `/tmp` at 19:58:12 UTC. Nextest exited 0 and reported
-  `Summary [   0.301s] 18 tests run: 18 passed, 0 skipped`.
-
-The filter exercises both public constructors, concurrent opens and writes,
-file-mode and symlink refusal, WAL consistency, and a live directory relocation
-followed by another write and reopen. The unit test also relocates the directory
-after admission and before creating and opening the database.
-
-## Linux gate
-
-The Linux gate result is pending. The same nextest filter includes the live
-relocation and pre-open relocation cases on Linux, plus a Linux-only test that
-checks refusal when the file bound to an open request has been replaced.
+On Linux use the same filter with the writable temporary directory supplied by the runner.
+The tests cover directory relocation before open and after a live handle opens, refusal
+after a main-file replacement, concurrent access and preservation of process-owned locks.
+Disposable SQLite fixtures exercise malformed WAL and recovery from a committed prefix
+followed by spilled and partial frames. A child process opens a live WAL greater than
+5 MiB three times and verifies the WAL-only row while its temporary directory is unusable.

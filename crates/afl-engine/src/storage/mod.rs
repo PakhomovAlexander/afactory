@@ -6,6 +6,7 @@
 
 mod path;
 mod schema;
+mod wal;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{fs::File, io, path::Path, sync::Arc};
