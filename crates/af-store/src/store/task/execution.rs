@@ -2027,12 +2027,23 @@ impl EventStore {
         if recorded.context_id.is_some() {
             return Err(conflict("Task reservation already has a bound context"));
         }
+        if now()? >= attempt.host_deadline_unix_ms {
+            return Err(conflict(
+                "Task Attempt deadline expired before context binding",
+            ));
+        }
         let input = invocation(cas, &attempt.invocation_id)?;
         authority
             .validate_context(cas, &state.revision, &plan, &input, attempt, context_id)
             .map_err(conflict)?;
         // Domain callbacks cannot leave stale plan, revocation or artifact authority admitted.
         let fresh = self.checked_task_dispatch(cas, lease, authority)?.0;
+        let local_now = now()?;
+        if local_now >= attempt.host_deadline_unix_ms {
+            return Err(conflict(
+                "Task Attempt deadline expired before context binding",
+            ));
+        }
         self.task_execution_record_from_state(
             cas,
             lease,
@@ -2040,7 +2051,7 @@ impl EventStore {
                 attempt_id: attempt.id.clone(),
                 context_id: context_id.into(),
             },
-            now()?,
+            local_now,
             fresh,
             None,
         )?;
@@ -2091,13 +2102,17 @@ impl EventStore {
     ) -> Result<(), StoreError> {
         let (state, _) = self.checked_task_dispatch(cas, lease, authority)?;
         state.check_prepared_capability(lease, attempt)?;
+        let local_now = now()?;
+        if local_now >= attempt.host_deadline_unix_ms {
+            return Err(conflict("Task Attempt deadline expired before starting"));
+        }
         self.task_execution_record_from_state(
             cas,
             lease,
             TaskExecutionRecordV1::Started {
                 attempt_id: attempt.id.clone(),
             },
-            now()?,
+            local_now,
             state,
             None,
         )?;

@@ -918,21 +918,101 @@ fn cluster_handoff_preserves_attempt_wall_on_lagging_host() {
     // and reserves an Attempt. The journal reservation uses the monotonic floored time (100_000),
     // while `host_deadline_unix_ms` subtracts the 5 s lag floor so physical execution never
     // exceeds `wall_ms`.
-    let (handoff, prepared) = test_clock::with_time(95_000, |_| {
-        let handoff = f
-            .store
+    let handoff = test_clock::with_time(95_000, |_| {
+        f.store
             .take_cluster_task_lease(&f.cas, "task-1", "worker-lagging", 60_000)
-            .unwrap();
+            .unwrap()
+    });
+    let context_id = f
+        .cas
+        .put_json(&serde_json::json!({ "context": "lagging-host-wall-check" }))
+        .unwrap();
+
+    // 1. If context preparation runs past `host_deadline_unix_ms`, `bind_task_attempt_context`
+    // refuses before binding (even though the floored journal deadline is still 5 s away).
+    let expired_bind = test_clock::with_time(95_000, |_| {
         let reserved = f
             .store
             .reserve_task_attempt(&f.cas, &handoff, "root.nodes.write", &f.authority)
             .unwrap();
         assert_eq!(reserved.reservation().deadline_unix_ms, 100_000 + wall_ms);
         assert_eq!(reserved.host_deadline_unix_ms(), 95_000 + wall_ms);
-        let context_id = f
-            .cas
-            .put_json(&serde_json::json!({ "context": "lagging-host-wall-check" }))
+        reserved
+    });
+    test_clock::with_time(95_000 + wall_ms, |_| {
+        let error = f
+            .store
+            .bind_task_attempt_context(&f.cas, &handoff, &expired_bind, &context_id, &f.authority)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Task Attempt deadline expired before context binding"),
+            "{error}"
+        );
+        f.store
+            .release_reserved_task_attempt(&f.cas, &handoff, &expired_bind, "expired before bind")
             .unwrap();
+    });
+    assert_eq!(
+        f.state()
+            .execution
+            .as_ref()
+            .unwrap()
+            .budget
+            .begun_attempts(),
+        0
+    );
+
+    // 2. If host wall expires between context binding and `start_task_attempt`, starting is
+    // refused WITHOUT consuming an Attempt (even though floored journal time is still 100_000).
+    let expired_start = test_clock::with_time(95_000, |_| {
+        let reserved = f
+            .store
+            .reserve_task_attempt(&f.cas, &handoff, "root.nodes.write", &f.authority)
+            .unwrap();
+        let prepared = f
+            .store
+            .bind_task_attempt_context(&f.cas, &handoff, &reserved, &context_id, &f.authority)
+            .unwrap();
+        assert_eq!(prepared.host_deadline_unix_ms(), 95_000 + wall_ms);
+        prepared
+    });
+    test_clock::with_time(95_000 + wall_ms, |_| {
+        let error = f
+            .store
+            .start_task_attempt(&f.cas, &handoff, &expired_start, &f.authority)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Task Attempt deadline expired before starting"),
+            "{error}"
+        );
+        f.store
+            .release_task_attempt(&f.cas, &handoff, &expired_start, "expired before start")
+            .unwrap();
+    });
+    assert_eq!(
+        f.state()
+            .execution
+            .as_ref()
+            .unwrap()
+            .budget
+            .begun_attempts(),
+        0,
+        "refused expired start must not consume an Attempt"
+    );
+
+    // 3. Starting within `host_deadline_unix_ms` succeeds, and `check_task_attempt_current`
+    // enforces the exact physical host deadline boundary.
+    let prepared = test_clock::with_time(95_000, |_| {
+        let reserved = f
+            .store
+            .reserve_task_attempt(&f.cas, &handoff, "root.nodes.write", &f.authority)
+            .unwrap();
+        assert_eq!(reserved.reservation().deadline_unix_ms, 100_000 + wall_ms);
+        assert_eq!(reserved.host_deadline_unix_ms(), 95_000 + wall_ms);
         let prepared = f
             .store
             .bind_task_attempt_context(&f.cas, &handoff, &reserved, &context_id, &f.authority)
@@ -941,8 +1021,17 @@ fn cluster_handoff_preserves_attempt_wall_on_lagging_host() {
         f.store
             .start_task_attempt(&f.cas, &handoff, &prepared, &f.authority)
             .unwrap();
-        (handoff, prepared)
+        prepared
     });
+    assert_eq!(
+        f.state()
+            .execution
+            .as_ref()
+            .unwrap()
+            .budget
+            .begun_attempts(),
+        1
+    );
 
     // At 1 ms before the host's physical Attempt wall, the Attempt is still current.
     test_clock::with_time(95_000 + wall_ms - 1, |_| {
