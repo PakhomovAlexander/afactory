@@ -35,8 +35,9 @@ For a source entry with offset, edit only within its excerpt. Echo its offset an
 The old text must be within the excerpt and unique in its file.
 Include surrounding text in both old and replacement text if needed to identify the edit.
 Use an empty replacement to remove text. For entries without offset, use complete UTF-8 contents.
-Use at most 32 changes, one per path. The host applies the edits. Return the
-declared model output ports only in reply. The host creates the candidate.
+Use at most 32 changes, one per path, with at least one effective change.
+Return the declared model output ports only in reply. The host applies the edits
+and creates the candidate.
 
 Worker request:
 "#;
@@ -113,7 +114,14 @@ impl SourceEdits {
         if prompt.len() > crate::MAX_REQUEST_BYTES {
             return Err("Kimi source prompt exceeds the CLI byte bound".into());
         }
-        let shown = projection::project(cas, &manifest, &request, &mut prompt, check_live)?;
+        let shown = projection::project(
+            cas,
+            &manifest,
+            &source_tree.snapshot_id,
+            &request,
+            &mut prompt,
+            check_live,
+        )?;
         let contract = WorkerContract::capture(cas, serde_json::json!({}), request.output_schemas)?;
         Ok((
             Self {
@@ -159,9 +167,14 @@ impl SourceEdits {
             if !seen.insert(edit.path.clone()) {
                 return Err("Kimi source-edit response repeats a path".into());
             }
-            checked.push(self.check_edit(edit, staging.path())?);
+            if let Some(edit) = self.check_edit(edit, staging.path())? {
+                checked.push(edit);
+            }
         }
         check_live()?;
+        if checked.is_empty() {
+            return Err("Kimi source-edit response requires an effective source change".into());
+        }
         // Every path and preimage is checked before any edit is applied. Errors during application
         // fail the Attempt, whose private tree then drops without supplying a candidate.
         for edit in checked {
@@ -171,7 +184,7 @@ impl SourceEdits {
         Ok(reply.to_vec())
     }
 
-    fn check_edit(&self, edit: Edit, staging: &Path) -> Result<CheckedEdit, String> {
+    fn check_edit(&self, edit: Edit, staging: &Path) -> Result<Option<CheckedEdit>, String> {
         let raw = decode_path(&edit.path);
         if !is_valid_repo_path(&edit.path)
             || edit.path.contains(['%', '\\'])
@@ -207,7 +220,7 @@ impl SourceEdits {
 
         let mut preimage = Vec::new();
         let mut range = 0..0;
-        let kind = match edit.before {
+        let permissions = match edit.before {
             Some(expected) => {
                 let Some(shown) = self.shown.get(&edit.path) else {
                     return Err("Kimi source edit must name a presented source file".into());
@@ -244,7 +257,7 @@ impl SourceEdits {
                     }
                     _ => return Err("Kimi source edit must use its presented edit format".into()),
                 };
-                Some(shown.kind)
+                Some(metadata.permissions().mode() & 0o777)
             }
             None => {
                 if self
@@ -266,9 +279,8 @@ impl SourceEdits {
                 None
             }
         };
-        let replacement = edit
-            .text
-            .map(|text| {
+        let replacement = match edit.text {
+            Some(text) => {
                 let span = self
                     .shown
                     .get(&edit.path)
@@ -279,29 +291,30 @@ impl SourceEdits {
                 {
                     return Err("Kimi source edit exceeds the file byte bound".into());
                 }
+                if permissions.is_some() && text.as_bytes() == &preimage[range.clone()] {
+                    return Ok(None);
+                }
                 let mut staged =
                     tempfile::NamedTempFile::new_in(staging).map_err(|e| e.to_string())?;
-                let permissions = if kind == Some(EntryKind::Executable) {
-                    0o700
-                } else {
-                    0o600
-                };
                 staged
                     .as_file()
-                    .set_permissions(std::fs::Permissions::from_mode(permissions))
+                    .set_permissions(std::fs::Permissions::from_mode(
+                        permissions.unwrap_or(0o600),
+                    ))
                     .and_then(|()| staged.write_all(&preimage[..range.start]))
                     .and_then(|()| staged.write_all(text.as_bytes()))
                     .and_then(|()| staged.write_all(&preimage[range.end..]))
                     .map_err(|e| e.to_string())?;
-                Ok::<_, String>(staged)
-            })
-            .transpose()?;
-        Ok(CheckedEdit {
+                Some(staged)
+            }
+            None => None,
+        };
+        Ok(Some(CheckedEdit {
             directory,
             name: name.into(),
-            existing: kind.is_some(),
+            existing: permissions.is_some(),
             replacement,
-        })
+        }))
     }
 }
 
@@ -352,7 +365,7 @@ mod tests {
     };
     use serde_json::{Value, json};
     use std::fs;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{MetadataExt, symlink};
 
     #[test]
     fn source_edits_refuse_stale_paths_symlinks_and_invalid_replies_before_writing() {
@@ -363,14 +376,26 @@ mod tests {
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("note.md"), b"Original\n").unwrap();
         fs::create_dir_all(workdir.join("docs")).unwrap();
-        fs::write(workdir.join("docs/note.md"), b"Original\n").unwrap();
+        let note = workdir.join("docs/note.md");
+        fs::write(&note, b"Original\n").unwrap();
+        fs::set_permissions(&note, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::write(workdir.join("docs/empty.md"), b"").unwrap();
         let before = cas.put(b"Original\n").unwrap();
-        let manifest = Manifest::new(vec![Entry {
-            path: "docs/note.md".into(),
-            kind: EntryKind::File,
-            content: before.clone(),
-            size: 9,
-        }])
+        let empty = cas.put(b"").unwrap();
+        let manifest = Manifest::new(vec![
+            Entry {
+                path: "docs/note.md".into(),
+                kind: EntryKind::File,
+                content: before.clone(),
+                size: 9,
+            },
+            Entry {
+                path: "docs/empty.md".into(),
+                kind: EntryKind::File,
+                content: empty.clone(),
+                size: 0,
+            },
+        ])
         .unwrap();
         let origin = write_origin(
             &cas,
@@ -384,7 +409,7 @@ mod tests {
         .unwrap();
         let snapshot = capture_snapshot(&cas, &manifest, &origin, None).unwrap();
         let request = WorkerRequest::new(
-            "Edit docs/note.md",
+            "Revise the opening sentence",
             BTreeMap::from([(
                 "source".into(),
                 vec![WorkerValue {
@@ -427,6 +452,33 @@ mod tests {
             assert!(!workdir.join("docs/new.md").exists());
         }
         let good = reply(vec![valid.clone()], "report");
+        let original_metadata = fs::metadata(&note).unwrap();
+        let identical = json!({"path":"docs/note.md","before":before,"text":"Original\n"});
+        let error = prepare()
+            .apply(&reply(vec![identical.clone()], "report"), || Ok(()))
+            .unwrap_err();
+        assert!(
+            error.contains("requires an effective source change"),
+            "{error}"
+        );
+        prepare()
+            .apply(
+                &reply(
+                    vec![
+                        identical,
+                        json!({"path":"docs/new.md","before":null,"text":""}),
+                        json!({"path":"docs/empty.md","before":empty,"text":null}),
+                    ],
+                    "report",
+                ),
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(fs::read(workdir.join("docs/new.md")).unwrap(), b"");
+        assert!(!workdir.join("docs/empty.md").exists());
+        let metadata = fs::metadata(&note).unwrap();
+        assert_eq!(metadata.ino(), original_metadata.ino());
+        assert_eq!(metadata.mode(), original_metadata.mode());
         assert!(
             prepare()
                 .apply(&reply(vec![valid], "extra"), || Ok(()))
@@ -437,6 +489,13 @@ mod tests {
             fs::read(workdir.join("docs/note.md")).unwrap(),
             b"Original\n"
         );
+        prepare().apply(&good, || Ok(())).unwrap();
+        assert_eq!(fs::read(&note).unwrap(), b"New\n");
+        assert_eq!(
+            fs::metadata(&note).unwrap().mode(),
+            original_metadata.mode()
+        );
+        fs::write(&note, b"Original\n").unwrap();
 
         let prepared = prepare();
         fs::write(workdir.join("docs/note.md"), b"Changed concurrently\n").unwrap();

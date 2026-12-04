@@ -283,14 +283,18 @@ impl TaskReadFirstV2 {
         Ok(())
     }
 
+    /// Heading that marks the start of the generated read-first list for this Snapshot.
+    pub fn heading(snapshot_id: &str) -> String {
+        format!(
+            "Read first (captured by digest from Snapshot {snapshot_id}, the tree this Task reads; \
+             it holds these bytes):"
+        )
+    }
+
     /// The lines the Worker's requirements text ends with: the tree they were read from, then
     /// the rules, then each context file, each with the digest of its bytes in that tree.
     pub fn lines(&self) -> Vec<String> {
-        let mut lines = vec![format!(
-            "Read first (captured by digest from Snapshot {}, the tree this Task reads; it holds \
-             these bytes):",
-            self.snapshot_id
-        )];
+        let mut lines = vec![Self::heading(&self.snapshot_id)];
         if let Some(rules) = &self.rules {
             lines.push(format!(
                 "- {} ({}) — the project's standing rules",

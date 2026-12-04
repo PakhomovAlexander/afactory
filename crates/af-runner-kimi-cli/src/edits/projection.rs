@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use af_contracts::task::source::NormalizedRequirementsV1;
+use af_contracts::task::{findings::TaskReadFirstV2, source::NormalizedRequirementsV1};
 use af_runner::task::WorkerRequest;
 use af_source_git::{Entry, EntryKind, Manifest, digest_bytes};
 use af_store::Cas;
@@ -27,11 +27,12 @@ pub(super) struct PresentedFile {
 pub(super) fn project(
     cas: &Cas,
     manifest: &Manifest,
+    snapshot_id: &str,
     request: &WorkerRequest,
     prompt: &mut String,
     check_live: impl Fn() -> Result<(), String>,
 ) -> Result<BTreeMap<String, PresentedFile>, String> {
-    let query = Query::from_request(request)?;
+    let query = Query::from_request(request, snapshot_id)?;
     let mut files: Vec<_> = manifest
         .entries
         .iter()
@@ -94,7 +95,7 @@ pub(super) fn project(
         .first()
         .is_some_and(|(score, _, _, _)| score.requirement_literal);
     let mut shown = BTreeMap::new();
-    let mut relevant = false;
+    let mut anchored = false;
     for (score, entry, text, span) in best {
         if has_requirement_literal && !score.requirement_literal && !score.named_path {
             continue;
@@ -108,7 +109,9 @@ pub(super) fn project(
         if line.len() < limit - prompt.len() {
             prompt.push_str(&line);
             prompt.push('\n');
-            relevant |= score > Score::default();
+            // Ranking cues can surface useful files during a complete scan. When
+            // bounds leave files unsearched, require an exact anchor in the prompt.
+            anchored |= incomplete && query.has_anchor(&entry.path, &text);
             shown.insert(
                 entry.path.clone(),
                 PresentedFile {
@@ -120,13 +123,13 @@ pub(super) fn project(
             );
         }
     }
-    if (shown.is_empty() && !manifest.entries.is_empty()) || (incomplete && !relevant) {
+    if (shown.is_empty() && !manifest.entries.is_empty()) || (incomplete && !anchored) {
         return Err("Kimi source projection found no suitable context within its bounds".into());
     }
     Ok(shown)
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Score {
     requirement_literal: bool,
     literal_len: usize,
@@ -136,20 +139,28 @@ struct Score {
 }
 
 struct Query {
-    names: BTreeSet<String>,
+    names: BTreeMap<String, bool>,
     literals: Vec<(bool, String)>,
     words: BTreeMap<String, usize>,
+    has_requirements: bool,
 }
 
 impl Query {
-    fn from_request(request: &WorkerRequest) -> Result<Self, String> {
+    fn from_request(request: &WorkerRequest, snapshot_id: &str) -> Result<Self, String> {
+        let read_first = format!("\n\n{}\n", TaskReadFirstV2::heading(snapshot_id));
         let mut prose = Vec::new();
+        let mut guidance = Vec::new();
         for value in request.inputs.values().flatten() {
             if value.artifact_type == "af/Requirements@1" {
                 let requirements: NormalizedRequirementsV1 =
                     serde_json::from_value(value.payload.clone()).map_err(|e| e.to_string())?;
                 requirements.validate()?;
-                prose.push(requirements.text);
+                let mut text = requirements.text;
+                if let Some((goal, appendix)) = text.rsplit_once(&read_first) {
+                    guidance.push(appendix.to_owned());
+                    text.truncate(goal.len());
+                }
+                prose.push(text);
                 if let Some(specification) = requirements.specification {
                     collect_prose(Value::Object(specification), &mut prose);
                 }
@@ -158,17 +169,21 @@ impl Query {
         let search = prose
             .iter()
             .map(|text| (true, text.as_str()))
+            .chain(guidance.iter().map(|text| (false, text.as_str())))
             .chain(std::iter::once((false, request.instructions.as_str())));
         let mut literals = Vec::new();
-        let mut names = BTreeSet::new();
+        let mut names = BTreeMap::new();
         let mut words = BTreeMap::new();
         for (requirement, text) in search {
-            names.extend(
+            for name in
                 text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '/' | '_' | '-' | '.'))
-                    .filter(|name| name.contains('.') || name.contains('/'))
-                    .flat_map(|name| [name, name.trim_end_matches('.')])
-                    .map(str::to_owned),
-            );
+            {
+                let trimmed = name.trim_end_matches('.');
+                if trimmed.contains('.') || name.contains('/') {
+                    names.entry(name.to_owned()).or_insert(requirement);
+                    names.entry(trimmed.to_owned()).or_insert(requirement);
+                }
+            }
             for (open, close) in [('`', '`'), ('"', '"'), ('“', '”'), ('\'', '\'')] {
                 let mut rest = text;
                 while literals.len() < MAX_LITERALS {
@@ -201,12 +216,23 @@ impl Query {
             names,
             literals,
             words,
+            has_requirements: !prose.is_empty(),
         })
+    }
+
+    fn has_anchor(&self, path: &str, text: &str) -> bool {
+        // Read-first references and reusable Worker instructions help rank context.
+        // A typed Requirements input, when present, supplies the cues for the edit.
+        let task_specific = |requirement| requirement || !self.has_requirements;
+        self.names.get(path).copied().is_some_and(task_specific)
+            || self.literals.iter().any(|(requirement, literal)| {
+                task_specific(*requirement) && (literal == path || text.contains(literal))
+            })
     }
 
     fn path_score(&self, entry: &Entry) -> (bool, usize) {
         let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
-        let named = self.names.contains(&entry.path)
+        let named = self.names.contains_key(&entry.path)
             || self
                 .literals
                 .iter()
@@ -277,6 +303,8 @@ fn window(text: &str, offset: usize) -> std::ops::Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use af_runner::task::WorkerValue;
+    use serde_json::json;
 
     #[test]
     fn oversized_blob_is_not_read_and_missing_context_is_refused() {
@@ -296,7 +324,10 @@ mod tests {
             BTreeMap::new(),
         );
         let mut prompt = String::from("request\n");
-        let Err(error) = project(&cas, &manifest, &request, &mut prompt, || Ok(())) else {
+        let snapshot_id = digest_bytes(b"snapshot");
+        let Err(error) = project(&cas, &manifest, &snapshot_id, &request, &mut prompt, || {
+            Ok(())
+        }) else {
             panic!("expected bounded context refusal");
         };
         assert_eq!(
@@ -304,5 +335,59 @@ mod tests {
             "Kimi source projection found no suitable context within its bounds"
         );
         assert_eq!(prompt, "request\n");
+    }
+
+    #[test]
+    fn incomplete_scan_requires_task_evidence_in_the_rendered_context() {
+        let root = tempfile::tempdir().unwrap();
+        let cas = Cas::open(root.path().join("cas")).unwrap();
+        let snapshot_id = digest_bytes(b"snapshot");
+        let text = b"Requested supplies are ready. See the orientation chapter.\n";
+        let manifest = Manifest::new(vec![
+            Entry {
+                path: "handbook.md".into(),
+                kind: EntryKind::File,
+                content: cas.put(text).unwrap(),
+                size: text.len() as u64,
+            },
+            Entry {
+                path: "oversized.txt".into(),
+                kind: EntryKind::File,
+                content: digest_bytes(b"not stored"),
+                size: MAX_BLOB_BYTES as u64 + 1,
+            },
+        ])
+        .unwrap();
+        let request = |goal| {
+            WorkerRequest::new(
+                "Read handbook.md and review its \"orientation chapter\".",
+                BTreeMap::from([(
+                    "requirements".into(),
+                    vec![WorkerValue {
+                        artifact_id: digest_bytes(b"requirements"),
+                        artifact_type: "af/Requirements@1".into(),
+                        snapshot_id: None,
+                        payload: json!({"text": goal}),
+                    }],
+                )]),
+                vec![],
+                BTreeMap::new(),
+            )
+        };
+        let unrelated = request("Revise the requested rendering.");
+        let project_request = |request: &WorkerRequest, prompt: &mut String| {
+            project(&cas, &manifest, &snapshot_id, request, prompt, || Ok(()))
+        };
+        assert!(project_request(&unrelated, &mut String::new()).is_err());
+        for goal in [
+            "Revise handbook.md.",
+            "Revise the phrase \"orientation chapter\".",
+        ] {
+            let request = request(goal);
+            let shown = project_request(&request, &mut String::new()).unwrap();
+            assert!(shown["handbook.md"].span.is_none());
+            let mut full_prompt = " ".repeat(crate::MAX_REQUEST_BYTES - 1);
+            assert!(project_request(&request, &mut full_prompt).is_err());
+        }
     }
 }

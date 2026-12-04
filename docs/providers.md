@@ -152,8 +152,12 @@ A source-only Worker receives a bounded text projection of its admitted Snapshot
 propose changes to regular UTF-8 files. AF presents complete small files or excerpts of larger
 files selected using the Task requirements, including quoted source text. For an excerpt, the
 Worker supplies the shown offset and exact old text. AF checks the full file digest and applies
-the edit in the Task workspace before the normal native seal. The CLI has no shell access to
-the workspace. See the [source span decision](adr/2026-12-05-project-bounded-kimi-source-spans.md).
+the edit in the Task workspace before the normal native seal. If scanning stops at a bound,
+the presented source must include a path named by the Task or an exact match for text quoted
+in the Task. The generated read-first list and the Worker's reusable instructions can help
+rank files. AF validates every proposed edit, skips identical replacements, and requires at
+least one effective change. The CLI has no shell access to the workspace.
+See the [source span decision](adr/2026-12-05-project-bounded-kimi-source-spans.md).
 On macOS and Linux, Kimi rotates tokens through a symlink from the disposable profile to the
 source profile's verified `oauth/` pathname.
 AF opens the source profile and OAuth directories with `O_NOFOLLOW` and checks their device and
