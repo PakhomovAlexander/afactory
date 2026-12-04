@@ -1,0 +1,142 @@
+{
+  "af-dev-issue": {
+    "repairs_once_mounts_prior_tree_passes_evaluation_and_opens_pr": {
+      "effect_calls": 19,
+      "remote_mutations": 1,
+      "receipts_consumed": 1,
+      "agent_attempts": 7,
+      "max_boot_ms": 0,
+      "max_active_ms": 0
+    },
+    "exhausts_dev_rounds_without_green_gate_runs_cleanup_and_cancels": {
+      "effect_calls": 21,
+      "remote_mutations": 0,
+      "receipts_consumed": 0,
+      "agent_attempts": 9,
+      "max_boot_ms": 0,
+      "max_active_ms": 0
+    },
+    "starter_self_approval_excluded_and_expires_cancelled": {
+      "effect_calls": 12,
+      "remote_mutations": 0,
+      "receipts_consumed": 0,
+      "agent_attempts": 4,
+      "max_boot_ms": 86400000,
+      "max_active_ms": 0
+    },
+    "succeeds_on_third_and_final_round_within_gate6_active_wall": {
+      "effect_calls": 25,
+      "remote_mutations": 1,
+      "receipts_consumed": 1,
+      "agent_attempts": 10,
+      "max_boot_ms": 0,
+      "max_active_ms": 0
+    },
+    "rejects_untrusted_external_issue_author_fail_closed": {
+      "effect_calls": 1,
+      "remote_mutations": 0,
+      "receipts_consumed": 0,
+      "agent_attempts": 0,
+      "max_boot_ms": 0,
+      "max_active_ms": 0
+    },
+    "owner_authored_issue_with_bot_and_single_other_maintainer_unsatisfiable_when_both_excluded": {
+      "effect_calls": 11,
+      "remote_mutations": 0,
+      "receipts_consumed": 0,
+      "agent_attempts": 4,
+      "max_boot_ms": 0,
+      "max_active_ms": 0
+    },
+    "protected_path_approved_with_ci_owner": {
+      "effect_calls": 13,
+      "remote_mutations": 1,
+      "receipts_consumed": 1,
+      "agent_attempts": 4,
+      "max_boot_ms": 0,
+      "max_active_ms": 0
+    },
+    "protected_path_unsatisfiable_when_ci_owner_excluded": {
+      "effect_calls": 11,
+      "remote_mutations": 0,
+      "receipts_consumed": 0,
+      "agent_attempts": 4,
+      "max_boot_ms": 0,
+      "max_active_ms": 0
+    },
+    "rejects_mixed_trusted_and_untrusted_issue_editors_via_list_within": {
+      "effect_calls": 1,
+      "remote_mutations": 0,
+      "receipts_consumed": 0,
+      "agent_attempts": 0,
+      "max_boot_ms": 0,
+      "max_active_ms": 0
+    },
+    "drops_issue_editor_vote_when_editor_differs_from_author_and_accepts_independent_maintainer": {
+      "effect_calls": 13,
+      "remote_mutations": 1,
+      "receipts_consumed": 1,
+      "agent_attempts": 4,
+      "max_boot_ms": 0,
+      "max_active_ms": 0
+    }
+  },
+  "review-pipeline": {
+    "two_maintainers_plus_sec_lead_with_optional_ergo_present": {
+      "effect_calls": 10,
+      "remote_mutations": 1,
+      "receipts_consumed": 1,
+      "agent_attempts": 6,
+      "max_boot_ms": 1200,
+      "max_active_ms": 1200
+    },
+    "committer_who_did_not_open_pr_excluded_via_contributors_list": {
+      "effect_calls": 9,
+      "remote_mutations": 0,
+      "receipts_consumed": 0,
+      "agent_attempts": 6,
+      "max_boot_ms": 172830000,
+      "max_active_ms": 30000
+    },
+    "blocking_review_finding_cancels_before_approve_merge": {
+      "effect_calls": 8,
+      "remote_mutations": 0,
+      "receipts_consumed": 0,
+      "agent_attempts": 6,
+      "max_boot_ms": 1000,
+      "max_active_ms": 1000
+    },
+    "unsatisfiable_quorum_when_required_sec_lead_is_pr_contributor": {
+      "effect_calls": 8,
+      "remote_mutations": 0,
+      "receipts_consumed": 0,
+      "agent_attempts": 6,
+      "max_boot_ms": 1000,
+      "max_active_ms": 1000
+    },
+    "self_hosted_open_pr_sponsor_excluded_via_attested_store_receipt": {
+      "effect_calls": 9,
+      "remote_mutations": 0,
+      "receipts_consumed": 0,
+      "agent_attempts": 6,
+      "max_boot_ms": 172801000,
+      "max_active_ms": 1000
+    },
+    "protected_path_merge_approved_with_ci_owner": {
+      "effect_calls": 10,
+      "remote_mutations": 1,
+      "receipts_consumed": 1,
+      "agent_attempts": 6,
+      "max_boot_ms": 900,
+      "max_active_ms": 900
+    },
+    "protected_path_merge_unsatisfiable_when_ci_owner_contributor": {
+      "effect_calls": 8,
+      "remote_mutations": 0,
+      "receipts_consumed": 0,
+      "agent_attempts": 6,
+      "max_boot_ms": 800,
+      "max_active_ms": 800
+    }
+  }
+}
