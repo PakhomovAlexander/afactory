@@ -2104,7 +2104,11 @@ impl EventStore {
         state.check_prepared_capability(lease, attempt)?;
         let local_now = now()?;
         if local_now >= attempt.host_deadline_unix_ms {
-            return Err(conflict("Task Attempt deadline expired before starting"));
+            return Err(conflict(format!(
+                "Task reservation for node {} is not dispatchable: \
+                 its Attempt deadline passed: now {local_now} ms >= deadline {} ms",
+                attempt.node, attempt.host_deadline_unix_ms
+            )));
         }
         self.task_execution_record_from_state(
             cas,

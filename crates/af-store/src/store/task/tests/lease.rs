@@ -984,9 +984,7 @@ fn cluster_handoff_preserves_attempt_wall_on_lagging_host() {
             .start_task_attempt(&f.cas, &handoff, &expired_start, &f.authority)
             .unwrap_err();
         assert!(
-            error
-                .to_string()
-                .contains("Task Attempt deadline expired before starting"),
+            error.to_string().contains("its Attempt deadline passed"),
             "{error}"
         );
         f.store
