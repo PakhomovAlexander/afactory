@@ -2503,10 +2503,11 @@ impl EventStore {
         self.take_task_lease_at(cas, task_id, writer, lease_ms, false)
     }
 
-    /// Acquire a Task lease across hosts after the previous writer cleanly released its lease.
-    /// When the remote worker's wall clock lags the journal's last recorded timestamp by at most
-    /// [`Self::MAX_CLUSTER_CLOCK_SKEW_MS`] (30 s), the takeover is stamped at `state.last_time`
-    /// to preserve monotonic policy time without weakening active-lease takeover fencing.
+    /// Acquire a Task lease across hosts for an unfinished Task after the previous writer cleanly
+    /// released its lease. When the remote worker's wall clock lags the journal's last recorded
+    /// timestamp by at most [`Self::MAX_CLUSTER_CLOCK_SKEW_MS`] (30 s), the takeover is stamped at
+    /// `state.last_time` to preserve monotonic policy time without weakening active-lease takeover
+    /// fencing or finished-Task strict host-clock rules.
     pub fn take_cluster_task_lease(
         &mut self,
         cas: &Cas,
@@ -2534,6 +2535,7 @@ impl EventStore {
             .ok_or_else(|| conflict("Task epoch overflow"))?;
         let local_now = now()?;
         let time = if allow_clean_release_skew
+            && !matches!(state.phase, TaskPhaseV1::Finished { .. })
             && local_now < state.last_time
             && state.lease_until <= state.last_time
         {

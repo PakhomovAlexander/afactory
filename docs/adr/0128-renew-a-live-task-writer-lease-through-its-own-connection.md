@@ -1,9 +1,10 @@
 # ADR-0128: Renew a live Task writer's lease through its own Store connection
 
-**Status:** accepted (2026-09-29), revised (2026-09-30) for the SQLite write lock,
+**Status:** accepted (2026-09-29), revised (2026-09-30) for the SQLite write lock, and
 (2026-10-08) to apply the writer's own clock to every place that compares it with the last
-recorded time, and (2026-12-04) to permit a bounded 30 s monotonic handoff clock floor on
-cleanly released cross-host cluster leases (`EventStore::take_cluster_task_lease`). Amended by
+recorded time. Partially superseded by
+[ADR-2026-12-04-bounded-cross-host-cluster-task-lease-handoff](2026-12-04-bounded-cross-host-cluster-task-lease-handoff.md)
+for cleanly released cross-host cluster leases and monotonic same-writer operations. Amended by
 [ADR-0209](0209-recover-a-lost-or-interrupted-attempt-without-charging-its-reservation.md): the
 lease is 60 s, renewed once a third of it has passed, on the same connection rules. Amends
 [ADR-0089](0089-interrupt-task-work-when-its-writer-heartbeat-fails.md): the heartbeat no
@@ -115,25 +116,16 @@ from starting close to it.
   its own time and is fenced as before.
 
   The same rule holds at every place that compares the current writer's clock with the last
-  recorded time ([issue #231](https://github.com/PakhomovAlexander/afactory/issues/231)),
-  including `renew_task_lease`, `reserve_task_attempt`, and `check_started_attempt`. The
+  recorded time ([issue #231](https://github.com/PakhomovAlexander/afactory/issues/231)). The
   heartbeat's lease observation judges the exact holder at the later of its clock and the last
   recorded time; every other writer or epoch is refused before any time is compared. The
   projection's own clock check, when it applies a transition, uses the same time and records
   the transition there, so a released lease ends no earlier than the last recorded event. The
   review integration append stamps its transition before it is persisted, as every other append
-  does.
-- **Clean-release cross-host cluster handoff (2026-12-04 revision).** Across distinct cluster
-  machines, minor NTP drift can leave a remote worker's wall clock slightly behind the
-  coordinator or prior worker's last recorded timestamp. When—and only when—the prior lease
-  was explicitly released (`state.lease_until <= state.last_time`),
-  `EventStore::take_cluster_task_lease` stamps the new host's `LeaseTaken` at `state.last_time`
-  if the host lags by at most the Store-enforced hard ceiling
-  `EventStore::MAX_CLUSTER_CLOCK_SKEW_MS` (30 s). Lag above 30 s is refused fail-closed.
-  Local `take_task_lease`, active-lease takeover fencing (`state.lease_until > state.last_time`),
-  Task collection, expired leases, and finished Tasks keep their strict host-clock rules
-  unchanged. Judging at the later time never extends an active lease: it can only reach expiry
-  sooner.
+  does. A takeover, Task collection and every other writer keep their own clock, and an
+  earlier one is still refused. An expired lease, a finished Task and a recorded clock that has
+  reached the lease's expiry are refused at any host time. Judging at the later time never
+  extends a lease: it can only reach expiry sooner.
 
 ## Consequences
 

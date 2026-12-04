@@ -842,4 +842,56 @@ fn cluster_handoff_lease_tolerates_bounded_clock_skew_and_refuses_excessive_or_a
         f.store.release_task_lease(&f.cas, &handoff).unwrap();
     });
     assert_eq!(f.state().lease_until, 100_000);
+
+    // Finished Tasks retain strict host-clock rules even after a clean lease release: a lagging
+    // cluster host (5s behind) must be refused instead of receiving the monotonic handoff floor.
+    test_clock::with_time(100_000, |_| {
+        let finisher = f
+            .store
+            .take_task_lease(&f.cas, "task-1", "finisher", 6_000)
+            .unwrap();
+        let result = task::TaskResultV1 {
+            task_revision_id: f.revision_id.clone(),
+            execution: task::TaskExecutionV1::Completed,
+            acceptance: task::TaskAcceptanceV1::Inconclusive,
+            domain_conclusion: "finished".into(),
+            outputs: BTreeMap::new(),
+            evidence: BTreeSet::new(),
+            missing_obligations: BTreeSet::from(["checked".into()]),
+        };
+        let result_id = f
+            .cas
+            .put_artifact(
+                task::TASK_RESULT_V1,
+                producer(),
+                vec![f.revision_id.clone()],
+                None,
+                serde_json::to_value(result).unwrap(),
+            )
+            .unwrap()
+            .0;
+        f.store
+            .task_change(
+                &f.cas,
+                &finisher,
+                TaskChangeV1::Finished { result_id },
+                100_000,
+            )
+            .unwrap();
+        f.store.release_task_lease(&f.cas, &finisher).unwrap();
+    });
+    assert!(matches!(f.state().phase, TaskPhaseV1::Finished { .. }));
+    assert_eq!(f.state().lease_until, 100_000);
+    test_clock::with_time(95_000, |_| {
+        let error = f
+            .store
+            .take_cluster_task_lease(&f.cas, "task-1", "worker-after-finish", 6_000)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Task is finished or its policy clock moved backwards"),
+            "{error}"
+        );
+    });
 }
