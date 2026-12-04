@@ -5614,6 +5614,7 @@ fn report_lines(cas: &Cas, result: Option<&TaskResultV1>) -> Result<Vec<String>,
     };
     let receipt: ReportVerificationV1 = artifact(cas, id, REPORT_VERIFICATION_V1)?;
     let document: DocumentV1 = artifact(cas, &receipt.document_id, DOCUMENT_V1)?;
+    document.validate()?;
     let draft = cas
         .get_artifact(&document.draft_id)
         .map_err(|e| e.to_string())?;
@@ -5632,6 +5633,80 @@ fn report_lines(cas: &Cas, result: Option<&TaskResultV1>) -> Result<Vec<String>,
         format!("report verifier: {verifier}"),
         format!("report Snapshot: {}", receipt.source_snapshot_id),
     ])
+}
+
+#[cfg(test)]
+mod report_lines_tests {
+    use super::*;
+    use af_contracts::task::document::{
+        DOCUMENT_DRAFT_V3, DOCUMENT_SCHEMA, DOCUMENT_V1, DocumentFormatV1, DocumentV1,
+    };
+    use af_contracts::task::execution::TaskInvocationV1;
+    use af_contracts::task::pipeline::ReceiptOutcomeV1;
+    use af_contracts::task::report_domain::{REPORT_VERIFICATION_V1, ReportVerificationV1};
+
+    #[test]
+    fn report_inspection_refuses_retired_document_rendering() {
+        let directory = tempfile::tempdir().unwrap();
+        let cas = Cas::open(directory.path().join("cas")).unwrap();
+        let put = |kind: &str, payload| {
+            cas.put_artifact(kind, producer(), Vec::new(), None, payload)
+                .unwrap()
+                .0
+        };
+        let id = cas.put(b"fixture identity").unwrap();
+        let draft_id = put(DOCUMENT_DRAFT_V3, serde_json::json!({"title": "Report"}));
+        let result = |schema: &str| {
+            let document = DocumentV1 {
+                schema: schema.into(),
+                draft_id: draft_id.clone(),
+                sources_id: id.clone(),
+                format: DocumentFormatV1::Markdown,
+                text: "# Report\n".into(),
+            };
+            let receipt = ReportVerificationV1 {
+                invocation: TaskInvocationV1 {
+                    plan_id: id.clone(),
+                    node: "root.nodes.accept".into(),
+                    inputs: Default::default(),
+                },
+                document_id: put(DOCUMENT_V1, serde_json::to_value(document).unwrap()),
+                policy_id: id.clone(),
+                check_receipt_id: id.clone(),
+                evaluation_id: None,
+                source_snapshot_id: id.clone(),
+                outcome: ReceiptOutcomeV1::Failed,
+            };
+            let receipt_id = put(
+                REPORT_VERIFICATION_V1,
+                serde_json::to_value(receipt).unwrap(),
+            );
+            TaskResultV1 {
+                task_revision_id: id.clone(),
+                execution: TaskExecutionV1::Completed,
+                acceptance: TaskAcceptanceV1::Unsatisfied,
+                domain_conclusion: "failed".into(),
+                outputs: BTreeMap::from([(
+                    "verification".into(),
+                    ArtifactInputV1 {
+                        artifact_ids: vec![receipt_id],
+                        artifact_type: REPORT_VERIFICATION_V1.into(),
+                        cardinality: PortCardinality::One,
+                        snapshot_id: Some(id.clone()),
+                    },
+                )]),
+                evidence: Default::default(),
+                missing_obligations: Default::default(),
+            }
+        };
+
+        let current = report_lines(&cas, Some(&result(DOCUMENT_SCHEMA))).unwrap();
+        assert_eq!(current[0], "report: Report");
+        assert_eq!(
+            report_lines(&cas, Some(&result("af.document/2"))).unwrap_err(),
+            "Document needs exact draft/source identities and bounded rendered text"
+        );
+    }
 }
 
 /// The cache condition a warm measure's repetitions actually ran under: `, warm` when every one

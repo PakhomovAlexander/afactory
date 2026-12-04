@@ -871,6 +871,11 @@
    "size": 1005
   },
   {
+   "path": ".config/devrec/.devrec/fragments/docs-ed62c862303db8cf4968ce53d7064169.json",
+   "sha256": "sha256:c289aea8229f83fea70ba185b39b2ff735e2d3c993db9d7d712c1e27583328cc",
+   "size": 431
+  },
+  {
    "path": ".config/devrec/.devrec/fragments/performance-measure-perf_canonical_serialize_small-e0f0410bb586.json",
    "sha256": "sha256:fd4d267232c6abdcfce17922315230b5c5ff938cee4acbc9f945d57f0ac28fcf",
    "size": 501
@@ -7662,8 +7667,8 @@
   },
   {
    "path": "scripts/performance/perflab/af_wire_versions.tsv",
-   "sha256": "sha256:e6fe9c193d7950973d17e747a42224ac42ed42cf803cc1052bc4e312c84a6c90",
-   "size": 1337
+   "sha256": "sha256:6bf88a65473ff7fb88c896bfafe9254dce9ef8bd1024a0490a64a7ffff0c7d9b",
+   "size": 1383
   },
   {
    "path": "scripts/performance/perflab/archive.py",
@@ -8631,7 +8636,7 @@
    "size": 9295
   }
  ],
- "harness_digest": "sha256:0c1bc54499edb5f52ffd00c592ee9199c729c9690ac05adcce59069fc1dc5521",
+ "harness_digest": "sha256:a3458834044f7cd91afb6f81eef08a5cae69ff60bd3ce4e330865b8b96398be3",
  "inner_metric": "pending",
  "inner_metric_reason": "the selected inner metric is recorded in every Measurement but no staged objective selects it until the guard's real kernel integration and tampered-candidate tests are accepted on the sealed source and a reviewed human change installs and selects it",
  "objective_metric": "elapsed_ms",
