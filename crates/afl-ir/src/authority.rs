@@ -5,7 +5,7 @@ use serde_json::{Value as Json, json};
 
 use crate::compiler::{Compiler, Props, duration, only, path_text, required, string};
 use crate::model::{Bound, Scope};
-use crate::{Result, Trust, Type, Value, error};
+use crate::{Result, SourceFix, Trust, Type, Value, error};
 
 /// Principal identities from an authenticated owner directory, keyed by group.
 /// Repeated identities in a group never increase its voting capacity.
@@ -14,6 +14,7 @@ pub type OwnerGroups = BTreeMap<String, BTreeSet<String>>;
 pub(crate) struct Decision {
     authorized: BTreeSet<String>,
     bind: Vec<Json>,
+    bind_span: Option<Span>,
     pub depth: usize,
     exclusion_observations: BTreeSet<String>,
     consumer: Option<Json>,
@@ -107,13 +108,16 @@ impl<'s> Compiler<'s> {
                         "decision requires explicit authorized_choices",
                     );
                     if choices.len() == 1 {
-                        diagnostic.edit = Some((
-                            choice_expr.span.end,
-                            format!(
+                        let end = choice_expr.span.end;
+                        diagnostic.edit = Some(Box::new(SourceFix {
+                            span: Span { start: end, end },
+                            description: "Specify the single offered choice as authorized".into(),
+                            applicability: "maybe_incorrect",
+                            replacement: format!(
                                 ", authorized_choices: {}",
-                                &self.source[choice_expr.span.start..choice_expr.span.end]
+                                &self.source[choice_expr.span.start..end]
                             ),
-                        ));
+                        }));
                     }
                     return Err(diagnostic);
                 }
@@ -210,6 +214,7 @@ impl<'s> Compiler<'s> {
             Decision {
                 authorized,
                 bind: canonical_bind,
+                bind_span: props.get("bind").map(|expr| expr.span),
                 depth: scope.loop_depth,
                 exclusion_observations,
                 consumer: None,
@@ -277,6 +282,57 @@ impl<'s> Compiler<'s> {
             .collect::<Result<Vec<_>>>()?;
         actual.sort_by_cached_key(Json::to_string);
         if decision.bind != actual {
+            // Offer a byte edit only for a single missing reference. Compare the
+            // entire typed binding multiset before proposing to widen the decision.
+            if let Some(bind_span) = decision.bind_span
+                && actual.len() == decision.bind.len() + 1
+                && let Some((index, reference)) =
+                    actual.iter().enumerate().find_map(|(index, item)| {
+                        let reference = item["expression"]["ref"].as_str()?;
+                        actual[..index]
+                            .iter()
+                            .chain(&actual[index + 1..])
+                            .eq(&decision.bind)
+                            .then_some((index, reference))
+                    })
+            {
+                let end = bind_span.end;
+                let before_close = self.source[bind_span.start..end - 1].trim_end();
+                let separator = if decision.bind.is_empty() || before_close.ends_with(',') {
+                    ""
+                } else {
+                    ", "
+                };
+                let operation = op_id.rsplit_once('.').map_or(op_id, |(_, op)| op);
+                let package = op_id.split_once('.').map_or("", |(package, _)| package);
+                let package = package.rsplit('/').next().unwrap_or(package);
+                let alias = package.split('@').next().unwrap_or(package);
+                let display_op = format!("{alias}.{operation}");
+                let mut diagnostic = error(
+                    "E0506",
+                    bind_span,
+                    format!(
+                        "Decision `{path}` omits consumer argument `{reference}` passed to `{display_op}` from `bind`"
+                    ),
+                );
+                // The sorted binding can contain duplicates, so only emit a
+                // machine-applicable edit for a newly bound reference.
+                if reference.starts_with("in.")
+                    && !decision.bind.contains(&actual[index])
+                    && !before_close.contains("//")
+                {
+                    diagnostic.edit = Some(Box::new(SourceFix {
+                        span: Span {
+                            start: end - 1,
+                            end,
+                        },
+                        description: format!("Append `{reference}` to `{path}.bind` list"),
+                        applicability: "machine_applicable",
+                        replacement: format!("{separator}{reference}]"),
+                    }));
+                }
+                return Err(diagnostic);
+            }
             return Err(error(
                 "E0506",
                 span,
@@ -563,6 +619,18 @@ fn verify_quorum(
     for group in requires {
         slots.push(members(group)?);
     }
+    if !distinct_signers(&slots, &reserved) {
+        return Err(error(
+            "E0503",
+            span,
+            "quorum and required groups cannot be satisfied by distinct principals",
+        ));
+    }
+    Ok(())
+}
+
+/// Match one distinct principal per authority slot, excluding already reserved principals.
+pub fn distinct_signers(slots: &[&BTreeSet<String>], reserved: &BTreeSet<String>) -> bool {
     let mut matches = BTreeMap::new();
     for slot in 0..slots.len() {
         // Search for an augmenting path without recursion on caller-provided group sizes.
@@ -587,11 +655,7 @@ fn verify_quorum(
             }
         }
         let Some(mut principal) = solution else {
-            return Err(error(
-                "E0503",
-                span,
-                "quorum and required groups cannot be satisfied by distinct principals",
-            ));
+            return false;
         };
         loop {
             let current = seen[principal];
@@ -603,5 +667,5 @@ fn verify_quorum(
             principal = previous;
         }
     }
-    Ok(())
+    true
 }

@@ -1,6 +1,6 @@
 {
   "schema": "afl/sim-suite@1",
-  "scenario": "quick_pr_check",
+  "scenario": "quick_pr_check.afl",
   "mocks_mode": "strict",
   "policy": {
     "allowed_repos": ["afactory/af"]
@@ -20,15 +20,15 @@
       "inputs": {
         "repo": "afactory/af",
         "pr_number": 1,
-        "head_sha": "0123456789abcdef0123456789abcdef01234567"
+        "head_sha": "sha1:0123456789abcdef0123456789abcdef01234567"
       },
       "mocks": {
         "diff": {
           "title": "Example change",
           "changed_files_summary": "src/main.rs",
-          "diff_ref": "cas://sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "diff_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:42",
           "base_branch": "main",
-          "base_sha": "0123456789abcdef0123456789abcdef01234567",
+          "base_sha": "sha1:0123456789abcdef0123456789abcdef01234567",
           "diff_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
           "contributors": ["principal:contrib@afactory.example"],
           "touches_protected_paths": false

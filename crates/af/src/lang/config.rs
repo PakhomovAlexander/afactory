@@ -94,24 +94,20 @@ struct Extension {
     _target_override: Option<String>,
 }
 
-pub(super) fn policy(path: &Path, source: &afl_ir::package::LoadedSource) -> Result<(), String> {
+pub(super) fn policy(
+    path: &Path,
+    check_integer: impl Fn(&str, i64) -> Result<(), String>,
+) -> Result<(), String> {
     let policy: Policy = read(path)?;
     if policy.schema != "afl/policy@9" {
         return Err("expected policy schema afl/policy@9".into());
     }
-    for (key, value, max) in [
-        ("max_dev_rounds", policy.max_dev_rounds, 3),
-        (
-            "max_research_experiments",
-            policy.max_research_experiments,
-            6,
-        ),
+    for (key, value) in [
+        ("max_dev_rounds", policy.max_dev_rounds),
+        ("max_research_experiments", policy.max_research_experiments),
     ] {
         if let Some(value) = value {
-            if !(1..=max).contains(&value) {
-                return Err(format!("policy.{key} must be in 1..={max}"));
-            }
-            source.check_policy_integer(key, value)?;
+            check_integer(key, value)?;
         }
     }
     Ok(())

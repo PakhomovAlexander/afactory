@@ -6,9 +6,7 @@ use serde_json::{Value as Json, json};
 use crate::authority::{Decision, OwnerGroups};
 use crate::catalog;
 use crate::model::{Bound, Edge, Scope};
-use crate::{
-    Compilation, Ir, Location, Opcode, Result, SourceMap, Trust, Type, Value, digest, error,
-};
+use crate::{Compilation, Ir, Location, Opcode, Result, SourceMap, Trust, Type, Value, error};
 
 pub(crate) type Props<'s> = BTreeMap<&'s str, &'s Expression<'s>>;
 
@@ -310,7 +308,7 @@ impl<'s> Compiler<'s> {
         }
         self.opcodes.push(Opcode {
             path: path.into(),
-            op,
+            op: op.into(),
             operands,
         });
         Ok(())
@@ -518,7 +516,7 @@ impl<'s> Compiler<'s> {
         )?;
         self.check_hooks(name)?;
         let mut ir = Ir {
-            schema: "afl/ir@1",
+            schema: "afl/ir@1".into(),
             afl_version: 1,
             workflow_id: name.into(),
             ir_digest: String::new(),
@@ -526,10 +524,10 @@ impl<'s> Compiler<'s> {
             outputs,
             opcodes: self.opcodes,
             edges: self.edges,
-            opt_mode: "none",
+            opt_mode: "none".into(),
         };
         // Identity mode preserves all operations and their observable order.
-        ir.ir_digest = digest(&serde_json::to_vec(&ir).expect("IR serializes"));
+        ir.ir_digest = ir.compute_digest();
         Ok(Compilation {
             source_map: SourceMap {
                 schema: "afl/sourcemap@1",
