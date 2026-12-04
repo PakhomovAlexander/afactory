@@ -1889,3 +1889,463 @@ fn telemetry_execution_marker_is_identical_at_off_and_content() {
     );
     writer.finish(af_telemetry::record::SealExit::Ok).unwrap();
 }
+
+#[test]
+fn compute_before_blocks_optional_downstream_even_when_gate_is_suppressed() {
+    fn run_case(
+        direct_stage: Option<DirectTaskStage<'_>>,
+    ) -> (
+        af_graph::RunReport,
+        af_store::store::task::execution::TaskExecutionProjection,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let cas = Cas::open(directory.path().join("cas"))
+            .unwrap()
+            .with_provider_catalog(&crate::fixture_provider_catalog());
+        let mut store = EventStore::open(directory.path().join("events.sqlite")).unwrap();
+        let root = std::env::var_os("AF_WORKSPACE_ROOT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .join("fixtures/task-contracts/v1");
+        let base_pipeline: PipelineDefinition =
+            serde_json::from_slice(&std::fs::read(root.join("pipeline-definition.json")).unwrap())
+                .unwrap();
+        let mut task: TaskRevisionV1 =
+            serde_json::from_slice(&std::fs::read(root.join("task-revision.json")).unwrap())
+                .unwrap();
+        let policy = cas
+            .put_json(&json!({"fixture":"suppressed-gate-downstream-policy"}))
+            .unwrap();
+        let source = cas
+            .put_artifact(
+                "af/Requirements@1",
+                producer(),
+                vec![],
+                None,
+                json!({"text":"A checked migration guide"}),
+            )
+            .unwrap()
+            .0;
+        task.inputs.get_mut("requirements").unwrap().artifact_ids = vec![source.clone()];
+        task.provenance.input_artifact_ids = vec![source];
+        task.provenance.adapter_id = policy.clone();
+        task.authority.policy_id = policy.clone();
+        task.authority.allowed_effects.clear();
+        task.acceptance.get_mut("checked").unwrap().verifier_policy = policy.clone();
+        task.limits.deadline_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 60_000;
+        task.limits.max_attempts = 6;
+        task.limits.verification.attempts = 3;
+        task.limits.verification.wall_ms = 15_000;
+        let revision_id = cas
+            .put_artifact(
+                TASK_REVISION_V1,
+                producer(),
+                vec![],
+                None,
+                serde_json::to_value(&task).unwrap(),
+            )
+            .unwrap()
+            .0;
+
+        let req_port = base_pipeline.contract.inputs["requirements"].clone();
+        let mut doc_port = base_pipeline.contract.outputs["document"].clone();
+        doc_port.covers.clear();
+        let mut optional_doc_port = doc_port.clone();
+        optional_doc_port.optional = true;
+
+        let pipeline: PipelineDefinition = serde_json::from_value(json!({
+            "schema": "af.pipeline/6",
+            "name": "builtin/suppressed-gate-pipeline",
+            "version": "1.0.0",
+            "contract": base_pipeline.contract,
+            "accepts": base_pipeline.accepts,
+            "slots": {
+                "prep_slot": {
+                    "worker": "builtin/prep-failer",
+                    "role": "author",
+                    "input_type": "af/Requirements@1",
+                    "output_type": "af/CheckedDocument@1",
+                    "min_attempts": 1,
+                    "max_attempts": 1,
+                    "allow_local_replacement": true,
+                    "independent_from": []
+                },
+                "gate_slot": {
+                    "worker": "builtin/gate-worker",
+                    "role": "author",
+                    "input_type": "af/CheckedDocument@1",
+                    "output_type": "af/CheckedDocument@1",
+                    "min_attempts": 1,
+                    "max_attempts": 1,
+                    "allow_local_replacement": true,
+                    "independent_from": []
+                },
+                "downstream_slot": {
+                    "worker": "builtin/downstream-worker",
+                    "role": "author",
+                    "input_type": "af/Requirements@1",
+                    "output_type": "af/CheckedDocument@1",
+                    "min_attempts": 1,
+                    "max_attempts": 1,
+                    "allow_local_replacement": true,
+                    "independent_from": []
+                }
+            },
+            "nodes": [
+                {
+                    "id": "prep",
+                    "operator": { "op": "worker", "slot": "prep_slot" },
+                    "inputs": { "input": { "kind": "input", "port": "requirements" } }
+                },
+                {
+                    "id": "gate",
+                    "operator": { "op": "worker", "slot": "gate_slot" },
+                    "inputs": { "input": { "kind": "node", "node": "prep", "port": "output" } }
+                },
+                {
+                    "id": "downstream",
+                    "operator": { "op": "worker", "slot": "downstream_slot" },
+                    "inputs": {
+                        "input": { "kind": "input", "port": "requirements" },
+                        "gate_output": { "kind": "node", "node": "gate", "port": "output" }
+                    }
+                }
+            ],
+            "outputs": { "document": { "kind": "node", "node": "downstream", "port": "output" } },
+            "coverage": { "checked": { "kind": "node", "node": "downstream", "port": "output" } },
+            "max_attempts": 3,
+            "max_parallel": 1
+        }))
+        .unwrap();
+
+        let make_worker = |name: &str,
+                           inputs: BTreeMap<String, PipelinePortV1>,
+                           worker_input_type: &str| {
+            TaskWorkerManifest {
+                schema: "af.worker/1".into(),
+                name: name.into(),
+                version: "1.0.0".into(),
+                signature: OperatorSignature {
+                    unbound_allowed: Default::default(),
+                    contract: PipelineContractV1 {
+                        inputs,
+                        outputs: BTreeMap::from([("output".into(), doc_port.clone())]),
+                    },
+                    effects: BTreeSet::new(),
+                    evidence: BTreeMap::from([("output".into(), BTreeSet::from([policy.clone()]))]),
+                    retains: BTreeMap::new(),
+                    roles: BTreeSet::from(["author".into()]),
+                    worker_input_type: Some(worker_input_type.into()),
+                    worker_output_type: Some("af/CheckedDocument@1".into()),
+                    outcome_port: Some("output".into()),
+                    attempt: Some(OperatorAttemptCost {
+                        tokens: 0,
+                        wall_ms: 5_000,
+                    }),
+                },
+                runner: TaskWorkerRunner::Command {
+                    command: serde_json::from_value(json!({
+                        "program": "/usr/bin/python3",
+                        "args": [{"value": "@package/worker.py", "provenance": "literal"}]
+                    }))
+                    .unwrap(),
+                },
+            }
+        };
+
+        let req_item = json!({
+            "type": "array", "minItems": 1, "maxItems": 1,
+            "items": {
+                "type": "object", "additionalProperties": false,
+                "required": ["artifact_id", "artifact_type", "payload"],
+                "properties": {
+                    "artifact_id": { "type": "string" },
+                    "artifact_type": { "const": "af/Requirements@1" },
+                    "payload": {
+                        "type": "object", "additionalProperties": false,
+                        "required": ["text"],
+                        "properties": { "text": { "type": "string" } }
+                    }
+                }
+            }
+        });
+        let doc_item = json!({
+            "type": "array", "minItems": 1, "maxItems": 1,
+            "items": {
+                "type": "object", "additionalProperties": false,
+                "required": ["artifact_id", "artifact_type", "payload"],
+                "properties": {
+                    "artifact_id": { "type": "string" },
+                    "artifact_type": { "const": "af/CheckedDocument@1" },
+                    "payload": {
+                        "type": "object", "additionalProperties": false,
+                        "required": ["outcome", "text"],
+                        "properties": {
+                            "outcome": { "enum": ["passed", "failed", "inconclusive"] },
+                            "text": { "type": "string" }
+                        }
+                    }
+                }
+            }
+        });
+        let output_schema = json!({
+            "type": "object", "additionalProperties": false,
+            "required": ["outcome", "text"],
+            "properties": {
+                "outcome": { "enum": ["passed", "failed", "inconclusive"] },
+                "text": { "type": "string" }
+            }
+        });
+
+        let mut compiler = TaskPlanCompiler::new(
+            crate::fixture_task_engine(&cas, &policy),
+            policy.clone(),
+            BTreeMap::new(),
+            BTreeMap::from([("checked".into(), "document".into())]),
+            IndependencePolicyV1::default(),
+        )
+        .unwrap()
+        .with_provider_catalog(&crate::fixture_provider_catalog());
+
+        let prep_worker = make_worker(
+            "builtin/prep-failer",
+            BTreeMap::from([("input".into(), req_port.clone())]),
+            "af/Requirements@1",
+        );
+        let gate_worker = make_worker(
+            "builtin/gate-worker",
+            BTreeMap::from([("input".into(), doc_port.clone())]),
+            "af/CheckedDocument@1",
+        );
+        let downstream_worker = make_worker(
+            "builtin/downstream-worker",
+            BTreeMap::from([
+                ("input".into(), req_port),
+                ("gate_output".into(), optional_doc_port),
+            ]),
+            "af/Requirements@1",
+        );
+
+        let packages = [
+            (
+                "builtin/suppressed-gate-pipeline",
+                BTreeMap::from([(
+                    "pipeline.toml".into(),
+                    toml::to_string(&pipeline).unwrap().into_bytes(),
+                )]),
+            ),
+            (
+                "builtin/prep-failer",
+                BTreeMap::from([
+                    (
+                        "worker.toml".into(),
+                        toml::to_string(&prep_worker).unwrap().into_bytes(),
+                    ),
+                    (
+                        "input.schema.json".into(),
+                        serde_json::to_vec(&json!({
+                            "type": "object", "additionalProperties": false,
+                            "required": ["input"], "properties": { "input": req_item }
+                        }))
+                        .unwrap(),
+                    ),
+                    (
+                        "outputs/output.schema.json".into(),
+                        serde_json::to_vec(&output_schema).unwrap(),
+                    ),
+                    ("instructions.md".into(), b"Fail prep.".to_vec()),
+                    ("worker.py".into(), b"import sys\nsys.exit(1)\n".to_vec()),
+                ]),
+            ),
+            (
+                "builtin/gate-worker",
+                BTreeMap::from([
+                    (
+                        "worker.toml".into(),
+                        toml::to_string(&gate_worker).unwrap().into_bytes(),
+                    ),
+                    (
+                        "input.schema.json".into(),
+                        serde_json::to_vec(&json!({
+                            "type": "object", "additionalProperties": false,
+                            "required": ["input"], "properties": { "input": doc_item }
+                        }))
+                        .unwrap(),
+                    ),
+                    (
+                        "outputs/output.schema.json".into(),
+                        serde_json::to_vec(&output_schema).unwrap(),
+                    ),
+                    ("instructions.md".into(), b"Gate.".to_vec()),
+                    ("worker.py".into(), SUCCESS.as_bytes().to_vec()),
+                ]),
+            ),
+            (
+                "builtin/downstream-worker",
+                BTreeMap::from([
+                    (
+                        "worker.toml".into(),
+                        toml::to_string(&downstream_worker).unwrap().into_bytes(),
+                    ),
+                    (
+                        "input.schema.json".into(),
+                        serde_json::to_vec(&json!({
+                            "type": "object", "additionalProperties": false,
+                            "required": ["input"],
+                            "properties": { "input": req_item, "gate_output": doc_item }
+                        }))
+                        .unwrap(),
+                    ),
+                    (
+                        "outputs/output.schema.json".into(),
+                        serde_json::to_vec(&output_schema).unwrap(),
+                    ),
+                    ("instructions.md".into(), b"Downstream.".to_vec()),
+                    ("worker.py".into(), SUCCESS.as_bytes().to_vec()),
+                ]),
+            ),
+        ];
+        for (name, files) in packages {
+            let pin = TaskPackagePin {
+                version: "1.0.0".into(),
+                digest: af_pipeline_config::lock::package_digest_from_files(&files),
+                path: "package".into(),
+            };
+            let files = files
+                .into_iter()
+                .map(|(path, bytes)| (format!("package/{path}"), bytes))
+                .collect();
+            compiler.capture_package(&cas, name, &pin, &files).unwrap();
+        }
+        for name in [
+            "builtin/prep-failer",
+            "builtin/gate-worker",
+            "builtin/downstream-worker",
+        ] {
+            compiler
+                .bind_worker(
+                    name,
+                    AdmittedWorkerSettings {
+                        execution: WorkerExecutionV4::Command {},
+                        invocation_policy_id: policy.clone(),
+                    },
+                )
+                .unwrap();
+        }
+
+        let (plan, graph) = compiler
+            .compile(&cas, &revision_id, "builtin/suppressed-gate-pipeline")
+            .unwrap();
+        let plan_id = cas
+            .put_artifact(
+                EXECUTION_PLAN_V6,
+                producer(),
+                vec![revision_id.clone()],
+                None,
+                serde_json::to_value(&plan).unwrap(),
+            )
+            .unwrap()
+            .0;
+        let host = CapturedTaskHost::capture_with_models(
+            &cas,
+            &compiler,
+            &task,
+            &plan,
+            graph.clone(),
+            &EmptyTaskEnvironment,
+            &DocumentDomain,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let authority = CapturedTaskAuthority::new(&compiler, &host, &NoTaskDeveloper);
+        let lease = store
+            .open_task(&cas, &revision_id, "suppressed-gate-writer", 60_000)
+            .unwrap();
+        store
+            .propose_task_plan(&cas, &lease, &plan_id, &authority)
+            .unwrap();
+        store.admit_task_plan(&cas, &lease, &authority).unwrap();
+        let runtime = TaskRuntime::new(&mut store, &cas, lease, &authority, &host).unwrap();
+        let runtime = match direct_stage {
+            Some(stage) => runtime.with_direct_stage(stage),
+            None => runtime,
+        };
+        let report = runtime.execute().unwrap();
+        let execution = runtime.projection().unwrap().execution.unwrap();
+        (report, execution)
+    }
+
+    fn outcome_of<'a>(
+        report: &'a af_graph::RunReport,
+        node: &str,
+    ) -> Option<&'a af_graph::NodeOutcome> {
+        report
+            .outcomes
+            .iter()
+            .find(|(id, _)| id == node)
+            .map(|(_, outcome)| outcome)
+    }
+
+    // Positive control: without `ComputeBefore`, `prep` fails, `gate` is suppressed with no
+    // invocation, and `downstream` (whose `gate_output` input is optional) still runs and finishes.
+    let (control_report, control_exec) = run_case(None);
+    assert!(
+        matches!(
+            outcome_of(&control_report, "root.nodes.gate"),
+            Some(af_graph::NodeOutcome::Suppressed { .. })
+        ),
+        "positive control must suppress gate: {:?}",
+        control_report.outcomes
+    );
+    assert!(
+        !control_exec.invocations.contains_key("root.nodes.gate"),
+        "suppressed gate must record no invocation"
+    );
+    assert!(
+        control_exec
+            .invocations
+            .contains_key("root.nodes.downstream")
+            && control_exec.outputs.contains_key("root.nodes.downstream"),
+        "positive control must prove optional-input downstream is otherwise runnable"
+    );
+    assert_eq!(control_exec.budget.begun_attempts(), 2);
+
+    // Under `ComputeBefore("root.nodes.gate")`, `gate` is still suppressed with no invocation,
+    // and `downstream` is blocked before recording an invocation or starting an Attempt.
+    let (staged_report, staged_exec) =
+        run_case(Some(DirectTaskStage::ComputeBefore("root.nodes.gate")));
+    assert!(
+        matches!(
+            outcome_of(&staged_report, "root.nodes.gate"),
+            Some(af_graph::NodeOutcome::Suppressed { .. })
+        ),
+        "staged run must suppress gate: {:?}",
+        staged_report.outcomes
+    );
+    assert!(!staged_exec.invocations.contains_key("root.nodes.gate"));
+    assert!(
+        !staged_exec
+            .invocations
+            .contains_key("root.nodes.downstream"),
+        "ComputeBefore must block optional downstream before recording any invocation"
+    );
+    assert!(!staged_exec.outputs.contains_key("root.nodes.downstream"));
+    assert!(
+        matches!(
+            outcome_of(&staged_report, "root.nodes.downstream"),
+            Some(af_graph::NodeOutcome::Failed { error, .. })
+                if error == "Gate awaits an independent build worker"
+        ),
+        "unexpected downstream outcome: {:?}",
+        outcome_of(&staged_report, "root.nodes.downstream")
+    );
+    assert_eq!(
+        staged_exec.budget.begun_attempts(),
+        1,
+        "only prep may spend an Attempt; neither gate nor downstream may run"
+    );
+}

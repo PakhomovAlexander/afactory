@@ -1,10 +1,11 @@
 use super::path::{Location, SIDECARS, regular};
-use super::{Error, Result, STORE_ID};
+use super::wal::{self, MAX_DATABASE_BYTES};
+use super::{Error, Result, STORE_ID, Store};
 use nix::sys::stat::{FileStat, fstat};
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, MAIN_DB, OpenFlags, TransactionBehavior};
-use std::fs::{File, OpenOptions, Permissions};
-use std::io::{self, Read, Write as _};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs::File;
+use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -68,46 +69,51 @@ const SCHEMA: &[&str] = &[
     "CREATE UNIQUE INDEX effect_receipt ON decision_uses (authority_id, effect_id)",
 ];
 
-fn connect(path: &Path, access: OpenFlags, option: Option<&str>) -> Result<Connection> {
-    // Linux's Unix VFS expands the kernel's /proc/self/fd link in xFullPathname.
-    // Compare the resolved path with the held directory before asking SQLite to
-    // read pages or open any companion files.
-    let flags = if cfg!(target_os = "linux") {
-        access
-    } else {
-        access | OpenFlags::SQLITE_OPEN_NOFOLLOW
-    };
-    let conn = match option {
-        Some(option) => {
-            use std::fmt::Write as _;
+#[derive(Clone, Copy)]
+enum Access {
+    Live,
+    Checkpointed,
+    RecoveryProbe,
+}
 
-            let mut uri = String::from("file:");
-            for byte in path.as_os_str().as_encoded_bytes() {
-                write!(&mut uri, "%{byte:02x}").expect("writing to String cannot fail");
-            }
-            uri.push('?');
-            uri.push_str(option);
-            Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
-        }
-        None => Connection::open_with_flags(path, flags)?,
+fn connect(path: &Path, access: Access, identity: &FileStat) -> Result<Connection> {
+    use std::fmt::Write as _;
+
+    let mut uri = String::from("file:");
+    for byte in path.as_os_str().as_encoded_bytes() {
+        write!(&mut uri, "%{byte:02x}").expect("writing to String cannot fail");
+    }
+    #[cfg(target_os = "macos")]
+    let device = identity.st_dev as u64;
+    #[cfg(not(target_os = "macos"))]
+    let device = identity.st_dev;
+    write!(
+        &mut uri,
+        "?immutable={}&afl_device={}&afl_inode={}",
+        u8::from(matches!(access, Access::Checkpointed)),
+        device,
+        identity.st_ino
+    )
+    .expect("writing to String cannot fail");
+
+    let flags = match access {
+        Access::Live => OpenFlags::SQLITE_OPEN_READ_WRITE,
+        Access::Checkpointed | Access::RecoveryProbe => OpenFlags::SQLITE_OPEN_READ_ONLY,
+    } | OpenFlags::SQLITE_OPEN_NOFOLLOW
+        | OpenFlags::SQLITE_OPEN_URI;
+    let vfs = match access {
+        Access::RecoveryProbe => "afl-probe",
+        Access::Live | Access::Checkpointed => "afl-anchored",
     };
-    #[cfg(target_os = "linux")]
-    {
-        let parent = path.parent().ok_or(Error::Invalid("Store path"))?;
-        let expected = std::fs::read_link(parent)?
-            .join(path.file_name().ok_or(Error::Invalid("Store filename"))?);
-        let expected_path = expected.as_os_str().as_encoded_bytes();
-        let matching_path = conn.query_row("PRAGMA database_list", [], |row| {
-            Ok(matches!(
-                row.get_ref(2)?,
-                rusqlite::types::ValueRef::Text(path) if path == expected_path
-            ))
-        })?;
-        if !matching_path {
-            return Err(Error::Invalid("changed Store directory"));
+    let conn = Connection::open_with_flags_and_vfs(Path::new(&uri), flags, vfs)?;
+    match access {
+        Access::Live => conn.busy_timeout(BUSY_TIMEOUT)?,
+        Access::Checkpointed | Access::RecoveryProbe => {
+            conn.busy_timeout(Duration::ZERO)?;
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+            conn.pragma_update(None, "temp_store", "MEMORY")?;
         }
     }
-    conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "trusted_schema", false)?;
     Ok(conn)
 }
@@ -116,11 +122,11 @@ fn sync(file: &File) -> io::Result<()> {
     nix::unistd::fsync(file).map_err(io::Error::from)
 }
 
-pub(super) fn create(path: &Path) -> Result<Connection> {
+pub(super) fn create(path: &Path) -> Result<Store> {
     create_admitted(&Location::admit(path)?)
 }
 
-fn create_admitted(location: &Location) -> Result<Connection> {
+fn create_admitted(location: &Location) -> Result<Store> {
     for suffix in std::iter::once("").chain(SIDECARS) {
         if location.stat(suffix)?.is_some() {
             return Err(Error::AlreadyExists);
@@ -134,7 +140,8 @@ fn create_admitted(location: &Location) -> Result<Connection> {
     let staged = tempfile::Builder::new()
         .prefix(".afl-store-")
         .tempfile_in(&directory)?;
-    let mut conn = connect(staged.path(), OpenFlags::SQLITE_OPEN_READ_WRITE, None)?;
+    let identity = fstat(staged.as_file()).map_err(io::Error::from)?;
+    let mut conn = connect(staged.path(), Access::Live, &identity)?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for statement in SCHEMA {
@@ -163,11 +170,11 @@ fn create_admitted(location: &Location) -> Result<Connection> {
     open_admitted(location)
 }
 
-pub(super) fn open(path: &Path) -> Result<Connection> {
+pub(super) fn open(path: &Path) -> Result<Store> {
     open_admitted(&Location::admit(path)?)
 }
 
-fn open_admitted(location: &Location) -> Result<Connection> {
+fn open_admitted(location: &Location) -> Result<Store> {
     let identity = location
         .stat("")?
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
@@ -180,7 +187,7 @@ fn open_admitted(location: &Location) -> Result<Connection> {
     // Sync the parent before any handle can acknowledge a durable operation.
     sync(&location.directory)?;
     check_entries(location, &identity)?;
-    let conn = connect(&path, OpenFlags::SQLITE_OPEN_READ_WRITE, None)?;
+    let conn = connect(&path, Access::Live, &identity)?;
     check_entries(location, &identity)?;
     if conn.is_readonly(MAIN_DB)? {
         return Err(Error::NotPrivate);
@@ -191,7 +198,10 @@ fn open_admitted(location: &Location) -> Result<Connection> {
     }
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "foreign_keys", true)?;
-    Ok(conn)
+    Ok(Store {
+        conn,
+        _directory: location.directory.clone(),
+    })
 }
 
 fn validate_admission(location: &Location, path: &Path, identity: &FileStat) -> Result<()> {
@@ -202,18 +212,12 @@ fn validate_admission(location: &Location, path: &Path, identity: &FileStat) -> 
             .stat("")?
             .ok_or(Error::Invalid("missing Store file"))?;
         let wal = location.stat("-wal")?;
-        if database.st_size < 100 {
+        if !(100..=MAX_DATABASE_BYTES).contains(&database.st_size) {
             return Err(Error::Unrecognized);
         }
 
-        // SQLite owns the main descriptor and defers closing it while the
-        // process has live SQLite locks on the inode. The immutable connection
-        // reads the checkpointed file without attaching to its WAL or SHM.
-        let mut main = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY, Some("immutable=1"))?;
-        let validation = match wal.as_ref() {
-            Some(wal) => validate_with_wal(location, &mut main, wal),
-            None => validate(&mut main, true).map(Some),
-        };
+        let validation = validate_files(location, path, identity, wal.as_ref(), deadline)
+            .map_err(unrecognized_sqlite);
         check_entries(location, identity)?;
         let stable = location
             .stat("")?
@@ -224,8 +228,19 @@ fn validate_admission(location: &Location, path: &Path, identity: &FileStat) -> 
                 (None, None) => true,
                 _ => false,
             };
-        if stable && validation?.is_some() {
-            return Ok(());
+        if stable {
+            match validation {
+                Ok(Some(())) => return Ok(()),
+                Ok(None) => {}
+                Err(Error::Sqlite(ref err))
+                    if matches!(
+                        err.sqlite_error_code(),
+                        Some(
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        )
+                    ) => {}
+                Err(err) => return Err(err),
+            }
         }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
@@ -238,57 +253,40 @@ fn validate_admission(location: &Location, path: &Path, identity: &FileStat) -> 
     }
 }
 
-fn validate_with_wal(
+fn validate_files(
     location: &Location,
-    main: &mut Connection,
-    wal_stat: &FileStat,
+    path: &Path,
+    identity: &FileStat,
+    wal_stat: Option<&FileStat>,
+    deadline: Instant,
 ) -> Result<Option<()>> {
-    // Refuse a foreign main database before copying any of its WAL.
-    validate(main, false)?;
-    let wal = match location.read_wal() {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
-    };
-    let stat = fstat(&wal).map_err(io::Error::from)?;
-    check_private(&stat)?;
-    if !same_contents(wal_stat, &stat) {
-        return Ok(None);
+    // SQLite owns main-file descriptors, since closing one directly
+    // would drop any POSIX locks this process already holds on the inode.
+    let mut main = connect(path, Access::Checkpointed, identity)?;
+    main.progress_handler(1000, Some(move || Instant::now() >= deadline))?;
+    if let Some(wal_stat) = wal_stat.filter(|stat| stat.st_size > 0) {
+        validate_snapshot(&mut main, false)?;
+        let page_size: u32 = main.pragma_query_value(None, "page_size", |row| row.get(0))?;
+        let wal = match location.read_wal() {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let stat = fstat(&wal).map_err(io::Error::from)?;
+        check_private(&stat)?;
+        if !same_contents(wal_stat, &stat) {
+            return Ok(None);
+        }
+        wal::validate(wal, stat.st_size, page_size, deadline)?;
+    } else {
+        return validate_snapshot(&mut main, true).map(Some);
     }
 
-    // SQLite can update the SHM read marks even on a read-only connection.
-    // Give it a disposable copy with its own WAL and index. SQLite locks on
-    // the source are on the database and SHM, not the WAL descriptor.
-    let scratch = tempfile::Builder::new()
-        .prefix("afl-store-probe-")
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir()?;
-    let path = scratch.path().join("store.sqlite");
-    let image = main.serialize(MAIN_DB)?;
-    if image.get(18..20) != Some(&[2, 2]) {
-        return Err(Error::Unrecognized);
-    }
-    let mut copy = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    copy.write_all(&image)?;
-    drop(copy);
-    drop(image);
-    let mut copy_wal = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(scratch.path().join("store.sqlite-wal"))?;
-    let len = u64::try_from(stat.st_size).map_err(io::Error::other)?;
-    if io::copy(&mut wal.take(len), &mut copy_wal)? != len {
-        return Ok(None);
-    }
-    drop(copy_wal);
-    let mut probe = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    probe.pragma_update(None, "trusted_schema", false)?;
-    validate(&mut probe, true).map(Some)
+    // Let SQLite recover the committed snapshot using a private, bounded
+    // WAL index. The VFS opens the source files read-only and never maps SHM.
+    let mut probe = connect(path, Access::RecoveryProbe, identity)?;
+    probe.progress_handler(1000, Some(move || Instant::now() >= deadline))?;
+    validate_snapshot(&mut probe, true).map(Some)
 }
 
 fn same_contents(before: &FileStat, after: &FileStat) -> bool {
@@ -301,17 +299,17 @@ fn same_contents(before: &FileStat, after: &FileStat) -> bool {
         && before.st_ctime_nsec == after.st_ctime_nsec
 }
 
-fn validate(probe: &mut Connection, integrity_check: bool) -> Result<()> {
-    match validate_snapshot(probe, integrity_check) {
-        Err(Error::Sqlite(err))
+fn unrecognized_sqlite(error: Error) -> Error {
+    match error {
+        Error::Sqlite(ref err)
             if matches!(
                 err.sqlite_error_code(),
                 Some(rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt)
             ) =>
         {
-            Err(Error::Unrecognized)
+            Error::Unrecognized
         }
-        result => result,
+        error => error,
     }
 }
 
@@ -322,25 +320,32 @@ fn validate_snapshot(probe: &mut Connection, integrity_check: bool) -> Result<()
     if app_id != APPLICATION_ID || version != VERSION {
         return Err(Error::Unrecognized);
     }
-    let mut stmt = tx.prepare("SELECT sql FROM main.sqlite_schema WHERE rootpage > 0")?;
-    let definitions = stmt
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(stmt);
     let objects: i64 = tx.query_row("SELECT count(*) FROM main.sqlite_schema", [], |r| r.get(0))?;
-    if objects != SCHEMA.len() as i64
-        || definitions.len() != SCHEMA.len()
-        || SCHEMA
-            .iter()
-            .any(|sql| !definitions.iter().any(|actual| sql == actual))
-    {
+    if objects != SCHEMA.len() as i64 {
         return Err(Error::Unrecognized);
     }
-    let format: String = tx.query_row("SELECT format FROM store_identity", [], |row| row.get(0))?;
-    if format != STORE_ID {
+    let mut stmt =
+        tx.prepare("SELECT 1 FROM main.sqlite_schema WHERE rootpage > 0 AND sql = ?1")?;
+    for sql in SCHEMA {
+        if !stmt.exists([sql])? {
+            return Err(Error::Unrecognized);
+        }
+    }
+    drop(stmt);
+    let identity: bool = tx.query_row(
+        "SELECT count(*) = 1 AND min(format) = ?1 FROM store_identity",
+        [STORE_ID],
+        |row| row.get(0),
+    )?;
+    if !identity {
         return Err(Error::Unrecognized);
     }
     if integrity_check {
+        let pages: i64 = tx.pragma_query_value(None, "page_count", |row| row.get(0))?;
+        let page_size: i64 = tx.pragma_query_value(None, "page_size", |row| row.get(0))?;
+        if pages <= 0 || page_size <= 0 || pages.saturating_mul(page_size) > MAX_DATABASE_BYTES {
+            return Err(Error::Unrecognized);
+        }
         let integrity: String = tx.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
         if integrity != "ok" || tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(Error::Unrecognized);
@@ -383,6 +388,46 @@ fn check_private(stat: &FileStat) -> Result<()> {
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlite_refuses_a_main_file_with_a_different_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("store.sqlite");
+        drop(create(&path).unwrap());
+        let location = Location::admit(&path).unwrap();
+        let identity = location.stat("").unwrap().unwrap();
+
+        let replacement = temp.path().join("replacement.sqlite");
+        drop(create(&replacement).unwrap());
+        std::fs::rename(replacement, &path).unwrap();
+        let anchored = location.anchored_directory().unwrap().join(location.name());
+        assert!(matches!(
+            connect(&anchored, Access::Live, &identity),
+            Err(Error::Sqlite(_)),
+        ));
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn sqlite_refuses_an_admitted_inode_reached_through_a_replacement_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("store.sqlite");
+        drop(create(&path).unwrap());
+        let location = Location::admit(&path).unwrap();
+        let identity = location.stat("").unwrap().unwrap();
+
+        let moved = temp.path().join("moved.sqlite");
+        std::fs::rename(&path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        let anchored = location.anchored_directory().unwrap().join(location.name());
+        for access in [Access::Live, Access::Checkpointed, Access::RecoveryProbe] {
+            assert!(matches!(
+                connect(&anchored, access, &identity),
+                Err(Error::Sqlite(_)),
+            ));
+        }
+        assert_eq!(std::fs::read_link(path).unwrap(), moved);
+    }
 
     #[test]
     fn admission_survives_parent_rename_before_staging_and_opening() {

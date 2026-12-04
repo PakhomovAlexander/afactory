@@ -76,6 +76,7 @@ impl WorkerModelAdapter for KimiWorker {
         cancellation: Option<&AtomicBool>,
         environment: &[(String, String)],
     ) -> Result<ModelWorkerReturn, Unstarted> {
+        let deadline = std::time::Instant::now().checked_add(timeout);
         if access != WorkerAccess::ReadOnly {
             return Err(refuse(
                 "Kimi prompt mode has no admitted source-writing or shell confinement".into(),
@@ -96,16 +97,34 @@ impl WorkerModelAdapter for KimiWorker {
                 .map_err(|error| refuse(format!("Cannot stage Kimi profile: {error}")))?,
         );
         let prepared = profile::prepare_prompt(&profile, Some(&self.model)).map_err(refuse)?;
-        self.run_prompt(cas, &input, timeout, cancellation, &profile, prepared)
+        let Some(deadline) = deadline.filter(|d| {
+            d.checked_duration_since(std::time::Instant::now())
+                .is_some_and(|r| !r.is_zero())
+        }) else {
+            return Ok(ModelWorkerReturn::failed(RunnerError::TimedOut {
+                after_ms: timeout.as_millis().try_into().unwrap_or(u64::MAX),
+            }));
+        };
+        self.run_prompt(
+            cas,
+            &input,
+            timeout,
+            deadline,
+            cancellation,
+            &profile,
+            prepared,
+        )
     }
 }
 
 impl KimiWorker {
+    #[allow(clippy::too_many_arguments)]
     fn run_prompt(
         &self,
         cas: &Cas,
         input: &str,
         timeout: Duration,
+        deadline: std::time::Instant,
         cancellation: Option<&AtomicBool>,
         profile: &Arc<Profile>,
         prepared: profile::PreparedPrompt,
@@ -122,6 +141,7 @@ impl KimiWorker {
             .ok_or_else(|| refuse("Kimi staging HOME is not UTF-8".into()))?;
         let bound_profile = Arc::clone(profile);
         let runner = ModelRunner::new(&workdir, timeout)
+            .with_deadline(deadline)
             .with_spawn_check(move || bound_profile.verify_source())
             .isolating_ticket_auth()
             .killing_process_group_on_exit()
@@ -326,6 +346,7 @@ echo touched > "$HOME/.kimi-code/oauth/selected.json"
                 &cas,
                 "hello",
                 Duration::from_secs(10),
+                std::time::Instant::now() + Duration::from_secs(10),
                 None,
                 &profile,
                 prepared,

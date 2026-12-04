@@ -321,7 +321,7 @@ fn refuse_billing<T>(outputs: &mut Result<T, String>, refusal: &str) {
 /// malformed reply or a Provider failure, whatever words the Worker's failure carries.
 pub(crate) fn attempt_wall_reached(attempt: &PreparedTaskAttempt, error: &str) -> bool {
     let now = af_store::store::task::now().unwrap_or(0);
-    af_runner::model::names_timed_out(error) || now >= attempt.reservation().deadline_unix_ms
+    af_runner::model::names_timed_out(error) || now >= attempt.host_deadline_unix_ms()
 }
 
 fn artifact_map(values: &BTreeMap<String, ArtifactInputV1>) -> ArtifactMap {
@@ -1734,6 +1734,33 @@ impl TaskRuntime<'_, '_> {
     }
 }
 
+/// True when `candidate` is strictly downstream of `gate` in `graph` (reachable forward from
+/// `gate` through node inputs or conditions). Refused throughout `ComputeBefore(gate)` even if
+/// `gate` is suppressed or fails before recording an invocation.
+fn is_downstream_of_gate(graph: &CompiledTask, gate: &str, candidate: &str) -> bool {
+    if candidate == gate {
+        return false;
+    }
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![gate];
+    while let Some(current) = stack.pop() {
+        for (id, node) in &graph.nodes {
+            let depends = node.inputs.values().any(|address| address.node == current)
+                || node
+                    .conditions
+                    .iter()
+                    .any(|cond| cond.source.node == current);
+            if depends && visited.insert(id.as_str()) {
+                if id == candidate {
+                    return true;
+                }
+                stack.push(id.as_str());
+            }
+        }
+    }
+    false
+}
+
 impl Dispatch for TaskRuntime<'_, '_> {
     fn coordinates_owned_children(&self, node: &Node) -> bool {
         self.graph.owned_children.contains_key(&node.id)
@@ -1814,6 +1841,15 @@ impl Dispatch for TaskRuntime<'_, '_> {
             && matches!(self.direct_stage, Some(DirectTaskStage::GateOnly(gate)) if gate != node.id)
         {
             return Err("Node is outside the assigned Gate".into());
+        }
+        if !replayed
+            && matches!(
+                self.direct_stage,
+                Some(DirectTaskStage::ComputeBefore(gate))
+                    if is_downstream_of_gate(&self.graph, gate, &node.id)
+            )
+        {
+            return Err("Gate awaits an independent build worker".into());
         }
         let existing = state
             .as_ref()
@@ -1977,5 +2013,214 @@ impl TaskRuntime<'_, '_> {
         }
         .map(|_| ())
         .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod direct_stage_tests {
+    use super::*;
+    use af_contracts::task::pipeline::{
+        PipelineContractV1, PipelinePortV1, PortAffinityV1, ReceiptOutcomeV1, TaskOperatorV1,
+    };
+    use af_graph::task::{Address, CompiledCondition, CompiledNode, CompiledOperator};
+
+    fn empty_node(
+        operator: CompiledOperator,
+        inputs: &[(&str, &str)],
+        conditions: &[&str],
+    ) -> CompiledNode {
+        CompiledNode {
+            operator,
+            contract: PipelineContractV1 {
+                inputs: BTreeMap::new(),
+                outputs: BTreeMap::from([(
+                    "out".into(),
+                    PipelinePortV1 {
+                        artifact_type: "af/Test@1".into(),
+                        cardinality: af_contracts::PortCardinality::One,
+                        optional: false,
+                        affinity: PortAffinityV1::Unbound {},
+                        root_default: None,
+                        brief: None,
+                        covers: BTreeSet::new(),
+                    },
+                )]),
+            },
+            inputs: inputs
+                .iter()
+                .map(|(port, node)| {
+                    (
+                        (*port).into(),
+                        Address {
+                            node: (*node).into(),
+                            port: "out".into(),
+                        },
+                    )
+                })
+                .collect(),
+            conditions: conditions
+                .iter()
+                .map(|node| CompiledCondition {
+                    source: Address {
+                        node: (*node).into(),
+                        port: "out".into(),
+                    },
+                    outcome: ReceiptOutcomeV1::Passed,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn compute_before_identifies_all_downstream_nodes_including_optional_and_conditional() {
+        let primitive = |operator| CompiledOperator::Primitive {
+            operator,
+            signature: "operator/test".into(),
+        };
+        let nodes = BTreeMap::from([
+            (
+                "root.inputs".into(),
+                empty_node(CompiledOperator::RootInputs, &[], &[]),
+            ),
+            (
+                "root.providers.admit0".into(),
+                empty_node(
+                    CompiledOperator::ProviderAdmission {
+                        bindings: BTreeSet::from(["implementer".into()]),
+                    },
+                    &[],
+                    &[],
+                ),
+            ),
+            (
+                "root.providers.admit1".into(),
+                empty_node(
+                    CompiledOperator::ProviderAdmission {
+                        bindings: BTreeSet::from(["evaluator".into()]),
+                    },
+                    &[],
+                    &[],
+                ),
+            ),
+            (
+                "root.nodes.implement".into(),
+                empty_node(
+                    primitive(TaskOperatorV1::Worker {
+                        slot: "implementer".into(),
+                    }),
+                    &[("source", "root.inputs")],
+                    &["root.providers.admit0"],
+                ),
+            ),
+            (
+                "root.nodes.seal".into(),
+                empty_node(
+                    primitive(TaskOperatorV1::Seal {}),
+                    &[("candidate", "root.nodes.implement")],
+                    &[],
+                ),
+            ),
+            (
+                "root.nodes.review.nodes.bind".into(),
+                empty_node(
+                    primitive(TaskOperatorV1::ReviewBind {}),
+                    &[("source", "root.nodes.seal")],
+                    &[],
+                ),
+            ),
+            (
+                "root.nodes.review.nodes.checks".into(),
+                empty_node(
+                    primitive(TaskOperatorV1::Check {
+                        checks: BTreeSet::from(["check".into()]),
+                        remote_checks: BTreeSet::new(),
+                    }),
+                    &[("source", "root.nodes.seal")],
+                    &[],
+                ),
+            ),
+            (
+                "root.nodes.review.nodes.bugs".into(),
+                empty_node(
+                    primitive(TaskOperatorV1::Verify {
+                        slot: "bugs".into(),
+                    }),
+                    &[("subject", "root.nodes.review.nodes.bind")],
+                    &["root.nodes.review.nodes.checks"],
+                ),
+            ),
+            (
+                "root.nodes.review.nodes.reduce".into(),
+                empty_node(
+                    primitive(TaskOperatorV1::ReviewReduce {}),
+                    &[
+                        ("subject", "root.nodes.review.nodes.bind"),
+                        ("checks", "root.nodes.review.nodes.checks"),
+                        ("bugs", "root.nodes.review.nodes.bugs"),
+                    ],
+                    &[],
+                ),
+            ),
+            (
+                "root.nodes.accept".into(),
+                empty_node(
+                    primitive(TaskOperatorV1::ReviewAccept {}),
+                    &[("review", "root.nodes.review.nodes.reduce")],
+                    &[],
+                ),
+            ),
+            (
+                "root.nodes.evaluate_goal".into(),
+                empty_node(
+                    primitive(TaskOperatorV1::Verify {
+                        slot: "evaluator".into(),
+                    }),
+                    &[("source", "root.nodes.accept")],
+                    &["root.providers.admit1"],
+                ),
+            ),
+        ]);
+        let graph = CompiledTask {
+            schema: af_graph::task::COMPILED_TASK_SCHEMA_V7.into(),
+            nodes,
+            order: vec![],
+            inputs: BTreeMap::new(),
+            outputs: BTreeMap::new(),
+            coverage: BTreeMap::new(),
+            calls: BTreeMap::new(),
+            slots: BTreeMap::new(),
+            replaced_workers: BTreeMap::new(),
+            max_parallel: 2,
+            allowances: BTreeMap::new(),
+            owned_children: BTreeMap::new(),
+            experimental_slots: BTreeMap::new(),
+            token_scopes: BTreeMap::new(),
+        };
+        let gate = "root.nodes.review.nodes.checks";
+        for pre_or_gate in [
+            "root.inputs",
+            "root.providers.admit0",
+            "root.providers.admit1",
+            "root.nodes.implement",
+            "root.nodes.seal",
+            "root.nodes.review.nodes.bind",
+            gate,
+        ] {
+            assert!(
+                !is_downstream_of_gate(&graph, gate, pre_or_gate),
+                "{pre_or_gate} must not be blocked as downstream of {gate}"
+            );
+        }
+        for downstream in [
+            "root.nodes.review.nodes.bugs",
+            "root.nodes.review.nodes.reduce",
+            "root.nodes.accept",
+            "root.nodes.evaluate_goal",
+        ] {
+            assert!(
+                is_downstream_of_gate(&graph, gate, downstream),
+                "{downstream} must be blocked as downstream of {gate} even if {gate} is suppressed"
+            );
+        }
     }
 }

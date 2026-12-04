@@ -975,16 +975,18 @@ impl<'a> CapturedTaskHost<'a> {
                         .into(),
                 ));
             }
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|e| e.to_string())?
-                .as_millis() as u64;
-            let remaining = attempt
-                .reservation()
-                .deadline_unix_ms
-                .checked_sub(now)
-                .filter(|ms| *ms > 0)
-                .ok_or("Worker deadline expired before process start")?;
+            let remaining_ms = || -> Result<u64, String> {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|e| e.to_string())?
+                    .as_millis() as u64;
+                attempt
+                    .host_deadline_unix_ms()
+                    .checked_sub(now)
+                    .filter(|ms| *ms > 0)
+                    .ok_or_else(|| "Worker deadline expired before process start".into())
+            };
+            let _ = remaining_ms()?;
             let (result, sandbox) = if let (Some(development), WorkerTransport::Command(command)) =
                 (&worker.development, &worker.transport)
             {
@@ -1009,7 +1011,7 @@ impl<'a> CapturedTaskHost<'a> {
                     &worker.contract,
                     sandbox,
                     worker.signature.effects.contains("write-source"),
-                    attempt.reservation().deadline_unix_ms,
+                    attempt.host_deadline_unix_ms(),
                     cancellation,
                 )?
             } else {
@@ -1041,10 +1043,14 @@ impl<'a> CapturedTaskHost<'a> {
                                     .into();
                             }
                         }
+                        let runtime_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+                        // Recompute after staging package files so setup time cannot push
+                        // process execution past `attempt.host_deadline_unix_ms()`.
+                        let remaining = remaining_ms()?;
                         af_runner::task::invoke_command(
                             cas,
                             sandbox.root(),
-                            tempfile::tempdir().map_err(|e| e.to_string())?.path(),
+                            runtime_dir.path(),
                             &command,
                             &worker.contract,
                             attempt.context_id(),
@@ -1067,6 +1073,20 @@ impl<'a> CapturedTaskHost<'a> {
                         } else {
                             vec![]
                         };
+                        let activity = self.activity.as_ref().and_then(|(root, task_id)| {
+                            // Other native runners explicitly remain unavailable; no sidecar
+                            // is created for an adapter without a metadata projection.
+                            (adapter.provider_kind() == "codex")
+                                .then(|| {
+                                    af_store::activity::Binding::new(root, task_id, attempt.id())
+                                        .ok()
+                                        .and_then(af_runner::activity::Sink::create)
+                                })
+                                .flatten()
+                        });
+                        // Recompute after staging model environment and activity sink so setup
+                        // cannot push invocation past `attempt.host_deadline_unix_ms()`.
+                        let remaining = remaining_ms()?;
                         af_runner::task::invoke_model_with_activity(
                             cas,
                             sandbox.root(),
@@ -1080,21 +1100,7 @@ impl<'a> CapturedTaskHost<'a> {
                             attempt.reservation().tokens,
                             &environment,
                             policy,
-                            self.activity.as_ref().and_then(|(root, task_id)| {
-                                // Other native runners explicitly remain unavailable; no sidecar
-                                // is created for an adapter without a metadata projection.
-                                (adapter.provider_kind() == "codex")
-                                    .then(|| {
-                                        af_store::activity::Binding::new(
-                                            root,
-                                            task_id,
-                                            attempt.id(),
-                                        )
-                                        .ok()
-                                        .and_then(af_runner::activity::Sink::create)
-                                    })
-                                    .flatten()
-                            }),
+                            activity,
                         )
                     }
                 };

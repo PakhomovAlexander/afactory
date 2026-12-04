@@ -84,6 +84,26 @@ pub(super) fn take_lease_checked(
     .ok_or_else(|| "Task lease was not acquired".into())
 }
 
+pub(super) fn take_cluster_lease_checked(
+    cas: &Cas,
+    store: &mut EventStore,
+    id: &str,
+    writer: &str,
+    check: impl Fn(&EventStore, &TaskProjection) -> Result<(), String>,
+) -> Result<TaskLease, String> {
+    take_lease_checked_inner(
+        cas,
+        store,
+        id,
+        writer,
+        |_| false,
+        check,
+        |error| error.to_string(),
+        true,
+    )?
+    .ok_or_else(|| "Task lease was not acquired".into())
+}
+
 /// Acknowledge exact durable work even while another writer holds the lease. Otherwise,
 /// wait for the lease to become free and check whether acquiring it is still authorized.
 pub(super) fn take_lease_checked_with<E: From<String> + From<&'static str>>(
@@ -94,6 +114,29 @@ pub(super) fn take_lease_checked_with<E: From<String> + From<&'static str>>(
     already_done: impl Fn(&TaskProjection) -> bool,
     check: impl Fn(&EventStore, &TaskProjection) -> Result<(), E>,
     store_error: impl Fn(af_store::StoreError) -> E,
+) -> Result<Option<TaskLease>, E> {
+    take_lease_checked_inner(
+        cas,
+        store,
+        id,
+        writer,
+        already_done,
+        check,
+        store_error,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn take_lease_checked_inner<E: From<String> + From<&'static str>>(
+    cas: &Cas,
+    store: &mut EventStore,
+    id: &str,
+    writer: &str,
+    already_done: impl Fn(&TaskProjection) -> bool,
+    check: impl Fn(&EventStore, &TaskProjection) -> Result<(), E>,
+    store_error: impl Fn(af_store::StoreError) -> E,
+    cluster_handoff: bool,
 ) -> Result<Option<TaskLease>, E> {
     let lease_ms = lease_ms();
     let mut seen: Option<(String, u64, u64)> = None;
@@ -108,10 +151,12 @@ pub(super) fn take_lease_checked_with<E: From<String> + From<&'static str>>(
         }
         if !state.lease_held_at(now) {
             check(store, &state)?;
-            return store
-                .take_task_lease(cas, id, writer, lease_ms)
-                .map(Some)
-                .map_err(&store_error);
+            let acquired = if cluster_handoff {
+                store.take_cluster_task_lease(cas, id, writer, lease_ms)
+            } else {
+                store.take_task_lease(cas, id, writer, lease_ms)
+            };
+            return acquired.map(Some).map_err(&store_error);
         }
         let (holder, epoch) = (state.lease_writer(), state.lease_epoch());
         let until = state.lease_until_unix_ms();

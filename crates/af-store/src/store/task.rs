@@ -2141,9 +2141,37 @@ impl EventStore {
         owned_prefix: Option<(u64, Option<(String, u64)>)>,
         state: Option<TaskProjection>,
     ) -> Result<RunEvent, StoreError> {
-        self.append_task_transition_once(cas, task_id, transition, owned_prefix, state, true)
+        self.append_task_transition_from_state_with_deadline(
+            cas,
+            task_id,
+            transition,
+            owned_prefix,
+            state,
+            None,
+        )
     }
 
+    fn append_task_transition_from_state_with_deadline(
+        &mut self,
+        cas: &Cas,
+        task_id: &str,
+        transition: TaskTransitionV1,
+        owned_prefix: Option<(u64, Option<(String, u64)>)>,
+        state: Option<TaskProjection>,
+        valid_until_bound: Option<u64>,
+    ) -> Result<RunEvent, StoreError> {
+        self.append_task_transition_once(
+            cas,
+            task_id,
+            transition,
+            owned_prefix,
+            state,
+            true,
+            valid_until_bound,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn append_task_transition_once(
         &mut self,
         cas: &Cas,
@@ -2152,6 +2180,7 @@ impl EventStore {
         owned_prefix: Option<(u64, Option<(String, u64)>)>,
         state: Option<TaskProjection>,
         retry_renewal: bool,
+        valid_until_bound: Option<u64>,
     ) -> Result<RunEvent, StoreError> {
         // Retain only the identity/prefix needed to prove a renewal-only race. Domain
         // callbacks are never repeated and owned cross-log transactions keep their fence.
@@ -2203,6 +2232,10 @@ impl EventStore {
             })
         } else {
             None
+        };
+        let valid_until = match (valid_until, valid_until_bound) {
+            (Some(existing), Some(bound)) => Some(existing.min(bound)),
+            (existing, bound) => existing.or(bound),
         };
         let refs = references(cas, &transition.change, state.as_ref())?;
         let run_id = task_run_id(task_id)?;
@@ -2302,6 +2335,7 @@ impl EventStore {
                     prefix,
                     Some(fresh),
                     false,
+                    valid_until_bound,
                 );
             }
         }
@@ -2488,12 +2522,43 @@ impl EventStore {
             .ok_or_else(|| conflict("Task Provider event appended no event"))
     }
 
+    /// Hard upper bound on wall-clock lag tolerated when a remote cluster host takes a cleanly
+    /// released Task lease across machines (ADR-0128 2026-12-04 revision). Enforced unconditionally
+    /// inside `af-store` so no caller can widen the bound.
+    pub const MAX_CLUSTER_CLOCK_SKEW_MS: u64 = 30_000;
+
     pub fn take_task_lease(
         &mut self,
         cas: &Cas,
         task_id: &str,
         writer: &str,
         lease_ms: u64,
+    ) -> Result<TaskLease, StoreError> {
+        self.take_task_lease_at(cas, task_id, writer, lease_ms, false)
+    }
+
+    /// Acquire a Task lease across hosts for an unfinished Task after the previous writer cleanly
+    /// released its lease. When the remote worker's wall clock lags the journal's last recorded
+    /// timestamp by at most [`Self::MAX_CLUSTER_CLOCK_SKEW_MS`] (30 s), the takeover is stamped at
+    /// `state.last_time` to preserve monotonic policy time without weakening active-lease takeover
+    /// fencing or finished-Task strict host-clock rules.
+    pub fn take_cluster_task_lease(
+        &mut self,
+        cas: &Cas,
+        task_id: &str,
+        writer: &str,
+        lease_ms: u64,
+    ) -> Result<TaskLease, StoreError> {
+        self.take_task_lease_at(cas, task_id, writer, lease_ms, true)
+    }
+
+    fn take_task_lease_at(
+        &mut self,
+        cas: &Cas,
+        task_id: &str,
+        writer: &str,
+        lease_ms: u64,
+        allow_clean_release_skew: bool,
     ) -> Result<TaskLease, StoreError> {
         let state = self
             .task_projection(cas, task_id)?
@@ -2502,7 +2567,24 @@ impl EventStore {
             .epoch
             .checked_add(1)
             .ok_or_else(|| conflict("Task epoch overflow"))?;
-        let time = now()?;
+        let local_now = now()?;
+        let time = if allow_clean_release_skew
+            && !matches!(state.phase, TaskPhaseV1::Finished { .. })
+            && local_now < state.last_time
+            && state.lease_until <= state.last_time
+        {
+            let limit = Self::MAX_CLUSTER_CLOCK_SKEW_MS;
+            let skew = state.last_time - local_now;
+            if skew > limit {
+                return Err(conflict(format!(
+                    "Cluster host clock lags the Task journal by {skew} ms (limit {limit} ms); \
+                     synchronize host clocks"
+                )));
+            }
+            state.last_time
+        } else {
+            local_now
+        };
         self.append_task_transition(
             cas,
             task_id,
@@ -2530,14 +2612,25 @@ impl EventStore {
         lease: &TaskLease,
         lease_ms: u64,
     ) -> Result<RunEvent, StoreError> {
-        let time = now()?;
+        let state = self
+            .task_projection(cas, &lease.task_id)?
+            .ok_or_else(|| conflict("Unknown Task"))?;
+        let local_now = now()?;
+        let time = state.lease_time(&lease.writer, lease.epoch, local_now);
+        let mut lease_until_unix_ms = time
+            .checked_add(lease_ms)
+            .ok_or_else(|| conflict("Task lease overflow"))?;
+        if local_now < state.last_time && lease_until_unix_ms <= state.lease_until {
+            lease_until_unix_ms = state
+                .lease_until
+                .checked_add(1)
+                .ok_or_else(|| conflict("Task lease overflow"))?;
+        }
         self.task_change(
             cas,
             lease,
             TaskChangeV1::LeaseRenewed {
-                lease_until_unix_ms: time
-                    .checked_add(lease_ms)
-                    .ok_or_else(|| conflict("Task lease overflow"))?,
+                lease_until_unix_ms,
             },
             time,
         )

@@ -2040,7 +2040,11 @@ fn start_captured(
             None
         }
         (Some(selection), None) => {
-            if profile != TaskKindProfile::Implementation || !options.plan_only {
+            let direct_implementation = matches!(
+                profile,
+                TaskKindProfile::Implementation | TaskKindProfile::ReviewedImplementation
+            );
+            if !direct_implementation || !options.plan_only {
                 return Err(
                     "Direct cluster placement requires an implementation Task preview".into(),
                 );

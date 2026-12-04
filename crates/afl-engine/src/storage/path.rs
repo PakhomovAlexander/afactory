@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub(super) const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 const DIRECTORY: OFlag = OFlag::O_RDONLY
@@ -14,7 +15,7 @@ const DIRECTORY: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_CLOEXEC);
 
 pub(super) struct Location {
-    pub(super) directory: File,
+    pub(super) directory: Arc<File>,
     name: OsString,
 }
 
@@ -53,9 +54,15 @@ impl Location {
             directory = openat(&directory, component.as_os_str(), DIRECTORY, Mode::empty())
                 .map_err(io::Error::from)?;
         }
-        check_directory(&fstat(&directory).map_err(io::Error::from)?, true)?;
+        let stat = fstat(&directory).map_err(io::Error::from)?;
+        check_directory(&stat, true)?;
+        let directory = File::from(directory);
+        #[cfg(target_os = "linux")]
+        let directory = share_directory(directory, &stat);
+        #[cfg(not(target_os = "linux"))]
+        let directory = Arc::new(directory);
         Ok(Self {
-            directory: File::from(directory),
+            directory,
             name: name.into(),
         })
     }
@@ -63,7 +70,7 @@ impl Location {
     pub(super) fn stat(&self, suffix: &str) -> Result<Option<FileStat>> {
         let name = self.entry_name(suffix);
         match fstatat(
-            &self.directory,
+            self.directory.as_ref(),
             name.as_os_str(),
             AtFlags::AT_SYMLINK_NOFOLLOW,
         ) {
@@ -76,9 +83,14 @@ impl Location {
     pub(super) fn read_wal(&self) -> io::Result<File> {
         let name = self.entry_name("-wal");
         let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-        openat(&self.directory, name.as_os_str(), flags, Mode::empty())
-            .map(File::from)
-            .map_err(io::Error::from)
+        openat(
+            self.directory.as_ref(),
+            name.as_os_str(),
+            flags,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(io::Error::from)
     }
 
     fn entry_name(&self, suffix: &str) -> OsString {
@@ -95,7 +107,7 @@ impl Location {
     pub(super) fn anchored_directory(&self) -> Result<PathBuf> {
         use std::os::unix::fs::MetadataExt;
 
-        let stat = fstat(&self.directory).map_err(io::Error::from)?;
+        let stat = fstat(self.directory.as_ref()).map_err(io::Error::from)?;
         let path = PathBuf::from(format!("/.vol/{}/{}", stat.st_dev, stat.st_ino));
         let metadata = std::fs::symlink_metadata(&path)?;
         if !metadata.is_dir()
@@ -123,6 +135,30 @@ impl Location {
             "directory-relative Store access on this platform",
         ))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn share_directory(directory: File, stat: &FileStat) -> Arc<File> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock, Weak};
+
+    type DirectoryKey = (nix::libc::dev_t, nix::libc::ino_t);
+    static DIRECTORIES: OnceLock<Mutex<HashMap<DirectoryKey, Weak<File>>>> = OnceLock::new();
+    let mut directories = DIRECTORIES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SQLite shares a WAL index by inode and can keep the first handle's
+    // SHM pathname until the last handle closes. All handles in this
+    // directory must use the same descriptor number for that lifetime.
+    directories.retain(|_, file| file.strong_count() != 0);
+    let key = (stat.st_dev, stat.st_ino);
+    if let Some(existing) = directories.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let directory = Arc::new(directory);
+    directories.insert(key, Arc::downgrade(&directory));
+    directory
 }
 
 fn check_length(path: &Path) -> Result<()> {

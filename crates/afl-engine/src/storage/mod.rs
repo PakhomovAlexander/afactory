@@ -6,9 +6,10 @@
 
 mod path;
 mod schema;
+mod wal;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::{io, path::Path};
+use std::{fs::File, io, path::Path, sync::Arc};
 
 /// On-disk format identity.
 pub const STORE_ID: &str = "afl/store@20";
@@ -155,7 +156,9 @@ struct StoredEffect {
 }
 
 pub struct Store {
+    // SQLite must close before its directory descriptor is released.
     conn: Connection,
+    _directory: Arc<File>,
 }
 
 impl Store {
@@ -163,16 +166,13 @@ impl Store {
     /// filesystem. An existing path is refused, including an existing AFL Store.
     /// Path admission is the same as for [Self::open].
     pub fn create(path: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self {
-            conn: schema::create(path.as_ref())?,
-        })
+        schema::create(path.as_ref())
     }
 
     /// Opens an existing private Store. Use separate handles for concurrent work.
     /// Keep the database filename and companion entries stable while handles
-    /// are active, except for changes SQLite makes itself. On macOS, the
-    /// admitted directory can move while a handle is active. On Linux, keep
-    /// its pathname stable for the lifetime of the handle.
+    /// are active, except for changes SQLite makes itself. On Linux and
+    /// macOS, the admitted directory can move while a handle is active.
     ///
     /// The path must traverse directories controlled by the current user or
     /// root. Shared sticky ancestors such as the system temp directory are
@@ -181,9 +181,7 @@ impl Store {
     /// be singly linked regular files owned by the current user with no
     /// group or other permissions. A rollback journal is refused.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self {
-            conn: schema::open(path.as_ref())?,
-        })
+        schema::open(path.as_ref())
     }
 
     pub fn record_run(&mut self, run_id: &str, header: &RunHeader) -> Result<()> {
