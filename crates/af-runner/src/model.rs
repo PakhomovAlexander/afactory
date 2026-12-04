@@ -363,8 +363,8 @@ where
         // A stream the output cap truncated is not complete: the record says so, below.
         let observed = harness.as_ref().is_some_and(HarnessRecord::observed);
         let withheld_before = observed
-            && (af_telemetry::redact::carries_auth_material(&capture.stdout)
-                || af_telemetry::redact::carries_auth_material(&capture.stderr)
+            && (af_redact::carries_auth_material(&capture.stdout)
+                || af_redact::carries_auth_material(&capture.stderr)
                 || failed && native_auth_seen(&String::from_utf8_lossy(&capture.stderr)));
         let mut further = FurtherOutput {
             observed,
@@ -768,8 +768,7 @@ impl FurtherOutput {
 
     /// Include the complete `bytes` of one further output in the release decision.
     pub fn include(&mut self, bytes: &[u8]) {
-        self.auth =
-            self.auth || self.observed && af_telemetry::redact::carries_auth_material(bytes);
+        self.auth = self.auth || self.observed && af_redact::carries_auth_material(bytes);
     }
 
     /// A further output that exists but could not be read whole (too large, unreadable, not a
