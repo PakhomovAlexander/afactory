@@ -3,6 +3,8 @@ use super::{
     EffectState, Error, FrameKey, PendingDecision, Reservation, RunHeader, Store,
 };
 use rusqlite::Connection;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
@@ -182,6 +184,107 @@ fn arbitrary_links_cannot_redirect_store_or_sidecar_access() {
     assert!(!absent.exists());
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct FileFingerprint {
+    device: u64,
+    inode: u64,
+    mode: u32,
+    owner: u32,
+    links: u64,
+    bytes: Vec<u8>,
+}
+
+fn fingerprint(dir: &Path) -> BTreeMap<OsString, FileFingerprint> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let stat = entry.metadata().unwrap();
+            (
+                entry.file_name(),
+                FileFingerprint {
+                    device: stat.dev(),
+                    inode: stat.ino(),
+                    mode: stat.mode(),
+                    owner: stat.uid(),
+                    links: stat.nlink(),
+                    // Reading via a child keeps the fixture from releasing any
+                    // POSIX locks held by a live SQLite connection in this process.
+                    bytes: {
+                        let output = std::process::Command::new("/bin/cat")
+                            .arg(entry.path())
+                            .output()
+                            .unwrap();
+                        assert!(output.status.success());
+                        output.stdout
+                    },
+                },
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn store_refuses_hard_links_and_insecure_file_modes_without_changes() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    drop(Store::create(&path).unwrap());
+    let unrelated = dir.path().join("unrelated");
+    fs::write(&unrelated, b"leave these bytes alone").unwrap();
+    fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o600)).unwrap();
+
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = dir.path().join(format!("store.sqlite{suffix}"));
+        fs::hard_link(&unrelated, &sidecar).unwrap();
+        let before = fingerprint(dir.path());
+        assert!(matches!(Store::open(&path), Err(Error::Invalid(_))));
+        assert!(
+            fingerprint(dir.path()) == before,
+            "refusal changed fixture files"
+        );
+        fs::remove_file(&sidecar).unwrap();
+
+        fs::write(&sidecar, b"existing sidecar").unwrap();
+        fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o644)).unwrap();
+        let before = fingerprint(dir.path());
+        assert!(matches!(Store::open(&path), Err(Error::NotPrivate)));
+        assert!(
+            fingerprint(dir.path()) == before,
+            "refusal changed fixture files"
+        );
+        fs::remove_file(&sidecar).unwrap();
+    }
+
+    let linked = dir.path().join("linked.sqlite");
+    fs::hard_link(&path, &linked).unwrap();
+    let before = fingerprint(dir.path());
+    assert!(matches!(Store::open(&path), Err(Error::Invalid(_))));
+    assert!(matches!(Store::open(&linked), Err(Error::Invalid(_))));
+    assert!(
+        fingerprint(dir.path()) == before,
+        "refusal changed fixture files"
+    );
+    fs::remove_file(&linked).unwrap();
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    let before = fingerprint(dir.path());
+    assert!(matches!(Store::open(&path), Err(Error::NotPrivate)));
+    assert!(
+        fingerprint(dir.path()) == before,
+        "refusal changed fixture files"
+    );
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut store = Store::open(&path).unwrap();
+    store.record_run("run-1", &header()).unwrap();
+    for suffix in ["", "-wal", "-shm"] {
+        let stat = fs::metadata(dir.path().join(format!("store.sqlite{suffix}"))).unwrap();
+        assert_eq!(stat.mode() & 0o777, 0o600);
+        assert_eq!(stat.uid(), nix::unistd::geteuid().as_raw());
+        assert_eq!(stat.nlink(), 1);
+    }
+}
+
 #[test]
 fn store_refuses_a_parent_that_other_users_can_replace_entries_in() {
     let dir = tempdir().unwrap();
@@ -260,7 +363,6 @@ fn refusal_preserves_main_and_wal_bytes() {
     let dir = tempdir().unwrap();
     for version in [18, 20, 21] {
         let path = dir.path().join(format!("foreign-{version}.sqlite"));
-        let wal = path.with_file_name(format!("foreign-{version}.sqlite-wal"));
         let legacy = Connection::open(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         // Both AFL-marked cases must fail admission, including the current version.
@@ -276,20 +378,144 @@ fn refusal_preserves_main_and_wal_bytes() {
                 "CREATE TABLE legacy (message TEXT); INSERT INTO legacy VALUES ('only in WAL');",
             )
             .unwrap();
-        let before = [fs::read(&path).unwrap(), fs::read(&wal).unwrap()];
+        let before = fingerprint(dir.path());
         assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));
         assert!(matches!(Store::create(&path), Err(Error::AlreadyExists)));
-        assert_eq!([fs::read(&path).unwrap(), fs::read(&wal).unwrap()], before);
+        assert!(
+            fingerprint(dir.path()) == before,
+            "refusal changed fixture files"
+        );
         let message: String = legacy
             .query_row("SELECT message FROM legacy", [], |row| row.get(0))
             .unwrap();
         assert_eq!(message, "only in WAL");
+        drop(legacy);
+        for suffix in ["-wal", "-shm"] {
+            assert!(
+                !dir.path()
+                    .join(format!("foreign-{version}.sqlite{suffix}"))
+                    .exists()
+            );
+        }
+        let before = fingerprint(dir.path());
+        assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));
+        assert!(
+            fingerprint(dir.path()) == before,
+            "refusal changed fixture files"
+        );
     }
 
     let malformed = dir.path().join("malformed.sqlite");
     fs::write(&malformed, b"truncated SQLite").unwrap();
+    fs::set_permissions(&malformed, fs::Permissions::from_mode(0o600)).unwrap();
+    let before = fingerprint(dir.path());
     assert!(matches!(Store::open(&malformed), Err(Error::Unrecognized)));
-    assert_eq!(fs::read(&malformed).unwrap(), b"truncated SQLite");
+    assert!(
+        fingerprint(dir.path()) == before,
+        "refusal changed fixture files"
+    );
+}
+
+#[test]
+fn schema_changed_in_uncheckpointed_wal_is_refused_without_changes() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    drop(Store::create(&path).unwrap());
+    let foreign = Connection::open(&path).unwrap();
+    foreign
+        .execute("CREATE TABLE unexpected (value TEXT)", [])
+        .unwrap();
+    let before = fingerprint(dir.path());
+    assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));
+    assert!(
+        fingerprint(dir.path()) == before,
+        "refusal changed fixture files"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_store_follows_its_directory_after_rename() {
+    let dir = tempdir().unwrap();
+    let original = dir.path().join("original");
+    let moved = dir.path().join("moved");
+    fs::create_dir(&original).unwrap();
+    let mut store = Store::create(original.join("store.sqlite")).unwrap();
+
+    fs::rename(&original, &moved).unwrap();
+    fs::create_dir(&original).unwrap();
+    fs::write(original.join("store.sqlite-wal"), b"unrelated").unwrap();
+    let before = fingerprint(&original);
+    store.record_run("run-1", &header()).unwrap();
+    assert_eq!(
+        Store::open(moved.join("store.sqlite"))
+            .unwrap()
+            .run("run-1")
+            .unwrap(),
+        Some(header()),
+    );
+    drop(store);
+    assert_eq!(fingerprint(&original), before);
+}
+
+#[test]
+fn constructors_and_readers_can_overlap_a_writer() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut writer = Store::create(&path).unwrap();
+    writer.record_run("first", &header()).unwrap();
+
+    let start = Barrier::new(4);
+    thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..25 {
+                    let reader = Store::open(&path).unwrap();
+                    assert_eq!(reader.run("first").unwrap(), Some(header()));
+                }
+            });
+        }
+        start.wait();
+        for i in 0..100 {
+            writer.record_run(&format!("run-{i}"), &header()).unwrap();
+        }
+    });
+    assert_eq!(
+        Store::open(&path).unwrap().run("run-99").unwrap(),
+        Some(header())
+    );
+}
+
+#[test]
+fn opening_another_handle_preserves_process_owned_database_locks() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut writer = Store::create(&path).unwrap();
+    writer.record_run("run-1", &header()).unwrap();
+
+    let assert_locked = || {
+        // F_GETLK in this process would ignore our own POSIX locks.
+        let output = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import fcntl, sys
+with open(sys.argv[1], 'rb+') as db:
+    try:
+        fcntl.lockf(db, fcntl.LOCK_EX | fcntl.LOCK_NB, 510, 0x40000002)
+    except BlockingIOError:
+        sys.exit(0)
+    sys.exit('SQLite shared lock was missing')",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    assert_locked();
+    drop(Store::open(&path).unwrap());
+    assert_locked();
 }
 
 #[test]
