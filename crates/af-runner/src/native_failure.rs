@@ -289,7 +289,7 @@ pub fn retry_after(text: &str) -> Option<std::time::Duration> {
 
 /// Whether native output carries credential or login-challenge material, so that no part of it
 /// may be quoted in a diagnostic. The rule lives in the one redaction implementation (ADR-0153).
-pub use af_telemetry::redact::carries_auth_material;
+pub use af_redact::carries_auth_material;
 
 fn auth_material(bytes: &[u8]) -> bool {
     carries_auth_material(bytes)

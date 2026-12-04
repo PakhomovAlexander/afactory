@@ -106,8 +106,7 @@ These are the clauses proposed for ADR-0153. Each is pinned by a test named in �
    is configured explicitly, pushes after the result is printed, is bounded in time and never
    changes an exit code.
 6. **Credentials are withheld at every level, and identities survive.** Every untrusted string
-   passes the one redaction implementation (the rules af-runner applies to Provider-authored
-   text today, moved to the leaf crate) before any truncation, so a bound never removes the
+   passes the shared credential rules in `af-redact` before any truncation, so a bound never removes the
    evidence that makes a fragment a credential, and a line or document too long to be judged
    whole is withheld whole, never cut; a harness's untrusted content, from its streams or its
    native telemetry, is published only after Telemetry's own whole-capture privacy decision over
@@ -929,9 +928,12 @@ There is no telemetry `keep_days`: collection by age is `[storage] keep_days` un
 `AF_TELEMETRY__LEVEL=content` is the one-run override, as the ladder already defines it.
 `af help telemetry` documents the table and the levels.
 
-**Redaction** is structured, at every level and on every path (attributes, blobs, excerpts, the
-`config` record, received native telemetry, exports), with one implementation in the leaf crate
-that af-runner re-exports for its own use:
+**Redaction** applies to attributes, blobs, excerpts, the `config` record, received native
+telemetry and exports. The dependency-free `af-redact` crate owns credential detection and
+bounded diagnostic lines. `af-runner` and `af-telemetry` re-export the shared rules through
+their existing APIs. Telemetry applies its own typed field and JSON rules.
+The [dependency decision](../adr/2026-12-04-isolate-telemetry-from-new-crates.md)
+records the allowed local dependencies and historical reverse dependency graph.
 
 - A **typed field** the kernel produced and validated — a digest (`sha256:` and 64 hex), a run,
   attempt, node, segment or span id, a numeric counter, a timestamp, an enumerated value — is
