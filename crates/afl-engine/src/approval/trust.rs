@@ -325,13 +325,9 @@ impl VerifiedTrust {
     pub(crate) fn check_operation(&self, op_id: &str) -> Result<()> {
         let (_, ceiling, operation) = self.package(op_id)?;
         if !ceiling.allowed_ops.contains(operation)
-<<<<<<< a797028bdd7166ea798303744b60361dd90dccd7
             || (op_id == super::STRUCTURAL_DECISION_OP
                 && !ceiling.allowed_effect_classes.contains(&EffectClass::Pure))
-            || (super::GIT_OPS.contains(&op_id)
-=======
             || (afl_ir::is_remote_mutation(op_id)
->>>>>>> 3979d4905b0bd5cfb884ab4b3c21780818f4cc0a
                 && !ceiling
                     .allowed_effect_classes
                     .contains(&EffectClass::ReconcilableMutation))

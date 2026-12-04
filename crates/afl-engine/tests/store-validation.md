@@ -64,3 +64,20 @@ AFL_TEST_STORE_RW=/rw AFL_TEST_STORE_RO=/ro AFL_TEST_STORE_PEER=/peer \
   cargo nextest run --workspace --locked --profile ci --run-ignored ignored-only \
   -E 'binary_id(afl-engine::storage) & test(=linux_bind_mounts_preserve_store_authority)'
 ```
+
+## Stage 0 compatibility fixture
+
+`fixtures/afl-store/stage0.sql` uses the original Stage 0 declarations from
+`crates/afl-engine/src/storage/schema.rs` at
+`f5285fcd05ad667a6f821b972bb8861f69608922`, blob
+`b292301ae04082a86b0db50b6e3c1abe3298db81`. Take the SQL statements from
+`SCHEMA` in order, set the original application and user version PRAGMAs, and
+insert the original `afl/store@20` identity. The separate `stage0-data.sql`
+uses that layout to seed two runs, completed and ambiguous effects, and
+pending, revoked and consumed decisions.
+
+The compatibility tests create the fixture with SQLite, then open and update
+it through the public Store. The fresh-process execution test runs requester
+admission, signed decision consumption and durable call recovery against the
+populated fixture. Its remote adapter writes deterministic receipts to a
+temporary directory.

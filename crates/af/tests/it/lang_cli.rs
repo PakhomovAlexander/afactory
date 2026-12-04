@@ -1052,3 +1052,65 @@ fn installed_cli_requires_pin_inputs_and_rejects_bad_authority_before_state_setu
         assert!(help.contains(flag));
     }
 }
+
+#[test]
+fn production_binary_keeps_host_admission_outside_the_test_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let command = |args: &[&str]| af().current_dir(root).args(args).output().unwrap();
+    let help = success(command(&["lang", "--help"]));
+    for verb in ["pkg", "trust-dev-init", "pin", "start", "decide", "resume"] {
+        assert!(help.contains(verb), "{verb}: {help}");
+    }
+
+    std::fs::write(root.join("workflow.afl"), QUICKSTART).unwrap();
+    std::fs::write(
+        root.join("env.toml"),
+        "schema = \"afl-env/1\"\n[runtime]\nmax_slew_ppm = 100\n",
+    )
+    .unwrap();
+    success(command(&["lang", "pkg", "lock", "workflow.afl"]));
+    assert!(root.join("afl.lock").is_file());
+    let init = [
+        "lang",
+        "trust-dev-init",
+        "--unsafe-local-dev",
+        "--out",
+        "trust.toml",
+    ];
+    success(command(&init));
+    let original = std::fs::read(root.join("trust.toml")).unwrap();
+    assert!(!command(&init).status.success());
+    assert_eq!(std::fs::read(root.join("trust.toml")).unwrap(), original);
+
+    let pin = [
+        "lang",
+        "pin",
+        "workflow.afl",
+        "--env",
+        "env.toml",
+        "--trust",
+        "trust.toml",
+        "--allow-unsafe-local-trust",
+        "--json",
+    ];
+    let baseline = af()
+        .current_dir(root)
+        .env_remove("AF_TEST_AFL_HOST_FILE")
+        .args(pin)
+        .output()
+        .unwrap();
+    let overridden = af()
+        .current_dir(root)
+        .env("AF_TEST_AFL_HOST_FILE", root.join("missing-host.toml"))
+        .args(pin)
+        .output()
+        .unwrap();
+    assert_eq!(overridden.status.code(), baseline.status.code());
+    assert_eq!(out(&overridden), out(&baseline));
+    assert_eq!(err(&overridden), err(&baseline));
+    if !std::path::Path::new("/etc/af/host-admission.toml").exists() {
+        assert_eq!(baseline.status.code(), Some(3), "{}", out(&baseline));
+        assert!(out(&baseline).contains("unsafe local trust requires host admission"));
+    }
+}

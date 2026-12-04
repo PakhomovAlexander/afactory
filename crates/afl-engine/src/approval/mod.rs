@@ -583,7 +583,7 @@ fn prepare_inner(
             else {
                 return Ok(None);
             };
-            let (current, _) = inspect(store, &key)?;
+            let (current, status) = inspect(store, &key)?;
             proposed.preimage.nonce = key.nonce;
             proposed.issued_at_ms = current.issued_at_ms;
             if let Some(ttl_ms) = ttl_ms {
@@ -599,7 +599,9 @@ fn prepare_inner(
             if ttl_ms.is_some() {
                 current.check_consumer(&spec.consumer, &run, admission.trust)?;
                 current.check_quorum(admission.trust, &current.eligible(&run, admission)?)?;
-                if admission.now_ms >= current.preimage.expires_at_ms.0 {
+                if status == DecisionStatus::Pending
+                    && admission.now_ms >= current.preimage.expires_at_ms.0
+                {
                     return Err(Error::Expired);
                 }
             }
@@ -635,15 +637,6 @@ pub fn waiting_decision(store: &Store, run: &str) -> Result<Option<DecisionKey>>
     Ok(store.waiting_decision(run)?)
 }
 
-pub(crate) fn current_decision(
-    store: &Store,
-    run_id: &str,
-    frame: &FrameKey,
-    step: &str,
-) -> Result<Option<DecisionKey>> {
-    Ok(store.current_decision_key(run_id, frame, step)?)
-}
-
 /// Apply the local decision transition. Its consumer is entirely captured by the
 /// prepared record and cannot authorize connector dispatch.
 pub fn apply_structural_decision(
@@ -674,6 +667,8 @@ pub fn apply_structural_decision(
             idempotency_key: effect_id,
         },
         admission,
+        None,
+        true,
     )
 }
 
@@ -694,11 +689,7 @@ pub(crate) fn structural_choice(
     let run = requester::read_run(store, &key.run_id, admission.trust)?;
     // Consumption checked the receipt's deadline before committing. A later
     // structural replay still verifies its signature with the live revocations.
-    let replay = Admission {
-        now_ms: prepared.issued_at_ms.0,
-        ..*admission
-    };
-    if !prepared.verify(&preimage.choice, &receipt, &run, &replay)? {
+    if !prepared.verify_inner(&preimage.choice, &receipt, &run, admission, false)? {
         return Err(Error::Binding);
     }
     let (request, _) = store.effect(&effect)?.ok_or(Error::Binding)?;
@@ -768,7 +759,6 @@ pub(crate) fn consume_with_budget(
     let (prepared, status) = inspect(store, request.key)?;
     let run = requester::read_run(store, &request.key.run_id, admission.trust)?;
     prepared.check_consumer(request.current, &run, admission.trust)?;
-<<<<<<< a797028bdd7166ea798303744b60361dd90dccd7
     record_verified(
         store,
         &prepared,
@@ -781,6 +771,8 @@ pub(crate) fn consume_with_budget(
             idempotency_key: request.idempotency_key,
         },
         admission,
+        budget,
+        budget.is_none() || !matches!(status, DecisionStatus::Consumed { .. }),
     )
 }
 
@@ -798,19 +790,17 @@ fn record_verified(
     run: &RunContext,
     request: VerifiedConsumption<'_>,
     admission: &Admission<'_>,
+    budget: Option<crate::storage::AttemptBudget>,
+    require_fresh: bool,
 ) -> Result<Outcome> {
     let key = prepared.key()?;
-    let approved = prepared.verify(request.choice, request.receipt, run, admission)?;
-=======
-    let require_fresh = budget.is_none() || !matches!(status, DecisionStatus::Consumed { .. });
     let approved = prepared.verify_inner(
         request.choice,
         request.receipt,
-        &run,
+        run,
         admission,
         require_fresh,
     )?;
->>>>>>> 3979d4905b0bd5cfb884ab4b3c21780818f4cc0a
     let signed_bytes = canonical(request.receipt)?;
     if !approved {
         store.deny_decision(&key, admission.now_ms, &signed_bytes)?;

@@ -1,10 +1,15 @@
 # AFL approvals on one host
 
-The `afl_engine::approval` Rust API uses the private SQLite Store `afl/store@22`.
-It admits requester identities, prepares decisions, verifies offline signatures, and
-consumes a decision in the same transaction that reserves its effect. A Store written
-as `afl/store@21` is refused. The API explicitly refuses signatures under
-`afl/signed-decision@2`. Prepare a fresh decision before obtaining a signature.
+The approval API admits requester identities, prepares decisions, verifies offline signatures,
+and consumes a decision in the same transaction that reserves its effect. It requires the
+`afl/signed-decision@3` signature contract.
+
+The public Store format is `afl/store@20`. Opening an exact Stage 0 layout validates its schema
+and integrity before adding the signed lifecycle and attempt ledger in one SQLite transaction.
+Existing run headers, checkpoints, decisions, receipt uses and effects keep their original keys
+and values. Stage 0 decisions lack signed preimages and remain readable through the Store API,
+without granting dispatch authority. Codes 21 and 22 identify private candidate layouts and are
+refused alongside legacy and unknown versions.
 
 ## Host and trust
 
@@ -72,7 +77,6 @@ digests, input values, and policy values. Resume loads the recorded bindings
 and verifies the same program and closure digests. Completed structural frames use `afl/structural-checkpoint@1`
 records, with iteration epochs in the keys of nested revise frames.
 
-<<<<<<< a797028bdd7166ea798303744b60361dd90dccd7
 The direct reducer entry point evaluates structural IR. The CLI admits structural
 decisions through the approval API. Connector calls require separately admitted
 connector authority.
@@ -104,15 +108,15 @@ file bytes. Changing whitespace changes the inputs digest.
 
 `af lang status RUN --json` and `af lang wait RUN --json` observe the persisted
 result or external wait boundary. `af lang resume RUN` revalidates the pin and
-admission and replays the saved inputs and structural frames.
+admission and passes the saved inputs and checkpoints to the durable reducer.
 
 Structural decisions use the signed `@std/control@1.decide@1` workflow operation
 and its package ceiling. Run `af lang decide RUN --step STEP --inspect --json`
 to obtain the choice-specific canonical preimages. Submit an
 `afl/signed-decision@3` document on stdin to
 `af lang decide RUN --step STEP --choice CHOICE`. Status retains signed denials.
-Connector calls and decisions bound to an uninstalled connector fail with a
-capability error. `--show-diff` verifies available patch bytes against the signed
+The CLI currently admits structural execution. Calls and decisions requiring an external
+adapter fail before reserving or sending an effect. `--show-diff` verifies available patch bytes against the signed
 Git subject before printing signing preimages. It refuses missing or mismatched
 patches.
 
@@ -121,10 +125,6 @@ trust for the structural `local_dev` workflow. The host must enable
 `allow_unsafe_local_trust` and the operator must pass
 `--allow-unsafe-local-trust` on pin, start and resume. The generator writes only
 the requested trust file.
-=======
-This entry point evaluates structural IR and refuses live call and decision
-boundaries. The approval API above requires separately admitted host and
-connector authority before dispatch.
 
 ## Executing compiled workflows
 
@@ -155,4 +155,3 @@ authority, per-call timeout and cancellation, and the effect identity at the
 remote sink. Git publication requires a freshly derived cumulative subject as
 well as a signed receipt. Remote adapters must provide any operation-specific
 atomic compare-and-swap and authoritative reconciliation.
->>>>>>> 3979d4905b0bd5cfb884ab4b3c21780818f4cc0a

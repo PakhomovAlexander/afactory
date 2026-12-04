@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "contract-families-afl-run-lifecycle",
+  "name": "contract-families-afl-run-lifecycle",
+  "kind": "docs",
+  "title": "AFL pinned run lifecycle contracts",
+  "body": "{\n  \"name\": \"afl-run-lifecycle\",\n  \"reader_writer\": [\n    \"crates/af/src/lang/lifecycle.rs\",\n    \"crates/af/src/lang/lifecycle/decisions.rs\"\n  ],\n  \"semantic_owner\": [\n    \"crates/af/src/lang/lifecycle.rs\"\n  ],\n  \"tests\": [\n    \"crates/af/src/lang/lifecycle/tests.rs\"\n  ],\n  \"schemas\": [\n    \"schemas/afl-pin-v1.json\",\n    \"schemas/afl-run-status-v1.json\"\n  ]\n}",
+  "revision": 1,
+  "revises": null,
+  "retired": false,
+  "supersedes": [],
+  "depends_on": [],
+  "conflicts_with": [],
+  "metadata": {
+    "family": "contract-families",
+    "key": "afl-run-lifecycle"
+  },
+  "sections": [],
+  "accepted": false,
+  "performance": null,
+  "provenance": null
+}

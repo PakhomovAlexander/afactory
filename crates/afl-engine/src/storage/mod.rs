@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{io, path::Path};
 
 /// On-disk format identity.
-pub const STORE_ID: &str = "afl/store@22";
+pub const STORE_ID: &str = "afl/store@20";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -27,7 +27,7 @@ pub enum Error {
     AlreadyExists,
     #[error("expected a private Store owned by the current user")]
     NotPrivate,
-    #[error("unrecognized or malformed afl/store@22 database")]
+    #[error("unrecognized or malformed afl/store@20 database")]
     Unrecognized,
     #[error("invalid {0}")]
     Invalid(&'static str),
@@ -139,7 +139,7 @@ pub struct DecisionKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PendingDecision {
+pub struct PendingDecision {
     pub key: DecisionKey,
     pub expires_at_ms: i64,
     /// The reducer-selected choice that can endorse this consumer.
@@ -277,10 +277,8 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn decision(
-        &self,
-        key: &DecisionKey,
-    ) -> Result<Option<(PendingDecision, DecisionStatus)>> {
+    /// Read a decision and its disposition, including retained Stage 0 rows.
+    pub fn decision(&self, key: &DecisionKey) -> Result<Option<(PendingDecision, DecisionStatus)>> {
         read_decision(&self.conn, key)
     }
 
@@ -481,10 +479,8 @@ impl Store {
             {
                 return Err(Error::Conflict("effect reservation"));
             }
-        } else if endorsement.is_none()
-            && crate::approval::GIT_OPS.contains(&effect.consumer.op_id.as_str())
-        {
-            return Err(Error::Invalid("Git mutation requires signed approval"));
+        } else if endorsement.is_none() && afl_ir::is_remote_mutation(&effect.consumer.op_id) {
+            return Err(Error::Invalid("remote mutation requires signed approval"));
         } else if tx.execute(
             "INSERT INTO effects VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'reserved', NULL)
              ON CONFLICT (authority_id, idem) DO NOTHING",
@@ -724,8 +720,8 @@ fn read_preimage(conn: &Connection, key: &DecisionKey) -> Result<Option<Vec<u8>>
     Ok(conn.query_row(
         "SELECT preimage FROM decisions WHERE run_id = ?1 AND frame_key = ?2 AND step_id = ?3 AND nonce = ?4",
         decision_params(key),
-        |row| row.get(0),
-    ).optional()?)
+        |row| row.get::<_, Option<Vec<u8>>>(0),
+    ).optional()?.flatten())
 }
 
 fn read_effect(conn: &Connection, key: &EffectKey) -> Result<Option<StoredEffect>> {
@@ -776,6 +772,7 @@ fn bind_receipt(
         || run.pin_digest != receipt.pin_digest
         || pending.expires_at_ms != receipt.expires_at_ms
         || pending.consuming_choice != receipt.prepared_choice
+        || read_preimage(conn, key)?.is_none()
         || pending.consumer != receipt.consumer
         || effect.consumer != receipt.consumer
     {

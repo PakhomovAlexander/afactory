@@ -3,45 +3,29 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Control, Error, Journal, Reducer, Result, State, array, string};
+use super::{Control, Error, Journal, Reducer, Result, State, array, execution, string};
 use crate::approval::{self, Bindable, Consumer, DecisionSpec, Quorum, STRUCTURAL_DECISION_OP};
-use crate::storage::DecisionStatus;
+use crate::storage::Store;
 
 impl Reducer {
-    pub(super) fn decision(
+    pub(super) fn structural_decision(
         &self,
         path: &str,
         args: &Value,
         state: &State,
-        journal: &mut Option<Journal<'_>>,
+        journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let Some(journal) = journal else {
             return Err(Error::DecisionRequired(path.into()));
         };
-        let Some(admission) = journal.admission else {
-            return Err(Error::DecisionRequired(path.into()));
-        };
-        if let Some(operation) = args["consumer_binding"]["op_id"].as_str() {
-            return Err(Error::AdapterUnavailable(operation.into()));
-        }
         let frame = state.frame(path)?;
         let step = path
             .rsplit('/')
             .next()
             .ok_or(Error::Invalid("decision step"))?;
-        let current = approval::current_decision(journal.store, journal.run_id, &frame, step)?;
         let duration = args["expires_ms"]
             .as_i64()
             .ok_or(Error::Invalid("decision expiry"))?;
-        let expires_at_ms = if let Some(key) = &current {
-            let (prepared, _) = approval::inspect(journal.store, key)?;
-            prepared.expires_at_ms()
-        } else {
-            admission
-                .now_ms
-                .checked_add(duration)
-                .ok_or(Error::Invalid("decision expiry"))?
-        };
         let mut bindings = Vec::new();
         for binding in array(&args["bind"])? {
             bindings.push(encode(
@@ -82,7 +66,7 @@ impl Reducer {
             run_id: journal.run_id.into(),
             frame: frame.clone(),
             step_id: step.into(),
-            expires_at_ms,
+            expires_at_ms: 0,
             choices: serde_json::from_value(args["choice"].clone())?,
             authorized_choices: serde_json::from_value(args["authorized_choices"].clone())?,
             quorum: Quorum {
@@ -102,20 +86,47 @@ impl Reducer {
                 git: None,
             },
         };
-        let key = approval::prepare(journal.store, &spec, admission)?.key()?;
-        if let Some(choice) = approval::structural_choice(journal.store, &key, admission)? {
-            return Ok(Control::Bind(json!({"choice": choice})));
+        let Journal {
+            store,
+            admission,
+            execution,
+            ..
+        } = journal;
+        if let Some(exec) = execution {
+            return exec.with_admission(|admission, _| {
+                settle(store, spec, duration, admission, Some(exec.host))
+            });
         }
-        if admission.now_ms >= expires_at_ms
-            && matches!(
-                approval::inspect(journal.store, &key)?.1,
-                DecisionStatus::Pending
-            )
-        {
-            return Err(approval::Error::Expired.into());
-        }
-        Err(Error::Waiting(key))
+        let admission = admission.ok_or_else(|| Error::DecisionRequired(path.into()))?;
+        settle(store, spec, duration, admission, None)
     }
+}
+
+fn settle(
+    store: &mut Store,
+    spec: DecisionSpec,
+    duration: i64,
+    admission: &approval::Admission<'_>,
+    host: Option<&dyn execution::Host>,
+) -> Result<Control> {
+    let prepared = approval::prepare_relative(store, spec, admission, duration)?;
+    let key = prepared.key()?;
+    if let Some(host) = host
+        && approval::inspect(store, &key)?.1 == crate::storage::DecisionStatus::Pending
+        && let Some(response) = host.decision(&prepared)?
+    {
+        let _outcome = approval::apply_structural_decision(
+            store,
+            &key,
+            &response.choice,
+            &response.receipt,
+            admission,
+        )?;
+    }
+    if let Some(choice) = approval::structural_choice(store, &key, admission)? {
+        return Ok(Control::Bind(json!({"choice": choice})));
+    }
+    Err(Error::Waiting(key))
 }
 
 fn encode(ty: &Value, value: &Value) -> Result<Bindable> {

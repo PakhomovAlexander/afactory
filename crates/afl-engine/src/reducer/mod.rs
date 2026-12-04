@@ -2,12 +2,9 @@
 //!
 //! Effectful frames require an authenticated run and an independently admitted host.
 
-<<<<<<< a797028bdd7166ea798303744b60361dd90dccd7
 mod decision;
-=======
 mod effects;
 pub mod execution;
->>>>>>> 3979d4905b0bd5cfb884ab4b3c21780818f4cc0a
 mod expression;
 
 use std::collections::BTreeMap;
@@ -47,8 +44,6 @@ pub enum Error {
     UncertainDispatch { frame: String, source: Box<Error> },
     #[error("AFL deadline, cancellation or boot continuity check failed")]
     Deadline,
-    #[error(transparent)]
-    Approval(#[from] crate::approval::Error),
     #[error(transparent)]
     Connector(#[from] af_connector::Error),
     #[error("AFL compiler refused the source: {0}")]
@@ -127,7 +122,11 @@ impl Program {
             "run".into(),
             json!({"started_by": run.started_by, "on_behalf_of": run.on_behalf_of}),
         );
-        self.reduce(store, run_id, state, Some(admission))
+        state.values.insert(
+            "$owners".into(),
+            serde_json::to_value(admission.trust.groups())?,
+        );
+        self.reduce(store, run_id, state, Some(admission), None)
     }
 
     /// Persist the exact program and bindings identity before evaluating frames.
@@ -141,7 +140,7 @@ impl Program {
         let header = self.header(inputs, policy)?;
         let state = self.bind(inputs, policy)?;
         store.record_run(run_id, &header)?;
-        self.reduce(store, run_id, state, None)
+        self.reduce(store, run_id, state, None, None)
     }
 
     /// Replay the recorded values against the same compiler-produced program.
@@ -155,6 +154,7 @@ impl Program {
             store,
             run_id,
             self.bind(&bindings.inputs, &bindings.policy)?,
+            None,
             None,
         )
     }
@@ -266,11 +266,8 @@ impl Program {
         store: &mut Store,
         run_id: &str,
         mut state: State,
-<<<<<<< a797028bdd7166ea798303744b60361dd90dccd7
         admission: Option<&approval::Admission<'_>>,
-=======
         execution: Option<execution::Execution<'_>>,
->>>>>>> 3979d4905b0bd5cfb884ab4b3c21780818f4cc0a
     ) -> Result<Outcome> {
         let ops: Vec<_> = self
             .ir
@@ -285,18 +282,13 @@ impl Program {
         let mut journal = Some(Journal {
             store,
             run_id,
-<<<<<<< a797028bdd7166ea798303744b60361dd90dccd7
+            execution,
             admission,
         });
         let control = match Reducer.block(&ops, "", &mut state, &mut journal) {
             Err(Error::Waiting(key)) => return Ok(Outcome::Waiting(key)),
             other => other?,
         };
-=======
-            execution,
-        });
-        let control = Reducer.block(&ops, "", &mut state, &mut journal)?;
->>>>>>> 3979d4905b0bd5cfb884ab4b3c21780818f4cc0a
         match control {
             Control::Next => Ok(Outcome::Succeeded(
                 state.values.remove("$outputs").unwrap_or_else(|| json!({})),
@@ -351,24 +343,10 @@ fn decode_input(ty: &Value, value: &Value) -> Result<Value> {
                 "Int" => value.is_i64(),
                 "Bool" => value.is_boolean(),
                 "Text" => value.is_string(),
-<<<<<<< a797028bdd7166ea798303744b60361dd90dccd7
-                "@af/git@1.RepoSlug" => value.as_str().is_some_and(|repo| {
-                    repo.split_once('/').is_some_and(|(owner, name)| {
-                        [owner, name].iter().all(|part| {
-                            !matches!(*part, "" | "." | "..")
-                                && part.bytes().all(|byte| {
-                                    byte.is_ascii_alphanumeric() || b"_.-".contains(&byte)
-                                })
-                        })
-                    })
-                }),
-                _ => return Err(Error::Invalid("unsupported input scalar type")),
-=======
                 _ => {
                     effects::bindable(ty, value)?.signing_bytes()?;
                     true
                 }
->>>>>>> 3979d4905b0bd5cfb884ab4b3c21780818f4cc0a
             };
             if !valid {
                 return Err(Error::Invalid("input type"));
@@ -449,11 +427,8 @@ const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@1";
 struct Journal<'a, 'host> {
     store: &'a mut Store,
     run_id: &'a str,
-<<<<<<< a797028bdd7166ea798303744b60361dd90dccd7
     admission: Option<&'a approval::Admission<'a>>,
-=======
     execution: Option<execution::Execution<'host>>,
->>>>>>> 3979d4905b0bd5cfb884ab4b3c21780818f4cc0a
 }
 
 #[derive(Clone, Copy)]
@@ -607,17 +582,11 @@ impl Reducer {
                 Control::Bind(Value::Object(results))
             }
             "revise" => self.revise(ops, path, args, state, journal)?,
-<<<<<<< a797028bdd7166ea798303744b60361dd90dccd7
-            "call" => {
-                return Err(Error::AdapterUnavailable(
-                    string(&args["operation"])?.into(),
-                ));
-            }
-            "decide" => self.decision(path, args, state, journal)?,
-=======
             "call" => return self.effect(ops, step, state, journal),
+            "decide" if args["consumer_binding"].is_null() => {
+                self.structural_decision(path, args, state, journal)?
+            }
             "decide" => return self.decision(ops, step, state, journal),
->>>>>>> 3979d4905b0bd5cfb884ab4b3c21780818f4cc0a
             _ => return Err(Error::Unavailable(opcode.into())),
         })
     }

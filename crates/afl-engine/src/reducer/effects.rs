@@ -45,7 +45,8 @@ impl Reducer {
             ..
         }) = journal
         else {
-            return Err(Error::DecisionRequired(step.path.into()));
+            let operation = string(&step.operands["consumer_binding"]["op_id"])?;
+            return Err(Error::AdapterUnavailable(operation.into()));
         };
         let mut consumers = ops.iter().filter(|op| {
             op.opcode == "call" && op.operands["endorse_with"]["ref"].as_str() == Some(step.path)
@@ -536,7 +537,21 @@ pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
             }
             "ArtifactRef" => Bindable::ArtifactRef(text()?),
             "Uri" | "@std/types@1.Url" => Bindable::Uri(text()?),
-            "Text" | "@af/git@1.RepoSlug" | "@af/git@1.Branch" => Bindable::Text(text()?),
+            "@af/git@1.RepoSlug" => {
+                let repo = text()?;
+                if !repo.split_once('/').is_some_and(|(owner, name)| {
+                    [owner, name].iter().all(|part| {
+                        !matches!(*part, "" | "." | "..")
+                            && part
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+                    })
+                }) {
+                    return Err(invalid);
+                }
+                Bindable::Text(repo)
+            }
+            "Text" | "@af/git@1.Branch" => Bindable::Text(text()?),
             _ => return Err(invalid),
         },
         "list" => Bindable::List(

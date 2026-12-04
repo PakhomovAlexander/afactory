@@ -232,7 +232,7 @@ impl Program {
                     .collect::<BTreeMap<_, _>>(),
             )?,
         );
-        self.reduce(store, run_id, state, Some(execution))
+        self.reduce(store, run_id, state, None, Some(execution))
     }
 }
 

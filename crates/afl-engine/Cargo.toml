@@ -30,17 +30,15 @@ rusqlite = { version = "0.40.2", features = ["bundled", "hooks"] }
 tempfile = "3.27.0"
 thiserror = "2.0.20"
 
-<<<<<<< 89d97fffdb49b1742d57f9cfcfb3e5c4c3177e74
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libsqlite3-sys = { version = "0.38.2", features = ["bundled"] }
 
 [build-dependencies]
 cc = "1"
-=======
+
 [dev-dependencies]
 minisign = "0.10.0"
 jsonschema = { version = "0.58.4", default-features = false }
->>>>>>> 01912414d4faf05596514e6aa111428123555cba
 
 [lints]
 workspace = true

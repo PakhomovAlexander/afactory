@@ -445,26 +445,20 @@ dependencies = [
 name = "afl-engine"
 version = "0.15.3-rc.9"
 dependencies = [
-<<<<<<< a797028bdd7166ea798303744b60361dd90dccd7
-<<<<<<< 89d97fffdb49b1742d57f9cfcfb3e5c4c3177e74
- "cc",
- "libsqlite3-sys",
-=======
-=======
  "af-connector",
->>>>>>> 3979d4905b0bd5cfb884ab4b3c21780818f4cc0a
  "af-contracts",
  "afl-ir",
  "base64",
+ "cc",
  "chrono",
  "ed25519-dalek",
  "fluent-uri",
  "getrandom 0.3.4",
  "globset",
  "jsonschema",
+ "libsqlite3-sys",
  "minisign",
  "minisign-verify",
->>>>>>> 01912414d4faf05596514e6aa111428123555cba
  "nix 0.31.3",
  "rusqlite",
  "serde",

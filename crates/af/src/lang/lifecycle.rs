@@ -24,62 +24,85 @@ mod tests;
 
 #[derive(Debug, Args)]
 pub(crate) struct TrustDevInit {
+    /// Acknowledge that generated trust is for local development only
     #[arg(long, required = true)]
     unsafe_local_dev: bool,
+    /// Path for the new development trust document
     #[arg(long)]
     out: PathBuf,
+    /// Emit machine-readable JSON
     #[arg(long)]
     json: bool,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct PinArgs {
+    /// AFL workflow source file to pin
     file: PathBuf,
+    /// Path to the environment configuration
     #[arg(long)]
     env: PathBuf,
+    /// Path to the trust document to verify
     #[arg(long)]
     trust: PathBuf,
+    /// Path to the workflow policy configuration
     #[arg(long)]
     policy: Option<PathBuf>,
+    /// Allow development trust when enabled by host policy
     #[arg(long)]
     allow_unsafe_local_trust: bool,
+    /// Emit machine-readable JSON
     #[arg(long)]
     json: bool,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct Challenge {
+    /// Digest of the admitted workflow pin
     pin: String,
+    /// Path to the exact workflow inputs JSON file
     #[arg(long)]
     inputs: PathBuf,
+    /// Principal requesting the run
     #[arg(long)]
     on_behalf_of: String,
+    /// Emit machine-readable JSON
     #[arg(long)]
     json: bool,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct Start {
+    /// Digest of the admitted workflow pin
     pin: String,
+    /// Path to the exact workflow inputs JSON file
     #[arg(long)]
     inputs: PathBuf,
+    /// Principal the signer requests the run on behalf of
     #[arg(long, requires_all = ["requester_nonce", "requester_signature"])]
     on_behalf_of: Option<String>,
+    /// Nonce from the requester authentication challenge
     #[arg(long, requires = "on_behalf_of")]
     requester_nonce: Option<String>,
+    /// Detached signature over the requester challenge preimage
     #[arg(long, requires = "on_behalf_of")]
     requester_signature: Option<String>,
+    /// Detached signature over the exact inputs file bytes
     #[arg(long)]
     inputs_signature: Option<String>,
+    /// Allow development trust when enabled by host policy
     #[arg(long)]
     allow_unsafe_local_trust: bool,
+    /// Emit machine-readable JSON
     #[arg(long)]
     json: bool,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct RunId {
+    /// Identifier of the admitted run
     run_id: String,
+    /// Emit machine-readable JSON
     #[arg(long)]
     json: bool,
 }
@@ -88,6 +111,7 @@ pub(crate) struct RunId {
 pub(crate) struct Resume {
     #[command(flatten)]
     run: RunId,
+    /// Allow development trust when enabled by host policy
     #[arg(long)]
     allow_unsafe_local_trust: bool,
 }
@@ -97,12 +121,16 @@ pub(crate) struct Resume {
 pub(crate) struct Decide {
     #[command(flatten)]
     run: RunId,
+    /// Decision step path or exact frame path
     #[arg(long)]
     step: String,
+    /// Print the pending decision and its signing preimages
     #[arg(long)]
     inspect: bool,
+    /// Include the verified patch bound to the pending decision
     #[arg(long, requires = "inspect")]
     show_diff: bool,
+    /// Submit this choice with its signed decision document on stdin
     #[arg(long)]
     choice: Option<String>,
 }

@@ -13,6 +13,8 @@ use std::{
     cell::Cell,
     fs::{self, OpenOptions},
     io::Write,
+    os::unix::fs::PermissionsExt,
+    os::unix::process::ExitStatusExt,
     process::{Child, Command, Stdio},
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
@@ -126,7 +128,12 @@ fn setup(dir: &Path, source: &str, operation: &str, pin: &ExecutionPolicy) -> (P
     let run = program
         .execution_context(run(&trust, false), &inputs, &policy, pin)
         .unwrap();
-    let mut store = Store::create(dir.join("store.sqlite")).unwrap();
+    let store_path = dir.join("store.sqlite");
+    let mut store = if store_path.exists() {
+        Store::open(store_path).unwrap()
+    } else {
+        Store::create(store_path).unwrap()
+    };
     start(
         &mut store,
         &fixture,
@@ -351,7 +358,7 @@ fn kill_at(dir: &Path, mode: &str, marker: &str) {
         std::thread::sleep(Duration::from_millis(10));
     }
     worker.kill().unwrap();
-    assert!(!worker.wait().unwrap().success());
+    assert_eq!(worker.wait().unwrap().signal(), Some(nix::libc::SIGKILL));
 }
 
 fn assert_remote(dir: &Path, calls: usize, committed: bool) {
@@ -365,6 +372,18 @@ fn fresh_processes_resume_after_reservation_and_reconcile_after_commit() {
     let dir = tempdir().unwrap();
     let pin = pin(REMOTE, 2);
     let path = dir.path();
+    // Exercise signed admission and durable dispatch on a real, upgraded Stage 0 Store.
+    let store_path = path.join("store.sqlite");
+    let base = rusqlite::Connection::open(&store_path).unwrap();
+    fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
+    base.execute_batch(include_str!("../../../../fixtures/afl-store/stage0.sql"))
+        .unwrap();
+    base.execute_batch(include_str!(
+        "../../../../fixtures/afl-store/stage0-data.sql"
+    ))
+    .unwrap();
+    base.pragma_update(None, "journal_mode", "WAL").unwrap();
+    drop(base);
     let (_, store) = setup(path, REMOTE_SOURCE, REMOTE, &pin);
     drop(store);
 
@@ -379,11 +398,17 @@ fn fresh_processes_resume_after_reservation_and_reconcile_after_commit() {
         )
         .unwrap()
         .unwrap();
-    assert!(matches!(
-        approval::inspect(&store, &key).unwrap().1,
-        DecisionStatus::Consumed { .. }
-    ));
-    assert!(approval::inspect_receipt(&store, &key).unwrap().is_some());
+    let (prepared, disposition) = approval::inspect(&store, &key).unwrap();
+    let DecisionStatus::Consumed { effect, .. } = &disposition else {
+        panic!("reservation did not consume the signed decision");
+    };
+    let receipt = approval::inspect_receipt(&store, &key).unwrap().unwrap();
+    let (request, state) = store.effect(effect).unwrap().unwrap();
+    assert_eq!(state, EffectState::Reserved);
+    assert_eq!(
+        receipt.canonical_preimage_jcs.as_bytes(),
+        prepared.signing_bytes("ok").unwrap()
+    );
     drop(store);
 
     kill_at(path, "after", "committed");
@@ -394,6 +419,17 @@ fn fresh_processes_resume_after_reservation_and_reconcile_after_commit() {
     assert!(second.wait().unwrap().success());
     assert_remote(path, 1, true);
     let store = Store::open(path.join("store.sqlite")).unwrap();
+    assert_eq!(approval::inspect(&store, &key).unwrap().1, disposition);
+    assert_eq!(
+        approval::inspect_receipt(&store, &key)
+            .unwrap()
+            .unwrap()
+            .canonical_preimage_jcs,
+        receipt.canonical_preimage_jcs
+    );
+    assert_eq!(store.effect(effect).unwrap().unwrap().0, request);
+    assert_eq!(store.run("closed").unwrap().unwrap().bytes, [1, 2]);
+    assert_eq!(store.run("current").unwrap().unwrap().bytes, [3, 4]);
     assert!(
         store
             .checkpoint("run_reference", &FrameKey::new("fk1:tag").unwrap())
@@ -534,12 +570,12 @@ fn actual_local_connector_advances_compiled_call_if_confinement_is_available() {
     let pin = pin(LOCAL, 2);
     let (program, mut store) = setup(path, LOCAL_SOURCE, LOCAL, &pin);
     let worker = path.join("worker");
+    let workspace = std::env::var_os("AF_WORKSPACE_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
     assert!(
         Command::new("cc")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/approval/connector.c"
-            ))
+            .arg(workspace.join("crates/afl-engine/tests/approval/connector.c"))
             .arg("-o")
             .arg(&worker)
             .status()

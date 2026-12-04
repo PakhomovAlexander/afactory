@@ -60,12 +60,17 @@ fn sign(key: &SigningKey, bytes: &[u8]) -> String {
     )
 }
 
-fn validate(name: &str, value: &Value) {
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../schemas/afl-{name}-v1.json"));
+fn validator(name: &str) -> jsonschema::Validator {
+    let root = std::env::var_os("AF_WORKSPACE_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    let path = root.join(format!("schemas/afl-{name}-v1.json"));
     let schema: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    let validator = jsonschema::validator_for(&schema).unwrap();
-    assert!(validator.is_valid(value), "{name}: {value}");
+    jsonschema::validator_for(&schema).unwrap()
+}
+
+fn validate(name: &str, value: &Value) {
+    assert!(validator(name).is_valid(value), "{name}: {value}");
 }
 
 impl Fixture {
@@ -97,19 +102,28 @@ reviewers = ["{APPROVER}"]
 [packages."@std/control@1"]
 allowed_ops = ["decide"]
 allowed_effect_classes = ["pure"]
+
+[packages."@af/git@1"]
+allowed_ops = ["tag"]
+allowed_effect_classes = ["reconcilable_mutation"]
 "#,
             public(&fixture.starter),
             public(&fixture.approver)
         );
         let mut body = heading;
-        for workflow in ["simple", "gated", "unavailable"] {
+        for workflow in ["simple", "gated", "unavailable", "publish"] {
             use std::fmt::Write as _;
+            let operations = if workflow == "publish" {
+                r#"["@af/git@1.tag@1"]"#
+            } else {
+                r#"["@std/control@1.decide@1"]"#
+            };
             writeln!(
                 body,
                 r#"
 [workflows.{workflow}]
 repositories = ["local/example"]
-allowed_ops = ["@std/control@1.decide@1"]
+allowed_ops = {operations}
 allow_self_approval = false
 quorum_group = "reviewers"
 minimum_quorum = 1
@@ -174,7 +188,11 @@ root = "{}"
             ])
             .env("AF_TEST_AFL_ARGS", serde_json::to_string(&argv).unwrap())
             .env("AF_TEST_AFL_HOST_FILE", self.dir.path().join("host.toml"))
+            .env("HOME", self.dir.path())
             .env("XDG_STATE_HOME", self.dir.path().join("state"))
+            .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
+            .env("XDG_CACHE_HOME", self.dir.path().join("cache"))
+            .env("XDG_DATA_HOME", self.dir.path().join("data"))
             .current_dir(self.dir.path())
             .stdin(if stdin.is_some() {
                 Stdio::piped()
@@ -249,6 +267,20 @@ fn signed_requester_and_structural_result_survive_fresh_processes() {
         None,
     );
     validate("auth-challenge", &challenge);
+    let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+    let preimage: Value = serde_json::from_str(canonical).unwrap();
+    validate("auth-challenge-preimage", &preimage);
+    assert!(!validator("auth-challenge").is_valid(&preimage));
+    assert!(!validator("auth-challenge-preimage").is_valid(&challenge));
+    assert_eq!(challenge["sha256"], digest(canonical.as_bytes()));
+    assert_eq!(challenge["nonce"], preimage["nonce"]);
+    assert_eq!(challenge["pin_digest"], preimage["run"]["pin_digest"]);
+    assert_eq!(challenge["inputs_digest"], preimage["run"]["inputs_digest"]);
+    assert_eq!(challenge["on_behalf_of"], preimage["run"]["on_behalf_of"]);
+    assert_eq!(
+        challenge["expires_at_ms"].to_string(),
+        preimage["expires_at_ms"]["$i64"].as_str().unwrap()
+    );
     let bytes = challenge["canonical_preimage_jcs"]
         .as_str()
         .unwrap()
@@ -442,4 +474,52 @@ workflow unavailable {
     assert_eq!(rejected["diagnostics"][0]["code"], "E0901");
     let rejected = f.json(&["compile", "pipeline.afl", "--opt=default"], 1, None);
     assert_eq!(rejected["diagnostics"][0]["code"], "E0901");
+}
+
+#[test]
+fn unavailable_publisher_is_refused_before_preparing_approval() {
+    let f = Fixture::new();
+    f.write(
+        "inputs.json",
+        r#"{"repo":"local/example","target_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+    );
+    let pin = f.pin(
+        r#"afl 1
+import "@af/git@1" as git
+workflow publish {
+  inputs { repo: git.RepoSlug, target_sha: git.Sha }
+  limits { max_wall: 6m, max_active_wall: 3m }
+  step approve = decide(choice: ["ok", "no"], authorized_choices: ["ok"], quorum: 1 of policy.reviewers, expires: 2m, bind: [in.repo, in.target_sha])
+  require approve is "ok" else cancel("Tag declined")
+  step tag = call git.tag@1(repo: in.repo, sha: in.target_sha, endorse_with: approve, timeout: 1m)
+  outputs { commit_sha: tag.commit_sha }
+}
+"#,
+        true,
+    );
+    let status = f.json(&["start", &pin, "--inputs", "inputs.json"], 1, None);
+    validate("run-status", &status);
+    assert_eq!(status["status"], "failed");
+    assert!(
+        status["reason"]
+            .as_str()
+            .unwrap()
+            .contains("adapter unavailable for @af/git@1.tag@1")
+    );
+    let state = State(f.dir.path().join("state/afl"));
+    let store = state
+        .store(false)
+        .unwrap_or_else(|err| panic!("{}", err.message));
+    let run_id = status["run_id"].as_str().unwrap();
+    assert!(
+        approval::waiting_decision(&store, run_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .checkpoint(run_id, &FrameKey::new("fk1:tag").unwrap())
+            .unwrap()
+            .is_none()
+    );
 }
