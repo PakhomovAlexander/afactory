@@ -321,7 +321,7 @@ fn refuse_billing<T>(outputs: &mut Result<T, String>, refusal: &str) {
 /// malformed reply or a Provider failure, whatever words the Worker's failure carries.
 pub(crate) fn attempt_wall_reached(attempt: &PreparedTaskAttempt, error: &str) -> bool {
     let now = af_store::store::task::now().unwrap_or(0);
-    af_runner::model::names_timed_out(error) || now >= attempt.reservation().deadline_unix_ms
+    af_runner::model::names_timed_out(error) || now >= attempt.host_deadline_unix_ms()
 }
 
 fn artifact_map(values: &BTreeMap<String, ArtifactInputV1>) -> ArtifactMap {

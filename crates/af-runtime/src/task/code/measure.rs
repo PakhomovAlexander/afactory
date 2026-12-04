@@ -223,7 +223,7 @@ impl CodeTaskDomain {
         toolchain_id: &mut Option<String>,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Repetition, String> {
-        let deadline = attempt.reservation().deadline_unix_ms;
+        let deadline = attempt.host_deadline_unix_ms();
         let started = now_ms()?;
         let never_started = |detail: &str| {
             Repetition::Failed(

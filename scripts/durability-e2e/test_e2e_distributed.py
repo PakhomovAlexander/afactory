@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import base64
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -856,6 +858,52 @@ class LargeBundleCeiling(unittest.TestCase):
 class CrossHostClockSkew(unittest.TestCase):
     """Clock skew guard: minor cross-host lag completes; excessive lag fails closed."""
 
+    def _shift_input_bundle_forward(self, root, confirmed, skew_ms):
+        """Shift post-opening events in the confirmed input bundle forward by `skew_ms`."""
+        input_pkg = confirmed["execution"]["input"]
+        version = input_pkg["version"]
+        bundle = json.loads((root / "a" / version).read_bytes())
+        # Shift post-opening events (sequence >= 1) forward so the Task's immutable
+        # opening owner digest stays identical while `last_time` / `lease_until` run ahead
+        # of the remote worker by skew_ms.
+        for event in bundle["events"]:
+            if event["sequence"] == 0:
+                continue
+            payload = event["payload"]
+            if "now_unix_ms" in payload:
+                payload["now_unix_ms"] += skew_ms
+            change = payload.get("change")
+            if isinstance(change, dict) and "lease_until_unix_ms" in change:
+                change["lease_until_unix_ms"] += skew_ms
+        shifted = json.dumps(bundle, separators=(",", ":")).encode("utf-8")
+        new_cid = receipts.content_id(shifted)
+        new_len = len(shifted)
+        for node in ("a", "d", "c"):
+            (root / node / version).write_bytes(shifted)
+        state_path = root / "curl.json"
+        data = json.loads(state_path.read_bytes())
+        for key, row in data["rows"].items():
+            val = json.loads(base64.b64decode(row["value"]))
+            changed = False
+            if key.endswith("/direct-dispatch/pagination-cli"):
+                val["input"]["content_id"] = new_cid
+                val["input"]["length"] = new_len
+                changed = True
+            elif key.endswith("/artifact-index") and version in val.get("versions", {}):
+                entry = val["versions"][version]
+                entry["object"]["content_id"] = new_cid
+                entry["object"]["length"] = new_len
+                for node in list(entry["state"]["receipts"]):
+                    placement = json.loads((root / node / "placement.json").read_text(encoding="utf-8"))
+                    entry["state"]["receipts"][node] = base.sign(
+                        root / node / "signing", receipts.SIGNING_DOMAIN,
+                        receipts.signed_bytes(entry["object"], placement),
+                    )
+                changed = True
+            if changed:
+                row["value"] = base64.b64encode(json.dumps(val).encode("utf-8")).decode("ascii")
+        state_path.write_text(json.dumps(data), encoding="utf-8")
+
     def _run_skew_case(self, skew_ms, *, expect_success):
         with cluster_trial(budget=200_000) as (trial, root):
             repo = make_git_pagination_repo(trial, root)
@@ -872,52 +920,7 @@ class CrossHostClockSkew(unittest.TestCase):
                 "--context", "lab", "--json",
                 cwd=repo, worker_state=coord_state,
             )))
-            # Shift the confirmed input bundle timestamps forward on the replica plane to
-            # simulate a coordinator host whose wall clock runs ahead of the remote worker.
-            input_pkg = confirmed["execution"]["input"]
-            version = input_pkg["version"]
-            bundle = json.loads((root / "a" / version).read_bytes())
-            # Shift post-opening events (sequence >= 1) forward so the Task's immutable
-            # opening owner digest stays identical while `last_time` / `lease_until` run ahead
-            # of the remote worker by skew_ms.
-            for event in bundle["events"]:
-                if event["sequence"] == 0:
-                    continue
-                payload = event["payload"]
-                if "now_unix_ms" in payload:
-                    payload["now_unix_ms"] += skew_ms
-                change = payload.get("change")
-                if isinstance(change, dict) and "lease_until_unix_ms" in change:
-                    change["lease_until_unix_ms"] += skew_ms
-            shifted = json.dumps(bundle, separators=(",", ":")).encode("utf-8")
-            new_cid = receipts.content_id(shifted)
-            new_len = len(shifted)
-            # Re-write shifted input bundle onto all replicas and update metadata object digest.
-            for node in ("a", "d", "c"):
-                (root / node / version).write_bytes(shifted)
-            state_path = root / "curl.json"
-            data = json.loads(state_path.read_bytes())
-            for key, row in data["rows"].items():
-                val = json.loads(base64.b64decode(row["value"]))
-                changed = False
-                if key.endswith("/direct-dispatch/pagination-cli"):
-                    val["input"]["content_id"] = new_cid
-                    val["input"]["length"] = new_len
-                    changed = True
-                elif key.endswith("/artifact-index") and version in val.get("versions", {}):
-                    entry = val["versions"][version]
-                    entry["object"]["content_id"] = new_cid
-                    entry["object"]["length"] = new_len
-                    for node in list(entry["state"]["receipts"]):
-                        placement = json.loads((root / node / "placement.json").read_text(encoding="utf-8"))
-                        entry["state"]["receipts"][node] = base.sign(
-                            root / node / "signing", receipts.SIGNING_DOMAIN,
-                            receipts.signed_bytes(entry["object"], placement),
-                        )
-                    changed = True
-                if changed:
-                    row["value"] = base64.b64encode(json.dumps(val).encode("utf-8")).decode("ascii")
-            state_path.write_text(json.dumps(data), encoding="utf-8")
+            self._shift_input_bundle_forward(root, confirmed, skew_ms)
 
             compute_res = trial.invoke(
                 "cluster", "worker", "run", "pagination-cli", "--context", "lab",
@@ -975,6 +978,90 @@ class CrossHostClockSkew(unittest.TestCase):
         self._run_skew_case(5_000, expect_success=True)
         # 45s exceeds the 30s cross-host skew limit while staying inside the 60s opening lease.
         self._run_skew_case(45_000, expect_success=False)
+
+    def test_lagging_host_respects_declared_attempt_wall(self):
+        """A lagging host (10 s behind) must NOT extend a 1.5 s Attempt wall to 11.5 s."""
+        with cluster_trial(budget=200_000) as (trial, root):
+            repo = make_git_pagination_repo(trial, root)
+            impl_dir = repo / ".af/task-packages/fixture/implementer"
+            manifest_path = impl_dir / "worker.toml"
+            manifest_path.write_text(
+                manifest_path.read_text(encoding="utf-8").replace("wall_ms = 5000", "wall_ms = 1500"),
+                encoding="utf-8",
+            )
+            # Sleep 4.5 s: well above the 1.5 s declared Attempt wall, but well below the
+            # 11.5 s window that would exist if the 10 s clock-floor lag leaked into Worker timeout.
+            (impl_dir / "worker.py").write_text(
+                "import json, sys, time\n"
+                "json.load(sys.stdin)\n"
+                "time.sleep(4.5)\n"
+                "open('pagination.py', 'w').write('def paginate(items, offset=0, limit=2):\\n    return items[offset:offset+limit]\\n')\n"
+                "print(json.dumps({'schema': 'af.worker-reply/1', 'outputs': {'report': [{'summary': 'too slow'}]}}))\n",
+                encoding="utf-8",
+            )
+            # Recompute fixture/implementer package digest matching af_pipeline_config::lock.
+            domain_content = b"review.kernel/content-id/v1\x00"
+            listed = {}
+            for path in sorted(impl_dir.rglob("*")):
+                if path.is_file():
+                    rel = path.relative_to(impl_dir).as_posix()
+                    listed[rel] = f"sha256:{hashlib.sha256(domain_content + path.read_bytes()).hexdigest()}"
+            payload = json.dumps(
+                {"files": listed, "kind": "reviewer-package@1"},
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            new_digest = f"sha256:{hashlib.sha256(domain_content + payload).hexdigest()}"
+            catalog_path = repo / ".af/task-catalog.toml"
+            catalog_text = catalog_path.read_text(encoding="utf-8")
+            old_marker = '[packages."fixture/implementer"]\nversion = "1.0.0"\ndigest = "'
+            start = catalog_text.index(old_marker) + len(old_marker)
+            end = catalog_text.index('"', start)
+            catalog_path.write_text(
+                catalog_text[:start] + new_digest + catalog_text[end:],
+                encoding="utf-8",
+            )
+            for args in (("add", "."), ("commit", "-q", "-m", "slow implementer 1.5s wall")):
+                trial.require(trial.invoke(*args, cwd=repo, git=True))
+
+            coord_state = root / "coord-state"
+            register_workers(trial)
+            plan = json.loads(trial.require(trial.invoke(
+                "task", "plan", "--file", "ticket.json", "--context", "lab",
+                "--require-host", "root.nodes.check=builder-host", "--json",
+                cwd=repo, worker_state=coord_state,
+            )))
+            confirmed = json.loads(trial.require(trial.invoke(
+                "task", "run", "pagination-cli", "--confirm-plan", plan["plan_id"],
+                "--context", "lab", "--json",
+                cwd=repo, worker_state=coord_state,
+            )))
+            self._shift_input_bundle_forward(root, confirmed, 10_000)
+
+            started = time.monotonic()
+            compute_res = trial.invoke(
+                "cluster", "worker", "run", "pagination-cli", "--context", "lab",
+                "--worker", "compute", "--epoch", "1",
+                worker_state=root / "worker-compute",
+            )
+            elapsed = time.monotonic() - started
+            after = json.loads(trial.require(trial.invoke(
+                "task", "show", "pagination-cli", "--context", "lab", "--json",
+            )))
+            # The 1.5 s Attempt wall must kill the 4.5 s worker well before it could finish;
+            # it must NEVER produce a candidate stage.
+            self.assertNotIn(
+                "candidate",
+                after.get("execution", {}).get("stage", {}),
+                (
+                    f"lagging host extended Attempt wall and allowed 4.5s worker to succeed "
+                    f"(elapsed={elapsed:.2f}s, status={after}, stderr={compute_res.stderr})"
+                ),
+            )
+            self.assertLess(
+                elapsed, 8.0,
+                f"expected 1.5s Attempt wall enforcement, but worker took {elapsed:.2f}s",
+            )
 
 
 if __name__ == "__main__":

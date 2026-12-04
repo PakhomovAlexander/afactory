@@ -88,7 +88,7 @@ impl ProviderTaskDomain<'_> {
                 .duration_since(UNIX_EPOCH)
                 .map_err(|e| e.to_string())?
                 .as_millis() as u64;
-            let remaining = attempt.reservation().deadline_unix_ms.saturating_sub(now);
+            let remaining = attempt.host_deadline_unix_ms().saturating_sub(now);
             if remaining == 0 {
                 return Err("Provider admission deadline expired".into());
             }

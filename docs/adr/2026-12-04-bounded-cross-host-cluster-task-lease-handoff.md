@@ -47,11 +47,17 @@ released its lease.
    clock lags `state.last_time` by at most `EventStore::MAX_CLUSTER_CLOCK_SKEW_MS`, the Store
    stamps `LeaseTaken` at `state.last_time`. If lag exceeds 30,000 ms, the Store refuses the
    acquisition fail-closed with an explicit skew diagnostic.
-3. **Monotonic same-writer operations.** Once a live writer holds its lease, `renew_task_lease`,
-   `reserve_task_attempt`, and `check_started_attempt` consistently apply the writer's monotonic
-   `state.lease_time(...)` (advancing `lease_until` past both `state.lease_until` and the
-   monotonic time on renewal, and passing monotonic `time` to budget preparation and attempt
-   liveness checks).
+3. **Monotonic same-writer operations and exact host Attempt walls.** Once a live writer holds
+   its lease, `renew_task_lease`, `reserve_task_attempt`, and `check_started_attempt`
+   consistently apply the writer's monotonic `state.lease_time(...)` (advancing `lease_until`
+   past both `state.lease_until` and the monotonic time on renewal, and passing monotonic `time`
+   to budget preparation and attempt liveness checks). Because `reserve_task_attempt` computes
+   the journal reservation deadline at the floored policy time, `ReservedTaskAttempt` and
+   `PreparedTaskAttempt` also carry `host_deadline_unix_ms` (subtracting the applied
+   `time - local_now` floor offset from `reservation.deadline_unix_ms`). Runtime execution
+   timeouts (`af-runtime`) and `check_task_attempt_current` enforce `host_deadline_unix_ms`
+   against the executing host's wall clock so admitted cluster lag can never extend a Worker's
+   physical execution time beyond its declared Attempt wall.
 4. **Unchanged strict boundaries.** Local `EventStore::take_task_lease`, active-lease takeover
    fencing (`state.lease_until > state.last_time`), expired leases, Task collection, and finished
    Tasks retain ADR-0128's strict host-clock rules unchanged.

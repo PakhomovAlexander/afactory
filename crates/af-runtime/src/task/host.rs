@@ -980,8 +980,7 @@ impl<'a> CapturedTaskHost<'a> {
                 .map_err(|e| e.to_string())?
                 .as_millis() as u64;
             let remaining = attempt
-                .reservation()
-                .deadline_unix_ms
+                .host_deadline_unix_ms()
                 .checked_sub(now)
                 .filter(|ms| *ms > 0)
                 .ok_or("Worker deadline expired before process start")?;
@@ -1009,7 +1008,7 @@ impl<'a> CapturedTaskHost<'a> {
                     &worker.contract,
                     sandbox,
                     worker.signature.effects.contains("write-source"),
-                    attempt.reservation().deadline_unix_ms,
+                    attempt.host_deadline_unix_ms(),
                     cancellation,
                 )?
             } else {

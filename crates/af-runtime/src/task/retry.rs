@@ -83,7 +83,7 @@ impl Retries {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_millis() as u64);
-        let left = attempt.reservation().deadline_unix_ms.saturating_sub(now);
+        let left = attempt.host_deadline_unix_ms().saturating_sub(now);
         if Duration::from_millis(left) <= wait {
             return Err("its wall would be spent before the next call".into());
         }

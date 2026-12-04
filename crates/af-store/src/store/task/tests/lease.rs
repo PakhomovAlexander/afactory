@@ -895,3 +895,74 @@ fn cluster_handoff_lease_tolerates_bounded_clock_skew_and_refuses_excessive_or_a
         );
     });
 }
+
+#[test]
+fn cluster_handoff_preserves_attempt_wall_on_lagging_host() {
+    let mut f = Fixture::new(false).with_execution_graph();
+    // Coordinator opens, proposes, admits, and cleanly releases at t = 100_000.
+    test_clock::with_time(100_000, |_| {
+        let lease = f.open();
+        f.propose(&lease);
+        f.store
+            .admit_task_plan(&f.cas, &lease, &f.authority)
+            .unwrap();
+        f.record_execution_inputs(&lease);
+        f.store.release_task_lease(&f.cas, &lease).unwrap();
+    });
+    let wall_ms = f.state().execution.as_ref().unwrap().graph.allowances["root.nodes.write"]
+        .wall_ms_per_attempt;
+    assert!(wall_ms > 0);
+    assert_eq!(f.state().last_time, 100_000);
+
+    // A lagging cluster host (5 s behind, local_now = 95_000) takes the cleanly released lease
+    // and reserves an Attempt. The journal reservation uses the monotonic floored time (100_000),
+    // while `host_deadline_unix_ms` subtracts the 5 s lag floor so physical execution never
+    // exceeds `wall_ms`.
+    let (handoff, prepared) = test_clock::with_time(95_000, |_| {
+        let handoff = f
+            .store
+            .take_cluster_task_lease(&f.cas, "task-1", "worker-lagging", 60_000)
+            .unwrap();
+        let reserved = f
+            .store
+            .reserve_task_attempt(&f.cas, &handoff, "root.nodes.write", &f.authority)
+            .unwrap();
+        assert_eq!(reserved.reservation().deadline_unix_ms, 100_000 + wall_ms);
+        assert_eq!(reserved.host_deadline_unix_ms(), 95_000 + wall_ms);
+        let context_id = f
+            .cas
+            .put_json(&serde_json::json!({ "context": "lagging-host-wall-check" }))
+            .unwrap();
+        let prepared = f
+            .store
+            .bind_task_attempt_context(&f.cas, &handoff, &reserved, &context_id, &f.authority)
+            .unwrap();
+        assert_eq!(prepared.host_deadline_unix_ms(), 95_000 + wall_ms);
+        f.store
+            .start_task_attempt(&f.cas, &handoff, &prepared, &f.authority)
+            .unwrap();
+        (handoff, prepared)
+    });
+
+    // At 1 ms before the host's physical Attempt wall, the Attempt is still current.
+    test_clock::with_time(95_000 + wall_ms - 1, |_| {
+        f.store
+            .check_task_attempt_current(&f.cas, &handoff, &prepared, &f.authority)
+            .unwrap();
+    });
+
+    // At the host's physical Attempt wall (still 5 s ahead of the floored journal deadline!),
+    // `check_task_attempt_current` must refuse further effects.
+    test_clock::with_time(95_000 + wall_ms, |_| {
+        let error = f
+            .store
+            .check_task_attempt_current(&f.cas, &handoff, &prepared, &f.authority)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Task Attempt is not current started work"),
+            "{error}"
+        );
+    });
+}

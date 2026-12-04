@@ -199,6 +199,10 @@ pub struct ReservedTaskAttempt {
     id: String,
     node: String,
     reservation: TaskReservation,
+    /// Attempt deadline in the reserving host's wall clock: equals `reservation.deadline_unix_ms`
+    /// unless the Store applied a monotonic clock floor on a lagging cluster host, in which case
+    /// the floor offset is subtracted so physical execution never exceeds the declared Attempt wall.
+    host_deadline_unix_ms: u64,
     feedback_ids: Vec<String>,
 }
 
@@ -218,6 +222,9 @@ impl ReservedTaskAttempt {
     pub fn reservation(&self) -> &TaskReservation {
         &self.reservation
     }
+    pub fn host_deadline_unix_ms(&self) -> u64 {
+        self.host_deadline_unix_ms
+    }
     pub fn invocation_id(&self) -> &str {
         &self.invocation_id
     }
@@ -234,6 +241,8 @@ pub struct PreparedTaskAttempt {
     id: String,
     node: String,
     reservation: TaskReservation,
+    /// Attempt deadline in the executing host's wall clock (see [`ReservedTaskAttempt`]).
+    host_deadline_unix_ms: u64,
     context_id: String,
 }
 
@@ -256,6 +265,9 @@ impl PreparedTaskAttempt {
     }
     pub fn reservation(&self) -> &TaskReservation {
         &self.reservation
+    }
+    pub fn host_deadline_unix_ms(&self) -> u64 {
+        self.host_deadline_unix_ms
     }
     pub fn context_id(&self) -> &str {
         &self.context_id
@@ -1953,8 +1965,11 @@ impl EventStore {
             .invocations
             .get(node)
             .ok_or_else(|| conflict("Unknown Task invocation"))?;
-        let time = state.lease_time(&lease.writer, lease.epoch, now()?);
+        let local_now = now()?;
+        let time = state.lease_time(&lease.writer, lease.epoch, local_now);
         let reservation = execution.budget.prepare(node, time).map_err(conflict)?;
+        let clock_floor_ms = time.saturating_sub(local_now);
+        let host_deadline_unix_ms = reservation.deadline_unix_ms.saturating_sub(clock_floor_ms);
         let attempt = execution.ledger.dispatch(node);
         let reserved = ReservedTaskAttempt {
             task_id: lease.task_id.clone(),
@@ -1964,6 +1979,7 @@ impl EventStore {
             id: attempt.0,
             node: node.into(),
             reservation,
+            host_deadline_unix_ms,
             feedback_ids: execution.retry_feedback(node),
         };
         let fresh = if callback {
@@ -2034,6 +2050,7 @@ impl EventStore {
             id: attempt.id.clone(),
             node: attempt.node.clone(),
             reservation: attempt.reservation.clone(),
+            host_deadline_unix_ms: attempt.host_deadline_unix_ms,
             context_id: context_id.into(),
         })
     }
@@ -2117,11 +2134,13 @@ impl EventStore {
             .as_ref()
             .expect("checked prepared execution")
             .attempts[attempt.id()];
+        let local_now = now()?;
         if !recorded.started
             || recorded.released
             || recorded.settlement.is_some()
-            || state.lease_time(&lease.writer, lease.epoch, now()?)
+            || state.lease_time(&lease.writer, lease.epoch, local_now)
                 >= recorded.reservation.deadline_unix_ms
+            || local_now >= attempt.host_deadline_unix_ms
         {
             return Err(conflict("Task Attempt is not current started work"));
         }
