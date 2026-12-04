@@ -1,6 +1,7 @@
 use crate::common::{af, err, out, sha256_hex};
 use crate::schemas::{valid, validator};
 use serde_json::Value;
+use std::path::PathBuf;
 
 const QUICKSTART: &str = include_str!("../../../afl-lang/tests/fixtures/quickstart.afl");
 const MISSING: &str = include_str!("../../../afl-ir/tests/fixtures/missing-authorized-choices.afl");
@@ -135,7 +136,13 @@ fn lang(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-const SIM_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../afl-lang/tests/fixtures");
+fn sim_fixtures() -> PathBuf {
+    std::env::var_os("AF_WORKSPACE_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .join("crates/afl-lang/tests/fixtures")
+}
+
 const ISSUE_SUITE: &str =
     include_str!("../../../afl-lang/tests/fixtures/af-dev-issue.afl.sim.json");
 const REVIEW_SUITE: &str =
@@ -525,9 +532,10 @@ fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
     for fixture in [ISSUE_SUITE, REVIEW_SUITE] {
         valid(&schema, &serde_json::from_str(fixture).unwrap());
     }
-    let issue = format!("{SIM_FIXTURES}/af-dev-issue.afl.sim.json");
+    let fixtures = sim_fixtures();
+    let issue = fixtures.join("af-dev-issue.afl.sim.json");
     // A source argument discovers its neighboring suite.
-    let review = format!("{SIM_FIXTURES}/review-pipeline.afl");
+    let review = fixtures.join("review-pipeline.afl");
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("no-store");
     std::fs::write(&store, "").unwrap();
@@ -535,9 +543,9 @@ fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
         af().current_dir(dir.path())
             .env("XDG_STATE_HOME", &store)
             .env("AF_VERSION", "unavailable")
-            .args([
-                "lang", "test", "--faults", &issue, &review, "--seed", seeds, "--json",
-            ])
+            .args(["lang", "test", "--faults"])
+            .args([&issue, &review])
+            .args(["--seed", seeds, "--json"])
             .output()
             .unwrap()
     };
@@ -842,6 +850,12 @@ fn check_and_validate_accept_identity_ir_and_refuse_tampered_or_open_documents()
 fn offline_help_explain_and_deferred_commands_follow_closed_contracts() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+    let usage = success(lang(root, &["--help"]));
+    assert!(usage.contains("Usage: af lang"), "{usage}");
+    assert!(
+        usage.contains("Show the AFL catalog or a language construct"),
+        "{usage}"
+    );
     let help = validator("afl-help-v1.json");
     let catalog: Value = serde_json::from_str(&success(lang(root, &["help", "--json"]))).unwrap();
     valid(&help, &catalog);

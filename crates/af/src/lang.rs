@@ -29,29 +29,39 @@ pub(crate) enum Command {
     Test(simulation::TestArgs),
     /// Verify source and run its neighboring simulation suite
     Dev {
+        /// AFL source file with a neighboring .afl.sim.json suite
         file: PathBuf,
+        /// Print diagnostics or the simulation report as JSON
         #[arg(long)]
         json: bool,
     },
     /// Explain an AFL diagnostic
     Explain {
+        /// AFL diagnostic code, such as E0506
         code: String,
+        /// Print the diagnostic explanation as JSON
         #[arg(long)]
         json: bool,
     },
     /// Show the AFL catalog or a language construct
     Help {
+        /// Language construct to explain; omit to list the AFL catalog
         construct: Option<String>,
+        /// Print the AFL catalog or construct reference as JSON
         #[arg(long)]
         json: bool,
     },
     /// Report availability of restarting a live run
     Restart {
+        /// ID of the run requested for restart
         run_id: PathBuf,
+        /// New workflow pin requested for the restart
         #[arg(long)]
         pin: String,
+        /// Step from which to request the restart
         #[arg(long)]
         from: String,
+        /// Print the availability diagnostic as JSON
         #[arg(long)]
         json: bool,
     },
@@ -91,7 +101,9 @@ pub(crate) enum PackageCommand {
 
 #[derive(Debug, Args)]
 pub(crate) struct DeferredPackage {
+    /// Package selector or bundle path for the requested operation
     arg: PathBuf,
+    /// Print the availability diagnostic as JSON
     #[arg(long)]
     json: bool,
 }
