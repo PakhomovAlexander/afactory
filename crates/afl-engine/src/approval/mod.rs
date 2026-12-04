@@ -60,7 +60,7 @@ pub enum Error {
     #[error(transparent)]
     Toml(#[from] toml::de::Error),
     #[error(transparent)]
-    Canonical(#[from] af_store::CanonicalError),
+    Canonical(#[from] af_contracts::canonical_json::CanonicalError),
 }
 
 /// Current host authority for one API call. The revocation set is an additive

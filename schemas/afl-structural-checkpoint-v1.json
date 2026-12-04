@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-structural-checkpoint:1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "control"
+  ],
+  "properties": {
+    "schema": {
+      "const": "afl/structural-checkpoint@1"
+    },
+    "control": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "transition"
+          ],
+          "properties": {
+            "transition": {
+              "enum": [
+                "next"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "transition",
+            "value"
+          ],
+          "properties": {
+            "transition": {
+              "enum": [
+                "bind",
+                "emit",
+                "continue",
+                "break"
+              ]
+            },
+            "value": {}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "transition",
+            "value"
+          ],
+          "properties": {
+            "transition": {
+              "enum": [
+                "cancelled",
+                "escalated"
+              ]
+            },
+            "value": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

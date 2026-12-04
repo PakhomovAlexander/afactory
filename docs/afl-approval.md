@@ -63,3 +63,15 @@ The Rust API is the entry point in this source snapshot. The host is responsible
 for resolving the verified Pin, mapping platform identities, and enforcing Git
 preconditions when dispatching. Public wire examples are under
 [`fixtures/afl-approval`](../fixtures/afl-approval).
+
+## Structural replay
+
+The engine's `reducer::Program` API takes a loaded package closure and compiles its
+verified IR. It writes an `afl/structural-run@1` header that binds the IR and closure
+digests, input values, and policy values. Resume loads the recorded bindings
+and verifies the same program and closure digests. Completed structural frames use `afl/structural-checkpoint@1`
+records, with iteration epochs in the keys of nested revise frames.
+
+This entry point evaluates structural IR and refuses live call and decision
+boundaries. The approval API above requires separately admitted host and
+connector authority before dispatch.

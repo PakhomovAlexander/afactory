@@ -433,7 +433,7 @@ name = "afl-engine"
 version = "0.15.3-rc.9"
 dependencies = [
  "af-contracts",
- "af-store",
+ "afl-ir",
  "base64",
  "chrono",
  "ed25519-dalek",

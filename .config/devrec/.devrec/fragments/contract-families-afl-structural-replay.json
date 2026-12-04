@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "contract-families-afl-structural-replay",
+  "name": "contract-families-afl-structural-replay",
+  "kind": "docs",
+  "title": "AFL structural replay contracts",
+  "body": "{\n  \"name\": \"afl-structural-replay\",\n  \"reader_writer\": [\n    \"crates/afl-engine/src/reducer/mod.rs\"\n  ],\n  \"semantic_owner\": [\n    \"crates/afl-engine/src/reducer/mod.rs\",\n    \"crates/afl-engine/src/reducer/expression.rs\"\n  ],\n  \"tests\": [\n    \"crates/afl-engine/tests/reducer.rs\"\n  ],\n  \"schemas\": [\n    \"schemas/afl-structural-checkpoint-v1.json\",\n    \"schemas/afl-structural-run-v1.json\"\n  ]\n}",
+  "revision": 1,
+  "revises": null,
+  "retired": false,
+  "supersedes": [],
+  "depends_on": [],
+  "conflicts_with": [],
+  "metadata": {
+    "family": "contract-families",
+    "key": "afl-structural-replay"
+  },
+  "sections": [],
+  "accepted": false,
+  "performance": null,
+  "provenance": null
+}
