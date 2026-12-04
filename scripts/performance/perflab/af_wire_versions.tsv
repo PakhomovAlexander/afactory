@@ -20,3 +20,4 @@ TASK_PROVIDER_CONTRACTS	task-provider-contracts	resource	1
 TASK_PLAN_CONTRACTS	task-plan-contracts	resource	1
 TASK_RESULT_CONTRACTS	task-result-contracts	resource	1
 TASK_REVIEW_CONTRACTS	task-review-contracts	resource	1
+DOCUMENT_SCHEMA	document	schema	af.document/3

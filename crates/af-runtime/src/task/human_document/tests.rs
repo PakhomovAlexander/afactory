@@ -201,7 +201,7 @@ fn a_line_start_word_that_opens_no_block_stays_verbatim() {
     // Seven `#` open no heading, and a word past the first is never a line's first.
     assert_eq!(inline("####### seven", true), "####### seven");
     assert_eq!(inline("- item", false), "- item");
-    // The canonical `af.document/2` bytes keep the rule they were recorded with: a Document is
+    // The canonical `af.document/3` bytes keep the rule they were recorded with: a Document is
     // accepted only when its draft renders to them again.
     assert_eq!(canonical_inline("-foo", true), "\\-foo");
     assert_eq!(canonical_inline("!wow", true), "\\!wow");
@@ -1402,7 +1402,7 @@ fn a_verified_report_shows_its_result_review_and_only_safe_source_links() {
     assert!(!markdown.contains("sha256:"), "{markdown}");
     assert!(!markdown.contains("af/Document"), "{markdown}");
     assert!(!markdown.contains("schema"), "{markdown}");
-    // The canonical report escapes only markup (`af.document/2`): a path and its punctuation
+    // The canonical report escapes only markup (`af.document/3`): a path and its punctuation
     // read as written there too.
     let document: DocumentV1 =
         serde_json::from_value(chain.cas.get_artifact(&chain.document_id).unwrap().payload)
