@@ -48,7 +48,7 @@ def write(root, declaration):
 class Bootstrap(unittest.TestCase):
     def test_sealed_checkouts_share_verified_host_build_with_restricted_nextest_path(self):
         with tempfile.TemporaryDirectory(prefix='af-devrec-bootstrap-') as temporary:
-            base = Path(temporary)
+            base = Path(temporary).resolve()
             roots = [base / 'first checkout', base / 'second checkout']
             for root in roots:
                 scripts = root / 'scripts'
