@@ -220,6 +220,12 @@ perf-dev-flow-probe:
 	cargo build --locked --example perf-supervisor
 	python3 -I scripts/performance/tests/contained_flow_probe.py --supervisor target/debug/examples/perf-supervisor
 
+# Fast hermetic distributed cluster E2E suite (model workers, reviewed pipelines, replica
+# lock contention, large-repo bundle bounds, and cross-host clock skew resilience).
+.PHONY: e2e-distributed
+e2e-distributed:
+	$(CI_STEP) --stage tests e2e-distributed cargo test --locked -p af --test it e2e_distributed::
+
 # Cheap hermetic contracts only; normal fast/full validation also runs this coverage through
 # the audited functional test catalog. Build time and the warm nextest receipt stay separate.
 .PHONY: contract-check

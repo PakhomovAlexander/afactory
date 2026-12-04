@@ -2495,6 +2495,32 @@ impl EventStore {
         writer: &str,
         lease_ms: u64,
     ) -> Result<TaskLease, StoreError> {
+        self.take_task_lease_at(cas, task_id, writer, lease_ms, None)
+    }
+
+    /// Acquire a Task lease across hosts after the previous writer cleanly released its lease.
+    /// When the remote worker's wall clock lags the journal's last recorded timestamp by at most
+    /// `max_clock_skew_ms`, the takeover is stamped at `state.last_time` to preserve monotonic
+    /// policy time without weakening active-lease takeover fencing.
+    pub fn take_cluster_task_lease(
+        &mut self,
+        cas: &Cas,
+        task_id: &str,
+        writer: &str,
+        lease_ms: u64,
+        max_clock_skew_ms: u64,
+    ) -> Result<TaskLease, StoreError> {
+        self.take_task_lease_at(cas, task_id, writer, lease_ms, Some(max_clock_skew_ms))
+    }
+
+    fn take_task_lease_at(
+        &mut self,
+        cas: &Cas,
+        task_id: &str,
+        writer: &str,
+        lease_ms: u64,
+        max_clock_skew_ms: Option<u64>,
+    ) -> Result<TaskLease, StoreError> {
         let state = self
             .task_projection(cas, task_id)?
             .ok_or_else(|| conflict("Unknown Task"))?;
@@ -2502,7 +2528,20 @@ impl EventStore {
             .epoch
             .checked_add(1)
             .ok_or_else(|| conflict("Task epoch overflow"))?;
-        let time = now()?;
+        let local_now = now()?;
+        let time = match max_clock_skew_ms {
+            Some(limit) if local_now < state.last_time && state.lease_until <= state.last_time => {
+                let skew = state.last_time - local_now;
+                if skew > limit {
+                    return Err(conflict(format!(
+                        "Cluster host clock lags the Task journal by {skew} ms (limit {limit} ms); \
+                         synchronize host clocks"
+                    )));
+                }
+                state.last_time
+            }
+            _ => local_now,
+        };
         self.append_task_transition(
             cas,
             task_id,
@@ -2530,14 +2569,25 @@ impl EventStore {
         lease: &TaskLease,
         lease_ms: u64,
     ) -> Result<RunEvent, StoreError> {
-        let time = now()?;
+        let state = self
+            .task_projection(cas, &lease.task_id)?
+            .ok_or_else(|| conflict("Unknown Task"))?;
+        let local_now = now()?;
+        let time = state.lease_time(&lease.writer, lease.epoch, local_now);
+        let mut lease_until_unix_ms = time
+            .checked_add(lease_ms)
+            .ok_or_else(|| conflict("Task lease overflow"))?;
+        if local_now < state.last_time && lease_until_unix_ms <= state.lease_until {
+            lease_until_unix_ms = state
+                .lease_until
+                .checked_add(1)
+                .ok_or_else(|| conflict("Task lease overflow"))?;
+        }
         self.task_change(
             cas,
             lease,
             TaskChangeV1::LeaseRenewed {
-                lease_until_unix_ms: time
-                    .checked_add(lease_ms)
-                    .ok_or_else(|| conflict("Task lease overflow"))?,
+                lease_until_unix_ms,
             },
             time,
         )

@@ -777,3 +777,69 @@ fn a_provider_event_is_refused_for_an_attempt_that_is_not_running() {
     );
     assert!(f.state().provider_events.is_empty());
 }
+
+#[test]
+fn cluster_handoff_lease_tolerates_bounded_clock_skew_and_refuses_excessive_or_active_takeover() {
+    let mut f = Fixture::new(false);
+    let lease = test_clock::with_time(100_000, |_| {
+        let lease = f.open();
+        f.propose(&lease);
+        f.store.release_task_lease(&f.cas, &lease).unwrap();
+        lease
+    });
+    assert_eq!(lease.epoch, 1);
+    assert_eq!(f.state().last_time, 100_000);
+    assert_eq!(f.state().lease_until, 100_000);
+
+    // Excessive lag beyond max_clock_skew_ms is refused fail-closed.
+    test_clock::with_time(69_999, |_| {
+        let error = f
+            .store
+            .take_cluster_task_lease(&f.cas, "task-1", "worker-lag", 6_000, 30_000)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Cluster host clock lags the Task journal by 30001 ms (limit 30000 ms)"),
+            "{error}"
+        );
+    });
+
+    // Bounded minor lag (5s <= 30s) succeeds monotonically and lease renewal stays ahead of last_time.
+    let handoff = test_clock::with_time(95_000, |_| {
+        let handoff = f
+            .store
+            .take_cluster_task_lease(&f.cas, "task-1", "worker-skew", 6_000, 30_000)
+            .unwrap();
+        assert_eq!(f.state().last_time, 100_000);
+        assert_eq!(f.state().lease_until, 106_000);
+        f.store.renew_task_lease(&f.cas, &handoff, 6_000).unwrap();
+        assert_eq!(f.state().last_time, 100_000);
+        assert!(f.state().lease_until > 106_000);
+        handoff
+    });
+    assert_eq!(handoff.epoch, 2);
+
+    // Active (unreleased) lease takeover is STILL refused even within max_clock_skew_ms.
+    test_clock::with_time(99_000, |_| {
+        let error = f
+            .store
+            .take_cluster_task_lease(&f.cas, "task-1", "worker-racer", 6_000, 30_000)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Task is finished or its policy clock moved backwards")
+                || error
+                    .to_string()
+                    .contains("Task lease takeover is premature or has a stale epoch"),
+            "{error}"
+        );
+    });
+
+    // Clean release at the monotonic clock lets the next host acquire cleanly.
+    test_clock::with_time(95_500, |_| {
+        f.store.release_task_lease(&f.cas, &handoff).unwrap();
+    });
+    assert_eq!(f.state().lease_until, 100_000);
+}

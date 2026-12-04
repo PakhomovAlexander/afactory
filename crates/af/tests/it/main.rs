@@ -26,6 +26,7 @@ mod catalog_digest;
 mod cli_surface;
 mod cluster_metadata;
 mod doctor;
+mod e2e_distributed;
 mod fleet;
 mod help_examples;
 mod help_hygiene;

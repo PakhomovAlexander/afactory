@@ -1953,7 +1953,7 @@ impl EventStore {
             .invocations
             .get(node)
             .ok_or_else(|| conflict("Unknown Task invocation"))?;
-        let time = now()?;
+        let time = state.lease_time(&lease.writer, lease.epoch, now()?);
         let reservation = execution.budget.prepare(node, time).map_err(conflict)?;
         let attempt = execution.ledger.dispatch(node);
         let reserved = ReservedTaskAttempt {
@@ -2120,7 +2120,8 @@ impl EventStore {
         if !recorded.started
             || recorded.released
             || recorded.settlement.is_some()
-            || now()? >= recorded.reservation.deadline_unix_ms
+            || state.lease_time(&lease.writer, lease.epoch, now()?)
+                >= recorded.reservation.deadline_unix_ms
         {
             return Err(conflict("Task Attempt is not current started work"));
         }

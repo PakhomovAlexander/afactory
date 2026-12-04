@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::{Answer, Candidate, FinishAssignment, GateResult, WorkerPresence};
 use crate::cluster::artifacts::Object;
 
-const MAX_RAW: u64 = 45 * 1024 * 1024;
+const MAX_RAW: u64 = 180 * 1024 * 1024;
 const MAX_OBJECTS: usize = 25_000;
 
 #[derive(Deserialize, Serialize)]
@@ -237,7 +237,9 @@ pub(super) fn unpack(
     if bundle.objects.len() > MAX_OBJECTS {
         return Err("The direct Task bundle exceeds the object count limit".into());
     }
-    let cas = Cas::open(state.join("cas")).map_err(|error| error.to_string())?;
+    let cas = Cas::open(state.join("cas"))
+        .map_err(|error| error.to_string())?
+        .with_provider_catalog(crate::providers::provider_catalog()?);
     for (id, encoded) in bundle.objects {
         let bytes = STANDARD
             .decode(encoded)
@@ -265,4 +267,22 @@ pub(super) fn check_extension(
         return Err("The package changed the accepted native Task history".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_bundle_limits_admit_large_repos_above_legacy_64mib_cap_and_refuse_oversized() {
+        const LEGACY_PACKAGE: u64 = 64 * 1024 * 1024;
+        const AFACTORY_ENCODED: u64 = 75 * 1024 * 1024;
+        const LIMIT: u64 = 256 * 1024 * 1024;
+        assert_eq!(MAX_RAW, 180 * 1024 * 1024);
+        assert!(super::super::super::artifacts::bound_direct_package(LEGACY_PACKAGE + 1).is_ok());
+        assert!(super::super::super::artifacts::bound_direct_package(AFACTORY_ENCODED).is_ok());
+        assert!(super::super::super::artifacts::bound_direct_package(LIMIT).is_ok());
+        let refused = super::super::super::artifacts::bound_direct_package(LIMIT + 1).unwrap_err();
+        assert!(refused.contains("artifact size limit"), "{refused}");
+    }
 }

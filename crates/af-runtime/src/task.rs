@@ -1815,6 +1815,18 @@ impl Dispatch for TaskRuntime<'_, '_> {
         {
             return Err("Node is outside the assigned Gate".into());
         }
+        if !replayed
+            && matches!(
+                self.direct_stage,
+                Some(DirectTaskStage::ComputeBefore(gate))
+                    if gate != node.id
+                        && state
+                            .as_ref()
+                            .is_some_and(|e| e.invocations.contains_key(gate))
+            )
+        {
+            return Err("Gate awaits an independent build worker".into());
+        }
         let existing = state
             .as_ref()
             .and_then(|state| state.invocations.get(&node.id));

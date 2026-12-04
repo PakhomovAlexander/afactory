@@ -97,7 +97,7 @@ argument descriptions.
 Use a fresh physical version label when publishing a new reference, including when the
 content ID matches an older version. An exact retry reconciles a lost response. It reports
 `replayed: true` when returning the historical commit. Stage roots have a 600-second etcd
-lease. Each stream is capped at 64 MiB and the namespace admits up to 128 version labels,
+lease. Each stream is capped at 256 MiB and the namespace admits up to 128 version labels,
 including tombstones. Each replica hashes the bytes, runs the native CAS publication barrier
 and signs the exact version and placement. An etcd transaction then compares the attachment,
 placement, live staging key and index revision before publishing the reference.

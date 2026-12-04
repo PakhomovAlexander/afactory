@@ -158,6 +158,7 @@
       "cluster_metadata": "functional",
       "common": "e2e",
       "doctor": "e2e",
+      "e2e_distributed": "e2e",
       "fake_models": "e2e",
       "fleet": "e2e",
       "help_examples": "uix",
