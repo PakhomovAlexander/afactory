@@ -9,12 +9,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AFL\0");
-const VERSION: i32 = 21;
+const VERSION: i32 = 22;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE store_identity (
-        format TEXT PRIMARY KEY CHECK (format = 'afl/store@21')
+        format TEXT PRIMARY KEY CHECK (format = 'afl/store@22')
     ) STRICT, WITHOUT ROWID",
     "CREATE TABLE runs (
         run_id TEXT PRIMARY KEY CHECK (length(run_id) > 0),
@@ -45,6 +45,16 @@ const SCHEMA: &[&str] = &[
         PRIMARY KEY (authority_id, effect_id)
     ) STRICT, WITHOUT ROWID",
     "CREATE UNIQUE INDEX effect_idempotency ON effects (authority_id, idem)",
+    "CREATE TABLE operation_attempts (
+        authority_id TEXT NOT NULL,
+        effect_id TEXT NOT NULL,
+        run_id TEXT NOT NULL REFERENCES runs,
+        cost_microusd INTEGER NOT NULL CHECK (cost_microusd >= 0),
+        tokens INTEGER NOT NULL CHECK (tokens >= 0),
+        launched INTEGER NOT NULL CHECK (launched IN (0, 1)),
+        PRIMARY KEY (authority_id, effect_id),
+        FOREIGN KEY (authority_id, effect_id) REFERENCES effects
+    ) STRICT, WITHOUT ROWID",
     "CREATE TABLE decisions (
         run_id TEXT NOT NULL REFERENCES runs,
         frame_key TEXT NOT NULL CHECK (substr(frame_key, 1, 4) = 'fk1:' AND length(frame_key) > 4),

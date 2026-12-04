@@ -229,12 +229,16 @@ impl VerifiedTrust {
         Ok(())
     }
 
-    pub(super) fn workflow(&self, workflow: &str, repository: &str) -> Result<&WorkflowPolicy> {
+    pub(crate) fn workflow(&self, workflow: &str, repository: &str) -> Result<&WorkflowPolicy> {
         self.body
             .workflows
             .get(workflow)
             .filter(|policy| policy.repositories.contains(repository))
             .ok_or(Error::Trust("workflow or repository outside signed scope"))
+    }
+
+    pub(crate) fn groups(&self) -> &BTreeMap<String, BTreeSet<String>> {
+        &self.body.owners
     }
 
     pub(super) fn group(&self, group: &str) -> Result<&BTreeSet<String>> {
@@ -287,15 +291,42 @@ impl VerifiedTrust {
         Ok((name, policy, operation))
     }
 
-    pub(super) fn check_operation(&self, op_id: &str) -> Result<()> {
+    pub(crate) fn check_operation(&self, op_id: &str) -> Result<()> {
         let (_, ceiling, operation) = self.package(op_id)?;
         if !ceiling.allowed_ops.contains(operation)
-            || (super::GIT_OPS.contains(&op_id)
+            || (afl_ir::is_remote_mutation(op_id)
                 && !ceiling
                     .allowed_effect_classes
                     .contains(&EffectClass::ReconcilableMutation))
         {
             return Err(Error::Trust("operation outside signed package ceiling"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_execution_operation(&self, op_id: &str) -> Result<()> {
+        let (_, ceiling, _) = self.package(op_id)?;
+        self.check_operation(op_id)?;
+        let effect = match op_id {
+            op if afl_ir::is_remote_mutation(op) => EffectClass::ReconcilableMutation,
+            "@af/git@1.fetch_pr@1" | "@af/github@2.fetch_issue@2" => EffectClass::ReadOnly,
+            "@af/git@1.checkout_worktree@1"
+            | "@af/git@1.release_worktree@1"
+            | "@af/git@1.seal_snapshot@1"
+            | "@std/exec@1.run@1"
+            | "@std/agent@1.run@1" => EffectClass::SandboxExec,
+            "@af/review@1.summarize_reviews@1"
+            | "@af/review@1.evaluate_gate@1"
+            | "@af/review@1.verify_goal@1" => EffectClass::Pure,
+            "@std/notify@1.send@1" => EffectClass::IdempotentNotify,
+            _ => {
+                return Err(Error::Trust(
+                    "operation has no admitted execution effect class",
+                ));
+            }
+        };
+        if !ceiling.allowed_effect_classes.contains(&effect) {
+            return Err(Error::Trust("effect class outside signed package ceiling"));
         }
         Ok(())
     }

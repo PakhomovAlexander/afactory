@@ -1,8 +1,8 @@
 //! Single-host decision authority. The host supplies authenticated Pin context,
 //! current revocations, UTC time and fresh business state at the consuming sink.
 
-mod encoding;
-mod requester;
+pub(crate) mod encoding;
+pub(crate) mod requester;
 mod trust;
 
 pub use encoding::{Bindable, ManifestRef};
@@ -113,7 +113,7 @@ pub struct Consumer {
 }
 
 impl Consumer {
-    fn binding(&self, run: &RunContext) -> Result<WireConsumer> {
+    pub(crate) fn binding(&self, run: &RunContext) -> Result<WireConsumer> {
         if GIT_OPS.contains(&self.op_id.as_str()) != self.git.is_some() || self.op_id.is_empty() {
             return Err(Error::Invalid("consumer operation or Git subject"));
         }
@@ -185,7 +185,7 @@ struct WireAuthority {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WireConsumer {
+pub(crate) struct WireConsumer {
     op_id: String,
     args_jcs: String,
 }
@@ -228,6 +228,16 @@ pub struct PreparedDecision {
 }
 
 impl PreparedDecision {
+    pub(crate) fn remaining_ms(&self, now_ms: i64) -> Result<u64> {
+        self.preimage
+            .expires_at_ms
+            .0
+            .checked_sub(now_ms)
+            .and_then(|remaining| u64::try_from(remaining).ok())
+            .filter(|remaining| *remaining > 0)
+            .ok_or(Error::Expired)
+    }
+
     pub fn key(&self) -> Result<DecisionKey> {
         Ok(DecisionKey {
             run_id: self.preimage.run_id.clone(),
@@ -259,6 +269,17 @@ impl PreparedDecision {
         run: &RunContext,
         admission: &Admission<'_>,
     ) -> Result<bool> {
+        self.verify_inner(choice, receipt, run, admission, true)
+    }
+
+    fn verify_inner(
+        &self,
+        choice: &str,
+        receipt: &SignedDecision,
+        run: &RunContext,
+        admission: &Admission<'_>,
+        require_fresh: bool,
+    ) -> Result<bool> {
         if receipt.schema == LEGACY_SIGNED {
             return Err(Error::Legacy);
         }
@@ -283,7 +304,7 @@ impl PreparedDecision {
         check_encoded(&decoded)?;
         requester::check_run(run, admission.trust, admission.revoked, admission.now_ms)?;
         if admission.now_ms < self.issued_at_ms.0
-            || admission.now_ms >= self.preimage.expires_at_ms.0
+            || require_fresh && admission.now_ms >= self.preimage.expires_at_ms.0
         {
             return Err(Error::Expired);
         }
@@ -463,6 +484,25 @@ pub fn prepare(
     spec: &DecisionSpec,
     admission: &Admission<'_>,
 ) -> Result<PreparedDecision> {
+    prepare_inner(store, spec, admission, None)
+}
+
+pub(crate) fn prepare_relative(
+    store: &mut Store,
+    mut spec: DecisionSpec,
+    admission: &Admission<'_>,
+    ttl_ms: i64,
+) -> Result<PreparedDecision> {
+    spec.expires_at_ms = admission.now_ms.checked_add(ttl_ms).ok_or(Error::Expired)?;
+    prepare_inner(store, &spec, admission, Some(ttl_ms))
+}
+
+fn prepare_inner(
+    store: &mut Store,
+    spec: &DecisionSpec,
+    admission: &Admission<'_>,
+    ttl_ms: Option<i64>,
+) -> Result<PreparedDecision> {
     let run = requester::read_run(store, &spec.run_id, admission.trust)?;
     requester::check_run(&run, admission.trust, admission.revoked, admission.now_ms)?;
     identifier(&spec.step_id)?;
@@ -524,8 +564,22 @@ pub fn prepare(
             let (current, _) = inspect(store, &key)?;
             proposed.preimage.nonce = key.nonce;
             proposed.issued_at_ms = current.issued_at_ms;
+            if let Some(ttl_ms) = ttl_ms {
+                proposed.preimage.expires_at_ms = Int(current
+                    .issued_at_ms
+                    .0
+                    .checked_add(ttl_ms)
+                    .ok_or(Error::Expired)?);
+            }
             if current != proposed {
                 return Err(Error::Binding);
+            }
+            if ttl_ms.is_some() {
+                current.check_consumer(&spec.consumer, &run, admission.trust)?;
+                current.check_quorum(admission.trust, &current.eligible(&run, admission)?)?;
+                if admission.now_ms >= current.preimage.expires_at_ms.0 {
+                    return Err(Error::Expired);
+                }
             }
             Ok(Some(current))
         };
@@ -600,10 +654,26 @@ pub fn consume(
     request: Consumption<'_>,
     admission: &Admission<'_>,
 ) -> Result<Outcome> {
-    let (prepared, _) = inspect(store, request.key)?;
+    consume_with_budget(store, request, admission, None)
+}
+
+pub(crate) fn consume_with_budget(
+    store: &mut Store,
+    request: Consumption<'_>,
+    admission: &Admission<'_>,
+    budget: Option<crate::storage::AttemptBudget>,
+) -> Result<Outcome> {
+    let (prepared, status) = inspect(store, request.key)?;
     let run = requester::read_run(store, &request.key.run_id, admission.trust)?;
     prepared.check_consumer(request.current, &run, admission.trust)?;
-    let approved = prepared.verify(request.choice, request.receipt, &run, admission)?;
+    let require_fresh = budget.is_none() || !matches!(status, DecisionStatus::Consumed { .. });
+    let approved = prepared.verify_inner(
+        request.choice,
+        request.receipt,
+        &run,
+        admission,
+        require_fresh,
+    )?;
     let signed_bytes = canonical(request.receipt)?;
     if !approved {
         store.deny_decision(request.key, admission.now_ms, &signed_bytes)?;
@@ -631,5 +701,6 @@ pub fn consume(
         &receipt,
         &effect,
         admission.now_ms,
+        budget,
     )?))
 }

@@ -14,17 +14,19 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{io, path::Path};
 
 /// On-disk format identity.
-pub const STORE_ID: &str = "afl/store@21";
+pub const STORE_ID: &str = "afl/store@22";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("AFL attempt exceeds the pinned run reservation")]
+    Budget,
     #[error("Store path or SQLite sidecar already exists")]
     AlreadyExists,
     #[error("expected a private Store owned by the current user")]
     NotPrivate,
-    #[error("unrecognized or malformed afl/store@21 database")]
+    #[error("unrecognized or malformed afl/store@22 database")]
     Unrecognized,
     #[error("invalid {0}")]
     Invalid(&'static str),
@@ -93,6 +95,20 @@ pub struct EffectRequest {
     pub frame: FrameKey,
     pub idempotency_key: String,
     pub consumer: ConsumerBinding,
+}
+
+/// Integer ceiling units used in the pre-dispatch ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Allowance {
+    pub cost_microusd: u64,
+    pub tokens: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AttemptBudget {
+    pub attempt: Allowance,
+    pub run: Allowance,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,7 +290,7 @@ impl Store {
         read_preimage(&self.conn, key)
     }
 
-    pub(crate) fn current_decision_key(
+    pub fn current_decision_key(
         &self,
         run_id: &str,
         frame: &FrameKey,
@@ -411,7 +427,7 @@ impl Store {
 
     /// Reserves an effect that requires no decision receipt according to the reducer.
     pub fn reserve_effect(&mut self, effect: &EffectRequest) -> Result<Reservation> {
-        self.reserve(effect, None)
+        self.reserve(effect, None, None)
     }
 
     /// Consumes the exact receipt and reserves its effect in one durable transaction.
@@ -422,14 +438,16 @@ impl Store {
         receipt: &DecisionReceipt,
         effect: &EffectRequest,
         now_ms: i64,
+        budget: Option<AttemptBudget>,
     ) -> Result<Reservation> {
-        self.reserve(effect, Some((receipt, now_ms)))
+        self.reserve(effect, Some((receipt, now_ms)), budget)
     }
 
     fn reserve(
         &mut self,
         effect: &EffectRequest,
         endorsement: Option<(&DecisionReceipt, i64)>,
+        budget: Option<AttemptBudget>,
     ) -> Result<Reservation> {
         let tx = self.writer()?;
         let recorded = read_effect(&tx, &effect.key)?;
@@ -460,6 +478,49 @@ impl Store {
             return Err(Error::Conflict("effect idempotency key"));
         }
 
+        if let Some(budget) = budget {
+            let key = &effect.key;
+            let existing: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT cost_microusd, tokens FROM operation_attempts
+                 WHERE authority_id = ?1 AND effect_id = ?2",
+                    params![key.authority_instance_id, key.effect_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let amount = (
+                i64::try_from(budget.attempt.cost_microusd).map_err(|_| Error::Budget)?,
+                i64::try_from(budget.attempt.tokens).map_err(|_| Error::Budget)?,
+            );
+            if recorded.is_some() {
+                if existing != Some(amount) {
+                    return Err(Error::Conflict("operation attempt"));
+                }
+            } else {
+                let used: (i64, i64) = tx.query_row(
+                    "SELECT coalesce(sum(cost_microusd), 0), coalesce(sum(tokens), 0)
+                     FROM operation_attempts WHERE run_id = ?1",
+                    [&effect.run_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                if !fits(used.0, amount.0, budget.run.cost_microusd)
+                    || !fits(used.1, amount.1, budget.run.tokens)
+                {
+                    return Err(Error::Budget);
+                }
+                tx.execute(
+                    "INSERT INTO operation_attempts VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                    params![
+                        key.authority_instance_id,
+                        key.effect_id,
+                        effect.run_id,
+                        amount.0,
+                        amount.1
+                    ],
+                )?;
+            }
+        }
+
         if let Some((receipt, now_ms)) = endorsement {
             bind_receipt(&tx, receipt, effect, now_ms, recorded.is_some())?;
         }
@@ -469,6 +530,50 @@ impl Store {
             Some(saved) => Reservation::Replay(saved.state),
             None => Reservation::Send,
         })
+    }
+
+    pub(crate) fn reserve_operation(
+        &mut self,
+        effect: &EffectRequest,
+        budget: AttemptBudget,
+    ) -> Result<Reservation> {
+        self.reserve(effect, None, Some(budget))
+    }
+
+    /// A committed entitlement may be claimed after restart. Once claimed it
+    /// can only be reconciled, since the sender might already have gone out.
+    pub(crate) fn claim_launch(&mut self, key: &EffectKey) -> Result<bool> {
+        let tx = self.writer()?;
+        let claimed = tx.execute(
+            "UPDATE operation_attempts SET launched = 1
+             WHERE authority_id = ?1 AND effect_id = ?2 AND launched = 0
+               AND EXISTS (SELECT 1 FROM effects JOIN operation_attempts USING (authority_id, effect_id)
+                           WHERE authority_id = ?1 AND effect_id = ?2 AND state = 'reserved')",
+            params![key.authority_instance_id, key.effect_id],
+        )? == 1;
+        tx.commit()?;
+        Ok(claimed)
+    }
+
+    pub(crate) fn launch_recorded(&self, key: &EffectKey) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT launched FROM operation_attempts WHERE authority_id = ?1 AND effect_id = ?2",
+            params![key.authority_instance_id, key.effect_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn note_unknown(&mut self, key: &EffectKey) -> Result<()> {
+        let tx = self.writer()?;
+        tx.execute(
+            "UPDATE effects SET state = 'ambiguous'
+             WHERE authority_id = ?1 AND effect_id = ?2 AND state = 'reserved'
+               AND EXISTS (SELECT 1 FROM operation_attempts
+                           WHERE authority_id = ?1 AND effect_id = ?2 AND launched = 1)",
+            params![key.authority_instance_id, key.effect_id],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn effect(&self, key: &EffectKey) -> Result<Option<(EffectRequest, EffectState)>> {
@@ -513,6 +618,11 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?)
     }
+}
+
+fn fits(used: i64, attempt: i64, ceiling: u64) -> bool {
+    used.checked_add(attempt)
+        .is_some_and(|total| u64::try_from(total).is_ok_and(|total| total <= ceiling))
 }
 
 fn read_run(conn: &Connection, run_id: &str) -> Result<Option<RunHeader>> {

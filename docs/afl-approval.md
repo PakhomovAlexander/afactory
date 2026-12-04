@@ -1,6 +1,6 @@
 # AFL approvals on one host
 
-The `afl_engine::approval` Rust API uses the private SQLite Store `afl/store@21`.
+The `afl_engine::approval` Rust API uses the private SQLite Store `afl/store@22`.
 It admits requester identities, prepares decisions, verifies offline signatures, and
 consumes a decision in the same transaction that reserves its effect. A Store written
 as `afl/store@20` is refused. The API explicitly refuses signatures under
@@ -75,3 +75,33 @@ records, with iteration epochs in the keys of nested revise frames.
 This entry point evaluates structural IR and refuses live call and decision
 boundaries. The approval API above requires separately admitted host and
 connector authority before dispatch.
+
+## Executing compiled workflows
+
+An embedding host compiles the locked source with `reducer::Program`, then calls
+`execution_context` to bind the compiler IR, package closure, inputs, policy,
+signed trust and machine operation declarations to the requester challenge.
+After requester admission, `Program::execute` starts or resumes that exact run
+against the admitted Store. The host supplies its currently usable clock evidence,
+revocations, scoped adapters, and any signed responses to prepared decisions.
+The boot evidence must use a sleep-aware clock with a calibrated UTC upper bound
+and a validated slew ceiling. A changed or regressed boot identity refuses dispatch.
+
+The Store reserves the attempt ceiling and effect identity in the transaction
+that consumes a matching positive receipt. A separate atomic launch claim lets
+a fresh process dispatch a reservation that had not reached launch. Once a claim
+exists, the reducer consults the adapter by the original effect identity. It
+checkpoints completed results after validating the compiled result type. An
+expired receipt can verify an already launched effect for reconciliation while
+live authorization and the run deadline still permit inspection. An
+inconclusive observation leaves the frame unresolved and its ceiling reserved.
+Ceilings are tracked in integer microdollars and tokens. The reducer keeps the
+reserved ceiling even for completed calls and does not automatically retry an
+uncertain dispatch.
+
+A `Host` checks the live operation and target and supplies the corresponding
+adapter declaration. The host is responsible for enforcing provider and tool
+authority, per-call timeout and cancellation, and the effect identity at the
+remote sink. Git publication requires a freshly derived cumulative subject as
+well as a signed receipt. Remote adapters must provide any operation-specific
+atomic compare-and-swap and authoritative reconciliation.

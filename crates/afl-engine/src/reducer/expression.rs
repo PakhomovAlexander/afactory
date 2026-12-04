@@ -47,6 +47,20 @@ impl Reducer {
         }
         match kind.as_str() {
             "literal" => Ok(value.clone()),
+            "owner_group" => {
+                let group = value.as_str().ok_or(Error::Invalid("owner group"))?;
+                state
+                    .values
+                    .get("$owners")
+                    .and_then(|owners| owners.get(group))
+                    .filter(|members| {
+                        members
+                            .as_array()
+                            .is_some_and(|members| !members.is_empty())
+                    })
+                    .cloned()
+                    .ok_or_else(|| Error::Reference(group.into()))
+            }
             "ref" => {
                 let path = value.as_str().ok_or(Error::Invalid("reference path"))?;
                 let mut segments = path.split('.');

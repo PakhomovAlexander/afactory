@@ -126,7 +126,7 @@ pub fn admit_requester(
     Ok(())
 }
 
-pub(super) fn read_run(store: &Store, run_id: &str, trust: &VerifiedTrust) -> Result<RunContext> {
+pub(crate) fn read_run(store: &Store, run_id: &str, trust: &VerifiedTrust) -> Result<RunContext> {
     let header = store.run(run_id)?.ok_or(Error::Challenge)?;
     let challenge: AuthChallenge = serde_json::from_slice(&header.bytes)?;
     if challenge.schema != CHALLENGE
@@ -142,7 +142,7 @@ pub(super) fn read_run(store: &Store, run_id: &str, trust: &VerifiedTrust) -> Re
     Ok(challenge.run)
 }
 
-pub(super) fn check_run(
+pub(crate) fn check_run(
     run: &RunContext,
     trust: &VerifiedTrust,
     revoked: &BTreeSet<String>,

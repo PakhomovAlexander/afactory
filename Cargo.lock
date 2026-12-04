@@ -442,6 +442,7 @@ dependencies = [
 name = "afl-engine"
 version = "0.15.3-rc.9"
 dependencies = [
+ "af-connector",
  "af-contracts",
  "afl-ir",
  "base64",

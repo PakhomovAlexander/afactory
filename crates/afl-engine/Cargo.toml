@@ -12,6 +12,7 @@ doctest = false
 
 [dependencies]
 af-contracts = { path = "../af-contracts" }
+af-connector = { path = "../af-connector" }
 afl-ir = { path = "../afl-ir" }
 base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }

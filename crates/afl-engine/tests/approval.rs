@@ -104,8 +104,43 @@ required_groups = ["ci_owners"]
 protected_group = "ci_owners"
 protected_paths = []
 
+[workflows.tag_release]
+repositories = ["{REPO}"]
+allowed_ops = ["@af/git@1.tag@1"]
+allow_self_approval = false
+quorum_group = "maintainers"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+
+[workflows.local_call]
+repositories = ["{REPO}"]
+allowed_ops = ["@std/notify@1.send@1"]
+allow_self_approval = false
+quorum_group = "maintainers"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+
+[workflows.provider_call]
+repositories = ["{REPO}"]
+allowed_ops = ["@std/agent@1.run@1"]
+allow_self_approval = false
+quorum_group = "maintainers"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+
+[packages."@std/agent@1"]
+allowed_ops = ["run"]
+allowed_effect_classes = ["sandbox_exec"]
+
+[packages."@std/notify@1"]
+allowed_ops = ["send"]
+allowed_effect_classes = ["idempotent_notify"]
+
 [packages."@af/git@1"]
-allowed_ops = ["open_pr"]
+allowed_ops = ["open_pr", "tag"]
 allowed_effect_classes = ["reconcilable_mutation"]
 protected_paths = [".github/**", "build.rs", ".cargo/**"]
 "#,
@@ -790,3 +825,6 @@ fn public_wire_fixture_and_typed_encoding_are_canonical() {
         "{\"\u{10000}\":true,\"\u{e000}\":null}",
     );
 }
+
+#[path = "approval/execution.rs"]
+mod execution;
