@@ -578,7 +578,17 @@ impl WakePiFixture {
     fn configured(configure: impl FnOnce(&Path)) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
-        let (repo, state) = task_gc::fixture(root.path());
+        static PRISTINE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let pristine = PRISTINE.get_or_init(|| {
+            let home = crate::common::private_home_env()[0].1.clone();
+            let template = tempfile::tempdir_in(home).unwrap();
+            let (repo, _) = task_gc::fixture(template.path());
+            let _ = template.keep();
+            repo
+        });
+        let repo = root.path().join("repo");
+        let state = root.path().join("state");
+        crate::common::copy_fixture(pristine, &repo);
         configure(&repo);
         expect(
             &af(&repo, &state, &["task", "plan", "--file", "gc-older.json"]),
@@ -747,20 +757,24 @@ fn wake_cli_pi_poll_clock_capture_precedes_new_checkpoint() {
 #[test]
 #[cfg(target_os = "linux")]
 fn wake_cli_pi_poll_clock_races_refuse_invalid_clocks_and_future_checked_evidence() {
-    for checkpoint in [false, true] {
-        for invalid in ["future", "rollback", "zero"] {
-            clock_capture_contention(checkpoint, "wake-clock-captured-1", Some(invalid));
+    std::thread::scope(|scope| {
+        for checkpoint in [false, true] {
+            scope.spawn(move || {
+                for invalid in ["future", "rollback", "zero"] {
+                    clock_capture_contention(checkpoint, "wake-clock-captured-1", Some(invalid));
+                }
+            });
         }
-    }
-    // A valid append inside/after projection must not conceal its impossible policy time
-    // when raw currentness goes through the fresh serialized validation branch.
-    for point in [
-        "wake-final-state-captured-1",
-        "wake-source-observed-1",
-        "wake-before-commit-1",
-    ] {
-        clock_capture_contention(false, point, Some("future"));
-    }
+        // A valid append inside/after projection must not conceal its impossible policy time
+        // when raw currentness goes through the fresh serialized validation branch.
+        for point in [
+            "wake-final-state-captured-1",
+            "wake-source-observed-1",
+            "wake-before-commit-1",
+        ] {
+            clock_capture_contention(false, point, Some("future"));
+        }
+    });
 }
 
 #[test]
@@ -4357,7 +4371,7 @@ fn the_pr_body_is_the_template_with_both_blocks_and_the_checker_accepts_it() {
     let file = root.path().join("body.md");
     std::fs::write(&file, &body).unwrap();
     let check = Command::new("python3")
-        .arg("-I")
+        .arg("-IS")
         .arg(workspace().join("scripts/check-pr-report.py"))
         .arg("--body")
         .arg(&file)
@@ -4481,7 +4495,7 @@ fn the_pr_body_is_the_template_with_both_blocks_and_the_checker_accepts_it() {
 fn checker(file: &Path, repo: &Path, diff: Option<(&str, &str)>) -> std::process::Output {
     let mut command = Command::new("python3");
     command
-        .arg("-I")
+        .arg("-IS")
         .arg(workspace().join("scripts/check-pr-report.py"))
         .arg("--body")
         .arg(file)
@@ -4542,7 +4556,7 @@ fn bounded_follower(
             follower.wait().unwrap();
             break None;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(5));
     };
     let stdout = stdout.join().unwrap();
     let stderr = stderr.join().unwrap();
@@ -4659,7 +4673,7 @@ fn a_detached_run_is_followed_cancelled_and_resumed() {
             "the Worker did not start: {}",
             std::fs::read_to_string(&log).unwrap_or_default()
         );
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(5));
     };
     leftovers.0.extend(crate::common::recorded::Recorded::now(
         i32::try_from(worker[0]).unwrap(),
@@ -4765,7 +4779,7 @@ fn a_detached_run_is_followed_cancelled_and_resumed() {
             break;
         }
         assert!(Instant::now() < until, "no heartbeat in the log:\n{text}");
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(5));
     }
 
     // A writer the records place on another host is refused with its pid and host.
@@ -4823,7 +4837,7 @@ fn a_detached_run_is_followed_cancelled_and_resumed() {
             Instant::now() < gone,
             "the run or its Worker survived the cancel"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(5));
     }
     let stdout = follower.stdout.take().unwrap();
     let followed = bounded_follower(follower, stdout, Duration::from_secs(60));

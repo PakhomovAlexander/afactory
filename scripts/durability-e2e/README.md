@@ -522,11 +522,13 @@ the boundary where each fault took effect.
 | `cross_project` | Pass `--other-context` for a distinct foreign namespace. The driver checks attachment before attempting the foreign fetch. The foreign client lacks the original namespace's credentials and endpoint grants. |
 
 The offline native wire fixture uses signed synthetic placements and replaces the two transport
-programs. It checks cold Work and Gate execution, failover, missing and malformed bytes,
-failed commands, replay refusal at execution, read-pin expiry and catalog retirement during
-admission replay. Live disk persistence and
-physical host loss require the independently witnessed live cases. Provider failover and backup
-restore are outside this driver.
+programs. The standalone SSH fixture runs with Python's `-IBS` flags and checks the replica's
+pinned host key. Synthetic Ed25519 keys and signed placements are prepared once per judge
+process, then copied to private trial directories. The trial checks cold Work and Gate
+execution, failover, missing and malformed bytes, failed commands, replay refusal at
+execution, read-pin expiry and catalog retirement during admission replay. Live disk
+persistence and physical host loss require the independently witnessed live cases. Provider
+failover and backup restore are outside this driver.
 
 ### Required Mac placement for a direct Task
 
