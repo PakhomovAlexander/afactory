@@ -10,7 +10,7 @@ fn workspace() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ModelProfile {
     pub(crate) sol: String,
@@ -219,6 +219,35 @@ impl CatalogHarness {
             assert_eq!(tested["attempts"], 0);
             assert_eq!(tested["contract_fixtures"], "passed");
         }
+        Self::from_checkout(temp, repo, state, original, report, report_task, profile)
+    }
+
+    fn isolated(&self) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("project");
+        let state = temp.path().join("state");
+        common::copy_fixture(&self.repo, &repo);
+        common::copy_fixture(&self.state, &state);
+        Self::from_checkout(
+            temp,
+            repo,
+            state,
+            self.original.clone(),
+            self.report.clone(),
+            self.report_task.clone(),
+            self.profile.clone(),
+        )
+    }
+
+    fn from_checkout(
+        temp: tempfile::TempDir,
+        repo: PathBuf,
+        state: PathBuf,
+        original: String,
+        report: Value,
+        report_task: String,
+        profile: ModelProfile,
+    ) -> Self {
         let home = temp.path().join("home");
         let (sdk, path, _) = fake_models::install_pi(temp.path(), &home, "kimi-document");
         let sdk_text = std::fs::read_to_string(&sdk)
@@ -273,6 +302,14 @@ impl CatalogHarness {
         .unwrap()
     }
 
+    fn command(&self) -> std::process::Command {
+        let mut command = common::af();
+        command
+            .env("XDG_STATE_HOME", self.home.join("state"))
+            .env("AF_TEST_WAKE_ACCOUNT_HOME", &self.home);
+        command
+    }
+
     fn plan_document(&self, mut task: Value, id: &str, evidence: bool) -> std::process::Output {
         let file = self.temp.path().join(format!("{id}.json"));
         task["task_id"] = json!(id);
@@ -280,7 +317,7 @@ impl CatalogHarness {
             task["inputs"] = json!({"research_report":{"task":&self.report_task,"port":"report"}});
         }
         std::fs::write(&file, serde_json::to_vec(&task).unwrap()).unwrap();
-        common::af()
+        self.command()
             .current_dir(&self.repo)
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join("config"))
@@ -814,166 +851,205 @@ else:
 #[test]
 fn catalog_stage_selections_and_composed_route_pins() {
     let h = CatalogHarness::new(false);
-    let (sol, astra) = (h.profile.sol.as_str(), h.profile.astra.as_str());
-    for (i, (name, _)) in h.selections["selections"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .enumerate()
-    {
-        if name.starts_with("design/") {
-            continue;
-        }
-        let o = h.plan(name, &format!("selection-{i}"), true);
-        assert!(o.status.success(), "{name}: {}", text(&o));
-    }
-    for (i, name) in [
+    let stages = [
         "issue-internal/report",
         "design/astra-kimi",
         "issue-internal/verification",
         "issue-internal/kimi-report",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let o = h.plan(name, &format!("stage-{i}"), false);
-        assert!(o.status.success(), "{name}: {}", text(&o));
-        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
-        let file = h.temp.path().join(format!("stage-plan-{i}.json"));
-        std::fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
-        let checked = std::process::Command::new("python3")
-            .arg("-I")
-            .arg(workspace().join("scripts/issue-workflows.py"))
+    ];
+    // Copy the idle base so each worker has its own Git, SQLite and Provider state.
+    let workers: Vec<_> = (0..stages.len()).map(|_| h.isolated()).collect();
+    let worker_count = workers.len();
+    std::thread::scope(|scope| {
+        for (lane, h) in workers.iter().enumerate() {
+            scope.spawn(move || {
+                for (i, name) in h.selections["selections"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .enumerate()
+                    .skip(lane)
+                    .step_by(worker_count)
+                {
+                    if !name.starts_with("design/") {
+                        let planned = h.plan(name, &format!("selection-{i}"), true);
+                        assert!(planned.status.success(), "{name}: {}", text(&planned));
+                    }
+                }
+                assert_catalog_stage(h, lane, stages[lane]);
+            });
+        }
+    });
+
+    // Compose every public route from real template pins, then validate the full typed dataflow
+    // and authority through the native Scenario CLI.
+    let commit = std::process::Command::new("git")
+        .current_dir(&h.repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let commit = String::from_utf8(commit.stdout).unwrap();
+    let commit = commit.trim();
+    let stage_file = |i: usize| workers[i].temp.path().join(format!("stage-{i}.json"));
+    std::thread::scope(|scope| {
+        for (lane, h) in workers.iter().enumerate() {
+            scope.spawn(move || {
+                for (i, (name, choice)) in h.selections["selections"]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .skip(lane)
+                    .step_by(worker_count)
+                {
+                    assert_composed_route(h, i, name, choice, commit, stage_file);
+                }
+                assert_eq!(fake_models::turns(&h.auth), "");
+            });
+        }
+    });
+    assert_eq!(fake_models::turns(&h.auth), "");
+}
+
+fn assert_catalog_stage(h: &CatalogHarness, i: usize, name: &str) {
+    let (sol, astra) = (h.profile.sol.as_str(), h.profile.astra.as_str());
+    let o = h.plan(name, &format!("stage-{i}"), false);
+    assert!(o.status.success(), "{name}: {}", text(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let file = h.temp.path().join(format!("stage-plan-{i}.json"));
+    std::fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
+    let checked = std::process::Command::new("python3")
+        .arg("-IS")
+        .arg(workspace().join("scripts/issue-workflows.py"))
+        .arg("--state")
+        .arg(&h.state)
+        .args(["check-plan", name])
+        .arg(file)
+        .output()
+        .unwrap();
+    assert!(checked.status.success(), "{name}: {}", text(&checked));
+    if name == "design/astra-kimi" {
+        let nodes = &v["graph"]["nodes"];
+        let final_inputs = &nodes["root.nodes.verify"]["inputs"];
+        assert_eq!(final_inputs["document"]["node"], "root.nodes.seal");
+        assert_eq!(
+            final_inputs["terra_challenge"]["node"],
+            "root.nodes.terra_challenger"
+        );
+        assert_eq!(
+            final_inputs["kimi_challenge"]["node"],
+            "root.nodes.kimi_challenger"
+        );
+        assert_eq!(
+            nodes["root.nodes.terra_challenger"]["inputs"]["document"],
+            final_inputs["document"]
+        );
+        assert_eq!(
+            nodes["root.nodes.kimi_challenger"]["inputs"]["document"],
+            final_inputs["document"]
+        );
+        for (role, model, effort) in [
+            ("author", astra, "medium"),
+            ("terra_challenger", "gpt-6.1-terra", "high"),
+            ("kimi_challenger", "k3.1-pro", "high"),
+            ("verifier", sol, "medium"),
+        ] {
+            let execution = &v["plan"]["bindings"][format!("root.slots.{role}")]["execution"];
+            assert_eq!(execution["model"], model);
+            assert_eq!(execution["effort"], effort);
+        }
+        assert!(!v["graph"]["outputs"].to_string().contains("snapshot"));
+    }
+    if name.ends_with("verification") {
+        for (role, model, effort) in [
+            ("bugs", "gpt-6.1-terra", "high"),
+            ("correctness", "gpt-6.1-terra", "high"),
+            ("evaluator", astra, "medium"),
+        ] {
+            let slot = format!("root.slots.{role}");
+            assert_eq!(
+                v["graph"]["slots"][&slot]["worker"],
+                format!("issue-internal/{role}")
+            );
+            let execution = &v["plan"]["bindings"][&slot]["execution"];
+            assert_eq!(execution["model"], model);
+            assert_eq!(execution["effort"], effort);
+        }
+        assert!(!v["graph"]["slots"].to_string().contains("implementer"));
+    } else {
+        let graph = v["graph"].to_string();
+        assert!(graph.contains("report_accept") && graph.contains("report_check"));
+        for node in ["author", "verify"] {
+            assert_eq!(
+                v["graph"]["nodes"][format!("root.nodes.{node}")]["inputs"]["requirements"]["port"],
+                "requirements"
+            );
+        }
+        // Inspect actual native revisions, including negative documents which native
+        // Report planning legitimately admits but the issue-workflow relationship refuses.
+        let mut inspections = vec![v.clone()];
+        for case in ["missing", "goal", "acceptance", "empty", "issue-url"] {
+            let mut task = h.example(if name.starts_with("design/") {
+                "design.json"
+            } else {
+                "diagnose.json"
+            });
+            match case {
+                "missing" => {
+                    task["requirements"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("original_issue");
+                }
+                "goal" => task["requirements"]["original_issue"]["goal"] = json!("another issue"),
+                "acceptance" => {
+                    task["requirements"]["original_issue"]["requirements"]["acceptance"] =
+                        json!(["another acceptance"])
+                }
+                "empty" => task["requirements"]["original_issue"]["requirements"] = json!({}),
+                "issue-url" => {
+                    task["requirements"]["original_issue"]["requirements"]["issue_url"] =
+                        json!("https://github.com/OWNER/REPO/issues/2")
+                }
+                _ => unreachable!(),
+            }
+            let o = h.plan_document(task, &format!("stage-{i}-{case}"), false);
+            assert!(o.status.success(), "{name} {case}: {}", text(&o));
+            inspections.push(serde_json::from_slice(&o.stdout).unwrap());
+        }
+        // Run the hermetic starter Report on this exact already-recorded Snapshot.
+        // Separate captures can have distinct Snapshot identities; bind, do not infer.
+        let mut unrelated: Value =
+            serde_json::from_slice(&std::fs::read(h.repo.join("report.json")).unwrap()).unwrap();
+        unrelated["task_id"] = json!(format!("unrelated-report-{i}"));
+        unrelated["inputs"]["source"] =
+            json!({"artifact": v["plan"]["inputs"]["source"]["artifact_ids"][0]});
+        unrelated["requirements"] = json!({"original_issue": {
+            "goal": "another issue on the exact same source",
+            "requirements": {"acceptance": ["unrelated acceptance"]}, "acceptance": null
+        }});
+        let file = h.temp.path().join(format!("unrelated-report-{i}.json"));
+        std::fs::write(&file, serde_json::to_vec(&unrelated).unwrap()).unwrap();
+        let accepted = h
+            .command()
+            .current_dir(&h.repo)
+            .args(["task", "start", "--execute", "--file"])
+            .arg(file)
+            .args(["--authority", h.original.trim(), "--json"])
             .arg("--state")
             .arg(&h.state)
-            .args(["check-plan", name])
-            .arg(file)
             .output()
             .unwrap();
-        assert!(checked.status.success(), "{name}: {}", text(&checked));
-        if name == "design/astra-kimi" {
-            let nodes = &v["graph"]["nodes"];
-            let final_inputs = &nodes["root.nodes.verify"]["inputs"];
-            assert_eq!(final_inputs["document"]["node"], "root.nodes.seal");
-            assert_eq!(
-                final_inputs["terra_challenge"]["node"],
-                "root.nodes.terra_challenger"
-            );
-            assert_eq!(
-                final_inputs["kimi_challenge"]["node"],
-                "root.nodes.kimi_challenger"
-            );
-            assert_eq!(
-                nodes["root.nodes.terra_challenger"]["inputs"]["document"],
-                final_inputs["document"]
-            );
-            assert_eq!(
-                nodes["root.nodes.kimi_challenger"]["inputs"]["document"],
-                final_inputs["document"]
-            );
-            for (role, model, effort) in [
-                ("author", astra, "medium"),
-                ("terra_challenger", "gpt-6.1-terra", "high"),
-                ("kimi_challenger", "k3.1-pro", "high"),
-                ("verifier", sol, "medium"),
-            ] {
-                let execution = &v["plan"]["bindings"][format!("root.slots.{role}")]["execution"];
-                assert_eq!(execution["model"], model);
-                assert_eq!(execution["effort"], effort);
-            }
-            assert!(!v["graph"]["outputs"].to_string().contains("snapshot"));
-        }
-        if name.ends_with("verification") {
-            for (role, model, effort) in [
-                ("bugs", "gpt-6.1-terra", "high"),
-                ("correctness", "gpt-6.1-terra", "high"),
-                ("evaluator", astra, "medium"),
-            ] {
-                let slot = format!("root.slots.{role}");
-                assert_eq!(
-                    v["graph"]["slots"][&slot]["worker"],
-                    format!("issue-internal/{role}")
-                );
-                let execution = &v["plan"]["bindings"][&slot]["execution"];
-                assert_eq!(execution["model"], model);
-                assert_eq!(execution["effort"], effort);
-            }
-            assert!(!v["graph"]["slots"].to_string().contains("implementer"));
-        } else {
-            let graph = v["graph"].to_string();
-            assert!(graph.contains("report_accept") && graph.contains("report_check"));
-            for node in ["author", "verify"] {
-                assert_eq!(
-                    v["graph"]["nodes"][format!("root.nodes.{node}")]["inputs"]["requirements"]["port"],
-                    "requirements"
-                );
-            }
-            // Inspect actual native revisions, including negative documents which native
-            // Report planning legitimately admits but the issue-workflow relationship refuses.
-            let mut inspections = vec![v.clone()];
-            for case in ["missing", "goal", "acceptance", "empty", "issue-url"] {
-                let mut task = h.example(if name.starts_with("design/") {
-                    "design.json"
-                } else {
-                    "diagnose.json"
-                });
-                match case {
-                    "missing" => {
-                        task["requirements"]
-                            .as_object_mut()
-                            .unwrap()
-                            .remove("original_issue");
-                    }
-                    "goal" => {
-                        task["requirements"]["original_issue"]["goal"] = json!("another issue")
-                    }
-                    "acceptance" => {
-                        task["requirements"]["original_issue"]["requirements"]["acceptance"] =
-                            json!(["another acceptance"])
-                    }
-                    "empty" => task["requirements"]["original_issue"]["requirements"] = json!({}),
-                    "issue-url" => {
-                        task["requirements"]["original_issue"]["requirements"]["issue_url"] =
-                            json!("https://github.com/OWNER/REPO/issues/2")
-                    }
-                    _ => unreachable!(),
-                }
-                let o = h.plan_document(task, &format!("stage-{i}-{case}"), false);
-                assert!(o.status.success(), "{name} {case}: {}", text(&o));
-                inspections.push(serde_json::from_slice(&o.stdout).unwrap());
-            }
-            // Run the hermetic starter Report on this exact already-recorded Snapshot.
-            // Separate captures can have distinct Snapshot identities; bind, do not infer.
-            let mut unrelated: Value =
-                serde_json::from_slice(&std::fs::read(h.repo.join("report.json")).unwrap())
-                    .unwrap();
-            unrelated["task_id"] = json!(format!("unrelated-report-{i}"));
-            unrelated["inputs"]["source"] =
-                json!({"artifact": v["plan"]["inputs"]["source"]["artifact_ids"][0]});
-            unrelated["requirements"] = json!({"original_issue": {
-                "goal": "another issue on the exact same source",
-                "requirements": {"acceptance": ["unrelated acceptance"]}, "acceptance": null
-            }});
-            let file = h.temp.path().join(format!("unrelated-report-{i}.json"));
-            std::fs::write(&file, serde_json::to_vec(&unrelated).unwrap()).unwrap();
-            let accepted = common::af()
-                .current_dir(&h.repo)
-                .args(["task", "start", "--execute", "--file"])
-                .arg(file)
-                .args(["--authority", h.original.trim(), "--json"])
-                .arg("--state")
-                .arg(&h.state)
-                .output()
-                .unwrap();
-            assert!(accepted.status.success(), "{}", text(&accepted));
-            inspections.push(serde_json::from_slice(&accepted.stdout).unwrap());
-            let file = h.temp.path().join(format!("stage-records-{i}.json"));
-            std::fs::write(&file, serde_json::to_vec(&inspections).unwrap()).unwrap();
-            let checked = std::process::Command::new("python3")
-                .args([
-                    "-I",
-                    "-c",
-                    r#"
+        assert!(accepted.status.success(), "{}", text(&accepted));
+        inspections.push(serde_json::from_slice(&accepted.stdout).unwrap());
+        let file = h.temp.path().join(format!("stage-records-{i}.json"));
+        std::fs::write(&file, serde_json::to_vec(&inspections).unwrap()).unwrap();
+        let checked = std::process::Command::new("python3")
+            .args([
+                "-IS",
+                "-B",
+                "-c",
+                r#"
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location('workflow', sys.argv[1])
 w = importlib.util.module_from_spec(spec); spec.loader.exec_module(w)
@@ -992,59 +1068,115 @@ for i, v in enumerate(values):
         assert i == 0, 'unrelated or missing native issue contract accepted'
 assert values[-1]['result']['acceptance'] == 'satisfied'
 "#,
-                ])
-                .arg(workspace().join("scripts/issue-workflows.py"))
-                .arg(&h.state)
-                .arg(&file)
-                .arg(h.repo.join("fixtures/issue-workflows/known-fix.json"))
-                .output()
-                .unwrap();
-            assert!(checked.status.success(), "{name}: {}", text(&checked));
-        }
+            ])
+            .arg(workspace().join("scripts/issue-workflows.py"))
+            .arg(&h.state)
+            .arg(&file)
+            .arg(h.repo.join("fixtures/issue-workflows/known-fix.json"))
+            .output()
+            .unwrap();
+        assert!(checked.status.success(), "{name}: {}", text(&checked));
     }
-    // Capture real template pins, compose every public route, and ask the native Scenario
-    // validator to check the full typed dataflow and authority. No Scenario is executed.
-    let commit = std::process::Command::new("git")
-        .current_dir(&h.repo)
-        .args(["rev-parse", "HEAD"])
+}
+
+fn assert_composed_route(
+    h: &CatalogHarness,
+    i: usize,
+    name: &str,
+    choice: &Value,
+    commit: &str,
+    stage_file: impl Fn(usize) -> PathBuf,
+) {
+    let mut stages = Vec::new();
+    if name == "impl/default-codex" {
+        stages.push(stage_file(1)); // Native accepted design reuse.
+    }
+    if !choice["research_pipeline"].is_null() {
+        stages.push(stage_file(if name == "perf/research-kimi-codex" {
+            3
+        } else if name.contains("design") {
+            1
+        } else {
+            0
+        }));
+    }
+    if name.starts_with("design/") {
+        stages.push(stage_file(1));
+    } else {
+        stages.push(h.temp.path().join(format!("selection-{i}.json")));
+        stages.push(stage_file(2));
+    }
+    let mut pins = Vec::new();
+    let mut ids = Vec::new();
+    for (j, file) in stages.iter().enumerate() {
+        let mut document: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        document.as_object_mut().unwrap().remove("inputs");
+        document["base"] = json!({"commit":commit});
+        let file = h.temp.path().join(format!("template-{i}-{j}.json"));
+        std::fs::write(&file, serde_json::to_vec(&document).unwrap()).unwrap();
+        let pinned = h
+            .command()
+            .current_dir(&h.repo)
+            .env("HOME", &h.home)
+            .env("AF_PROVIDERS_FILE", h.home.join("providers.toml"))
+            .env("PATH", &h.path)
+            .args(["scenario", "template-pin", "--file"])
+            .arg(file)
+            .arg("--repo")
+            .arg(&h.repo)
+            .arg("--task-state")
+            .arg(&h.state)
+            .args(["--authority-commit", commit, "--json"])
+            .output()
+            .unwrap();
+        assert!(pinned.status.success(), "{name}: {}", text(&pinned));
+        let value: Value = serde_json::from_slice(&pinned.stdout).unwrap();
+        ids.push(value["template_id"].clone());
+        let pin = h.temp.path().join(format!("pin-{i}-{j}.json"));
+        std::fs::write(&pin, pinned.stdout).unwrap();
+        pins.push(pin);
+    }
+    let output = std::process::Command::new("python3")
+        .env("HOME", &h.home)
+        .env("AF_PROVIDERS_FILE", h.home.join("providers.toml"))
+        .env("PATH", format!("{}:/usr/bin:/bin", h.bin.display()))
+        .arg("-IS")
+        .arg(workspace().join("scripts/issue-workflows.py"))
+        .arg("--af")
+        .arg(common::af().get_program())
+        .args(["compose", name])
+        .args(&pins)
+        .arg("--routing")
+        .arg(workspace().join("fixtures/issue-workflows/routing-known.json"))
         .output()
         .unwrap();
-    let commit = String::from_utf8(commit.stdout).unwrap();
-    for (i, (name, choice)) in h.selections["selections"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .enumerate()
-    {
-        let mut stages = Vec::new();
-        if name == "impl/default-codex" {
-            stages.push("stage-1.json".to_owned()); // Native accepted design reuse.
-        }
-        if !choice["research_pipeline"].is_null() {
-            stages.push(if name == "perf/research-kimi-codex" {
-                "stage-3.json".to_owned()
-            } else if name.contains("design") {
-                "stage-1.json".to_owned()
-            } else {
-                "stage-0.json".to_owned()
-            });
-        }
-        if name.starts_with("design/") {
-            stages.push("stage-1.json".to_owned());
-        } else {
-            stages.push(format!("selection-{i}.json"));
-            stages.push("stage-2.json".to_owned());
-        }
-        let mut pins = Vec::new();
-        let mut ids = Vec::new();
-        for (j, file) in stages.iter().enumerate() {
-            let mut document: Value =
-                serde_json::from_slice(&std::fs::read(h.temp.path().join(file)).unwrap()).unwrap();
-            document.as_object_mut().unwrap().remove("inputs");
-            document["base"] = json!({"commit":commit.trim()});
-            let file = h.temp.path().join(format!("template-{i}-{j}.json"));
+    assert!(output.status.success(), "{}", text(&output));
+    if !choice["research_pipeline"].is_null() {
+        // Even genuine native template pins on the same source cannot substitute a
+        // different issue contract. Re-pin each negative through the native CLI.
+        let valid: Value = serde_json::from_slice(&std::fs::read(&pins[0]).unwrap()).unwrap();
+        for case in ["missing", "goal", "acceptance"] {
+            let mut document = valid["template"]["document"].clone();
+            match case {
+                "missing" => {
+                    document["requirements"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("original_issue");
+                }
+                "goal" => {
+                    document["requirements"]["original_issue"]["goal"] = json!("unrelated issue")
+                }
+                "acceptance" => {
+                    document["requirements"]["original_issue"]["requirements"]["acceptance"] =
+                        json!(["unrelated acceptance"])
+                }
+                _ => unreachable!(),
+            }
+            let file = h.temp.path().join(format!("bad-template-{i}-{case}.json"));
             std::fs::write(&file, serde_json::to_vec(&document).unwrap()).unwrap();
-            let pinned = common::af()
+            let pinned = h
+                .command()
                 .current_dir(&h.repo)
                 .env("HOME", &h.home)
                 .env("AF_PROVIDERS_FILE", h.home.join("providers.toml"))
@@ -1055,113 +1187,51 @@ assert values[-1]['result']['acceptance'] == 'satisfied'
                 .arg(&h.repo)
                 .arg("--task-state")
                 .arg(&h.state)
-                .args(["--authority-commit", commit.trim(), "--json"])
+                .args(["--authority-commit", commit, "--json"])
                 .output()
                 .unwrap();
-            assert!(pinned.status.success(), "{name}: {}", text(&pinned));
-            let value: Value = serde_json::from_slice(&pinned.stdout).unwrap();
-            ids.push(value["template_id"].clone());
-            let pin = h.temp.path().join(format!("pin-{i}-{j}.json"));
-            std::fs::write(&pin, pinned.stdout).unwrap();
-            pins.push(pin);
+            assert!(pinned.status.success(), "{name} {case}: {}", text(&pinned));
+            let bad_pin = h.temp.path().join(format!("bad-pin-{i}-{case}.json"));
+            std::fs::write(&bad_pin, pinned.stdout).unwrap();
+            let refused = std::process::Command::new("python3")
+                .arg("-IS")
+                .arg(workspace().join("scripts/issue-workflows.py"))
+                .args(["compose", name])
+                .arg(bad_pin)
+                .args(&pins[1..])
+                .arg("--routing")
+                .arg(workspace().join("fixtures/issue-workflows/routing-known.json"))
+                .output()
+                .unwrap();
+            assert!(
+                !refused.status.success(),
+                "{name} {case}: accepted unrelated issue"
+            );
+            assert!(
+                text(&refused).contains("original issue contract"),
+                "{}",
+                text(&refused)
+            );
         }
-        let output = std::process::Command::new("python3")
-            .env("HOME", &h.home)
-            .env("AF_PROVIDERS_FILE", h.home.join("providers.toml"))
-            .env("PATH", format!("{}:/usr/bin:/bin", h.bin.display()))
-            .arg("-I")
-            .arg(workspace().join("scripts/issue-workflows.py"))
-            .arg("--af")
-            .arg(common::af().get_program())
-            .args(["compose", name])
-            .args(&pins)
-            .arg("--routing")
-            .arg(workspace().join("fixtures/issue-workflows/routing-known.json"))
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", text(&output));
-        if !choice["research_pipeline"].is_null() {
-            // Even genuine native template pins on the same source cannot substitute a
-            // different issue contract. Re-pin each negative through the native CLI.
-            let valid: Value = serde_json::from_slice(&std::fs::read(&pins[0]).unwrap()).unwrap();
-            for case in ["missing", "goal", "acceptance"] {
-                let mut document = valid["template"]["document"].clone();
-                match case {
-                    "missing" => {
-                        document["requirements"]
-                            .as_object_mut()
-                            .unwrap()
-                            .remove("original_issue");
-                    }
-                    "goal" => {
-                        document["requirements"]["original_issue"]["goal"] =
-                            json!("unrelated issue")
-                    }
-                    "acceptance" => {
-                        document["requirements"]["original_issue"]["requirements"]["acceptance"] =
-                            json!(["unrelated acceptance"])
-                    }
-                    _ => unreachable!(),
-                }
-                let file = h.temp.path().join(format!("bad-template-{i}-{case}.json"));
-                std::fs::write(&file, serde_json::to_vec(&document).unwrap()).unwrap();
-                let pinned = common::af()
-                    .current_dir(&h.repo)
-                    .env("HOME", &h.home)
-                    .env("AF_PROVIDERS_FILE", h.home.join("providers.toml"))
-                    .env("PATH", &h.path)
-                    .args(["scenario", "template-pin", "--file"])
-                    .arg(file)
-                    .arg("--repo")
-                    .arg(&h.repo)
-                    .arg("--task-state")
-                    .arg(&h.state)
-                    .args(["--authority-commit", commit.trim(), "--json"])
-                    .output()
-                    .unwrap();
-                assert!(pinned.status.success(), "{name} {case}: {}", text(&pinned));
-                let bad_pin = h.temp.path().join(format!("bad-pin-{i}-{case}.json"));
-                std::fs::write(&bad_pin, pinned.stdout).unwrap();
-                let refused = std::process::Command::new("python3")
-                    .arg("-I")
-                    .arg(workspace().join("scripts/issue-workflows.py"))
-                    .args(["compose", name])
-                    .arg(bad_pin)
-                    .args(&pins[1..])
-                    .arg("--routing")
-                    .arg(workspace().join("fixtures/issue-workflows/routing-known.json"))
-                    .output()
-                    .unwrap();
-                assert!(
-                    !refused.status.success(),
-                    "{name} {case}: accepted unrelated issue"
-                );
-                assert!(
-                    text(&refused).contains("original issue contract"),
-                    "{}",
-                    text(&refused)
-                );
-            }
-        }
-        let bundle = h.temp.path().join(format!("bundle-{i}.json"));
-        std::fs::write(&bundle, output.stdout).unwrap();
-        let policy = h.temp.path().join(format!("policy-{i}.json"));
-        std::fs::write(&policy,serde_json::to_vec(&json!({"schema":"af/scenario-policy@8","adapters":{},"task_plans":[],"task_templates":ids,"file_roots":[],"decision_keys":{}})).unwrap()).unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        let validated = common::af()
-            .args(["scenario", "validate", "--file"])
-            .arg(bundle)
-            .arg("--authority")
-            .arg(policy)
-            .arg("--json")
-            .output()
-            .unwrap();
-        assert!(validated.status.success(), "{name}: {}", text(&validated));
     }
-    assert_eq!(fake_models::turns(&h.auth), "");
+    let bundle = h.temp.path().join(format!("bundle-{i}.json"));
+    std::fs::write(&bundle, output.stdout).unwrap();
+    let policy = h.temp.path().join(format!("policy-{i}.json"));
+    std::fs::write(&policy,serde_json::to_vec(&json!({"schema":"af/scenario-policy@8","adapters":{},"task_plans":[],"task_templates":ids,"file_roots":[],"decision_keys":{}})).unwrap()).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let validated = h
+        .command()
+        .args(["scenario", "validate", "--file"])
+        .arg(bundle)
+        .arg("--authority")
+        .arg(policy)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(validated.status.success(), "{name}: {}", text(&validated));
 }
 
 #[test]
