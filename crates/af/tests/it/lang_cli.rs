@@ -584,10 +584,19 @@ fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
                     case["name"]
                 );
             }
+            // The original bounds cover the workflow outside fault recovery.
+            // open_pr inherits timeout=2m; its reconciliation timeout defaults to 2m.
+            let recoveries = case["counts"]["fault_reconciliations"].as_u64().unwrap();
+            let reconciliation_ms = recoveries * 120_000;
             for clock in ["boot_ms", "active_ms"] {
                 assert!(
-                    case[clock].as_u64().unwrap()
-                        <= expected[format!("max_{clock}")].as_u64().unwrap(),
+                    case[clock]
+                        .as_u64()
+                        .unwrap()
+                        .checked_sub(reconciliation_ms)
+                        .is_some_and(
+                            |base| base <= expected[format!("max_{clock}")].as_u64().unwrap()
+                        ),
                     "{name} {}",
                     case["name"]
                 );
@@ -607,10 +616,27 @@ fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
                 case["counts"]["fault_reconciliations"],
                 count("remote_reconciled")
             );
+            if recoveries > 0 {
+                assert_eq!(name, "af-dev-issue");
+                assert_eq!(recoveries, 1);
+                let find = |kind: &str| events.iter().find(|event| event["kind"] == kind).unwrap();
+                let committed = find("remote_committed");
+                let lost = find("completion_lost");
+                let started = find("reconcile_started");
+                let recovered = find("remote_reconciled");
+                for pair in [(committed, lost), (lost, started), (started, recovered)] {
+                    assert!(pair.0["sequence"].as_u64() < pair.1["sequence"].as_u64());
+                    assert_eq!(pair.0["step"], pair.1["step"]);
+                }
+                assert_eq!(
+                    recovered["boot_ms"].as_u64().unwrap() - started["boot_ms"].as_u64().unwrap(),
+                    120_000
+                );
+            }
             reconciliations += count("remote_reconciled");
         }
     }
-    assert!(reconciliations > 0);
+    assert_eq!(reconciliations, 193);
 }
 
 struct SuiteCopy {
@@ -640,6 +666,123 @@ impl SuiteCopy {
         );
         serde_json::from_slice(&output.stdout).unwrap()
     }
+}
+
+#[test]
+fn simulation_reconciles_before_retrying_timed_out_mutations() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = include_str!("../../../afl-lang/tests/fixtures/af-dev-issue.afl").replace(
+        "        endorse_with: approve_pr",
+        "        timeout: 10ms\n        reconcile_timeout: 5ms\n        cancel_grace: 2ms\n        retry_backoff: 3ms\n        endorse_with: approve_pr",
+    );
+    std::fs::write(dir.path().join("af-dev-issue.afl"), source).unwrap();
+    let file = dir.path().join("af-dev-issue.afl.sim.json");
+    let mut suite: Value = serde_json::from_str(ISSUE_SUITE).unwrap();
+    suite["cases"] = serde_json::json!([suite["cases"][0]]);
+    let expected = suite["cases"][0]["expect"].clone();
+    let run = |suite: &Value, seed: &str, exit| {
+        std::fs::write(&file, serde_json::to_vec(suite).unwrap()).unwrap();
+        let output = simulate(&["--faults", "--seed", seed, file.to_str().unwrap()]);
+        assert_eq!(
+            output.status.code(),
+            Some(exit),
+            "{}\n{}",
+            err(&output),
+            out(&output)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        report["suites"][0]["cases"][0].clone()
+    };
+    let events = |case: &Value| {
+        case["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["step"] == "pr_pub/opened_pr")
+            .map(|event| {
+                (
+                    event["kind"].as_str().unwrap().to_owned(),
+                    event["boot_ms"].as_u64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let oracle = |case: &Value, commits, elapsed, expected_events: &[(&str, u64)]| {
+        assert_eq!(case["boot_ms"], elapsed);
+        assert_eq!(case["active_ms"], elapsed);
+        assert_eq!(case["counts"]["remote_mutations"], commits);
+        assert_eq!(case["counts"]["receipts_consumed"], 1);
+        assert_eq!(
+            events(case),
+            expected_events
+                .iter()
+                .map(|(kind, at)| (kind.to_string(), *at))
+                .collect::<Vec<_>>()
+        );
+    };
+
+    suite["cases"][0]["mocks"]["pr_pub/opened_pr"]["latency_ms"] = 14.into();
+    // Seed 1 confirms cancellation. Absence is observed before each retry.
+    suite["cases"][0]["expect"] = serde_json::json!({"status": "failed", "error_code": "E0702"});
+    let absent = run(&suite, "1..1", 0);
+    oracle(
+        &absent,
+        0,
+        37,
+        &[
+            ("receipt_consumed", 0),
+            ("call_started", 0),
+            ("call_timed_out", 10),
+            ("reconcile_started", 12),
+            ("remote_absent", 17),
+            ("retry_backoff", 17),
+            ("call_started", 20),
+            ("call_timed_out", 30),
+            ("reconcile_started", 32),
+            ("remote_absent", 37),
+        ],
+    );
+
+    // Seed 8 allows an independent commit after the local timeout.
+    suite["cases"][0]["expect"] = expected;
+    let recovered = run(&suite, "8..8", 0);
+    oracle(
+        &recovered,
+        1,
+        17,
+        &[
+            ("receipt_consumed", 0),
+            ("call_started", 0),
+            ("call_timed_out", 10),
+            ("reconcile_started", 12),
+            ("remote_committed", 14),
+            ("remote_reconciled", 17),
+        ],
+    );
+
+    // The commit could still occur beyond both watchdog windows. Expecting its
+    // result as if the call had succeeded must fail the fixture assertion.
+    suite["cases"][0]["mocks"]["pr_pub/opened_pr"]["latency_ms"] = 40.into();
+    let wrong = run(&suite, "8..8", 2);
+    assert!(wrong["failures"].as_array().unwrap().iter().any(|failure| {
+        failure["code"] == "E0804" && failure["message"] == "expect.outputs did not match"
+    }));
+    suite["cases"][0]["expect"] = serde_json::json!({"status": "escalated"});
+    let ambiguous = run(&suite, "8..8", 0);
+    assert_eq!(ambiguous["detail"], "pr_pub/opened_pr: AmbiguousEffect");
+    oracle(
+        &ambiguous,
+        0,
+        19,
+        &[
+            ("receipt_consumed", 0),
+            ("call_started", 0),
+            ("call_timed_out", 10),
+            ("reconcile_started", 12),
+            ("reconcile_timed_out", 17),
+            ("remote_ambiguous", 19),
+        ],
+    );
 }
 
 #[test]
