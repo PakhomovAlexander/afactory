@@ -15,13 +15,8 @@
 
 use std::collections::BTreeSet;
 
+pub use af_redact::{MAX_CLI_LINE_CHARS, WITHHELD_LINE, bounded_cli_line, looks_like_credential};
 pub use af_telemetry::stream::Harness;
-
-// The credential rules moved to the telemetry leaf crate, the one redaction implementation
-// (ADR-0153); af-runner keeps its names.
-pub use af_telemetry::redact::{
-    MAX_CLI_LINE_CHARS, WITHHELD_LINE, bounded_cli_line, looks_like_credential,
-};
 
 /// A stderr excerpt keeps at most this many lines from the end of the stream...
 pub const MAX_STDERR_TAIL_LINES: usize = 6;
@@ -949,6 +944,24 @@ Options:
         assert_eq!(
             fix.as_deref(),
             Some("Run `npm i -g @openai/codex` to repair")
+        );
+    }
+
+    #[test]
+    fn failed_worker_diagnostic_withholds_the_secret_and_keeps_ordinary_text() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let stderr =
+            b"error: API_KEY=synthetic-redaction-fixture\n\x1b[31mconnection\x1b[0m\trefused\x07\n";
+        let output = WorkerStderr::read(stderr, b"");
+        let status = Ok(std::process::ExitStatus::from_raw(256));
+        let diagnostic = ended_without_result(&status, &output);
+        assert!(!diagnostic.contains("synthetic-redaction-fixture"));
+        assert_eq!(
+            diagnostic,
+            format!(
+                "exited 1 without a parsable result; stderr: {WITHHELD_LINE} | connection refused"
+            )
         );
     }
 

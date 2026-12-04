@@ -178,12 +178,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "af-redact"
+version = "0.15.3-rc.9"
+
+[[package]]
 name = "af-runner"
 version = "0.15.3-rc.9"
 dependencies = [
  "af-contracts",
  "af-process",
  "af-provider-api",
+ "af-redact",
  "af-store",
  "af-telemetry",
  "jsonschema",
@@ -399,6 +404,7 @@ name = "af-telemetry"
 version = "0.15.3-rc.9"
 dependencies = [
  "af-provider-api",
+ "af-redact",
  "flate2",
  "jsonschema",
  "nix 0.31.3",
