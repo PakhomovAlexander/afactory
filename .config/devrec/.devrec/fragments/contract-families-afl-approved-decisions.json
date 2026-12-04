@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "contract-families-afl-approved-decisions",
+  "name": "contract-families-afl-approved-decisions",
+  "kind": "docs",
+  "title": "AFL signed approval contracts",
+  "body": "{\n  \"name\": \"afl-approved-decisions\",\n  \"reader_writer\": [\n    \"crates/afl-engine/src/approval/mod.rs\",\n    \"crates/afl-engine/src/approval/requester.rs\",\n    \"crates/afl-engine/src/approval/encoding.rs\"\n  ],\n  \"semantic_owner\": [\n    \"crates/afl-engine/src/approval/mod.rs\",\n    \"crates/afl-engine/src/approval/trust.rs\"\n  ],\n  \"tests\": [\n    \"crates/afl-engine/tests/approval.rs\"\n  ],\n  \"schemas\": [\n    \"schemas/afl-auth-challenge-v1.json\",\n    \"schemas/afl-decision-preimage-v3.json\",\n    \"schemas/afl-decision-v3.json\",\n    \"schemas/afl-signed-decision-v3.json\"\n  ]\n}",
+  "revision": 1,
+  "revises": null,
+  "retired": false,
+  "supersedes": [],
+  "depends_on": [],
+  "conflicts_with": [],
+  "metadata": {
+    "family": "contract-families",
+    "key": "afl-approved-decisions"
+  },
+  "sections": [],
+  "accepted": false,
+  "performance": null,
+  "provenance": null
+}

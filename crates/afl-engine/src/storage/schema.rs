@@ -10,17 +10,22 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AFL\0");
-const VERSION: i32 = 20;
+const VERSION: i32 = 22;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE store_identity (
-        format TEXT PRIMARY KEY CHECK (format = 'afl/store@20')
+        format TEXT PRIMARY KEY CHECK (format = 'afl/store@22')
     ) STRICT, WITHOUT ROWID",
     "CREATE TABLE runs (
         run_id TEXT PRIMARY KEY CHECK (length(run_id) > 0),
         pin_digest TEXT NOT NULL CHECK (length(pin_digest) > 0),
         header BLOB NOT NULL
+    ) STRICT, WITHOUT ROWID",
+    "CREATE TABLE requester_challenges (
+        nonce TEXT PRIMARY KEY CHECK (length(nonce) > 0),
+        challenge BLOB NOT NULL CHECK (length(challenge) > 0),
+        proof BLOB CHECK (proof IS NULL OR length(proof) > 0)
     ) STRICT, WITHOUT ROWID",
     "CREATE TABLE checkpoints (
         run_id TEXT NOT NULL REFERENCES runs,
@@ -50,12 +55,15 @@ const SCHEMA: &[&str] = &[
         choice TEXT NOT NULL CHECK (length(choice) > 0),
         op_id TEXT NOT NULL CHECK (length(op_id) > 0),
         args_jcs BLOB NOT NULL CHECK (length(args_jcs) > 0),
-        revoked INTEGER NOT NULL CHECK (revoked IN (0, 1)),
+        preimage BLOB NOT NULL CHECK (length(preimage) > 0),
+        revoked INTEGER NOT NULL CHECK (revoked IN (0, 1, 2)),
+        denial_receipt BLOB CHECK ((revoked = 2) = (denial_receipt IS NOT NULL)),
         PRIMARY KEY (run_id, frame_key, step_id, nonce)
     ) STRICT, WITHOUT ROWID",
-    "CREATE UNIQUE INDEX current_decision ON decisions (run_id, frame_key, step_id) WHERE revoked = 0",
+    "CREATE UNIQUE INDEX current_decision ON decisions (run_id, frame_key, step_id) WHERE revoked <> 1",
     "CREATE TABLE decision_uses (
         receipt_id TEXT PRIMARY KEY CHECK (length(receipt_id) > 0),
+        signed_receipt BLOB NOT NULL CHECK (length(signed_receipt) > 0),
         run_id TEXT NOT NULL,
         frame_key TEXT NOT NULL,
         step_id TEXT NOT NULL,

@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-auth-challenge-preimage:1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "nonce",
+    "issued_at_ms",
+    "expires_at_ms",
+    "run"
+  ],
+  "properties": {
+    "schema": {
+      "const": "afl/auth-challenge-preimage@1"
+    },
+    "nonce": {
+      "type": "string",
+      "minLength": 1
+    },
+    "issued_at_ms": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "$i64"
+      ],
+      "properties": {
+        "$i64": {
+          "type": "string",
+          "pattern": "^(0|-?[1-9][0-9]*)$"
+        }
+      }
+    },
+    "expires_at_ms": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "$i64"
+      ],
+      "properties": {
+        "$i64": {
+          "type": "string",
+          "pattern": "^(0|-?[1-9][0-9]*)$"
+        }
+      }
+    },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pin_digest",
+        "trust_digest",
+        "trust_serial",
+        "run_id",
+        "workflow",
+        "repository",
+        "inputs_digest",
+        "on_behalf_of",
+        "started_by"
+      ],
+      "properties": {
+        "pin_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "trust_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "trust_serial": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "workflow": {
+          "type": "string",
+          "minLength": 1
+        },
+        "repository": {
+          "type": "string",
+          "minLength": 1
+        },
+        "inputs_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "on_behalf_of": {
+          "type": "string",
+          "minLength": 1
+        },
+        "started_by": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

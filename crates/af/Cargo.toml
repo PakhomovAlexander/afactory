@@ -12,12 +12,15 @@ name = "af"
 path = "src/main.rs"
 
 [dependencies]
+afl-engine = { path = "../afl-engine" }
 afl-ir = { path = "../afl-ir" }
 afl-sim = { path = "../afl-sim" }
 af-check = { path = "../af-check" }
 af-project = { path = "../af-project" }
 af-scenario = { path = "../af-scenario" }
 base64 = "0.23.1"
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["std"] }
+getrandom = "0.3.4"
 fs2 = "0.4.3"
 af-pipeline-config = { path = "../af-pipeline-config" }
 af-attempt = { path = "../af-attempt" }

@@ -1,0 +1,267 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-run-status:1",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "run_id",
+        "pin_digest",
+        "status"
+      ],
+      "properties": {
+        "schema": {
+          "const": "afl/run-status@1"
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pin_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "status": {
+          "const": "admitted"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "run_id",
+        "pin_digest",
+        "status",
+        "outputs"
+      ],
+      "properties": {
+        "schema": {
+          "const": "afl/run-status@1"
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pin_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "status": {
+          "const": "succeeded"
+        },
+        "outputs": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "run_id",
+        "pin_digest",
+        "status",
+        "reason"
+      ],
+      "properties": {
+        "schema": {
+          "const": "afl/run-status@1"
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pin_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "status": {
+          "const": "cancelled"
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "run_id",
+        "pin_digest",
+        "status",
+        "reason"
+      ],
+      "properties": {
+        "schema": {
+          "const": "afl/run-status@1"
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pin_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "status": {
+          "const": "escalated"
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "run_id",
+        "pin_digest",
+        "status",
+        "step",
+        "frame",
+        "nonce"
+      ],
+      "properties": {
+        "schema": {
+          "const": "afl/run-status@1"
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pin_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "status": {
+          "const": "waiting"
+        },
+        "step": {
+          "type": "string",
+          "minLength": 1
+        },
+        "frame": {
+          "type": "string",
+          "minLength": 1
+        },
+        "nonce": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "run_id",
+        "pin_digest",
+        "status",
+        "reason"
+      ],
+      "properties": {
+        "schema": {
+          "const": "afl/run-status@1"
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pin_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "status": {
+          "const": "failed"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "run_id",
+        "pin_digest",
+        "status",
+        "step",
+        "receipt"
+      ],
+      "properties": {
+        "schema": {
+          "const": "afl/run-status@1"
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pin_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "status": {
+          "const": "denied"
+        },
+        "step": {
+          "type": "string",
+          "minLength": 1
+        },
+        "receipt": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "schema",
+            "canonical_preimage_jcs",
+            "signatures"
+          ],
+          "properties": {
+            "schema": {
+              "const": "afl/signed-decision@3"
+            },
+            "canonical_preimage_jcs": {
+              "type": "string",
+              "minLength": 1
+            },
+            "signatures": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "signer",
+                  "signature"
+                ],
+                "properties": {
+                  "signer": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "signature": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              },
+              "minItems": 1,
+              "uniqueItems": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}

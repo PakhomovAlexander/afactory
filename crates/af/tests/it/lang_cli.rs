@@ -42,6 +42,32 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
         ("af lang dev", Some(json!([]))),
         ("af lang explain", Some(json!([]))),
         ("af lang help", Some(json!([]))),
+        (
+            "af lang trust-dev-init",
+            Some(json!([{"state": "files", "when": null}])),
+        ),
+        (
+            "af lang auth-challenge",
+            Some(json!([{"state": "store", "when": null}])),
+        ),
+        (
+            "af lang pin",
+            Some(json!([{"state": "store", "when": null}])),
+        ),
+        (
+            "af lang start",
+            Some(json!([{"state": "store", "when": null}])),
+        ),
+        ("af lang status", Some(json!([]))),
+        ("af lang wait", Some(json!([]))),
+        (
+            "af lang decide",
+            Some(json!([{"state": "store", "when": "--choice"}])),
+        ),
+        (
+            "af lang resume",
+            Some(json!([{"state": "store", "when": null}])),
+        ),
         ("af lang restart", Some(json!([]))),
     ];
     let commands = document["commands"].as_array().unwrap();
@@ -978,4 +1004,51 @@ fn decision_binding_fix_checks_exact_bytes_and_recompiles_through_cli() {
     source.replace_range(start..end, edit["replacement"].as_str().unwrap());
     std::fs::write(path, source).unwrap();
     success(lang(root, &["compile", "--json", "tag.afl"]));
+}
+
+#[test]
+fn installed_cli_requires_pin_inputs_and_rejects_bad_authority_before_state_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        af().current_dir(dir.path())
+            .env("AF_VERSION", "unavailable")
+            .env("XDG_STATE_HOME", dir.path().join("state"))
+            .args(["lang"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(
+        dir.path().join("workflow.afl"),
+        "afl 1\nworkflow example { outputs { n: 1 } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("env.toml"),
+        "schema = \"afl-env/1\"\n[runtime]\nmax_slew_ppm = 100\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("trust.toml"), "schema = \"afl-trust/1\"\n").unwrap();
+    success(run(&["compile", "workflow.afl", "--json"]));
+    success(run(&["pkg", "lock", "workflow.afl", "--json"]));
+    let missing = run(&["pin", "workflow.afl", "--env", "env.toml"]);
+    assert!(!missing.status.success());
+    assert!(err(&missing).contains("--trust"));
+    let rejected = run(&[
+        "pin",
+        "workflow.afl",
+        "--env",
+        "env.toml",
+        "--trust",
+        "trust.toml",
+        "--json",
+    ]);
+    assert_eq!(rejected.status.code(), Some(3), "{}", err(&rejected));
+    let malformed = run(&["start", "../outside", "--inputs", "inputs.json", "--json"]);
+    assert_eq!(malformed.status.code(), Some(3));
+    assert!(!dir.path().join("state").exists());
+    let help = success(run(&["decide", "--help"]));
+    for flag in ["--step", "--inspect", "--show-diff", "--choice"] {
+        assert!(help.contains(flag));
+    }
 }

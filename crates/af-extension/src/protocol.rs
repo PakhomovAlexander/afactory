@@ -1,0 +1,246 @@
+//! Wire types shared by the host and its local agent.
+use crate::Error;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
+use std::io::{Read, Write};
+
+pub const RPC_VERSION: &str = "afl-ext/rpc@1";
+pub const HARNESS_ABI: &str = "afl-harness@1";
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Protocol {
+    pub rpc_version: String,
+    pub harness_abi_version: String,
+    pub harness_schemas_digest: String,
+    pub wit_world_digest: String,
+}
+
+impl Protocol {
+    pub fn rc1(harness_schemas_digest: String, wit_world_digest: String) -> Result<Self, Error> {
+        if !valid_digest(&harness_schemas_digest) || !valid_digest(&wit_world_digest) {
+            return Err(Error::InvalidDeclaration);
+        }
+        Ok(Self {
+            rpc_version: RPC_VERSION.into(),
+            harness_abi_version: HARNESS_ABI.into(),
+            harness_schemas_digest,
+            wit_world_digest,
+        })
+    }
+
+    pub fn negotiate(&self, offered: &Self) -> Result<(), Error> {
+        if self == offered
+            && self.rpc_version == RPC_VERSION
+            && self.harness_abi_version == HARNESS_ABI
+            && valid_digest(&self.harness_schemas_digest)
+            && valid_digest(&self.wit_world_digest)
+        {
+            Ok(())
+        } else {
+            Err(Error::ProtocolMismatch)
+        }
+    }
+}
+
+pub(crate) fn valid_digest(value: &str) -> bool {
+    value
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && af_redact::is_lower_hex(hex))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hello {
+    pub protocol: Protocol,
+    pub launch_nonce: String,
+}
+
+impl Hello {
+    /// Validate a host hello against the agent's own supported identifiers before replying.
+    pub fn accept(self, supported: &Protocol) -> Result<Self, Error> {
+        supported.negotiate(&self.protocol)?;
+        if self.launch_nonce.len() != 64 || !af_redact::is_lower_hex(&self.launch_nonce) {
+            return Err(Error::ProtocolMismatch);
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MountHandle {
+    pub name: String,
+    pub digest: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_ref: Option<String>,
+    pub transport: MountTransport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MountTransport {
+    UnixScmRightsFd {
+        ancillary_index: u32,
+        verified_ro: VerifiedReadOnly,
+    },
+    WinRoMapping {
+        mapping_handle_id: String,
+        verified_ro: VerifiedReadOnly,
+    },
+    BrokerArtifactStream {
+        artifact_ref: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "bool", into = "bool")]
+pub struct VerifiedReadOnly;
+
+impl TryFrom<bool> for VerifiedReadOnly {
+    type Error = &'static str;
+
+    fn try_from(value: bool) -> Result<Self, Self::Error> {
+        value.then_some(Self).ok_or("verified_ro must be true")
+    }
+}
+
+impl From<VerifiedReadOnly> for bool {
+    fn from(_: VerifiedReadOnly) -> Self {
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectClass {
+    Pure,
+    ReadOnly,
+    SandboxExec,
+    CasMutation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolDescriptor {
+    pub name: String,
+    pub args_schema_digest: String,
+    pub args_schema: Map<String, Value>,
+    pub effect_class: EffectClass,
+    pub max_result_bytes: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Call {
+    pub operation: String,
+    pub arguments: Value,
+    pub mounts: Vec<MountHandle>,
+    pub permits: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "method", content = "params", deny_unknown_fields)]
+pub enum HostMessage {
+    #[serde(rename = "hello")]
+    Hello(Hello),
+    #[serde(rename = "call")]
+    Call(Call),
+    #[serde(rename = "permit/result")]
+    PermitResult(PermitResult),
+    #[serde(rename = "artifact/result")]
+    ArtifactResult(ArtifactResult),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "method", content = "params", deny_unknown_fields)]
+pub enum AgentMessage {
+    #[serde(rename = "hello")]
+    Hello(Hello),
+    #[serde(rename = "result")]
+    Result(Value),
+    #[serde(rename = "error")]
+    Error(String),
+    #[serde(rename = "req.consume_permit")]
+    ConsumePermit(String),
+    #[serde(rename = "req.read_artifact")]
+    ReadArtifact(String),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(
+    tag = "status",
+    content = "body",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum PermitResult {
+    Ok(String),
+    Denied,
+    Failed,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(
+    tag = "status",
+    content = "bytes",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum ArtifactResult {
+    Ok(Vec<u8>),
+    Denied,
+}
+
+/// Length-prefixed JSON on an anonymous pipe. The length is a big-endian u32; zero is invalid.
+pub fn read_frame<T: DeserializeOwned>(input: &mut dyn Read) -> Result<T, Error> {
+    let mut header = [0; 4];
+    input.read_exact(&mut header).map_err(|_| Error::Frame)?;
+    let len = u32::from_be_bytes(header) as usize;
+    if !(1..=MAX_FRAME_BYTES).contains(&len) {
+        return Err(Error::Frame);
+    }
+    let mut bytes = vec![0; len];
+    input.read_exact(&mut bytes).map_err(|_| Error::Frame)?;
+    serde_json::from_slice(&bytes).map_err(|_| Error::Frame)
+}
+
+pub fn write_frame<T: Serialize>(output: &mut dyn Write, message: &T) -> Result<(), Error> {
+    let mut bytes = Vec::new();
+    serde_json::to_writer(
+        LimitedWriter {
+            remaining: MAX_FRAME_BYTES,
+            output: &mut bytes,
+        },
+        message,
+    )
+    .map_err(|_| Error::Frame)?;
+    let length = u32::try_from(bytes.len()).map_err(|_| Error::Frame)?;
+    output
+        .write_all(&length.to_be_bytes())
+        .and_then(|()| output.write_all(&bytes))
+        .and_then(|()| output.flush())
+        .map_err(|_| Error::Frame)
+}
+
+struct LimitedWriter<'a> {
+    remaining: usize,
+    output: &'a mut Vec<u8>,
+}
+
+impl Write for LimitedWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes.len())
+            .ok_or_else(|| std::io::Error::other("frame limit"))?;
+        self.output.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}

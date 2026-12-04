@@ -1,4 +1,4 @@
-use afl_engine::storage::{
+use super::{
     ConsumerBinding, DecisionKey, DecisionReceipt, DecisionStatus, EffectKey, EffectRequest,
     EffectState, Error, FrameKey, PendingDecision, Reservation, RunHeader, Store,
 };
@@ -43,10 +43,11 @@ fn decision() -> PendingDecision {
 fn receipt(decision: &PendingDecision) -> DecisionReceipt {
     DecisionReceipt {
         receipt_id: "receipt-1".into(),
+        signed_bytes: b"test receipt".to_vec(),
         decision: decision.key.clone(),
         pin_digest: header().pin_digest,
         expires_at_ms: decision.expires_at_ms,
-        choice: decision.consuming_choice.clone(),
+        prepared_choice: decision.consuming_choice.clone(),
         consumer: decision.consumer.clone(),
     }
 }
@@ -367,13 +368,13 @@ fn private_store_replays_exact_run_and_structural_checkpoints() {
 #[test]
 fn refusal_preserves_main_and_wal_bytes() {
     let dir = tempdir().unwrap();
-    for version in [18, 20] {
+    for version in [18, 20, 21, 22] {
         let path = dir.path().join(format!("foreign-{version}.sqlite"));
         let legacy = Connection::open(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        // The second case has AFL header markers and must still fail schema admission.
+        // AFL-marked cases must fail admission, including the current version.
         legacy.pragma_update(None, "user_version", version).unwrap();
-        if version == 20 {
+        if version >= 20 {
             legacy
                 .pragma_update(None, "application_id", i32::from_be_bytes(*b"AFL\0"))
                 .unwrap();
@@ -663,7 +664,9 @@ fn receipt_rejects_changed_arguments_and_stale_decisions_without_reserving() {
     let pending = decision();
     let original_receipt = receipt(&pending);
     let request = effect();
-    store.record_pending_decision(&pending).unwrap();
+    store
+        .record_pending_decision(&pending, b"test preimage")
+        .unwrap();
 
     let mut changed = request.clone();
     changed.consumer.args_jcs = br#"{"base_sha":"xyz","pr_body":"different text"}"#.to_vec();
@@ -672,7 +675,7 @@ fn receipt_rejects_changed_arguments_and_stale_decisions_without_reserving() {
         Err(Error::BindingMismatch)
     ));
     let mut rejected = original_receipt.clone();
-    rejected.choice = "reject".into();
+    rejected.prepared_choice = "reject".into();
     assert!(matches!(
         store.consume_and_reserve(&rejected, &request, 400),
         Err(Error::BindingMismatch)
@@ -691,12 +694,16 @@ fn receipt_rejects_changed_arguments_and_stale_decisions_without_reserving() {
     let mut replacement = pending.clone();
     replacement.key.nonce = "nonce-2".into();
     assert!(matches!(
-        store.record_pending_decision(&replacement),
+        store.record_pending_decision(&replacement, b"test preimage"),
         Err(Error::Conflict(_))
     ));
     store.revoke_decision(&pending.key).unwrap();
-    store.record_pending_decision(&replacement).unwrap();
-    store.record_pending_decision(&pending).unwrap();
+    store
+        .record_pending_decision(&replacement, b"test preimage")
+        .unwrap();
+    store
+        .record_pending_decision(&pending, b"test preimage")
+        .unwrap();
     assert!(matches!(
         store.consume_and_reserve(&original_receipt, &request, 400),
         Err(Error::StaleDecision)
@@ -719,7 +726,9 @@ fn reservation_and_completion_replay_without_second_send() {
     let pending = decision();
     let signed = receipt(&pending);
     let request = effect();
-    store.record_pending_decision(&pending).unwrap();
+    store
+        .record_pending_decision(&pending, b"test preimage")
+        .unwrap();
     assert_eq!(
         store.consume_and_reserve(&signed, &request, 400).unwrap(),
         Reservation::Send
@@ -805,7 +814,9 @@ fn concurrent_identical_and_divergent_consumers_share_one_permission() {
             second.key.effect_id = "effect-2".into();
             second.idempotency_key = "idem-2".into();
         }
-        store.record_pending_decision(&pending).unwrap();
+        store
+            .record_pending_decision(&pending, b"test preimage")
+            .unwrap();
         let barrier = Barrier::new(2);
 
         let run = |request: &EffectRequest| {
@@ -843,7 +854,8 @@ fn effect_keys_dedupe_within_authority_even_without_receipts() {
     let path = dir.path().join("store.sqlite");
     let mut store = Store::create(&path).unwrap();
     store.record_run("run-1", &header()).unwrap();
-    let request = effect();
+    let mut request = effect();
+    request.consumer.op_id = "@test/read@1".into();
     assert_eq!(store.reserve_effect(&request).unwrap(), Reservation::Send);
     let mut duplicate = request.clone();
     duplicate.key.effect_id = "new-effect".into();
@@ -876,7 +888,9 @@ fn receipt_identity_is_single_use_across_decision_instances() {
     let mut first = Store::create(&path).unwrap();
     first.record_run("run-1", &header()).unwrap();
     let pending = decision();
-    first.record_pending_decision(&pending).unwrap();
+    first
+        .record_pending_decision(&pending, b"test preimage")
+        .unwrap();
     assert_eq!(
         first
             .consume_and_reserve(&receipt(&pending), &effect(), 400)
@@ -887,7 +901,9 @@ fn receipt_identity_is_single_use_across_decision_instances() {
     let mut second = Store::open(&path).unwrap();
     let mut other_decision = pending;
     other_decision.key.frame = FrameKey::new("fk1:dev_loop/revise@4/approve").unwrap();
-    second.record_pending_decision(&other_decision).unwrap();
+    second
+        .record_pending_decision(&other_decision, b"test preimage")
+        .unwrap();
     let mut reused = receipt(&other_decision);
     let mut other_effect = effect();
     other_effect.key.effect_id = "effect-2".into();

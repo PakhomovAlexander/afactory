@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-structural-run:1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "closure_digest",
+    "ir_digest",
+    "inputs",
+    "policy"
+  ],
+  "properties": {
+    "schema": {
+      "const": "afl/structural-run@1"
+    },
+    "closure_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "ir_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "inputs": {
+      "type": "object"
+    },
+    "policy": {
+      "type": "object"
+    }
+  }
+}

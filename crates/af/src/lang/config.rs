@@ -98,7 +98,14 @@ pub(super) fn policy(
     path: &Path,
     check_integer: impl Fn(&str, i64) -> Result<(), String>,
 ) -> Result<(), String> {
-    let policy: Policy = read(path)?;
+    policy_bytes(&read(path)?, check_integer).map(drop)
+}
+
+pub(super) fn policy_bytes(
+    bytes: &str,
+    check_integer: impl Fn(&str, i64) -> Result<(), String>,
+) -> Result<serde_json::Value, String> {
+    let policy: Policy = parse(bytes)?;
     if policy.schema != "afl/policy@9" {
         return Err("expected policy schema afl/policy@9".into());
     }
@@ -110,11 +117,17 @@ pub(super) fn policy(
             check_integer(key, value)?;
         }
     }
-    Ok(())
+    let mut value: serde_json::Value = parse(bytes)?;
+    value.as_object_mut().expect("TOML table").remove("schema");
+    Ok(value)
 }
 
 pub(super) fn environment(path: &Path) -> Result<(), String> {
-    let environment: Environment = read(path)?;
+    environment_bytes(&read(path)?).map(drop)
+}
+
+pub(super) fn environment_bytes(bytes: &str) -> Result<serde_json::Value, String> {
+    let environment: Environment = parse(bytes)?;
     if environment.schema != "afl-env/1" {
         return Err("expected environment schema afl-env/1".into());
     }
@@ -144,12 +157,16 @@ pub(super) fn environment(path: &Path) -> Result<(), String> {
             return Err(format!("invalid relative CAS root for `{id}`"));
         }
     }
-    Ok(())
+    let mut value: serde_json::Value = parse(bytes)?;
+    value.as_object_mut().expect("TOML table").remove("schema");
+    Ok(value)
 }
 
-fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
-    let bytes = std::fs::read_to_string(path)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    toml::from_str(&bytes)
-        .map_err(|error| format!("invalid configuration {}: {error}", path.display()))
+fn read(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))
+}
+
+fn parse<T: serde::de::DeserializeOwned>(bytes: &str) -> Result<T, String> {
+    toml::from_str(bytes).map_err(|error| format!("invalid configuration: {error}"))
 }

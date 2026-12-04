@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-decision:3",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "preimage",
+    "choices",
+    "exclude_principals",
+    "issued_at_ms"
+  ],
+  "properties": {
+    "schema": {
+      "const": "afl/decision@3"
+    },
+    "preimage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "pin_digest",
+        "run_id",
+        "frame_key",
+        "decide_step_id",
+        "nonce",
+        "expires_at_ms",
+        "authority",
+        "authorized_choices",
+        "choice",
+        "prompt_digest",
+        "consumer_binding"
+      ],
+      "properties": {
+        "schema": {
+          "const": "afl/signed-decision@3"
+        },
+        "pin_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "frame_key": {
+          "pattern": "^fk1:.+",
+          "type": "string"
+        },
+        "decide_step_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "nonce": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expires_at_ms": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "$i64"
+          ],
+          "properties": {
+            "$i64": {
+              "type": "string",
+              "pattern": "^(0|-?[1-9][0-9]*)$"
+            }
+          }
+        },
+        "authority": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "quorum",
+            "require_groups",
+            "all_of_groups",
+            "exclude_principals_digest",
+            "allow_self_approval"
+          ],
+          "properties": {
+            "quorum": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "group",
+                "k"
+              ],
+              "properties": {
+                "group": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "k": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "$i64"
+                  ],
+                  "properties": {
+                    "$i64": {
+                      "type": "string",
+                      "pattern": "^(0|-?[1-9][0-9]*)$"
+                    }
+                  }
+                }
+              }
+            },
+            "require_groups": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            },
+            "all_of_groups": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            },
+            "exclude_principals_digest": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            "allow_self_approval": {
+              "type": "boolean"
+            }
+          }
+        },
+        "authorized_choices": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "choice": {
+          "type": "string",
+          "minLength": 1
+        },
+        "prompt_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "consumer_binding": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op_id",
+            "args_jcs"
+          ],
+          "properties": {
+            "op_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "args_jcs": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "choices": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "exclude_principals": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "issued_at_ms": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "$i64"
+      ],
+      "properties": {
+        "$i64": {
+          "type": "string",
+          "pattern": "^(0|-?[1-9][0-9]*)$"
+        }
+      }
+    }
+  }
+}

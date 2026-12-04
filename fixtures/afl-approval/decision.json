@@ -1,0 +1,45 @@
+{
+  "schema": "afl/decision@3",
+  "preimage": {
+    "schema": "afl/signed-decision@3",
+    "pin_digest": "sha256:64f46a7526a186d2346552453ae478ca51244674f5b21ba150bd483b39f7c812",
+    "run_id": "run_example",
+    "frame_key": "fk1:approve",
+    "decide_step_id": "approve",
+    "nonce": "n_example",
+    "expires_at_ms": {
+      "$i64": "1796472000000"
+    },
+    "authority": {
+      "quorum": {
+        "group": "maintainers",
+        "k": {
+          "$i64": "1"
+        }
+      },
+      "require_groups": [
+        "ci_owners"
+      ],
+      "all_of_groups": [],
+      "exclude_principals_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "allow_self_approval": false
+    },
+    "authorized_choices": [
+      "open_pr"
+    ],
+    "choice": "open_pr",
+    "prompt_digest": "sha256:cf07194ee232eb531e15f690000d19846dea69cf05504782658afcfacb9228a2",
+    "consumer_binding": {
+      "op_id": "@test/example@1.apply@1",
+      "args_jcs": "{\"business_args\":{\"amount\":{\"$i64\":\"9223372036854775807\"},\"reviewer\":{\"$principal\":\"principal:owner@example.test\"}},\"consumer_frame\":\"fk1:open\",\"git\":null,\"repository\":\"PakhomovAlexander/afactory\",\"workflow\":\"reference\"}"
+    }
+  },
+  "choices": [
+    "deny",
+    "open_pr"
+  ],
+  "exclude_principals": [],
+  "issued_at_ms": {
+    "$i64": "1796471900000"
+  }
+}
