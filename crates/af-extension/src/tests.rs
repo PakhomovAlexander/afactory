@@ -43,13 +43,20 @@ fn invocation(cancellation: &AtomicBool) -> Invocation<'_> {
 fn fixture(mode: &str) -> impl FnOnce(&Path) -> Result<Command, Error> + '_ {
     move |program| {
         let mut process = Command::new(program);
-        process.env_clear().args([
-            "-I",
-            concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/agent.py"),
-            mode,
-        ]);
+        process
+            .env_clear()
+            .arg("-I")
+            .arg(crate_root().join("fixtures/agent.py"))
+            .arg(mode);
         Ok(process)
     }
+}
+
+fn crate_root() -> PathBuf {
+    std::env::var_os("AF_WORKSPACE_ROOT")
+        .map(PathBuf::from)
+        .map(|root| root.join("crates/af-extension"))
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
 }
 
 #[test]
@@ -109,9 +116,18 @@ fn admission_rejects_undeclared_effects_inputs_and_permits_before_launch() {
         gate.invoke_using(invocation(&cancellation), no_launch),
         Err(Error::OperationUnavailable)
     );
+    let reader = connector("/fixture".into(), EffectClass::ReadOnly);
+    let mut request = invocation(&cancellation);
+    request.resource = Some("changed");
+    request.permit = Some(ReadPermit::loopback(1));
+    assert_eq!(
+        reader.invoke_using(request, no_launch),
+        Err(Error::PermitDenied)
+    );
 }
 
 #[test]
+#[cfg(unix)]
 fn agent_negotiates_then_consumes_exactly_one_host_read() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -163,11 +179,104 @@ fn agent_negotiates_then_consumes_exactly_one_host_read() {
         let mut request = invocation(&cancellation);
         request.permit = Some(ReadPermit::loopback(port));
         assert_eq!(
-            agent.invoke_using(request, fixture("allow")).unwrap(),
+            agent
+                .invoke_inner(request, Transport::RpcFd(Vec::new()), fixture("allow"))
+                .unwrap(),
             json!("scoped")
         );
         server.join().unwrap();
     });
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_mount_checks_digest_and_transfers_read_only_descriptor() {
+    use std::fs::File;
+    use std::io::{Seek, SeekFrom};
+
+    let path = crate_root().join("Cargo.toml");
+    let bytes = std::fs::read(&path).unwrap();
+    let expected_digest = format!("sha256:{}", hex(&Sha256::digest(&bytes)));
+    let mount =
+        |file, digest| UnixMount::bind("manifest".into(), digest, bytes.len() as u64, None, file);
+    // A directory opened read-only is still not a regular-file mount.
+    assert!(matches!(
+        mount(
+            File::open(path.parent().unwrap()).unwrap(),
+            expected_digest.clone()
+        ),
+        Err(Error::MountUnavailable)
+    ));
+
+    let bad_digest = format!("sha256:{}", "0".repeat(64));
+    let cancellation = AtomicBool::new(false);
+    let mut agent = connector(python(), EffectClass::Pure);
+    // The file exceeds the smaller result cap used by the other tests.
+    agent
+        .operations
+        .get_mut("fixture.read@1")
+        .unwrap()
+        .descriptor
+        .max_result_bytes = 4096;
+    let source = File::open(&path).unwrap();
+    assert_eq!(
+        agent.invoke_inner(
+            invocation(&cancellation),
+            Transport::RpcFd(vec![mount(source, bad_digest).unwrap()]),
+            fixture("descriptor"),
+        ),
+        Err(Error::MountUnavailable)
+    );
+    let mut source = File::open(path).unwrap();
+    source.seek(SeekFrom::End(0)).unwrap();
+    assert_eq!(
+        agent
+            .invoke_inner(
+                invocation(&cancellation),
+                Transport::RpcFd(vec![mount(source, expected_digest).unwrap()]),
+                fixture("descriptor"),
+            )
+            .unwrap(),
+        json!(String::from_utf8(bytes).unwrap())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn receive_descriptors_checks_the_count_and_marks_files_close_on_exec() {
+    use rustix::io::{FdFlags, fcntl_getfd};
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    let path = crate_root().join("Cargo.toml");
+    let bytes = std::fs::read(&path).unwrap();
+    let digest = format!("sha256:{}", hex(&Sha256::digest(&bytes)));
+    let mount = UnixMount::bind(
+        "manifest".into(),
+        digest,
+        bytes.len() as u64,
+        None,
+        File::open(path).unwrap(),
+    )
+    .unwrap();
+    let handle = mount.handle(0, || Ok(())).unwrap();
+    let (host, worker) = UnixStream::pair().unwrap();
+    rpc_fd::send_descriptors(&host, &[mount]).unwrap();
+    let mut files = receive_descriptors(&worker, std::slice::from_ref(&handle)).unwrap();
+    let mut sole_file = files.pop().unwrap();
+    assert!(files.is_empty());
+    assert!(fcntl_getfd(&sole_file).unwrap().contains(FdFlags::CLOEXEC));
+    let mut received = Vec::new();
+    sole_file.read_to_end(&mut received).unwrap();
+    assert_eq!(received, bytes);
+
+    let (host, worker) = UnixStream::pair().unwrap();
+    (&host).write_all(b"M").unwrap();
+    assert!(matches!(
+        receive_descriptors(&worker, &[handle]),
+        Err(Error::MountUnavailable)
+    ));
 }
 
 fn python() -> PathBuf {
@@ -216,6 +325,11 @@ fn platform_launch_has_no_unconfined_fallback() {
     let agent = connector("/usr/bin/true".into(), EffectClass::Pure);
     assert!(matches!(
         agent.invoke(invocation(&cancellation)),
+        Err(Error::ConfinementUnavailable | Error::Frame)
+    ));
+    #[cfg(unix)]
+    assert!(matches!(
+        agent.invoke_rpc_fd(invocation(&cancellation), Vec::new()),
         Err(Error::ConfinementUnavailable | Error::Frame)
     ));
 }

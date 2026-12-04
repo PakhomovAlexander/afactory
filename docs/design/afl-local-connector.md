@@ -1,11 +1,17 @@
 # AFL local connector
 
-The `af-extension` library runs one admitted agent call over anonymous stdin and
-stdout pipes. The host selects the executable and declares the available operations
-with argument and result schemas. Frames carry a four-byte big-endian length and
-one JSON document, with a 1 MiB limit in each direction. The agent returns its
-protocol identifiers and the launch nonce in its hello before receiving any call
-arguments. The host validates the result against the declared schema and byte limit.
+The `af-connector` library uses the sealed `af-extension` transport to run one
+admitted agent call. The host selects the executable and declares the available
+operations with typed descriptors and argument and result schemas. The executable
+receives `--rpc-fd 0` and inherits one end of a private Unix-domain stream socket
+at descriptor zero. The inherited socket and launch nonce bind the channel to
+this launch. The original `af-extension` entry point uses anonymous stdin and
+stdout pipes.
+
+Frames carry a four-byte big-endian length and one JSON document, with a 1 MiB
+limit in each direction. The agent returns its protocol identifiers and the launch
+nonce in its hello before receiving any call arguments. The host validates the
+result against the declared schema and byte limit.
 
 The Linux launcher requires Bubblewrap at `/usr/bin/bwrap` with network and PID
 namespace isolation and nested user namespaces disabled. The macOS launcher
@@ -25,7 +31,14 @@ A broker artifact stream supplies bounded bytes only for a mount declared on
 the call. The host verifies the byte length and SHA-256 digest before launch
 and services each admitted artifact reference at most once.
 
+For native mounts, the host supplies already opened regular files held immutable
+for the call. It checks descriptor access mode, size and digest before dispatch.
+When a call declares any native mounts, a one-byte `M` marker carrying the ordered
+`SCM_RIGHTS` descriptors follows the call frame. A worker reads the frame without
+buffering past it, then receives the descriptors in `ancillary_index` order with
+`receive_descriptors`. The child receives no host pathname for these mounts.
+
 The connector currently accepts pure and read-only subprocess operations.
-Native descriptor passing, overlay execution, patch sealing, legacy Provider
-composition and reconcilable mutations remain unavailable. Each platform
-requires independent execution of the confinement probes before qualification.
+Overlay execution, patch sealing, legacy Provider composition and reconcilable
+mutations remain unavailable. Each platform requires independent execution of
+the confinement probes before qualification.
