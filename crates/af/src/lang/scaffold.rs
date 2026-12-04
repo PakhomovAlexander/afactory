@@ -27,9 +27,18 @@ pub(super) fn init(file: &Path, recipe: &str) -> Result<Vec<PathBuf>, String> {
     suite.push(".sim.json");
 
     let lock = afl_ir::package::starter_lock(SOURCE).map_err(|error| error.to_string())?;
+    let mut simulation: serde_json::Value =
+        serde_json::from_str(SIMULATION).expect("embedded quickstart suite parses");
+    simulation["scenario"] = serde_json::json!(
+        file.file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("quickstart filename must be UTF-8")?
+    );
+    let mut simulation = serde_json::to_vec_pretty(&simulation).expect("suite serializes");
+    simulation.push(b'\n');
     let files = [
         (file.to_path_buf(), SOURCE.as_bytes()),
-        (parent.join(suite), SIMULATION.as_bytes()),
+        (parent.join(suite), simulation.as_slice()),
         (
             parent.join("afl.env.example.toml"),
             include_bytes!("quickstart/afl.env.example.toml").as_slice(),

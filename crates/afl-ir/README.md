@@ -5,22 +5,37 @@ scaffolded and checked without a Provider, Store, or network connection.
 
 ```sh
 af lang init quick_pr_check.afl --from @af/review/quick_pr_check
-af lang pkg lock quick_pr_check.afl
 af lang validate --opt=none quick_pr_check.afl
-af lang compile quick_pr_check.afl --json
+af lang test quick_pr_check.afl.sim.json
+af lang dev quick_pr_check.afl
 ```
 
-`init` writes the workflow, its strict simulation fixture, `afl.lock`, and
-the policy, environment, and illustrative trust templates. The current CLI reads
-and compiles source. Simulation execution and authenticated Pin commands are
-outside this release's CLI. The trust template is documentation only.
+`init` writes the workflow, its strict simulation fixture, `afl.lock`, and the
+policy, environment, and illustrative trust templates. `test` verifies the source
+and runs with the fixture's mocks. `dev` runs the neighboring suite at seed 1.
+These commands work in an empty directory with no AF Store or Provider.
 
-Run `af help lang --json` for the generated command reference. All AFL commands
-run offline without opening an operational Store or calling a model. `init`
-writes the quickstart files and `pkg lock` writes the adjacent `afl.lock`.
-`check`, `validate`, and `compile` only read their inputs. Use `--json` for
-structured diagnostics and results on stdout. A successful `compile` always
-prints IR and its source map as JSON on stdout.
+Run `af help lang --json` for the generated command reference and file effects.
+Run `af lang help` for the seven offline verifier gates and feature availability.
+`af lang help hook --json` lists hook events and their stages in the
+[help contract](../../schemas/afl-help-v1.json).
+`af lang explain E0506 --json` describes an authority diagnostic using the
+[explanation contract](../../schemas/afl-explain-v1.json).
+
+```sh
+af lang compile quick_pr_check.afl --json > compile.json
+jq '.ir' compile.json > quick_pr_check.ir.json
+af lang check --json quick_pr_check.ir.json
+```
+
+`check` and `validate` accept `.afl` source or the standalone
+`afl/ir@1` identity document extracted as above. On IR input they inspect the
+closed transport and verify its digest. Source input goes through package
+resolution and the static verifier. `compile` takes `.afl` and emits the
+IR and source map. These three commands read their inputs and accept flags
+on either side of the input path. The optimizer defaults to `none`.
+Deferred optimizer modes, bundle validation, pool fit and validation writes
+report `E0901`. `check` has no `--write` option.
 
 You can initialize an existing directory. If any of the six output paths
 already exists, initialization refuses before writing. Each staged file is
@@ -71,7 +86,7 @@ by path and targets by their tagged platform identity. Source file names and
 absolute host paths are excluded. Generate the lock again after an intentional
 source or package change. Source with built-in imports alone can be checked
 without a lock. Local imports require one. When one exists, `check`,
-`validate`, and `compile` verify it. Pin consumers can use the same loader
+`validate`, `compile`, `test`, and `dev` verify it. Pin consumers can use the same loader
 with a required closure digest from authenticated Pin data.
 
 ## Policy and environment
@@ -97,7 +112,7 @@ is refused until a machine-controlled admission layer can authenticate it.
 | --- | --- |
 | 0 | Command succeeded |
 | 1 | Source, scaffold, or static verification error |
-| 2 | Invalid command-line usage |
+| 2 | Invalid command-line usage, simulation fixture, mock, or assertion |
 | 3 | Package, lock, or configuration admission failed |
 
 ## Compiler output
@@ -117,22 +132,50 @@ The verifier uses conservative serial bounds for parallel lanes and the
 lowest trust for repeatable loop back edges. Recognized post-RC1 forms report
 `E0901`. Unresolved names and forms without lowering semantics fail closed.
 
-## Diagnostic fixture
+## Apply an E0506 fix
 
-The [complete E0506 fixture](tests/fixtures/missing-authorized-choices.afl)
-uses LF separators and ends directly after its closing brace. Its source
-digest is `sha256:e9985fe2b648424e31ca0376a3d804070c4f908a68358d59463c3f03c5cf7731`.
-Run the same checks used by the compiler with
+The [tag workflow](tests/fixtures/missing-consumer-binding.afl) proves the
+approved choice before calling `git.tag@1`. Its decision binds `in.repo`
+and omits the call's `in.target_sha` argument. Copy it to a scratch directory,
+then check it and capture the digest-bound edit.
 
 ```sh
-af lang check --json crates/afl-ir/tests/fixtures/missing-authorized-choices.afl
+cp crates/afl-ir/tests/fixtures/missing-consumer-binding.afl /path/to/scratch/tag.afl
+cd /path/to/scratch
+af lang validate tag.afl --json > diagnostics.json
+af lang explain E0506
 ```
 
-The `afl/diagnostics@1` response reports `E0506` at line 14, column 33,
-bytes `236..242`. The digest-bound fix inserts
-`, authorized_choices: ["ok"]` at byte 242. This authorizes the fixture's
-sole offered choice. The compiler test applies the byte edit and verifies
-the resulting program.
+Validation exits 1. The diagnostic points at `[in.repo]` and proposes
+replacing its closing bracket with `, in.target_sha]`. Apply only the edit
+whose digest matches the bytes on disk, then compile the result.
+
+```sh
+python3 - <<'PYFIX'
+import hashlib
+import json
+from pathlib import Path
+
+report = json.loads(Path("diagnostics.json").read_bytes())
+diagnostic, = report["diagnostics"]
+assert diagnostic["code"] == "E0506"
+fix, = diagnostic["fixes"]
+assert fix["applicability"] == "machine_applicable"
+edit, = fix["edits"]
+assert edit["file"] == "tag.afl"
+path = Path(edit["file"])
+source = path.read_bytes()
+assert fix["requires_source_digest"] == "sha256:" + hashlib.sha256(source).hexdigest()
+start, end = edit["byte_start"], edit["byte_end"]
+assert source[start:end] == b"]"
+path.write_bytes(source[:start] + edit["replacement"].encode("utf-8") + source[end:])
+PYFIX
+af lang compile --json tag.afl
+```
+
+The [missing-choice fixture](tests/fixtures/missing-authorized-choices.afl)
+also demonstrates a digest-bound edit, for a decision that offers one choice
+and leaves `authorized_choices` unspecified.
 
 ## Runtime boundary
 
@@ -147,3 +190,12 @@ including cancellation and reconciliation. It must resolve owner membership
 and exclusions before requesting signatures. It must evaluate bound values,
 encode their disjoint type wrappers into canonical JCS, and authenticate the
 signed decision before consuming its receipt.
+
+The verifier uses conservative serial bounds for parallel lanes and the
+lowest trust for repeatable loop back edges. The compiler currently supports
+the bundled operations and source forms exercised by the RC1 design
+blueprints. Recognized post-RC1 forms report `E0901`. Unresolved names and
+forms without lowering semantics fail closed.
+
+[RC1 simulation](../afl-sim/README.md) runs the identity IR offline with
+fixtures and provides a separate assertion exit code.

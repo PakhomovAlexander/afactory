@@ -1,0 +1,285 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-sim-test-report:1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "faults",
+    "seed_start",
+    "seed_end",
+    "passed",
+    "failed",
+    "suites"
+  ],
+  "properties": {
+    "schema": {
+      "const": "afl/sim-test-report@1"
+    },
+    "faults": {
+      "type": "boolean"
+    },
+    "seed_start": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "seed_end": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "passed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "failed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "suites": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/SuiteReport"
+      }
+    }
+  },
+  "$defs": {
+    "SuiteReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "file",
+        "ir_digest",
+        "error",
+        "cases"
+      ],
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "ir_digest": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CaseReport"
+          }
+        }
+      }
+    },
+    "CaseReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "seed",
+        "passed",
+        "status",
+        "reason",
+        "error_code",
+        "detail",
+        "outputs",
+        "counts",
+        "boot_ms",
+        "utc_ms",
+        "active_ms",
+        "audited_dropped_signers",
+        "valid_quorum_count",
+        "events",
+        "failures"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "status": {
+          "enum": [
+            "succeeded",
+            "cancelled",
+            "escalated",
+            "failed"
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "enum": [
+                "decide_expired",
+                "decide_expired_short_quorum",
+                "decide_excluded_and_expired",
+                "decide_unsatisfiable_escalated",
+                "max_quarantine_exceeded",
+                "monitor_exhausted"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "error_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "detail": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outputs": {
+          "type": "object"
+        },
+        "counts": {
+          "$ref": "#/$defs/Counts"
+        },
+        "boot_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "utc_ms": {
+          "type": "integer"
+        },
+        "active_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "audited_dropped_signers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "valid_quorum_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Event"
+          }
+        },
+        "failures": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Failure"
+          }
+        }
+      }
+    },
+    "Counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "effect_calls",
+        "remote_mutations",
+        "receipts_consumed",
+        "agent_attempts",
+        "fault_reconciliations"
+      ],
+      "properties": {
+        "effect_calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "remote_mutations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "receipts_consumed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "agent_attempts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fault_reconciliations": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "Event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sequence",
+        "boot_ms",
+        "step",
+        "kind"
+      ],
+      "properties": {
+        "sequence": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "boot_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "step": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        }
+      }
+    },
+    "Failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

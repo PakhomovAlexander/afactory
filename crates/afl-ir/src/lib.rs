@@ -14,7 +14,7 @@ mod model;
 pub mod package;
 mod steps;
 
-pub use authority::OwnerGroups;
+pub use authority::{OwnerGroups, distinct_signers};
 pub use model::{Compilation, Ir, Opcode, SourceMap, Trust, Type, Value};
 
 #[derive(Debug, Serialize)]
@@ -55,6 +55,14 @@ pub struct Diagnostic {
     pub message: String,
     pub primary_span: Location,
     fixes: Vec<Fix>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    next_actions: Vec<NextAction>,
+}
+
+#[derive(Debug, Serialize)]
+struct NextAction {
+    cmd: [&'static str; 5],
+    actor: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -73,6 +81,29 @@ struct Edit {
     replacement: String,
 }
 
+impl Diagnostics {
+    pub fn single(file: &str, source: &str, code: &'static str, message: String) -> Self {
+        Self {
+            schema: "afl/diagnostics@1",
+            source_digest: source_digest(source),
+            error_count: 1,
+            warning_count: 0,
+            diagnostics: vec![Diagnostic {
+                code,
+                severity: "error",
+                message,
+                primary_span: Location::new(file, source, Span { start: 0, end: 0 }),
+                fixes: Vec::new(),
+                next_actions: Vec::new(),
+            }],
+        }
+    }
+}
+
+pub fn source_digest(source: &str) -> String {
+    digest(source.as_bytes())
+}
+
 impl std::fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let span = &self.primary_span;
@@ -89,7 +120,15 @@ struct Error {
     code: &'static str,
     span: Span,
     message: String,
-    edit: Option<(usize, String)>,
+    edit: Option<Box<SourceFix>>,
+}
+
+#[derive(Debug)]
+struct SourceFix {
+    span: Span,
+    description: String,
+    applicability: &'static str,
+    replacement: String,
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -128,7 +167,7 @@ fn compile_resolved(
     owners: Option<&OwnerGroups>,
     imports: &BTreeMap<String, String>,
 ) -> std::result::Result<Compilation, Diagnostics> {
-    let source_digest = digest(source.as_bytes());
+    let source_digest = source_digest(source);
     let result = afl_lang::parse(source)
         .map_err(|e| {
             let code = match e.kind {
@@ -144,15 +183,15 @@ fn compile_resolved(
         let fixes = e
             .edit
             .into_iter()
-            .map(|(offset, replacement)| Fix {
-                description: "Specify the single offered choice as authorized".into(),
-                applicability: "maybe_incorrect",
+            .map(|edit| Fix {
+                description: edit.description,
+                applicability: edit.applicability,
                 requires_source_digest: source_digest.clone(),
                 edits: vec![Edit {
                     file: file.into(),
-                    byte_start: offset,
-                    byte_end: offset,
-                    replacement,
+                    byte_start: edit.span.start,
+                    byte_end: edit.span.end,
+                    replacement: edit.replacement,
                 }],
             })
             .collect();
@@ -167,7 +206,24 @@ fn compile_resolved(
                 message: e.message,
                 primary_span: Location::new(file, source, e.span),
                 fixes,
+                next_actions: (e.code == "E0506")
+                    .then_some(NextAction {
+                        cmd: ["af", "lang", "explain", "E0506", "--json"],
+                        actor: "agent",
+                    })
+                    .into_iter()
+                    .collect(),
             }],
         }
     })
+}
+
+/// Classify a bundled operation using the same catalog that verifies calls.
+pub fn is_remote_mutation(id: &str) -> bool {
+    id.rsplit_once('.')
+        .and_then(|(package, operation)| {
+            let (name, version) = operation.rsplit_once('@')?;
+            catalog::operation(package, name, version)
+        })
+        .is_some_and(|op| op.remote_mutation)
 }

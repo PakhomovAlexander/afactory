@@ -110,6 +110,21 @@ fn package_error(message: impl Into<String>) -> LoadError {
     LoadError::Package(message.into())
 }
 
+pub(crate) fn check_standard_policy_integer(
+    key: &str,
+    value: i64,
+) -> std::result::Result<(), String> {
+    let max = match key {
+        "max_dev_rounds" => 3,
+        "max_research_experiments" => 6,
+        _ => return Ok(()),
+    };
+    if !(1..=max).contains(&value) {
+        return Err(format!("policy.{key} must be in 1..={max}"));
+    }
+    Ok(())
+}
+
 pub struct LoadedSource {
     source: String,
     resolved_imports: BTreeMap<String, String>,
@@ -127,6 +142,7 @@ impl LoadedSource {
 
     /// Check a provided integer against the workflow's declared policy bound.
     pub fn check_policy_integer(&self, key: &str, value: i64) -> std::result::Result<(), String> {
+        check_standard_policy_integer(key, value)?;
         let Ok(program) = afl_lang::parse(&self.source) else {
             // A malformed source is reported by the compiler.
             return Ok(());

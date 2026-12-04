@@ -30,9 +30,18 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
             "af lang pkg lock",
             Some(json!([{"state": "files", "when": null}])),
         ),
+        ("af lang pkg add", Some(json!([]))),
+        ("af lang pkg export", Some(json!([]))),
+        ("af lang pkg mirror", Some(json!([]))),
+        ("af lang pkg import", Some(json!([]))),
         ("af lang validate", Some(json!([]))),
         ("af lang check", Some(json!([]))),
         ("af lang compile", Some(json!([]))),
+        ("af lang test", Some(json!([]))),
+        ("af lang dev", Some(json!([]))),
+        ("af lang explain", Some(json!([]))),
+        ("af lang help", Some(json!([]))),
+        ("af lang restart", Some(json!([]))),
     ];
     let commands = document["commands"].as_array().unwrap();
     assert_eq!(commands.len(), expected.len());
@@ -126,8 +135,27 @@ fn lang(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+const SIM_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../afl-lang/tests/fixtures");
+const ISSUE_SUITE: &str =
+    include_str!("../../../afl-lang/tests/fixtures/af-dev-issue.afl.sim.json");
+const REVIEW_SUITE: &str =
+    include_str!("../../../afl-lang/tests/fixtures/review-pipeline.afl.sim.json");
+const REVIEW_SOURCE: &str = include_str!("../../../afl-lang/tests/fixtures/review-pipeline.afl");
+
+fn simulate(args: &[&str]) -> std::process::Output {
+    af().args(["lang", "test", "--json"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
 fn success(output: std::process::Output) -> String {
-    assert!(output.status.success(), "{}", err(&output));
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        err(&output),
+        out(&output)
+    );
     out(&output)
 }
 
@@ -168,6 +196,12 @@ fn init_preserves_occupied_directory_and_lock_reproduces_offline() {
     let suite: Value =
         serde_json::from_slice(&std::fs::read(root.join("quick.afl.sim.json")).unwrap()).unwrap();
     valid(&validator("afl-sim-suite-v1.json"), &suite);
+    assert_eq!(suite["scenario"], "quick.afl");
+    let dev: Value =
+        serde_json::from_str(&success(lang(root, &["dev", "--json", "quick.afl"]))).unwrap();
+    valid(&validator("afl-sim-test-report-v1.json"), &dev);
+    assert_eq!(dev["passed"], 1);
+
     let lock = root.join("afl.lock");
     let original = std::fs::read(&lock).unwrap();
     let document: Value = serde_json::from_slice(&original).unwrap();
@@ -220,7 +254,9 @@ fn init_preserves_occupied_directory_and_lock_reproduces_offline() {
     tampered["unexpected"] = true.into();
     assert!(!schema.is_valid(&tampered));
     std::fs::write(&lock, serde_json::to_vec(&tampered).unwrap()).unwrap();
-    refuses(lang(root, &["check", "quick.afl"]), 3, "invalid afl.lock");
+    for verb in ["check", "compile", "test", "dev"] {
+        refuses(lang(root, &[verb, "quick.afl"]), 3, "invalid afl.lock");
+    }
     success(lang(root, &["pkg", "lock", "quick.afl"]));
     assert_eq!(std::fs::read(&lock).unwrap(), original);
     std::fs::remove_file(&lock).unwrap();
@@ -338,6 +374,13 @@ native_deps_cas = []
     );
     let digest = document["closure_digest"].as_str().unwrap().to_owned();
     let source_path = workspace.join("quick.afl");
+    std::fs::write(
+        workspace.join("quick.afl.sim.json"),
+        include_str!("../../src/lang/quickstart/quick-pr-check.sim.json")
+            .replace("quick_pr_check.afl", "quick.afl"),
+    )
+    .unwrap();
+    success(lang(root, &["test", "workflow/quick.afl"]));
 
     std::fs::write(&source_path, format!("{with_import}\n")).unwrap();
     refuses(check(), 3, "does not match the resolved closure");
@@ -345,6 +388,13 @@ native_deps_cas = []
 
     std::fs::write(&child_path, format!("{child_manifest}# changed\n")).unwrap();
     refuses(check(), 3, "does not match the resolved closure");
+    for verb in ["compile", "test", "dev"] {
+        refuses(
+            lang(root, &[verb, "workflow/quick.afl"]),
+            3,
+            "does not match the resolved closure",
+        );
+    }
     success(lock());
     success(check());
     assert!(
@@ -467,4 +517,451 @@ workflow bounds {
     )
     .unwrap();
     refuses(check(), 3, "unknown field");
+}
+
+#[test]
+fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
+    let schema = validator("afl-sim-suite-v1.json");
+    for fixture in [ISSUE_SUITE, REVIEW_SUITE] {
+        valid(&schema, &serde_json::from_str(fixture).unwrap());
+    }
+    let issue = format!("{SIM_FIXTURES}/af-dev-issue.afl.sim.json");
+    // A source argument discovers its neighboring suite.
+    let review = format!("{SIM_FIXTURES}/review-pipeline.afl");
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("no-store");
+    std::fs::write(&store, "").unwrap();
+    let run = |seeds| {
+        af().current_dir(dir.path())
+            .env("XDG_STATE_HOME", &store)
+            .env("AF_VERSION", "unavailable")
+            .args([
+                "lang", "test", "--faults", &issue, &review, "--seed", seeds, "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let first = run("1..100");
+    assert!(first.status.success(), "{}\n{}", err(&first), out(&first));
+    let repeated_seed = run("2..2");
+    let second = run("2..2");
+    assert!(repeated_seed.status.success(), "{}", err(&repeated_seed));
+    assert!(second.status.success(), "{}", err(&second));
+    assert_eq!(repeated_seed.stdout, second.stdout);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    let report: Value = serde_json::from_slice(&first.stdout).unwrap();
+    valid(&validator("afl-sim-test-report-v1.json"), &report);
+    assert_eq!(report["passed"], 1700);
+    assert_eq!(report["failed"], 0);
+    let mut reconciliations = 0;
+    let bounds: Value =
+        serde_json::from_str(include_str!("../fixtures/afl-sim-report-assertions.json")).unwrap();
+    for (suite, name) in report["suites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(["af-dev-issue", "review-pipeline"])
+    {
+        for case in suite["cases"].as_array().unwrap() {
+            let expected = &bounds[name][case["name"].as_str().unwrap()];
+            for count in [
+                "effect_calls",
+                "remote_mutations",
+                "receipts_consumed",
+                "agent_attempts",
+            ] {
+                assert_eq!(
+                    case["counts"][count], expected[count],
+                    "{name} {}",
+                    case["name"]
+                );
+            }
+            for clock in ["boot_ms", "active_ms"] {
+                assert!(
+                    case[clock].as_u64().unwrap()
+                        <= expected[format!("max_{clock}")].as_u64().unwrap(),
+                    "{name} {}",
+                    case["name"]
+                );
+            }
+            let events = case["events"].as_array().unwrap();
+            assert!(events.windows(2).all(|e| {
+                e[0]["boot_ms"].as_u64() <= e[1]["boot_ms"].as_u64()
+                    && e[0]["sequence"].as_u64().unwrap() + 1 == e[1]["sequence"].as_u64().unwrap()
+            }));
+            let count = |name: &str| events.iter().filter(|e| e["kind"] == name).count() as u64;
+            let remote = u64::from(case["status"] == "succeeded");
+            assert_eq!(case["counts"]["remote_mutations"], remote);
+            assert_eq!(case["counts"]["receipts_consumed"], remote);
+            assert_eq!(count("remote_committed"), remote);
+            assert_eq!(count("completion_lost"), count("remote_reconciled"));
+            assert_eq!(
+                case["counts"]["fault_reconciliations"],
+                count("remote_reconciled")
+            );
+            reconciliations += count("remote_reconciled");
+        }
+    }
+    assert!(reconciliations > 0);
+}
+
+struct SuiteCopy {
+    dir: tempfile::TempDir,
+    suite: Value,
+}
+
+impl SuiteCopy {
+    fn review_case(index: usize) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut suite: Value = serde_json::from_str(REVIEW_SUITE).unwrap();
+        suite["cases"] = serde_json::json!([suite["cases"][index]]);
+        std::fs::write(dir.path().join("review-pipeline.afl"), REVIEW_SOURCE).unwrap();
+        Self { dir, suite }
+    }
+
+    fn run(&self, exit: i32) -> Value {
+        let file = self.dir.path().join("review-pipeline.afl.sim.json");
+        std::fs::write(&file, serde_json::to_vec(&self.suite).unwrap()).unwrap();
+        let output = simulate(&[file.to_str().unwrap()]);
+        assert_eq!(
+            output.status.code(),
+            Some(exit),
+            "{}\n{}",
+            err(&output),
+            out(&output)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+}
+
+#[test]
+fn simulation_fails_a_mutated_oracle_and_rejects_unexpected_inputs() {
+    let mut copy = SuiteCopy::review_case(0);
+    copy.suite["cases"][0]["expect"]["status"] = "cancelled".into();
+    let report = copy.run(2);
+    assert_eq!(report["suites"][0]["cases"][0]["status"], "succeeded");
+    assert_eq!(
+        report["suites"][0]["cases"][0]["failures"][0]["code"],
+        "E0804"
+    );
+
+    let mut copy = SuiteCopy::review_case(0);
+    copy.suite["cases"][0]["mocks"]["snap"]["expect_input"] =
+        serde_json::json!({"pr_number": 999_999});
+    let report = copy.run(2);
+    assert_eq!(
+        report["suites"][0]["cases"][0]["failures"][0]["code"],
+        "E0805"
+    );
+    assert_eq!(report["suites"][0]["cases"][0]["counts"]["effect_calls"], 0);
+}
+
+#[test]
+fn protected_simulation_blueprint_requires_distinct_signers() {
+    let mut copy = SuiteCopy::review_case(5);
+    let case = &mut copy.suite["cases"][0];
+    let mocks = case["mocks"].as_object_mut().unwrap();
+    let approval = &mut mocks.get_mut("merge_pub/approve_protected_merge").unwrap()["signers"];
+    let signer = approval[0].clone();
+    *approval = serde_json::json!([signer, signer, signer, signer]);
+    mocks.remove("merge_pub/merged_protected").unwrap();
+    case["expect"] = serde_json::json!({
+        "status": "cancelled", "reason": "decide_expired_short_quorum",
+    });
+    let report = copy.run(0);
+    assert_eq!(report["suites"][0]["cases"][0]["status"], "cancelled");
+    assert_eq!(report["suites"][0]["cases"][0]["valid_quorum_count"], 1);
+    for (field, count) in [
+        ("remote_mutations", 0),
+        ("receipts_consumed", 0),
+        ("effect_calls", 9),
+    ] {
+        assert_eq!(report["suites"][0]["cases"][0]["counts"][field], count);
+    }
+}
+
+#[test]
+fn simulation_rejects_nonclosed_assertions_and_invalid_or_unreached_mocks() {
+    let mut copy = SuiteCopy::review_case(0);
+    copy.suite["cases"][0]["expect"]["effect_calls"] = 0.into();
+    assert!(!validator("afl-sim-suite-v1.json").is_valid(&copy.suite));
+    let report = copy.run(2);
+    assert!(
+        report["suites"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown field")
+    );
+
+    for (path, expected) in [
+        ("snap/../other", "E0802"),
+        ("merge_pub/merged_protected", "E0802"),
+    ] {
+        let mut copy = SuiteCopy::review_case(0);
+        copy.suite["cases"][0]["mocks"][path] = serde_json::json!({});
+        let report = copy.run(2);
+        assert_eq!(
+            report["suites"][0]["cases"][0]["failures"][0]["code"],
+            expected
+        );
+    }
+
+    let mut copy = SuiteCopy::review_case(0);
+    copy.suite["cases"][0]["mocks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("snap");
+    let report = copy.run(2);
+    assert_eq!(
+        report["suites"][0]["cases"][0]["failures"][0]["code"],
+        "E0803"
+    );
+    assert_eq!(report["suites"][0]["cases"][0]["counts"]["effect_calls"], 0);
+}
+
+#[test]
+fn simulation_checks_concrete_policy_caps_before_running() {
+    let mut copy = SuiteCopy::review_case(0);
+    copy.suite["policy"]["max_dev_rounds"] = 99.into();
+    let source = REVIEW_SOURCE.replace(
+        "workflow diverse_code_review_and_merge {",
+        "workflow diverse_code_review_and_merge {\n  policy { max_dev_rounds: Int<1..3> }",
+    );
+    assert_ne!(source, REVIEW_SOURCE);
+    std::fs::write(copy.dir.path().join("review-pipeline.afl"), source).unwrap();
+    let report = copy.run(3);
+    assert!(
+        report["suites"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("policy.max_dev_rounds must be in 1..=3")
+    );
+    assert_eq!(report["suites"][0]["cases"], serde_json::json!([]));
+}
+
+#[test]
+fn simulation_reports_denied_choices_and_binding_mismatches() {
+    for (choice, digest, event, status, error) in [
+        ("reject", None, "decision_denied", "cancelled", None),
+        (
+            "merge",
+            Some("sha256:0000000000000000000000000000000000000000000000000000000000000000"),
+            "decision_binding_mismatch",
+            "failed",
+            Some("E0506"),
+        ),
+    ] {
+        let mut copy = SuiteCopy::review_case(0);
+        let case = &mut copy.suite["cases"][0];
+        let mocks = case["mocks"].as_object_mut().unwrap();
+        let decision = mocks.get_mut("merge_pub/approve_merge").unwrap();
+        decision["decision"] = choice.into();
+        if let Some(digest) = digest {
+            decision["bound_payload_digest"] = digest.into();
+        }
+        mocks.remove("merge_pub/merged").unwrap();
+        case["expect"] = serde_json::json!({
+            "status": status, "events_observed": [event],
+        });
+        if let Some(error) = error {
+            case["expect"]["error_code"] = error.into();
+        }
+        let report = copy.run(0);
+        let case = &report["suites"][0]["cases"][0];
+        assert_eq!(case["status"], status);
+        assert_eq!(case["error_code"].as_str(), error);
+        for (field, count) in [
+            ("remote_mutations", 0),
+            ("receipts_consumed", 0),
+            ("effect_calls", 9),
+        ] {
+            assert_eq!(case["counts"][field], count);
+        }
+    }
+}
+
+#[test]
+fn simulation_preserves_static_error_exit_and_rejects_reversed_seeds() {
+    let copy = SuiteCopy::review_case(0);
+    std::fs::write(copy.dir.path().join("review-pipeline.afl"), MISSING).unwrap();
+    let report = copy.run(1);
+    assert!(
+        report["suites"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("E0506")
+    );
+    let report = simulate(&["--faults", "--seed", "4..1", "ignored.afl.sim.json"]);
+    assert_eq!(report.status.code(), Some(2));
+    assert!(err(&report).contains("inclusive seed range"));
+}
+
+#[test]
+fn check_and_validate_accept_identity_ir_and_refuse_tampered_or_open_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("quick.afl"), QUICKSTART).unwrap();
+    let compilation: Value =
+        serde_json::from_str(&success(lang(root, &["compile", "quick.afl"]))).unwrap();
+    let mut ir = compilation["ir"].clone();
+    let path = root.join("quick.ir.json");
+    let check_ir = |verb| {
+        let result = lang(root, &[verb, "--opt=none", "quick.ir.json", "--json"]);
+        let document: Value = serde_json::from_slice(&result.stdout).unwrap();
+        valid(&validator("afl-diagnostics-v1.json"), &document);
+        (result.status.code(), document)
+    };
+    std::fs::write(&path, serde_json::to_vec_pretty(&ir).unwrap()).unwrap();
+    assert_eq!(check_ir("check"), check_ir("validate"));
+    assert_eq!(check_ir("check").0, Some(0));
+
+    ir["extra"] = true.into();
+    std::fs::write(&path, serde_json::to_vec(&ir).unwrap()).unwrap();
+    let (exit, diagnostics) = check_ir("check");
+    assert_eq!(exit, Some(1));
+    assert!(
+        diagnostics["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown field")
+    );
+    ir.as_object_mut().unwrap().remove("extra");
+    ir["workflow_id"] = "tampered".into();
+    std::fs::write(&path, serde_json::to_vec(&ir).unwrap()).unwrap();
+    let (exit, diagnostics) = check_ir("validate");
+    assert_eq!(exit, Some(1));
+    assert!(
+        diagnostics["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("IR digest")
+    );
+}
+
+#[test]
+fn offline_help_explain_and_deferred_commands_follow_closed_contracts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let help = validator("afl-help-v1.json");
+    let catalog: Value = serde_json::from_str(&success(lang(root, &["help", "--json"]))).unwrap();
+    valid(&help, &catalog);
+    assert_eq!(catalog["default_opt_mode"], "none");
+    for (command, stage) in [
+        ("af lang pkg export", "stage_5"),
+        ("af lang restart", "stage_7"),
+    ] {
+        let entry = catalog["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["command"] == command)
+            .unwrap();
+        assert_eq!(entry["availability"], stage);
+        assert_eq!(entry["unsupported_error_code"], "E0901");
+    }
+    let text = success(lang(root, &["help"]));
+    for gate in 1..=7 {
+        assert!(text.contains(&format!("Gate {gate}")));
+    }
+    let hook: Value =
+        serde_json::from_str(&success(lang(root, &["help", "--json", "hook"]))).unwrap();
+    valid(&help, &hook);
+    let timeout = hook["enum_variants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|variant| variant["value"] == "on_timeout")
+        .unwrap();
+    assert_eq!(timeout["availability"], "stage_5");
+    let settled: Value =
+        serde_json::from_str(&success(lang(root, &["help", ".settled", "--json"]))).unwrap();
+    valid(&help, &settled);
+    assert_eq!(settled["aliases"][0]["availability"], "stage_5");
+    assert_eq!(settled["aliases"][0]["unsupported_error_code"], "E0901");
+    let explain: Value =
+        serde_json::from_str(&success(lang(root, &["explain", "E0506", "--json"]))).unwrap();
+    valid(&validator("afl-explain-v1.json"), &explain);
+    assert_eq!(explain["code"], "E0506");
+    assert!(
+        explain["minimal_counterexample"]
+            .as_str()
+            .unwrap()
+            .contains("in.target_sha")
+    );
+    for args in [
+        &["validate", "--fit", "missing.afl", "--json"][..],
+        &["validate", "missing.afl", "--bundle-only", "--json"],
+        &["validate", "--write", "missing.afl", "--json"],
+        &["compile", "--opt=default", "missing.afl", "--json"],
+        &["pkg", "export", "missing", "--json"],
+        &["restart", "run", "--pin", "new", "--from", "step", "--json"],
+    ] {
+        let output = lang(root, args);
+        assert_eq!(output.status.code(), Some(1), "{}", err(&output));
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        valid(&validator("afl-diagnostics-v1.json"), &document);
+        assert_eq!(document["diagnostics"][0]["code"], "E0901");
+    }
+    assert_eq!(
+        lang(root, &["check", "--write", "missing.afl"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+}
+
+#[test]
+fn decision_binding_fix_checks_exact_bytes_and_recompiles_through_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut source =
+        include_str!("../../../afl-ir/tests/fixtures/missing-consumer-binding.afl").to_owned();
+    let snippet = source
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("step approve = ") || line.starts_with("step go = "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        sha256_hex(snippet.as_bytes()),
+        "a049e9c642fbd3950c2864fc850015962dd7c26541a499b75e711ebff67f5826",
+    );
+    assert_eq!(&snippet[114..123], "[in.repo]");
+    assert_eq!(&snippet[122..123], "]");
+    let path = root.join("tag.afl");
+    std::fs::write(&path, &source).unwrap();
+    let output = lang(root, &["validate", "tag.afl", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    valid(&validator("afl-diagnostics-v1.json"), &document);
+    let diagnostic = &document["diagnostics"][0];
+    assert_eq!(diagnostic["code"], "E0506");
+    assert_eq!(
+        diagnostic["message"],
+        "Decision `approve` omits consumer argument `in.target_sha` passed to `git.tag@1` from `bind`"
+    );
+    let decision_start = source.find("step approve").unwrap();
+    let span = &diagnostic["primary_span"];
+    assert_eq!(span["byte_start"], decision_start + 114);
+    assert_eq!(span["byte_end"], decision_start + 123);
+    assert_eq!(span["col"], 117);
+    let fix = &diagnostic["fixes"][0];
+    assert_eq!(fix["applicability"], "machine_applicable");
+    assert_eq!(
+        fix["requires_source_digest"],
+        format!("sha256:{}", sha256_hex(source.as_bytes()))
+    );
+    assert_eq!(
+        diagnostic["next_actions"][0]["cmd"],
+        serde_json::json!(["af", "lang", "explain", "E0506", "--json"])
+    );
+    let edit = &fix["edits"][0];
+    let start = edit["byte_start"].as_u64().unwrap() as usize;
+    let end = edit["byte_end"].as_u64().unwrap() as usize;
+    assert_eq!(&source[start..end], "]");
+    assert_eq!(edit["replacement"], ", in.target_sha]");
+    source.replace_range(start..end, edit["replacement"].as_str().unwrap());
+    std::fs::write(path, source).unwrap();
+    success(lang(root, &["compile", "--json", "tag.afl"]));
 }

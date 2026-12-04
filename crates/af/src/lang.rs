@@ -6,7 +6,9 @@ use afl_ir::package::{self, LoadError, LockMode};
 use clap::{Args, Subcommand, ValueEnum};
 
 mod config;
+mod guide;
 mod scaffold;
+mod simulation;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
@@ -18,11 +20,41 @@ pub(crate) enum Command {
         command: PackageCommand,
     },
     /// Verify an AFL source file offline, like check
-    Validate(SourceArgs),
+    Validate(ValidateArgs),
     /// Verify an AFL source file offline
     Check(SourceArgs),
     /// Verify offline and print identity IR with its source map as JSON
     Compile(SourceArgs),
+    /// Run AFL simulation suites offline
+    Test(simulation::TestArgs),
+    /// Verify source and run its neighboring simulation suite
+    Dev {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explain an AFL diagnostic
+    Explain {
+        code: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the AFL catalog or a language construct
+    Help {
+        construct: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report availability of restarting a live run
+    Restart {
+        run_id: PathBuf,
+        #[arg(long)]
+        pin: String,
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -47,11 +79,41 @@ pub(crate) enum PackageCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Report availability of adding external packages
+    Add(DeferredPackage),
+    /// Report availability of exporting offline bundles
+    Export(DeferredPackage),
+    /// Report availability of mirroring offline bundles
+    Mirror(DeferredPackage),
+    /// Report availability of importing offline bundles
+    Import(DeferredPackage),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct DeferredPackage {
+    arg: PathBuf,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ValidateArgs {
+    #[command(flatten)]
+    source: SourceArgs,
+    /// Request offline bundle validation (Stage 5)
+    #[arg(long)]
+    bundle_only: bool,
+    /// Request worker pool fit analysis (Stage 4)
+    #[arg(long)]
+    fit: bool,
+    /// Request writing validation outputs (Stage 5)
+    #[arg(long)]
+    write: bool,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct SourceArgs {
-    /// AFL source file
+    /// AFL source or supported identity IR for check and validate
     file: PathBuf,
     /// Print diagnostics and verification status as JSON
     #[arg(long)]
@@ -73,16 +135,48 @@ pub(crate) struct SourceArgs {
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Optimizer {
     None,
+    Default,
+    Size,
+    Speculative,
 }
 
 pub(crate) fn run(command: &Command) -> i32 {
     match command {
         Command::Init(args) => init(args),
+        Command::Test(args) => simulation::run(args),
         Command::Pkg {
             command: PackageCommand::Lock { file, json },
         } => lock(file, *json),
         Command::Check(args) => verify(args, "check"),
-        Command::Validate(args) => verify(args, "validate"),
+        Command::Validate(args) => {
+            let feature = if args.bundle_only {
+                Some(("--bundle-only", "Stage 5"))
+            } else if args.fit {
+                Some(("--fit", "Stage 4"))
+            } else if args.write {
+                Some(("--write", "Stage 5"))
+            } else {
+                None
+            };
+            if let Some((feature, stage)) = feature {
+                return deferred(&args.source.file, args.source.json, feature, stage);
+            }
+            verify(&args.source, "validate")
+        }
+        Command::Dev { file, json } => simulation::dev(file, *json),
+        Command::Help { construct, json } => guide::help(construct.as_deref(), *json),
+        Command::Explain { code, json } => guide::explain(code, *json),
+        Command::Restart { run_id, json, .. } => deferred(run_id, *json, "restart", "Stage 7"),
+        Command::Pkg { command } => {
+            let (args, feature) = match command {
+                PackageCommand::Add(args) => (args, "pkg add"),
+                PackageCommand::Export(args) => (args, "pkg export"),
+                PackageCommand::Mirror(args) => (args, "pkg mirror"),
+                PackageCommand::Import(args) => (args, "pkg import"),
+                PackageCommand::Lock { .. } => unreachable!("lock dispatched above"),
+            };
+            deferred(&args.arg, args.json, feature, "Stage 5")
+        }
         Command::Compile(args) => verify(args, "compile"),
     }
 }
@@ -138,11 +232,14 @@ fn lock(file: &std::path::Path, json: bool) -> i32 {
 }
 
 fn load_error(verb: &str, file: &std::path::Path, json: bool, error: LoadError) -> i32 {
-    let exit = match error {
+    fail(verb, file, json, &error.to_string(), load_exit(&error))
+}
+
+fn load_exit(error: &LoadError) -> i32 {
+    match error {
         LoadError::Source(_) => 1,
         LoadError::Package(_) => 3,
-    };
-    fail(verb, file, json, &error.to_string(), exit)
+    }
 }
 
 fn fail(verb: &str, file: &std::path::Path, json: bool, message: &str, exit: i32) -> i32 {
@@ -159,6 +256,9 @@ fn fail(verb: &str, file: &std::path::Path, json: bool, message: &str, exit: i32
 }
 
 fn verify(args: &SourceArgs, verb: &str) -> i32 {
+    if !matches!(args.opt, Optimizer::None) {
+        return deferred(&args.file, args.json, "optimizing IR", "Stage 6");
+    }
     if args.trust.is_some() {
         return fail(
             verb,
@@ -168,51 +268,114 @@ fn verify(args: &SourceArgs, verb: &str) -> i32 {
             3,
         );
     }
+    let file = args.file.to_string_lossy();
+    if verb != "compile" && file.ends_with(".ir.json") {
+        return verify_ir(args, verb);
+    }
+    if args
+        .file
+        .extension()
+        .is_none_or(|extension| extension != "afl")
+    {
+        return fail(
+            verb,
+            &args.file,
+            args.json,
+            "expected an .afl source file",
+            1,
+        );
+    }
     let loaded = match package::load(&args.file, LockMode::Check) {
         Ok(loaded) => loaded,
         Err(error) => return load_error(verb, &args.file, args.json, error),
     };
-    let config = args
-        .policy
-        .as_deref()
-        .map(|path| config::policy(path, &loaded))
-        .transpose()
-        .and_then(|_| args.env.as_deref().map(config::environment).transpose());
-    if let Err(error) = config {
+    if let Err(error) = check_config(args, |key, value| loaded.check_policy_integer(key, value)) {
         return fail(verb, &args.file, args.json, &error, 3);
     }
-    match loaded.compile(&args.file.to_string_lossy(), None) {
-        Ok(compiled) => {
-            if verb == "compile" {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&compiled).expect("compiled AFL serializes")
-                );
-            } else if args.json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "schema": "afl/diagnostics@1", "source_digest": compiled.source_map.source_digest,
-                        "error_count": 0, "warning_count": 0, "diagnostics": []
-                    })
-                );
-            } else {
-                println!("AFL verified ({})", compiled.ir.ir_digest);
-            }
+    match loaded.compile(&file, None) {
+        Ok(compiled) if verb == "compile" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&compiled).expect("compiled AFL serializes")
+            );
             0
         }
-        Err(diagnostics) => {
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&diagnostics).expect("diagnostics serialize")
-                );
-            } else {
-                for diagnostic in diagnostics.diagnostics {
-                    eprintln!("{}", crate::terminal_text(&diagnostic.to_string()));
-                }
-            }
-            1
+        Ok(compiled) => verified(
+            args.json,
+            &compiled.source_map.source_digest,
+            &compiled.ir.ir_digest,
+        ),
+        Err(diagnostics) => emit_diagnostics(&diagnostics, args.json),
+    }
+}
+
+fn verify_ir(args: &SourceArgs, verb: &str) -> i32 {
+    let source = match std::fs::read_to_string(&args.file) {
+        Ok(source) => source,
+        Err(error) => return fail(verb, &args.file, args.json, &error.to_string(), 1),
+    };
+    let ir = match afl_ir::Ir::parse_identity(&source) {
+        Ok(ir) => ir,
+        Err(error) => {
+            let diagnostics =
+                afl_ir::Diagnostics::single(&args.file.to_string_lossy(), &source, "E0101", error);
+            return emit_diagnostics(&diagnostics, args.json);
+        }
+    };
+    if let Err(error) = check_config(args, |key, value| ir.check_policy_integer(key, value)) {
+        return fail(verb, &args.file, args.json, &error, 3);
+    }
+    verified(args.json, &afl_ir::source_digest(&source), &ir.ir_digest)
+}
+
+fn check_config(
+    args: &SourceArgs,
+    check_integer: impl Fn(&str, i64) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(path) = &args.policy {
+        config::policy(path, check_integer)?;
+    }
+    if let Some(path) = &args.env {
+        config::environment(path)?;
+    }
+    Ok(())
+}
+
+fn verified(json: bool, source_digest: &str, ir_digest: &str) -> i32 {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": "afl/diagnostics@1", "source_digest": source_digest,
+                "error_count": 0, "warning_count": 0, "diagnostics": []
+            })
+        );
+    } else {
+        println!("AFL verified ({ir_digest})");
+    }
+    0
+}
+
+fn deferred(file: &std::path::Path, json: bool, feature: &str, stage: &str) -> i32 {
+    let diagnostics = afl_ir::Diagnostics::single(
+        &file.to_string_lossy(),
+        "",
+        "E0901",
+        format!("{feature} is deferred to {stage}"),
+    );
+    emit_diagnostics(&diagnostics, json)
+}
+
+fn emit_diagnostics(diagnostics: &afl_ir::Diagnostics, json: bool) -> i32 {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(diagnostics).expect("diagnostics serialize")
+        );
+    } else {
+        for diagnostic in &diagnostics.diagnostics {
+            eprintln!("{}", crate::terminal_text(&diagnostic.to_string()));
         }
     }
+    1
 }

@@ -84,6 +84,7 @@ pub(crate) struct Operation {
     pub min_pc: Trust,
     pub exclusion: bool,
     pub reconcile: bool,
+    pub remote_mutation: bool,
 }
 
 impl Operation {
@@ -101,6 +102,7 @@ impl Operation {
             min_pc: Trust::Untrusted,
             exclusion: false,
             reconcile: false,
+            remote_mutation: false,
         }
     }
 
@@ -115,6 +117,7 @@ impl Operation {
         self.min_pc = Trust::VerifiedOp;
         self.exclusion = exclusion;
         self.reconcile = reconcile;
+        self.remote_mutation = true;
         self.completion = Trust::VerifiedOp;
         self
     }
