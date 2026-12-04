@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-sockets-bffdfb0a4128",
+  "name": "tests-modules-af-it-sockets-bffdfb0a4128",
+  "kind": "docs",
+  "title": "tests-modules af::it sockets",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it sockets"
+  }
+}

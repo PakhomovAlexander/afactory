@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-source-issue-sources-e0bc1005fe9f",
+  "name": "tests-binaries-af-source-issue-sources-e0bc1005fe9f",
+  "kind": "docs",
+  "title": "tests-binaries af-source-issue::sources",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-source-issue::sources"
+  }
+}

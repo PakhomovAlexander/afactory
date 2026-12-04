@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-issue-triage-hold-c769f4ab16bb",
+  "name": "shipped-schema-issue-triage-hold-c769f4ab16bb",
+  "kind": "docs",
+  "title": "shipped-schema issue-triage-hold",
+  "body": "{\"path\": \"issue-triage-hold-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "issue-triage-hold"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-ignored-af-sandbox-cache-one_of_many_materializing_processes-a957d37a012d",
+  "name": "tests-ignored-af-sandbox-cache-one_of_many_materializing_processes-a957d37a012d",
+  "kind": "docs",
+  "title": "tests-ignored af-sandbox::cache one_of_many_materializing_processes",
+  "body": "\"subprocess-helper\"",
+  "metadata": {
+    "family": "tests-ignored",
+    "key": "af-sandbox::cache one_of_many_materializing_processes"
+  }
+}

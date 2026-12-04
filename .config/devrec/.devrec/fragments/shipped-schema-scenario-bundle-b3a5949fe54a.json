@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-scenario-bundle-b3a5949fe54a",
+  "name": "shipped-schema-scenario-bundle-b3a5949fe54a",
+  "kind": "docs",
+  "title": "shipped-schema scenario-bundle",
+  "body": "{\"path\": \"scenario-bundle-v11.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "scenario-bundle"
+  }
+}

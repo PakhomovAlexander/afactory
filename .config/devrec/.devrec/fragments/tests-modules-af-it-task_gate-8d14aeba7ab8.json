@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-task_gate-8d14aeba7ab8",
+  "name": "tests-modules-af-it-task_gate-8d14aeba7ab8",
+  "kind": "docs",
+  "title": "tests-modules af::it task_gate",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it task_gate"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_quarantine_su-6b64a6f363d8",
+  "name": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_quarantine_su-6b64a6f363d8",
+  "kind": "docs",
+  "title": "tests-exact af::bin/af self_optimizer::optimization_adapters::tests::codex_quarantine_survives_an_incremental_capture_cursor",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af::bin/af self_optimizer::optimization_adapters::tests::codex_quarantine_survives_an_incremental_capture_cursor"
+  }
+}

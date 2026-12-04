@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-task-runtime-continue-af-task-packages-fixture-evaluator-worker-ddb2bf1fdda6",
+  "name": "contract-requests-fixtures-task-runtime-continue-af-task-packages-fixture-evaluator-worker-ddb2bf1fdda6",
+  "kind": "docs",
+  "title": "contract-requests fixtures/task-runtime/continue/.af/task-packages/fixture/evaluator/worker.toml",
+  "body": "{\"worker\": \"fixtures/task-runtime/continue/.af/task-packages/fixture/evaluator/worker.toml\", \"outputs\": {\"result\": \"fixtures/task-runtime/continue/.af/task-packages/fixture/evaluator/outputs/result.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"result\": \"fixtures/task-runtime/continue/.af/task-packages/fixture/evaluator/outputs/result.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/task-runtime/continue/.af/task-packages/fixture/evaluator/worker.toml"
+  }
+}

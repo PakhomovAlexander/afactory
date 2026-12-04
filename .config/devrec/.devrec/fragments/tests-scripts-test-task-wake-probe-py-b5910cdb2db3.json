@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-task-wake-probe-py-b5910cdb2db3",
+  "name": "tests-scripts-test-task-wake-probe-py-b5910cdb2db3",
+  "kind": "docs",
+  "title": "tests-scripts test-task-wake-probe.py",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-task-wake-probe.py"
+  }
+}

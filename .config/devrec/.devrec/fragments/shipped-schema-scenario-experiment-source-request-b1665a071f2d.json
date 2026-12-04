@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-scenario-experiment-source-request-b1665a071f2d",
+  "name": "shipped-schema-scenario-experiment-source-request-b1665a071f2d",
+  "kind": "docs",
+  "title": "shipped-schema scenario-experiment-source-request",
+  "body": "{\"path\": \"scenario-experiment-source-request-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "scenario-experiment-source-request"
+  }
+}

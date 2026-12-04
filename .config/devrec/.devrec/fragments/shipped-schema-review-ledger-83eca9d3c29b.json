@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-review-ledger-83eca9d3c29b",
+  "name": "shipped-schema-review-ledger-83eca9d3c29b",
+  "kind": "docs",
+  "title": "shipped-schema review-ledger",
+  "body": "{\"path\": \"review-ledger-v3.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "review-ledger"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-families-worker-development-981dade2683b",
+  "name": "contract-families-worker-development-981dade2683b",
+  "kind": "docs",
+  "title": "contract-families worker-development",
+  "body": "{\"name\": \"worker-development\", \"reader_writer\": [\"crates/af-contracts/src/task/development.rs\", \"crates/af-runner/src/task.rs\"], \"semantic_owner\": [\"crates/af-runtime/src/task/host.rs\", \"crates/af-runtime/src/task/development.rs\"], \"tests\": [\"crates/af-runtime/src/task/development/tests.rs\", \"crates/af-contracts/tests/schema_parity.rs\"], \"schemas\": [\"schemas/knowledge-context-v1.json\", \"schemas/knowledge-index-v1.json\", \"schemas/knowledge-query-v1.json\", \"schemas/private-knowledge-v1.json\", \"schemas/worker-cache-capture-v1.json\", \"schemas/worker-command-evidence-v1.json\", \"schemas/worker-development-binding-v3.json\", \"schemas/worker-development-v3.json\", \"schemas/worker-knowledge-v1.json\", \"schemas/worker-notes-v1.json\", \"schemas/worker-storage-v2.json\"]}",
+  "metadata": {
+    "family": "contract-families",
+    "key": "worker-development"
+  }
+}

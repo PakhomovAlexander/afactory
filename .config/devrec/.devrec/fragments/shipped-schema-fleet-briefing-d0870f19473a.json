@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-fleet-briefing-d0870f19473a",
+  "name": "shipped-schema-fleet-briefing-d0870f19473a",
+  "kind": "docs",
+  "title": "shipped-schema fleet-briefing",
+  "body": "{\"path\": \"fleet-briefing-v3.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "fleet-briefing"
+  }
+}

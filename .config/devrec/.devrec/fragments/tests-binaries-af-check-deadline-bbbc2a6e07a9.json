@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-check-deadline-bbbc2a6e07a9",
+  "name": "tests-binaries-af-check-deadline-bbbc2a6e07a9",
+  "kind": "docs",
+  "title": "tests-binaries af-check::deadline",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-check::deadline"
+  }
+}

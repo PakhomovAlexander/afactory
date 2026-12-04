@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-setup_docs-4b0f47083fba",
+  "name": "tests-modules-af-it-setup_docs-4b0f47083fba",
+  "kind": "docs",
+  "title": "tests-modules af::it setup_docs",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it setup_docs"
+  }
+}

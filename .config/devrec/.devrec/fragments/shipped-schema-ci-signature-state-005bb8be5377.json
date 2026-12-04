@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-ci-signature-state-005bb8be5377",
+  "name": "shipped-schema-ci-signature-state-005bb8be5377",
+  "kind": "docs",
+  "title": "shipped-schema ci-signature-state",
+  "body": "{\"path\": \"ci-signature-state-v5.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "ci-signature-state"
+  }
+}

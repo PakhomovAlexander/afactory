@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-ant-v12-json-0809c6503b7c",
+  "name": "release-feature-schemas-ant-v12-json-0809c6503b7c",
+  "kind": "docs",
+  "title": "release-feature schemas/ant-v12.json",
+  "body": "[\"af/ant@12\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/ant-v12.json"
+  }
+}

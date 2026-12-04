@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-scenario-run-1f848e8a22ab",
+  "name": "shipped-schema-scenario-run-1f848e8a22ab",
+  "kind": "docs",
+  "title": "shipped-schema scenario-run",
+  "body": "{\"path\": \"scenario-run-v12.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "scenario-run"
+  }
+}

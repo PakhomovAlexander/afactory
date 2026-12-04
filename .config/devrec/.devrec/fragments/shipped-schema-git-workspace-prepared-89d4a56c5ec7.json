@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-git-workspace-prepared-89d4a56c5ec7",
+  "name": "shipped-schema-git-workspace-prepared-89d4a56c5ec7",
+  "kind": "docs",
+  "title": "shipped-schema git-workspace-prepared",
+  "body": "{\"path\": \"git-workspace-prepared-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "git-workspace-prepared"
+  }
+}

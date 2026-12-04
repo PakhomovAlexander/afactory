@@ -68,7 +68,12 @@ Add focused regression coverage through the repository's existing helpers and te
 Tests must prove the required behavior without model tokens, secrets, sleeps, timeout-driven
 assertions or weaker contracts. Tests spawning `af` use `crate::common::af()` for private
 HOME/XDG; Provider CLI tests use fake CLIs or a PATH without real Providers. Classify new tests
-by their behavior under `.config/test-classes.json`, including every ignored test's reason.
+by their behavior and follow `docs/test-classes.md#authoring-classification-records`. Author independent
+DevRec fragments under `.config/devrec/.devrec/fragments/`. Use `tests-modules` with key
+`<binary-id> <module>` for consolidated integration modules, `tests-binaries` with the binary ID
+for standalone binaries, and `tests-scripts` with the script filename for Python entrypoints.
+Use `tests-exact` for a single-test override. Every ignored test also needs a `tests-ignored`
+record with a reviewed reason. Both use the key `<binary-id> <full-test-name>`.
 If a changed helper has Linux-only callers in `provider_auth_handoff.rs`, `task_interrupt.rs`
 or `campaign_loop/heartbeat.rs`, keep them compilable and name them in your report.
 Do not add dependencies, test binaries where an existing module fits, new nextest overrides,

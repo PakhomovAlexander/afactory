@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-nightly-job-dc22d70f2a35",
+  "name": "shipped-schema-nightly-job-dc22d70f2a35",
+  "kind": "docs",
+  "title": "shipped-schema nightly-job",
+  "body": "{\"path\": \"nightly-job-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "nightly-job"
+  }
+}

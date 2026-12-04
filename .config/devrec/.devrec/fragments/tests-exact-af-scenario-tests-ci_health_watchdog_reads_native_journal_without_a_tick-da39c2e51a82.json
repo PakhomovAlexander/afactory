@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-scenario-tests-ci_health_watchdog_reads_native_journal_without_a_tick-da39c2e51a82",
+  "name": "tests-exact-af-scenario-tests-ci_health_watchdog_reads_native_journal_without_a_tick-da39c2e51a82",
+  "kind": "docs",
+  "title": "tests-exact af-scenario tests::ci_health_watchdog_reads_native_journal_without_a_tick_or_a_report",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af-scenario tests::ci_health_watchdog_reads_native_journal_without_a_tick_or_a_report"
+  }
+}

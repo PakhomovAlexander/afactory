@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-runtime-task-development-tests-approved_dependency_snapshot_is_cloned-6380bb03f461",
+  "name": "tests-exact-af-runtime-task-development-tests-approved_dependency_snapshot_is_cloned-6380bb03f461",
+  "kind": "docs",
+  "title": "tests-exact af-runtime task::development::tests::approved_dependency_snapshot_is_cloned_privately_and_worker_mutations_cannot_populate_its_source",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af-runtime task::development::tests::approved_dependency_snapshot_is_cloned_privately_and_worker_mutations_cannot_populate_its_source"
+  }
+}

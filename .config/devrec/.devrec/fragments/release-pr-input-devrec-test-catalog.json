@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-pr-input-devrec-test-catalog",
+  "name": "release-pr-input-devrec-test-catalog",
+  "kind": "docs",
+  "title": "release-pr-input devrec:test-catalog",
+  "body": "\"catalog\"",
+  "metadata": {
+    "family": "release-pr-input",
+    "key": "devrec:test-catalog"
+  }
+}

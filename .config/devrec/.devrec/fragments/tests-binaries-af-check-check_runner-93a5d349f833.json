@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-check-check_runner-93a5d349f833",
+  "name": "tests-binaries-af-check-check_runner-93a5d349f833",
+  "kind": "docs",
+  "title": "tests-binaries af-check::check_runner",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-check::check_runner"
+  }
+}

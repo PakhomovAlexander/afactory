@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-runtime-it-remote_checks-61fa657cc8a7",
+  "name": "tests-modules-af-runtime-it-remote_checks-61fa657cc8a7",
+  "kind": "docs",
+  "title": "tests-modules af-runtime::it remote_checks",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-runtime::it remote_checks"
+  }
+}

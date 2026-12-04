@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-always_on_scripts-test-af-pin-py-6fbe06752735",
+  "name": "tests-always_on_scripts-test-af-pin-py-6fbe06752735",
+  "kind": "docs",
+  "title": "tests-always_on_scripts test-af-pin.py",
+  "body": "3",
+  "metadata": {
+    "family": "tests-always_on_scripts",
+    "key": "test-af-pin.py"
+  }
+}

@@ -17,6 +17,8 @@ _observation_spec = importlib.util.spec_from_file_location(
     'release_observation', Path(__file__).resolve().with_name('release-observation.py'))
 observation = importlib.util.module_from_spec(_observation_spec)
 _observation_spec.loader.exec_module(observation)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import release_policy  # noqa: E402
 
 
 def gh(*args):
@@ -43,7 +45,7 @@ def publish(tag, source, files, notes):
             or provenance['source'] != source or provenance['version'] != tag[1:]
             or provenance['repository'] != os.environ['GH_REPO']):
         raise ValueError('local provenance differs from publication identity')
-    targets = json.loads(Path('scripts/release-policy.json').read_text())['targets']
+    targets = [entry['target'] for entry in release_policy.build_matrix(Path.cwd())['include']]
     expected_archives = {'af-' + tag + '-' + target + '.tar.gz' for target in targets}
     if {p.name for p in files if p.suffix == '.gz'} != expected_archives:
         raise ValueError('platform archive inventory differs from reviewed policy')

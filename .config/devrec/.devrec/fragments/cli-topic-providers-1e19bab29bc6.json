@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "cli-topic-providers-1e19bab29bc6",
+  "name": "cli-topic-providers-1e19bab29bc6",
+  "kind": "docs",
+  "title": "cli-topic providers",
+  "body": "{\"order\": 8, \"description\": \"Provider logins: the registry, detect, setup, add, status and doctor\", \"constant\": \"PROVIDERS\"}",
+  "metadata": {
+    "family": "cli-topic",
+    "key": "providers"
+  }
+}

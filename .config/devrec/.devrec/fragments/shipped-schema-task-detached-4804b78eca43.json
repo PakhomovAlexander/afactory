@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-task-detached-4804b78eca43",
+  "name": "shipped-schema-task-detached-4804b78eca43",
+  "kind": "docs",
+  "title": "shipped-schema task-detached",
+  "body": "{\"path\": \"task-detached-v4.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "task-detached"
+  }
+}

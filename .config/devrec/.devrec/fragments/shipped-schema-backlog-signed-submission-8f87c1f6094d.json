@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-backlog-signed-submission-8f87c1f6094d",
+  "name": "shipped-schema-backlog-signed-submission-8f87c1f6094d",
+  "kind": "docs",
+  "title": "shipped-schema backlog-signed-submission",
+  "body": "{\"path\": \"backlog-signed-submission-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "backlog-signed-submission"
+  }
+}

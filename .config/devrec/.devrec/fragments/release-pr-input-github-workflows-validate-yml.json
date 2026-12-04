@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-pr-input-github-workflows-validate-yml",
+  "name": "release-pr-input-github-workflows-validate-yml",
+  "kind": "docs",
+  "title": "release-pr-input .github/workflows/validate.yml",
+  "body": "\"file\"",
+  "metadata": {
+    "family": "release-pr-input",
+    "key": ".github/workflows/validate.yml"
+  }
+}

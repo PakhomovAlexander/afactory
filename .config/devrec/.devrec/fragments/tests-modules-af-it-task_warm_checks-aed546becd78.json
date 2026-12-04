@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-task_warm_checks-aed546becd78",
+  "name": "tests-modules-af-it-task_warm_checks-aed546becd78",
+  "kind": "docs",
+  "title": "tests-modules af::it task_warm_checks",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it task_warm_checks"
+  }
+}

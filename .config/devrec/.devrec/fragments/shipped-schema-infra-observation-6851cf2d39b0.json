@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-infra-observation-6851cf2d39b0",
+  "name": "shipped-schema-infra-observation-6851cf2d39b0",
+  "kind": "docs",
+  "title": "shipped-schema infra-observation",
+  "body": "{\"path\": \"infra-observation-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "infra-observation"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-families-ci-health-978b2eaa9f81",
+  "name": "contract-families-ci-health-978b2eaa9f81",
+  "kind": "docs",
+  "title": "contract-families ci-health",
+  "body": "{\"name\": \"ci-health\", \"reader_writer\": [\"scripts/ci-health.py\", \"scripts/ci-health-github.py\", \"scripts/af-maintenance-watchdog.py\", \"crates/af-contracts/src/ci_health.rs\"], \"semantic_owner\": [\"crates/af-scenario/src/ci_diagnosis.rs\", \"crates/af/src/task_commands/structured.rs\"], \"tests\": [\"scripts/test-ci-health.py\", \"scripts/test-af-maintenance-watchdog.py\", \"crates/af-contracts/tests/schema_parity/ci_health.rs\", \"crates/af/tests/it/task_custom.rs\"], \"schemas\": [\"fixtures/scenarios/maintenance-ci-health/task/kind/structured.json#/inputs/snapshot/schema\", \"fixtures/scenarios/maintenance-ci-health/task/kind/structured.json#/outputs/diagnosis/schema\", \"fixtures/scenarios/maintenance-ci-health/task/worker/input.schema.json\", \"fixtures/scenarios/maintenance-ci-health/task/worker/outputs/diagnosis.schema.json\", \"schemas/ci-diagnosis-selection-v1.json\", \"schemas/ci-diagnosis-v1.json\", \"schemas/ci-health-notification-v5.json\", \"schemas/ci-health-snapshot-v1.json\", \"schemas/ci-health-state-v2.json\", \"schemas/ci-observe-occurrence-v1.json\", \"schemas/ci-observe-service-v1.json\", \"schemas/ci-signature-state-v5.json\", \"schemas/maintenance-watchdog-alert-v1.json\", \"schemas/maintenance-watchdog-config-v1.json\", \"schemas/scenario-ci-diagnosis-v2.json\", \"schemas/scenario-ci-notification-evidence-v2.json\", \"schemas/scenario-task-output-field-v1.json\"]}",
+  "metadata": {
+    "family": "contract-families",
+    "key": "ci-health"
+  }
+}

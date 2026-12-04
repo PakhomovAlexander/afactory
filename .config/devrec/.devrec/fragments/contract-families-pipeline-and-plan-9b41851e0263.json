@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-families-pipeline-and-plan-9b41851e0263",
+  "name": "contract-families-pipeline-and-plan-9b41851e0263",
+  "kind": "docs",
+  "title": "contract-families pipeline-and-plan",
+  "body": "{\"name\": \"pipeline-and-plan\", \"reader_writer\": [\"crates/af-contracts/src/task/pipeline.rs\", \"crates/af-pipeline-config/src/task/catalog.rs\"], \"semantic_owner\": [\"crates/af-pipeline-config/src/task/catalog.rs\", \"crates/af-graph/src/task.rs\"], \"tests\": [\"crates/af-pipeline-config/src/task/catalog/tests.rs\", \"crates/af-contracts/tests/schema_parity.rs\"], \"schemas\": [\"schemas/catalog-contract-fixtures-v2.json\", \"schemas/compiled-task-v7.json\", \"schemas/execution-plan-v6.json\", \"schemas/pipeline-definition-v6.json\", \"schemas/pipeline-proposal-v1.json\", \"schemas/pipeline-selection-v1.json\", \"schemas/task-primitives-v1.json\", \"schemas/task-revision-contracts-v1.json\", \"schemas/task-pipeline-contracts-v1.json\", \"schemas/task-provider-contracts-v1.json\", \"schemas/task-plan-contracts-v1.json\", \"schemas/task-result-contracts-v1.json\", \"schemas/task-review-contracts-v1.json\", \"schemas/task-engine-v5.json\", \"schemas/task-kind-v3.json\"]}",
+  "metadata": {
+    "family": "contract-families",
+    "key": "pipeline-and-plan"
+  }
+}

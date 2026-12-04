@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-store-it-task_contract_identity-9d3552a59991",
+  "name": "tests-modules-af-store-it-task_contract_identity-9d3552a59991",
+  "kind": "docs",
+  "title": "tests-modules af-store::it task_contract_identity",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-store::it task_contract_identity"
+  }
+}

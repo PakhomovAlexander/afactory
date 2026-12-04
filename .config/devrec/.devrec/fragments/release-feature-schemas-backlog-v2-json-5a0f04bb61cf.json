@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-backlog-v2-json-5a0f04bb61cf",
+  "name": "release-feature-schemas-backlog-v2-json-5a0f04bb61cf",
+  "kind": "docs",
+  "title": "release-feature schemas/backlog-v2.json",
+  "body": "[\"af/backlog@2\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/backlog-v2.json"
+  }
+}

@@ -1,0 +1,1 @@
+- Restore the performance harness refusal text for changes outside approved release metadata.

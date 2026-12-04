@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-scenario-f8e060ee41be",
+  "name": "tests-binaries-af-scenario-f8e060ee41be",
+  "kind": "docs",
+  "title": "tests-binaries af-scenario",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-scenario"
+  }
+}

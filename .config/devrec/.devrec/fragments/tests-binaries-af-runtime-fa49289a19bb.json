@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-runtime-fa49289a19bb",
+  "name": "tests-binaries-af-runtime-fa49289a19bb",
+  "kind": "docs",
+  "title": "tests-binaries af-runtime",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-runtime"
+  }
+}

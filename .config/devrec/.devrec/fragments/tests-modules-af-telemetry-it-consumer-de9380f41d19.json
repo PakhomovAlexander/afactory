@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-telemetry-it-consumer-de9380f41d19",
+  "name": "tests-modules-af-telemetry-it-consumer-de9380f41d19",
+  "kind": "docs",
+  "title": "tests-modules af-telemetry::it consumer",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-telemetry::it consumer"
+  }
+}

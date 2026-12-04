@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-cli_surface-1ecb86c63fd6",
+  "name": "tests-modules-af-it-cli_surface-1ecb86c63fd6",
+  "kind": "docs",
+  "title": "tests-modules af::it cli_surface",
+  "body": "\"uix\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it cli_surface"
+  }
+}

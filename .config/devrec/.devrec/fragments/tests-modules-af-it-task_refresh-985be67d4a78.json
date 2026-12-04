@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-task_refresh-985be67d4a78",
+  "name": "tests-modules-af-it-task_refresh-985be67d4a78",
+  "kind": "docs",
+  "title": "tests-modules af::it task_refresh",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it task_refresh"
+  }
+}

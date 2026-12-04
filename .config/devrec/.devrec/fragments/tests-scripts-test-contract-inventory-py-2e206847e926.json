@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-contract-inventory-py-2e206847e926",
+  "name": "tests-scripts-test-contract-inventory-py-2e206847e926",
+  "kind": "docs",
+  "title": "tests-scripts test-contract-inventory.py",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-contract-inventory.py"
+  }
+}

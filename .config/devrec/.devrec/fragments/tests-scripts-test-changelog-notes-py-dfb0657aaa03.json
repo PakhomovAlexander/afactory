@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-changelog-notes-py-dfb0657aaa03",
+  "name": "tests-scripts-test-changelog-notes-py-dfb0657aaa03",
+  "kind": "docs",
+  "title": "tests-scripts test-changelog-notes.py",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-changelog-notes.py"
+  }
+}

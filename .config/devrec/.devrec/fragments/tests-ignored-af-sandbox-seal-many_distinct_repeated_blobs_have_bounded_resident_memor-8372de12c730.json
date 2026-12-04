@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-ignored-af-sandbox-seal-many_distinct_repeated_blobs_have_bounded_resident_memor-8372de12c730",
+  "name": "tests-ignored-af-sandbox-seal-many_distinct_repeated_blobs_have_bounded_resident_memor-8372de12c730",
+  "kind": "docs",
+  "title": "tests-ignored af-sandbox::seal many_distinct_repeated_blobs_have_bounded_resident_memory",
+  "body": "\"manual-measurement\"",
+  "metadata": {
+    "family": "tests-ignored",
+    "key": "af-sandbox::seal many_distinct_repeated_blobs_have_bounded_resident_memory"
+  }
+}

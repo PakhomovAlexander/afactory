@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-check-fingerprint-46a77b0fc21a",
+  "name": "tests-binaries-af-check-fingerprint-46a77b0fc21a",
+  "kind": "docs",
+  "title": "tests-binaries af-check::fingerprint",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-check::fingerprint"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-provider-auth-host-py-0360e4967bf4",
+  "name": "tests-scripts-test-provider-auth-host-py-0360e4967bf4",
+  "kind": "docs",
+  "title": "tests-scripts test-provider-auth-host.py",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-provider-auth-host.py"
+  }
+}

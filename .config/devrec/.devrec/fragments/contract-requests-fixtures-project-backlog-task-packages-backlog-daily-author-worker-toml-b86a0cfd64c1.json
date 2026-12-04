@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-project-backlog-task-packages-backlog-daily-author-worker-toml-b86a0cfd64c1",
+  "name": "contract-requests-fixtures-project-backlog-task-packages-backlog-daily-author-worker-toml-b86a0cfd64c1",
+  "kind": "docs",
+  "title": "contract-requests fixtures/project-backlog/task-packages/backlog/daily-author/worker.toml",
+  "body": "{\"worker\": \"fixtures/project-backlog/task-packages/backlog/daily-author/worker.toml\", \"outputs\": {\"draft\": \"fixtures/project-backlog/task-packages/backlog/daily-author/outputs/draft.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"draft\": \"schemas/document-draft-v3.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/project-backlog/task-packages/backlog/daily-author/worker.toml"
+  }
+}

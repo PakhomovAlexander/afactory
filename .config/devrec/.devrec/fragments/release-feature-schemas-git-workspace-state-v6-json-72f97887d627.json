@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-git-workspace-state-v6-json-72f97887d627",
+  "name": "release-feature-schemas-git-workspace-state-v6-json-72f97887d627",
+  "kind": "docs",
+  "title": "release-feature schemas/git-workspace-state-v6.json",
+  "body": "[\"af/git-workspace-state@6\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/git-workspace-state-v6.json"
+  }
+}

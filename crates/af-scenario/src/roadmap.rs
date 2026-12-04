@@ -904,7 +904,7 @@ mod tests {
                     let future = future.clone();
                     let revision = revision.clone();
                     scope.spawn(move || {
-                        barrier.wait();
+                        Barrier::wait(&barrier);
                         store.update(|w| {
                             w.roadmaps
                                 .get_mut("performance")
@@ -914,7 +914,7 @@ mod tests {
                     })
                 })
                 .collect();
-            barrier.wait();
+            Barrier::wait(&barrier);
             assert_eq!(
                 handles
                     .into_iter()

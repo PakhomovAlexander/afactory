@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-nightly-service-v1-json-3fe9e31d37ec",
+  "name": "release-feature-schemas-nightly-service-v1-json-3fe9e31d37ec",
+  "kind": "docs",
+  "title": "release-feature schemas/nightly-service-v1.json",
+  "body": "[\"af/nightly-service@1\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/nightly-service-v1.json"
+  }
+}

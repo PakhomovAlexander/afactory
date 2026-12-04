@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-process-diagnostic_tools-ee777a9e77d8",
+  "name": "tests-binaries-af-process-diagnostic_tools-ee777a9e77d8",
+  "kind": "docs",
+  "title": "tests-binaries af-process::diagnostic_tools",
+  "body": "\"perf\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-process::diagnostic_tools"
+  }
+}

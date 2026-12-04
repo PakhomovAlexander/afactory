@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "cli-topic-json-02bd175f3297",
+  "name": "cli-topic-json-02bd175f3297",
+  "kind": "docs",
+  "title": "cli-topic json",
+  "body": "{\"order\": 6, \"description\": \"The --json contract\", \"file\": \"crates/af/src/topics/json.txt\"}",
+  "metadata": {
+    "family": "cli-topic",
+    "key": "json"
+  }
+}

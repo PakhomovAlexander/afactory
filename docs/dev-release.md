@@ -94,17 +94,19 @@ retain their authority and are never reseeded. No measured timing improvement is
 
 Before saving a new plan or preparing a candidate, the exact fetched source's
 `af-pin.py --check-next VERSION` checks the prospective history (planned release followed by source
-history). The normal current-or-previous non-yanked release rule and complete target digests apply.
+history). The normal current-or-previous non-yanked release rule and complete digests for the
+pinned version apply.
 An old/missing pin fails with `pin_prerequisite` before expensive validation or new-run authorization
 is retained. Prepare and merge a separate reviewed published-release pin PR, then explicitly
-replan; the check never adopts a pin. Already-pinned manual and `--pr` preparation verifies
-the signed version and complete digest mapping while preserving valid comments and whitespace.
+replan. Already-pinned manual and `--pr` preparation verifies the signed version, complete digest
+mapping and, for new releases, the original retained checksum evidence. Valid comments and
+whitespace are preserved.
 Signed refresh recognizes indented and quoted TOML table headers, skips table-like text in values,
 and validates the complete result, exact signed pin, non-pin values and non-pin bytes before atomic
 replacement. Unsafe or unsupported lock syntax refuses before writing. The pin-only guard uses
 the same semantic and byte validator, refusing unsupported `[af]` fields in both the base and
-updated lock. Reusing a published pin branch still requires the exact freshly generated
-pin bytes. Dirty caller lock and checker files supply no evidence.
+updated lock. Reusing a published pin branch requires the exact freshly generated
+pin bytes and original checksum evidence.
 
 Before a plan exists, status/watch observes the existing repository lease without creating state:
 `initializing` means a controller is acquiring source or checking prerequisites; `missing_run` means
@@ -147,14 +149,13 @@ GitHub HTTPS. State excludes credentials and raw transport diagnostics.
 
 ## Source and compatibility
 
-The controller and structured `scripts/release-policy.json` must match fetched source. Required
+The controller and [DevRec release policy records](../.config/devrec/README.md) must match
+fetched source. Required
 feature paths and tokens enforce current Ant/Scenario inclusion before materialization. The policy
-states reviewed compatibility and exact validation commands. Missing compatibility information is a
-planning prerequisite, never model-generated advice. The current metadata states the breaking
-persisted Ant/Scenario shapes: Store 10, Scenario definitions/bundles/pins/runs/list 6, Ant
-definitions/pins/tick 7, state/list 8 and inspection 3. Task templates and template pins are
-generation 2, retaining captured local Worker authority without reopening original package paths
-on restart. Required schemas are parsed and their `properties.schema.const` must equal the
+states reviewed compatibility and exact validation commands. The plan requires a compatibility
+statement and checks the current Ant, Scenario, cluster, report collection and Task capabilities.
+Task templates and template pins retain captured local Worker authority across restarts.
+Required schemas are parsed and their `properties.schema.const` must equal the
 required contract identity; retaining that identity elsewhere in the JSON does not satisfy
 preflight. Additional source tokens cover captured authority fields and native authority restoration.
 Preflight batches small required-feature blobs from the exact fetched commit in the release
@@ -162,11 +163,23 @@ mirror. The plan receipt hashes the same normalized text that passed feature adm
 Finish/discard older runs and state before upgrade. There is no
 migration or old-state replay promise. Authority lock refresh and pin adoption remain explicit.
 
-`scripts/release-contract.json` names exactly one version and reviewed schema/telemetry-fixture
-digest. Preparation changes its version and captured source SHA only after validating the same
-capabilities. New compatible RCs need no Python list edit. Changed or unknown capabilities require
-reviewing the declaration and actual schemas/fixtures together; never copy a digest to suppress an
-incompatibility. Source and prepared harness checks are executable receipts, including fast releases.
+`scripts/release-contract.json` binds the approved source, version and combined
+schema/telemetry-fixture digest. Preparation computes the digest from the combined
+checkout, checks the reviewed DevRec selection and writes the binding. The adoption
+retains the exact main contract for `0.15.3-rc.9`. The next preparation writes the
+version 2 binding for its new release. The release resolver checks the bound digest
+against the release source before tagging and
+on a retry. The exact prepared harness check also recomputes the bound digest.
+Preparation re-pins the staged harness policy and inventory
+after the version bump and includes both files in the sealed release candidate.
+Source and prepared harness checks are executable receipts.
+Preparation permits changes to the workspace manifest and lock, changelog and its notes,
+release contract, and the three harness binding and projection files. Both harness checks
+verify the committed delta from the bound source for prepared and integrated releases.
+In Git checkouts they also check the index and working tree separately. A sealed release
+uses the caller's trusted Git object store to verify the same committed delta.
+For checks on a release export without Git metadata, see
+[sealed release evidence](../fixtures/performance/kernel-measure/README.md#re-pinning).
 Required schema declarations must have exactly the policy's one expected native `af/...@N` or
 performance `af.perf-.../N` identity in `properties.schema.const`; retaining that identity only
 in descriptive text does not admit a foreign declaration.
@@ -176,15 +189,44 @@ source and prepared release-contract and harness-digest checks, plus metadata-on
 `cargo update --workspace --offline --quiet` during preparation. The prepared validation receipt
 contains exactly `python3 -I scripts/release-contract.py` followed by
 `python3 -I scripts/performance/cli.py harness-digest --check`. Profile selection never rewrites
-these commands. Normal RC creation runs no local `verify.sh`, `make check`, Rust compilation or
-tests, or Python regression suite. Cargo-nextest and Node/npx are not RC prerequisites.
+these commands. The metadata checks use the pinned DevRec host CLI, which Cargo
+provisions from the checkout and dependency cache. Product Rust compilation and
+regression suites run in hosted validation. Cargo-nextest and Node/npx are not RC prerequisites.
 Broad validation runs in mandatory exact-source Linux/macOS hosted CI and the protected release
 workflow; `--profile fast/full` selects that captured hosted coverage. Required checks, active
 required-status main protection, archive smoke, signatures and separate pin adoption remain mandatory. The repository's
 native local development fast gate is unchanged. This boundary makes no measured speedup claim.
 
-Preparation updates the workspace manifest, workspace lock, collected changelog fragments, exact
-contract declaration and derived harness pins together. Only declared metadata paths can change.
+Development Make checks project the combined DevRec measure records and verify the carried
+release binding. The sealed Task gate selects the development projection explicitly.
+Prepared and integrated release checks require the exact staged policy and inventory.
+
+The hosted `nobuild` lint step runs `python3 -I scripts/af-pin.py --check --no-build`.
+It takes the reviewed PR base commit from `AF_PIN_TARGET_BASE` and runs the
+pin-check code from that commit. The check verifies that the captured DevRec
+baseline and fragments match the base. It checks the unchanged pin against the reviewed
+base and requires identical release verification key and checksum evidence for signed pins.
+Changes to the pin version, pin-check code, vendored DevRec CLI or DevRec inputs require
+ordinary validation. The cold check runs offline without a compiler or a signature verifier.
+Use `python3 -I scripts/release_policy.py --matrix` to inspect the next release's targets
+and `python3 -I scripts/af-pin.py --check` to verify the current pin. Ordinary validation
+uses installed Minisign to authenticate all digest values for new pins, even without a PR base.
+
+Each release target is selected by its own DevRec record. Matrix admission checks that the
+runner label and build mode can execute the selected target. Apple Silicon macOS uses
+`macos-latest` and `none`. On `ubuntu-24.04`, x86-64 Linux uses `zig` and supported foreign Linux
+targets use `zig-qemu`. The packaging step uses the same policy to select the target's emulator
+for version checks, smoke tests, completions and man pages.
+
+Preparation updates the workspace manifest, workspace lock, changelog, and exact contract
+binding. It records the selected archive targets in the new version's changelog section.
+The release resolver checks that inventory against the reviewed source. After publication, the pin
+refresh verifies the signed checksums against that version's inventory and retains the original
+`SHA256SUMS` and `SHA256SUMS.minisig` in `.af/release-checksums/vVERSION/`. The refresh commits
+those files and the lock together in the pin PR. A manual retry can reuse identical evidence
+left before lock replacement. The harness
+projection is generated in the candidate build directory. Only
+declared metadata paths can change.
 The candidate stays isolated; dirty caller files are not copied. Validation
 reuse requires the same candidate, commands, Python/platform and Rust/Cargo identity. Platform gates,
 archive onboard/plan smoke and signature verification remain owned by `release.yml`.
@@ -256,10 +298,18 @@ read secrets, run paid models or install a release. They run in the normal fast 
 release checks. The architecture decision is
 [ADR-2026-11-12-own-release-cuts-in-a-repository-dev-cli](adr/2026-11-12-own-release-cuts-in-a-repository-dev-cli.md).
 
+The operator's DevRec release rehearsal adopts the current published pin in a disposable
+checkout before planning the next release. For historical RCs, it uses AF's published digest
+inventory. For later releases, the fixture must carry the signed checksums for the recorded
+target inventory. The targeted prerequisite regression runs offline with
+`python3 -I scripts/devrec-harness-acceptance.py -k release_pin`.
+
 ## Exact PR validation and expected base prerequisite
 
-The source-bound `scripts/release-policy.json` declares CI independently of branch-required
-statuses. Its workflow files and resolver are digest-bound; a workflow change needs policy review.
+The source-bound DevRec policy declares CI independently of branch-required statuses.
+The controller fingerprints the reviewed workflow inputs and rendered catalog from the
+checkout and compares them with fetched source. The release workflow uses the reviewed
+target records for its build matrix and publication archive inventory.
 The controller waits for the latest exact-head `pull_request` CI run associated with this PR and
 approved main base. It downloads that run's `validation-plan-ATTEMPT` artifact, verifies the advertised
 archive SHA256, and validates the plan through the existing resolver and source-bound catalog. The

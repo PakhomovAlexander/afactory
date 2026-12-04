@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-task-event-e94d2dfd311e",
+  "name": "shipped-schema-task-event-e94d2dfd311e",
+  "kind": "docs",
+  "title": "shipped-schema task-event",
+  "body": "{\"path\": \"task-event-v4.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "task-event"
+  }
+}

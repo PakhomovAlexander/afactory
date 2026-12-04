@@ -1,6 +1,8 @@
 //! Git metadata dependencies must work in both normal checkouts and linked worktrees.
 use std::{path::Path, process::Command};
 
+use crate::help_hygiene::build::emit_git_metadata;
+
 fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .current_dir(repo)
@@ -18,23 +20,6 @@ fn git(repo: &Path, args: &[&str]) -> String {
 #[test]
 fn build_metadata_watches_existing_git_paths_and_current_branch() {
     let temp = tempfile::tempdir().unwrap();
-    let workspace = std::env::var_os("AF_WORKSPACE_ROOT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
-    let script = temp.path().join("build-metadata");
-    let output = Command::new("rustc")
-        .current_dir(&workspace)
-        .arg("--edition=2024")
-        .arg(workspace.join("crates/af/build.rs"))
-        .arg("-o")
-        .arg(&script)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     let repo = temp.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
@@ -53,34 +38,43 @@ fn build_metadata_watches_existing_git_paths_and_current_branch() {
         ],
     );
     for checkout in [&repo, &worktree] {
+        // Packing the main checkout's refs also packs the linked branch. A new
+        // commit guarantees a loose ref at the start of each checkout's cases.
+        git(checkout, &["commit", "--allow-empty", "-qm", "loose"]);
         for packed in [false, true] {
             if packed {
                 git(checkout, &["pack-refs", "--all", "--prune"]);
             }
-            let output = Command::new(&script)
-                .current_dir(checkout)
-                .env("CARGO_MANIFEST_DIR", checkout)
-                .output()
-                .unwrap();
-            assert!(output.status.success());
-            let output = String::from_utf8(output.stdout).unwrap();
+            let mut directives = Vec::new();
+            emit_git_metadata(checkout, |line| directives.push(line));
             let expected = git(checkout, &["rev-parse", "--short=12", "HEAD"]);
-            assert!(output.contains(&format!("cargo:rustc-env=AF_GIT_COMMIT={expected}")));
-            let watches: Vec<_> = output
-                .lines()
+            assert!(directives.contains(&format!("cargo:rustc-env=AF_GIT_COMMIT={expected}")));
+            let watches: Vec<_> = directives
+                .iter()
                 .filter_map(|line| line.strip_prefix("cargo:rerun-if-changed="))
-                .filter(|path| Path::new(path).is_absolute())
                 .collect();
             assert!(!watches.is_empty());
             assert!(
-                watches.iter().all(|path| Path::new(path).exists()),
+                watches
+                    .iter()
+                    .map(Path::new)
+                    .all(|path| path.is_absolute() && path.exists()),
                 "{watches:?}"
             );
+            let head = git(
+                checkout,
+                &["rev-parse", "--path-format=absolute", "--git-path", "HEAD"],
+            );
+            assert!(watches.contains(&head.as_str()));
             let branch = git(checkout, &["symbolic-ref", "HEAD"]);
             let branch_path = git(
                 checkout,
                 &["rev-parse", "--path-format=absolute", "--git-path", &branch],
             );
+            assert_eq!(Path::new(&branch_path).is_file(), !packed);
+            if !packed {
+                assert!(watches.contains(&branch_path.as_str()));
+            }
             assert!(
                 watches
                     .iter()
@@ -100,17 +94,11 @@ fn build_metadata_watches_existing_git_paths_and_current_branch() {
                 assert!(watches.contains(&packed_path.as_str()));
             }
             git(checkout, &["commit", "--allow-empty", "-qm", "advance"]);
-            let advanced = Command::new(&script)
-                .current_dir(checkout)
-                .output()
-                .unwrap();
+            let mut advanced = Vec::new();
+            emit_git_metadata(checkout, |line| advanced.push(line));
             let next = git(checkout, &["rev-parse", "--short=12", "HEAD"]);
             assert_ne!(expected, next);
-            assert!(
-                String::from_utf8(advanced.stdout)
-                    .unwrap()
-                    .contains(&format!("AF_GIT_COMMIT={next}"))
-            );
+            assert!(advanced.contains(&format!("cargo:rustc-env=AF_GIT_COMMIT={next}")));
         }
     }
 }

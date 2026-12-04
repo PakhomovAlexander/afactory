@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-overrides-af-bin-af-self_optimizer-optimization_adapters-1545328ba5e2",
+  "name": "tests-overrides-af-bin-af-self_optimizer-optimization_adapters-1545328ba5e2",
+  "kind": "docs",
+  "title": "tests-overrides af::bin/af self_optimizer::optimization_adapters::",
+  "body": "\"perf\"",
+  "metadata": {
+    "family": "tests-overrides",
+    "key": "af::bin/af self_optimizer::optimization_adapters::"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "cli-topic-scenarios-d1a1c362651a",
+  "name": "cli-topic-scenarios-d1a1c362651a",
+  "kind": "docs",
+  "title": "cli-topic scenarios",
+  "body": "{\"order\": 15, \"description\": \"Durable Scenarios, Ant schedules and recorded results\", \"file\": \"docs/scenarios.md\"}",
+  "metadata": {
+    "family": "cli-topic",
+    "key": "scenarios"
+  }
+}

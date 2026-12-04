@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-scenarios-maintenance-ci-health-task-worker-worker-toml-eb01243cdb34",
+  "name": "contract-requests-fixtures-scenarios-maintenance-ci-health-task-worker-worker-toml-eb01243cdb34",
+  "kind": "docs",
+  "title": "contract-requests fixtures/scenarios/maintenance-ci-health/task/worker/worker.toml",
+  "body": "{\"worker\": \"fixtures/scenarios/maintenance-ci-health/task/worker/worker.toml\", \"outputs\": {\"diagnosis\": \"fixtures/scenarios/maintenance-ci-health/task/worker/outputs/diagnosis.schema.json\"}, \"strict\": true, \"reason\": \"bounded closed diagnosis projection; native acceptance binds exact selected snapshot and failed head\", \"canonical\": {\"diagnosis\": \"fixtures/scenarios/maintenance-ci-health/task/kind/structured.json#/outputs/diagnosis/schema\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/scenarios/maintenance-ci-health/task/worker/worker.toml"
+  }
+}

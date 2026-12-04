@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-native-catalog-contracts-af-task-packages-kernel-analyst-worker-5ac652a63425",
+  "name": "contract-requests-fixtures-native-catalog-contracts-af-task-packages-kernel-analyst-worker-5ac652a63425",
+  "kind": "docs",
+  "title": "contract-requests fixtures/native-catalog-contracts/.af/task-packages/kernel/analyst/worker.toml",
+  "body": "{\"worker\": \"fixtures/native-catalog-contracts/.af/task-packages/kernel/analyst/worker.toml\", \"outputs\": {\"draft\": \"fixtures/native-catalog-contracts/.af/task-packages/kernel/analyst/outputs/draft.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"draft\": \"schemas/document-draft-v3.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/native-catalog-contracts/.af/task-packages/kernel/analyst/worker.toml"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-performance-cli-task-roots-repo-af-task-packages-perf-accept-wo-a5efa9c7b733",
+  "name": "contract-requests-fixtures-performance-cli-task-roots-repo-af-task-packages-perf-accept-wo-a5efa9c7b733",
+  "kind": "docs",
+  "title": "contract-requests fixtures/performance/cli/task-roots/repo/.af/task-packages/perf/accept/worker.toml",
+  "body": "{\"worker\": \"fixtures/performance/cli/task-roots/repo/.af/task-packages/perf/accept/worker.toml\", \"outputs\": {\"result\": \"fixtures/performance/cli/task-roots/repo/.af/task-packages/perf/accept/outputs/result.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"result\": \"schemas/task-evaluation-v1.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/performance/cli/task-roots/repo/.af/task-packages/perf/accept/worker.toml"
+  }
+}

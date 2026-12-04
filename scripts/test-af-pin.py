@@ -2,10 +2,12 @@
 """Hermetic pin checks and preparation with local Git, fake GitHub and real signatures."""
 from contextlib import contextmanager
 from pathlib import Path
+import fcntl
 import hashlib
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -15,6 +17,19 @@ import unittest
 SCRIPTS = Path(__file__).resolve().parent
 GIT = shutil.which('git')
 TARGETS = ['aarch64-apple-darwin', 'x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl']
+CHECKSUM_FILES = ('SHA256SUMS', 'SHA256SUMS.minisig')
+
+
+def evidence_paths(version):
+    return [f'.af/release-checksums/v{version}/{name}' for name in CHECKSUM_FILES]
+
+
+def pin_diff(version):
+    return '\n'.join(['.af/af.lock', *evidence_paths(version)])
+
+
+def pin_status(version):
+    return '\n'.join(['M .af/af.lock', *('?? ' + path for path in evidence_paths(version))])
 
 
 @contextmanager
@@ -77,8 +92,13 @@ if args[0] == 'api':
         if bad == 'wrong-version': sums = sums.replace('af-v'+version, 'af-v9.9.9')
         (assets/'SHA256SUMS').write_text(sums)
         (assets/'release-provenance.json').write_bytes(provenance)
-        subprocess.run([os.environ['REAL_MINISIGN'], '-S', '-q', '-m', str(assets/'SHA256SUMS'),
-            '-s', os.environ['FIXTURE_SECRET'], '-t', 'af v'+os.environ.get('COMMENT_VERSION', version)], check=True)
+        secret = os.environ['FIXTURE_SECRET']
+        comment = 'af v'+os.environ.get('COMMENT_VERSION', version)
+        signature = assets / hashlib.sha256((secret + comment + sums).encode()).hexdigest()
+        if not signature.exists():
+            subprocess.run([os.environ['REAL_MINISIGN'], '-S', '-q', '-m', str(assets/'SHA256SUMS'),
+                '-s', secret, '-t', comment, '-x', str(signature)], check=True)
+        (assets/'SHA256SUMS.minisig').write_bytes(signature.read_bytes())
         if os.environ.get('BAD_SIGNATURE'): (assets/'SHA256SUMS').write_text(sums+'tamper')
         if os.environ.get('MISSING_SIGNATURE'): (assets/'SHA256SUMS.minisig').unlink()
         all_names = names+['SHA256SUMS','SHA256SUMS.minisig','install.sh']
@@ -145,10 +165,18 @@ elif any(arg in ('fetch', 'push', 'ls-remote') for arg in args):
                                      text=True).strip()
     if target != os.environ.get('FAKE_GIT_REMOTE'):
         sys.exit('unexpected Git network transport in pin fixture')
-sys.exit(subprocess.run([os.environ['REAL_GIT'], *args]).returncode)
+result = subprocess.run([os.environ['REAL_GIT'], *args])
+if not result.returncode and args[:3] == ['reset', '-q', '--mixed'] and os.environ.get('PIN_TEST_KILL') == 'committed':
+    import signal
+    os.killpg(os.getpgrp(), signal.SIGKILL)
+sys.exit(result.returncode)
 '''
 
 FAKE_GIT = '''#!/bin/sh
+if [ "${PIN_TEST_KILL:-}" = committed ] && [ "${1:-}" = reset ] &&
+   [ "${2:-}" = -q ] && [ "${3:-}" = --mixed ]; then
+  exec "$(dirname "$0")/_git.py" "$@"
+fi
 for a in "$@"; do
   case "$a" in
     https://github.com/fixture/repo.git|fetch|push|ls-remote)
@@ -168,13 +196,24 @@ class Repository(unittest.TestCase):
             self.repo = self.root / 'repo'
             (self.repo / 'scripts').mkdir(parents=True)
             (self.repo / '.af').mkdir()
-            (self.repo / '.github/workflows').mkdir(parents=True)
             shutil.copytree(SCRIPTS / 'performance/perflab/_vendor',
                             self.repo / 'scripts/performance/perflab/_vendor')
-            for script in ('af-pin.py', 'pin-release.sh', 'prepare-release-pin.py'):
+            shutil.copytree(SCRIPTS / 'vendor/devrec', self.repo / 'scripts/vendor/devrec')
+            shutil.copyfile(SCRIPTS.parent / 'rust-toolchain.toml', self.repo / 'rust-toolchain.toml')
+            for script in ('af-pin.py', 'pin-release.sh', 'prepare-release-pin.py',
+                           'release_policy.py', 'devrec_records.py'):
                 shutil.copy(SCRIPTS / script, self.repo / 'scripts' / script)
-            (self.repo / '.github/workflows/release.yml').write_text(
-                ''.join(f'          - target: {target}\n' for target in TARGETS))
+            records = self.repo / '.config/devrec/.devrec/fragments'
+            records.mkdir(parents=True)
+            for order, (target, os_, cross) in enumerate(zip(
+                    TARGETS, ('macos-latest', 'ubuntu-24.04', 'ubuntu-24.04'),
+                    ('none', 'zig', 'zig-qemu'))):
+                id_ = 'release-target-' + target
+                (records / (id_ + '.json')).write_text(json.dumps({
+                    'schema_version': 1, 'id': id_, 'title': id_, 'kind': 'docs',
+                    'metadata': {'family': 'release-target', 'key': target},
+                    'body': json.dumps({'os': os_, 'cross': cross, 'order': order}),
+                }))
             self.changelog('0.2.0', '0.1.0')
             (self.repo / '.af/af.lock').write_text(lock('0.2.0'))
             # Fake transport imports deterministic target digests from this fixture.
@@ -185,6 +224,10 @@ class Repository(unittest.TestCase):
                         'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1',
                         'GIT_AUTHOR_NAME': 'Fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.invalid',
                         'GIT_COMMITTER_NAME': 'Fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.invalid'}
+            self.env['AF_DEVREC_TARGET_DIR'] = (
+                os.environ.get('AF_DEVREC_TARGET_DIR') or os.environ.get('AF_GATE_TARGET_DIR')
+                or os.environ.get('CARGO_TARGET_DIR') or os.environ.get('AF_CHECK_SCRATCH')
+                or str(SCRIPTS.parent / 'target'))
             for key in ('FAKE_AF_MOVE_MAIN', 'FAKE_PR_REFUSE', 'FAKE_PR_RACE',
                         'RELEASE_PIN_TOKEN', 'GH_TOKEN'):
                 self.env.pop(key, None)
@@ -211,6 +254,7 @@ class Repository(unittest.TestCase):
                            check=True, capture_output=True)
             self.env.update(FIXTURE_ASSETS=str(assets), FIXTURE_SECRET=str(secret),
                             REAL_MINISIGN=shutil.which('minisign'))
+            self.seed_evidence('0.2.0')
             self.git('add', '.')
             self.git('commit', '-qm', 'fixture')
 
@@ -234,6 +278,14 @@ class Repository(unittest.TestCase):
 
     def pin_release(self, *args):
         return self.run_script('bash', 'scripts/pin-release.sh', *args)
+
+    def seed_evidence(self, version):
+        result = self.run_script('gh', 'api', f'repos/fixture/repo/releases/tags/v{version}')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name, path in zip(CHECKSUM_FILES, evidence_paths(version)):
+            destination = self.repo / path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(Path(self.env['FIXTURE_ASSETS']) / name, destination)
 
     def test_the_newest_release_passes(self):
         result = self.check()
@@ -269,7 +321,9 @@ class Repository(unittest.TestCase):
         (self.repo / '.af/af.lock').write_text(lock('0.2.0', targets=TARGETS[:1]))
         result = self.check()
         self.assertEqual(result.returncode, 1)
-        self.assertIn('no digest for x86_64-unknown-linux-musl', result.stderr)
+        self.assertIn('has no digest for', result.stderr)
+        self.assertIn('x86_64-unknown-linux-musl', result.stderr)
+        self.assertIn('aarch64-unknown-linux-musl', result.stderr)
 
     def helper(self, version='0.3.0', repo='fixture/repo', *extra):
         return self.run_script('python3', '-I', 'scripts/prepare-release-pin.py', version, '--repo', repo, *extra)
@@ -283,6 +337,7 @@ class Repository(unittest.TestCase):
         (self.repo / '.af/af.lock').write_text(lock('0.2.0', targets=TARGETS[:1]))
         self.assertEqual(self.run_script('python3', 'scripts/af-pin.py', '--check-next', '0.4.0').returncode, 1)
         (self.repo / '.af/af.lock').write_text(lock('0.4.0'))
+        self.seed_evidence('0.4.0')
         self.assertEqual(self.run_script('python3', 'scripts/af-pin.py', '--check-next', '0.4.0').returncode, 0)
 
     def test_published_rc3_archive_only_shape_with_real_local_signature(self):
@@ -300,7 +355,7 @@ class Repository(unittest.TestCase):
         for target in TARGETS:
             self.assertIn(target+' = "sha256:'+version_digest(version, target)+'"', text)
         self.assertEqual(self.helper(version, 'fixture/repo', '--check').returncode, 0)
-        self.assertEqual(self.git('status', '--porcelain'), 'M .af/af.lock')
+        self.assertEqual(self.git('status', '--porcelain', '-uall'), pin_status(version))
 
     def test_future_provenance_is_verified_and_never_ignored(self):
         before = (self.repo / '.af/af.lock').read_bytes()
@@ -361,6 +416,8 @@ class Repository(unittest.TestCase):
         self.assertTrue(path.read_bytes().startswith(prefix))
         self.assertTrue(path.read_bytes().endswith(suffix))
         self.assertFalse(list(path.parent.glob('.af-pin-*')))
+        repeated = self.helper('0.3.0', 'fixture/repo', '--check')
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
 
     def test_signed_refresh_preserves_indented_non_pin_tables(self):
         path = self.repo / '.af/af.lock'
@@ -611,7 +668,162 @@ except ValueError:
         result = self.pin_release('0.3.0')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('version = "0.3.0"', (self.repo / '.af/af.lock').read_text())
-        self.assertEqual(self.git('status', '--porcelain'), 'M .af/af.lock')
+        self.assertEqual(self.git('status', '--porcelain', '-uall'), pin_status('0.3.0'))
+        repeated = self.pin_release('0.3.0')
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        self.assertIn('already pins', repeated.stdout)
+        lock = self.repo / '.af/af.lock'
+        original = lock.read_bytes()
+        lock.write_bytes(original.replace(b'[af]\n', b'[af]\n\n'))
+        self.assertEqual(self.pin_release('0.3.0').returncode, 1)
+        self.assertNotEqual(lock.read_bytes(), original)
+
+    def install_crash_fixture(self):
+        path = self.repo / 'scripts/prepare-release-pin.py'
+        # Fault only this disposable checkout. Each checkpoint runs the real operation
+        # before killing the public command and its children without Python cleanup.
+        fault = """
+import signal
+
+def checkpoint(point):
+    if os.environ.get('PIN_TEST_KILL') == point:
+        os.killpg(os.getpgrp(), signal.SIGKILL)
+
+def interrupted(function, point):
+    def wrapped(*args, **kwargs):
+        result = function(*args, **kwargs)
+        checkpoint(point)
+        return result
+    return wrapped
+
+mkdtemp = tempfile.mkdtemp
+def private_stage(suffix=None, prefix=None, dir=None):
+    result = mkdtemp(suffix, prefix, dir)
+    if dir == ROOT / '.git':
+        checkpoint('private-stage')
+    return result
+
+open_file = os.open
+def stage_signature(path, *args, **kwargs):
+    if isinstance(path, Path) and path.parent.name == 'evidence' and path.name == 'SHA256SUMS.minisig':
+        checkpoint('evidence-staging')
+    return open_file(path, *args, **kwargs)
+
+tempfile.mkdtemp = private_stage
+os.open = stage_signature
+retain_evidence = interrupted(retain_evidence, 'evidence-installed')
+os.replace = interrupted(os.replace, 'lock-installed')
+"""
+        # shutil.copy preserves the sealed source's read-only mode on this fixture.
+        path.chmod(stat.S_IMODE(path.stat().st_mode) | stat.S_IWUSR)
+        path.write_text(path.read_text().replace("if __name__ == '__main__':", fault + "\nif __name__ == '__main__':"))
+        self.git('add', 'scripts/prepare-release-pin.py')
+        self.git('commit', '-qm', 'fixture crash injection')
+
+    def killed_refresh(self, point, *args):
+        result = subprocess.run(['bash', 'scripts/pin-release.sh', '0.3.0', *args],
+                                cwd=self.repo, env={**self.env, 'PIN_TEST_KILL': point},
+                                start_new_session=True, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+
+    def test_manual_refresh_retries_after_death_and_after_commit(self):
+        self.install_crash_fixture()
+        for point in ('private-stage', 'evidence-staging', 'evidence-installed', 'lock-installed'):
+            with self.subTest(point=point):
+                self.killed_refresh(point)
+                status = self.git('status', '--porcelain', '-uall')
+                if point in ('private-stage', 'evidence-staging'):
+                    self.assertEqual(status, '')
+                    self.assertTrue(list((self.repo / '.git').glob('af-pin-*')))
+                elif point == 'evidence-installed':
+                    self.assertEqual(status.splitlines(), ['?? ' + path for path in evidence_paths('0.3.0')])
+                else:
+                    self.assertEqual(status, pin_status('0.3.0'))
+        result = self.pin_release('0.3.0')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('already pins', result.stdout)
+        unrelated = self.repo / '.af/.af-pin-user-owned'
+        unrelated.write_text('keep this file')
+        self.assertIn('not clean', self.pin_release('0.3.0').stderr)
+        self.assertEqual(unrelated.read_text(), 'keep this file')
+        unrelated.unlink()
+        self.git('add', '.af/af.lock', *evidence_paths('0.3.0'))
+        self.assertIn('not clean', self.pin_release('0.3.0').stderr)
+        self.git('commit', '-qm', 'manual pin')
+        result = self.pin_release('0.3.0')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('already pins', result.stdout)
+        self.assertEqual(self.git('status', '--porcelain', '-uall'), '')
+
+    def test_pr_refresh_retries_after_death_before_and_after_commit(self):
+        self.install_crash_fixture()
+        self.remote()
+        for point in ('private-stage', 'evidence-staging', 'evidence-installed', 'lock-installed', 'committed'):
+            with self.subTest(point=point):
+                self.killed_refresh(point, '--pr')
+                self.assertEqual(self.git('ls-remote', '--heads', 'origin', self.branch), '')
+                self.assertFalse(Path(self.env['FAKE_PR_STATE']).exists())
+                self.assertEqual(self.git('diff', '--cached', '--name-only'), '')
+                if point == 'lock-installed':
+                    unrelated = self.repo / 'user-note'
+                    unrelated.write_text('leave unchanged')
+                    self.assertIn('not clean', self.pin_release('0.3.0', '--pr').stderr)
+                    self.assertEqual(unrelated.read_text(), 'leave unchanged')
+                    self.assertEqual(self.git('status', '--porcelain', '-uall'),
+                                     pin_status('0.3.0') + '\n?? user-note')
+                    unrelated.unlink()
+        self.assertEqual(self.git('status', '--porcelain'), '')
+        self.assertEqual(self.git('diff', '--name-only', self.base, 'HEAD'), pin_diff('0.3.0'))
+        for _ in range(2):
+            result = self.pin_release('0.3.0', '--pr')
+            self.assertEqual(result.returncode, 0, result.stderr)
+        head = self.remote_head(self.branch)
+        self.assertEqual(self.git('diff', '--name-only', self.base, head), pin_diff('0.3.0'))
+        self.assertEqual(self.remote_head('main'), self.base)
+        self.assertEqual(Path(self.env['FAKE_PR_STATE'] + '.creates').read_text(), '1')
+
+    def test_refresh_refuses_a_concurrent_checkout_lease(self):
+        self.remote()
+        directory = os.open(self.repo / '.git', os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for args in ((), ('--pr',)):
+                result = self.pin_release('0.3.0', *args)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('concurrent refreshes', result.stderr)
+            self.assertEqual(self.helper().returncode, 1)
+            self.assertEqual(self.git('status', '--porcelain'), '')
+            self.assertFalse(Path(self.env['FAKE_GIT_CALLS']).exists())
+        finally:
+            os.close(directory)
+
+    def test_retry_reuses_only_the_original_evidence_left_before_lock_replacement(self):
+        result = self.run_script('python3', '-I', '-c', """
+import runpy
+from unittest.mock import patch
+
+prepare = runpy.run_path('scripts/prepare-release-pin.py')['prepare']
+with patch('os.replace', side_effect=OSError('fixture interrupted lock replacement')):
+    try:
+        prepare('0.3.0', 'fixture/repo')
+    except OSError as error:
+        assert str(error) == 'fixture interrupted lock replacement'
+    else:
+        raise AssertionError('lock replacement was not attempted')
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.repo / '.af/af.lock').read_text(), lock('0.2.0'))
+        path = self.repo / evidence_paths('0.3.0')[0]
+        original = path.read_bytes()
+        path.write_bytes(original + b'tamper')
+        result = self.pin_release('0.3.0')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('version = "0.2.0"', (self.repo / '.af/af.lock').read_text())
+        path.write_bytes(original)
+        result = self.pin_release('0.3.0')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(self.git('status', '--porcelain', '-uall'), pin_status('0.3.0'))
 
     def test_pin_release_signature_failure_preserves_lock(self):
         before = (self.repo / '.af/af.lock').read_bytes()
@@ -636,7 +848,8 @@ except ValueError:
         pin_text, workers = text.split('[workers.bugs]', 1)
         text = pin_text.replace('"\n', '" # pin comment\n') + '[workers.bugs]' + workers
         path.write_text(text)
-        self.git('add', '.af/af.lock')
+        self.seed_evidence(version)
+        self.git('add', '.af/af.lock', *evidence_paths(version))
         self.git('commit', '-qm', 'valid noncanonical pin')
         return path.read_bytes()
 
@@ -708,7 +921,7 @@ except ValueError:
         self.assertEqual(catalog.read_text(), 'provider_admission = "required"\n')
         self.assertEqual(policy.read_text(), '# project policy\n')
         self.assertEqual((self.repo / '.af/af.lock').read_text().split('[workers.bugs]')[1], before)
-        self.assertEqual(self.git('status', '--porcelain'), 'M .af/af.lock')
+        self.assertEqual(self.git('status', '--porcelain', '-uall'), pin_status('0.3.0'))
 
     def test_existing_branch_signature_failure_preserves_checkout_and_ref(self):
         self.remote()
@@ -754,7 +967,7 @@ except ValueError:
         self.assertEqual(result.returncode, 0, result.stderr)
         head = self.remote_head(self.branch)
         self.assertEqual(self.git('rev-parse', head + '^'), self.base)
-        self.assertEqual(self.git('diff', '--name-only', self.base, head), '.af/af.lock')
+        self.assertEqual(self.git('diff', '--name-only', self.base, head), pin_diff('0.3.0'))
         self.assertEqual(self.remote_head('main'), self.base)
         self.assertIn('awaiting CI and human merge', result.stdout)
         again = self.pin_release('0.3.0', '--pr')
@@ -780,7 +993,7 @@ except ValueError:
         self.assertEqual(self.git('ls-remote', '--tags', 'origin'), '')
         self.assertEqual(self.remote_head('main'), self.base)
         self.assertEqual(self.git('rev-parse', head + '^'), self.base)
-        self.assertEqual(self.git('diff', '--name-only', self.base, head), '.af/af.lock')
+        self.assertEqual(self.git('diff', '--name-only', self.base, head), pin_diff('0.3.0'))
         rows = json.loads(Path(self.env['FAKE_PR_STATE']).read_text())
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]['headRefOid'], head)
@@ -892,7 +1105,7 @@ except ValueError:
         self.assertEqual(self.git('rev-parse', self.remote_head(self.branch) + '^'),
                          self.remote_head('main'))
         self.assertEqual(self.git('diff', '--name-only', self.remote_head('main'),
-                                  self.remote_head(self.branch)), '.af/af.lock')
+                                  self.remote_head(self.branch)), pin_diff('0.3.0'))
 
     def test_main_keeps_moving_is_bounded_without_a_branch_or_pr(self):
         self.remote()
@@ -957,7 +1170,7 @@ except ValueError:
         head = self.remote_head(self.branch)
         result = self.pin_release('0.3.0', '--pr')
         self.assertEqual(result.returncode, 1)
-        self.assertIn('does not match the signed release refresh', result.stderr)
+        self.assertIn('differs from the published digests', result.stderr)
         self.assertEqual(self.remote_head(self.branch), head)
         self.assertEqual(self.remote_head('main'), self.base)
         self.assertEqual(Path(self.env['FAKE_PR_STATE'] + '.creates').read_text(), '1')

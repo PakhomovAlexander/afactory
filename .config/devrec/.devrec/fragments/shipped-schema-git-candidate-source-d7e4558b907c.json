@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-git-candidate-source-d7e4558b907c",
+  "name": "shipped-schema-git-candidate-source-d7e4558b907c",
+  "kind": "docs",
+  "title": "shipped-schema git-candidate-source",
+  "body": "{\"path\": \"git-candidate-source-v2.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "git-candidate-source"
+  }
+}

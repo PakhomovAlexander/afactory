@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-telemetry-it-segments-027e84ff7478",
+  "name": "tests-modules-af-telemetry-it-segments-027e84ff7478",
+  "kind": "docs",
+  "title": "tests-modules af-telemetry::it segments",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-telemetry::it segments"
+  }
+}

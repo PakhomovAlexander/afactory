@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-performance-equivalence-v2-json-f6da54ce4d5d",
+  "name": "release-feature-schemas-performance-equivalence-v2-json-f6da54ce4d5d",
+  "kind": "docs",
+  "title": "release-feature schemas/performance-equivalence-v2.json",
+  "body": "[\"af.perf-equivalence/2\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/performance-equivalence-v2.json"
+  }
+}

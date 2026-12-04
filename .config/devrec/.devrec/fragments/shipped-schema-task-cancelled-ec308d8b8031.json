@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-task-cancelled-ec308d8b8031",
+  "name": "shipped-schema-task-cancelled-ec308d8b8031",
+  "kind": "docs",
+  "title": "shipped-schema task-cancelled",
+  "body": "{\"path\": \"task-cancelled-v3.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "task-cancelled"
+  }
+}

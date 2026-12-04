@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_foreign_metad-c431162ff888",
+  "name": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_foreign_metad-c431162ff888",
+  "kind": "docs",
+  "title": "tests-exact af::bin/af self_optimizer::optimization_adapters::tests::codex_foreign_metadata_changes_no_declared_identity_labels_or_span",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af::bin/af self_optimizer::optimization_adapters::tests::codex_foreign_metadata_changes_no_declared_identity_labels_or_span"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-attempt-f21ba72c3b52",
+  "name": "tests-binaries-af-attempt-f21ba72c3b52",
+  "kind": "docs",
+  "title": "tests-binaries af-attempt",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-attempt"
+  }
+}

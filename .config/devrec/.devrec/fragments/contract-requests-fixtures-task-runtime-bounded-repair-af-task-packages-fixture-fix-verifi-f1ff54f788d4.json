@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-task-runtime-bounded-repair-af-task-packages-fixture-fix-verifi-f1ff54f788d4",
+  "name": "contract-requests-fixtures-task-runtime-bounded-repair-af-task-packages-fixture-fix-verifi-f1ff54f788d4",
+  "kind": "docs",
+  "title": "contract-requests fixtures/task-runtime/bounded-repair/.af/task-packages/fixture/fix-verifier/worker.toml",
+  "body": "{\"worker\": \"fixtures/task-runtime/bounded-repair/.af/task-packages/fixture/fix-verifier/worker.toml\", \"outputs\": {\"result\": \"fixtures/task-runtime/bounded-repair/.af/task-packages/fixture/fix-verifier/outputs/result.schema.json\"}, \"strict\": false, \"reason\": \"result: open map remains kernel-owned\", \"canonical\": {\"result\": \"fixtures/task-runtime/bounded-repair/.af/task-packages/fixture/fix-verifier/outputs/result.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/task-runtime/bounded-repair/.af/task-packages/fixture/fix-verifier/worker.toml"
+  }
+}

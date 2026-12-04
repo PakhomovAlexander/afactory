@@ -1129,15 +1129,14 @@ fn the_shipping_gate_producers_write_one_tests_record_the_task_runtime_admits() 
         true,
         false,
         &|repo| {
-            for name in ["ci-step.py", "nextest-gate.py", "test-classes.py"] {
+            for name in [
+                "ci-step.py",
+                "nextest-gate.py",
+                "test-classes.py",
+                "devrec_records.py",
+            ] {
                 std::fs::copy(workspace.join("scripts").join(name), repo.join(name)).unwrap();
             }
-            std::fs::create_dir_all(repo.join(".config")).unwrap();
-            std::fs::copy(
-                workspace.join(".config/test-classes.json"),
-                repo.join(".config/test-classes.json"),
-            )
-            .unwrap();
             std::fs::write(
                 repo.join("gate.py"),
                 r#"import importlib.util, json, os, pathlib, subprocess, sys, tempfile
@@ -1163,7 +1162,6 @@ with tempfile.TemporaryDirectory() as tmp:
     # source audit, inventory acquisition and the unrelated class summary are test doubles.
     classes = module('test-classes')
     classes.ROOT = pathlib.Path.cwd()
-    classes.CATALOG = classes.ROOT / '.config/test-classes.json'
     classes.audit_source = lambda: None
     classes.catalog = lambda: {'scripts': {'test-sample.py': 'functional'}, 'always_on_scripts': []}
     entries = [{'binary': 'af-contracts', 'test': 'functional_case_%03d' % n,

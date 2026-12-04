@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-task_research_chain-dfb029246d25",
+  "name": "tests-modules-af-it-task_research_chain-dfb029246d25",
+  "kind": "docs",
+  "title": "tests-modules af::it task_research_chain",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it task_research_chain"
+  }
+}

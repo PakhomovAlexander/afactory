@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-runtime-task-development-tests-command_role_transport_retains_attempt-e26a81452744",
+  "name": "tests-exact-af-runtime-task-development-tests-command_role_transport_retains_attempt-e26a81452744",
+  "kind": "docs",
+  "title": "tests-exact af-runtime task::development::tests::command_role_transport_retains_attempt_private_state_and_experiment_receipts",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af-runtime task::development::tests::command_role_transport_retains_attempt_private_state_and_experiment_receipts"
+  }
+}

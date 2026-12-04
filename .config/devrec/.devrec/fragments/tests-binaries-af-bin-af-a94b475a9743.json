@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-bin-af-a94b475a9743",
+  "name": "tests-binaries-af-bin-af-a94b475a9743",
+  "kind": "docs",
+  "title": "tests-binaries af::bin/af",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af::bin/af"
+  }
+}

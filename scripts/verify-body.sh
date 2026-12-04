@@ -43,7 +43,8 @@ if [[ "$#" -gt 0 ]]; then
     check_args=(check-classes "TEST_PLAN=$2")
   elif [[ "$#" -eq 2 && "$1" == --profile && "$2" == fast ]]; then
     plan="$run_dir/test-plan.json"
-    python3 scripts/test-classes.py plan --context gate --label release:fast --output "$plan"
+    AF_DEVREC_TARGET_DIR="${AF_DEVREC_TARGET_DIR:-$target_dir}" \
+      python3 scripts/test-classes.py plan --context gate --label release:fast --output "$plan"
     check_args=(test-build check-classes "TEST_PLAN=$plan")
   elif [[ "$#" -eq 2 && "$1" == --profile && "$2" == full ]]; then
     check_args=(check)
@@ -79,7 +80,8 @@ if [[ "$#" -gt 0 ]]; then
     done
     plan="$run_dir/test-plan.json"
     skip_file="$run_dir/skip-release-steps.txt"
-    python3 scripts/test-classes.py task-gate ${gate_args[@]+"${gate_args[@]}"} --output "$plan" --skip-steps-output "$skip_file"
+    AF_DEVREC_TARGET_DIR="${AF_DEVREC_TARGET_DIR:-$target_dir}" \
+      python3 scripts/test-classes.py task-gate ${gate_args[@]+"${gate_args[@]}"} --output "$plan" --skip-steps-output "$skip_file"
     check_args=(test-build task-gate-check "TEST_PLAN=$plan")
   else
     echo "$usage" >&2

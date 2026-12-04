@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-kernel-experiment-task-packages-kernel-experiment-evaluator-wor-c6422ada1919",
+  "name": "contract-requests-fixtures-kernel-experiment-task-packages-kernel-experiment-evaluator-wor-c6422ada1919",
+  "kind": "docs",
+  "title": "contract-requests fixtures/kernel-experiment/task-packages/kernel/experiment-evaluator/worker.toml",
+  "body": "{\"worker\": \"fixtures/kernel-experiment/task-packages/kernel/experiment-evaluator/worker.toml\", \"outputs\": {\"result\": \"fixtures/kernel-experiment/task-packages/kernel/experiment-evaluator/outputs/result.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"result\": \"schemas/task-evaluation-v1.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/kernel-experiment/task-packages/kernel/experiment-evaluator/worker.toml"
+  }
+}

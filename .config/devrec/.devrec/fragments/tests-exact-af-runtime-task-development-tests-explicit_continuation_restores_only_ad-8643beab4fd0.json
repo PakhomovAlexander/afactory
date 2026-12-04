@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-runtime-task-development-tests-explicit_continuation_restores_only_ad-8643beab4fd0",
+  "name": "tests-exact-af-runtime-task-development-tests-explicit_continuation_restores_only_ad-8643beab4fd0",
+  "kind": "docs",
+  "title": "tests-exact af-runtime task::development::tests::explicit_continuation_restores_only_admitted_checkpoint_on_exact_source_and_keeps_home_fresh",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af-runtime task::development::tests::explicit_continuation_restores_only_admitted_checkpoint_on_exact_source_and_keeps_home_fresh"
+  }
+}

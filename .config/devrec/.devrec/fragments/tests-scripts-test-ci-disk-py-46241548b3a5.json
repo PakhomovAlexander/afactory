@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-ci-disk-py-46241548b3a5",
+  "name": "tests-scripts-test-ci-disk-py-46241548b3a5",
+  "kind": "docs",
+  "title": "tests-scripts test-ci-disk.py",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-ci-disk.py"
+  }
+}

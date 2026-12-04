@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-runner-claude-it-task_worker-3dba9f1c19c4",
+  "name": "tests-modules-af-runner-claude-it-task_worker-3dba9f1c19c4",
+  "kind": "docs",
+  "title": "tests-modules af-runner-claude::it task_worker",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-runner-claude::it task_worker"
+  }
+}

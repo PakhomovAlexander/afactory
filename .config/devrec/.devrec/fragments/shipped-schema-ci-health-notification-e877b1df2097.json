@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-ci-health-notification-e877b1df2097",
+  "name": "shipped-schema-ci-health-notification-e877b1df2097",
+  "kind": "docs",
+  "title": "shipped-schema ci-health-notification",
+  "body": "{\"path\": \"ci-health-notification-v5.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "ci-health-notification"
+  }
+}

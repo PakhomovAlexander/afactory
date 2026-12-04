@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-implementation-pr-live-537476009cd8",
+  "name": "shipped-schema-implementation-pr-live-537476009cd8",
+  "kind": "docs",
+  "title": "shipped-schema implementation-pr-live",
+  "body": "{\"path\": \"implementation-pr-live-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "implementation-pr-live"
+  }
+}

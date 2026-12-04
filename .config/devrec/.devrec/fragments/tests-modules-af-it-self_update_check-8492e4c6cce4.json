@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-self_update_check-8492e4c6cce4",
+  "name": "tests-modules-af-it-self_update_check-8492e4c6cce4",
+  "kind": "docs",
+  "title": "tests-modules af::it self_update_check",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it self_update_check"
+  }
+}

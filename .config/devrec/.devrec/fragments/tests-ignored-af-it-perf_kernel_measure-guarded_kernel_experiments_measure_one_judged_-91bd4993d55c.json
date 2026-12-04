@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-ignored-af-it-perf_kernel_measure-guarded_kernel_experiments_measure_one_judged_-91bd4993d55c",
+  "name": "tests-ignored-af-it-perf_kernel_measure-guarded_kernel_experiments_measure_one_judged_-91bd4993d55c",
+  "kind": "docs",
+  "title": "tests-ignored af::it perf_kernel_measure::guarded_kernel_experiments_measure_one_judged_sample",
+  "body": "\"manual-measurement\"",
+  "metadata": {
+    "family": "tests-ignored",
+    "key": "af::it perf_kernel_measure::guarded_kernel_experiments_measure_one_judged_sample"
+  }
+}

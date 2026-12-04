@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise quarantine scan/confirm/apply with test-local data and an explicit today, plus the
-Claw runbook through local command stubs; never this checkout's quarantine file, the clock,
-af, cargo, a real af Store, SSH, Docker or sudo."""
+Claw runbook through local command stubs. Cargo builds the pinned DevRec CLI for catalog
+validation. The quarantine tests stub nextest, af, SSH, Docker and sudo."""
 import copy
 import datetime as dt
 import importlib.util
@@ -390,6 +390,10 @@ class QuarantineFiles(unittest.TestCase):
 
     def environment(self, **extra):
         environment = {k: v for k, v in os.environ.items() if not k.startswith(('AF_', 'FAKE_'))}
+        # The confirmation runner gets fake Cargo through --cargo and PATH. The
+        # independently validated catalog still needs the real host toolchain.
+        environment['CARGO'] = shutil.which(os.environ.get('CARGO', 'cargo'))
+        environment['AF_DEVREC_TARGET_DIR'] = str(tc.devrec_records.target_base())
         environment.update(extra)
         return environment
 

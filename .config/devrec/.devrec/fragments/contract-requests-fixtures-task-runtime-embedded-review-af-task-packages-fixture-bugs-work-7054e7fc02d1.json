@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-task-runtime-embedded-review-af-task-packages-fixture-bugs-work-7054e7fc02d1",
+  "name": "contract-requests-fixtures-task-runtime-embedded-review-af-task-packages-fixture-bugs-work-7054e7fc02d1",
+  "kind": "docs",
+  "title": "contract-requests fixtures/task-runtime/embedded-review/.af/task-packages/fixture/bugs/worker.toml",
+  "body": "{\"worker\": \"fixtures/task-runtime/embedded-review/.af/task-packages/fixture/bugs/worker.toml\", \"outputs\": {\"result\": \"fixtures/task-runtime/embedded-review/.af/task-packages/fixture/bugs/outputs/result.schema.json\"}, \"strict\": false, \"reason\": \"array without typed items has no strict projection; whole request retains kernel validation\", \"canonical\": {\"result\": \"fixtures/task-runtime/embedded-review/.af/task-packages/fixture/bugs/outputs/result.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/task-runtime/embedded-review/.af/task-packages/fixture/bugs/worker.toml"
+  }
+}

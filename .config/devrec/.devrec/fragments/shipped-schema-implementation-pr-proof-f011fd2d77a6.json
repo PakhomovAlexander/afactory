@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-implementation-pr-proof-f011fd2d77a6",
+  "name": "shipped-schema-implementation-pr-proof-f011fd2d77a6",
+  "kind": "docs",
+  "title": "shipped-schema implementation-pr-proof",
+  "body": "{\"path\": \"implementation-pr-proof-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "implementation-pr-proof"
+  }
+}

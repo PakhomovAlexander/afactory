@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-check-1e778655ffba",
+  "name": "tests-binaries-af-check-1e778655ffba",
+  "kind": "docs",
+  "title": "tests-binaries af-check",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-check"
+  }
+}

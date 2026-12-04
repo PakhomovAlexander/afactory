@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-backlog-signed-receipt-cbe2642a7357",
+  "name": "shipped-schema-backlog-signed-receipt-cbe2642a7357",
+  "kind": "docs",
+  "title": "shipped-schema backlog-signed-receipt",
+  "body": "{\"path\": \"backlog-signed-receipt-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "backlog-signed-receipt"
+  }
+}

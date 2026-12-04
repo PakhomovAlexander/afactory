@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-infra-lifecycle-2a1f686b06ac",
+  "name": "shipped-schema-infra-lifecycle-2a1f686b06ac",
+  "kind": "docs",
+  "title": "shipped-schema infra-lifecycle",
+  "body": "{\"path\": \"infra-lifecycle-v2.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "infra-lifecycle"
+  }
+}

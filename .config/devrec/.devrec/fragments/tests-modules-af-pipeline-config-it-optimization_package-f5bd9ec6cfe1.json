@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-pipeline-config-it-optimization_package-f5bd9ec6cfe1",
+  "name": "tests-modules-af-pipeline-config-it-optimization_package-f5bd9ec6cfe1",
+  "kind": "docs",
+  "title": "tests-modules af-pipeline-config::it optimization_package",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-pipeline-config::it optimization_package"
+  }
+}

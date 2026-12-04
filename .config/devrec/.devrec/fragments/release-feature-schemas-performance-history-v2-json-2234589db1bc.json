@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-performance-history-v2-json-2234589db1bc",
+  "name": "release-feature-schemas-performance-history-v2-json-2234589db1bc",
+  "kind": "docs",
+  "title": "release-feature schemas/performance-history-v2.json",
+  "body": "[\"af.perf-history/2\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/performance-history-v2.json"
+  }
+}

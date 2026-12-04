@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "cli-topic-environment-ba5285161ba6",
+  "name": "cli-topic-environment-ba5285161ba6",
+  "kind": "docs",
+  "title": "cli-topic environment",
+  "body": "{\"order\": 4, \"description\": \"Environment variables af reads\", \"constant\": \"ENVIRONMENT\"}",
+  "metadata": {
+    "family": "cli-topic",
+    "key": "environment"
+  }
+}

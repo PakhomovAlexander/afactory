@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-storage_budget-449488af9de5",
+  "name": "tests-modules-af-it-storage_budget-449488af9de5",
+  "kind": "docs",
+  "title": "tests-modules af::it storage_budget",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it storage_budget"
+  }
+}

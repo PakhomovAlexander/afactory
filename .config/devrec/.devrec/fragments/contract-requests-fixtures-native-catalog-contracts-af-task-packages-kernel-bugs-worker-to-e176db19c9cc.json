@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-native-catalog-contracts-af-task-packages-kernel-bugs-worker-to-e176db19c9cc",
+  "name": "contract-requests-fixtures-native-catalog-contracts-af-task-packages-kernel-bugs-worker-to-e176db19c9cc",
+  "kind": "docs",
+  "title": "contract-requests fixtures/native-catalog-contracts/.af/task-packages/kernel/bugs/worker.toml",
+  "body": "{\"worker\": \"fixtures/native-catalog-contracts/.af/task-packages/kernel/bugs/worker.toml\", \"outputs\": {\"result\": \"fixtures/native-catalog-contracts/.af/task-packages/kernel/bugs/outputs/result.schema.json\"}, \"strict\": false, \"reason\": \"result: untyped schema remains kernel-owned\", \"canonical\": {\"result\": \"fixtures/native-catalog-contracts/.af/task-packages/kernel/bugs/outputs/result.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/native-catalog-contracts/.af/task-packages/kernel/bugs/worker.toml"
+  }
+}

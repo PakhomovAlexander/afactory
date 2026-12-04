@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-task-runtime-project-brief-af-task-packages-fixture-forger-work-f9d07e13c9fb",
+  "name": "contract-requests-fixtures-task-runtime-project-brief-af-task-packages-fixture-forger-work-f9d07e13c9fb",
+  "kind": "docs",
+  "title": "contract-requests fixtures/task-runtime/project-brief/.af/task-packages/fixture/forger/worker.toml",
+  "body": "{\"worker\": \"fixtures/task-runtime/project-brief/.af/task-packages/fixture/forger/worker.toml\", \"outputs\": {\"brief\": \"fixtures/task-runtime/project-brief/.af/task-packages/fixture/forger/outputs/brief.schema.json\", \"report\": \"fixtures/task-runtime/project-brief/.af/task-packages/fixture/forger/outputs/report.schema.json\"}, \"strict\": false, \"reason\": \"brief: open map remains kernel-owned\", \"canonical\": {\"brief\": \"fixtures/task-runtime/project-brief/.af/task-packages/fixture/forger/outputs/brief.schema.json\", \"report\": \"fixtures/task-runtime/project-brief/.af/task-packages/fixture/forger/outputs/report.schema.json\"}, \"excluded_outputs\": {\"candidate\": {\"artifact_type\": \"af/CandidateTree@1\", \"reason\": \"kernel-sealed candidate; never a Worker JSON output\"}}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/task-runtime/project-brief/.af/task-packages/fixture/forger/worker.toml"
+  }
+}

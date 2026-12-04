@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-self-optimizer-catalog-optimization-light-diagnose-worker-toml-ea4b9cc72594",
+  "name": "contract-requests-fixtures-self-optimizer-catalog-optimization-light-diagnose-worker-toml-ea4b9cc72594",
+  "kind": "docs",
+  "title": "contract-requests fixtures/self-optimizer/catalog/optimization-light-diagnose/worker.toml",
+  "body": "{\"worker\": \"fixtures/self-optimizer/catalog/optimization-light-diagnose/worker.toml\", \"outputs\": {\"diagnostic\": \"fixtures/self-optimizer/catalog/optimization-light-diagnose/outputs/diagnostic.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"diagnostic\": \"fixtures/self-optimizer/catalog/optimization-light-diagnose/outputs/diagnostic.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/self-optimizer/catalog/optimization-light-diagnose/worker.toml"
+  }
+}

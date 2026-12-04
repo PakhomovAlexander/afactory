@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-overrides-af-bin-af-topics-81223948a76f",
+  "name": "tests-overrides-af-bin-af-topics-81223948a76f",
+  "kind": "docs",
+  "title": "tests-overrides af::bin/af topics::",
+  "body": "\"uix\"",
+  "metadata": {
+    "family": "tests-overrides",
+    "key": "af::bin/af topics::"
+  }
+}

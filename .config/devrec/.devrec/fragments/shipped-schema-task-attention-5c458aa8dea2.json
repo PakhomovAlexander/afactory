@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-task-attention-5c458aa8dea2",
+  "name": "shipped-schema-task-attention-5c458aa8dea2",
+  "kind": "docs",
+  "title": "shipped-schema task-attention",
+  "body": "{\"path\": \"task-attention-v2.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "task-attention"
+  }
+}

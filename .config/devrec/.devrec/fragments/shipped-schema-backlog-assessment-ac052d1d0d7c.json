@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-backlog-assessment-ac052d1d0d7c",
+  "name": "shipped-schema-backlog-assessment-ac052d1d0d7c",
+  "kind": "docs",
+  "title": "shipped-schema backlog-assessment",
+  "body": "{\"path\": \"backlog-assessment-v2.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "backlog-assessment"
+  }
+}

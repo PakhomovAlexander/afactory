@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-runner-claude-it-task_model_fallback-2e3cfa5575fc",
+  "name": "tests-modules-af-runner-claude-it-task_model_fallback-2e3cfa5575fc",
+  "kind": "docs",
+  "title": "tests-modules af-runner-claude::it task_model_fallback",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-runner-claude::it task_model_fallback"
+  }
+}

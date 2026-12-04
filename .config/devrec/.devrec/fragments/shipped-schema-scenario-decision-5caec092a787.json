@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-scenario-decision-5caec092a787",
+  "name": "shipped-schema-scenario-decision-5caec092a787",
+  "kind": "docs",
+  "title": "shipped-schema scenario-decision",
+  "body": "{\"path\": \"scenario-decision-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "scenario-decision"
+  }
+}

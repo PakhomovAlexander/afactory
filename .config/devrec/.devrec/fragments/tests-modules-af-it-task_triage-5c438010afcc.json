@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-task_triage-5c438010afcc",
+  "name": "tests-modules-af-it-task_triage-5c438010afcc",
+  "kind": "docs",
+  "title": "tests-modules af::it task_triage",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it task_triage"
+  }
+}

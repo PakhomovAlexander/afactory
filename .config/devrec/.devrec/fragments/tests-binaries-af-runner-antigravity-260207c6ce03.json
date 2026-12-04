@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-runner-antigravity-260207c6ce03",
+  "name": "tests-binaries-af-runner-antigravity-260207c6ce03",
+  "kind": "docs",
+  "title": "tests-binaries af-runner-antigravity",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-runner-antigravity"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_foreign_conte-d9e166b18287",
+  "name": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_foreign_conte-d9e166b18287",
+  "kind": "docs",
+  "title": "tests-exact af::bin/af self_optimizer::optimization_adapters::tests::codex_foreign_context_and_overlapping_task_events_after_refused_usage_leave_the_open_span",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af::bin/af self_optimizer::optimization_adapters::tests::codex_foreign_context_and_overlapping_task_events_after_refused_usage_leave_the_open_span"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-scenario-owned-file-682696a53292",
+  "name": "shipped-schema-scenario-owned-file-682696a53292",
+  "kind": "docs",
+  "title": "shipped-schema scenario-owned-file",
+  "body": "{\"path\": \"scenario-owned-file-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "scenario-owned-file"
+  }
+}

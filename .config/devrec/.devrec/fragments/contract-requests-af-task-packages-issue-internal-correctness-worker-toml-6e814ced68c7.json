@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-af-task-packages-issue-internal-correctness-worker-toml-6e814ced68c7",
+  "name": "contract-requests-af-task-packages-issue-internal-correctness-worker-toml-6e814ced68c7",
+  "kind": "docs",
+  "title": "contract-requests .af/task-packages/issue-internal/correctness/worker.toml",
+  "body": "{\"worker\": \".af/task-packages/issue-internal/correctness/worker.toml\", \"outputs\": {\"result\": \".af/task-packages/issue-internal/correctness/outputs/result.schema.json\"}, \"strict\": false, \"reason\": \"result: untyped schema remains kernel-owned\", \"canonical\": {\"result\": \".af/task-packages/issue-internal/correctness/outputs/result.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": ".af/task-packages/issue-internal/correctness/worker.toml"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-nightly-service-1bf1861ebc8b",
+  "name": "shipped-schema-nightly-service-1bf1861ebc8b",
+  "kind": "docs",
+  "title": "shipped-schema nightly-service",
+  "body": "{\"path\": \"nightly-service-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "nightly-service"
+  }
+}

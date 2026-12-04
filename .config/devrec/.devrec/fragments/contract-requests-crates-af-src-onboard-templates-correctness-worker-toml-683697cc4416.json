@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-crates-af-src-onboard-templates-correctness-worker-toml-683697cc4416",
+  "name": "contract-requests-crates-af-src-onboard-templates-correctness-worker-toml-683697cc4416",
+  "kind": "docs",
+  "title": "contract-requests crates/af/src/onboard/templates/correctness/worker.toml",
+  "body": "{\"worker\": \"crates/af/src/onboard/templates/correctness/worker.toml\", \"outputs\": {\"result\": \"crates/af/src/onboard/templates/correctness/outputs/result.schema.json\"}, \"strict\": false, \"reason\": \"result: untyped schema remains kernel-owned\", \"canonical\": {\"result\": \"crates/af/src/onboard/templates/correctness/outputs/result.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "crates/af/src/onboard/templates/correctness/worker.toml"
+  }
+}

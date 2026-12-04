@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-gate-owner-py-6c8add4f79b0",
+  "name": "tests-scripts-test-gate-owner-py-6c8add4f79b0",
+  "kind": "docs",
+  "title": "tests-scripts test-gate-owner.py",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-gate-owner.py"
+  }
+}

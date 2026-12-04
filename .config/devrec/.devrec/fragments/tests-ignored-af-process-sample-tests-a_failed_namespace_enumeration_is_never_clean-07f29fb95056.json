@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-ignored-af-process-sample-tests-a_failed_namespace_enumeration_is_never_clean-07f29fb95056",
+  "name": "tests-ignored-af-process-sample-tests-a_failed_namespace_enumeration_is_never_clean-07f29fb95056",
+  "kind": "docs",
+  "title": "tests-ignored af-process sample::tests::a_failed_namespace_enumeration_is_never_clean",
+  "body": "\"namespace-child\"",
+  "metadata": {
+    "family": "tests-ignored",
+    "key": "af-process sample::tests::a_failed_namespace_enumeration_is_never_clean"
+  }
+}

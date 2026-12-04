@@ -99,7 +99,7 @@
 ["packages"."pi-light/implementer"]
 "path" = ".af/task-packages/pi-light/implementer"
 "version" = "1.1.0"
-"digest" = "sha256:4fbbec8c0ad4158999428d3c3557030e1301b5a17916edba08af60bd97de01c1"
+"digest" = "sha256:3a14929c482240aec9ce355c97601a346169a977abd37d59dad97a90ccf39614"
 
 ["packages"."pi-light/correctness"]
 "path" = ".af/task-packages/pi-light/correctness"

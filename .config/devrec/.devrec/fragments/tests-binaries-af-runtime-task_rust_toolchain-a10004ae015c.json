@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-runtime-task_rust_toolchain-a10004ae015c",
+  "name": "tests-binaries-af-runtime-task_rust_toolchain-a10004ae015c",
+  "kind": "docs",
+  "title": "tests-binaries af-runtime::task_rust_toolchain",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-runtime::task_rust_toolchain"
+  }
+}

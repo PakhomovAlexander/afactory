@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-self-optimizer-catalog-optimization-check-evaluator-worker-toml-832f1e0d235e",
+  "name": "contract-requests-fixtures-self-optimizer-catalog-optimization-check-evaluator-worker-toml-832f1e0d235e",
+  "kind": "docs",
+  "title": "contract-requests fixtures/self-optimizer/catalog/optimization-check-evaluator/worker.toml",
+  "body": "{\"worker\": \"fixtures/self-optimizer/catalog/optimization-check-evaluator/worker.toml\", \"outputs\": {\"evaluation\": \"fixtures/self-optimizer/catalog/optimization-check-evaluator/outputs/evaluation.schema.json\"}, \"strict\": false, \"reason\": \"evaluation: local reference/definitions remain kernel-owned\", \"canonical\": {\"evaluation\": \"schemas/optimization-evaluation-v1.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/self-optimizer/catalog/optimization-check-evaluator/worker.toml"
+  }
+}

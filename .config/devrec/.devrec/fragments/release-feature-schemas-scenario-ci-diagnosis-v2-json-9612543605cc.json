@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-scenario-ci-diagnosis-v2-json-9612543605cc",
+  "name": "release-feature-schemas-scenario-ci-diagnosis-v2-json-9612543605cc",
+  "kind": "docs",
+  "title": "release-feature schemas/scenario-ci-diagnosis-v2.json",
+  "body": "[\"af/scenario-ci-diagnosis@2\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/scenario-ci-diagnosis-v2.json"
+  }
+}

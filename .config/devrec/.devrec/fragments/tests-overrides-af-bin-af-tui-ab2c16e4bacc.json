@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-overrides-af-bin-af-tui-ab2c16e4bacc",
+  "name": "tests-overrides-af-bin-af-tui-ab2c16e4bacc",
+  "kind": "docs",
+  "title": "tests-overrides af::bin/af tui::",
+  "body": "\"uix\"",
+  "metadata": {
+    "family": "tests-overrides",
+    "key": "af::bin/af tui::"
+  }
+}

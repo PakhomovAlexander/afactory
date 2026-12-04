@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-ci-health-state-6de55057528e",
+  "name": "shipped-schema-ci-health-state-6de55057528e",
+  "kind": "docs",
+  "title": "shipped-schema ci-health-state",
+  "body": "{\"path\": \"ci-health-state-v2.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "ci-health-state"
+  }
+}

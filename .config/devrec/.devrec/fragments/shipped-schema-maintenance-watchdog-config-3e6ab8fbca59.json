@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-maintenance-watchdog-config-3e6ab8fbca59",
+  "name": "shipped-schema-maintenance-watchdog-config-3e6ab8fbca59",
+  "kind": "docs",
+  "title": "shipped-schema maintenance-watchdog-config",
+  "body": "{\"path\": \"maintenance-watchdog-config-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "maintenance-watchdog-config"
+  }
+}

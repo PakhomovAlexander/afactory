@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-graph-task_compiler-891302041e7e",
+  "name": "tests-binaries-af-graph-task_compiler-891302041e7e",
+  "kind": "docs",
+  "title": "tests-binaries af-graph::task_compiler",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-graph::task_compiler"
+  }
+}

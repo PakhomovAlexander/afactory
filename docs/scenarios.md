@@ -8,11 +8,17 @@ cron job, starts a daemon, or creates an instance until explicitly requested. Mo
 inside Tasks. [ADR-0274](adr/0274-orchestrate-pinned-scenarios-and-admit-ant-occurrences.md)
 defines the authority boundary.
 
+## Shipped schema IDs
+
+Run `af schema show` to list the exact wire IDs supported by your installed release. Match the
+schema name below with the corresponding entry in that list. Run `af schema show ID` with the
+full ID from the list to read the schema and its exact `schema` field value.
+
 ## Prepare a portable report Scenario
 
-A committed [portable Scenario artifact](../schemas/scenario-artifact-v1.json) describes one
-fresh report Task, the named report sources it accepts, and the package and schema dependencies
-shipped beside it. `af scenario prepare` records the template in the receiver's Task Store
+A committed portable Scenario artifact ([`scenario-artifact`](#shipped-schema-ids)) describes one fresh
+report Task, the named report sources it accepts, and the package and schema dependencies shipped
+beside it. `af scenario prepare` records the template in the receiver's Task Store
 without spending model tokens. The prepared bundle binds the receiver's exact commit, Task Store,
 report policy, Provider settings, and concrete inputs. Optional `--bindings FILE` may supply
 Provider aliases. Preparation rejects slot and local package declarations before looking up any
@@ -27,7 +33,7 @@ to the accepted assessment and dispatch to the configured synthetic local sink.
 ## Review, record, drive
 
 Definitions use TOML for authoring and JSON for their versioned wire documents, with schema
-`af/scenario@12`. A bundle (`af/scenario-bundle@12`) names its
+[`scenario`](#shipped-schema-ids). A bundle ([`scenario-bundle`](#shipped-schema-ids)) names its
 `root` and maps names to definitions. See the inert examples in `fixtures/scenarios/` and the
 schemas from `af schema show`. Definitions have explicit `inputs`, `outputs`, ordered `steps`,
 `result` bindings, boolean `completion` conditions, `authority`, and `limits`.
@@ -162,12 +168,14 @@ and unresolved usage stay reserved.
   future pins; it cannot change a Run on resume. Child frames share root accounting, and one
   Task revision in one Store is charged once even when consumed more than once.
 - Decision: `operation.kind: decision` names an authorized owner. Its text inputs `subject` and
-  `revision` identify the exact object. `scenario decision-payload RUN --out FILE` writes the
-  canonical signing bytes, prefixed by `af/scenario-decision@1` and a newline. Sign FILE with
-  minisign outside af. Submit an `af/scenario-signed-decision@1` JSON envelope with `schema`,
-  `request`, and
-  `signature` (the minisign signature text) through
-  `scenario decide RUN --file SIGNED_JSON`. REQUEST is the JSON that decision-payload prints.
+  `revision` identify the exact object. `af scenario decision-payload RUN --out FILE --json`
+  prints the JSON decision request and writes its canonical signing bytes to FILE. The prefix is
+  the exact request `schema` string ([`scenario-decision`](#shipped-schema-ids)) in UTF-8 followed
+  by one LF byte (`0x0a`). The canonical request JSON follows the prefix. Sign FILE with minisign
+  outside af.
+  Submit the [`scenario-signed-decision`](#shipped-schema-ids) JSON envelope through
+  `af scenario decide RUN --file SIGNED_JSON`. Set its `schema` to the envelope's full wire ID,
+  `request` to the printed JSON request, and `signature` to the minisign signature text.
   `--reject` makes a rejection payload. The machine policy maps owners to public keys. Signing
   keys never enter af. The signature binds Run label, opaque execution identity, transitive pin,
   step, object, revision, choice,
@@ -203,7 +211,7 @@ output and captured snapshot, or records a separate deterministic unknown from a
 Its `notify` inputs include `diagnosis_settlement` (observation), `category` and `signature_id`
 (text). At the adapter boundary, the kernel checks the observation's exact repository subject
 and transports bounded exact settlement references as text in
-`af/scenario-ci-notification-evidence@2`, explicitly naming details retained in the native Run.
+[`scenario-ci-notification-evidence`](#shipped-schema-ids), explicitly naming details retained in the native Run.
 The transport subject binds the repository by its canonical digest; the adapter verifies it against
 its pinned snapshot and restores the exact repository in the notification. The journal and intent
 digest retain the original observation. Findings, including explicit alerts for every
@@ -258,7 +266,7 @@ mismatch, still refuses settlement.
 
 ## Machine policy and bounded adapters
 
-`af/scenario-policy@8` is an explicit, owner-only machine file outside every Git checkout.
+[`scenario-policy`](#shipped-schema-ids) is an explicit, owner-only machine file outside every Git checkout.
 Author it as TOML; its captured JSON wire form is also accepted. The filename selects the format
 (`.toml` or JSON); a parse failure never selects a fallback format or an earlier version.
 It contains
@@ -273,9 +281,9 @@ environment plus sanitized PATH, HOME and XDG_CONFIG_HOME,
 and supervised process-tree termination. It must own its credential access and enforce its
 operation/destination scope. This is a trusted machine extension, not isolation of hostile code.
 
-Requests (`af/scenario-adapter-request@8`) carry `method` (`reconcile`, `execute`, `observe`),
+Requests ([`scenario-adapter-request`](#shipped-schema-ids)) carry `method` (`reconcile`, `execute`, `observe`),
 `intent_id`, `input_digest`, `operation`, `destination`, and typed `inputs`. Observations also
-carry an injected text `condition` input. Responses (`af/scenario-adapter-response@3`) must echo
+carry an injected text `condition` input. Responses ([`scenario-adapter-response`](#shipped-schema-ids)) must echo
 both identities and supply `outcome`, bounded `evidence`, and `observation` (null for actions).
 An observation carries exact `subject`, `revision`, `condition`, `satisfied`, and `evidence`.
 For scoped implementation publication only, `native_proof_ready` and `publication_prepared` are
@@ -323,7 +331,7 @@ script does not change native Wait behavior or complete a native Scenario Run.
 
 ## Ant scheduling
 
-An `af/ant@12` definition has `id`, `scenario` (bundle), typed `inputs`, `owner`, `notification`,
+An [`ant`](#shipped-schema-ids) definition has `id`, `scenario` (bundle), typed `inputs`, `owner`, `notification`,
 `schedule` (`kind: daily`, `timezone`, `hour`, `minute`, `start_unix_ms`), and `execution`. The
 notification is
 an accountable routing label retained in inspection; sending a notification is an explicit
@@ -421,10 +429,12 @@ and sample timing/overhead without claiming independent acceptance.
 
 A Scenario author can publish any named native `text` result, or an `observation`/`action`
 receipt whose recorded `evidence` contains a validated
-`af/result-document@1` JSON document. It specifies `observed_unix_ms`, `stale_after_ms` and an
+[`result-document`](#shipped-schema-ids) JSON document. It specifies `observed_unix_ms`, `stale_after_ms` and an
 ordered `blocks` array. A `table` block defines `title`, ordered `columns` and equally wide ordered
 `rows`; cells may be strings, numbers, booleans, null or nested JSON. A `markdown` block explicitly
 preserves intentional Markdown in `content`. There are no universal Task/issue columns.
+
+<!-- af-schema:result-document -->
 
 ```json
 {
@@ -560,10 +570,10 @@ keeps the same stable ID; a revision or a later horizon never resets its account
 explicitly defers a goal whose whole loop cannot fit. Only a reviewed proposal revision
 may narrow product/workload scope; admission never silently changes the goal.
 
-The proposal (`af/scenario-roadmap-proposal@2`) declares `id`, `objective`, `horizon` with Unix
+The proposal ([`scenario-roadmap-proposal`](#shipped-schema-ids)) declares `id`, `objective`, `horizon` with Unix
 millisecond start/end bounds (at most 366 days), positive roadmap-total `max_tokens`,
 `daily_tokens`, `rolling_tokens`, `rolling_window_ms`,
-and 1–256 `goals`. Daily accounting uses UTC; the Ant schedule retains its separate pinned timezone.
+and 1–256 `goals`. Daily accounting uses UTC. The Ant schedule retains its separate pinned timezone.
 Every goal declares a stable `id`, `objective`, `partition` (`product_component`, `target_metric`
 or `optimization_goal`), `component`, product `scope`, bounded `workload`, and `metric` with
 `name`, `direction` (`decrease`, `increase`, `maintain`) and `unit`. Nonempty `acceptance`,
@@ -615,8 +625,8 @@ Validation alone creates no Store. Creation and revision are token-free, determi
 journal operations. They launch no model, Task, benchmark, adapter, Scenario Run or Ant; they
 install no schedule and grant no publication authority. They accept TOML or JSON by filename,
 using the same strict format selection as Scenario definitions. `--state` selects the existing
-private Scenario Store outside checkouts. `--json` emits `af/scenario-roadmap-revision@2` for
-validate, `af/scenario-roadmap@3` for create/show/revise, or `af/scenario-roadmap-list@3` for list;
+private Scenario Store outside checkouts. `--json` emits [`scenario-roadmap-revision`](#shipped-schema-ids) for
+validate, [`scenario-roadmap`](#shipped-schema-ids) for create/show/revise, or [`scenario-roadmap-list`](#shipped-schema-ids) for list;
 text validation prints the revision. `af schema show ID` provides the shipped contracts.
 
 Creation allocates an opaque roadmap identity separate from its local label; a goal's stable
@@ -648,7 +658,7 @@ Creation refuses an existing label. Replay checks the revision chain and account
 missing ownership and corrupt journals fail closed.
 
 Roadmaps share `runs/scenarios.sqlite`, its immediate transactions, private ownership and checksum
-with Runs and Ants. The journal is now `af/scenario-store@18`; the previous Store shape is refused
+with Runs and Ants. The journal is now [`scenario-store`](#shipped-schema-ids); the previous Store shape is refused
 without migration. The unchanged 16 MiB document bound includes all roadmap history; the Ant
 retention policy above does not erase goal provenance or roadmap revisions. The ordinary
 machine Storage Budget counts these bytes as retained Store remainder; pruning never silently
@@ -665,8 +675,8 @@ the native foreground scheduler requires explicit invocation.
 
 ## Fresh Task templates
 
-`af scenario template-pin` captures an `af/scenario-task-template@2` and its digest in an
-`af/scenario-template-pin@2` envelope. It is token-free and writes only native Task Store capture
+`af scenario template-pin` captures an [`scenario-task-template`](#shipped-schema-ids) and its digest in an
+[`scenario-template-pin`](#shipped-schema-ids) envelope. It is token-free and writes only native Task Store capture
 artifacts; it creates no Task or Scenario Run. Supply a native Task file with explicit pipeline,
 strategy and all limits, an exact 40-character authority commit and an external Task Store.
 Implementation files also declare verification; other kinds retain their captured native acceptance.

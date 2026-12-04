@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-performance-pr-content-c031bbd1cd1b",
+  "name": "shipped-schema-performance-pr-content-c031bbd1cd1b",
+  "kind": "docs",
+  "title": "shipped-schema performance-pr-content",
+  "body": "{\"path\": \"performance-pr-content-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "performance-pr-content"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-native-catalog-contracts-af-task-packages-pi-light-correctness--a42a7fd1caa8",
+  "name": "contract-requests-fixtures-native-catalog-contracts-af-task-packages-pi-light-correctness--a42a7fd1caa8",
+  "kind": "docs",
+  "title": "contract-requests fixtures/native-catalog-contracts/.af/task-packages/pi-light/correctness/worker.toml",
+  "body": "{\"worker\": \"fixtures/native-catalog-contracts/.af/task-packages/pi-light/correctness/worker.toml\", \"outputs\": {\"result\": \"fixtures/native-catalog-contracts/.af/task-packages/pi-light/correctness/outputs/result.schema.json\"}, \"strict\": false, \"reason\": \"result: untyped schema remains kernel-owned\", \"canonical\": {\"result\": \"fixtures/native-catalog-contracts/.af/task-packages/pi-light/correctness/outputs/result.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/native-catalog-contracts/.af/task-packages/pi-light/correctness/worker.toml"
+  }
+}

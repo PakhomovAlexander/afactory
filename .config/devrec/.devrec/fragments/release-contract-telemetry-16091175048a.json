@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-contract-telemetry-16091175048a",
+  "name": "release-contract-telemetry-16091175048a",
+  "kind": "docs",
+  "title": "release-contract telemetry",
+  "body": "{\"contract\": \"native-task-review@1\", \"receipt\": \"af/TaskCheckReceipt@2\"}",
+  "metadata": {
+    "family": "release-contract",
+    "key": "telemetry"
+  }
+}

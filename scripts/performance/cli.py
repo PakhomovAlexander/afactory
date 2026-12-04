@@ -52,7 +52,7 @@
     python3 scripts/performance/cli.py shipping-report --suite PATH --run DIR... \
         --output shipping.json
     python3 scripts/performance/cli.py measure --case ID --metric KEY   (staged bootstrap only)
-    python3 scripts/performance/cli.py harness-digest [--root DIR] [--check | --write] [--json]
+    python3 scripts/performance/cli.py harness-digest [--root DIR] [--check | --preflight | --development-preflight | --write] [--json]
     python3 scripts/performance/cli.py history --inputs DIR... --output DIR
     python3 scripts/performance/cli.py archive --root DIR (--init [--capacity-bytes N] |
         --import RUN_DIR | --fetch ACTIONS_RUN_ID --repository OWNER/NAME | --retain |
@@ -118,9 +118,12 @@ demonstrations from retained runs and exit 0 only when measured evidence demonst
 literal bootstrap a captured code policy runs after it verified the protected harness: it builds
 the probe offline into the kernel's target, runs one judged nonspawning library sample and
 prints one `af.measure-report/1` line, or exits nonzero with no report. `harness-digest` prints
-the protected harness digest; `--check` (repository checks and release preparation) requires the
-staged policy, its inventory and any installed guarded measure to match it, and `--write`
-re-pins the staged policy for a reviewed human installation.
+the protected harness digest. `--check` requires the staged policy, its inventory and any
+installed guarded measure to match it. `--preflight` verifies the carried release artifacts
+against the Git baseline or requires an exact staged pair in a sealed checkout.
+`--development-preflight` checks feature inputs and the retained binding, including in sealed
+Task Snapshots. `--write`
+renders the staged pair.
 """
 import argparse
 import contextlib
@@ -1379,26 +1382,47 @@ def cmd_harness_digest(args):
     """The protected harness digest of a checkout, and the deterministic staged-policy check
     (`--check`) or re-pin (`--write`)."""
     root = os.path.abspath(args.root)
+    release_authority = (os.environ.get("AF_HARNESS_RELEASE_GIT_DIR"),
+                         os.environ.get("AF_HARNESS_RELEASE_COMMIT"))
+    release_validation = os.environ.get("AF_HARNESS_EXACT_RELEASE") == "true"
     try:
+        if args.prepare_release:
+            print(kernel_guard.prepare_release(root, args.prepare_release))
+            return 0
+        if args.preflight or args.development_preflight:
+            found, problems = kernel_guard.check_preflight(
+                root, pr_base=os.environ.get("AF_HARNESS_PR_BASE") or None,
+                development=args.development_preflight,
+                release_validation=release_validation,
+                release_authority=release_authority)
+            for problem in problems:
+                sys.stderr.write("stale: %s\n" % problem)
+            if problems:
+                return 1
+            print(found)
+            return 0
         if args.write:
-            found = kernel_guard.write_staged(root)
+            found = kernel_guard.write_staged(root, args.output)
             sys.stderr.write("re-pinned %s and %s to %s; review the change, then re-install "
                              "it into .af/ by hand\n" % (kernel_guard.STAGED_POLICY,
                                                           kernel_guard.STAGED_INVENTORY, found))
             print(found)
             return 0
         if args.check:
-            found, problems = kernel_guard.check_staged(root)
+            found, problems = kernel_guard.check_staged(
+                root, pr_base=os.environ.get("AF_HARNESS_PR_BASE") or None,
+                release_validation=release_validation,
+                release_authority=release_authority)
             for problem in problems:
                 sys.stderr.write("stale: %s\n" % problem)
             if problems:
-                sys.stderr.write("run python3 scripts/performance/cli.py harness-digest --write "
-                                 "and follow %s/README.md to re-pin\n" % kernel_guard.STAGED_DIR)
+                sys.stderr.write("see %s/README.md for preview and release re-pin commands\n"
+                                 % kernel_guard.STAGED_DIR)
                 return 1
             print(found)
             return 0
         found, entries = kernel_guard.checkout_digest(root)
-    except (ContractError, OSError) as error:
+    except (ValueError, ContractError, OSError, KeyError, subprocess.SubprocessError) as error:
         sys.stderr.write("invalid harness: %s\n" % error)
         return EXIT_INVALID
     if args.json:
@@ -2164,12 +2188,19 @@ def parser():
     measuring.set_defaults(handler=cmd_measure)
     pinning = commands.add_parser("harness-digest", help="the guarded kernel experiments' "
                                   "protected harness digest and staged policy")
+    pinning.add_argument("--output", help="render the staged files under this directory")
     pinning.add_argument("--root", default=".")
     action = pinning.add_mutually_exclusive_group()
     action.add_argument("--check", action="store_true", help="the staged policy, inventory and "
                         "any installed guarded measure must match the harness")
     action.add_argument("--write", action="store_true", help="re-pin the staged policy and "
                         "inventory")
+    action.add_argument("--preflight", action="store_true", help="verify the tracked release "
+                        "binding and check the current projection in external scratch")
+    action.add_argument("--development-preflight", action="store_true", help="verify the retained "
+                        "release binding and check the feature projection, including in sealed Task Snapshots")
+    action.add_argument("--prepare-release", metavar="SOURCE_SHA", help="re-pin the tracked "
+                        "release artifacts after authorized version and contract preparation")
     pinning.add_argument("--json", action="store_true")
     pinning.set_defaults(handler=cmd_harness_digest)
     return top

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-runner-it-load_safe_wall-c7caaf02bbb0",
+  "name": "tests-modules-af-runner-it-load_safe_wall-c7caaf02bbb0",
+  "kind": "docs",
+  "title": "tests-modules af-runner::it load_safe_wall",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-runner::it load_safe_wall"
+  }
+}

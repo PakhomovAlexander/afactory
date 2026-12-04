@@ -9,13 +9,16 @@ probe; the real build, the real probe and the kernel's receipts are exercised by
 judged comparison is an ignored manual measurement (`make perf-kernel-measure`). Nothing here
 measures the product.
 """
+import hashlib
 import io
-import json
 import os
 import shutil
+from pathlib import Path
+import json
 import stat
 import subprocess
 import sys
+from unittest import mock
 
 from perflab import contracts, kernel_guard, kernel_measure, limits, planning
 from perflab.values import ContractError
@@ -24,6 +27,7 @@ from tests import support
 
 RULES = kernel_guard.RULES
 INSTANCE = "canonical_serialize_small__package_small_envelope"
+RECORD_STATE = Path(".config/devrec/.devrec")
 
 # The driver of a guarded tree: it records that it was imported, then reports.
 DRIVER = b"""import os, sys
@@ -239,19 +243,192 @@ class Bootstrap(support.TempDir):
         self.assertEqual((completed.returncode, imported), (0, True), completed.stderr)
         self.assertFalse(os.path.exists(planted))
 
+    def test_git_build_identity_changes_the_public_harness_fingerprint(self):
+        root = guarded_tree(self.path("tree"))
+        path = "crates/af/build.rs"
+        source = (Path(support.ROOT) / path).read_bytes()
+        identity_arg = b'"--short=12"'
+        self.assertEqual(source.count(identity_arg), 1)
+        write(root, path, source)
+
+        def inventory():
+            completed = subprocess.run(
+                [sys.executable, "-I", support.CLI, "harness-digest", "--root", root, "--json"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            return json.loads(completed.stdout)
+
+        original = inventory()
+        pinned = original["harness_digest"]
+        completed, imported = self.run_bootstrap(root, pinned)
+        self.assertEqual((completed.returncode, imported), (0, True), completed.stderr)
+
+        write(root, path, source.replace(identity_arg, b'"--short=13"'))
+        changed = inventory()
+        self.assertNotEqual(changed["harness_digest"], pinned)
+        self.assertEqual([entry["path"] for entry in original["files"]
+                          if entry not in changed["files"]], [path])
+        completed, imported = self.run_bootstrap(root, pinned)
+        self.assertEqual((completed.returncode, imported, completed.stdout), (2, False, b""))
+        self.assertIn(b"not the captured " + pinned.encode(), completed.stderr)
+
 
 class Staged(support.TempDir):
-    def test_the_staged_policy_is_rendered_and_checked_deterministically(self):
+    def guarded_tree(self):
         root = guarded_tree(self.path("tree"))
+        shutil.copyfile(Path(support.ROOT) / kernel_measure.SUITE, Path(root) / kernel_measure.SUITE)
+        support.writable_copy(Path(support.ROOT) / RECORD_STATE, Path(root) / RECORD_STATE,
+                              ignore=shutil.ignore_patterns("lock", "releases", "rendered.md"))
+        version = kernel_guard.DEVREC_ADOPTION_VERSION
+        write(root, "Cargo.toml", f'[workspace.package]\nversion = "{version}"\n'.encode())
+        # Use the published bytes, including their original contract schema.
+        contract = (Path(support.ROOT) / kernel_guard.RELEASE_CONTRACT).read_bytes()
+        if json.loads(contract)["version"] != version:
+            contract = (
+                b'{\n  "capabilities": "sha256:8f4b332c6fd7a35607bda3b043d7ba2e651137651a7818fb21fa40de8983e11b",\n'
+                b'  "contract": "native-task-review@1",\n  "receipt": "af/TaskCheckReceipt@2",\n'
+                b'  "schema": "af.dev-release-contract/1",\n'
+                b'  "source": "38ed26f7459a302854b58a220d34852b29545d9d",\n  "version": "0.15.3-rc.9"\n}\n')
+        self.assertEqual(kernel_guard._sha(contract), kernel_guard.DEVREC_ADOPTION_CONTRACT)
+        write(root, kernel_guard.RELEASE_CONTRACT, contract)
+        return root
+
+    def harness(self, root, *args, status=0, git_dir="", release_commit="", pr_base="",
+                release_validation=False):
+        completed = subprocess.run(
+            [sys.executable, "-I", "-B", support.CLI, "harness-digest", "--root",
+             root, *args], capture_output=True, text=True, timeout=360,
+            env={**os.environ, "AF_HARNESS_PR_BASE": pr_base,
+                 "AF_HARNESS_EXACT_RELEASE": str(release_validation).lower(),
+                 "AF_HARNESS_RELEASE_GIT_DIR": git_dir,
+                 "AF_HARNESS_RELEASE_COMMIT": release_commit})
+        self.assertEqual(completed.returncode, status, completed.stderr)
+        return completed
+
+    def exports(self, root):
+        return tuple((Path(root) / path).read_bytes()
+                     for path in (kernel_guard.STAGED_POLICY, kernel_guard.STAGED_INVENTORY))
+
+    def bind(self, root, *, release=False):
+        contract = (Path(root) / kernel_guard.RELEASE_CONTRACT).read_bytes()
+        files = dict(zip(kernel_guard.STAGED_FILES, self.exports(root)))
+        integration = None if release else {
+            "base": kernel_guard.DEVREC_ADOPTION_BASE,
+            "protected_digest": json.loads(files[kernel_guard.STAGED_INVENTORY])["harness_digest"],
+        }
+        write(root, kernel_guard.RELEASE_BINDING,
+              kernel_guard._binding_bytes(contract, files, integration))
+
+    def repin(self, root):
         found = kernel_guard.write_staged(root)
+        self.bind(root)
+        return found
+
+    def measure_fragment(self, root, metric="wall_ms"):
+        path = RECORD_STATE / "fragments/extra-measure.json"
+        write(root, path.as_posix(), json.dumps({
+            "schema_version": 1, "id": "extra-measure", "title": "Extra guarded measure",
+            "kind": "docs", "metadata": {"family": "performance-measure", "key": "perf_extra"},
+            "body": json.dumps({"instance": INSTANCE, "metric": metric,
+                                "provenance": "exact source regression"}),
+        }).encode())
+        return path
+
+    def test_git_excluded_measure_is_refused_until_admitted_to_inventory(self):
+        root = self.guarded_tree()
+        repo = support.Repo.existing(root)
+        repo.git("init", "-q", "-b", "main")
+        original = self.repin(root) + "\n"
+        repo.commit("protected source")
+        clean = self.path("clean")
+        repo.git("clone", "-q", "--local", root, clean)
+        self.assertEqual(self.harness(clean, "--check").stdout, original)
+        self.assertEqual(self.harness(root, "--write").stdout, original)
+        self.assertEqual(self.exports(root), self.exports(clean))
+
+        path = self.measure_fragment(root)
+        exclude = Path(root) / ".git/info/exclude"
+        exclude.write_text("/" + path.as_posix() + "\n", encoding="utf-8")
+        for action in ("--write", "--check"):
+            refused = self.harness(root, action, status=2)
+            self.assertIn("DevRec record paths differ from the protected inventory", refused.stderr)
+            self.assertIn(path.as_posix(), refused.stderr)
+        self.assertEqual(self.exports(root), self.exports(clean))
+
+        exclude.write_text("", encoding="utf-8")
+        self.harness(root, "--check", status=1)
+        admitted = self.harness(root, "--write").stdout
+        self.assertNotEqual(admitted, original)
+        policy, inventory = self.exports(root)
+        self.assertIn(b"[measures.perf_extra]", policy)
+        self.assertIn(path.as_posix(), {entry["path"] for entry in json.loads(inventory)["files"]})
+        self.bind(root)
+        # A tracked input remains admitted even with the same local exclude.
+        repo.commit("admit the measure and repin")
+        exclude.write_text("/" + path.as_posix() + "\n", encoding="utf-8")
+        self.assertEqual(self.harness(root, "--check").stdout, admitted)
+
+    def test_compacted_measure_inventory_uses_the_captured_baseline_bytes(self):
+        root = self.guarded_tree()
+        self.measure_fragment(root)
+        sys.path.insert(0, str(Path(support.ROOT) / "scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        import devrec_records
+        store = Path(root) / RECORD_STATE.parent
+        plan = devrec_records.run(store, "release", "prepare", "measure-fixture")
+        # Build a compacted fixture from the real plan. The renderer validates it with DevRec.
+        baseline = Path(root) / devrec_records.BASELINE
+        baseline.write_bytes(devrec_records.json_bytes({
+            "schema_version": 1, "records": plan["records"], "consumed": plan["included"],
+        }))
+        for record_id in plan["included"]:
+            (Path(root) / devrec_records.RECORDS / (record_id + ".json")).unlink()
+        original = self.harness(root, "--write").stdout
+        self.bind(root)
+        self.assertEqual(self.harness(root, "--check").stdout, original)
+        self.assertEqual(kernel_guard.digest(root)[0], original.strip())
+        policy, inventory = self.exports(root)
+        self.assertIn(b"[measures.perf_extra]", policy)
+        entry = next(entry for entry in json.loads(inventory)["files"]
+                     if entry["path"] == devrec_records.BASELINE.as_posix())
+        before = baseline.read_bytes()
+        self.assertEqual(entry["sha256"], "sha256:" + hashlib.sha256(before).hexdigest())
+
+        def capture_then_change(path):
+            captured = capture(path)
+            baseline.write_bytes(before + b"\n")
+            return captured
+
+        capture = devrec_records.capture
+        with mock.patch.object(devrec_records, "capture", side_effect=capture_then_change) as spy:
+            found, problems = kernel_guard.check_staged(root)
+        spy.assert_called_once_with(Path(root))
+        self.assertEqual((found, problems), (original.strip(), []))
+        self.harness(root, "--check", status=1)
+        self.assertNotEqual(self.harness(root, "--write").stdout, original)
+        self.bind(root)
+
+        repo = support.Repo.existing(root)
+        repo.git("init", "-q", "-b", "main")
+        repo.git("add", "--", kernel_guard.RELEASE_CONTRACT, *kernel_guard.RELEASE_FILES)
+        repo.git("commit", "-qm", "reviewed harness")
+        (Path(root) / ".git/info/exclude").write_text(
+            "/" + devrec_records.BASELINE.as_posix() + "\n", encoding="utf-8")
+        for action in ("--write", "--check"):
+            refused = self.harness(root, action, status=2)
+            self.assertIn(devrec_records.BASELINE.as_posix(), refused.stderr)
+
+    def test_the_staged_policy_is_rendered_and_checked_deterministically(self):
+        root = self.guarded_tree()
+        found = self.repin(root)
         self.assertEqual(kernel_guard.check_staged(root), (found, []))
         with open(os.path.join(root, *kernel_guard.STAGED_POLICY.split("/")), "rb") as stream:
             policy = stream.read()
-        self.assertEqual(policy, kernel_guard.render_staged(found, len(
-            kernel_guard.digest(root)[1])))
+        _, entries, measures = kernel_guard.staged_projection(root)
+        self.assertEqual(policy, kernel_guard.render_staged(found, len(entries), measures))
         from perflab import toml_file
         parsed = toml_file.loads(policy, kernel_guard.STAGED_POLICY)
-        for name, instance, metric in kernel_guard.STAGED_MEASURES:
+        for name, instance, metric, unit in measures:
             measure = parsed["measures"][name]
             args = [arg["value"] for arg in measure["command"]["args"]]
             self.assertEqual(args, kernel_guard.command_args(found, instance, metric))
@@ -259,7 +436,7 @@ class Staged(support.TempDir):
                                 for arg in measure["command"]["args"]))
             self.assertEqual(args[len(kernel_guard.PYTHON_FLAGS)], kernel_guard.BOOTSTRAP)
             self.assertEqual((measure["warm"], measure["metrics"]),
-                             (True, [{"key": metric, "unit": "ms"}]))
+                             (True, [{"key": metric, "unit": unit}]))
             # Until the guard is accepted, the objectives compare only the kernel's time.
             self.assertEqual(parsed["objectives"][name + "_elapsed"]["metric"], "elapsed_ms")
         self.assertFalse(any(objective["metric"] != "elapsed_ms"
@@ -271,28 +448,51 @@ class Staged(support.TempDir):
         # A changed protected byte, or a hand-edited staged file, is stale.
         write(root, "Cargo.lock", b"# a dependency changed\n")
         _, problems = kernel_guard.check_staged(root)
-        self.assertEqual(len(problems), 2, problems)
-        kernel_guard.write_staged(root)
+        self.assertEqual(len(problems), 3, problems)
+        self.repin(root)
         self.assertEqual(kernel_guard.check_staged(root)[1], [])
         write(root, kernel_guard.STAGED_POLICY, policy)
+        self.bind(root)
         self.assertIn("code-policy-measures.toml is not what", kernel_guard.check_staged(
             root)[1][0])
 
+    def test_combined_protected_additions_commute_and_stale_exports_are_refused(self):
+        root = self.guarded_tree()
+        files = (("fixtures/performance/one.json", b"{}\n"),
+                 ("scripts/performance/two.py", b"# second input\n"))
+        before = self.repin(root)
+        combined = []
+        for name, sequence in (("ab", files), ("ba", reversed(files))):
+            copy = self.path(name)
+            shutil.copytree(root, copy)
+            for path, data in sequence:
+                write(copy, path, data)
+            found, problems = kernel_guard.check_staged(copy)
+            self.assertNotEqual(found, before)
+            self.assertEqual(len(problems), 3)
+            combined.append(kernel_guard.staged_documents(copy))
+        self.assertEqual(*combined)
+
     def test_an_installed_guarded_measure_must_be_the_staged_one(self):
-        root = guarded_tree(self.path("tree"))
-        found = kernel_guard.write_staged(root)
+        root = self.guarded_tree()
+        found = self.repin(root)
         with open(os.path.join(root, *kernel_guard.STAGED_POLICY.split("/")), "rb") as stream:
             staged = stream.read()
         write(root, ".af/code-policy.toml", b'schema = "af.code-task-policy/1"\n' + staged)
         self.assertEqual(kernel_guard.check_staged(root), (found, []))
         self.assertEqual(sorted(kernel_guard.installed_measures(root)),
-                         sorted(name for name, _, _ in kernel_guard.STAGED_MEASURES))
+                         sorted(name for name, _, _, _ in kernel_guard.staged_projection(root)[2]))
+        authority = ".af/code-policy.toml"
+        write(root, authority, b'schema = "af.code-task-policy/1"\n'
+              + staged.replace(b'unit = "ms"', b'unit = "bytes"', 1))
+        self.assertEqual(len(kernel_guard.check_staged(root)[1]), 1)
+        write(root, authority, b'schema = "af.code-task-policy/1"\n' + staged)
         # After a dependency change the installed authority still pins the old digest: the
         # repository check fails until a human re-pins it.
-        write(root, "Cargo.toml", b"[workspace]\nmembers = []\n")
-        kernel_guard.write_staged(root)
+        write(root, "Cargo.lock", b"# a dependency changed\n")
+        self.repin(root)
         problems = kernel_guard.check_staged(root)[1]
-        self.assertEqual(len(problems), len(kernel_guard.STAGED_MEASURES), problems)
+        self.assertEqual(len(problems), len(kernel_guard.staged_projection(root)[2]), problems)
         self.assertIn("a reviewed human re-pin installs it again", problems[0])
 
     def test_a_pin_made_in_a_worker_sandbox_ignores_its_home_and_cargo_state(self):
@@ -339,19 +539,284 @@ class Staged(support.TempDir):
             expected)
 
     def test_the_cli_checks_and_re_pins(self):
-        root = guarded_tree(self.path("tree"))
-        cli = support.CLI
-        run = lambda *args: subprocess.run([sys.executable, "-B", cli, "harness-digest",
-                                            "--root", root] + list(args),
-                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.assertEqual(run("--check").returncode, 1)
-        written = run("--write")
-        self.assertEqual(written.returncode, 0, written.stderr)
-        checked = run("--check")
-        self.assertEqual((checked.returncode, checked.stdout), (0, written.stdout))
-        listed = run("--json")
+        root = self.guarded_tree()
+        policy, inventory = (Path(root) / kernel_guard.STAGED_POLICY,
+                             Path(root) / kernel_guard.STAGED_INVENTORY)
+        missing = self.harness(root, "--check", status=2)
+        self.assertIn(kernel_guard.STAGED_POLICY, missing.stderr)
+        written = self.harness(root, "--write")
+        self.bind(root)
+        for path in (policy, inventory):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                path.unlink()
+                missing = self.harness(root, "--check", status=2)
+                self.assertIn(path.name, missing.stderr)
+                path.write_bytes(original + b"\n")
+                tampered = self.harness(root, "--check", status=2)
+                self.assertIn("differ from the reviewed release binding", tampered.stderr)
+                self.assertEqual(self.harness(root, "--write").stdout, written.stdout)
+        self.assertEqual(self.harness(root, "--check").stdout, written.stdout)
+        listed = self.harness(root, "--json")
         doc = json.loads(listed.stdout)
-        self.assertEqual(doc["harness_digest"], written.stdout.decode().strip())
+        self.assertEqual(doc["harness_digest"], written.stdout.strip())
+
+    def test_adoption_binding_checks_the_reviewed_identity_in_git_and_offline(self):
+        root = self.guarded_tree()
+        contract = (Path(root) / kernel_guard.RELEASE_CONTRACT).read_bytes()
+        identity = json.loads(contract)
+        found = kernel_guard.write_staged(root)
+        pair = dict(zip(kernel_guard.STAGED_FILES, self.exports(root)))
+        integration = {"base": kernel_guard.DEVREC_ADOPTION_BASE, "protected_digest": found}
+        binding = kernel_guard._binding_bytes(contract, pair, integration)
+        write(root, kernel_guard.RELEASE_BINDING, binding)
+        git_root = self.path("git-tree")
+        shutil.copytree(root, git_root)
+        repo = support.Repo.existing(git_root)
+        repo.git("init", "-q", "-b", "main")
+        repo.commit("reviewed integration")
+
+        for tree in (root, git_root):
+            for action in ("--check", "--preflight"):
+                with self.subTest(tree=tree, action=action):
+                    self.assertEqual(self.harness(tree, action).stdout.strip(), found)
+                    cases = (
+                        (contract, binding + b"\n", "differ from the reviewed release binding"),
+                        (contract, kernel_guard._binding_bytes(
+                            contract, pair, {**integration, "base": "0" * 40}),
+                         "requires the exact DevRec migration base and contract"),
+                        (contract, kernel_guard._binding_bytes(
+                            contract, pair, {**integration, "protected_digest": "sha256:" + "0" * 64}),
+                         "integration harness digest differs"),
+                        (contract, kernel_guard._binding_bytes(contract, pair),
+                         "requires the exact DevRec migration base and contract"),
+                    )
+                    changed = (json.dumps({**identity, "source": "0" * 40}, sort_keys=True)
+                               + "\n").encode()
+                    for declaration, pin, error in (*cases, (
+                            changed, kernel_guard._binding_bytes(changed, pair),
+                            "requires the exact DevRec migration base and contract")):
+                        write(tree, kernel_guard.RELEASE_CONTRACT, declaration)
+                        write(tree, kernel_guard.RELEASE_BINDING, pin)
+                        self.assertIn(error, self.harness(tree, action, status=2).stderr)
+                    write(tree, kernel_guard.RELEASE_CONTRACT, contract)
+                    for path, body in pair.items():
+                        write(tree, path, body + b"\n")
+                    replaced = dict(zip(kernel_guard.STAGED_FILES, self.exports(tree)))
+                    write(tree, kernel_guard.RELEASE_BINDING,
+                          kernel_guard._binding_bytes(contract, replaced, integration))
+                    if tree == git_root:
+                        self.assertIn("differ from the reviewed checkout",
+                                      self.harness(tree, action, status=2).stderr)
+                    else:
+                        self.assertIn("is not what the protected harness",
+                                      self.harness(tree, action, status=1).stderr)
+                    for path, body in pair.items():
+                        write(tree, path, body)
+                    write(tree, kernel_guard.RELEASE_BINDING, binding)
+
+    def test_sealed_release_requires_external_prepared_commit_and_exact_capabilities(self):
+        from perflab import telemetry_lab
+
+        sealed = self.guarded_tree()
+        fixture = "fixtures/telemetry-bench/synthetic.json"
+        schema = "schemas/synthetic.json"
+        for path in (schema, fixture):
+            write(sealed, path, b"{}\n")
+        adoption_digest = self.repin(sealed)
+        adoption = self.path("sealed-adoption")
+        shutil.copytree(sealed, adoption)
+        checkout = self.path("reviewed")
+        shutil.copytree(sealed, checkout)
+        repo = support.Repo.existing(checkout)
+        repo.git("init", "-q", "-b", "main")
+        predecessor = repo.commit("adoption")
+        git_dir = self.path("authority.git")
+        contract_path = kernel_guard.RELEASE_CONTRACT
+        release_contract = telemetry_lab.script_module("scripts/release-contract.py")
+        identity = {
+            "schema": "af.dev-release-contract/2", "version": "1.0.0",
+            "source": predecessor, "capabilities": release_contract.capabilities(Path(sealed)),
+        }
+        write(sealed, "Cargo.toml", b'[workspace.package]\nversion = "1.0.0"\n')
+        write(sealed, contract_path, json.dumps(identity).encode())
+        found = kernel_guard.write_staged(sealed)
+        self.bind(sealed, release=True)
+
+        def commit(message, paths):
+            return repo.commit(message, {path: (Path(sealed) / path).read_bytes() for path in paths})
+
+        for path in ("Cargo.toml", contract_path):
+            write(checkout, path, (Path(sealed) / path).read_bytes())
+        note = "docs/notes.md"
+        repo.git("update-index", "--chmod=+x", "--", note)
+        self.assertIn("release harness re-pin includes changes outside release metadata", self.harness(
+            checkout, "--prepare-release", predecessor, status=2).stderr)
+        repo.git("restore", "--staged", "--", note)
+        repo.git("mv", note, "CHANGELOG.md")
+        self.assertIn("includes changes outside release metadata", self.harness(
+            checkout, "--prepare-release", predecessor, status=2).stderr)
+        repo.git("mv", "CHANGELOG.md", note)
+        for tree in (checkout, sealed):
+            write(tree, "CHANGELOG.md", b"Reviewed release notes\n")
+        for _ in range(2):
+            self.assertEqual(self.harness(
+                checkout, "--prepare-release", predecessor).stdout.strip(), found)
+            for path in kernel_guard.RELEASE_FILES:
+                self.assertEqual((Path(checkout) / path).read_bytes(),
+                                 (Path(sealed) / path).read_bytes())
+        prepared = repo.commit("prepared release")
+        repo.git("clone", "-q", "--bare", "--no-local", checkout, git_dir)
+        repo.git("switch", "-q", "--detach", predecessor)
+        repo.write("docs/notes.md", "different product content\n")
+        sibling = commit("same release fields, different product tree",
+                         ("Cargo.toml", "CHANGELOG.md", contract_path, *kernel_guard.RELEASE_FILES))
+        repo.git("--git-dir", git_dir, "fetch", "-q", checkout, sibling)
+        repo.git("switch", "-q", "main")
+        for action in ("--check", "--preflight"):
+            with self.subTest(action=action):
+                self.assertIn("sealed release requires AF_HARNESS_RELEASE_GIT_DIR",
+                              self.harness(sealed, action, status=2).stderr)
+                for tree in (sealed, checkout):
+                    self.assertEqual(self.harness(
+                        tree, action, git_dir=git_dir, release_commit=prepared).stdout.strip(), found)
+                    self.assertIn("differ from the trusted prepared release commit", self.harness(
+                        tree, action, status=2, git_dir=git_dir, release_commit=predecessor).stderr)
+                    for incomplete in ({"git_dir": git_dir}, {"release_commit": prepared}):
+                        self.assertIn("release selection requires both",
+                                      self.harness(tree, action, status=2, **incomplete).stderr)
+                self.assertIn("does not identify the trusted prepared release commit", self.harness(
+                    checkout, action, git_dir=git_dir, release_commit=sibling, status=2).stderr)
+                self.assertIn("includes changes outside release metadata", self.harness(
+                    sealed, action, git_dir=git_dir, release_commit=sibling, status=2).stderr)
+
+        for pr_base in ("", predecessor):
+            repo.git("switch", "-q", "--detach", sibling if not pr_base else predecessor)
+            if pr_base:
+                repo.git("merge", "-q", "--no-ff", "--no-edit", sibling)
+            for action in ("--check", "--preflight"):
+                with self.subTest(action=action, pr_base=pr_base):
+                    self.assertIn("includes changes outside release metadata", self.harness(
+                        checkout, action, pr_base=pr_base, status=2).stderr)
+
+        repo.git("switch", "-q", "--detach", predecessor)
+        for action in ("--check", "--preflight"):
+            self.assertIn("observed sealed adoption",
+                          self.harness(adoption, action, status=2, release_validation=True).stderr)
+            for tree in (adoption, checkout):
+                self.assertIn("incompatible with the DevRec integration binding",
+                              self.harness(tree, action, status=2, git_dir=git_dir,
+                                           release_commit=prepared).stderr)
+        repo.git("merge", "-q", "--no-ff", "--no-edit", prepared)
+        for action in ("--check", "--preflight"):
+            for mode, pr_base in (("synthetic PR", predecessor), ("integrated", "")):
+                with self.subTest(mode=mode, action=action):
+                    self.assertEqual(self.harness(
+                        checkout, action, pr_base=pr_base, git_dir=git_dir,
+                        release_commit=prepared).stdout.strip(), found)
+                    self.assertIn("does not identify the trusted prepared release commit", self.harness(
+                        checkout, action, pr_base=pr_base, git_dir=git_dir, release_commit=sibling,
+                        status=2).stderr)
+            self.assertEqual(self.harness(checkout, action).stdout.strip(), found)
+            self.assertEqual(self.harness(checkout, action, pr_base=predecessor,
+                                          release_validation=True).stdout.strip(), found)
+            write(checkout, schema, b'{"tampered":true}\n')
+            for pr_base in ("", predecessor):
+                self.assertIn("re-pin includes changes outside release metadata",
+                              self.harness(checkout, action, pr_base=pr_base, status=2).stderr)
+            repo.git("restore", "--", schema)
+        # Even an allowed metadata change in the wrapper breaks exact tree agreement.
+        repo.git("switch", "-q", "--detach", predecessor)
+        repo.git("merge", "-q", "--no-ff", "--no-commit", prepared)
+        repo.commit("release merge with a different tree", {"CHANGELOG.md": b"different notes\n"})
+        for action in ("--check", "--preflight"):
+            for pr_base in (predecessor, ""):
+                with self.subTest(action=action, pr_base=pr_base):
+                    self.assertIn("Git checkout tree differs from the trusted prepared release commit",
+                                  self.harness(checkout, action, pr_base=pr_base, git_dir=git_dir,
+                                               release_commit=prepared, status=2).stderr)
+        repo.git("switch", "-q", "main")
+
+        # Development carries the reviewed release statement while accepting new inputs.
+        repo.git("switch", "-q", "-c", "feature")
+        development = repo.commit("feature changes a capability input", {schema: b'{"feature":true}\n'})
+        for action in ("--check", "--preflight"):
+            self.assertIn("observed development", self.harness(
+                checkout, action, status=2, git_dir=git_dir, release_commit=prepared).stderr)
+        repo.git("switch", "-q", "main")
+        repo.git("merge", "-q", "--no-ff", "--no-edit", "feature")
+        for action in ("--check", "--preflight"):
+            self.assertEqual(self.harness(checkout, action, pr_base=prepared).stdout.strip(), found)
+            self.assertIn("observed development", self.harness(
+                checkout, action, pr_base=prepared, release_validation=True, status=2).stderr)
+            self.assertEqual(self.harness(checkout, action).stdout.strip(), found)
+        repo.commit("main advances after merge", {fixture: b'{"main":true}\n'})
+        for action in ("--check", "--preflight"):
+            self.assertEqual(self.harness(checkout, action).stdout.strip(), found)
+
+        # A stale capability claim is rejected even when the supplied commit matches every pin.
+        repo.git("reset", "--hard", predecessor)
+        write(sealed, contract_path, json.dumps({
+            **identity, "capabilities": "sha256:" + "0" * 64,
+        }).encode())
+        self.bind(sealed, release=True)
+        stale = commit("release with stale capabilities", ("Cargo.toml", schema, fixture,
+                                                           contract_path, *kernel_guard.RELEASE_FILES))
+        repo.git("--git-dir", git_dir, "fetch", "-q", checkout, stale)
+        for action in ("--check", "--preflight"):
+            with self.subTest(action=action):
+                for tree, authority in ((sealed, {"git_dir": git_dir, "release_commit": stale}),
+                                        (checkout, {})):
+                    self.assertIn("capabilities differ from exact committed fixtures",
+                                  self.harness(tree, action, status=2, **authority).stderr)
+        repo.git("switch", "-q", "--detach", predecessor)
+        repo.git("merge", "-q", "--no-ff", "--no-edit", stale)
+        for action in ("--check", "--preflight"):
+            self.assertIn("capabilities differ from exact committed fixtures",
+                          self.harness(checkout, action, pr_base=predecessor, status=2).stderr)
+        repo.git("switch", "-q", "main")
+
+        repo.git("reset", "--hard", predecessor)
+        write(sealed, contract_path, json.dumps({**identity, "source": prepared}).encode())
+        self.bind(sealed, release=True)
+        wrong_source = commit("release with wrong source", ("Cargo.toml", contract_path,
+                                                            *kernel_guard.RELEASE_FILES))
+        repo.git("--git-dir", git_dir, "fetch", "-q", checkout, wrong_source)
+        for action in ("--check", "--preflight"):
+            self.assertIn("source differs from the trusted prepared release commit's parent",
+                          self.harness(sealed, action, status=2, git_dir=git_dir,
+                                       release_commit=wrong_source).stderr)
+
+        # Neither public command can use the request to turn a carried binding into a release.
+        for mode, revision, digest, exact_error in (
+                ("prepared", prepared, found, None),
+                ("adoption", predecessor, adoption_digest, "observed adoption"),
+                ("development", development, found, "observed development"),
+                ("crossed source", wrong_source, found, "observed development")):
+            repo.git("switch", "-q", "--detach", revision)
+            if mode == "adoption":
+                write(checkout, schema, b'{"adoption":true}\n')
+            for action in ("--check", "--preflight"):
+                for exact in (False, True):
+                    with self.subTest(mode=mode, action=action, exact=exact):
+                        error = exact_error if exact else None
+                        run = self.harness(checkout, action, status=2 if error else 0,
+                                           release_validation=exact)
+                        if error:
+                            self.assertIn(error, run.stderr)
+                        else:
+                            self.assertEqual(run.stdout.strip(), digest)
+            if mode == "adoption":
+                repo.git("restore", "--", schema)
+
+    def test_undeclared_metric_is_refused_before_writing_policy_or_inventory(self):
+        root = self.guarded_tree()
+        self.harness(root, "--write")
+        prior = self.exports(root)
+        self.measure_fragment(root, metric="missing_metric")
+        refused = self.harness(root, "--write", status=2)
+        self.assertIn("is not a metric case canonical_serialize_small declares", refused.stderr)
+        self.assertEqual(self.exports(root), prior)
 
 
 def measured_copy(target):
@@ -368,7 +833,7 @@ def measured_copy(target):
             relative = os.path.relpath(current, support.ROOT)
             if relative == ".":
                 dirs[:] = [name for name in dirs if name not in (
-                    "target", ".git", ".scratch", ".agents", ".aws", ".codex", ".config",
+                    "target", ".git", ".scratch", ".agents", ".aws", ".codex",
                     ".npm")]
             dirs[:] = [name for name in dirs if name != "__pycache__"]
             paths += [os.path.normpath(os.path.join(relative, name)) for name in files]
@@ -676,7 +1141,7 @@ class Adapter(support.TempDir):
         with self.assertRaises(ContractError):
             kernel_measure.report_line("wall_ms", "1", "seconds")
         # Only the in-process canonical and CAS cases are admitted in v1.
-        self.assertEqual(sorted(set(case for _, instance, _ in kernel_guard.STAGED_MEASURES
+        self.assertEqual(sorted(set(case for _, instance, _, _ in kernel_guard.staged_projection(support.ROOT)[2]
                                     for case in [instance.split("__")[0]])
                                 - set(kernel_measure.KERNEL_CASES)), [])
 

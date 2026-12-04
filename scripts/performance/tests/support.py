@@ -114,11 +114,11 @@ class TempDir(unittest.TestCase):
         return os.path.join(self.tmp, *parts)
 
 
-def writable_copy(source, target):
+def writable_copy(source, target, *, ignore=None):
     """Copy a committed fixture tree into a test's own directory and make only that copy
     owner-writable: a sealed checkout's files and directories may be read-only, and copytree
     keeps their modes."""
-    shutil.copytree(source, target, symlinks=True)
+    shutil.copytree(source, target, symlinks=True, ignore=ignore)
     for current, dirs, files in os.walk(target):
         os.chmod(current, os.stat(current).st_mode | 0o700)
         for name in files:

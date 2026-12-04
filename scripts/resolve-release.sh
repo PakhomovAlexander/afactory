@@ -20,27 +20,27 @@ remote_commit() {
 # Even a last-millisecond main advance must not become approved release bytes. The
 # preparation declaration names the exact first parent; refuse before tag/publication.
 check_release_source() {
-  python3 - "$head" "$version" <<'PYSOURCE'
-import json, re, subprocess, sys
+  python3 -I -B - "$head" "$version" <<'PYSOURCE'
+import sys
 from pathlib import Path
-head, version = sys.argv[1:]
-declaration = json.loads(Path('scripts/release-contract.json').read_text())
-source = declaration['source']
-if (declaration['schema'] != 'af.dev-release-contract/1' or declaration['version'] != version
-        or not re.fullmatch('[0-9a-f]{40}', source)
-        or subprocess.check_output(['git', 'rev-parse', head + '^'], text=True).strip() != source):
-    sys.exit('release source differs from the approved first parent; prepare a new reviewed plan')
-allowed = {'Cargo.toml', 'Cargo.lock', 'CHANGELOG.md', 'scripts/release-contract.json'}
-paths = subprocess.check_output(['git', 'diff', '--name-only', source, head], text=True).splitlines()
-if any(p not in allowed and not p.startswith(('changelog.d/', 'fixtures/performance/kernel-measure/')) for p in paths):
-    sys.exit('release candidate changed paths outside approved metadata')
+
+root = Path.cwd()
+sys.path.insert(0, str(root / 'scripts/performance'))
+from perflab import kernel_guard
+
+try:
+    kernel_guard.check_tag_source(root, *sys.argv[1:])
+except (ValueError, OSError) as error:
+    sys.exit(str(error))
 PYSOURCE
+  python3 -I scripts/release-contract.py --verify-bound
+  python3 -I scripts/release_policy.py --verify-release-targets "$version"
 }
 
 if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-  check_release_source
   tag="$GITHUB_REF_NAME"
   [[ "$tag" == "$candidate" ]] || { echo "tag $tag does not match version $version" >&2; exit 1; }
+  check_release_source
 else
   # fetch-depth: 2 supplies the first parent for squash, merge and fast-forward commits.
   parent_manifest="$(git show HEAD^:Cargo.toml)"
@@ -75,14 +75,6 @@ else
   fi
 fi
 
-prerelease=false
-[[ "$version" == *-* ]] && prerelease=true
-{
-  echo "tag=$tag"
-  echo "version=$version"
-  echo "prerelease=$prerelease"
-} >> "$GITHUB_OUTPUT"
-
 # Resolve from the remote tag object after creation/races, never from moving PR labels.
 if [[ -n "$tag" ]]; then
   if [[ -n "$(remote_commit)" ]]; then
@@ -98,5 +90,12 @@ if [[ -n "$tag" ]]; then
   fi
 fi
 if [[ -n "$tag" ]]; then check_release_source; fi
+prerelease=false
+[[ "$version" == *-* ]] && prerelease=true
+{
+  echo "tag=$tag"
+  echo "version=$version"
+  echo "prerelease=$prerelease"
+} >> "$GITHUB_OUTPUT"
 mkdir -p target/release-tests
 python3 "$policy" resolve "$head" "$version" "$tag" target/release-tests/plan.json

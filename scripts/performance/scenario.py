@@ -56,17 +56,24 @@ def launcher(config_path, output):
     # module or configuration requires a new launcher and new machine-policy executable pin.
     files = [pathlib.Path(__file__).resolve(), config] + sorted((HERE / "perflab").rglob("*.py"))
     digests = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+    wire_versions = HERE / "perflab/af_wire_versions.tsv"
+    wire_bytes = wire_versions.read_bytes()
+    digests[str(wire_versions)] = hashlib.sha256(wire_bytes).hexdigest()
     modules = {".".join(p.relative_to(HERE).with_suffix("").parts).removesuffix(".__init__"):
                (str(p), p.read_text()) for p in sorted((HERE / "perflab").rglob("*.py"))}
     # Execute only the pinned sources, never adjacent shadow modules or cached bytecode.
     frozen = ("import importlib.abc, importlib.util\n"
         "_sources = " + ascii(modules) + "\n"
+        "_data = " + repr({str(wire_versions): wire_bytes}) + "\n"
         "class _Pinned(importlib.abc.MetaPathFinder, importlib.abc.Loader):\n"
         "    def find_spec(self, name, path=None, target=None):\n"
         "        if name == 'perflab' or name.startswith('perflab.'):\n"
         "            if name not in _sources: raise ImportError('unpinned adapter module: ' + name)\n"
         "            return importlib.util.spec_from_loader(name, self, is_package=_sources[name][0].endswith('/__init__.py'))\n"
         "    def create_module(self, spec): return None\n"
+        "    def get_data(self, path):\n"
+        "        if path not in _data: raise FileNotFoundError(path)\n"
+        "        return _data[path]\n"
         "    def exec_module(self, module):\n"
         "        path, text = _sources[module.__name__]\n"
         "        module.__file__ = path\n"

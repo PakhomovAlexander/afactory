@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-scenario-tests-ci_health_near_maximum_snapshot_and_maximal_refusal_di-71c512ead7a3",
+  "name": "tests-exact-af-scenario-tests-ci_health_near_maximum_snapshot_and_maximal_refusal_di-71c512ead7a3",
+  "kind": "docs",
+  "title": "tests-exact af-scenario tests::ci_health_near_maximum_snapshot_and_maximal_refusal_diagnostics_complete_native_lifecycle",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af-scenario tests::ci_health_near_maximum_snapshot_and_maximal_refusal_diagnostics_complete_native_lifecycle"
+  }
+}

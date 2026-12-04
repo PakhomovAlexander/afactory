@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-worker-development-py-8a4b85e6f5ca",
+  "name": "tests-scripts-test-worker-development-py-8a4b85e6f5ca",
+  "kind": "docs",
+  "title": "tests-scripts test-worker-development.py",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-worker-development.py"
+  }
+}

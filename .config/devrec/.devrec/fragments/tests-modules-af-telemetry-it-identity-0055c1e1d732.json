@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-telemetry-it-identity-0055c1e1d732",
+  "name": "tests-modules-af-telemetry-it-identity-0055c1e1d732",
+  "kind": "docs",
+  "title": "tests-modules af-telemetry::it identity",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-telemetry::it identity"
+  }
+}

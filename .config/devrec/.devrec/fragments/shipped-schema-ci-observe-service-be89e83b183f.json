@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-ci-observe-service-be89e83b183f",
+  "name": "shipped-schema-ci-observe-service-be89e83b183f",
+  "kind": "docs",
+  "title": "shipped-schema ci-observe-service",
+  "body": "{\"path\": \"ci-observe-service-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "ci-observe-service"
+  }
+}

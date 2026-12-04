@@ -87,9 +87,9 @@ class FixtureContracts(TempDir):
         self.assertEqual(preflight.check(), release)
         declaration = json.loads((pathlib.Path(ROOT) / 'scripts/release-contract.json').read_text())
         self.assertEqual(declaration['version'], release)
-        self.assertEqual(declaration['capabilities'], preflight.capabilities(pathlib.Path(ROOT)))
-        self.assertEqual(declaration['contract'], overhead.CURRENT_CONTRACT)
-        self.assertEqual(declaration['receipt'], overhead.CHECK_RECEIPT_CURRENT)
+        selection = preflight.declaration(pathlib.Path(ROOT))
+        self.assertEqual(selection['contract'], overhead.CURRENT_CONTRACT)
+        self.assertEqual(selection['receipt'], overhead.CHECK_RECEIPT_CURRENT)
         self.assertEqual(overhead.select_contract(), "native-task-review@1")
         self.assertEqual(overhead.CHECK_RECEIPT_CURRENT, "af/TaskCheckReceipt@2")
 

@@ -6,6 +6,140 @@
 
 use std::process::Output;
 
+#[path = "../../build.rs"]
+pub(crate) mod build;
+
+#[test]
+fn sealed_cli_projection_uses_compacted_records_and_late_revisions() {
+    use serde_json::{Value, json};
+    use std::fs;
+
+    fn record(id: &str, family: &str, key: &str, body: Value) -> Value {
+        json!({
+            "schema_version": 1, "id": id, "kind": "docs", "title": id,
+            "metadata": {"family": family, "key": key}, "body": body.to_string(),
+        })
+    }
+
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let state = root.join(".config/devrec/.devrec");
+    let fragments = state.join("fragments");
+    let output = root.join("output");
+    for directory in [
+        fragments.as_path(),
+        &root.join("schemas"),
+        &root.join("scripts/performance/perflab"),
+        &output,
+    ] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    fs::write(
+        root.join("scripts/performance/perflab/af_wire_versions.tsv"),
+        "",
+    )
+    .unwrap();
+    fs::write(
+        root.join("topic.txt"),
+        "{{id:task-inspection}} {{file:task-inspection}}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("guide.md"),
+        "[`task-inspection`](#shipped-schema-ids)\n\n```json\n{\"schema\": \"af/task-inspection@1\"}\n```\n",
+    )
+    .unwrap();
+    for (key, version) in [
+        ("task-inspection", 1),
+        ("task-inspection", 2),
+        ("settings", 1),
+    ] {
+        fs::write(
+            root.join(format!("schemas/{key}-v{version}.json")),
+            json!({"properties": {"schema": {"const": format!("af/{key}@{version}")}}}).to_string(),
+        )
+        .unwrap();
+    }
+    let original = record(
+        "original",
+        "shipped-schema",
+        "task-inspection",
+        json!({"path": "task-inspection-v1.json"}),
+    );
+    let topic = record(
+        "topic",
+        "cli-topic",
+        "json",
+        json!({"order": 1, "description": "JSON", "file": "topic.txt"}),
+    );
+    let guide = record(
+        "guide",
+        "cli-topic",
+        "guide",
+        json!({"order": 2, "description": "Guide", "file": "guide.md"}),
+    );
+    let added = record(
+        "independent",
+        "shipped-schema",
+        "settings",
+        json!({"path": "settings-v1.json"}),
+    );
+    let mut revision = record(
+        "late",
+        "shipped-schema",
+        "task-inspection",
+        json!({"path": "task-inspection-v2.json"}),
+    );
+    revision["revision"] = json!(2);
+    revision["revises"] = json!("original");
+
+    let write = |row: &Value| {
+        let name = row["id"].as_str().unwrap();
+        fs::write(fragments.join(format!("{name}.json")), row.to_string()).unwrap();
+    };
+    let project = || {
+        build::build_cli_records(root, &output).unwrap();
+        [
+            fs::read_to_string(output.join("shipped_schemas.rs")).unwrap(),
+            fs::read_to_string(output.join("topics.rs")).unwrap(),
+        ]
+    };
+    for row in [&original, &topic, &guide] {
+        write(row);
+    }
+    let initial = project();
+    assert!(initial[1].contains("af/task-inspection@1 schemas/task-inspection-v1.json"));
+    assert!(initial[1].contains("`af/task-inspection@1`"));
+    for row in [&added, &revision] {
+        write(row);
+    }
+    let pending = project();
+    for name in ["original", "topic", "guide", "independent", "late"] {
+        fs::remove_file(fragments.join(format!("{name}.json"))).unwrap();
+    }
+    fs::write(
+        state.join("baseline.json"),
+        json!({"schema_version": 1, "records": {"original": original, "topic": topic, "guide": guide}})
+            .to_string(),
+    )
+    .unwrap();
+    for row in [&revision, &added] {
+        write(row);
+    }
+    assert_eq!(pending, project());
+    assert!(pending[0].contains("af/settings@1"));
+    assert!(!pending[0].contains("af/task-inspection@1"));
+    assert!(pending[1].contains("af/task-inspection@2 schemas/task-inspection-v2.json"));
+    assert!(pending[1].contains("`af/task-inspection@2`"));
+    assert!(pending[1].contains(r#"\"schema\": \"af/task-inspection@1\""#));
+
+    fs::write(state.join("transaction.json"), "{}").unwrap();
+    let refusal = build::build_cli_records(root, &output).unwrap_err();
+    assert!(refusal.to_string().contains("unfinished release"));
+    fs::remove_file(state.join("transaction.json")).unwrap();
+    assert_eq!(pending, project());
+}
+
 fn af(args: &[&str]) -> Output {
     crate::common::af()
         .args(args)
@@ -22,6 +156,103 @@ fn out(output: &Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn help_topics_use_current_shipped_ids_and_keep_concrete_examples() {
+    let shipped = out(&af(&["schema", "show"]));
+    let current = |key: &str| {
+        let prefix = format!("af/{key}@");
+        shipped
+            .split_whitespace()
+            .find(|word| word.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("missing shipped schema {key}"))
+    };
+
+    let attention = current("task-attention");
+    let states = out(&af(&["help", "task-states"]));
+    assert!(states.contains(&format!("`{attention}` holds all seven groups.")));
+    assert!(states.contains("finished/gate_failed/check_failed"));
+    assert!(out(&af(&["help", "json"])).contains(&format!("{attention}: seven groups")));
+
+    let scenarios = out(&af(&["help", "scenarios"]));
+    for key in [
+        "scenario-artifact",
+        "scenario",
+        "scenario-bundle",
+        "scenario-decision",
+        "scenario-signed-decision",
+        "scenario-ci-notification-evidence",
+        "scenario-policy",
+        "scenario-adapter-request",
+        "scenario-adapter-response",
+        "ant",
+        "result-document",
+        "scenario-roadmap-proposal",
+        "scenario-roadmap-revision",
+        "scenario-roadmap",
+        "scenario-roadmap-list",
+        "scenario-store",
+        "scenario-task-template",
+        "scenario-template-pin",
+    ] {
+        assert!(scenarios.contains(&format!("`{}`", current(key))), "{key}");
+    }
+    assert!(!scenarios.contains("#shipped-schema-ids"));
+    let (_, example) = scenarios.split_once("```json\n").expect("JSON example");
+    let (example, _) = example.split_once("\n```").expect("closing JSON fence");
+    let example: serde_json::Value = serde_json::from_str(example).expect("valid JSON example");
+    assert_eq!(example["schema"], current("result-document"));
+    assert!(scenarios.contains("`af/SourceTree@1`"));
+    for topic in ["task-states", "scenarios"] {
+        let text = out(&af(&["help", topic]));
+        let json: serde_json::Value =
+            serde_json::from_str(&out(&af(&["help", topic, "--json"]))).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "af help {topic} — {}\n\n{}\n",
+                json["description"].as_str().unwrap(),
+                json["text"].as_str().unwrap()
+            )
+        );
+    }
+}
+
+#[test]
+fn cluster_and_report_help_uses_the_shipped_wire_contracts() {
+    let help = out(&af(&["help", "json"]));
+    for (id, schema) in [
+        (
+            "af/cluster-task-status@7",
+            include_str!("../../../../schemas/cluster-task-status-v7.json"),
+        ),
+        (
+            "af/cluster-scenario-child@1",
+            include_str!("../../../../schemas/cluster-scenario-child-v1.json"),
+        ),
+        (
+            "af/cluster-ant-registration@2",
+            include_str!("../../../../schemas/cluster-ant-registration-v2.json"),
+        ),
+        (
+            "af/report-collection-result@2",
+            include_str!("../../../../schemas/report-collection-result-v2.json"),
+        ),
+        (
+            "af.placed-task-run-authority/2",
+            include_str!("../../../../schemas/placed-task-run-authority-v2.json"),
+        ),
+    ] {
+        assert!(help.contains(id), "{id}");
+        assert_eq!(out(&af(&["schema", "show", id])), schema, "{id}");
+    }
+    let task = out(&af(&["help", "task-file"]));
+    assert!(task.contains("af.task-file/1. The full shape is schemas/task-file-v1.json"));
+    assert_eq!(
+        task.matches("af task eligibility --file task.json").count(),
+        1
+    );
 }
 
 /// The lines of `text` from the one equal to `first` through the one equal to `last`.

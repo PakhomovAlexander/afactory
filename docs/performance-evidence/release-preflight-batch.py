@@ -45,9 +45,12 @@ def run_case(root, refusals):
     try:
         fixture.setUp()
         trace = fixture.base / 'git-trace.jsonl'
-        shim = fixture.bin / 'git'
+        # Trace at the real Git boundary so both fixture dispatch paths are counted.
+        shim = fixture.base / 'trace-git'
         shim.write_text('#!/bin/sh\nexport GIT_TRACE2_EVENT=' + shlex.quote(str(trace))
                         + '\nexec ' + shlex.quote(tests.GIT) + ' "$@"\n')
+        shim.chmod(0o755)
+        fixture.env['REAL_GIT'] = str(shim)
         result, plan_stats = measure(trace, lambda: fixture.cli('plan'))
         state = json.loads(result.stdout)
         plan = state['plan']
@@ -56,15 +59,20 @@ def run_case(root, refusals):
         assert not fixture.data().get('effects') and not (fixture.state / 'candidate').exists()
         receipt = state['receipts']['preflight']
         features = receipt['features']
-        paths = json.loads((root / 'scripts/release-policy.json').read_text())['required_features']
-        assert len(features) == len(paths) == 54
+        if hasattr(tests, 'reviewed_policy'):
+            policy = tests.reviewed_policy(root)
+        else:
+            # Historical source snapshots predate the DevRec policy projection.
+            policy = json.loads((root / 'scripts/release-policy.json').read_text())
+        paths = policy['required_features']
+        assert features.keys() == paths.keys()
         assert plan['executor'] == controller.digest((root / 'scripts/dev-release.py').read_text())
         executor = controller.Controller(None, fixture.state)
 
         def read_features():
             if hasattr(executor, 'batch_blobs'):
                 blobs = executor.batch_blobs(source, paths)
-                assert len(blobs) == 54
+                assert blobs.keys() == paths.keys()
                 return {path: executor.blob(source, path, blobs) for path in paths}
             return {path: executor.blob(source, path) for path in paths}
 
@@ -82,7 +90,7 @@ def run_case(root, refusals):
             'schema': state['schema'], 'status': state['status'], 'pin': state['pin'],
         }
         report = {'plan': {**plan_stats, 'exit': result.returncode},
-                  'isolated_54': {**read_stats, 'exit': 0},
+                  f'isolated_{len(paths)}': {**read_stats, 'exit': 0},
                   'feature_receipt_sha256': fingerprint(features),
                   'plan_projection_sha256': fingerprint(projection)}
         if refusals:
@@ -137,7 +145,7 @@ def main():
     for side, rows in runs.items():
         print(json.dumps({'side': side, 'median_seconds': {
             phase: statistics.median(row[phase]['seconds'] for row in rows)
-            for phase in ('plan', 'isolated_54')}}))
+            for phase in rows[0] if phase == 'plan' or phase.startswith('isolated_')}}))
 
 
 if __name__ == '__main__':

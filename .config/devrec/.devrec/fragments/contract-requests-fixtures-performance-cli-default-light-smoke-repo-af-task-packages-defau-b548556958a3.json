@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-performance-cli-default-light-smoke-repo-af-task-packages-defau-b548556958a3",
+  "name": "contract-requests-fixtures-performance-cli-default-light-smoke-repo-af-task-packages-defau-b548556958a3",
+  "kind": "docs",
+  "title": "contract-requests fixtures/performance/cli/default-light-smoke/repo/.af/task-packages/default-light/implementer/worker.toml",
+  "body": "{\"worker\": \"fixtures/performance/cli/default-light-smoke/repo/.af/task-packages/default-light/implementer/worker.toml\", \"outputs\": {\"report\": \"fixtures/performance/cli/default-light-smoke/repo/.af/task-packages/default-light/implementer/outputs/report.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"report\": \"fixtures/performance/cli/default-light-smoke/repo/.af/task-packages/default-light/implementer/outputs/report.schema.json\"}, \"excluded_outputs\": {\"candidate\": {\"artifact_type\": \"af/CandidateTree@1\", \"reason\": \"kernel-sealed candidate; never a Worker JSON output\"}}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/performance/cli/default-light-smoke/repo/.af/task-packages/default-light/implementer/worker.toml"
+  }
+}

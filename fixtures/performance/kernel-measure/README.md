@@ -1,15 +1,16 @@
 # Guarded kernel experiments for this repository
 
-The staged authority of package p7 of
+The staged policy of package p7 of
 [`docs/design/continuous-performance.md`](../../../docs/design/continuous-performance.md)
 ([ADR-0185](../../../docs/adr/0185-measure-guarded-kernel-experiments-through-a-literal-bootstrap-over-a-protected-harness.md)),
-kept here because a Task Worker may not edit `.af/`. Nothing in this directory is executed: it
-is the only subtree the protected-harness digest excludes, because it holds that digest, and it
-may hold only `.md`, `.toml` and `.json` data.
+is rendered from the [DevRec measure records](../../../.config/devrec/README.md) and the combined
+checkout. This subtree is excluded from the protected digest and admits only nonexecuted
+`.md`, `.toml` and `.json` data.
 
 - `code-policy-measures.toml` — four `[measures.perf_*]` tables and their `*_elapsed`
   objectives. Each measure runs `python3 -I -S -B -c BOOTSTRAP DIGEST measure --case ID --metric
-  wall_ms`, where `BOOTSTRAP` is the literal text of `BOOTSTRAP` in
+  KEY`, where the record selects `KEY` and its unit comes from the protected suite.
+  `BOOTSTRAP` is the literal text of `BOOTSTRAP` in
   `scripts/performance/perflab/kernel_guard.py` and `DIGEST` the protected-harness digest of this
   revision. Before the measured Snapshot's driver is imported or anything is built, the
   bootstrap refuses every symbolic link and special file, a missing or extra protected file and
@@ -43,9 +44,13 @@ may hold only `.md`, `.toml` and `.json` data.
   ([ADR-0189](../../../docs/adr/0189-read-a-task-result-s-sets-in-the-kernel-s-order-and-reconcile-a-second-repair-through-the-first.md)).
 - `inventory.json` — every protected file's path, size and SHA-256 (`af.perf-kernel-inventory/1`),
   so a re-pin's review shows exactly which instrument, fixture or build input changed.
+- `release-binding.json` ([schema](release-binding.schema.json)) — hashes of both artifacts and the contract in
+  `scripts/release-contract.json`. An integration binding records the exact migration base
+  and combined protected digest. A release binding carries the exact source and version
+  through its release contract.
 
 The objectives compare the kernel's own `elapsed_ms`. Every Measurement also records the judged
-probe-region `wall_ms`, but no staged objective selects it: the guarded inner metric stays
+inner metric, `wall_ms` for the four existing measures. The guarded inner metric stays
 `pending` until the guard's real kernel integration and tampered-candidate tests
 (`crates/af/tests/it/perf_kernel_measure.rs`) are accepted on a sealed source and a reviewed
 human change selects it. A protected harness does not make arbitrary product code trustworthy;
@@ -55,7 +60,8 @@ the golden oracles and code review remain necessary.
 
 A reviewed human change, never a Worker:
 
-1. Append `code-policy-measures.toml` to `.af/code-policy.toml`. The measures need `[warm]`
+1. Check the staged pair from the reviewed checkout, then append the staged
+   `code-policy-measures.toml` to `.af/code-policy.toml`. The measures need `[warm]`
    with `build_cache = ["cargo_target", "cargo_home"]` (this repository's policy has it), and a
    Cargo home that already holds the locked dependencies: the build is `--offline --locked`, so
    a missing input fails the repetition instead of being fetched. Appending the tables changes
@@ -67,18 +73,71 @@ A reviewed human change, never a Worker:
 
 ## Re-pinning
 
-Any change to a protected file changes the digest: the laboratory driver, a fixture or golden
-entry, the probe or its adapters, the trace or calibration helper, a Cargo manifest, the lock, a
-build script, the toolchain pin or Cargo configuration, including a dependency update and every
-version bump. Then:
+Any change to a protected file changes the digest, including a DevRec fragment, the laboratory
+driver, build inputs and version bumps. Development and hosted PR validation carry the tracked
+release artifacts forward and run the preflight against the combined source.
 
 ```sh
-python3 scripts/performance/cli.py harness-digest --write
-python3 scripts/performance/cli.py harness-digest --check
+python3 -I scripts/performance/cli.py harness-digest --preflight
+python3 -I scripts/performance/cli.py harness-digest --write --output target/devrec-render
 ```
 
-`--write` regenerates both files here deterministically; review the inventory's diff. `make
-check` (`performance-kernel-harness`) and `scripts/release.sh` run `--check`, which fails while
-the staged files are stale or while a guarded measure installed in `.af/code-policy.toml` runs a
-bootstrap or digest other than the staged one. The release script re-pins the staged files in
-the release commit itself; an installed measure is re-installed by hand, as above.
+In a Git checkout, development preflight compares the carried artifacts with the committed
+checkout. Hosted PR preflight compares them with the exact first parent of the checked-out
+merge. It then renders into external scratch from the combined DevRec and protected input
+bytes. A release PR binds the new version to that parent and requires the tracked pair and
+capability fingerprint to match the combined source. The Task gate selects
+`harness-digest --development-preflight` for a sealed Snapshot. It checks the retained
+release binding, workspace version and installed measures, then renders and validates the
+current DevRec projection in external scratch. The retained release statement can describe
+earlier schema and fixture bytes while development changes those inputs. This preflight
+refuses requests for exact release validation or trusted release authority.
+`--check` also requires the exact staged pair in development. Both commands recompute
+capabilities for a prepared release, its release PR or merge, and a sealed release with
+external authority. Set `AF_HARNESS_EXACT_RELEASE=true` to require one of those release states.
+Both commands refuse this request for the DevRec integration or a checkout whose first parent
+disagrees with the bound release source.
+
+For a sealed release export, set `AF_HARNESS_RELEASE_GIT_DIR` to a local Git object store
+outside the export, such as the reviewed repository's `.git` directory, and
+`AF_HARNESS_RELEASE_COMMIT` to the full commit ID selected during review of the prepared
+release. Both `--check` and `--preflight` compare the exported contract, pair and binding to
+those Git blobs, check the bound source against the commit's first parent, render the
+current protected source, and recompute the capability fingerprint.
+Supply both variables from the calling environment. In Git, both commands also require
+the selected commit to be HEAD in a plain prepared checkout. A release PR or integrated
+merge must have the recorded release source and the selected prepared commit as its two
+parents, in that order, and its committed tree must match the prepared commit exactly.
+Sealed adoption uses the pinned migration identity and exact protected projection.
+
+The DevRec adoption pins main commit `7fe9aafe4347607cc00ad76f41a2e36a29e9079f`,
+tree `461ac16cf9371ec3a2089ca34eacc1e223a5341f` and release contract blob
+`5fbc21ab0a570ef0bdb68585b8ed9ba0611209c1`. The release contract retains the exact
+published `0.15.3-rc.9` bytes and release source `38ed26f7459a302854b58a220d34852b29545d9d`.
+The integration binding ties that contract to the combined protected digest. Main has
+no harness binding before adoption. The next release writes a version 2 contract for the
+new version, bound to the exact prepared source and its schema and fixture bytes.
+
+Review a preview inventory to see which protected inputs changed. Rendering refuses untracked
+record paths hidden by Git's ignore rules, including `.git/info/exclude`. Remove the local
+exclude or track the intended record before rendering.
+
+`dev release` verifies the predecessor, updates the workspace version and release contract,
+then re-pins the pair and its binding from the exact source. Full `make check` and the release
+controller use `harness-digest --check` to require the exact current pair and verify its binding
+to the release contract. Both checks verify the adoption identity in Git and offline snapshots
+and check installed guarded measures. Reinstall an authorized measure when its protected digest
+changes.
+
+From a clean Git checkout of the sealed adoption candidate with the original base in its
+history, run the standalone acceptance driver after sealing. Retain its transcript outside the
+checkout.
+
+```sh
+python3 -I scripts/devrec-harness-acceptance.py > /path/to/acceptance.log 2>&1
+```
+
+The driver checks adoption against the original base, runs unfiltered `make base-check` on
+independent records and both merge orders, and runs `make check` on the exact integrated
+release tree after preparation and retry on a disposable local transport. The transcript
+includes commands, Git identities, rendered hashes and exit statuses.

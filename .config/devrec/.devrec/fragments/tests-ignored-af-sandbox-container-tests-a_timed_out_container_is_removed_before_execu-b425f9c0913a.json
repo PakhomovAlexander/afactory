@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-ignored-af-sandbox-container-tests-a_timed_out_container_is_removed_before_execu-b425f9c0913a",
+  "name": "tests-ignored-af-sandbox-container-tests-a_timed_out_container_is_removed_before_execu-b425f9c0913a",
+  "kind": "docs",
+  "title": "tests-ignored af-sandbox container::tests::a_timed_out_container_is_removed_before_execution_returns",
+  "body": "\"live-container\"",
+  "metadata": {
+    "family": "tests-ignored",
+    "key": "af-sandbox container::tests::a_timed_out_container_is_removed_before_execution_returns"
+  }
+}

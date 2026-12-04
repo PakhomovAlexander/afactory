@@ -34,7 +34,18 @@ class InventoryTests(unittest.TestCase):
         target.write_text(json.dumps(value))
 
     def save(self):
-        self.write('scripts/contract-inventory.json', self.inventory)
+        directory = self.root / INVENTORY.devrec_records.RECORDS
+        directory.mkdir(parents=True, exist_ok=True)
+        for path in directory.glob('*.json'):
+            path.unlink()
+        for group, key in (('families', 'name'), ('requests', 'worker')):
+            for index, row in enumerate(self.inventory[group]):
+                id_ = f'{group}-{index}'
+                self.write(directory.relative_to(self.root) / (id_ + '.json'), {
+                    'schema_version': 1, 'id': id_, 'kind': 'docs', 'title': row[key],
+                    'body': json.dumps(row),
+                    'metadata': {'family': 'contract-' + group, 'key': row[key]},
+                })
 
     def check(self):
         with contextlib.redirect_stdout(io.StringIO()):

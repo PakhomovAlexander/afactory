@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-result-snapshot-060056fd8cdd",
+  "name": "shipped-schema-result-snapshot-060056fd8cdd",
+  "kind": "docs",
+  "title": "shipped-schema result-snapshot",
+  "body": "{\"path\": \"result-snapshot-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "result-snapshot"
+  }
+}

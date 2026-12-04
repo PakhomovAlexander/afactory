@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-ignored-af-source-git-it-capture-dirty_capture_large_tree_measurement-8996780c1393",
+  "name": "tests-ignored-af-source-git-it-capture-dirty_capture_large_tree_measurement-8996780c1393",
+  "kind": "docs",
+  "title": "tests-ignored af-source-git::it capture::dirty_capture_large_tree_measurement",
+  "body": "\"manual-measurement\"",
+  "metadata": {
+    "family": "tests-ignored",
+    "key": "af-source-git::it capture::dirty_capture_large_tree_measurement"
+  }
+}

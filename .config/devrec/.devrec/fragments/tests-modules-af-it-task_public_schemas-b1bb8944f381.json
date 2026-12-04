@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-task_public_schemas-b1bb8944f381",
+  "name": "tests-modules-af-it-task_public_schemas-b1bb8944f381",
+  "kind": "docs",
+  "title": "tests-modules af::it task_public_schemas",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it task_public_schemas"
+  }
+}

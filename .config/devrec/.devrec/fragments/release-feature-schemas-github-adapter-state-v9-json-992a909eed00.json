@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-github-adapter-state-v9-json-992a909eed00",
+  "name": "release-feature-schemas-github-adapter-state-v9-json-992a909eed00",
+  "kind": "docs",
+  "title": "release-feature schemas/github-adapter-state-v9.json",
+  "body": "[\"af/github-adapter-state@9\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/github-adapter-state-v9.json"
+  }
+}

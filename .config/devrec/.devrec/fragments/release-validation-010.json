@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-validation-010",
+  "name": "release-validation-010",
+  "kind": "docs",
+  "title": "release-validation 010",
+  "body": "[\"python3\", \"-I\", \"scripts/release-contract.py\"]",
+  "metadata": {
+    "family": "release-validation",
+    "key": "010"
+  }
+}

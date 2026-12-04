@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "performance-measure-perf_canonical_serialize_small-e0f0410bb586",
+  "name": "performance-measure-perf_canonical_serialize_small-e0f0410bb586",
+  "kind": "docs",
+  "title": "performance-measure perf_canonical_serialize_small",
+  "body": "{\"instance\": \"canonical_serialize_small__package_small_envelope\", \"metric\": \"wall_ms\", \"provenance\": \"ADR-0185\"}",
+  "metadata": {
+    "family": "performance-measure",
+    "key": "perf_canonical_serialize_small"
+  }
+}

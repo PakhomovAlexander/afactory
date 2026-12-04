@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-ignored-af-process-sample-tests-a_failed_exit_observation_in_a_namespace_keeps_t-2c2360b3701a",
+  "name": "tests-ignored-af-process-sample-tests-a_failed_exit_observation_in_a_namespace_keeps_t-2c2360b3701a",
+  "kind": "docs",
+  "title": "tests-ignored af-process sample::tests::a_failed_exit_observation_in_a_namespace_keeps_the_deadline",
+  "body": "\"namespace-child\"",
+  "metadata": {
+    "family": "tests-ignored",
+    "key": "af-process sample::tests::a_failed_exit_observation_in_a_namespace_keeps_the_deadline"
+  }
+}

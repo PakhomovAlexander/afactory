@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "cli-topic-task-states-f83fedc0356d",
+  "name": "cli-topic-task-states-f83fedc0356d",
+  "kind": "docs",
+  "title": "cli-topic task-states",
+  "body": "{\"order\": 9, \"description\": \"The one Task state af task prints: phase, outcome, cause and next command\", \"file\": \"crates/af/src/topics/task-states.txt\"}",
+  "metadata": {
+    "family": "cli-topic",
+    "key": "task-states"
+  }
+}

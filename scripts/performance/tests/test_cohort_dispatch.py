@@ -541,6 +541,35 @@ assert all(pathlib.Path(item.__file__).is_relative_to(m.LAB) for item in (a,c,co
         self.assertEqual(process.returncode, 0, process.stderr.decode())
         self.assertFalse(list(folder.rglob("*.pyc")))
 
+    def test_scenario_launcher_pins_the_wire_version_table(self):
+        import shutil
+        source = Path(ROOT) / "scripts/performance"
+        lab = Path(self.path("lab"))
+        shutil.copytree(source / "perflab", lab / "perflab",
+                        copy_function=shutil.copyfile,
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        entry = lab / "scenario.py"
+        shutil.copyfile(source / entry.name, entry)
+        config = Path(self.path("config.json"))
+        value = json.loads(read(os.path.join(ROOT, "fixtures/performance/schema/scenario-adapter/valid.json")))
+        value["root"] = self.path("absent-spool")
+        config.write_text(json.dumps(value))
+        launcher = self.path("scenario-launcher")
+        created = subprocess.run([sys.executable, "-I", str(entry), "launcher",
+                                  "--config", str(config), "--output", launcher],
+                                 capture_output=True, timeout=20)
+        self.assertEqual(created.returncode, 0, created.stderr)
+        baseline = subprocess.run([sys.executable, "-I", launcher], input=b"",
+                                  capture_output=True, timeout=20)
+        self.assertEqual(baseline.returncode, 2, baseline.stderr)
+        self.assertIn(os.fsencode(value["root"]), baseline.stderr)
+        wire_versions = lab / "perflab/af_wire_versions.tsv"
+        wire_versions.write_bytes(wire_versions.read_bytes() + b"\n")
+        changed = subprocess.run([sys.executable, "-I", launcher], input=b"",
+                                 capture_output=True, timeout=20)
+        self.assertNotEqual(changed.returncode, 0)
+        self.assertIn(b"installed adapter closure changed", changed.stderr)
+
     def test_frozen_old_cohort_is_preserved_byte_for_byte(self):
         path = os.path.join(ROOT, "fixtures/performance/cohort-quick-20261023-hosted-v6.json")
         self.assertEqual(hashlib.sha256(read(path)).hexdigest(),

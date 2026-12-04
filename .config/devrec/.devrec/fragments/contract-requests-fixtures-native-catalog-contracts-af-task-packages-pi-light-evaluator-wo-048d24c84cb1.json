@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-native-catalog-contracts-af-task-packages-pi-light-evaluator-wo-048d24c84cb1",
+  "name": "contract-requests-fixtures-native-catalog-contracts-af-task-packages-pi-light-evaluator-wo-048d24c84cb1",
+  "kind": "docs",
+  "title": "contract-requests fixtures/native-catalog-contracts/.af/task-packages/pi-light/evaluator/worker.toml",
+  "body": "{\"worker\": \"fixtures/native-catalog-contracts/.af/task-packages/pi-light/evaluator/worker.toml\", \"outputs\": {\"result\": \"fixtures/native-catalog-contracts/.af/task-packages/pi-light/evaluator/outputs/result.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"result\": \"schemas/task-evaluation-v1.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/native-catalog-contracts/.af/task-packages/pi-light/evaluator/worker.toml"
+  }
+}

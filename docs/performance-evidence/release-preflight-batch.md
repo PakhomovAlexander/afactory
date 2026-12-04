@@ -31,8 +31,10 @@ Git runs for real, including the fetch and temporary worktree. The fixture suppl
 GitHub responses and a harness-check stand-in. Each plan's elapsed time starts after fixture
 setup. Git process counts are Trace2 `start` events, including Git children that inherit the
 trace. The isolated read uses that same plan's fetched commit and mirror. It times only
-retrieving and normalizing the 54 file contents, then verifies those contents and the plan
-receipt against separate real `git show` reads outside the timed interval.
+retrieving and normalizing the required feature files, then verifies those contents and the plan
+receipt against separate real `git show` reads outside the timed interval. Per-run and median
+output name this phase `isolated_N`, where `N` is the feature count. The historical run below
+used 54 features.
 
 ## Results
 

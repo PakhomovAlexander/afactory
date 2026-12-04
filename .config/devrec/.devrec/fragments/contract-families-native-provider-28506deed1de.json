@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-families-native-provider-28506deed1de",
+  "name": "contract-families-native-provider-28506deed1de",
+  "kind": "docs",
+  "title": "contract-families native-provider",
+  "body": "{\"name\": \"native-provider\", \"reader_writer\": [\"crates/af-runner/src/native_failure.rs\", \"crates/af/src/providers/task.rs\"], \"semantic_owner\": [\"crates/af/src/providers/task.rs\", \"crates/af-runner/src/task.rs\"], \"tests\": [\"crates/af-runner/src/native_failure.rs\", \"crates/af-runner-codex/tests/it/task_worker.rs\", \"crates/af-contracts/tests/schema_parity.rs\"], \"schemas\": [\"schemas/native-failure-v1.json\", \"schemas/pi-context-v1.json\", \"schemas/pi-host-v7.json\", \"schemas/pi-inference-evidence-v2.json\", \"schemas/pi-provider-setup-v4.json\", \"schemas/pi-validation-claim-v1.json\", \"schemas/provider-auth-v1.json\", \"schemas/provider-detect-v6.json\", \"schemas/provider-disables-v1.json\", \"schemas/provider-models-v2.json\", \"schemas/provider-models-v4.json\", \"schemas/provider-models-v6.json\", \"schemas/provider-registry-v6.json\", \"schemas/provider-setup-v4.json\", \"schemas/provider-status-v8.json\", \"schemas/worker-reply-reask-v1.json\"]}",
+  "metadata": {
+    "family": "contract-families",
+    "key": "native-provider"
+  }
+}

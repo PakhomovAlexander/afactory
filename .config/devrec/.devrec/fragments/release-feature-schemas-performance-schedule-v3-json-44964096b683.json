@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-performance-schedule-v3-json-44964096b683",
+  "name": "release-feature-schemas-performance-schedule-v3-json-44964096b683",
+  "kind": "docs",
+  "title": "release-feature schemas/performance-schedule-v3.json",
+  "body": "[\"af.perf-schedule/3\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/performance-schedule-v3.json"
+  }
+}

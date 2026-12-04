@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-store-it-optimization_economics-a1979ea1a60c",
+  "name": "tests-modules-af-store-it-optimization_economics-a1979ea1a60c",
+  "kind": "docs",
+  "title": "tests-modules af-store::it optimization_economics",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-store::it optimization_economics"
+  }
+}

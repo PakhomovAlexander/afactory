@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-issue-workflows-task-packages-issue-internal-correctness-worker-9d3b54494bda",
+  "name": "contract-requests-fixtures-issue-workflows-task-packages-issue-internal-correctness-worker-9d3b54494bda",
+  "kind": "docs",
+  "title": "contract-requests fixtures/issue-workflows/task-packages/issue-internal/correctness/worker.toml",
+  "body": "{\"worker\": \"fixtures/issue-workflows/task-packages/issue-internal/correctness/worker.toml\", \"outputs\": {\"result\": \"fixtures/issue-workflows/task-packages/issue-internal/correctness/outputs/result.schema.json\"}, \"strict\": false, \"reason\": \"result: untyped schema remains kernel-owned\", \"canonical\": {\"result\": \"fixtures/issue-workflows/task-packages/issue-internal/correctness/outputs/result.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/issue-workflows/task-packages/issue-internal/correctness/worker.toml"
+  }
+}

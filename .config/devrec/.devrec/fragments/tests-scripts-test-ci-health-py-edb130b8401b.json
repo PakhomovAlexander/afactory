@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-ci-health-py-edb130b8401b",
+  "name": "tests-scripts-test-ci-health-py-edb130b8401b",
+  "kind": "docs",
+  "title": "tests-scripts test-ci-health.py",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-ci-health.py"
+  }
+}

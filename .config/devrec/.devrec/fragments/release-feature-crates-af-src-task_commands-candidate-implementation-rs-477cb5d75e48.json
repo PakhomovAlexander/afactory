@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-crates-af-src-task_commands-candidate-implementation-rs-477cb5d75e48",
+  "name": "release-feature-crates-af-src-task_commands-candidate-implementation-rs-477cb5d75e48",
+  "kind": "docs",
+  "title": "release-feature crates/af/src/task_commands/candidate/implementation.rs",
+  "body": "[\"af/implementation-pr-proof@1\", \"TaskBaseV1\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "crates/af/src/task_commands/candidate/implementation.rs"
+  }
+}

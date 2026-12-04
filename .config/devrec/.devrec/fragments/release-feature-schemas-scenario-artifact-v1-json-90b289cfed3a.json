@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-scenario-artifact-v1-json-90b289cfed3a",
+  "name": "release-feature-schemas-scenario-artifact-v1-json-90b289cfed3a",
+  "kind": "docs",
+  "title": "release-feature schemas/scenario-artifact-v1.json",
+  "body": "[\"af/scenario-artifact@1\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/scenario-artifact-v1.json"
+  }
+}

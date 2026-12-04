@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-task_developer-bc5052193c49",
+  "name": "tests-modules-af-it-task_developer-bc5052193c49",
+  "kind": "docs",
+  "title": "tests-modules af::it task_developer",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it task_developer"
+  }
+}

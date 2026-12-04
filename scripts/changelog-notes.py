@@ -6,6 +6,8 @@ CHANGELOG.md.
     scripts/changelog-notes.py                 print the notes
     scripts/changelog-notes.py --write SECTION put SECTION and the notes under [Unreleased] in
                                                CHANGELOG.md and remove the fragments
+    scripts/changelog-notes.py --write-release SECTION
+                                               include the reviewed archive targets in SECTION
     scripts/changelog-notes.py --check         fail when [Unreleased] holds anything but the
                                                pointer to changelog.d/, or a fragment holds a
                                                Markdown heading (run by `make check`)
@@ -129,10 +131,21 @@ def main():
             )
         refuse_headings()
         return
-    if len(sys.argv) != 3 or sys.argv[1] != "--write":
+    if len(sys.argv) != 3 or sys.argv[1] not in ("--write", "--write-release"):
         sys.exit(__doc__)
     refuse_headings()
     section = sys.argv[2].rstrip("\n")
+    if sys.argv[1] == "--write-release":
+        sys.dont_write_bytecode = True
+        import release_policy
+
+        header, _, content = section.partition("\n")
+        heading = release_policy.RELEASE_HEADING.fullmatch(header)
+        if not heading or heading[1] in release_policy.release_sections(released):
+            sys.exit("CHANGELOG.md: release preparation requires a new version section")
+        matrix = release_policy.build_matrix(Path.cwd())
+        targets = sorted(row["target"] for row in matrix["include"])
+        section = f"{header}\n\n{release_policy.TARGET_MARKER}{' '.join(targets)} -->\n{content}"
     collected = notes(body)
     if collected:
         section += "\n\n" + collected

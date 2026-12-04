@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-ant-tick-v13-json-2617c01a6e3f",
+  "name": "release-feature-schemas-ant-tick-v13-json-2617c01a6e3f",
+  "kind": "docs",
+  "title": "release-feature schemas/ant-tick-v13.json",
+  "body": "[\"af/ant-tick@13\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/ant-tick-v13.json"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-it-telemetry_bench-telemetry_final_child_cannot_open_external_acc-8de16f08041c",
+  "name": "tests-exact-af-it-telemetry_bench-telemetry_final_child_cannot_open_external_acc-8de16f08041c",
+  "kind": "docs",
+  "title": "tests-exact af::it telemetry_bench::telemetry_final_child_cannot_open_external_account_authority_extra_paths",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af::it telemetry_bench::telemetry_final_child_cannot_open_external_account_authority_extra_paths"
+  }
+}

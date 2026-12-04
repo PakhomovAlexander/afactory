@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "cli-topic-concepts-d78523ad4a6a",
+  "name": "cli-topic-concepts-d78523ad4a6a",
+  "kind": "docs",
+  "title": "cli-topic concepts",
+  "body": "{\"order\": 1, \"description\": \"Task, Worker, Attempt, Snapshot and the other words af uses\", \"constant\": \"CONCEPTS\"}",
+  "metadata": {
+    "family": "cli-topic",
+    "key": "concepts"
+  }
+}

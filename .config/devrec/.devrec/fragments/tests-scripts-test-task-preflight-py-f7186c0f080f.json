@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-task-preflight-py-f7186c0f080f",
+  "name": "tests-scripts-test-task-preflight-py-f7186c0f080f",
+  "kind": "docs",
+  "title": "tests-scripts test-task-preflight.py",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-task-preflight.py"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-ci-health-snapshot-514d695c4fdc",
+  "name": "shipped-schema-ci-health-snapshot-514d695c4fdc",
+  "kind": "docs",
+  "title": "shipped-schema ci-health-snapshot",
+  "body": "{\"path\": \"ci-health-snapshot-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "ci-health-snapshot"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-build_metadata-882397c7b804",
+  "name": "tests-modules-af-it-build_metadata-882397c7b804",
+  "kind": "docs",
+  "title": "tests-modules af::it build_metadata",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it build_metadata"
+  }
+}

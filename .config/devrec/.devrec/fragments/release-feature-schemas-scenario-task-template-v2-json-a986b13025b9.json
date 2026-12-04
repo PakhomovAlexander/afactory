@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-scenario-task-template-v2-json-a986b13025b9",
+  "name": "release-feature-schemas-scenario-task-template-v2-json-a986b13025b9",
+  "kind": "docs",
+  "title": "release-feature schemas/scenario-task-template-v2.json",
+  "body": "[\"af/scenario-task-template@2\", \"\\\"authority_id\\\"\", \"\\\"bindings\\\"\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/scenario-task-template-v2.json"
+  }
+}

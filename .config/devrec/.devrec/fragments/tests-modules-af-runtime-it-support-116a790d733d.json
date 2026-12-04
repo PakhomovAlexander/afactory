@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-runtime-it-support-116a790d733d",
+  "name": "tests-modules-af-runtime-it-support-116a790d733d",
+  "kind": "docs",
+  "title": "tests-modules af-runtime::it support",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-runtime::it support"
+  }
+}
