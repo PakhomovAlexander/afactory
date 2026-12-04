@@ -97,6 +97,7 @@ if args == ['app-server']:
     sys.exit(0)
 
 TURNS_LOG = {turns_log!r}
+FAIL_IMPLEMENT_MARKER = {fail_implement_marker!r}
 request = sys.stdin.read()
 try:
     r = json.loads(request)
@@ -104,6 +105,9 @@ except ValueError:
     message = 'OK'
 else:
     if 'report' in r.get('output_schemas', {{}}):
+        if os.path.exists(FAIL_IMPLEMENT_MARKER):
+            sys.stderr.write('simulated pre-gate implement failure\\n')
+            sys.exit(1)
         with open('fixture.txt', 'w', encoding='utf-8') as f:
             f.write('done\\n')
         outputs = {{'report': [{{'summary': 'Added fixture.txt'}}]}}
@@ -187,9 +191,14 @@ def install_fake_codex(root, config_dir):
         shutil.copyfile(PROVIDER_FIXTURES / name, dst)
         dst.chmod(0o600)
     turns_log = auth_dir / "turns.log"
+    fail_marker = auth_dir / "fail-implement"
     codex_bin = bin_dir / "codex"
     codex_bin.write_text(
-        FAKE_CODEX_SCRIPT.format(help_text=CODEX_EXEC_HELP, turns_log=str(turns_log)),
+        FAKE_CODEX_SCRIPT.format(
+            help_text=CODEX_EXEC_HELP,
+            turns_log=str(turns_log),
+            fail_implement_marker=str(fail_marker),
+        ),
         encoding="utf-8",
     )
     codex_bin.chmod(0o755)
@@ -659,9 +668,85 @@ class ReviewedImplementationDirectTask(unittest.TestCase):
         self._run_reviewed("accept")
         self._run_reviewed("reject")
 
+    def test_repair_allowed_refused_and_suppressed_gate_blocks_optional_downstream(self):
+        with cluster_trial() as (trial, root):
+            codex_bin, auth_dir = install_fake_codex(root, trial.args.config)
+            repo = make_onboarded_repo(trial, root, with_codex_bin=codex_bin)
+            coord_state = root / "coord-state"
+            register_workers(trial)
+
+            # RepairAllowedImplementation is refused cleanly at direct cluster plan time
+            # because repair-allowed pipelines declare a second post-repair Gate.
+            repair_ticket = root / "repair-ticket.json"
+            repair_ticket.write_text(json.dumps({
+                "task_id": "dist-repair-refused",
+                "kind": "implement",
+                "verification": "review_or_targeted_fixes",
+                "goal": "Create fixture.txt with done",
+            }), encoding="utf-8")
+            with patch.dict(os.environ, {"PATH": f"{codex_bin}{os.pathsep}{os.environ['PATH']}"}):
+                refused_plan = trial.invoke(
+                    "task", "plan", "--file", str(repair_ticket), "--context", "lab",
+                    "--require-host", "root.nodes.review.nodes.checks=builder-host", "--json",
+                    cwd=repo, worker_state=coord_state,
+                )
+            self.assertNotEqual(refused_plan.returncode, 0, refused_plan.stdout)
+            self.assertIn("Direct cluster placement requires an implementation Task preview",
+                          refused_plan.stderr)
+
+            # When pre-Gate implement fails and suppresses root.nodes.review.nodes.checks,
+            # downstream optional-input nodes (root.nodes.review.nodes.reduce) must NOT record
+            # an invocation during ComputeBefore.
+            suppressed_ticket = root / "suppressed-ticket.json"
+            suppressed_ticket.write_text(json.dumps({
+                "task_id": "dist-suppressed-gate",
+                "kind": "implement",
+                "verification": "review",
+                "goal": "Create fixture.txt with done",
+            }), encoding="utf-8")
+            with patch.dict(os.environ, {"PATH": f"{codex_bin}{os.pathsep}{os.environ['PATH']}"}):
+                plan = json.loads(trial.require(trial.invoke(
+                    "task", "plan", "--file", str(suppressed_ticket), "--context", "lab",
+                    "--require-host", "root.nodes.review.nodes.checks=builder-host", "--json",
+                    cwd=repo, worker_state=coord_state,
+                )))
+                trial.require(trial.invoke(
+                    "task", "run", "dist-suppressed-gate", "--confirm-plan", plan["plan_id"],
+                    "--context", "lab", "--json",
+                    cwd=repo, worker_state=coord_state,
+                ))
+            worker_state = root / "worker-compute-suppressed"
+            (auth_dir / "fail-implement").write_text("1\n", encoding="utf-8")
+            failed = run_worker_with_config(
+                trial, trial.args.config, codex_bin, "dist-suppressed-gate", "compute", 1,
+                worker_state,
+            )
+            self.assertNotEqual(failed.returncode, 0, failed.stdout)
+            self.assertIn("did not reach its Gate", failed.stderr)
+            # Inspect the worker's local compute Store to prove reduce never recorded an invocation.
+            cas_dirs = list(worker_state.rglob("compute-1/cas/objects"))
+            self.assertEqual(len(cas_dirs), 1, cas_dirs)
+            for obj_file in cas_dirs[0].rglob("*"):
+                if not obj_file.is_file():
+                    continue
+                raw = obj_file.read_bytes()
+                if b"af/TaskInvocation@1" in raw:
+                    inv = json.loads(raw)
+                    self.assertNotEqual(
+                        inv.get("payload", {}).get("node"),
+                        "root.nodes.review.nodes.reduce",
+                        f"downstream reduce recorded an invocation despite suppressed gate: {inv}",
+                    )
+
 
 class ReplicaConcurrency(unittest.TestCase):
-    """P0 regression guard (PR #1312): concurrent replica Store + parallel Fetch serialization."""
+    """Client concurrency guard: parallel `af cluster artifacts fetch` + concurrent `publish`.
+
+    Exercises end-to-end client read-pin slot handling and concurrent transfers over a
+    POSIX-locked wire; production server-side `Mount::lock` (`LockMode::Shared`/`Exclusive` and
+    bounded `LOCK_WAIT`) is directly tested in
+    `crates/af/src/cluster/artifacts/replica.rs::tests::replica_lock_allows_concurrent_reads_serializes_writes_and_bounds_wait`.
+    """
 
     def test_concurrent_replica_store_and_fetch_without_contention(self):
         with cluster_trial(locked_wire=True) as (trial, root):
@@ -721,6 +806,7 @@ class LargeBundleCeiling(unittest.TestCase):
                 trial.require(trial.invoke(*args, cwd=repo, git=True))
 
             coord_state = root / "coord-state"
+            register_workers(trial)
             plan = json.loads(trial.require(trial.invoke(
                 "task", "plan", "--file", "ticket.json", "--context", "lab",
                 "--require-host", "root.nodes.check=builder-host", "--json",
@@ -734,9 +820,41 @@ class LargeBundleCeiling(unittest.TestCase):
             input_pkg = confirmed["execution"]["input"]
             self.assertGreater(input_pkg["length"], 64 * 1024 * 1024)
             fetched_path = root / "large-input.json"
-            fetched = success(trial.artifact("fetch", input_pkg["version"], str(fetched_path)))
+            fetch_reply = trial.artifact("fetch", input_pkg["version"], str(fetched_path))
+            fetched = success(fetch_reply)
             self.assertEqual(fetched["object"], input_pkg)
             self.assertEqual(fetched_path.stat().st_size, input_pkg["length"])
+
+            # Run the compute worker on the >64 MiB input so a real candidate bundle referencing
+            # the >64 MiB input is published and validated against the published wire schemas.
+            trial.require(trial.invoke(
+                "cluster", "worker", "run", "pagination-cli", "--context", "lab",
+                "--worker", "compute", "--epoch", "1",
+                worker_state=root / "worker-compute",
+            ))
+            after_compute = json.loads(trial.require(trial.invoke(
+                "task", "show", "pagination-cli", "--context", "lab", "--json",
+            )))
+            candidate_pkg = after_compute["execution"]["stage"]["candidate"]["package"]
+            self.assertGreater(candidate_pkg["length"], 64 * 1024 * 1024)
+            candidate_path = root / "large-candidate.json"
+            success(trial.artifact("fetch", candidate_pkg["version"], str(candidate_path)))
+            evidence_dir = os.environ.get("AF_E2E_DISTRIBUTED_EVIDENCE")
+            if evidence_dir:
+                ev = Path(evidence_dir)
+                (ev / "status.json").write_text(json.dumps(after_compute), encoding="utf-8")
+                (ev / "fetch.json").write_text(json.dumps(fetch_reply), encoding="utf-8")
+                # Keep schema-checked metadata without duplicating the 67 MiB object values.
+                cand_bundle = json.loads(candidate_path.read_bytes())
+                (ev / "candidate-bundle.json").write_text(
+                    json.dumps({
+                        "schema": cand_bundle["schema"],
+                        "binding": cand_bundle["binding"],
+                        "events": cand_bundle["events"],
+                        "objects": {},
+                    }),
+                    encoding="utf-8",
+                )
 
             # Artifacts exceeding the 256 MiB ceiling are still refused fail-closed.
             oversized = root / "oversized.bin"

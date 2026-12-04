@@ -2042,9 +2042,7 @@ fn start_captured(
         (Some(selection), None) => {
             let direct_implementation = matches!(
                 profile,
-                TaskKindProfile::Implementation
-                    | TaskKindProfile::ReviewedImplementation
-                    | TaskKindProfile::RepairAllowedImplementation
+                TaskKindProfile::Implementation | TaskKindProfile::ReviewedImplementation
             );
             if !direct_implementation || !options.plan_only {
                 return Err(

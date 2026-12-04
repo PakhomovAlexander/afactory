@@ -231,9 +231,7 @@ fn direct_profile(
     let profile = selected_profile(compiler, authority, &revision.kind, verification)?;
     if !matches!(
         profile,
-        TaskKindProfile::Implementation
-            | TaskKindProfile::ReviewedImplementation
-            | TaskKindProfile::RepairAllowedImplementation
+        TaskKindProfile::Implementation | TaskKindProfile::ReviewedImplementation
     ) {
         return Err("Direct execution requires the native implementation profile".into());
     }
