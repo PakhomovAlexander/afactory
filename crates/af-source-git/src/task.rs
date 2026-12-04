@@ -144,16 +144,23 @@ pub fn read_manifest(cas: &Cas, id: &str) -> Result<Manifest, String> {
     }
     let manifest: Manifest = serde_json::from_value(cas.get_json(id).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    manifest.validate().map_err(|e| e.to_string())?;
+    validate_manifest_paths(&manifest)?;
     for entry in &manifest.entries {
-        if crate::git_refuses_path(&crate::decode_path(&entry.path), entry.kind) {
-            return Err("Task tree contains Git administration paths".into());
-        }
         if cas.verify(&entry.content).map_err(|e| e.to_string())? != entry.size {
             return Err("Task Manifest entry length differs from captured bytes".into());
         }
     }
     Ok(manifest)
+}
+
+fn validate_manifest_paths(manifest: &Manifest) -> Result<(), String> {
+    manifest.validate().map_err(|e| e.to_string())?;
+    for entry in &manifest.entries {
+        if crate::git_refuses_path(&crate::decode_path(&entry.path), entry.kind) {
+            return Err("Task tree contains Git administration paths".into());
+        }
+    }
+    Ok(())
 }
 
 pub fn read_snapshot(cas: &Cas, id: &str) -> Result<(TaskSnapshot, Manifest), String> {
@@ -166,10 +173,44 @@ pub fn read_snapshot(cas: &Cas, id: &str) -> Result<(TaskSnapshot, Manifest), St
     snapshot.validate(id)?;
     read_origin(cas, &snapshot.origin_id)?;
     let manifest = read_manifest(cas, &snapshot.manifest_id)?;
+    check_snapshot_manifest(&snapshot, &manifest)?;
+    Ok((snapshot, manifest))
+}
+
+/// Read metadata for a projection of an already admitted Task Snapshot. The caller must verify
+/// each blob it reads from CAS against its entry, including its length. Admission and sealing
+/// continue to use full tree validation.
+pub fn read_snapshot_for_projection(cas: &Cas, id: &str) -> Result<Manifest, String> {
+    const MAX_RECORD_BYTES: u64 = 8 * 1024;
+    const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
+    let read = |id, limit| cas.get_bounded(id, limit).map_err(|e| e.to_string());
+    let snapshot: TaskSnapshot =
+        serde_json::from_slice(&read(id, MAX_RECORD_BYTES)?).map_err(|e| e.to_string())?;
+    snapshot.validate(id)?;
+    let origin: TaskSourceOrigin =
+        serde_json::from_slice(&read(&snapshot.origin_id, MAX_RECORD_BYTES)?)
+            .map_err(|e| e.to_string())?;
+    origin.validate()?;
+    let manifest: Manifest =
+        serde_json::from_slice(&read(&snapshot.manifest_id, MAX_MANIFEST_BYTES)?)
+            .map_err(|e| e.to_string())?;
+    validate_manifest_paths(&manifest)?;
+    if manifest
+        .entries
+        .iter()
+        .any(|entry| !is_digest(&entry.content))
+    {
+        return Err("Task Manifest contains an invalid blob identity".into());
+    }
+    check_snapshot_manifest(&snapshot, &manifest)?;
+    Ok(manifest)
+}
+
+fn check_snapshot_manifest(snapshot: &TaskSnapshot, manifest: &Manifest) -> Result<(), String> {
     if manifest.content_digest() != snapshot.content_digest {
         return Err("Task Snapshot content differs from its Manifest".into());
     }
-    Ok((snapshot, manifest))
+    Ok(())
 }
 
 pub fn capture_snapshot(

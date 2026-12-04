@@ -106,7 +106,23 @@ impl WorkerModelAdapter for KimiWorker {
             ));
         }
         let (edits, input) = if access == WorkerAccess::WriteSource {
-            let (edits, prompt) = SourceEdits::prepare(cas, workdir, &input).map_err(refuse)?;
+            let live = || {
+                if cancellation.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Err(RunnerError::Refused(
+                        "Kimi Worker was cancelled before process start".into(),
+                    ));
+                }
+                if deadline.is_none_or(|end| std::time::Instant::now() >= end) {
+                    return Err(RunnerError::TimedOut {
+                        after_ms: timeout.as_millis().try_into().unwrap_or(u64::MAX),
+                    });
+                }
+                Ok(())
+            };
+            let projected =
+                SourceEdits::prepare(cas, workdir, &input, || live().map_err(|e| e.to_string()));
+            live().map_err(unstarted)?;
+            let (edits, prompt) = projected.map_err(refuse)?;
             (Some(edits), prompt)
         } else {
             (None, input)

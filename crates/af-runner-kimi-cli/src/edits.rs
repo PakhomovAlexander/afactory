@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use af_contracts::path::{decode_path, encode_path, is_valid_repo_path};
 use af_runner::task::{WORKER_REPLY_FORMAT, WorkerContract, WorkerRequest};
-use af_source_git::task::{SOURCE_TREE_V1, SourceTree, read_snapshot};
+use af_source_git::task::{SOURCE_TREE_V1, SourceTree, read_snapshot_for_projection};
 use af_source_git::{EntryKind, Manifest, digest_bytes, git_refuses_path};
 use af_store::Cas;
 use rustix::fs::{
@@ -18,8 +18,8 @@ use rustix::fs::{
 use rustix::io::Errno;
 use serde::Deserialize;
 
-const MAX_FILE_BYTES: u64 = 16 * 1024;
-const MAX_CONTEXT_BYTES: usize = 64 * 1024;
+mod projection;
+use projection::{MAX_BLOB_BYTES, MAX_FILE_BYTES, MAX_SPAN_BYTES, PresentedFile};
 const MAX_EDITS: usize = 32;
 const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -30,7 +30,12 @@ const INSTRUCTIONS: &str = r#"Propose source edits and the typed Worker reply in
 {"changes":[{"path":"docs/example.md","before":null,"text":"new content"}],"reply":{"schema":"af.worker-reply/1","outputs":{"PORT":[PAYLOAD]}}}
 Use the supplied source paths and text. For an existing file, set before to its supplied digest.
 Use null before to create a file in an existing directory and null text to delete an existing file.
-Use complete UTF-8 file contents and at most 32 changes. The host applies the edits. Return the
+For a source entry with offset, edit only within its excerpt. Echo its offset and full file digest:
+{"path":"src/example.rs","before":"sha256:...","span":{"offset":123,"before":"old text"},"text":"new text"}
+The old text must be within the excerpt and unique in its file.
+Include surrounding text in both old and replacement text if needed to identify the edit.
+Use an empty replacement to remove text. For entries without offset, use complete UTF-8 contents.
+Use at most 32 changes, one per path. The host applies the edits. Return the
 declared model output ports only in reply. The host creates the candidate.
 
 Worker request:
@@ -39,7 +44,7 @@ Worker request:
 pub(super) struct SourceEdits {
     workdir: PathBuf,
     root: OwnedFd,
-    shown: BTreeMap<String, (String, EntryKind)>,
+    shown: BTreeMap<String, PresentedFile>,
     manifest: Manifest,
     contract: WorkerContract,
 }
@@ -59,6 +64,15 @@ struct Edit {
     before: Option<String>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     text: Option<String>,
+    #[serde(default, deserialize_with = "af_contracts::task::present_option")]
+    span: Option<SpanEdit>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpanEdit {
+    offset: usize,
+    before: String,
 }
 
 struct CheckedEdit {
@@ -73,6 +87,7 @@ impl SourceEdits {
         cas: &Cas,
         workdir: &Path,
         input: &str,
+        check_live: impl Fn() -> Result<(), String>,
     ) -> Result<(Self, String), String> {
         if input.len() > crate::MAX_REQUEST_BYTES {
             return Err("Kimi source request exceeds the CLI byte bound".into());
@@ -91,64 +106,15 @@ impl SourceEdits {
         {
             return Err("Kimi source input disagrees with its Snapshot".into());
         }
-        let (_, manifest) = read_snapshot(cas, &source_tree.snapshot_id)?;
-        let contract = WorkerContract::capture(cas, serde_json::json!({}), request.output_schemas)?;
+        let manifest = read_snapshot_for_projection(cas, &source_tree.snapshot_id)?;
         let root = open(workdir, DIR_FLAGS, Mode::empty()).map_err(|e| e.to_string())?;
 
         let mut prompt = format!("{INSTRUCTIONS}{input}\n\nSource files (JSON lines):\n");
         if prompt.len() > crate::MAX_REQUEST_BYTES {
             return Err("Kimi source prompt exceeds the CLI byte bound".into());
         }
-        let mut shown = BTreeMap::new();
-        let limit = (prompt.len() + MAX_CONTEXT_BYTES).min(crate::MAX_REQUEST_BYTES);
-        // Prefer paths named by the Task, then files whose names match its words. The manifest
-        // and blob bounds keep the prompt deterministic, with no search tools in the CLI.
-        let words: BTreeSet<_> = input
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|word| word.len() >= 4)
-            .map(str::to_ascii_lowercase)
-            .collect();
-        let mut files: Vec<_> = manifest
-            .entries
-            .iter()
-            .filter(|entry| {
-                entry.kind != EntryKind::Symlink
-                    && entry.size <= MAX_FILE_BYTES
-                    && !entry.path.contains('%')
-                    && !entry.path.contains('\\')
-            })
-            .collect();
-        files.sort_by_cached_key(|entry| {
-            let path = entry.path.to_ascii_lowercase();
-            let name = path.rsplit('/').next().unwrap_or(&path);
-            let matches = name
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|word| words.contains(*word))
-                .count();
-            (
-                std::cmp::Reverse(input.contains(&entry.path)),
-                std::cmp::Reverse(matches),
-            )
-        });
-        for entry in files {
-            if prompt.len() >= limit || entry.size as usize > limit - prompt.len() {
-                continue;
-            }
-            let bytes = cas
-                .get_bounded(&entry.content, MAX_FILE_BYTES)
-                .map_err(|e| e.to_string())?;
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                continue;
-            };
-            let line =
-                serde_json::json!({"path": entry.path, "before": entry.content, "text": text})
-                    .to_string();
-            if line.len() < limit - prompt.len() {
-                prompt.push_str(&line);
-                prompt.push('\n');
-                shown.insert(entry.path.clone(), (entry.content.clone(), entry.kind));
-            }
-        }
+        let shown = projection::project(cas, &manifest, &request, &mut prompt, check_live)?;
+        let contract = WorkerContract::capture(cas, serde_json::json!({}), request.output_schemas)?;
         Ok((
             Self {
                 workdir: workdir.into(),
@@ -239,12 +205,14 @@ impl SourceEdits {
             })
             .map_err(|e| format!("Cannot open Kimi source edit directory: {e}"))?;
 
+        let mut preimage = Vec::new();
+        let mut range = 0..0;
         let kind = match edit.before {
             Some(expected) => {
-                let Some((digest, kind)) = self.shown.get(&edit.path) else {
+                let Some(shown) = self.shown.get(&edit.path) else {
                     return Err("Kimi source edit must name a presented source file".into());
                 };
-                if &expected != digest {
+                if expected != shown.digest {
                     return Err("Kimi source edit has a stale source digest".into());
                 }
                 let fd = openat(
@@ -257,17 +225,26 @@ impl SourceEdits {
                 let file = File::from(fd);
                 let metadata = file.metadata().map_err(|e| e.to_string())?;
                 let executable = metadata.permissions().mode() & 0o100 != 0;
-                if !metadata.is_file() || executable != (*kind == EntryKind::Executable) {
+                if !metadata.is_file() || executable != (shown.kind == EntryKind::Executable) {
                     return Err("Kimi source edit has a stale source file type".into());
                 }
-                let mut bytes = Vec::new();
-                file.take(MAX_FILE_BYTES + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|e| e.to_string())?;
-                if bytes.len() as u64 > MAX_FILE_BYTES || digest_bytes(&bytes) != expected {
+                if metadata.len() != shown.size as u64 {
                     return Err("Kimi source edit has a stale source preimage".into());
                 }
-                Some(*kind)
+                file.take(shown.size as u64 + 1)
+                    .read_to_end(&mut preimage)
+                    .map_err(|e| e.to_string())?;
+                if preimage.len() != shown.size || digest_bytes(&preimage) != expected {
+                    return Err("Kimi source edit has a stale source preimage".into());
+                }
+                range = match (shown.span.clone(), edit.span) {
+                    (None, None) => 0..shown.size,
+                    (Some(window), Some(span)) if edit.text.is_some() => {
+                        checked_span(&preimage, window, span)?
+                    }
+                    _ => return Err("Kimi source edit must use its presented edit format".into()),
+                };
+                Some(shown.kind)
             }
             None => {
                 if self
@@ -280,6 +257,7 @@ impl SourceEdits {
                         Err(Errno::NOENT)
                     )
                     || edit.text.is_none()
+                    || edit.span.is_some()
                 {
                     return Err(
                         "Kimi source creation requires an absent destination and text".into(),
@@ -291,7 +269,14 @@ impl SourceEdits {
         let replacement = edit
             .text
             .map(|text| {
-                if text.len() as u64 > MAX_FILE_BYTES {
+                let span = self
+                    .shown
+                    .get(&edit.path)
+                    .is_some_and(|file| file.span.is_some());
+                let text_limit = if span { MAX_SPAN_BYTES } else { MAX_FILE_BYTES };
+                if text.len() > text_limit
+                    || preimage.len() - range.len() + text.len() > MAX_BLOB_BYTES
+                {
                     return Err("Kimi source edit exceeds the file byte bound".into());
                 }
                 let mut staged =
@@ -304,7 +289,9 @@ impl SourceEdits {
                 staged
                     .as_file()
                     .set_permissions(std::fs::Permissions::from_mode(permissions))
+                    .and_then(|()| staged.write_all(&preimage[..range.start]))
                     .and_then(|()| staged.write_all(text.as_bytes()))
+                    .and_then(|()| staged.write_all(&preimage[range.end..]))
                     .map_err(|e| e.to_string())?;
                 Ok::<_, String>(staged)
             })
@@ -316,6 +303,27 @@ impl SourceEdits {
             replacement,
         })
     }
+}
+
+fn checked_span(
+    preimage: &[u8],
+    window: std::ops::Range<usize>,
+    span: SpanEdit,
+) -> Result<std::ops::Range<usize>, String> {
+    if span.offset != window.start || span.before.is_empty() || span.before.len() > window.len() {
+        return Err("Kimi source edit has an invalid or unpresented span".into());
+    }
+    let text = std::str::from_utf8(preimage).map_err(|e| e.to_string())?;
+    let Some(start) = text[window.clone()].find(&span.before) else {
+        return Err("Kimi source edit has a stale or unpresented span preimage".into());
+    };
+    let start = window.start + start;
+    // Include overlapping matches. Advance by one UTF-8 character, not the whole match.
+    let next = start + span.before.chars().next().unwrap().len_utf8();
+    if text.find(&span.before) != Some(start) || text[next..].contains(&span.before) {
+        return Err("Kimi source edit has an ambiguous span preimage".into());
+    }
+    Ok(start..start + span.before.len())
 }
 
 impl CheckedEdit {
@@ -390,7 +398,11 @@ mod tests {
             BTreeMap::from([("report".into(), json!({"type":"object"}))]),
         );
         let request = String::from_utf8(request.rendered().unwrap()).unwrap();
-        let prepare = || SourceEdits::prepare(&cas, &workdir, &request).unwrap().0;
+        let prepare = || {
+            SourceEdits::prepare(&cas, &workdir, &request, || Ok(()))
+                .unwrap()
+                .0
+        };
         let edit = |path: &str, digest: Value| json!({"path":path,"before":digest,"text":"New\n"});
         let valid = edit("docs/note.md", json!(before));
         let reply = |changes, port: &str| {

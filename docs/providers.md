@@ -149,9 +149,11 @@ Markdown JSON fence. Kimi Task bindings record `principal_unavailable` and promp
 usage as unknown. A format refusal ends recovery when there is no certified per-call ceiling.
 
 A source-only Worker receives a bounded text projection of its admitted Snapshot and can
-propose changes to regular UTF-8 files. AF checks those changes and applies them in the Task
-workspace before the normal native seal. The CLI has no shell access to the workspace.
-See the [source-edit decision](adr/2026-12-05-mediate-kimi-prompt-source-edits.md).
+propose changes to regular UTF-8 files. AF presents complete small files or excerpts of larger
+files selected using the Task requirements, including quoted source text. For an excerpt, the
+Worker supplies the shown offset and exact old text. AF checks the full file digest and applies
+the edit in the Task workspace before the normal native seal. The CLI has no shell access to
+the workspace. See the [source span decision](adr/2026-12-05-project-bounded-kimi-source-spans.md).
 On macOS and Linux, Kimi rotates tokens through a symlink from the disposable profile to the
 source profile's verified `oauth/` pathname.
 AF opens the source profile and OAuth directories with `O_NOFOLLOW` and checks their device and

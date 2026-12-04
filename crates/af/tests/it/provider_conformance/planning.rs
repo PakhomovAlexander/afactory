@@ -490,6 +490,33 @@ fn assert_aliases_are_not_distinct(binding: &Value) {
 
 #[test]
 fn kimi_write_source_runs_checks_on_the_native_sealed_candidate() {
+    run_kimi_source_fixture(false);
+}
+
+#[test]
+fn kimi_write_source_locates_and_seals_one_line_in_a_large_file() {
+    run_kimi_source_fixture(true);
+}
+
+fn run_kimi_source_fixture(large: bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    const TARGET: &str = "cartographer's shoreline cache";
+    const OLD_LINE: &str = "    return items  # cartographer's shoreline cache";
+    const NEW_LINE: &str =
+        "    return items[offset:offset+limit]  # cartographer's shoreline cache";
+
+    let rejected: &[(&str, &str)] = if large {
+        &[
+            ("ambiguous", "ambiguous span preimage"),
+            ("stale", "stale or unpresented span preimage"),
+            ("offset", "invalid or unpresented span"),
+            ("whole-file", "presented edit format"),
+            ("invalid-reply", "undeclared port"),
+        ]
+    } else {
+        &[("malformed", "invalid repository path")]
+    };
     let machine = Machine::new();
     let (mut registration, _, _) = machine.install_profile(&af_runner_kimi_cli::PROVIDER);
     registration["id"] = json!("kimi-personal");
@@ -508,19 +535,57 @@ fn kimi_write_source_runs_checks_on_the_native_sealed_candidate() {
         assert request['schema'] == 'af.worker-request/1'
         assert set(request['output_schemas']) == {'report'}
         assert request['inputs']['source'][0]['artifact_type'] == 'af/SourceTree@1'
-        files = {f['path']: f for f in map(json.loads, files.splitlines())}
-        original = files['pagination.py']
-        edit = {'path': 'pagination.py', 'before': original['before'],
-                'text': 'def paginate(items, offset=0, limit=2):\n    return items[offset:offset+limit]\n'}
+        assert len(files.encode()) <= 64 * 1024
+        files = [json.loads(line) for line in files.splitlines()]
         fixture = pathlib.Path(sys.argv[0]).parent
+        import traceback
+        sys.excepthook = lambda *error: (fixture / 'kimi-fixture-error').write_text(
+            ''.join(traceback.format_exception(*error)))
+        mode = (fixture / 'edit-mode').read_text()
+        requirements = request['inputs']['requirements'][0]
+        assert requirements['artifact_type'] == 'af/Requirements@1'
+        goal = requirements['payload']['text']
+        changes = []
+        port = 'report'
+        if '"' in goal:
+            phrase = goal.split('"')[1]
+            original, = [f for f in files if 'offset' in f and phrase in f['text']]
+            assert len(original['text'].encode()) <= 4096
+            assert original['offset'] > 64 * 1024
+            assert not any(f['path'].startswith('archive/') for f in files)
+            assert sum(len(f['text'].encode()) for f in files) < 16 * 1024
+            old, = [line for line in original['text'].splitlines() if phrase in line]
+            edit = {'path': original['path'], 'before': original['before'],
+                    'span': {'offset': original['offset'], 'before': old},
+                    'text': old.replace('return items', 'return items[offset:offset+limit]')}
+            assert edit['text'] != old
+            if mode == 'ambiguous':
+                edit['span']['before'] = '# chart edition'
+                assert original['text'].count(edit['span']['before']) == 1
+            elif mode == 'stale':
+                edit['span']['before'] = old + ' stale'
+            elif mode == 'offset':
+                edit['span']['offset'] += 1
+            elif mode == 'whole-file':
+                del edit['span']
+                edit['text'] = None
+            elif mode == 'invalid-reply':
+                port = 'extra'
+            changes.append(edit)
+        else:
+            original, = [f for f in files if f['path'] == 'pagination.py']
+            assert 'offset' not in original
+            changes.append({'path': original['path'], 'before': original['before'],
+                            'text': 'def paginate(items, offset=0, limit=2):\n    return items[offset:offset+limit]\n'})
+            note = {'path': 'NOTES.md', 'before': None, 'text': 'Offset and limit select one page.\n'}
+            if mode == 'malformed':
+                note['path'] = '../NOTES.md'
+            changes.append(note)
         with (fixture / 'kimi-edits').open('a') as log:
-            print('work', file=log)
-        note = {'path': 'NOTES.md', 'before': None, 'text': 'Offset and limit select one page.\n'}
-        if (fixture / 'malformed').exists():
-            note['path'] = '../NOTES.md'
+            print(mode, file=log)
         reply = '  ```json\n' + json.dumps({
-            'changes': [edit, note],
-            'reply': {'schema': 'af.worker-reply/1', 'outputs': {'report': [{'summary': 'Documented pagination'}]}}
+            'changes': changes,
+            'reply': {'schema': 'af.worker-reply/1', 'outputs': {port: [{'summary': 'Fixed the return value'}]}}
         }) + '\n```\n '
     else:
         instructions, request"#,
@@ -558,9 +623,39 @@ fn kimi_write_source_runs_checks_on_the_native_sealed_candidate() {
     crate::task_cli::load_safe_limits(&mut task["limits"]);
     task["limits"]["tokens"] = json!(65536);
     task["limits"]["max_attempts"] = json!(7);
+    let source = repo.join("pagination.py");
+    if large {
+        // An exact quote in the typed goal is the only cue distinguishing the edited file.
+        task["goal"] = json!(format!(
+            "Correct the result at \"{TARGET}\" so it returns the requested page."
+        ));
+        let padding = "# ficha 🧭 coast\r\n".repeat(5000);
+        fs::write(
+            &source,
+            format!(
+                "# chart edition\r\n{padding}# chart edition\r\n\
+                 def paginate(items, offset=0, limit=2):\r\n{OLD_LINE}\r\n{padding}"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(repo.join("NOTES.md"), "Offset and limit select a page.\n").unwrap();
+        fs::create_dir(repo.join("archive")).unwrap();
+        for number in 0..400 {
+            fs::write(
+                repo.join(format!("archive/{number:04}.txt")),
+                "Correct the requested page result before archiving.\n",
+            )
+            .unwrap();
+        }
+    }
+    let original = fs::read(&source).unwrap();
     fs::write(file, task.to_string()).unwrap();
-    task["task_id"] = json!("rejected-edit");
-    fs::write(repo.join("rejected-edit.json"), task.to_string()).unwrap();
+    for (mode, _) in rejected {
+        task["task_id"] = json!(mode);
+        fs::write(repo.join(format!("{mode}.json")), task.to_string()).unwrap();
+    }
+    fs::write(machine.bin.join("edit-mode"), "good").unwrap();
     let pipeline = repo.join(".af/task-packages/fixture/implementation/pipeline.toml");
     let mut signed: toml::Value = toml::from_str(&fs::read_to_string(&pipeline).unwrap()).unwrap();
     signed["max_attempts"] = 7.into();
@@ -581,16 +676,16 @@ fn kimi_write_source_runs_checks_on_the_native_sealed_candidate() {
         0,
         TASK_INSPECTION_FILE,
     );
-    let result = document(
-        &run(&[
-            "run",
-            "first",
-            "--confirm-plan",
-            planned["plan_id"].as_str().unwrap(),
-        ]),
-        0,
-        TASK_INSPECTION_FILE,
-    );
+    let applied = run(&[
+        "run",
+        "first",
+        "--confirm-plan",
+        planned["plan_id"].as_str().unwrap(),
+    ]);
+    if let Ok(error) = fs::read_to_string(machine.bin.join("kimi-fixture-error")) {
+        panic!("{error}");
+    }
+    let result = document(&applied, 0, TASK_INSPECTION_FILE);
     assert_eq!(result["result"]["acceptance"], "satisfied", "{result}");
     assert_eq!(result["unknown_usage_attempts"], 2, "{result}");
     let source_id = result["result"]["outputs"]["snapshot"]["artifact_ids"][0]
@@ -599,14 +694,40 @@ fn kimi_write_source_runs_checks_on_the_native_sealed_candidate() {
     let cas =
         crate::common::open_existing_task_cas(repo.with_extension("store").join("cas")).unwrap();
     let source = cas.get_artifact(source_id).unwrap();
-    let (_, manifest) =
+    let (snapshot, manifest) =
         af_source_git::task::read_snapshot(&cas, source.payload["snapshot_id"].as_str().unwrap())
             .unwrap();
-    assert_eq!(
-        cas.get(&manifest.get("NOTES.md").unwrap().content).unwrap(),
-        b"Offset and limit select one page.\n"
-    );
-    assert!(!repo.join("NOTES.md").exists());
+    if large {
+        assert!(original.len() > 190 * 1024);
+        let expected = String::from_utf8(original.clone())
+            .unwrap()
+            .replacen(OLD_LINE, NEW_LINE, 1);
+        assert_ne!(expected.as_bytes(), original);
+        let changed = manifest.get("pagination.py").unwrap();
+        assert_eq!(changed.kind, af_source_git::EntryKind::Executable);
+        assert_eq!(cas.get(&changed.content).unwrap(), expected.as_bytes());
+        let (_, base) = af_source_git::task::read_snapshot(
+            &cas,
+            snapshot.parent_snapshot_id.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(base.entries.len(), manifest.entries.len());
+        assert_eq!(
+            base.entries
+                .iter()
+                .zip(&manifest.entries)
+                .filter_map(|(before, after)| (before != after).then_some(after.path.as_str()))
+                .collect::<Vec<_>>(),
+            ["pagination.py"]
+        );
+    } else {
+        assert_eq!(
+            cas.get(&manifest.get("NOTES.md").unwrap().content).unwrap(),
+            b"Offset and limit select one page.\n"
+        );
+        assert!(!repo.join("NOTES.md").exists());
+    }
+    assert_eq!(fs::read(repo.join("pagination.py")).unwrap(), original);
     assert!(!machine.auth.join("sessions").exists());
     assert_eq!(
         fs::read_to_string(machine.auth.join("credentials/kimi-code.json")).unwrap(),
@@ -617,29 +738,46 @@ fn kimi_write_source_runs_checks_on_the_native_sealed_candidate() {
         format!("{KIMI_MODEL}\n{KIMI_MODEL}\n")
     );
 
-    fs::write(machine.bin.join("malformed"), "").unwrap();
-    let planned = document(
-        &run(&["plan", "--file", "rejected-edit.json"]),
-        0,
-        TASK_INSPECTION_FILE,
-    );
-    let refused = run(&[
-        "run",
-        "rejected-edit",
-        "--confirm-plan",
-        planned["plan_id"].as_str().unwrap(),
-    ]);
-    assert!(!refused.status.success(), "{refused:?}");
-    assert!(
-        String::from_utf8_lossy(&refused.stdout).contains("invalid repository path")
-            || String::from_utf8_lossy(&refused.stderr).contains("invalid repository path"),
-        "{refused:?}"
-    );
-    assert_eq!(
-        fs::read_to_string(machine.bin.join("kimi-edits")).unwrap(),
-        "work\nwork\n",
-        "no additional call after the format refusal with unknown usage"
-    );
-    assert!(!repo.join("NOTES.md").exists());
-    assert!(!repo.parent().unwrap().join("NOTES.md").exists());
+    let mut calls = String::from("good\n");
+    for (mode, diagnostic) in rejected {
+        fs::write(machine.bin.join("edit-mode"), mode).unwrap();
+        let planned = document(
+            &run(&["plan", "--file", &format!("{mode}.json")]),
+            0,
+            TASK_INSPECTION_FILE,
+        );
+        let refused = run(&[
+            "run",
+            mode,
+            "--confirm-plan",
+            planned["plan_id"].as_str().unwrap(),
+        ]);
+        assert!(!refused.status.success(), "{refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stdout).contains(diagnostic)
+                || String::from_utf8_lossy(&refused.stderr).contains(diagnostic),
+            "{refused:?}"
+        );
+        let inspection: Value = serde_json::from_slice(&refused.stdout).unwrap();
+        assert!(inspection["result"]["outputs"].get("snapshot").is_none());
+        assert!(
+            inspection["run_reports"][0]["report"]["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|node| node["node"] == "root.nodes.seal"
+                    && node["outcome"]["kind"] == "suppressed"),
+            "{inspection}"
+        );
+        calls.push_str(mode);
+        calls.push('\n');
+        assert_eq!(
+            fs::read_to_string(machine.bin.join("kimi-edits")).unwrap(),
+            calls,
+            "no additional call after a format refusal with unknown usage"
+        );
+        assert_eq!(fs::read(repo.join("pagination.py")).unwrap(), original);
+        assert_eq!(repo.join("NOTES.md").exists(), large);
+        assert!(!repo.parent().unwrap().join("NOTES.md").exists());
+    }
 }
