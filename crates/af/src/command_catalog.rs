@@ -545,6 +545,12 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ("af doctor", READS),
     ("af help", READS),
     ("af schema show", READS),
+    // The offline AFL commands dispatch before AF's self-management and Store setup.
+    ("af lang init", writes(&[(Files, None)])),
+    ("af lang pkg lock", writes(&[(Files, None)])),
+    ("af lang validate", READS),
+    ("af lang check", READS),
+    ("af lang compile", READS),
     ("af project show", READS),
     ("af report record", writes(&[(Machine, None)])),
     ("af report collection-scenario", READS),

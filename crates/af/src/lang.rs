@@ -17,19 +17,22 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: PackageCommand,
     },
-    /// Verify an AFL source file offline
+    /// Verify an AFL source file offline, like check
     Validate(SourceArgs),
     /// Verify an AFL source file offline
     Check(SourceArgs),
-    /// Verify and emit identity IR with its source map
+    /// Verify offline and print identity IR with its source map as JSON
     Compile(SourceArgs),
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct InitArgs {
+    /// Destination AFL source file
     file: PathBuf,
+    /// Built-in quickstart recipe
     #[arg(long)]
     from: String,
+    /// Print the created paths as JSON
     #[arg(long)]
     json: bool,
 }
@@ -38,7 +41,9 @@ pub(crate) struct InitArgs {
 pub(crate) enum PackageCommand {
     /// Rebuild afl.lock from an AFL source file, without accessing a registry
     Lock {
+        /// AFL source file next to the lock
         file: PathBuf,
+        /// Print the lock path and closure digest as JSON
         #[arg(long)]
         json: bool,
     },
@@ -48,16 +53,19 @@ pub(crate) enum PackageCommand {
 pub(crate) struct SourceArgs {
     /// AFL source file
     file: PathBuf,
-    /// Print structured diagnostics and status
+    /// Print diagnostics and verification status as JSON
     #[arg(long)]
     json: bool,
     /// Optimizer mode
     #[arg(long, value_enum, default_value = "none")]
     opt: Optimizer,
+    /// Read an offline policy file
     #[arg(long)]
     policy: Option<PathBuf>,
+    /// Read an offline environment file without resolving credentials
     #[arg(long)]
     env: Option<PathBuf>,
+    /// Trust file input refused pending authenticated machine admission
     #[arg(long)]
     trust: Option<PathBuf>,
 }

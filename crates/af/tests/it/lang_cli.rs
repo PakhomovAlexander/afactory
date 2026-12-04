@@ -6,28 +6,79 @@ const QUICKSTART: &str = include_str!("../../../afl-lang/tests/fixtures/quicksta
 const MISSING: &str = include_str!("../../../afl-ir/tests/fixtures/missing-authorized-choices.afl");
 
 #[test]
+fn generated_reference_lists_the_offline_commands_and_their_effects() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let help = |args: &[&str]| {
+        let output = af().current_dir(dir.path()).args(args).output().unwrap();
+        serde_json::from_str::<Value>(&success(output)).unwrap()
+    };
+    let document = help(&["help", "lang", "--json"]);
+    assert_eq!(document, help(&["help", "--json", "lang"]));
+    valid(&validator("command-catalog-v1.json"), &document);
+    assert_eq!(document["scope"], "af lang");
+
+    let expected = [
+        ("af lang", None),
+        (
+            "af lang init",
+            Some(json!([{"state": "files", "when": null}])),
+        ),
+        ("af lang pkg", None),
+        (
+            "af lang pkg lock",
+            Some(json!([{"state": "files", "when": null}])),
+        ),
+        ("af lang validate", Some(json!([]))),
+        ("af lang check", Some(json!([]))),
+        ("af lang compile", Some(json!([]))),
+    ];
+    let commands = document["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), expected.len());
+    for (command, (name, writes)) in commands.iter().zip(expected) {
+        assert_eq!(command["command"], name);
+        assert_eq!(command["runnable"], writes.is_some());
+        let effects = writes.map_or(
+            Value::Null,
+            |writes| json!({"tokens": "free", "charges_when": null, "writes": writes, "human": []}),
+        );
+        assert_eq!(command["effects"], effects, "{name}");
+    }
+}
+
+#[test]
 fn check_and_compile_quickstart_are_offline() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("quick.afl");
     std::fs::write(&file, QUICKSTART).unwrap();
-    // A deliberately unusable Store location and pinned-release selector must
-    // remain untouched. Only the source file needs to be available.
+    // AF state and data paths are writable but initially absent. A pinned
+    // release selector would fail if these commands entered self-management.
+    let state = dir.path().join("state");
+    let data = dir.path().join("data");
     let run = |args: &[&str]| {
         af().current_dir(dir.path())
             .env("AF_VERSION", "unavailable")
-            .env("XDG_STATE_HOME", &file)
+            .env("XDG_STATE_HOME", &state)
+            .env("XDG_DATA_HOME", &data)
             .args(args)
             .output()
             .unwrap()
     };
     let check = run(&["lang", "check", "--json", "quick.afl"]);
     assert!(check.status.success(), "{}", err(&check));
+    let reordered = run(&["lang", "check", "quick.afl", "--json"]);
+    assert!(reordered.status.success(), "{}", err(&reordered));
+    assert_eq!(check.stdout, reordered.stdout);
     let check: Value = serde_json::from_str(&out(&check)).unwrap();
     valid(&validator("afl-diagnostics-v1.json"), &check);
     assert_eq!(check["schema"], "afl/diagnostics@1");
     assert_eq!(check["error_count"], 0);
     let compile = run(&["lang", "compile", "quick.afl", "--opt=none", "--json"]);
     assert!(compile.status.success(), "{}", err(&compile));
+    let default_output = run(&["lang", "compile", "--opt=none", "quick.afl"]);
+    assert!(default_output.status.success(), "{}", err(&default_output));
+    assert_eq!(compile.stdout, default_output.stdout);
     let compile: Value = serde_json::from_str(&out(&compile)).unwrap();
     valid(&validator("afl-ir-v1.json"), &compile["ir"]);
     valid(&validator("afl-sourcemap-v1.json"), &compile["source_map"]);
@@ -41,6 +92,8 @@ fn check_and_compile_quickstart_are_offline() {
         compile["ir"]["ir_digest"],
         compile["source_map"]["ir_digest"]
     );
+    assert!(!state.exists());
+    assert!(!data.exists());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
@@ -96,7 +149,17 @@ fn init_preserves_occupied_directory_and_lock_reproduces_offline() {
         "@af/review/quick_pr_check",
     ];
     let reply: Value = serde_json::from_str(&success(lang(root, &init))).unwrap();
-    assert_eq!(reply["files"].as_array().unwrap().len(), 6);
+    assert_eq!(
+        reply["files"],
+        serde_json::json!([
+            "quick.afl",
+            "./quick.afl.sim.json",
+            "./afl.env.example.toml",
+            "./afl-policy.example.toml",
+            "./afl-trust.example.toml",
+            "./afl.lock"
+        ])
+    );
     assert_eq!(
         std::fs::read_to_string(root.join("quick.afl")).unwrap(),
         QUICKSTART
@@ -131,10 +194,15 @@ fn init_preserves_occupied_directory_and_lock_reproduces_offline() {
 
     let copy = tempfile::tempdir().unwrap();
     std::fs::write(copy.path().join("elsewhere.afl"), QUICKSTART).unwrap();
-    success(lang(
+    let reply: Value = serde_json::from_str(&success(lang(
         copy.path(),
         &["pkg", "lock", "--json", "elsewhere.afl"],
-    ));
+    )))
+    .unwrap();
+    assert_eq!(
+        reply,
+        serde_json::json!({"lock": "./afl.lock", "closure_digest": document["closure_digest"]})
+    );
     assert_eq!(
         std::fs::read(copy.path().join("afl.lock")).unwrap(),
         original

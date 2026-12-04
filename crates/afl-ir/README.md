@@ -15,6 +15,13 @@ the policy, environment, and illustrative trust templates. The current CLI reads
 and compiles source. Simulation execution and authenticated Pin commands are
 outside this release's CLI. The trust template is documentation only.
 
+Run `af help lang --json` for the generated command reference. All AFL commands
+run offline without opening an operational Store or calling a model. `init`
+writes the quickstart files and `pkg lock` writes the adjacent `afl.lock`.
+`check`, `validate`, and `compile` only read their inputs. Use `--json` for
+structured diagnostics and results on stdout. A successful `compile` always
+prints IR and its source map as JSON on stdout.
+
 You can initialize an existing directory. If any of the six output paths
 already exists, initialization refuses before writing. Each staged file is
 published without overwriting a concurrent destination. A concurrent conflict
@@ -63,9 +70,9 @@ are sorted lexically. Packages are sorted by selector. Artifacts are sorted
 by path and targets by their tagged platform identity. Source file names and
 absolute host paths are excluded. Generate the lock again after an intentional
 source or package change. Source with built-in imports alone can be checked
-without a lock. Local imports require one. When one exists, all source
-commands verify it. Pin consumers can use the same loader with a required
-closure digest from authenticated Pin data.
+without a lock. Local imports require one. When one exists, `check`,
+`validate`, and `compile` verify it. Pin consumers can use the same loader
+with a required closure digest from authenticated Pin data.
 
 ## Policy and environment
 
