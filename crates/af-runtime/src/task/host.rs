@@ -975,15 +975,18 @@ impl<'a> CapturedTaskHost<'a> {
                         .into(),
                 ));
             }
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|e| e.to_string())?
-                .as_millis() as u64;
-            let remaining = attempt
-                .host_deadline_unix_ms()
-                .checked_sub(now)
-                .filter(|ms| *ms > 0)
-                .ok_or("Worker deadline expired before process start")?;
+            let remaining_ms = || -> Result<u64, String> {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|e| e.to_string())?
+                    .as_millis() as u64;
+                attempt
+                    .host_deadline_unix_ms()
+                    .checked_sub(now)
+                    .filter(|ms| *ms > 0)
+                    .ok_or_else(|| "Worker deadline expired before process start".into())
+            };
+            let _ = remaining_ms()?;
             let (result, sandbox) = if let (Some(development), WorkerTransport::Command(command)) =
                 (&worker.development, &worker.transport)
             {
@@ -1040,10 +1043,14 @@ impl<'a> CapturedTaskHost<'a> {
                                     .into();
                             }
                         }
+                        let runtime_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+                        // Recompute after staging package files so setup time cannot push
+                        // process execution past `attempt.host_deadline_unix_ms()`.
+                        let remaining = remaining_ms()?;
                         af_runner::task::invoke_command(
                             cas,
                             sandbox.root(),
-                            tempfile::tempdir().map_err(|e| e.to_string())?.path(),
+                            runtime_dir.path(),
                             &command,
                             &worker.contract,
                             attempt.context_id(),
@@ -1066,6 +1073,7 @@ impl<'a> CapturedTaskHost<'a> {
                         } else {
                             vec![]
                         };
+                        let remaining = remaining_ms()?;
                         af_runner::task::invoke_model_with_activity(
                             cas,
                             sandbox.root(),

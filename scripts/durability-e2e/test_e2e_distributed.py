@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -989,11 +990,15 @@ class CrossHostClockSkew(unittest.TestCase):
                 manifest_path.read_text(encoding="utf-8").replace("wall_ms = 5000", "wall_ms = 1500"),
                 encoding="utf-8",
             )
-            # Sleep 4.5 s: well above the 1.5 s declared Attempt wall, but well below the
-            # 11.5 s window that would exist if the 10 s clock-floor lag leaked into Worker timeout.
+            # Emit a deterministic marker and write pagination.py BEFORE sleeping 4.5 s so the
+            # test proves the slow Worker actually launched and was killed by its 1.5 s Attempt
+            # wall rather than failing before startup (or running for 11.5 s under 10 s lag).
             (impl_dir / "worker.py").write_text(
                 "import json, sys, time\n"
                 "json.load(sys.stdin)\n"
+                "open('pagination.py', 'w').write('# SLOW_WORKER_STARTED\\n')\n"
+                "sys.stderr.write('SLOW_WORKER_STARTED\\n')\n"
+                "sys.stderr.flush()\n"
                 "time.sleep(4.5)\n"
                 "open('pagination.py', 'w').write('def paginate(items, offset=0, limit=2):\\n    return items[offset:offset+limit]\\n')\n"
                 "print(json.dumps({'schema': 'af.worker-reply/1', 'outputs': {'report': [{'summary': 'too slow'}]}}))\n",
@@ -1038,11 +1043,12 @@ class CrossHostClockSkew(unittest.TestCase):
             )))
             self._shift_input_bundle_forward(root, confirmed, 10_000)
 
+            worker_state = root / "worker-compute"
             started = time.monotonic()
             compute_res = trial.invoke(
                 "cluster", "worker", "run", "pagination-cli", "--context", "lab",
                 "--worker", "compute", "--epoch", "1",
-                worker_state=root / "worker-compute",
+                worker_state=worker_state,
             )
             elapsed = time.monotonic() - started
             after = json.loads(trial.require(trial.invoke(
@@ -1050,6 +1056,7 @@ class CrossHostClockSkew(unittest.TestCase):
             )))
             # The 1.5 s Attempt wall must kill the 4.5 s worker well before it could finish;
             # it must NEVER produce a candidate stage.
+            self.assertNotEqual(compute_res.returncode, 0, compute_res.stdout)
             self.assertNotIn(
                 "candidate",
                 after.get("execution", {}).get("stage", {}),
@@ -1061,6 +1068,67 @@ class CrossHostClockSkew(unittest.TestCase):
             self.assertLess(
                 elapsed, 8.0,
                 f"expected 1.5s Attempt wall enforcement, but worker took {elapsed:.2f}s",
+            )
+            # Prove the slow Worker actually launched and settled specifically with
+            # `cause == "attempt_wall"` rather than failing during unpack, lease, or startup.
+            sqlite_files = list(worker_state.rglob("events.sqlite"))
+            self.assertTrue(sqlite_files, f"missing worker task journal under {worker_state}")
+            db_path = sqlite_files[0]
+            cas_root = db_path.parent / "cas"
+
+            def read_cas(digest):
+                hex_part = digest.split(":", 1)[1]
+                path = cas_root / "objects" / hex_part[:2] / hex_part[2:]
+                self.assertTrue(path.is_file(), f"missing CAS object {digest} at {path}")
+                return path.read_bytes()
+
+            with sqlite3.connect(db_path) as conn:
+                rows = conn.execute(
+                    "SELECT type, payload FROM events ORDER BY sequence"
+                ).fetchall()
+            started_attempt = False
+            wall_diag = None
+            raw_ids = []
+            for event_type, payload_text in rows:
+                payload = json.loads(payload_text)
+                change = payload.get("change")
+                if not isinstance(change, dict) or change.get("kind") != "execution_recorded":
+                    continue
+                record = json.loads(read_cas(change["record_id"])).get("payload", {})
+                if record.get("kind") == "started":
+                    started_attempt = True
+                elif record.get("kind") == "settled":
+                    result = record.get("result", {})
+                    if result.get("kind") == "failed" and result.get("diagnostic_id"):
+                        wall_diag = json.loads(read_cas(result["diagnostic_id"]))
+                    raw_ids.extend(record.get("raw_artifact_ids", []))
+            self.assertTrue(started_attempt, "Attempt never started before compute worker exited")
+            self.assertIsNotNone(wall_diag, "settled Attempt lacked a failure diagnostic")
+            self.assertEqual(
+                wall_diag.get("cause"),
+                "attempt_wall",
+                f"expected attempt_wall diagnostic, got {wall_diag}",
+            )
+            # Confirm the slow Worker process genuinely ran (captured stderr or partial tree).
+            worker_evidence = b"".join(read_cas(aid) for aid in raw_ids)
+            saw_marker = b"SLOW_WORKER_STARTED" in worker_evidence
+            if not saw_marker:
+                for aid in raw_ids:
+                    try:
+                        env = json.loads(read_cas(aid))
+                    except ValueError:
+                        continue
+                    partial_id = env.get("payload", {}).get("partial_candidate_id")
+                    if partial_id:
+                        partial_env = json.loads(read_cas(partial_id))
+                        for entry in partial_env.get("payload", {}).get("files", []):
+                            if entry.get("path") == "pagination.py" and entry.get("content_id"):
+                                if b"SLOW_WORKER_STARTED" in read_cas(entry["content_id"]):
+                                    saw_marker = True
+                                    break
+            self.assertTrue(
+                saw_marker,
+                f"no evidence that slow Worker launched before Attempt wall (raw_ids={raw_ids}, diag={wall_diag})",
             )
 
 
