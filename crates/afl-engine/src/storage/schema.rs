@@ -179,6 +179,8 @@ fn open_admitted(location: &Location) -> Result<Store> {
         .stat("")?
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
     check_entries(location, &identity)?;
+    #[cfg(target_os = "linux")]
+    location.require_writable_main()?;
     let path = location.anchored_directory()?.join(location.name());
 
     validate_admission(location, &path, &identity)?;
@@ -200,7 +202,7 @@ fn open_admitted(location: &Location) -> Result<Store> {
     conn.pragma_update(None, "foreign_keys", true)?;
     Ok(Store {
         conn,
-        _directory: location.directory.clone(),
+        _location: location.clone(),
     })
 }
 

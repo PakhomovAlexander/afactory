@@ -4,6 +4,12 @@ AFL retains the admitted parent directory while SQLite holds the Store open. Its
 VFS keeps the directory anchor in SQLite's path and verifies the main file's open descriptor.
 The bundled Unix VFS supplies POSIX locking, live shared memory and no-follow leaf opens.
 
+On Linux, admission checks the held directory for a read-only mount and verifies write access to
+the main file before opening a writable connection. Linux `/proc/self/fdinfo` supplies the
+mount ID of the held descriptor. A shared directory handle is scoped to its mount, device and
+inode. Handles for the same directory on different writable mounts have separate descriptors that
+stay live while the directory is in use, because SQLite can retain the first opener's SHM path.
+
 Admission checks the WAL header and frame checksum chain before asking SQLite to recover the
 committed view with a private in-memory WAL index. The probe opens main and WAL read-only,
 uses no on-disk scratch and leaves the live SHM alone. If main or WAL changes during the probe,
@@ -14,6 +20,16 @@ Admission permits a main database of up to 1 GiB and a WAL of up to 256 MiB. It 
 frames in order with a 64 KiB buffer and one frame of up to 64 KiB plus its header. SQLite
 recovers the WAL into at most 4 MiB of private index pages and checks the database in place.
 Contention retries, frame validation and SQLite query progress share a five-second deadline.
+
+Replacing the native adapter still requires a safe SQLite interface that preserves an anchored
+path for the main file and all companions, checks the file SQLite actually opened, and can read
+a bounded WAL snapshot without changing its shared index. The standard Unix VFS resolves
+`/proc/self/fd` symlinks during pathname expansion. SQLite's `NOFOLLOW` open flag refuses
+that spelling. The private-directory identity checks in
+[ADR-0167](../../../docs/adr/0167-bound-every-supervisor-wait-and-verify-only-what-was-observed.md)
+can protect a pathname operation, while SQLite also needs a stable name for sidecar operations
+after the directory moves. Exclusive WAL locking uses a heap index but cannot serve a concurrent,
+non-mutating probe of a live Store.
 
 ## macOS and Linux regression commands
 
@@ -37,3 +53,14 @@ after a main-file replacement, concurrent access and preservation of process-own
 Disposable SQLite fixtures exercise malformed WAL and recovery from a committed prefix
 followed by spilled and partial frames. A child process opens a live WAL greater than
 5 MiB three times and verifies the WAL-only row while its temporary directory is unusable.
+
+To exercise bind aliases, expose one empty disposable fixture directory at `/rw` and `/peer`
+with write access and at `/ro` with read-only access inside the test container. Use a non-root
+runner with write access to the fixture through the writable mounts. Run the separate test
+selection in that container with the same pinned toolchain and nextest profile.
+
+```sh
+AFL_TEST_STORE_RW=/rw AFL_TEST_STORE_RO=/ro AFL_TEST_STORE_PEER=/peer \
+  cargo nextest run --workspace --locked --profile ci --run-ignored ignored-only \
+  -E 'binary_id(afl-engine::storage) & test(=linux_bind_mounts_preserve_store_authority)'
+```

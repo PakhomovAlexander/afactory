@@ -9,7 +9,7 @@ mod schema;
 mod wal;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::{fs::File, io, path::Path, sync::Arc};
+use std::{io, path::Path};
 
 /// On-disk format identity.
 pub const STORE_ID: &str = "afl/store@20";
@@ -158,7 +158,7 @@ struct StoredEffect {
 pub struct Store {
     // SQLite must close before its directory descriptor is released.
     conn: Connection,
-    _directory: Arc<File>,
+    _location: path::Location,
 }
 
 impl Store {

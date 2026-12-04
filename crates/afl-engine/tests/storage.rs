@@ -478,6 +478,82 @@ fn live_store_follows_its_directory_after_rename() {
     assert_eq!(fingerprint(&original), before);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn read_only_main_is_refused_while_sqlite_has_a_writable_handle() {
+    if nix::unistd::geteuid().is_root() {
+        return; // A privileged opener can write despite the file mode.
+    }
+    let fixture = tempdir().unwrap();
+    let path = fixture.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    store.record_run("first", &header()).unwrap();
+    // SQLite can retain the closed peer's writable descriptor to preserve locks.
+    drop(Store::open(&path).unwrap());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+    let before = fingerprint(fixture.path());
+    assert!(matches!(
+        Store::open(&path),
+        Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::PermissionDenied
+    ));
+    assert_eq!(fingerprint(fixture.path()), before);
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut peer = Store::open(&path).unwrap();
+    assert_eq!(peer.run("first").unwrap(), Some(header()));
+    peer.record_run("second", &header()).unwrap();
+    assert_eq!(store.run("second").unwrap(), Some(header()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires disposable read-only and writable bind aliases; see store-validation.md"]
+fn linux_bind_mounts_preserve_store_authority() {
+    let writable = std::env::var_os("AFL_TEST_STORE_RW").unwrap();
+    let readonly = std::env::var_os("AFL_TEST_STORE_RO").unwrap();
+    let second_writable = std::env::var_os("AFL_TEST_STORE_PEER").unwrap();
+    assert!(!nix::unistd::geteuid().is_root());
+    let fixture = tempfile::tempdir_in(writable).unwrap();
+    let name = fixture.path().file_name().unwrap();
+    let readonly = Path::new(&readonly).join(name);
+    let second_writable = Path::new(&second_writable).join(name);
+    let path = fixture.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    store.record_run("first", &header()).unwrap();
+
+    let identity = |dir: &Path| {
+        let stat = fs::metadata(dir).unwrap();
+        (stat.dev(), stat.ino())
+    };
+    assert_eq!(identity(fixture.path()), identity(&readonly));
+    assert_eq!(identity(fixture.path()), identity(&second_writable));
+    let denied = fs::File::create(readonly.join("mount-control")).unwrap_err();
+    assert_eq!(denied.raw_os_error(), Some(nix::libc::EROFS));
+
+    let before = fingerprint(fixture.path());
+    for result in [
+        Store::open(readonly.join("store.sqlite")),
+        Store::create(readonly.join("new.sqlite")),
+    ] {
+        assert!(matches!(
+            result,
+            Err(Error::Io(err)) if err.raw_os_error() == Some(nix::libc::EROFS)
+        ));
+    }
+    assert_eq!(fingerprint(fixture.path()), before);
+
+    let mut peer = Store::open(second_writable.join("store.sqlite")).unwrap();
+    assert_eq!(peer.run("first").unwrap(), Some(header()));
+    drop(store);
+    peer.record_run("second", &header()).unwrap();
+    drop(peer);
+    assert_eq!(fs::read_dir(fixture.path()).unwrap().count(), 1);
+    assert_eq!(
+        Store::open(path).unwrap().run("second").unwrap(),
+        Some(header())
+    );
+}
+
 #[test]
 fn constructors_and_readers_can_overlap_a_writer() {
     let dir = tempdir().unwrap();

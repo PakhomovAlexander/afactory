@@ -8,15 +8,24 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock, Weak},
+};
+
 pub(super) const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 const DIRECTORY: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
     .union(OFlag::O_NOFOLLOW)
     .union(OFlag::O_CLOEXEC);
 
+#[derive(Clone)]
 pub(super) struct Location {
     pub(super) directory: Arc<File>,
     name: OsString,
+    #[cfg(target_os = "linux")]
+    _anchors: Arc<MountAnchors>,
 }
 
 impl Location {
@@ -58,12 +67,14 @@ impl Location {
         check_directory(&stat, true)?;
         let directory = File::from(directory);
         #[cfg(target_os = "linux")]
-        let directory = share_directory(directory, &stat);
+        let (directory, _anchors) = share_directory(directory, &stat)?;
         #[cfg(not(target_os = "linux"))]
         let directory = Arc::new(directory);
         Ok(Self {
             directory,
             name: name.into(),
+            #[cfg(target_os = "linux")]
+            _anchors,
         })
     }
 
@@ -103,6 +114,22 @@ impl Location {
         &self.name
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn require_writable_main(&self) -> Result<()> {
+        use nix::unistd::{AccessFlags, faccessat};
+
+        // SQLite can reuse an already opened writable descriptor by inode.
+        // Check the named file's authority, including a file-level bind mount.
+        faccessat(
+            self.directory.as_ref(),
+            self.name.as_os_str(),
+            AccessFlags::R_OK | AccessFlags::W_OK,
+            AtFlags::AT_EACCESS | AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .map_err(io::Error::from)?;
+        Ok(())
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn anchored_directory(&self) -> Result<PathBuf> {
         use std::os::unix::fs::MetadataExt;
@@ -138,27 +165,53 @@ impl Location {
 }
 
 #[cfg(target_os = "linux")]
-fn share_directory(directory: File, stat: &FileStat) -> Arc<File> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock, Weak};
+type MountAnchors = Mutex<HashMap<u64, Arc<File>>>;
 
+#[cfg(target_os = "linux")]
+fn share_directory(directory: File, stat: &FileStat) -> Result<(Arc<File>, Arc<MountAnchors>)> {
+    use nix::sys::statvfs::{FsFlags, fstatvfs};
+    use std::os::fd::AsRawFd;
+
+    if fstatvfs(&directory)
+        .map_err(io::Error::from)?
+        .flags()
+        .contains(FsFlags::ST_RDONLY)
+    {
+        return Err(io::Error::from(Errno::EROFS).into());
+    }
+    // fdinfo identifies the mount of the held descriptor, even if the
+    // pathname used to open it has since moved.
+    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", directory.as_raw_fd()))?;
+    let mount = fdinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .and_then(|value| value.trim().parse().ok())
+        .ok_or(Error::Invalid("Store directory mount ID"))?;
     type DirectoryKey = (nix::libc::dev_t, nix::libc::ino_t);
-    static DIRECTORIES: OnceLock<Mutex<HashMap<DirectoryKey, Weak<File>>>> = OnceLock::new();
+    static DIRECTORIES: OnceLock<Mutex<HashMap<DirectoryKey, Weak<MountAnchors>>>> =
+        OnceLock::new();
     let mut directories = DIRECTORIES
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // SQLite shares a WAL index by inode and can keep the first handle's
-    // SHM pathname until the last handle closes. All handles in this
-    // directory must use the same descriptor number for that lifetime.
-    directories.retain(|_, file| file.strong_count() != 0);
+    directories.retain(|_, anchors| anchors.strong_count() != 0);
     let key = (stat.st_dev, stat.st_ino);
-    if let Some(existing) = directories.get(&key).and_then(Weak::upgrade) {
-        return existing;
-    }
-    let directory = Arc::new(directory);
-    directories.insert(key, Arc::downgrade(&directory));
-    directory
+    let entry = directories.entry(key).or_default();
+    let anchors = entry.upgrade().unwrap_or_else(|| {
+        let anchors = Arc::new(MountAnchors::default());
+        *entry = Arc::downgrade(&anchors);
+        anchors
+    });
+    drop(directories);
+    // SQLite's inode-shared WAL index can keep the first handle's SHM
+    // pathname until the last handle closes, even across writable mounts.
+    let directory = anchors
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(mount)
+        .or_insert_with(|| Arc::new(directory))
+        .clone();
+    Ok((directory, anchors))
 }
 
 fn check_length(path: &Path) -> Result<()> {
