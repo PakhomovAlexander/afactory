@@ -1073,6 +1073,19 @@ impl<'a> CapturedTaskHost<'a> {
                         } else {
                             vec![]
                         };
+                        let activity = self.activity.as_ref().and_then(|(root, task_id)| {
+                            // Other native runners explicitly remain unavailable; no sidecar
+                            // is created for an adapter without a metadata projection.
+                            (adapter.provider_kind() == "codex")
+                                .then(|| {
+                                    af_store::activity::Binding::new(root, task_id, attempt.id())
+                                        .ok()
+                                        .and_then(af_runner::activity::Sink::create)
+                                })
+                                .flatten()
+                        });
+                        // Recompute after staging model environment and activity sink so setup
+                        // cannot push invocation past `attempt.host_deadline_unix_ms()`.
                         let remaining = remaining_ms()?;
                         af_runner::task::invoke_model_with_activity(
                             cas,
@@ -1087,21 +1100,7 @@ impl<'a> CapturedTaskHost<'a> {
                             attempt.reservation().tokens,
                             &environment,
                             policy,
-                            self.activity.as_ref().and_then(|(root, task_id)| {
-                                // Other native runners explicitly remain unavailable; no sidecar
-                                // is created for an adapter without a metadata projection.
-                                (adapter.provider_kind() == "codex")
-                                    .then(|| {
-                                        af_store::activity::Binding::new(
-                                            root,
-                                            task_id,
-                                            attempt.id(),
-                                        )
-                                        .ok()
-                                        .and_then(af_runner::activity::Sink::create)
-                                    })
-                                    .flatten()
-                            }),
+                            activity,
                         )
                     }
                 };
