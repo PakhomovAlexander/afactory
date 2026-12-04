@@ -1212,7 +1212,7 @@ fn stalled_cache_persistence_releases_live_results_at_the_command_deadline() {
             start.elapsed() < Duration::from_secs(27),
             "cache delayed the briefing"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
         marker.is_file(),
@@ -2889,7 +2889,7 @@ impl Drop for PoolsHold<'_> {
         let active = self.0.path("pools-held");
         let deadline = Instant::now() + Duration::from_secs(5);
         while active.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(5));
         }
         if !std::thread::panicking() {
             assert!(!active.exists(), "forced pools command did not release");
@@ -3580,7 +3580,7 @@ impl LifecycleFixture {
         executable(
             &broker,
             &format!(
-                "#!/bin/sh\nexec /usr/bin/python3 {} {} \"$@\"\n",
+                "#!/bin/sh\nexec /usr/bin/python3 -IS {} {} \"$@\"\n",
                 quoted(&fixture),
                 quoted(server.root.path())
             ),
@@ -3590,7 +3590,7 @@ impl LifecycleFixture {
         executable(
             &disk_probe,
             &format!(
-                "#!/bin/sh\nexec /usr/bin/python3 {} {} --disk-proof \"$@\"\n",
+                "#!/bin/sh\nexec /usr/bin/python3 -IS {} {} --disk-proof \"$@\"\n",
                 quoted(&fixture),
                 quoted(server.root.path())
             ),
@@ -4002,7 +4002,7 @@ pools:
             "client exited before broker create"
         );
         assert!(Instant::now() < deadline, "broker never received create");
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(5));
     }
     require_failure(
         command(&second, "apply", "operator", &[competing])
@@ -4220,7 +4220,7 @@ pools:
                     .is_none()
             );
             assert!(Instant::now() < deadline, "broker GET did not start");
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(5));
         }
         let controller: i32 = serde_json::from_slice(&fs::read(marker).unwrap()).unwrap();
         assert!(controller > 1);
@@ -4623,7 +4623,7 @@ fn lifecycle_recovers_batch_and_releases_only_the_owned_child() {
             Instant::now() < deadline,
             "broker never received the second create"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(5));
     }
     let inspect = || as_json(run(second, "inspect", &[id]).output().unwrap());
     let pending = inspect();
@@ -5405,7 +5405,7 @@ fn mac_cluster_claim_requires_dispatch_binding_and_authenticated_epoch() {
     let af = common::af();
     success(
         Command::new("python3")
-            .arg("-IB")
+            .arg("-IBS")
             .arg(script)
             .arg(
                 "NativeAdmission.check_mac_claim_requires_dispatch_binding_and_authenticated_epoch",
