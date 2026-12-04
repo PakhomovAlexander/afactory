@@ -5,7 +5,7 @@ use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 pub(super) const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 const DIRECTORY: OFlag = OFlag::O_RDONLY
@@ -14,7 +14,6 @@ const DIRECTORY: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_CLOEXEC);
 
 pub(super) struct Location {
-    pub(super) path: PathBuf,
     pub(super) directory: File,
     name: OsString,
 }
@@ -37,43 +36,32 @@ impl Location {
             return Err(Error::Invalid("Store filename"));
         }
         let parent = absolute.parent().ok_or(Error::Invalid("Store path"))?;
-        let mut physical = PathBuf::from("/");
-        let root = open(physical.as_path(), DIRECTORY, Mode::empty()).map_err(io::Error::from)?;
-        let mut directory = root;
+        let mut directory = open("/", DIRECTORY, Mode::empty()).map_err(io::Error::from)?;
+        #[cfg(target_os = "macos")]
+        let mut at_root = true;
         for component in parent.components().skip(1) {
             check_directory(&fstat(&directory).map_err(io::Error::from)?, false)?;
             #[cfg(target_os = "macos")]
-            if physical == Path::new("/") && macos_system_alias(&directory, component.as_os_str())?
             {
-                directory = openat(&directory, "private", DIRECTORY, Mode::empty())
-                    .map_err(io::Error::from)?;
-                check_directory(&fstat(&directory).map_err(io::Error::from)?, false)?;
-                physical.push("private");
+                if at_root && macos_system_alias(&directory, component.as_os_str())? {
+                    directory = openat(&directory, "private", DIRECTORY, Mode::empty())
+                        .map_err(io::Error::from)?;
+                    check_directory(&fstat(&directory).map_err(io::Error::from)?, false)?;
+                }
+                at_root = false;
             }
             directory = openat(&directory, component.as_os_str(), DIRECTORY, Mode::empty())
                 .map_err(io::Error::from)?;
-            match component {
-                Component::ParentDir => {
-                    physical.pop();
-                }
-                _ => physical.push(component.as_os_str()),
-            }
         }
-        // SQLite opens by name for the lifetime of the connection. Exclude
-        // directories other users can rename in, and mutable shared Store parents.
         check_directory(&fstat(&directory).map_err(io::Error::from)?, true)?;
-        physical.push(name);
-        check_length(&physical)?;
         Ok(Self {
-            path: physical,
             directory: File::from(directory),
             name: name.into(),
         })
     }
 
     pub(super) fn stat(&self, suffix: &str) -> Result<Option<FileStat>> {
-        let mut name = self.name.clone();
-        name.push(suffix);
+        let name = self.entry_name(suffix);
         match fstatat(
             &self.directory,
             name.as_os_str(),
@@ -85,13 +73,55 @@ impl Location {
         }
     }
 
-    pub(super) fn read_main(&self) -> Result<File> {
+    pub(super) fn read_wal(&self) -> io::Result<File> {
+        let name = self.entry_name("-wal");
         let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-        Ok(
-            openat(&self.directory, self.name.as_os_str(), flags, Mode::empty())
-                .map_err(io::Error::from)?
-                .into(),
-        )
+        openat(&self.directory, name.as_os_str(), flags, Mode::empty())
+            .map(File::from)
+            .map_err(io::Error::from)
+    }
+
+    fn entry_name(&self, suffix: &str) -> OsString {
+        let mut name = self.name.clone();
+        name.push(suffix);
+        name
+    }
+
+    pub(super) fn name(&self) -> &std::ffi::OsStr {
+        &self.name
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn anchored_directory(&self) -> Result<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+
+        let stat = fstat(&self.directory).map_err(io::Error::from)?;
+        let path = PathBuf::from(format!("/.vol/{}/{}", stat.st_dev, stat.st_ino));
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if !metadata.is_dir()
+            || metadata.ino() != stat.st_ino
+            || metadata.dev() != stat.st_dev as u64
+        {
+            return Err(Error::Invalid("Store directory identity"));
+        }
+        Ok(path)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn anchored_directory(&self) -> Result<PathBuf> {
+        use std::os::fd::AsRawFd;
+
+        Ok(PathBuf::from(format!(
+            "/proc/self/fd/{}",
+            self.directory.as_raw_fd()
+        )))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub(super) fn anchored_directory(&self) -> Result<PathBuf> {
+        Err(Error::Invalid(
+            "directory-relative Store access on this platform",
+        ))
     }
 }
 
