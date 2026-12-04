@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-lock:1",
+  "title": "AFL offline lock closure",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "closure",
+    "closure_digest"
+  ],
+  "properties": {
+    "schema": {
+      "const": "afl-lock/1"
+    },
+    "closure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source_digest",
+        "imports",
+        "packages"
+      ],
+      "properties": {
+        "source_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "imports": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^@(std|af|ext)/[a-z][a-z0-9_-]*@[1-9][0-9]*$"
+          }
+        },
+        "packages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "selector",
+              "path",
+              "source_digest",
+              "dependencies",
+              "artifacts",
+              "targets"
+            ],
+            "properties": {
+              "selector": {
+                "type": "string",
+                "pattern": "^@(std|af|ext)/[a-z][a-z0-9_-]*@[1-9][0-9]*$"
+              },
+              "path": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "minLength": 1
+              },
+              "source_digest": {
+                "$ref": "#/$defs/digest"
+              },
+              "dependencies": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^@(std|af|ext)/[a-z][a-z0-9_-]*@[1-9][0-9]*$"
+                },
+                "uniqueItems": true
+              },
+              "artifacts": {
+                "type": "array",
+                "items": {
+                  "$ref": "urn:af:schema:afl-package:1#/$defs/artifact"
+                }
+              },
+              "targets": {
+                "type": "array",
+                "items": {
+                  "$ref": "urn:af:schema:afl-package:1#/$defs/target"
+                }
+              }
+            }
+          },
+          "minItems": 7
+        }
+      }
+    },
+    "closure_digest": {
+      "$ref": "#/$defs/digest"
+    }
+  },
+  "$defs": {
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    }
+  }
+}

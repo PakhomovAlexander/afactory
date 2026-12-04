@@ -1,0 +1,18 @@
+afl 1
+
+import "@af/git@1" as git
+
+workflow tag_release {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    target_sha: git.Sha
+  }
+  limits {
+    max_active_wall: 5m
+    max_wall: 35m
+  }
+  step approve = decide(choice: ["ok"], quorum: 1 of policy.owners, expires: 30m, bind: [in.repo, in.target_sha])
+  require approve is "ok" else cancel("Tag declined")
+  step go = call git.tag@1(repo: in.repo, sha: in.target_sha, endorse_with: approve, timeout: 2m)
+  outputs { commit_sha: go.commit_sha }
+}

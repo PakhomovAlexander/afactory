@@ -1,0 +1,318 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-sim-suite:1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "scenario",
+    "mocks_mode",
+    "policy",
+    "trust",
+    "cases"
+  ],
+  "properties": {
+    "schema": {
+      "const": "afl/sim-suite@1"
+    },
+    "scenario": {
+      "type": "string"
+    },
+    "mocks_mode": {
+      "enum": [
+        "strict",
+        "permissive"
+      ]
+    },
+    "policy": {
+      "type": "object",
+      "properties": {
+        "max_dev_rounds": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "max_research_experiments": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        }
+      },
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "integer",
+            "minimum": -9223372036854775808,
+            "maximum": 9223372036854775807
+          },
+          {
+            "type": "string"
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "trust": {
+      "$ref": "#/$defs/Trust"
+    },
+    "cases": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Case"
+      },
+      "minItems": 1
+    }
+  },
+  "$defs": {
+    "Trust": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "owners"
+      ],
+      "properties": {
+        "owners": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "identity_directory": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "payee_directory": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "grant_delegations": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/Delegation"
+          }
+        }
+      }
+    },
+    "Delegation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "authority_group",
+        "allowed_ops",
+        "max_sends",
+        "scope_keys"
+      ],
+      "properties": {
+        "authority_group": {
+          "type": "string"
+        },
+        "allowed_ops": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "max_sends": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scope_keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "Case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "run_meta",
+        "inputs",
+        "mocks",
+        "expect"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "run_meta": {
+          "$ref": "#/$defs/RunMeta"
+        },
+        "inputs": {
+          "type": "object"
+        },
+        "mocks": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Za-z_][A-Za-z_0-9]*(?:@(?:0|[1-9][0-9]*|\\*))?(?:#[A-Za-z_][A-Za-z_0-9]*)?(?:/[A-Za-z_][A-Za-z_0-9]*(?:@(?:0|[1-9][0-9]*|\\*))?(?:#[A-Za-z_][A-Za-z_0-9]*)?)*$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/Mock"
+          }
+        },
+        "expect": {
+          "$ref": "#/$defs/Expect"
+        },
+        "bytestore_fixtures": {
+          "type": "object"
+        }
+      }
+    },
+    "RunMeta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "started_by",
+        "start_time"
+      ],
+      "properties": {
+        "started_by": {
+          "type": "string"
+        },
+        "requested_by": {
+          "type": "string"
+        },
+        "start_time": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "requester_attestation": {
+          "$ref": "#/$defs/Attestation"
+        }
+      }
+    },
+    "Attestation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "nonce",
+        "verified"
+      ],
+      "properties": {
+        "nonce": {
+          "type": "string"
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "status": {
+          "enum": [
+            "ok",
+            "missing",
+            "stale",
+            "replayed"
+          ]
+        }
+      }
+    },
+    "Mock": {
+      "type": "object",
+      "properties": {
+        "expect_input": {
+          "type": "object"
+        },
+        "expect_mounts": {
+          "type": "object"
+        },
+        "latency_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "present": {
+          "type": "boolean"
+        },
+        "value": {},
+        "decision": {
+          "type": "string"
+        },
+        "signers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "bound_payload_digest": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "Expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "succeeded",
+            "cancelled",
+            "escalated",
+            "failed"
+          ]
+        },
+        "reason": {
+          "enum": [
+            "decide_expired",
+            "decide_expired_short_quorum",
+            "decide_excluded_and_expired",
+            "decide_unsatisfiable_escalated",
+            "max_quarantine_exceeded",
+            "monitor_exhausted"
+          ]
+        },
+        "error_code": {
+          "type": "string"
+        },
+        "outputs": {
+          "type": "object"
+        },
+        "audited_dropped_signers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "valid_quorum_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "events_observed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "derived_for_batch": {
+          "type": "object"
+        },
+        "within_grant_limit": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

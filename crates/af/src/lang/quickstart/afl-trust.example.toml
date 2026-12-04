@@ -1,0 +1,5 @@
+# Illustrative only. Obtain signed trust through the machine owner's admission policy.
+schema = "afl-trust/1"
+
+[owners]
+maintainers = ["principal:owner@afactory.example"]

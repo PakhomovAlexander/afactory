@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-env:1",
+  "title": "AFL operational environment",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "runtime"
+  ],
+  "properties": {
+    "schema": {
+      "const": "afl-env/1"
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_slew_ppm"
+      ],
+      "properties": {
+        "max_slew_ppm": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "providers": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "backend",
+          "endpoint",
+          "model",
+          "reasoning_effort",
+          "credential_ref",
+          "max_attempt_cost_usd",
+          "budget_enforcement"
+        ],
+        "properties": {
+          "backend": {
+            "type": "string",
+            "minLength": 1
+          },
+          "endpoint": {
+            "type": "string",
+            "minLength": 1
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reasoning_effort": {
+            "type": "string",
+            "minLength": 1
+          },
+          "credential_ref": {
+            "type": "string",
+            "minLength": 1
+          },
+          "max_attempt_cost_usd": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "budget_enforcement": {
+            "enum": [
+              "hard",
+              "soft_per_attempt"
+            ]
+          }
+        }
+      }
+    },
+    "pools": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "os_targets",
+          "worker_fingerprint",
+          "max_lanes",
+          "max_shm_bytes",
+          "placement_labels"
+        ],
+        "properties": {
+          "os_targets": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "linux",
+                "macos",
+                "windows"
+              ]
+            }
+          },
+          "worker_fingerprint": {
+            "type": "string",
+            "minLength": 1
+          },
+          "max_lanes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_shm_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "placement_labels": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "extensions": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "cas_root_rel"
+        ],
+        "properties": {
+          "cas_root_rel": {
+            "type": "string",
+            "minLength": 1
+          },
+          "target_override": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}
