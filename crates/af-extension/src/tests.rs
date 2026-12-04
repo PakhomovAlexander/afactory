@@ -150,6 +150,7 @@ fn agent_negotiates_then_consumes_exactly_one_host_read() {
                     Err(error) => panic!("loopback accept failed: {error}"),
                 }
             };
+            stream.set_nonblocking(false).unwrap();
             let timeout = Some(Duration::from_secs(2));
             stream.set_read_timeout(timeout).unwrap();
             stream.set_write_timeout(timeout).unwrap();

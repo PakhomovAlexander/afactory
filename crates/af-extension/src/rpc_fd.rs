@@ -55,8 +55,39 @@ impl UnixMount {
         })
     }
 
-    pub(crate) fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Read the exact immutable bytes for a host-local dispatch, without resolving a pathname.
+    pub fn read_artifact(
+        &self,
+        name: &str,
+        reference: &str,
+        limit: usize,
+        check_active: impl Fn() -> Result<(), Error>,
+    ) -> Result<Vec<u8>, Error> {
+        if self.name != name
+            || self.artifact_ref.as_deref() != Some(reference)
+            || self.digest != reference
+            || self.size_bytes > limit as u64
+        {
+            return Err(Error::MountUnavailable);
+        }
+        check_file(&self.file, self.size_bytes)?;
+        let mut bytes = vec![0; self.size_bytes as usize];
+        let mut sha = Sha256::new();
+        for (index, chunk) in bytes.chunks_mut(64 * 1024).enumerate() {
+            check_active()?;
+            self.file
+                .read_exact_at(chunk, (index * 64 * 1024) as u64)
+                .map_err(|_| Error::MountUnavailable)?;
+            sha.update(chunk);
+        }
+        if self.digest != format!("sha256:{}", hex(&sha.finalize())) {
+            return Err(Error::MountUnavailable);
+        }
+        Ok(bytes)
     }
 
     pub(crate) fn handle(

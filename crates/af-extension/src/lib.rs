@@ -2,6 +2,8 @@
 
 mod broker;
 mod confinement;
+#[cfg(unix)]
+pub use confinement::overlay_command;
 pub mod protocol;
 #[cfg(unix)]
 mod rpc_fd;
@@ -82,13 +84,42 @@ impl Operation {
             result,
         })
     }
+
+    /// The host can route an admitted descriptor to a local implementation.
+    pub fn descriptor(&self) -> &ToolDescriptor {
+        &self.descriptor
+    }
+
+    pub fn validate_arguments(&self, value: &Value) -> Result<(), Error> {
+        self.arguments
+            .is_valid(value)
+            .then_some(())
+            .ok_or(Error::InvalidArguments)
+    }
+
+    pub fn validate_result(&self, value: &Value) -> Result<(), Error> {
+        if !self.result.is_valid(value)
+            || serde_json::to_vec(value)
+                .map_err(|_| Error::InvalidResult)?
+                .len()
+                > self.descriptor.max_result_bytes
+        {
+            return Err(Error::InvalidResult);
+        }
+        Ok(())
+    }
 }
 
 pub fn schema_digest(schema: &Value) -> Result<String, Error> {
     let mut schema = schema.clone();
     schema.sort_all_objects();
     let bytes = serde_json::to_vec(&schema).map_err(|_| Error::InvalidDeclaration)?;
-    Ok(format!("sha256:{}", hex(&Sha256::digest(bytes))))
+    Ok(artifact_digest(&bytes))
+}
+
+/// SHA-256 identity of the exact artifact bytes.
+pub fn artifact_digest(bytes: &[u8]) -> String {
+    format!("sha256:{}", hex(&Sha256::digest(bytes)))
 }
 
 /// A verified in-memory artifact supplied by the host for this call.
@@ -211,9 +242,7 @@ impl Connector {
         if !matches!(effect, EffectClass::Pure | EffectClass::ReadOnly) {
             return Err(Error::OperationUnavailable);
         }
-        if !operation.arguments.is_valid(&invocation.arguments) {
-            return Err(Error::InvalidArguments);
-        }
+        operation.validate_arguments(&invocation.arguments)?;
         if invocation.permit.as_ref().is_some_and(|permit| {
             effect != EffectClass::ReadOnly
                 || !permit.matches(invocation.operation, invocation.resource)
@@ -305,14 +334,7 @@ impl Connector {
                     match message {
                         AgentMessage::Result(value) => {
                             drop(send); // EOF on stdin before asking the agent to exit.
-                            if serde_json::to_vec(&value)
-                                .map_err(|_| Error::InvalidResult)?
-                                .len()
-                                > operation.descriptor.max_result_bytes
-                                || !operation.result.is_valid(&value)
-                            {
-                                return Err(Error::InvalidResult);
-                            }
+                            operation.validate_result(&value)?;
                             if stdout.read(&mut [0]).map_err(|_| Error::Frame)? != 0 {
                                 return Err(Error::Frame);
                             }
