@@ -97,10 +97,9 @@ impl WorkerModelAdapter for KimiWorker {
                 .map_err(|error| refuse(format!("Cannot stage Kimi profile: {error}")))?,
         );
         let prepared = profile::prepare_prompt(&profile, Some(&self.model)).map_err(refuse)?;
-        let Some((deadline, remaining)) = deadline.and_then(|d| {
+        let Some(deadline) = deadline.filter(|d| {
             d.checked_duration_since(std::time::Instant::now())
-                .filter(|r| !r.is_zero())
-                .map(|r| (d, r))
+                .is_some_and(|r| !r.is_zero())
         }) else {
             return Ok(ModelWorkerReturn::failed(RunnerError::TimedOut {
                 after_ms: timeout.as_millis().try_into().unwrap_or(u64::MAX),
@@ -109,7 +108,7 @@ impl WorkerModelAdapter for KimiWorker {
         self.run_prompt(
             cas,
             &input,
-            remaining,
+            timeout,
             deadline,
             cancellation,
             &profile,

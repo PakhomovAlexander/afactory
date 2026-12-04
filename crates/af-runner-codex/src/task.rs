@@ -270,16 +270,15 @@ impl CodexTaskAdapter {
                 )));
             }
         };
-        let Some((deadline, remaining)) = deadline.and_then(|d| {
+        let Some(deadline) = deadline.filter(|d| {
             d.checked_duration_since(std::time::Instant::now())
-                .filter(|r| !r.is_zero())
-                .map(|r| (d, r))
+                .is_some_and(|r| !r.is_zero())
         }) else {
             return Ok(ModelWorkerReturn::failed(RunnerError::TimedOut {
                 after_ms: timeout.as_millis().try_into().unwrap_or(u64::MAX),
             }));
         };
-        let mut runner = ModelRunner::new(workdir, remaining)
+        let mut runner = ModelRunner::new(workdir, timeout)
             .with_deadline(deadline)
             .isolating_ticket_auth()
             .with_env("HOME", home)

@@ -416,7 +416,8 @@ impl ModelRunner {
     }
 
     /// Pin child spawn admission and supervision to an exact monotonic deadline captured at
-    /// adapter entry so staging overhead never extends the Attempt wall.
+    /// adapter entry so staging overhead never extends the Attempt wall, while `timeout` passed
+    /// to [`Self::new`] continues to report the adapter call's declared wall duration.
     pub fn with_deadline(mut self, deadline: Instant) -> Self {
         self.deadline = Some(deadline);
         self
