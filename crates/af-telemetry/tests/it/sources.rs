@@ -2,9 +2,10 @@
 //! module (`segment::reader`, `index`, `status`, `view`, `ledger`, `accounting`, `turns`,
 //! `content_view`, `budget`, `blob::reader`, `blob::collect`), no code that composes a prompt,
 //! a Warm Set, Worker Notes or an optimization source reads Telemetry in any form,
-//! `af-process` links nothing of Telemetry, and Telemetry's only workspace dependency is the
-//! dependency-neutral `af-provider-api` leaf.
+//! `af-process` links nothing of Telemetry, and only the historical workspace consumers
+//! reach Telemetry. Telemetry's local dependencies are the `af-provider-api` and `af-redact` leaves.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -52,23 +53,90 @@ fn workspace_package<'a>(metadata: &'a serde_json::Value, name: &str) -> &'a ser
         .unwrap_or_else(|| panic!("missing workspace package {name}"))
 }
 
-fn forbidden_workspace_dependencies(metadata: &serde_json::Value) -> Vec<(&str, &str)> {
-    let members = metadata["workspace_members"].as_array().unwrap();
+fn resolved_dependencies<'a>(
+    metadata: &'a serde_json::Value,
+    package: &serde_json::Value,
+) -> &'a [serde_json::Value] {
     let nodes = metadata["resolve"]["nodes"].as_array().unwrap();
-    let provider_api = &workspace_package(metadata, "af-provider-api")["id"];
-    let mut forbidden = Vec::new();
-    for name in ["af-telemetry", "af-provider-api"] {
-        let id = &workspace_package(metadata, name)["id"];
-        let node = nodes.iter().find(|node| node["id"] == *id).unwrap();
+    let node = nodes
+        .iter()
+        .find(|node| node["id"] == package["id"])
+        .unwrap();
+    node["dependencies"].as_array().unwrap()
+}
+
+fn resolved_local_dependencies<'a>(
+    metadata: &'a serde_json::Value,
+    package: &serde_json::Value,
+) -> BTreeSet<&'a str> {
+    let dependencies = resolved_dependencies(metadata, package);
+    metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        // Cargo reports a null source for both workspace members and nonmember path packages,
+        // including crates.io dependencies that a patch resolved to a path.
+        .filter(|dep| dep["source"].is_null() && dependencies.contains(&dep["id"]))
+        .map(|dep| dep["id"].as_str().unwrap())
+        .collect()
+}
+
+fn declared_path_dependencies(package: &serde_json::Value) -> Vec<(&str, &Path)> {
+    let mut paths: Vec<_> = package["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|dep| {
+            Some((
+                dep["name"].as_str().unwrap(),
+                Path::new(dep["path"].as_str()?),
+            ))
+        })
+        .collect();
+    paths.sort_unstable();
+    paths
+}
+
+/// Return direct and transitive-only workspace consumers. Follow every resolved edge, including
+/// through nonmembers, before projecting onto workspace package names.
+fn telemetry_consumers(metadata: &serde_json::Value) -> (BTreeSet<&str>, BTreeSet<&str>) {
+    let telemetry = workspace_package(metadata, "af-telemetry")["id"]
+        .as_str()
+        .unwrap();
+    let mut dependents = BTreeMap::<&str, Vec<&str>>::new();
+    for node in metadata["resolve"]["nodes"].as_array().unwrap() {
+        let id = node["id"].as_str().unwrap();
         for dependency in node["dependencies"].as_array().unwrap() {
-            if members.contains(dependency)
-                && !(name == "af-telemetry" && dependency == provider_api)
-            {
-                forbidden.push((name, dependency.as_str().unwrap()));
+            dependents
+                .entry(dependency.as_str().unwrap())
+                .or_default()
+                .push(id);
+        }
+    }
+
+    let direct = dependents.get(telemetry).map_or(&[][..], Vec::as_slice);
+    let mut pending = direct.to_vec();
+    let mut reachable = BTreeSet::from([telemetry]);
+    while let Some(id) = pending.pop() {
+        if reachable.insert(id) {
+            pending.extend(dependents.get(id).into_iter().flatten().copied());
+        }
+    }
+    let members = metadata["workspace_members"].as_array().unwrap();
+    let mut direct_consumers = BTreeSet::new();
+    let mut indirect_consumers = BTreeSet::new();
+    for package in metadata["packages"].as_array().unwrap() {
+        let id = package["id"].as_str().unwrap();
+        if id != telemetry && members.contains(&package["id"]) && reachable.contains(id) {
+            let name = package["name"].as_str().unwrap();
+            if direct.contains(&id) {
+                direct_consumers.insert(name);
+            } else {
+                indirect_consumers.insert(name);
             }
         }
     }
-    forbidden
+    (direct_consumers, indirect_consumers)
 }
 
 fn rust_files(root: &Path, out: &mut Vec<PathBuf>) {
@@ -187,24 +255,76 @@ fn only_af_links_the_reader_module_and_af_process_links_nothing() {
         );
     }
     let metadata = workspace_metadata(&mut workspace_cargo(&root));
-    let forbidden = forbidden_workspace_dependencies(&metadata);
-    assert!(
-        forbidden.is_empty(),
-        "unexpected workspace dependencies (dependent, resolved package): {forbidden:?}"
+    let telemetry = workspace_package(&metadata, "af-telemetry");
+    let provider_api = workspace_package(&metadata, "af-provider-api");
+    let redact = workspace_package(&metadata, "af-redact");
+    assert_eq!(
+        resolved_local_dependencies(&metadata, telemetry),
+        BTreeSet::from([
+            provider_api["id"].as_str().unwrap(),
+            redact["id"].as_str().unwrap()
+        ]),
+        "af-telemetry's resolved local dependencies must be the two workspace leaves"
     );
-    // Keep the manifest check for path dependencies outside the workspace as well.
-    let provider_api = crates.join("af-provider-api");
-    for name in ["af-telemetry", "af-provider-api"] {
-        let package = workspace_package(&metadata, name);
-        for dep in package["dependencies"].as_array().unwrap() {
-            if let Some(path) = dep["path"].as_str() {
-                assert!(
-                    name == "af-telemetry" && Path::new(path) == provider_api,
-                    "{name} has an unexpected path dependency: {dep}"
-                );
-            }
-        }
-    }
+    assert_eq!(
+        declared_path_dependencies(telemetry),
+        [
+            ("af-provider-api", crates.join("af-provider-api").as_path()),
+            ("af-redact", crates.join("af-redact").as_path()),
+        ],
+        "af-telemetry must declare explicit paths to both leaves"
+    );
+    assert_eq!(
+        resolved_local_dependencies(&metadata, provider_api),
+        BTreeSet::new(),
+        "af-provider-api must have no resolved local dependencies"
+    );
+    assert_eq!(
+        declared_path_dependencies(provider_api),
+        [],
+        "af-provider-api must declare no path dependencies"
+    );
+    let declared = redact["dependencies"].as_array().unwrap();
+    assert!(
+        declared.is_empty(),
+        "af-redact declares dependencies: {declared:?}"
+    );
+    let resolved = resolved_dependencies(&metadata, redact);
+    assert!(
+        resolved.is_empty(),
+        "af-redact resolves dependencies: {resolved:?}"
+    );
+
+    let (direct, transitive_only) = telemetry_consumers(&metadata);
+    // The exact sets also exclude every afl-* crate and af-connector.
+    assert_eq!(
+        direct,
+        BTreeSet::from([
+            "af",
+            "af-check",
+            "af-runner",
+            "af-runner-antigravity",
+            "af-runner-claude",
+            "af-runner-codex",
+            "af-runtime",
+            "af-sandbox",
+            "af-source-git",
+            "af-store",
+        ]),
+        "direct workspace consumers of af-telemetry at 4c66a994d"
+    );
+    assert_eq!(
+        transitive_only,
+        BTreeSet::from([
+            "af-pipeline-config",
+            "af-project",
+            "af-runner-kimi-cli",
+            "af-runner-pi",
+            "af-scenario",
+            "af-source-issue",
+        ]),
+        "transitive-only workspace consumers of af-telemetry at 4c66a994d"
+    );
     assert_eq!(names_reader("use af_telemetry::redact::WITHHELD;"), None);
     assert!(names_reader("use af_telemetry::{redact, index::Index};").is_some());
     assert!(names_reader("af_telemetry::segment::reader::list").is_some());
@@ -218,10 +338,15 @@ fn provider_dependency_guard_detects_patched_workspace_packages() {
         root.join("Cargo.toml"),
         r#"[workspace]
 resolver = "3"
-members = ["af-telemetry", "af-provider-api", "af-dependency-guard-fixture"]
+members = [
+    "af-telemetry", "af-provider-api", "af-redact", "af-dependency-guard-fixture",
+    "afl-client", "afl-redact-only", "af-connector",
+]
+exclude = ["outside", "bridge"]
 
 [patch.crates-io]
 af-dependency-guard-fixture = { path = "af-dependency-guard-fixture" }
+outside = { path = "outside" }
 "#,
     )
     .unwrap();
@@ -230,9 +355,11 @@ af-dependency-guard-fixture = { path = "af-dependency-guard-fixture" }
             "af-telemetry",
             r#"[dependencies]
 af-provider-api = { path = "../af-provider-api" }
+af-redact = { path = "../af-redact" }
 
 [target.'cfg(target_os = "linux")'.build-dependencies]
 renamed = { package = "af-dependency-guard-fixture", version = "1", optional = true }
+outside = "1"
 "#,
         ),
         (
@@ -240,6 +367,27 @@ renamed = { package = "af-dependency-guard-fixture", version = "1", optional = t
             "[dev-dependencies]\naf-dependency-guard-fixture = \"1\"\n",
         ),
         ("af-dependency-guard-fixture", ""),
+        ("outside", ""),
+        (
+            "af-redact",
+            "[target.'cfg(target_os = \"linux\")'.dev-dependencies]\noutside = { path = \"../outside\" }\n",
+        ),
+        (
+            "afl-client",
+            "[dependencies]\nlogging = { package = \"af-telemetry\", path = \"../af-telemetry\" }\n",
+        ),
+        (
+            "afl-redact-only",
+            "[dependencies]\naf-redact = { path = \"../af-redact\" }\n",
+        ),
+        (
+            "af-connector",
+            "[target.'cfg(target_os = \"linux\")'.build-dependencies]\nbridge = { path = \"../bridge\", optional = true }\n",
+        ),
+        (
+            "bridge",
+            "[dependencies]\naf-telemetry = { path = \"../af-telemetry\" }\n",
+        ),
     ] {
         let package = root.join(name);
         std::fs::create_dir_all(package.join("src")).unwrap();
@@ -261,15 +409,47 @@ renamed = { package = "af-dependency-guard-fixture", version = "1", optional = t
     );
 
     let metadata = workspace_metadata(workspace_cargo(root).env("CARGO_NET_OFFLINE", "true"));
-    let patched_id = workspace_package(&metadata, "af-dependency-guard-fixture")["id"]
-        .as_str()
+    let telemetry = workspace_package(&metadata, "af-telemetry");
+    let provider_api = workspace_package(&metadata, "af-provider-api");
+    let redact = workspace_package(&metadata, "af-redact");
+    let patched = workspace_package(&metadata, "af-dependency-guard-fixture");
+    let outside = metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|package| package["name"] == "outside")
         .unwrap();
+    assert!(
+        !metadata["workspace_members"]
+            .as_array()
+            .unwrap()
+            .contains(&outside["id"])
+    );
     assert_eq!(
-        forbidden_workspace_dependencies(&metadata),
-        [
-            ("af-telemetry", patched_id),
-            ("af-provider-api", patched_id)
-        ]
+        resolved_local_dependencies(&metadata, telemetry),
+        BTreeSet::from([provider_api, redact, patched, outside].map(|p| p["id"].as_str().unwrap()))
+    );
+    assert_eq!(
+        resolved_local_dependencies(&metadata, provider_api),
+        BTreeSet::from([patched["id"].as_str().unwrap()])
+    );
+    assert_eq!(
+        declared_path_dependencies(redact),
+        [(
+            "outside",
+            root.canonicalize().unwrap().join("outside").as_path()
+        )]
+    );
+    assert_eq!(
+        resolved_dependencies(&metadata, redact),
+        std::slice::from_ref(&outside["id"])
+    );
+    assert_eq!(
+        telemetry_consumers(&metadata),
+        (
+            BTreeSet::from(["afl-client"]),
+            BTreeSet::from(["af-connector"])
+        )
     );
 }
 
