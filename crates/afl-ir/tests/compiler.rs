@@ -1,0 +1,323 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use afl_ir::{Compilation, OwnerGroups, Trust, compile, compile_with_owners};
+
+const MISSING: &str = include_str!("fixtures/missing-authorized-choices.afl");
+const QUICKSTART: &str = include_str!("../../afl-lang/tests/fixtures/quickstart.afl");
+
+fn verify(source: &str) -> Compilation {
+    compile("test.afl", source).unwrap_or_else(|error| panic!("{error:#?}"))
+}
+
+fn reject(source: &str, expected: &str) {
+    let diagnostics = compile("test.afl", source).unwrap_err();
+    assert_eq!(
+        diagnostics.diagnostics[0].code, expected,
+        "{diagnostics:#?}"
+    );
+}
+
+fn tagged() -> String {
+    MISSING.replace(
+        "choice: [\"ok\"]",
+        "choice: [\"ok\"], authorized_choices: [\"ok\"]",
+    )
+}
+
+#[test]
+fn missing_authorized_choices_edit_is_byte_exact_and_recompiles() {
+    let document = compile("example.afl", MISSING).unwrap_err();
+    let document = serde_json::to_value(document).unwrap();
+    let diagnostic = &document["diagnostics"][0];
+    assert_eq!(diagnostic["code"], "E0506");
+    assert_eq!(diagnostic["primary_span"]["line"], 14);
+    let start = diagnostic["primary_span"]["byte_start"].as_u64().unwrap() as usize;
+    let end = diagnostic["primary_span"]["byte_end"].as_u64().unwrap() as usize;
+    assert_eq!(&MISSING[start..end], "[\"ok\"]");
+    let fix = &diagnostic["fixes"][0];
+    assert_eq!(fix["requires_source_digest"], document["source_digest"]);
+    let edit = &fix["edits"][0];
+    assert_eq!(edit["byte_start"], end);
+    assert_eq!(edit["byte_end"], end);
+    let mut fixed = MISSING.to_owned();
+    fixed.insert_str(end, edit["replacement"].as_str().unwrap());
+    assert_eq!(fixed, tagged());
+    verify(&fixed);
+}
+
+#[test]
+fn deterministic_quickstart_with_stable_approval_paths_and_exact_business_arguments() {
+    let artifact = verify(QUICKSTART);
+    let ir = serde_json::to_value(&artifact.ir).unwrap();
+    let altered = verify(&format!("// Unicode résumé\n{QUICKSTART}"));
+    assert_eq!(ir, serde_json::to_value(altered.ir).unwrap());
+    assert_ne!(
+        artifact.source_map.source_digest,
+        altered.source_map.source_digest
+    );
+    let find = |path: &str| {
+        ir["opcodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["path"] == path)
+            .unwrap()
+    };
+    let decision = &find("merged/approval")["operands"];
+    let binding = &decision["consumer_binding"];
+    assert_eq!(binding["op_id"], "@af/git@1.merge@1");
+    assert_eq!(binding["args"].as_object().unwrap().len(), 7);
+    assert_eq!(
+        binding["args"]["base_sha"]["expression"]["ref"],
+        "diff.base_sha"
+    );
+    assert_eq!(
+        binding["args"]["review_summary"]["expression"]["member"][1],
+        "summary"
+    );
+    assert_eq!(
+        decision["authorized_choices"],
+        serde_json::json!(["approve"])
+    );
+    assert_eq!(find("merged/approval/require")["op"], "require");
+    assert_eq!(find("diff")["operands"]["timing"]["timeout_ms"], 120000);
+    assert_eq!(find("report")["operands"]["harness"], "afl-harness@1");
+    assert_eq!(
+        artifact.source_map.spans.len(),
+        ir["opcodes"].as_array().unwrap().len()
+    );
+}
+
+#[test]
+fn defaults_and_agent_run_sugar_resolve_to_the_same_ir() {
+    let explicit = QUICKSTART
+        .replace(
+            "import \"@af/git@1\" as git",
+            "import \"@af/git@1\" as git\nimport \"@std/agent@1\" as agents",
+        )
+        .replace("defaults @af/git@1 {\n  timeout: 2m\n  retries: 2\n}\n", "")
+        .replace(
+            "head_sha: in.head_sha)",
+            "head_sha: in.head_sha, timeout: 120s, retries: 2)",
+        )
+        .replace(
+            "review_summary: report.summary",
+            "review_summary: report.summary\n    timeout: 120s\n    retries: 2",
+        )
+        .replace("agent.run(agent:", "call agents.run@1(agent:");
+    assert_eq!(
+        verify(QUICKSTART).ir.ir_digest,
+        verify(&explicit).ir.ir_digest
+    );
+}
+
+#[test]
+fn rejects_discarded_agent_result_and_privileged_branch() {
+    let source = r#"afl 1
+import "@af/git@1" as git
+workflow privileged_effect {
+  inputs { user_flag: Bool }
+  limits {
+    max_active_wall: 5m
+    max_wall: 5m
+    max_cost_usd: 1
+  }
+  agent worker {
+    provider: env.local
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    max_tokens: 100
+    on_overflow: fail
+  }
+  step go = call git.tag@1(repo: "trusted/repo", sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", timeout: 2m)
+}"#;
+    verify(source);
+    let discarded = source.replace(
+        "  step go",
+        "  step unused = agent.run(agent: worker, context: ctx)\n  step go",
+    );
+    reject(&discarded, "E0401");
+    let branch = source
+        .replace(
+            "  step go",
+            "  branch in.user_flag {\n    true => {\n      step go",
+        )
+        .replace("timeout: 2m)\n}", "timeout: 2m)\n    }\n  }\n}");
+    let pure = source.replace("  step go", "  let label = branch in.user_flag {\n    true => { emit \"a\" }\n    else => { emit \"b\" }\n  }\n  step go");
+    verify(&pure);
+    let cancelled = source.replace("  step go", "  branch in.user_flag {\n    true => {\n      require false else cancel(\"declined\")\n    }\n  }\n  step go");
+    reject(&cancelled, "E0401");
+    reject(&branch, "E0401");
+}
+
+#[test]
+fn rejects_changed_arguments_reject_choice_and_double_spend() {
+    let tagged = tagged();
+    reject(
+        &tagged.replace(
+            "sha: in.target_sha",
+            "sha: \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+        ),
+        "E0506",
+    );
+    reject(
+        &tagged.replace("require approve is \"ok\"", "require approve is \"no\""),
+        "E0506",
+    );
+    reject(&tagged.replace("  outputs", "  step again = call git.tag@1(repo: in.repo, sha: in.target_sha, endorse_with: approve, timeout: 2m)\n  outputs"), "E0501");
+    reject(&tagged.replace("  step go", "  branch true {\n    true => {\n      step once = call git.tag@1(repo: in.repo, sha: in.target_sha, endorse_with: approve, timeout: 2m)\n    }\n  }\n  step go"), "E0501");
+    reject(&tagged.replace("  step go", "  step wrapped = revise(initial: {}, max_iterations: 2, on_exhaust: emit_state) state {\n    step once = call git.tag@1(repo: in.repo, sha: in.target_sha, endorse_with: approve, timeout: 2m)\n    break {}\n  }\n  step go"), "E0502");
+}
+
+#[test]
+fn overlapping_groups_need_distinct_signers() {
+    let source = tagged().replace(
+        "quorum: 1 of policy.owners",
+        "quorum: 1 of policy.owners, require: [policy.security]",
+    );
+    let mut owners: OwnerGroups = BTreeMap::from([
+        ("owners".into(), BTreeSet::from(["alice".into()])),
+        ("security".into(), BTreeSet::from(["alice".into()])),
+    ]);
+    let result = compile_with_owners("test.afl", &source, Some(&owners)).unwrap_err();
+    assert_eq!(result.diagnostics[0].code, "E0503");
+    owners.get_mut("owners").unwrap().insert("bob".into());
+    compile_with_owners("test.afl", &source, Some(&owners)).unwrap();
+}
+
+#[test]
+fn approval_exclusions_must_be_verified_and_cover_the_target() {
+    reject(
+        &QUICKSTART.replace("[diff.contributors]", "[in.repo]"),
+        "E0507",
+    );
+    reject(&QUICKSTART.replace("[diff.contributors]", "[]"), "E0503");
+}
+
+#[test]
+fn deferrals_and_unknown_operations_fail_closed() {
+    for (source, code) in [
+        (
+            include_str!("../../../docs/design/afl-v1/scenarios/autoresearch.afl"),
+            "E0901",
+        ),
+        (
+            include_str!("../../../docs/design/afl-v1/scenarios/parquet-etl.afl"),
+            "E0901",
+        ),
+        (
+            include_str!("../../../docs/design/afl-v1/scenarios/podcast-episode.afl"),
+            "E0901",
+        ),
+    ] {
+        reject(source, code);
+    }
+    reject(
+        "afl 1\nimport \"@std/control@1\" as control\nworkflow caller {\n  step child = call control.spawn_subrun@1()\n}",
+        "E0901",
+    );
+    reject(
+        &tagged().replace("timeout: 2m", "timeout: 2m, execution_mode: suspend_wait"),
+        "E0901",
+    );
+    reject(&tagged().replace("git.tag@1", "git.unknown@1"), "E0201");
+    reject(
+        &QUICKSTART.replace("ReviewReport", "UnknownSchema"),
+        "E0201",
+    );
+    reject(
+        &QUICKSTART.replace("report.blockers", "report.nonexistent"),
+        "E0201",
+    );
+}
+
+#[test]
+fn subflows_and_within_overloads_are_typed() {
+    let source = r#"afl 1
+subflow identity(x: Text) -> Text {
+  emit x
+}
+workflow supported_names {
+  policy {
+    prefixes: List<Uri>
+    people: List<Principal>
+  }
+  inputs {
+    url: Uri within policy.prefixes
+    person: Principal
+    participants: List<Principal>
+  }
+  step result = call identity(x: "typed")
+  let match_url = in.url within policy.prefixes
+  let match_one = in.person within policy.people
+  let match_list = in.participants within policy.people
+  outputs { result: result, url: match_url, one: match_one, list: match_list }
+}"#;
+    let artifact = verify(source);
+    let ops = serde_json::to_value(artifact.ir).unwrap()["opcodes"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let body = ops
+        .iter()
+        .filter_map(|op| op["operands"]["expression"]["binary"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        body,
+        ["within_uri_prefix", "within_member", "within_subset"]
+    );
+    reject(
+        &source.replace("policy.prefixes\n", "policy.people\n"),
+        "E0201",
+    );
+}
+
+#[test]
+fn resource_checks_include_retries_grace_and_decision_expiry() {
+    reject(
+        &QUICKSTART.replace("max_wall: 26h", "max_wall: 24h"),
+        "E0701",
+    );
+    reject(&QUICKSTART.replace("retries: 2", "retries: 10000"), "E0701");
+    reject(
+        &QUICKSTART.replace("retries: 2", "retries: 2\n  cancel_grace: 10m"),
+        "E0701",
+    );
+    reject(&tagged().replace(", timeout: 2m", ""), "E0702");
+}
+
+#[test]
+fn trust_diamond_is_symmetric_and_associative() {
+    use Trust::*;
+    let labels = [
+        Untrusted,
+        TaskOutput,
+        VerifiedOp,
+        PolicyLiteral,
+        HumanSigned,
+        Top,
+    ];
+    assert_eq!(PolicyLiteral.meet(HumanSigned), VerifiedOp);
+    assert!(!PolicyLiteral.satisfies(HumanSigned));
+    assert!(!HumanSigned.satisfies(PolicyLiteral));
+    for a in labels {
+        for b in labels {
+            assert_eq!(a.meet(b), b.meet(a));
+            for c in labels {
+                assert_eq!(a.meet(b.meet(c)), a.meet(b).meet(c));
+            }
+        }
+    }
+}
+
+#[test]
+fn accepted_rc1_design_scenarios_verify() {
+    for source in [
+        include_str!("../../../docs/design/afl-v1/scenarios/review-pipeline.afl"),
+        include_str!("../../../docs/design/afl-v1/scenarios/af-dev-issue.afl"),
+    ] {
+        verify(source);
+    }
+}
