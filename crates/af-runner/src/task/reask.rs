@@ -299,18 +299,34 @@ fn invoke_with_reask_preparer(
     };
     let started = Instant::now();
     let deadline = started.checked_add(timeout);
+    let first_request = request.clone();
+    let first_activity = activity.clone();
+    let Some(first_timeout) = deadline
+        .and_then(|d| d.checked_duration_since(Instant::now()))
+        .filter(|remaining| !remaining.is_zero())
+    else {
+        return WorkerReturn {
+            reply: Err("Worker deadline expired before process start".into()),
+            feedback_code: Some(TaskFeedbackCodeV1::ProviderFailure),
+            usage: Some(TaskTokenUsageV3::charge_only(0)),
+            usage_observation: None,
+            raw_artifact_ids: vec![],
+            native_failure: None,
+            notes: Default::default(),
+        };
+    };
     let first = adapter
         .invoke_with_activity(
             cas,
             workdir,
-            request.clone(),
-            timeout,
+            first_request,
+            first_timeout,
             access,
             cancellation,
             environment,
             allowance,
             super::reply_schema::ReplyContract::Request,
-            activity.clone(),
+            first_activity,
         )
         .unwrap_or_else(|unstarted| *unstarted.0);
     let message = match &first.message {

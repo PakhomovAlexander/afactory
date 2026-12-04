@@ -1090,29 +1090,34 @@ impl CurrentTaskProviderAdapter {
                 }
             };
             self.follow(&identity, &rechecked);
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return refused();
-            };
             if let Err(reason) = availability::check(&identity.spec) {
                 return refuse(&reason);
             }
+            let call_input = input.clone();
+            let call_activity = activity.clone();
+            let Some(remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+            else {
+                return refused();
+            };
             let invoke = |allowance| match allowance {
                 Some(allowance) => native.invoke_with_activity(
                     cas,
                     workdir,
-                    input.clone(),
+                    call_input,
                     remaining,
                     access,
                     cancellation,
                     environment,
                     allowance,
                     contract,
-                    activity.clone(),
+                    call_activity,
                 ),
                 None => native.invoke_constrained(
                     cas,
                     workdir,
-                    input.clone(),
+                    call_input,
                     remaining,
                     access,
                     cancellation,
