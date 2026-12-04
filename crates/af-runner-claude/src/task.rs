@@ -321,10 +321,9 @@ impl WorkerModelAdapter for ClaudeTaskAdapter {
         // model answers; the identity check in `model_usage::account` stays the authority
         // (ADR-0102, ADR-0147). The working directory is the sandbox root the kernel
         // materialized.
-        let Some((deadline, remaining)) = deadline.and_then(|d| {
+        let Some(deadline) = deadline.filter(|d| {
             d.checked_duration_since(std::time::Instant::now())
-                .filter(|r| !r.is_zero())
-                .map(|r| (d, r))
+                .is_some_and(|r| !r.is_zero())
         }) else {
             return Ok(ModelWorkerReturn::failed(
                 af_runner::RunnerError::TimedOut {
@@ -332,7 +331,7 @@ impl WorkerModelAdapter for ClaudeTaskAdapter {
                 },
             ));
         };
-        let mut runner = ModelRunner::new(workdir, remaining)
+        let mut runner = ModelRunner::new(workdir, timeout)
             .with_deadline(deadline)
             .isolating_ticket_auth()
             .with_harness("anthropic", self.model_settings().map(|(model, _)| model))
