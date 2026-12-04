@@ -639,7 +639,7 @@ else:
         )
 
         with tempfile.TemporaryDirectory(prefix="release's $checkout ") as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             scripts = root / 'scripts'
             scripts.mkdir()
             for name in ('release_policy.py', 'devrec_records.py'):
@@ -1467,7 +1467,7 @@ raise AssertionError('Class completed without its harness preflight')
         from perflab import kernel_guard as guard
 
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             checkout = Path(measured_copy(root / 'source'))
             for path in checkout.rglob('*'):
                 if path.is_file() and (ROOT / path.relative_to(checkout)).stat().st_mode & stat.S_IXUSR:
