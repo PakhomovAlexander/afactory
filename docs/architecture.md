@@ -46,8 +46,8 @@ crates/
   af-source-issue/ read-only capture of external issue sources into typed data
   af-scenario/ Scenario contracts, durable Runs, Ant scheduling and admission, and
                  bounded orchestration through explicit application adapters
-  af-telemetry/ Telemetry's leaf crate: segments and their consumer thread, blobs,
-                 structured redaction (the credential rules af-runner re-exports), the
+  af-redact/   shared credential detection and bounded diagnostic text redaction
+  af-telemetry/ Segments and their consumer thread, blobs, structured redaction, the
                  tracing subscriber, the rebuildable index, the run views and the telemetry
                  kind of the Storage Budget; never read by the kernel (ADR-0153)
   af/            CLI presentation and application services: onboarding, Review, Tasks,
@@ -69,7 +69,8 @@ the principal workspace dependencies; each crate's `Cargo.toml` lists its direct
 
 | Boundary | Responsibility and dependencies |
 | --- | --- |
-| `af-contracts`, `af-process`, `af-parallel`, `af-telemetry` | Independent leaves: shared typed evidence, subprocess supervision, bounded filesystem work and observational telemetry. None depends on another AF crate. |
+| `af-contracts`, `af-process`, `af-parallel`, `af-redact` | Independent leaves for shared typed evidence, subprocess supervision, bounded filesystem work and credential redaction. |
+| `af-telemetry` | Observational telemetry uses `af-provider-api` for stream decoding interfaces and `af-redact` for credential rules. |
 | `af-attempt`, `af-graph` | Attempts depend on contracts; graph planning depends on contracts and Attempts. Neither executes Workers. |
 | `af-store`, `af-source-git`, `af-check`, `af-sandbox`, `af-runner` | Storage and execution infrastructure built on shared leaves; source capture, checks, sandboxes and runners retain their own boundaries. |
 | `af-pipeline-config` | Parses and validates definitions, packages, pins and authority using contracts, graph and infrastructure. It has no runtime dependency. |
