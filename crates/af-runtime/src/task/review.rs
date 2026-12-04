@@ -1266,6 +1266,39 @@ impl ReviewTaskDomain {
         state: &TaskProjection,
         report: &RunReport,
     ) -> Result<TaskResultV1, String> {
+        let execution = state
+            .execution
+            .as_ref()
+            .ok_or("Review Task has no execution")?;
+        let outcome = if execution.budget.breached()
+            || report.outcomes.iter().any(|(_, o)| {
+                matches!(
+                    o,
+                    NodeOutcome::Failed {
+                        class: Some(af_graph::NodeFailureClass::RunBudgetExhausted),
+                        ..
+                    }
+                )
+            }) {
+            TaskExecutionV1::Exhausted
+        } else if report
+            .outcomes
+            .iter()
+            .any(|(_, o)| matches!(o, NodeOutcome::Failed { .. }))
+        {
+            TaskExecutionV1::Incomplete
+        } else {
+            TaskExecutionV1::Completed
+        };
+        self.result_from_execution(cas, state, outcome)
+    }
+
+    pub fn result_from_execution(
+        &self,
+        cas: &Cas,
+        state: &TaskProjection,
+        outcome: TaskExecutionV1,
+    ) -> Result<TaskResultV1, String> {
         let _operation = self.begin_operation()?;
         let execution = state
             .execution
@@ -1297,26 +1330,7 @@ impl ReviewTaskDomain {
             .collect();
         let mut result = TaskResultV1 {
             task_revision_id: state.revision_id.clone(),
-            execution: if execution.budget.breached()
-                || report.outcomes.iter().any(|(_, o)| {
-                    matches!(
-                        o,
-                        NodeOutcome::Failed {
-                            class: Some(af_graph::NodeFailureClass::RunBudgetExhausted),
-                            ..
-                        }
-                    )
-                }) {
-                TaskExecutionV1::Exhausted
-            } else if report
-                .outcomes
-                .iter()
-                .any(|(_, o)| matches!(o, NodeOutcome::Failed { .. }))
-            {
-                TaskExecutionV1::Incomplete
-            } else {
-                TaskExecutionV1::Completed
-            },
+            execution: outcome,
             acceptance: TaskAcceptanceV1::Inconclusive,
             domain_conclusion: "incomplete".into(),
             outputs,
@@ -1717,6 +1731,16 @@ impl TaskDomain for ReviewTaskDomain {
         let _operation = self.begin_operation()?;
         let mut expected = result.clone();
         self.assess(cas, task, &mut expected)?;
+        // The Store checks the native Gate Decision before admitting this conclusion. The
+        // reviewed-implementation domain still validates the receipt-derived outputs and
+        // missing obligations.
+        if !self.review_task
+            && result.domain_conclusion == "gate_rejected"
+            && result.execution != TaskExecutionV1::Completed
+        {
+            expected.acceptance = TaskAcceptanceV1::Unsatisfied;
+            expected.domain_conclusion = "gate_rejected".into();
+        }
         if &expected != result {
             return Err("Review conclusion contradicts its completeness evidence".into());
         }

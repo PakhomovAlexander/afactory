@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::{Answer, Candidate, FinishAssignment, GateResult, WorkerPresence};
 use crate::cluster::artifacts::Object;
 
-const MAX_RAW: u64 = 45 * 1024 * 1024;
+const MAX_RAW: u64 = 180 * 1024 * 1024;
 const MAX_OBJECTS: usize = 25_000;
 
 #[derive(Deserialize, Serialize)]
@@ -221,6 +221,12 @@ fn discover_references(
     visit(cas, value, pending);
 }
 
+fn decoded_base64_upper_bound(encoded: &str) -> u64 {
+    let trimmed = encoded.as_bytes();
+    let padding = trimmed.iter().rev().take(2).filter(|&&b| b == b'=').count();
+    ((trimmed.len() / 4) * 3).saturating_sub(padding) as u64
+}
+
 pub(super) fn unpack(
     path: &Path,
     state: &Path,
@@ -237,11 +243,30 @@ pub(super) fn unpack(
     if bundle.objects.len() > MAX_OBJECTS {
         return Err("The direct Task bundle exceeds the object count limit".into());
     }
-    let cas = Cas::open(state.join("cas")).map_err(|error| error.to_string())?;
+    let event_bytes = serde_json::to_vec(&bundle.events).map_err(|error| error.to_string())?;
+    let mut remaining = MAX_RAW
+        .checked_sub(event_bytes.len() as u64)
+        .ok_or("The direct Task journal exceeds the artifact size limit")?;
+    let mut estimated_remaining = remaining;
+    for encoded in bundle.objects.values() {
+        estimated_remaining = estimated_remaining
+            .checked_sub(decoded_base64_upper_bound(encoded))
+            .ok_or("The direct Task bundle exceeds the raw artifact size limit")?;
+    }
+    let mut decoded = Vec::with_capacity(bundle.objects.len());
     for (id, encoded) in bundle.objects {
         let bytes = STANDARD
             .decode(encoded)
             .map_err(|error| error.to_string())?;
+        remaining = remaining
+            .checked_sub(bytes.len() as u64)
+            .ok_or("The direct Task bundle exceeds the raw artifact size limit")?;
+        decoded.push((id, bytes));
+    }
+    let cas = Cas::open(state.join("cas"))
+        .map_err(|error| error.to_string())?
+        .with_provider_catalog(crate::providers::provider_catalog()?);
+    for (id, bytes) in decoded {
         cas.restore_object(&id, &bytes)
             .map_err(|error| error.to_string())?;
     }
@@ -265,4 +290,61 @@ pub(super) fn check_extension(
         return Err("The package changed the accepted native Task history".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_bundle_limits_admit_large_repos_above_legacy_64mib_cap_and_refuse_oversized() {
+        const LEGACY_PACKAGE: u64 = 64 * 1024 * 1024;
+        const AFACTORY_ENCODED: u64 = 75 * 1024 * 1024;
+        const LIMIT: u64 = 256 * 1024 * 1024;
+        assert_eq!(MAX_RAW, 180 * 1024 * 1024);
+        assert!(super::super::super::artifacts::bound_direct_package(LEGACY_PACKAGE + 1).is_ok());
+        assert!(super::super::super::artifacts::bound_direct_package(AFACTORY_ENCODED).is_ok());
+        assert!(super::super::super::artifacts::bound_direct_package(LIMIT).is_ok());
+        let refused = super::super::super::artifacts::bound_direct_package(LIMIT + 1).unwrap_err();
+        assert!(refused.contains("artifact size limit"), "{refused}");
+    }
+
+    #[test]
+    fn unpack_refuses_raw_bytes_above_max_raw_even_when_encoded_below_256mib() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("over-raw.json");
+        let state = dir.path().join("state");
+        // 180 MiB + 3 bytes raw base64-encodes to ~240 MiB, strictly under the 256 MiB package
+        // ceiling, so unpack must enforce MAX_RAW independently before opening CAS.
+        let raw_len = (MAX_RAW as usize) + 3;
+        let encoded_len = (raw_len / 3) * 4;
+        {
+            let file = File::create(&pkg).unwrap();
+            let mut out = BufWriter::new(file);
+            out.write_all(
+                br#"{"schema":"af/cluster-direct-bundle@4","binding":{"kind":"input"},"events":[],"objects":{"sha256:0000000000000000000000000000000000000000000000000000000000000000":""#,
+            )
+            .unwrap();
+            let chunk = [b'A'; 64 * 1024];
+            let mut written = 0usize;
+            while written < encoded_len {
+                let take = (encoded_len - written).min(chunk.len());
+                out.write_all(&chunk[..take]).unwrap();
+                written += take;
+            }
+            out.write_all(br#""}}"#).unwrap();
+            out.flush().unwrap();
+        }
+        let pkg_len = std::fs::metadata(&pkg).unwrap().len();
+        assert!(pkg_len < 256 * 1024 * 1024, "encoded len {pkg_len}");
+        let err = match unpack(&pkg, &state, "task-over-raw", &Binding::Input) {
+            Ok(_) => panic!("unpack must refuse bundles exceeding MAX_RAW"),
+            Err(err) => err,
+        };
+        assert!(err.contains("raw artifact size limit"), "{err}");
+        assert!(
+            !state.join("cas").exists(),
+            "refused bundle must not initialize receiver CAS"
+        );
+    }
 }

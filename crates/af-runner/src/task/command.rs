@@ -18,18 +18,32 @@ pub fn invoke_command(
     environment: &[(String, String)],
     access: WorkerAccess,
 ) -> WorkerReturn {
+    let deadline = std::time::Instant::now().checked_add(timeout);
     let returned = match contract.read_context(cas, context_id) {
-        Ok((_, bytes)) => invoke_command_bytes(
-            cas,
-            workdir,
-            runtime_root,
-            command,
-            bytes,
-            timeout,
-            cancellation,
-            environment,
-            access,
-        ),
+        Ok((_, bytes)) => match deadline
+            .and_then(|d| d.checked_duration_since(std::time::Instant::now()))
+            .filter(|remaining| !remaining.is_zero())
+        {
+            Some(remaining) => invoke_command_bytes(
+                cas,
+                workdir,
+                runtime_root,
+                command,
+                bytes,
+                remaining,
+                cancellation,
+                environment,
+                access,
+            ),
+            None => ModelWorkerReturn {
+                notes: Default::default(),
+                message: Err("Worker deadline expired before process start".into()),
+                usage: Some(af_contracts::task::usage::TaskTokenUsageV3::charge_only(0)),
+                usage_observation: None,
+                raw_artifact_ids: vec![],
+                native_failure: None,
+            },
+        },
         Err(error) => ModelWorkerReturn {
             notes: Default::default(),
             message: Err(error),
@@ -142,7 +156,9 @@ fn command_runner(
             after_ms: timeout.as_millis().try_into().unwrap_or(u64::MAX),
         });
     }
-    let mut runner = ModelRunner::new(workdir, remaining).isolating_ticket_auth();
+    let mut runner = ModelRunner::new(workdir, remaining)
+        .with_deadline(deadline)
+        .isolating_ticket_auth();
     if access.has_shell() {
         // A shell granted to run the candidate must not leave children behind: the same
         // process-group policy the model adapters apply to an execute-checks Attempt.

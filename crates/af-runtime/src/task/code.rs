@@ -1523,8 +1523,7 @@ impl CodeTaskDomain {
             // alone may attach Container isolation; an absent runtime still fails admission.
             let container = self.policy.require_container.then(|| {
                 let remaining = attempt
-                    .reservation()
-                    .deadline_unix_ms
+                    .host_deadline_unix_ms()
                     .saturating_sub(super::warm_check::unix_ms());
                 ContainerProvider::detect_before(
                     std::time::Instant::now() + Duration::from_millis(remaining),
@@ -1550,7 +1549,7 @@ impl CodeTaskDomain {
                 .duration_since(UNIX_EPOCH)
                 .map_err(|e| e.to_string())?
                 .as_millis() as u64;
-            let remaining = attempt.reservation().deadline_unix_ms.saturating_sub(now);
+            let remaining = attempt.host_deadline_unix_ms().saturating_sub(now);
             // A warm check with a build deadline has it on top of its tests' (ADR-0207).
             let per_check = match deadlines {
                 Some(PhaseDeadlines {
@@ -1623,8 +1622,7 @@ impl CodeTaskDomain {
                 .duration_since(UNIX_EPOCH)
                 .map_err(|e| e.to_string())?
                 .as_millis() as u64;
-            let remaining =
-                remaining.min(attempt.reservation().deadline_unix_ms.saturating_sub(now));
+            let remaining = remaining.min(attempt.host_deadline_unix_ms().saturating_sub(now));
             runner = runner.with_timeout(Duration::from_millis(remaining));
             let mut prepared = match session.as_mut() {
                 Some(session) if remaining > 0 => {
@@ -1664,8 +1662,7 @@ impl CodeTaskDomain {
                 .duration_since(UNIX_EPOCH)
                 .map_err(|e| e.to_string())?
                 .as_millis() as u64;
-            let refresh_budget =
-                remaining.min(attempt.reservation().deadline_unix_ms.saturating_sub(now));
+            let refresh_budget = remaining.min(attempt.host_deadline_unix_ms().saturating_sub(now));
             let refresh =
                 if refresh_budget == 0 || prepared.as_ref().is_some_and(|p| p.refusal.is_some()) {
                     Ok(0)
@@ -1698,8 +1695,7 @@ impl CodeTaskDomain {
                     .duration_since(UNIX_EPOCH)
                     .map_err(|e| e.to_string())?
                     .as_millis() as u64;
-                let budget =
-                    remaining.min(attempt.reservation().deadline_unix_ms.saturating_sub(now));
+                let budget = remaining.min(attempt.host_deadline_unix_ms().saturating_sub(now));
                 let cache = prepared
                     .iter()
                     .flat_map(|p| &p.environment)
@@ -1737,8 +1733,7 @@ impl CodeTaskDomain {
                 0
             } else {
                 attempt
-                    .reservation()
-                    .deadline_unix_ms
+                    .host_deadline_unix_ms()
                     .saturating_sub(prepared_at)
                     .min(remaining)
             };
@@ -2189,7 +2184,7 @@ AF_TOOLCHAIN_SNAPSHOT ",
                     .duration_since(UNIX_EPOCH)
                     .map_err(|e| e.to_string())?
                     .as_millis() as u64;
-                let remaining = attempt.reservation().deadline_unix_ms.saturating_sub(now);
+                let remaining = attempt.host_deadline_unix_ms().saturating_sub(now);
                 let limit = self
                     .policy
                     .check_process_wall_ms

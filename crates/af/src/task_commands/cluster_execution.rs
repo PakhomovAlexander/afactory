@@ -182,6 +182,95 @@ pub(crate) fn read_candidate(
     gate_snapshot(&projection, gate_node(&graph)?)
 }
 
+enum DirectDomain {
+    Code(Box<CodeTaskDomain>),
+    Review(Box<ReviewTaskDomain>),
+}
+
+impl DirectDomain {
+    fn as_domain(&self) -> &dyn TaskDomain {
+        match self {
+            Self::Code(domain) => domain.as_ref(),
+            Self::Review(domain) => domain.as_ref(),
+        }
+    }
+
+    fn result_from_execution(
+        &self,
+        cas: &Cas,
+        projection: &TaskProjection,
+        outcome: TaskExecutionV1,
+    ) -> Result<TaskResultV1, String> {
+        match self {
+            Self::Code(domain) => domain.result_from_execution(cas, projection, outcome),
+            Self::Review(domain) => domain.result_from_execution(cas, projection, outcome),
+        }
+    }
+}
+
+fn direct_profile(
+    compiler: &TaskPlanCompiler,
+    authority: &RunAuthority,
+    revision: &TaskRevisionV1,
+) -> Result<TaskKindProfile, String> {
+    let verification = revision
+        .acceptance
+        .values()
+        .any(|a| a.evidence_type == af_contracts::task::verification::REVIEWED_IMPLEMENTATION_V1)
+        .then_some(FileVerification::Review)
+        .or_else(|| {
+            revision
+                .acceptance
+                .values()
+                .any(|a| {
+                    a.evidence_type
+                        == af_contracts::task::verification::REPAIR_ALLOWED_IMPLEMENTATION_V1
+                })
+                .then_some(FileVerification::ReviewOrTargetedFixes)
+        });
+    let profile = selected_profile(compiler, authority, &revision.kind, verification)?;
+    if !matches!(
+        profile,
+        TaskKindProfile::Implementation | TaskKindProfile::ReviewedImplementation
+    ) {
+        return Err("Direct execution requires the native implementation profile".into());
+    }
+    Ok(profile)
+}
+
+fn direct_domain(
+    cas: &Cas,
+    authority: &RunAuthority,
+    profile: TaskKindProfile,
+    graph: CompiledTask,
+    state: &Path,
+    repo: &Path,
+) -> Result<DirectDomain, String> {
+    if profile == TaskKindProfile::Implementation && authority.review_policy_id.is_none() {
+        Ok(DirectDomain::Code(Box::new(
+            domain::code_domain(cas, authority.code_policy_id()?, graph, state, repo)?
+                .with_cache_source_resolver(crate::caches::resolve_kind),
+        )))
+    } else {
+        let remote = domain::remote_checks(state, &graph)?;
+        Ok(DirectDomain::Review(Box::new(
+            ReviewTaskDomain::captured(
+                cas,
+                authority
+                    .review_policy_id
+                    .as_deref()
+                    .ok_or("Review Task lost its captured policy")?,
+                graph,
+            )?
+            .with_rust_toolchain_mapping(domain::rust_toolchain_mapping(repo)?)
+            .with_task_build_cache_root(domain::build_cache_root()?)
+            .with_remote_checks(remote)
+            .with_review_task(false)
+            .with_cache_source_resolver(crate::caches::resolve_kind),
+        )))
+    }
+}
+
 pub(crate) fn execute_stage(
     cas: &Cas,
     store: &mut EventStore,
@@ -207,8 +296,7 @@ pub(crate) fn execute_stage(
             .map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
-    if authority.review_policy_id.is_some() || authority.cluster_inputs.contains_key(identity.task)
-    {
+    if authority.cluster_inputs.contains_key(identity.task) {
         return Err("Direct execution requires the native code implementation domain".into());
     }
 
@@ -228,12 +316,8 @@ pub(crate) fn execute_stage(
             &graph.calls["root"].pipeline,
         )?
     };
-    let profile = TaskKindProfile::Implementation;
-    if selected_profile(&compiler, &authority, &projection.revision.kind, None)? != profile {
-        return Err("Direct execution requires the native implementation profile".into());
-    }
-    let inner = domain::code_domain(cas, authority.code_policy_id()?, graph.clone(), state, repo)?
-        .with_cache_source_resolver(crate::caches::resolve_kind);
+    let profile = direct_profile(&compiler, &authority, &projection.revision)?;
+    let inner = direct_domain(cas, &authority, profile, graph.clone(), state, repo)?;
     let models = if building {
         BTreeMap::new()
     } else {
@@ -242,7 +326,7 @@ pub(crate) fn execute_stage(
     let model_domain = ProviderTaskDomain {
         graph: &graph,
         models: &models,
-        inner: &inner,
+        inner: inner.as_domain(),
     };
     let env = domain::environment(cas, &authority, profile)?;
     let host = if building {
@@ -253,7 +337,7 @@ pub(crate) fn execute_stage(
             &plan,
             graph.clone(),
             env.as_ref(),
-            &inner,
+            inner.as_domain(),
         )?
     } else {
         CapturedTaskHost::capture_with_models(
@@ -275,7 +359,7 @@ pub(crate) fn execute_stage(
     } else {
         DirectTaskStage::ComputeBefore(&gate)
     };
-    let lease = recovery::take_lease_checked(
+    let lease = recovery::take_cluster_lease_checked(
         cas,
         store,
         identity.task,
@@ -289,7 +373,7 @@ pub(crate) fn execute_stage(
     )?;
     let ran = (|| {
         if building {
-            admit_checks(cas, &authority, &inner, &projection.revision)?;
+            admit_checks(cas, &authority, inner.as_domain(), &projection.revision)?;
         } else {
             store
                 .admit_task_plan(cas, &lease, &trusted)
@@ -310,13 +394,14 @@ pub(crate) fn execute_stage(
         let current = runtime.projection()?;
         let snapshot = gate_snapshot(&current, &gate)?;
         let receipt = if building {
+            let checks = CodeTaskDomain::captured(cas, authority.code_policy_id()?, graph.clone())?;
             Some(gate_receipt(
                 cas,
                 &current,
                 &gate,
                 &snapshot,
                 identity.plan,
-                &inner,
+                &checks,
             )?)
         } else {
             None
@@ -449,14 +534,14 @@ pub(crate) fn finish_task(
     } else {
         BTreeMap::new()
     };
-    let inner = domain::code_domain(cas, authority.code_policy_id()?, graph.clone(), state, repo)?
-        .with_cache_source_resolver(crate::caches::resolve_kind);
+    let profile = direct_profile(&compiler, &authority, &projection.revision)?;
+    let inner = direct_domain(cas, &authority, profile, graph.clone(), state, repo)?;
     let model_domain = ProviderTaskDomain {
         graph: &graph,
         models: &models,
-        inner: &inner,
+        inner: inner.as_domain(),
     };
-    let env = domain::environment(cas, &authority, TaskKindProfile::Implementation)?;
+    let env = domain::environment(cas, &authority, profile)?;
     let host = if choice == GateChoice::Accept {
         CapturedTaskHost::capture_with_models(
             cas,
@@ -476,13 +561,13 @@ pub(crate) fn finish_task(
             &plan,
             graph.clone(),
             env.as_ref(),
-            &inner,
+            inner.as_domain(),
         )?
     }
     .with_activity(state, identity.task);
     let developer = developer::host(cas, &authority, None);
     let trusted = CapturedTaskAuthority::new(&compiler, &host, developer.as_ref());
-    let lease = recovery::take_lease_checked(
+    let lease = recovery::take_cluster_lease_checked(
         cas,
         store,
         identity.task,
@@ -521,7 +606,7 @@ fn record_rejection(
     store: &mut EventStore,
     lease: &TaskLease,
     authority: &CapturedTaskAuthority<'_>,
-    domain: &CodeTaskDomain,
+    domain: &DirectDomain,
     projection: &TaskProjection,
 ) -> Result<(), String> {
     use af_contracts::task::run_report::{

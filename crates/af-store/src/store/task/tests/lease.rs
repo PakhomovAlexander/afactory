@@ -777,3 +777,328 @@ fn a_provider_event_is_refused_for_an_attempt_that_is_not_running() {
     );
     assert!(f.state().provider_events.is_empty());
 }
+
+#[test]
+fn cluster_handoff_lease_tolerates_bounded_clock_skew_and_refuses_excessive_or_active_takeover() {
+    let mut f = Fixture::new(false);
+    let lease = test_clock::with_time(100_000, |_| {
+        let lease = f.open();
+        f.propose(&lease);
+        f.store.release_task_lease(&f.cas, &lease).unwrap();
+        lease
+    });
+    assert_eq!(lease.epoch, 1);
+    assert_eq!(f.state().last_time, 100_000);
+    assert_eq!(f.state().lease_until, 100_000);
+
+    // Excessive lag beyond MAX_CLUSTER_CLOCK_SKEW_MS (30s) is refused fail-closed.
+    test_clock::with_time(69_999, |_| {
+        let error = f
+            .store
+            .take_cluster_task_lease(&f.cas, "task-1", "worker-lag", 6_000)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Cluster host clock lags the Task journal by 30001 ms (limit 30000 ms)"),
+            "{error}"
+        );
+    });
+
+    // Bounded minor lag (5s <= 30s) succeeds monotonically and lease renewal stays ahead of last_time.
+    let handoff = test_clock::with_time(95_000, |_| {
+        let handoff = f
+            .store
+            .take_cluster_task_lease(&f.cas, "task-1", "worker-skew", 6_000)
+            .unwrap();
+        assert_eq!(f.state().last_time, 100_000);
+        assert_eq!(f.state().lease_until, 106_000);
+        f.store.renew_task_lease(&f.cas, &handoff, 6_000).unwrap();
+        assert_eq!(f.state().last_time, 100_000);
+        assert!(f.state().lease_until > 106_000);
+        handoff
+    });
+    assert_eq!(handoff.epoch, 2);
+
+    // Active (unreleased) lease takeover is STILL refused even within MAX_CLUSTER_CLOCK_SKEW_MS.
+    test_clock::with_time(99_000, |_| {
+        let error = f
+            .store
+            .take_cluster_task_lease(&f.cas, "task-1", "worker-racer", 6_000)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Task is finished or its policy clock moved backwards")
+                || error
+                    .to_string()
+                    .contains("Task lease takeover is premature or has a stale epoch"),
+            "{error}"
+        );
+    });
+
+    // Clean release at the monotonic clock lets the next host acquire cleanly.
+    test_clock::with_time(95_500, |_| {
+        f.store.release_task_lease(&f.cas, &handoff).unwrap();
+    });
+    assert_eq!(f.state().lease_until, 100_000);
+
+    // Finished Tasks retain strict host-clock rules even after a clean lease release: a lagging
+    // cluster host (5s behind) must be refused instead of receiving the monotonic handoff floor.
+    test_clock::with_time(100_000, |_| {
+        let finisher = f
+            .store
+            .take_task_lease(&f.cas, "task-1", "finisher", 6_000)
+            .unwrap();
+        let result = task::TaskResultV1 {
+            task_revision_id: f.revision_id.clone(),
+            execution: task::TaskExecutionV1::Completed,
+            acceptance: task::TaskAcceptanceV1::Inconclusive,
+            domain_conclusion: "finished".into(),
+            outputs: BTreeMap::new(),
+            evidence: BTreeSet::new(),
+            missing_obligations: BTreeSet::from(["checked".into()]),
+        };
+        let result_id = f
+            .cas
+            .put_artifact(
+                task::TASK_RESULT_V1,
+                producer(),
+                vec![f.revision_id.clone()],
+                None,
+                serde_json::to_value(result).unwrap(),
+            )
+            .unwrap()
+            .0;
+        f.store
+            .task_change(
+                &f.cas,
+                &finisher,
+                TaskChangeV1::Finished { result_id },
+                100_000,
+            )
+            .unwrap();
+        f.store.release_task_lease(&f.cas, &finisher).unwrap();
+    });
+    assert!(matches!(f.state().phase, TaskPhaseV1::Finished { .. }));
+    assert_eq!(f.state().lease_until, 100_000);
+    test_clock::with_time(95_000, |_| {
+        let error = f
+            .store
+            .take_cluster_task_lease(&f.cas, "task-1", "worker-after-finish", 6_000)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Task is finished or its policy clock moved backwards"),
+            "{error}"
+        );
+    });
+}
+
+#[test]
+fn cluster_handoff_preserves_attempt_wall_on_lagging_host() {
+    let mut f = Fixture::new(false).with_execution_graph();
+    // Coordinator opens, proposes, admits, and cleanly releases at t = 100_000.
+    test_clock::with_time(100_000, |_| {
+        let lease = f.open();
+        f.propose(&lease);
+        f.store
+            .admit_task_plan(&f.cas, &lease, &f.authority)
+            .unwrap();
+        f.record_execution_inputs(&lease);
+        f.store.release_task_lease(&f.cas, &lease).unwrap();
+    });
+    let wall_ms = f.state().execution.as_ref().unwrap().graph.allowances["root.nodes.write"]
+        .wall_ms_per_attempt;
+    assert!(wall_ms > 0);
+    assert_eq!(f.state().last_time, 100_000);
+
+    // A lagging cluster host (5 s behind, local_now = 95_000) takes the cleanly released lease
+    // and reserves an Attempt. The journal reservation uses the monotonic floored time (100_000),
+    // while `host_deadline_unix_ms` subtracts the 5 s lag floor so physical execution never
+    // exceeds `wall_ms`.
+    let handoff = test_clock::with_time(95_000, |_| {
+        f.store
+            .take_cluster_task_lease(&f.cas, "task-1", "worker-lagging", 60_000)
+            .unwrap()
+    });
+    let context_id = f
+        .cas
+        .put_json(&serde_json::json!({ "context": "lagging-host-wall-check" }))
+        .unwrap();
+
+    // 1. If context preparation runs past `host_deadline_unix_ms`, `bind_task_attempt_context`
+    // refuses before binding (even though the floored journal deadline is still 5 s away).
+    let expired_bind = test_clock::with_time(95_000, |_| {
+        let reserved = f
+            .store
+            .reserve_task_attempt(&f.cas, &handoff, "root.nodes.write", &f.authority)
+            .unwrap();
+        assert_eq!(reserved.reservation().deadline_unix_ms, 100_000 + wall_ms);
+        assert_eq!(reserved.host_deadline_unix_ms(), 95_000 + wall_ms);
+        reserved
+    });
+    test_clock::with_time(95_000 + wall_ms, |_| {
+        let error = f
+            .store
+            .bind_task_attempt_context(&f.cas, &handoff, &expired_bind, &context_id, &f.authority)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Task Attempt deadline expired before context binding"),
+            "{error}"
+        );
+        f.store
+            .release_reserved_task_attempt(&f.cas, &handoff, &expired_bind, "expired before bind")
+            .unwrap();
+    });
+    assert_eq!(
+        f.state()
+            .execution
+            .as_ref()
+            .unwrap()
+            .budget
+            .begun_attempts(),
+        0
+    );
+
+    // 2. If host wall expires between context binding and `start_task_attempt`, starting is
+    // refused WITHOUT consuming an Attempt (even though floored journal time is still 100_000).
+    let expired_start = test_clock::with_time(95_000, |_| {
+        let reserved = f
+            .store
+            .reserve_task_attempt(&f.cas, &handoff, "root.nodes.write", &f.authority)
+            .unwrap();
+        let prepared = f
+            .store
+            .bind_task_attempt_context(&f.cas, &handoff, &reserved, &context_id, &f.authority)
+            .unwrap();
+        assert_eq!(prepared.host_deadline_unix_ms(), 95_000 + wall_ms);
+        prepared
+    });
+    test_clock::with_time(95_000 + wall_ms, |_| {
+        let error = f
+            .store
+            .start_task_attempt(&f.cas, &handoff, &expired_start, &f.authority)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("its Attempt deadline passed"),
+            "{error}"
+        );
+        f.store
+            .release_task_attempt(&f.cas, &handoff, &expired_start, "expired before start")
+            .unwrap();
+    });
+    assert_eq!(
+        f.state()
+            .execution
+            .as_ref()
+            .unwrap()
+            .budget
+            .begun_attempts(),
+        0,
+        "refused expired start must not consume an Attempt"
+    );
+
+    // 3. Starting within `host_deadline_unix_ms` succeeds, and `check_task_attempt_current`
+    // enforces the exact physical host deadline boundary.
+    let prepared = test_clock::with_time(95_000, |_| {
+        let reserved = f
+            .store
+            .reserve_task_attempt(&f.cas, &handoff, "root.nodes.write", &f.authority)
+            .unwrap();
+        assert_eq!(reserved.reservation().deadline_unix_ms, 100_000 + wall_ms);
+        assert_eq!(reserved.host_deadline_unix_ms(), 95_000 + wall_ms);
+        let prepared = f
+            .store
+            .bind_task_attempt_context(&f.cas, &handoff, &reserved, &context_id, &f.authority)
+            .unwrap();
+        assert_eq!(prepared.host_deadline_unix_ms(), 95_000 + wall_ms);
+        f.store
+            .start_task_attempt(&f.cas, &handoff, &prepared, &f.authority)
+            .unwrap();
+        prepared
+    });
+    assert_eq!(
+        f.state()
+            .execution
+            .as_ref()
+            .unwrap()
+            .budget
+            .begun_attempts(),
+        1
+    );
+
+    // At 1 ms before the host's physical Attempt wall, the Attempt is still current.
+    test_clock::with_time(95_000 + wall_ms - 1, |_| {
+        f.store
+            .check_task_attempt_current(&f.cas, &handoff, &prepared, &f.authority)
+            .unwrap();
+    });
+
+    // At the host's physical Attempt wall (still 5 s ahead of the floored journal deadline!),
+    // `check_task_attempt_current` must refuse further effects.
+    test_clock::with_time(95_000 + wall_ms, |_| {
+        let error = f
+            .store
+            .check_task_attempt_current(&f.cas, &handoff, &prepared, &f.authority)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Task Attempt is not current started work"),
+            "{error}"
+        );
+    });
+}
+
+#[test]
+fn start_attempt_waiting_past_host_deadline_for_write_lock_commits_nothing() {
+    use std::time::{Duration, Instant};
+    let mut f = Fixture::new(false).with_execution_graph();
+    let lease = f.open();
+    f.propose(&lease);
+    f.store
+        .admit_task_plan(&f.cas, &lease, &f.authority)
+        .unwrap();
+    f.record_execution_inputs(&lease);
+    let reserved = f
+        .store
+        .reserve_task_attempt(&f.cas, &lease, "root.nodes.write", &f.authority)
+        .unwrap();
+    let context_id = f
+        .cas
+        .put_json(&serde_json::json!({ "context": "write-lock-expiry-check" }))
+        .unwrap();
+    let prepared = f
+        .store
+        .bind_task_attempt_context(&f.cas, &lease, &reserved, &context_id, &f.authority)
+        .unwrap();
+    let remaining = prepared
+        .host_deadline_unix_ms()
+        .saturating_sub(now().unwrap());
+    let release = release_after(
+        write_lock(&f.path),
+        Instant::now() + Duration::from_millis(remaining + 200),
+    );
+    let started = f
+        .store
+        .start_task_attempt(&f.cas, &lease, &prepared, &f.authority);
+    release.join().unwrap();
+    assert!(
+        started.is_err(),
+        "start waiting past host_deadline_unix_ms on SQLite write lock must fail closed"
+    );
+    assert_eq!(
+        f.state()
+            .execution
+            .as_ref()
+            .unwrap()
+            .budget
+            .begun_attempts(),
+        0,
+        "expired start must not commit Started or consume an Attempt"
+    );
+}
