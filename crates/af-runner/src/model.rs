@@ -256,6 +256,7 @@ pub struct ModelRunner {
     output_cap: usize,
     activity: Option<crate::activity::Sink>,
     spawn_check: Option<Box<dyn Fn() -> std::io::Result<()> + Send + Sync>>,
+    deadline: Option<Instant>,
 }
 
 /// Shared supervision for a staged CLI invocation. Settlement receives the complete execution
@@ -410,7 +411,15 @@ impl ModelRunner {
             output_cap: MAX_CAPTURED_STREAM_BYTES,
             activity: None,
             spawn_check: None,
+            deadline: None,
         }
+    }
+
+    /// Pin child spawn admission and supervision to an exact monotonic deadline captured at
+    /// adapter entry so staging overhead never extends the Attempt wall.
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
     }
 
     /// Recheck staged authority immediately before each supervised spawn attempt.
@@ -686,7 +695,9 @@ impl ModelRunner {
                 &mut cmd,
                 Some(input),
                 SpawnAdmission {
-                    deadline: Instant::now() + self.timeout,
+                    deadline: self
+                        .deadline
+                        .unwrap_or_else(|| Instant::now() + self.timeout),
                     cancellation,
                     check: self.spawn_check.as_deref(),
                 },
