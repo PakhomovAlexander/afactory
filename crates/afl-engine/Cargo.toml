@@ -1,0 +1,20 @@
+[package]
+name = "afl-engine"
+description = "Single-host AFL execution and durable storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+nix = { version = "0.31.3", default-features = false, features = ["fs", "user"] }
+rusqlite = { version = "0.40.2", features = ["bundled", "serialize"] }
+tempfile = "3.27.0"
+thiserror = "2.0.20"
+
+[lints]
+workspace = true

@@ -932,6 +932,8 @@ There is no telemetry `keep_days`: collection by age is `[storage] keep_days` un
 telemetry and exports. The dependency-free `af-redact` crate owns credential detection and
 bounded diagnostic lines. `af-runner` and `af-telemetry` re-export the shared rules through
 their existing APIs. Telemetry applies its own typed field and JSON rules.
+The [dependency decision](../adr/2026-12-04-isolate-telemetry-from-new-crates.md)
+records the allowed local dependencies and historical reverse dependency graph.
 
 - A **typed field** the kernel produced and validated — a digest (`sha256:` and 64 hex), a run,
   attempt, node, segment or span id, a numeric counter, a timestamp, an enumerated value — is

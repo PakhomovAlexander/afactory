@@ -428,6 +428,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "afl-engine"
+version = "0.15.3-rc.9"
+dependencies = [
+ "nix 0.31.3",
+ "rusqlite",
+ "tempfile",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"

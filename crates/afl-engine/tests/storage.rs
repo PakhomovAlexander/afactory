@@ -1,0 +1,814 @@
+use afl_engine::storage::{
+    ConsumerBinding, DecisionKey, DecisionReceipt, DecisionStatus, EffectKey, EffectRequest,
+    EffectState, Error, FrameKey, PendingDecision, Reservation, RunHeader, Store,
+};
+use rusqlite::Connection;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::Path;
+use std::sync::Barrier;
+use std::thread;
+use tempfile::tempdir;
+
+fn header() -> RunHeader {
+    RunHeader {
+        pin_digest: "fixture-pin".into(),
+        bytes: b"header".to_vec(),
+    }
+}
+
+fn frame() -> FrameKey {
+    FrameKey::new("fk1:dev_loop/revise@3/approve").unwrap()
+}
+
+fn decision() -> PendingDecision {
+    PendingDecision {
+        key: DecisionKey {
+            run_id: "run-1".into(),
+            frame: frame(),
+            step_id: "approve".into(),
+            nonce: "nonce-1".into(),
+        },
+        expires_at_ms: 500,
+        consuming_choice: "open_pr".into(),
+        consumer: ConsumerBinding {
+            op_id: "@af/git@1.open_pr@1".into(),
+            args_jcs: br#"{"base_sha":"abc","pr_body":"approved text"}"#.to_vec(),
+        },
+    }
+}
+
+fn receipt(decision: &PendingDecision) -> DecisionReceipt {
+    DecisionReceipt {
+        receipt_id: "receipt-1".into(),
+        decision: decision.key.clone(),
+        pin_digest: header().pin_digest,
+        expires_at_ms: decision.expires_at_ms,
+        choice: decision.consuming_choice.clone(),
+        consumer: decision.consumer.clone(),
+    }
+}
+
+fn effect() -> EffectRequest {
+    EffectRequest {
+        key: EffectKey {
+            authority_instance_id: "authority-1".into(),
+            effect_id: "effect-1".into(),
+        },
+        run_id: "run-1".into(),
+        frame: FrameKey::new("fk1:dev_loop/revise@3/open").unwrap(),
+        idempotency_key: "idem-1".into(),
+        consumer: decision().consumer,
+    }
+}
+
+fn replay_across_spellings(first: &Path, second: &Path) {
+    let mut store = Store::create(first).unwrap();
+    store.record_run("run-1", &header()).unwrap();
+    drop(store);
+
+    let first_metadata = fs::metadata(first).unwrap();
+    let second_metadata = fs::metadata(second).unwrap();
+    assert_eq!(
+        (first_metadata.dev(), first_metadata.ino()),
+        (second_metadata.dev(), second_metadata.ino())
+    );
+    assert_eq!(second_metadata.permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        Store::open(second).unwrap().run("run-1").unwrap(),
+        Some(header())
+    );
+}
+
+#[test]
+fn store_reopens_via_plain_unix_paths() {
+    let dir = tempdir().unwrap();
+    let physical = dir.path().canonicalize().unwrap();
+    fs::create_dir(physical.join("subdir")).unwrap();
+    replay_across_spellings(
+        &physical.join("store.sqlite"),
+        &physical.join("subdir/../store.sqlite"),
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn store_reopens_across_macos_system_aliases() {
+    // Production paths are never canonicalized this way. The test uses an
+    // OS-provided directory to establish both spellings of the same fixture.
+    let default = tempdir().unwrap();
+    let physical = default.path().canonicalize().unwrap();
+    let var = if physical.starts_with("/private/var") {
+        None
+    } else {
+        let output = std::process::Command::new("/usr/bin/getconf")
+            .arg("DARWIN_USER_TEMP_DIR")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let path = std::str::from_utf8(&output.stdout).unwrap().trim();
+        Some(tempfile::tempdir_in(path).unwrap())
+    };
+    let var_path = match var.as_ref() {
+        Some(dir) => dir.path().canonicalize().unwrap(),
+        None => physical,
+    };
+    let tmp = tempfile::tempdir_in("/private/tmp").unwrap();
+    for (physical_dir, physical_root, alias_root) in [
+        (var_path.as_path(), "/private/var", "/var"),
+        (tmp.path(), "/private/tmp", "/tmp"),
+    ] {
+        let alias_dir =
+            Path::new(alias_root).join(physical_dir.strip_prefix(physical_root).unwrap());
+        assert_eq!(alias_dir.canonicalize().unwrap(), physical_dir);
+        replay_across_spellings(
+            &alias_dir.join("alias.sqlite"),
+            &physical_dir.join("alias.sqlite"),
+        );
+        replay_across_spellings(
+            &physical_dir.join("physical.sqlite"),
+            &alias_dir.join("physical.sqlite"),
+        );
+    }
+}
+
+#[test]
+fn arbitrary_links_cannot_redirect_store_or_sidecar_access() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    drop(Store::create(&path).unwrap());
+    let original = fs::read(&path).unwrap();
+    let unrelated = dir.path().join("unrelated");
+    let absent = dir.path().join("absent");
+    fs::write(&unrelated, b"leave these bytes alone").unwrap();
+
+    let redirected = dir.path().join("redirected");
+    symlink(dir.path().canonicalize().unwrap(), &redirected).unwrap();
+    assert!(Store::open(redirected.join("store.sqlite")).is_err());
+    assert!(Store::create(redirected.join("unexpected.sqlite")).is_err());
+    assert!(!dir.path().join("unexpected.sqlite").exists());
+    let subdir = dir.path().join("subdir");
+    fs::create_dir(&subdir).unwrap();
+    fs::remove_file(&redirected).unwrap();
+    symlink(subdir, &redirected).unwrap();
+    assert!(Store::open(redirected.join("../store.sqlite")).is_err());
+
+    let leaf = dir.path().join("leaf.sqlite");
+    for target in [&path, &unrelated, &absent] {
+        symlink(target, &leaf).unwrap();
+        assert!(Store::open(&leaf).is_err());
+        assert!(matches!(Store::create(&leaf), Err(Error::AlreadyExists)));
+        fs::remove_file(&leaf).unwrap();
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = dir.path().join(format!("store.sqlite{suffix}"));
+        let fresh = dir.path().join("fresh.sqlite");
+        let fresh_sidecar = dir.path().join(format!("fresh.sqlite{suffix}"));
+        for target in [&unrelated, &absent] {
+            symlink(target, &sidecar).unwrap();
+            symlink(target, &fresh_sidecar).unwrap();
+            assert!(Store::open(&path).is_err());
+            assert!(matches!(Store::create(&fresh), Err(Error::AlreadyExists)));
+            assert!(!fresh.exists());
+            assert_eq!(fs::read_link(&sidecar).unwrap(), *target);
+            assert_eq!(fs::read_link(&fresh_sidecar).unwrap(), *target);
+            fs::remove_file(&sidecar).unwrap();
+            fs::remove_file(&fresh_sidecar).unwrap();
+        }
+    }
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(fs::read(&unrelated).unwrap(), b"leave these bytes alone");
+    assert!(!absent.exists());
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FileFingerprint {
+    device: u64,
+    inode: u64,
+    mode: u32,
+    owner: u32,
+    links: u64,
+    bytes: Vec<u8>,
+}
+
+fn fingerprint(dir: &Path) -> BTreeMap<OsString, FileFingerprint> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let stat = entry.metadata().unwrap();
+            (
+                entry.file_name(),
+                FileFingerprint {
+                    device: stat.dev(),
+                    inode: stat.ino(),
+                    mode: stat.mode(),
+                    owner: stat.uid(),
+                    links: stat.nlink(),
+                    // Reading via a child keeps the fixture from releasing any
+                    // POSIX locks held by a live SQLite connection in this process.
+                    bytes: {
+                        let output = std::process::Command::new("/bin/cat")
+                            .arg(entry.path())
+                            .output()
+                            .unwrap();
+                        assert!(output.status.success());
+                        output.stdout
+                    },
+                },
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn store_refuses_hard_links_and_insecure_file_modes_without_changes() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    drop(Store::create(&path).unwrap());
+    let unrelated = dir.path().join("unrelated");
+    fs::write(&unrelated, b"leave these bytes alone").unwrap();
+    fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o600)).unwrap();
+
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = dir.path().join(format!("store.sqlite{suffix}"));
+        fs::hard_link(&unrelated, &sidecar).unwrap();
+        let before = fingerprint(dir.path());
+        assert!(matches!(Store::open(&path), Err(Error::Invalid(_))));
+        assert!(
+            fingerprint(dir.path()) == before,
+            "refusal changed fixture files"
+        );
+        fs::remove_file(&sidecar).unwrap();
+
+        fs::write(&sidecar, b"existing sidecar").unwrap();
+        fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o644)).unwrap();
+        let before = fingerprint(dir.path());
+        assert!(matches!(Store::open(&path), Err(Error::NotPrivate)));
+        assert!(
+            fingerprint(dir.path()) == before,
+            "refusal changed fixture files"
+        );
+        fs::remove_file(&sidecar).unwrap();
+    }
+
+    let linked = dir.path().join("linked.sqlite");
+    fs::hard_link(&path, &linked).unwrap();
+    let before = fingerprint(dir.path());
+    assert!(matches!(Store::open(&path), Err(Error::Invalid(_))));
+    assert!(matches!(Store::open(&linked), Err(Error::Invalid(_))));
+    assert!(
+        fingerprint(dir.path()) == before,
+        "refusal changed fixture files"
+    );
+    fs::remove_file(&linked).unwrap();
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    let before = fingerprint(dir.path());
+    assert!(matches!(Store::open(&path), Err(Error::NotPrivate)));
+    assert!(
+        fingerprint(dir.path()) == before,
+        "refusal changed fixture files"
+    );
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut store = Store::open(&path).unwrap();
+    store.record_run("run-1", &header()).unwrap();
+    for suffix in ["", "-wal", "-shm"] {
+        let stat = fs::metadata(dir.path().join(format!("store.sqlite{suffix}"))).unwrap();
+        assert_eq!(stat.mode() & 0o777, 0o600);
+        assert_eq!(stat.uid(), nix::unistd::geteuid().as_raw());
+        assert_eq!(stat.nlink(), 1);
+    }
+}
+
+#[test]
+fn store_refuses_a_parent_that_other_users_can_replace_entries_in() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let subdir = dir.path().join("subdir");
+    fs::create_dir(&subdir).unwrap();
+    drop(Store::create(&path).unwrap());
+    let original = fs::read(&path).unwrap();
+
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(matches!(Store::open(&path), Err(Error::NotPrivate)));
+    assert!(matches!(
+        Store::create(subdir.join("unexpected.sqlite")),
+        Err(Error::NotPrivate)
+    ));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(fs::read_dir(subdir).unwrap().count(), 0);
+}
+
+#[test]
+fn private_store_replays_exact_run_and_structural_checkpoints() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(matches!(Store::create(&path), Err(Error::AlreadyExists)));
+    assert!(FrameKey::new("dev_loop/revise@3").is_err());
+    assert!(FrameKey::new("fk1:").is_err());
+    store.record_run("run-1", &header()).unwrap();
+    store.record_run("run-1", &header()).unwrap();
+    store.record_run("run-2", &header()).unwrap();
+    let mut changed = header();
+    changed.pin_digest = "other-pin".into();
+    assert!(matches!(
+        store.record_run("run-1", &changed),
+        Err(Error::Conflict(_))
+    ));
+    store
+        .record_checkpoint("run-1", &frame(), b"first")
+        .unwrap();
+    store
+        .record_checkpoint("run-1", &frame(), b"first")
+        .unwrap();
+    store
+        .record_checkpoint("run-2", &frame(), b"second")
+        .unwrap();
+    assert!(matches!(
+        store.record_checkpoint("run-1", &frame(), b"changed"),
+        Err(Error::Conflict(_))
+    ));
+    assert!(
+        store
+            .record_checkpoint("missing", &frame(), b"no run")
+            .is_err()
+    );
+    drop(store);
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.run("run-1").unwrap(), Some(header()));
+    assert_eq!(
+        store.checkpoint("run-1", &frame()).unwrap().as_deref(),
+        Some(&b"first"[..])
+    );
+    assert_eq!(
+        store.checkpoint("run-2", &frame()).unwrap().as_deref(),
+        Some(&b"second"[..])
+    );
+    assert_eq!(store.checkpoint("missing", &frame()).unwrap(), None);
+}
+
+#[test]
+fn refusal_preserves_main_and_wal_bytes() {
+    let dir = tempdir().unwrap();
+    for version in [18, 20] {
+        let path = dir.path().join(format!("foreign-{version}.sqlite"));
+        let legacy = Connection::open(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        // The second case has AFL header markers and must still fail schema admission.
+        legacy.pragma_update(None, "user_version", version).unwrap();
+        if version == 20 {
+            legacy
+                .pragma_update(None, "application_id", i32::from_be_bytes(*b"AFL\0"))
+                .unwrap();
+        }
+        legacy.pragma_update(None, "journal_mode", "WAL").unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE legacy (message TEXT); INSERT INTO legacy VALUES ('only in WAL');",
+            )
+            .unwrap();
+        let before = fingerprint(dir.path());
+        assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));
+        assert!(matches!(Store::create(&path), Err(Error::AlreadyExists)));
+        assert!(
+            fingerprint(dir.path()) == before,
+            "refusal changed fixture files"
+        );
+        let message: String = legacy
+            .query_row("SELECT message FROM legacy", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(message, "only in WAL");
+        drop(legacy);
+        for suffix in ["-wal", "-shm"] {
+            assert!(
+                !dir.path()
+                    .join(format!("foreign-{version}.sqlite{suffix}"))
+                    .exists()
+            );
+        }
+        let before = fingerprint(dir.path());
+        assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));
+        assert!(
+            fingerprint(dir.path()) == before,
+            "refusal changed fixture files"
+        );
+    }
+
+    let malformed = dir.path().join("malformed.sqlite");
+    fs::write(&malformed, b"truncated SQLite").unwrap();
+    fs::set_permissions(&malformed, fs::Permissions::from_mode(0o600)).unwrap();
+    let before = fingerprint(dir.path());
+    assert!(matches!(Store::open(&malformed), Err(Error::Unrecognized)));
+    assert!(
+        fingerprint(dir.path()) == before,
+        "refusal changed fixture files"
+    );
+}
+
+#[test]
+fn schema_changed_in_uncheckpointed_wal_is_refused_without_changes() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    drop(Store::create(&path).unwrap());
+    let foreign = Connection::open(&path).unwrap();
+    foreign
+        .execute("CREATE TABLE unexpected (value TEXT)", [])
+        .unwrap();
+    let before = fingerprint(dir.path());
+    assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));
+    assert!(
+        fingerprint(dir.path()) == before,
+        "refusal changed fixture files"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_store_follows_its_directory_after_rename() {
+    let dir = tempdir().unwrap();
+    let original = dir.path().join("original");
+    let moved = dir.path().join("moved");
+    fs::create_dir(&original).unwrap();
+    let mut store = Store::create(original.join("store.sqlite")).unwrap();
+
+    fs::rename(&original, &moved).unwrap();
+    fs::create_dir(&original).unwrap();
+    fs::write(original.join("store.sqlite-wal"), b"unrelated").unwrap();
+    let before = fingerprint(&original);
+    store.record_run("run-1", &header()).unwrap();
+    assert_eq!(
+        Store::open(moved.join("store.sqlite"))
+            .unwrap()
+            .run("run-1")
+            .unwrap(),
+        Some(header()),
+    );
+    drop(store);
+    assert_eq!(fingerprint(&original), before);
+}
+
+#[test]
+fn constructors_and_readers_can_overlap_a_writer() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut writer = Store::create(&path).unwrap();
+    writer.record_run("first", &header()).unwrap();
+
+    let start = Barrier::new(4);
+    thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..25 {
+                    let reader = Store::open(&path).unwrap();
+                    assert_eq!(reader.run("first").unwrap(), Some(header()));
+                }
+            });
+        }
+        start.wait();
+        for i in 0..100 {
+            writer.record_run(&format!("run-{i}"), &header()).unwrap();
+        }
+    });
+    assert_eq!(
+        Store::open(&path).unwrap().run("run-99").unwrap(),
+        Some(header())
+    );
+}
+
+#[test]
+fn opening_another_handle_preserves_process_owned_database_locks() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut writer = Store::create(&path).unwrap();
+    writer.record_run("run-1", &header()).unwrap();
+
+    let assert_locked = || {
+        // F_GETLK in this process would ignore our own POSIX locks.
+        let output = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import fcntl, sys
+with open(sys.argv[1], 'rb+') as db:
+    try:
+        fcntl.lockf(db, fcntl.LOCK_EX | fcntl.LOCK_NB, 510, 0x40000002)
+    except BlockingIOError:
+        sys.exit(0)
+    sys.exit('SQLite shared lock was missing')",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    assert_locked();
+    drop(Store::open(&path).unwrap());
+    assert_locked();
+}
+
+#[test]
+fn concurrent_create_publishes_one_store_after_an_abandoned_stage() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let abandoned = dir.path().join(".afl-store-abandoned");
+    fs::write(&abandoned, b"partial initialization").unwrap();
+    assert!(
+        matches!(Store::open(&path), Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound)
+    );
+    let barrier = Barrier::new(2);
+    let won = thread::scope(|scope| {
+        let contenders: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    match Store::create(&path) {
+                        Ok(mut store) => {
+                            store.record_run("run-1", &header()).unwrap();
+                            true
+                        }
+                        Err(Error::AlreadyExists) => false,
+                        Err(err) => panic!("{err}"),
+                    }
+                })
+            })
+            .collect();
+        // Join both before reopening so the test observes their durable outcomes.
+        contenders
+            .into_iter()
+            .map(|contender| contender.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(won.into_iter().filter(|result| *result).count(), 1);
+    assert_eq!(
+        Store::open(&path).unwrap().run("run-1").unwrap(),
+        Some(header())
+    );
+    assert_eq!(fs::read(abandoned).unwrap(), b"partial initialization");
+}
+
+#[test]
+fn receipt_rejects_changed_arguments_and_stale_decisions_without_reserving() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    store.record_run("run-1", &header()).unwrap();
+    let pending = decision();
+    let original_receipt = receipt(&pending);
+    let request = effect();
+    store.record_pending_decision(&pending).unwrap();
+
+    let mut changed = request.clone();
+    changed.consumer.args_jcs = br#"{"base_sha":"xyz","pr_body":"different text"}"#.to_vec();
+    assert!(matches!(
+        store.consume_and_reserve(&original_receipt, &changed, 400),
+        Err(Error::BindingMismatch)
+    ));
+    let mut rejected = original_receipt.clone();
+    rejected.choice = "reject".into();
+    assert!(matches!(
+        store.consume_and_reserve(&rejected, &request, 400),
+        Err(Error::BindingMismatch)
+    ));
+    assert!(matches!(
+        store.consume_and_reserve(&original_receipt, &request, 500),
+        Err(Error::StaleDecision)
+    ));
+    let other = Store::open(&path).unwrap();
+    assert_eq!(other.effect(&request.key).unwrap(), None);
+    assert_eq!(
+        other.decision(&pending.key).unwrap(),
+        Some((pending.clone(), DecisionStatus::Pending))
+    );
+
+    let mut replacement = pending.clone();
+    replacement.key.nonce = "nonce-2".into();
+    assert!(matches!(
+        store.record_pending_decision(&replacement),
+        Err(Error::Conflict(_))
+    ));
+    store.revoke_decision(&pending.key).unwrap();
+    store.record_pending_decision(&replacement).unwrap();
+    store.record_pending_decision(&pending).unwrap();
+    assert!(matches!(
+        store.consume_and_reserve(&original_receipt, &request, 400),
+        Err(Error::StaleDecision)
+    ));
+    assert_eq!(other.effect(&request.key).unwrap(), None);
+    assert_eq!(
+        store
+            .consume_and_reserve(&receipt(&replacement), &request, 400)
+            .unwrap(),
+        Reservation::Send,
+    );
+}
+
+#[test]
+fn reservation_and_completion_replay_without_second_send() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    store.record_run("run-1", &header()).unwrap();
+    let pending = decision();
+    let signed = receipt(&pending);
+    let request = effect();
+    store.record_pending_decision(&pending).unwrap();
+    assert_eq!(
+        store.consume_and_reserve(&signed, &request, 400).unwrap(),
+        Reservation::Send
+    );
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.decision(&pending.key).unwrap(),
+        Some((
+            pending,
+            DecisionStatus::Consumed {
+                receipt_id: signed.receipt_id.clone(),
+                effect: request.key.clone()
+            }
+        )),
+    );
+    assert_eq!(
+        store.consume_and_reserve(&signed, &request, 900).unwrap(),
+        Reservation::Replay(EffectState::Reserved),
+    );
+    assert!(matches!(
+        store.reserve_effect(&request),
+        Err(Error::Conflict(_))
+    ));
+    let mut divergent = request.clone();
+    divergent.idempotency_key = "different".into();
+    assert!(matches!(
+        store.consume_and_reserve(&signed, &divergent, 400),
+        Err(Error::Conflict(_))
+    ));
+    divergent.key.effect_id = "other-effect".into();
+    assert!(matches!(
+        store.consume_and_reserve(&signed, &divergent, 400),
+        Err(Error::ReceiptUsed)
+    ));
+    assert_eq!(store.effect(&divergent.key).unwrap(), None);
+    assert!(matches!(
+        store.record_reconciliation(&divergent, &EffectState::Absent),
+        Err(Error::Missing(_))
+    ));
+
+    store
+        .record_reconciliation(&request, &EffectState::Absent)
+        .unwrap();
+    assert_eq!(
+        store.consume_and_reserve(&signed, &request, 900).unwrap(),
+        Reservation::Replay(EffectState::Absent),
+    );
+    assert!(matches!(
+        store.record_reconciliation(&request, &EffectState::Ambiguous),
+        Err(Error::Conflict(_))
+    ));
+    let result = EffectState::Completed(b"remote-result".to_vec());
+    store.record_reconciliation(&request, &result).unwrap();
+    store.record_reconciliation(&request, &result).unwrap();
+    assert!(matches!(
+        store.record_reconciliation(&request, &EffectState::Completed(b"changed".to_vec())),
+        Err(Error::Conflict(_))
+    ));
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.consume_and_reserve(&signed, &request, 900).unwrap(),
+        Reservation::Replay(result.clone()),
+    );
+    assert_eq!(store.effect(&request.key).unwrap(), Some((request, result)));
+}
+
+#[test]
+fn concurrent_identical_and_divergent_consumers_share_one_permission() {
+    for divergent in [false, true] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let mut store = Store::create(&path).unwrap();
+        store.record_run("run-1", &header()).unwrap();
+        let pending = decision();
+        let signed = receipt(&pending);
+        let first = effect();
+        let mut second = first.clone();
+        if divergent {
+            second.key.effect_id = "effect-2".into();
+            second.idempotency_key = "idem-2".into();
+        }
+        store.record_pending_decision(&pending).unwrap();
+        let barrier = Barrier::new(2);
+
+        let run = |request: &EffectRequest| {
+            let mut handle = Store::open(&path);
+            barrier.wait();
+            handle
+                .as_mut()
+                .unwrap()
+                .consume_and_reserve(&signed, request, 400)
+        };
+        let results = thread::scope(|scope| {
+            let left = scope.spawn(|| run(&first));
+            let right = scope.spawn(|| run(&second));
+            [left.join().unwrap(), right.join().unwrap()]
+        });
+        let is_send = |result: &Result<Reservation, Error>| matches!(result, Ok(Reservation::Send));
+        assert_eq!(results.iter().filter(|result| is_send(result)).count(), 1);
+        let loser = usize::from(is_send(&results[0]));
+        if divergent {
+            assert!(matches!(results[loser], Err(Error::ReceiptUsed)));
+            let loser = [&first, &second][loser];
+            assert_eq!(store.effect(&loser.key).unwrap(), None);
+        } else {
+            assert!(matches!(
+                results[loser],
+                Ok(Reservation::Replay(EffectState::Reserved))
+            ));
+        }
+    }
+}
+
+#[test]
+fn effect_keys_dedupe_within_authority_even_without_receipts() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    store.record_run("run-1", &header()).unwrap();
+    let request = effect();
+    assert_eq!(store.reserve_effect(&request).unwrap(), Reservation::Send);
+    let mut duplicate = request.clone();
+    duplicate.key.effect_id = "new-effect".into();
+    assert!(matches!(
+        store.reserve_effect(&duplicate),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(store.effect(&duplicate.key).unwrap(), None);
+    duplicate.key.authority_instance_id = "new-authority".into();
+    assert_eq!(store.reserve_effect(&duplicate).unwrap(), Reservation::Send);
+    let mut divergent = duplicate.clone();
+    divergent.idempotency_key = "changed".into();
+    assert!(matches!(
+        store.record_reconciliation(&divergent, &EffectState::Ambiguous),
+        Err(Error::Conflict(_))
+    ));
+    store
+        .record_reconciliation(&duplicate, &EffectState::Ambiguous)
+        .unwrap();
+    assert_eq!(
+        store.reserve_effect(&duplicate).unwrap(),
+        Reservation::Replay(EffectState::Ambiguous)
+    );
+}
+
+#[test]
+fn receipt_identity_is_single_use_across_decision_instances() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut first = Store::create(&path).unwrap();
+    first.record_run("run-1", &header()).unwrap();
+    let pending = decision();
+    first.record_pending_decision(&pending).unwrap();
+    assert_eq!(
+        first
+            .consume_and_reserve(&receipt(&pending), &effect(), 400)
+            .unwrap(),
+        Reservation::Send,
+    );
+
+    let mut second = Store::open(&path).unwrap();
+    let mut other_decision = pending;
+    other_decision.key.frame = FrameKey::new("fk1:dev_loop/revise@4/approve").unwrap();
+    second.record_pending_decision(&other_decision).unwrap();
+    let mut reused = receipt(&other_decision);
+    let mut other_effect = effect();
+    other_effect.key.effect_id = "effect-2".into();
+    other_effect.idempotency_key = "idem-2".into();
+    assert!(matches!(
+        second.consume_and_reserve(&reused, &other_effect, 400),
+        Err(Error::ReceiptUsed)
+    ));
+    assert_eq!(first.effect(&other_effect.key).unwrap(), None);
+    assert_eq!(
+        first.decision(&other_decision.key).unwrap(),
+        Some((other_decision, DecisionStatus::Pending)),
+    );
+    reused.receipt_id = "receipt-2".into();
+    assert_eq!(
+        second
+            .consume_and_reserve(&reused, &other_effect, 400)
+            .unwrap(),
+        Reservation::Send
+    );
+}

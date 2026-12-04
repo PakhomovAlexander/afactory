@@ -1473,28 +1473,38 @@ for name in ('telemetry-overhead.py', 'telemetry-invocation-cost.py', 'telemetry
         .unwrap();
     // The helper prepares each launch outside its one user namespace. It composes
     // aliases/split filesystems there and maps even a root caller to non-root AF.
-    for &family in families {
-        let native = Command::new("python3")
-            .args(["-I", "-B"])
-            .arg(workspace().join("scripts/performance/tests/account_namespace_smoke.py"))
-            .arg(&machine.root)
-            .arg(crate::common::af_binary())
-            .arg(&resolver)
-            .arg(family)
-            .arg(work.path())
-            .env_remove("AF_TEST_WAKE_ACCOUNT_HOME")
-            .output()
-            .unwrap();
-        assert!(native.status.success(), "{}", text(&native));
-        assert_eq!(
-            String::from_utf8_lossy(&native.stdout)
-                .matches("non-root namespace: inventory, native Provider refusal and ready Task:")
-                .count(),
-            3,
-            "{}",
-            text(&native)
-        );
-    }
+    std::thread::scope(|scope| {
+        for &family in families {
+            let root = &machine.root;
+            let resolver = &resolver;
+            let family_work = work.path().join(family);
+            std::fs::create_dir(&family_work).unwrap();
+            scope.spawn(move || {
+                let native = Command::new("python3")
+                    .args(["-I", "-B"])
+                    .arg(workspace().join("scripts/performance/tests/account_namespace_smoke.py"))
+                    .arg(root)
+                    .arg(crate::common::af_binary())
+                    .arg(resolver)
+                    .arg(family)
+                    .arg(family_work)
+                    .env_remove("AF_TEST_WAKE_ACCOUNT_HOME")
+                    .output()
+                    .unwrap();
+                assert!(native.status.success(), "{}", text(&native));
+                assert_eq!(
+                    String::from_utf8_lossy(&native.stdout)
+                        .matches(
+                            "non-root namespace: inventory, native Provider refusal and ready Task:"
+                        )
+                        .count(),
+                    3,
+                    "{}",
+                    text(&native)
+                );
+            });
+        }
+    });
     assert_eq!(
         snapshot(),
         before,
