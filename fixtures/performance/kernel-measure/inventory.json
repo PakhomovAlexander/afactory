@@ -187,7 +187,7 @@
   },
   {
    "path": ".config/devrec/.devrec/fragments/contract-families-report-and-document-31c24ca51f78.json",
-   "sha256": "sha256:eb65f495fa09925c74cac28a304c708ec75539b102bf1f0272789f56cbc816ae",
+   "sha256": "sha256:5241dd29568730fd254bf52f8abb875cb26f362b4613b6e06cf054391027cb30",
    "size": 1235
   },
   {
@@ -8636,7 +8636,7 @@
    "size": 9295
   }
  ],
- "harness_digest": "sha256:a3458834044f7cd91afb6f81eef08a5cae69ff60bd3ce4e330865b8b96398be3",
+ "harness_digest": "sha256:5ae63af26b1877428e7b199eb44df29912ad35286014aff084b46aa3cc76b797",
  "inner_metric": "pending",
  "inner_metric_reason": "the selected inner metric is recorded in every Measurement but no staged objective selects it until the guard's real kernel integration and tampered-candidate tests are accepted on the sealed source and a reviewed human change installs and selects it",
  "objective_metric": "elapsed_ms",
