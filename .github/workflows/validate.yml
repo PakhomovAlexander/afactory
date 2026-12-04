@@ -89,6 +89,10 @@ jobs:
         with:
           version: v0.19.0
           disable_annotations: true # Skip the post hook's cache statistics probe after fallback.
+      - uses: ./.github/actions/sccache-cache
+        id: sccache-cache
+        with:
+          scope: base
       - name: Probe optional compiler cache
         shell: bash
         run: |
@@ -131,6 +135,13 @@ jobs:
           make fmt lint base-check
           python3 scripts/ci-step.py --stage release cli-smoke cargo run --locked --bin af -- --version
           python3 scripts/ci-step.py --stage release release-smoke bash scripts/release-smoke.sh target/debug/af
+      - name: Save sccache cache
+        if: always() && !cancelled()
+        uses: ./.github/actions/sccache-cache
+        with:
+          mode: save
+          primary-key: ${{ steps.sccache-cache.outputs.primary-key }}
+          matched-key: ${{ steps.sccache-cache.outputs.matched-key }}
       - name: Save Cargo cache
         if: always() && !cancelled()
         uses: ./.github/actions/cargo-cache
@@ -175,6 +186,10 @@ jobs:
         with:
           version: v0.19.0
           disable_annotations: true # Skip the post hook's cache statistics probe after fallback.
+      - uses: ./.github/actions/sccache-cache
+        id: sccache-cache
+        with:
+          scope: class-${{ matrix.class }}
       - name: Probe optional compiler cache
         shell: bash
         run: |
@@ -232,6 +247,13 @@ jobs:
           SOURCE_RUN: ${{ github.run_id }}/${{ github.run_attempt }}
         run: |
           python3 scripts/test-classes.py report --plan target/test-classes/plan.json             --junit target/class-evidence/*.xml --steps target/class-metrics.jsonl             --inventory target/class-evidence/inventory.json --source-run "$SOURCE_RUN"             --source-sha "$GITHUB_SHA" --output target/class-evidence/report.json
+      - name: Save sccache cache
+        if: always() && !cancelled()
+        uses: ./.github/actions/sccache-cache
+        with:
+          mode: save
+          primary-key: ${{ steps.sccache-cache.outputs.primary-key }}
+          matched-key: ${{ steps.sccache-cache.outputs.matched-key }}
       - name: Save Cargo cache
         if: always() && !cancelled()
         uses: ./.github/actions/cargo-cache
@@ -271,6 +293,10 @@ jobs:
         with:
           version: v0.19.0
           disable_annotations: true # Skip the post hook's cache statistics probe after fallback.
+      - uses: ./.github/actions/sccache-cache
+        id: sccache-cache
+        with:
+          scope: container-probes
       - name: Probe optional compiler cache
         shell: bash
         run: |
@@ -298,6 +324,13 @@ jobs:
         env:
           AF_CI_METRICS: target/container-metrics.jsonl
         run: python3 scripts/ci-step.py --stage tests container-probes make review-kernel-container-probes
+      - name: Save sccache cache
+        if: always() && !cancelled()
+        uses: ./.github/actions/sccache-cache
+        with:
+          mode: save
+          primary-key: ${{ steps.sccache-cache.outputs.primary-key }}
+          matched-key: ${{ steps.sccache-cache.outputs.matched-key }}
       - name: Save Cargo cache
         if: always() && !cancelled()
         uses: ./.github/actions/cargo-cache

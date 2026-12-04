@@ -44,3 +44,47 @@ opt-level = 3
 # redactor at production speed in debug/CI too: a 1 MiB content in tens of milliseconds.
 [profile.dev.package.af-telemetry]
 opt-level = 2
+
+# Optimize CPU-hot external parser/regex/compression/SQLite dependencies in debug/test
+# builds without slowing incremental workspace recompiles (kept 100% cache-hit in sccache).
+[profile.dev.package.jsonschema]
+opt-level = 2
+
+[profile.dev.package.regex]
+opt-level = 2
+
+[profile.dev.package.regex-automata]
+opt-level = 2
+
+[profile.dev.package.regex-syntax]
+opt-level = 2
+
+[profile.dev.package.fancy-regex]
+opt-level = 2
+
+[profile.dev.package.serde]
+opt-level = 2
+
+[profile.dev.package.serde_core]
+opt-level = 2
+
+[profile.dev.package.toml]
+opt-level = 2
+
+[profile.dev.package.toml_edit]
+opt-level = 2
+
+[profile.dev.package.toml_parser]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.rusqlite]
+opt-level = 2
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2

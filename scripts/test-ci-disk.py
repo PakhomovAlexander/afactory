@@ -75,19 +75,68 @@ class CiDisk(unittest.TestCase):
         with patch.object(disk.platform, 'system', return_value='Darwin'):
             self.assertFalse(disk.hosted_linux(self.env))
 
+    def test_hosted_cleanup_skips_sdk_removal_when_headroom_already_satisfied(self):
+        run, output = self.prepare(free=41 * disk.GIB)
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            ['df', '-h', '--', '/', self.env['GITHUB_WORKSPACE'], self.env['RUNNER_TEMP']],
+            ['df', '-h', '--', '/', self.env['GITHUB_WORKSPACE'], self.env['RUNNER_TEMP']],
+        ])
+        self.assertIn('skipping SDK cleanup', output)
+        for sdk in self.sdks:
+            self.assertTrue((sdk / 'payload').exists())
+        for name in ('GITHUB_WORKSPACE', 'RUNNER_TEMP', 'HOME', 'RUNNER_TOOL_CACHE'):
+            self.assertEqual((Path(self.env[name]) / 'keep').read_text(), 'protected')
+
     def test_hosted_cleanup_has_before_after_diagnostics_and_exact_commands(self):
-        run, output = self.prepare()
+        removed = []
+
+        def command(argv, **kwargs):
+            if argv[0] == 'sudo':
+                removed.append(argv[-1])
+
+        def usage(_path):
+            free = 41 * disk.GIB if len(removed) >= len(self.sdks) else 20 * disk.GIB
+            return type('U', (), {'free': free})()
+
+        with (patch.object(disk.platform, 'system', return_value='Linux'),
+              patch.object(disk, 'UNUSED_SDKS', self.sdks),
+              patch.object(disk.subprocess, 'run', side_effect=command) as run,
+              patch.object(disk.shutil, 'disk_usage', side_effect=usage),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            disk.prepare(self.env)
+        text = output.getvalue()
         self.assertEqual([call.args[0] for call in run.call_args_list], [
             ['df', '-h', '--', '/', self.env['GITHUB_WORKSPACE'], self.env['RUNNER_TEMP']],
             *[['sudo', '-n', 'rm', '-rf', '--one-file-system', '--', str(p)] for p in self.sdks],
             ['df', '-h', '--', '/', self.env['GITHUB_WORKSPACE'], self.env['RUNNER_TEMP']],
         ])
         self.assertTrue(all(call.kwargs == {'check': True} for call in run.call_args_list))
-        self.assertIn('before SDK cleanup', output)
-        self.assertIn('after SDK cleanup', output)
-        self.assertIn('free=41.0 GiB; reclaimed=0.0 GiB', output)
+        self.assertIn('before SDK cleanup', text)
+        self.assertIn('after SDK cleanup', text)
+        self.assertIn('free=41.0 GiB; reclaimed=21.0 GiB', text)
         for name in ('GITHUB_WORKSPACE', 'RUNNER_TEMP', 'HOME', 'RUNNER_TOOL_CACHE'):
             self.assertEqual((Path(self.env[name]) / 'keep').read_text(), 'protected')
+
+    def test_hosted_cleanup_stops_once_headroom_threshold_is_reached(self):
+        removed = []
+
+        def command(argv, **kwargs):
+            if argv[0] == 'sudo':
+                removed.append(argv[-1])
+
+        def usage(_path):
+            free = 41 * disk.GIB if len(removed) >= 2 else 20 * disk.GIB
+            return type('U', (), {'free': free})()
+
+        with (patch.object(disk.platform, 'system', return_value='Linux'),
+              patch.object(disk, 'UNUSED_SDKS', self.sdks),
+              patch.object(disk.subprocess, 'run', side_effect=command) as run,
+              patch.object(disk.shutil, 'disk_usage', side_effect=usage),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            disk.prepare(self.env)
+        self.assertEqual([Path(p) for p in removed], list(self.sdks[:2]))
+        self.assertIn('stopping SDK cleanup', output.getvalue())
+        self.assertEqual(len(run.call_args_list), 4)  # df + 2 sudo + df
 
     def test_missing_sdk_is_skipped_without_broadening_cleanup(self):
         self.sdks = (self.root / 'absent',)
@@ -163,7 +212,7 @@ class CiDisk(unittest.TestCase):
                 raise subprocess.CalledProcessError(1, argv)
 
         with self.assertRaises(subprocess.CalledProcessError):
-            self.prepare(command=command)
+            self.prepare(free=20 * disk.GIB, command=command)
         self.assertEqual([call[0] for call in calls], ['df', 'sudo', 'df'])
 
     def test_only_rust_validation_jobs_prepare_before_build_or_cache_restore(self):

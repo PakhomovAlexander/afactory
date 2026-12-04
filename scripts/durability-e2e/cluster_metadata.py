@@ -13,10 +13,11 @@ from pathlib import Path
 
 def offline_trial(binary, root):
     """Start a cold client of the disposable three-voter etcd wire fixture."""
+    from cluster_artifacts import install_curl_fixture
+
     root.mkdir(mode=0o700, exist_ok=True)
     curl = root / "curl"
-    shutil.copyfile(Path(__file__).with_name("cluster_metadata_fixture.py"), curl)
-    curl.chmod(0o700)
+    install_curl_fixture(curl)
     voters = {
         name: {"member_id": str(index), "endpoint": f"https://voter-{name}.invalid:2379",
                "peer_endpoint": f"https://voter-{name}.invalid:2380",

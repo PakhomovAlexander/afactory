@@ -89,9 +89,18 @@ def prepare(env):
     roots = list(dict.fromkeys((Path('/'), Path(env['GITHUB_WORKSPACE']), Path(env['RUNNER_TEMP']))))
     before = diagnostics('before SDK cleanup', roots)
     try:
-        for path in paths:
-            print(f'Removing unused preinstalled SDK: {path}', flush=True)
-            subprocess.run(['sudo', '-n', 'rm', '-rf', '--one-file-system', '--', str(path)], check=True)
+        if all(free >= REQUIRED_FREE for free in before.values()):
+            print('CI disk headroom already satisfied (>= 40 GiB free); skipping SDK cleanup',
+                  flush=True)
+        else:
+            for path in paths:
+                print(f'Removing unused preinstalled SDK: {path}', flush=True)
+                subprocess.run(['sudo', '-n', 'rm', '-rf', '--one-file-system', '--', str(path)],
+                               check=True)
+                if all(shutil.disk_usage(root).free >= REQUIRED_FREE for root in roots):
+                    print('CI disk headroom satisfied (>= 40 GiB free); stopping SDK cleanup',
+                          flush=True)
+                    break
     finally:
         after = diagnostics('after SDK cleanup', roots)
         for root in roots:

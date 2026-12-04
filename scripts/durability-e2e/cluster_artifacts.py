@@ -19,6 +19,18 @@ import artifact_receipts
 FIXTURE = Path(__file__).resolve().parents[2] / "fixtures/task-runtime/pagination"
 NODES = {"work": "root.nodes.implement", "gate": "root.nodes.check"}
 
+def install_curl_fixture(destination):
+    """Install the offline etcd wire fixture using an isolated -IS Python shebang when possible."""
+    source = Path(__file__).with_name("cluster_metadata_fixture.py").read_text(encoding="utf-8")
+    python = Path(sys.executable).resolve(strict=True)
+    shebang = f"#!{python} -IS\n"
+    if len(shebang.encode()) <= 127 and not any(c.isspace() for c in str(python)):
+        _, _, rest = source.partition("\n")
+        source = shebang + rest
+    destination.write_text(source, encoding="utf-8")
+    destination.chmod(0o700)
+
+
 def copy_task_fixture(repo):
     shutil.copytree(FIXTURE, repo)
     # copytree preserves the read-only modes of AF's check inputs. Make only
@@ -235,9 +247,9 @@ with Path({str(witness)!r}).open("xb") as stream:
     def commit_task_fixture(self, repo):
         for words in (
             ("init", "-q", "-b", "main"),
-            ("config", "user.name", "Artifact trial"),
-            ("config", "user.email", "artifact-trial@example.invalid"),
-            ("add", "-A"), ("commit", "-qm", "Cluster Task fixture"),
+            ("add", "-A"),
+            ("-c", "user.name=Artifact trial", "-c", "user.email=artifact-trial@example.invalid",
+             "commit", "-qm", "Cluster Task fixture"),
         ):
             self.require(self.invoke(*words, cwd=repo, git=True))
 

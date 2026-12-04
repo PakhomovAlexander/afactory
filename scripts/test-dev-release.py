@@ -444,7 +444,15 @@ print('unsupported fake request '+str(a),file=sys.stderr);sys.exit(98)
 '''
 
 
-FAKE = ('#!/usr/bin/env python3\n' + FIXTURE_DB_HELPER + r'''
+def _python_shebang():
+    python = Path(sys.executable).resolve(strict=True)
+    line = '#!' + str(python) + ' -IS\n'
+    if len(line.encode()) > 127 or any(c.isspace() for c in str(python)):
+        return '#!/usr/bin/env python3\n'
+    return line
+
+
+FAKE = (_python_shebang() + FIXTURE_DB_HELPER + r'''
 import hashlib,json,os,subprocess,sys,time
 from pathlib import Path
 name=Path(sys.argv[0]).name
@@ -465,6 +473,46 @@ def write_fixture_executables(directory):
     for name in ('git', 'gh', 'cargo', 'rustc', 'minisign', 'npx', 'make'):
         path = directory / name
         path.write_text(FAKE)
+        path.chmod(0o755)
+
+
+def write_fast_fixture_shims(directory):
+    """Lightweight /bin/sh dispatchers that bypass Python startup for unintercepted calls."""
+    directory.mkdir()
+    shims = {
+        'rustc': "#!/bin/sh\necho 'rustc 1.88.0 test'\n",
+        'npx': '#!/bin/sh\nexit 98\n',
+        'make': '#!/bin/sh\nexit 98\n',
+        'cargo': (
+            '#!/bin/sh\n'
+            'if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then\n'
+            "  echo 'cargo test'\n"
+            '  exit 0\n'
+            'fi\n'
+            'exec "$FAKE_PY_BIN/cargo" "$@"\n'
+        ),
+        'git': (
+            '#!/bin/sh\n'
+            'for a in "$@"; do\n'
+            '  case "$a" in\n'
+            '    push|commit-tree|ls-remote)\n'
+            '      exec "$FAKE_PY_BIN/git" "$@" ;;\n'
+            '    fetch)\n'
+            '      if [ -n "${FAKE_GIT_FETCH_DELAY:-}" ]; then\n'
+            '        exec "$FAKE_PY_BIN/git" "$@"\n'
+            '      fi ;;\n'
+            '    show)\n'
+            '      if [ -n "${FIXTURE_RUN_STATE:-}" ]; then\n'
+            '        exec "$FAKE_PY_BIN/git" "$@"\n'
+            '      fi ;;\n'
+            '  esac\n'
+            'done\n'
+            'exec "$REAL_GIT" "$@"\n'
+        ),
+    }
+    for name, content in shims.items():
+        path = directory / name
+        path.write_text(content)
         path.chmod(0o755)
 
 
@@ -1418,7 +1466,9 @@ def _release_cli_template(root):
     source.mkdir()
     remote = base / 'remote.git'
     bin_dir = base / 'bin'
+    fast_bin_dir = base / 'fastbin'
     write_fixture_executables(bin_dir)
+    write_fast_fixture_shims(fast_bin_dir)
     env = {**os.environ,
            'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1',
            'GIT_CONFIG_COUNT': '2',
@@ -1485,11 +1535,15 @@ def _release_cli_template(root):
     subprocess.check_output([GIT, '-C', str(source), '-c', 'user.name=Test',
                              '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'initial'],
                             text=True, stderr=subprocess.DEVNULL, env=env)
+    subprocess.check_output([GIT, '-C', str(source), 'repack', '-a', '-d', '-q'],
+                            text=True, stderr=subprocess.DEVNULL, env=env)
+    subprocess.check_output([GIT, '-C', str(source), 'pack-refs', '--all'],
+                            text=True, stderr=subprocess.DEVNULL, env=env)
     subprocess.check_output([GIT, 'clone', '--bare', '--no-local', str(source), str(remote)],
                             text=True, stderr=subprocess.DEVNULL, env=env)
     initial = subprocess.check_output([GIT, '-C', str(source), 'rev-parse', 'HEAD'],
                                       text=True, stderr=subprocess.DEVNULL, env=env).strip()
-    cached = {'tmp': tmp, 'source': source, 'remote': remote, 'bin': bin_dir, 'initial': initial}
+    cached = {'tmp': tmp, 'source': source, 'remote': remote, 'bin': bin_dir, 'fastbin': fast_bin_dir, 'initial': initial}
     _TEMPLATE_CACHE[key] = cached
     return cached
 
@@ -1511,7 +1565,9 @@ class ReleaseCLI(unittest.TestCase):
         self.initial = template['initial']
         publish_fixture_db(self.db, {'remote': str(self.remote), 'source': str(self.source)})
         (self.base / 'tmp').mkdir()
-        self.env = {**os.environ, 'PATH': str(self.bin) + os.pathsep + os.environ['PATH'],
+        self.env = {**os.environ,
+                    'PATH': str(template['fastbin']) + os.pathsep + str(self.bin) + os.pathsep + os.environ['PATH'],
+                    'FAKE_PY_BIN': str(self.bin),
                     'FAKE_DB': str(self.db), 'REAL_GIT': GIT,
                     'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1',
                     # Automatic maintenance must finish inside each real Git command. Apple
