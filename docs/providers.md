@@ -150,13 +150,33 @@ usage as unknown. A format refusal ends recovery when there is no certified per-
 
 A source-only Worker receives a bounded text projection of its admitted Snapshot and can
 propose changes to regular UTF-8 files. AF presents complete small files or excerpts of larger
-files selected using the Task requirements, including quoted source text. For an excerpt, the
-Worker supplies the shown offset and exact old text. AF checks the full file digest and applies
-the edit in the Task workspace before the normal native seal. If scanning stops at a bound,
-the presented source must include a path named by the Task or an exact match for text quoted
-in the Task. The generated read-first list and the Worker's reusable instructions can help
-rank files. AF validates every proposed edit, skips identical replacements, and requires at
-least one effective change. The CLI has no shell access to the workspace.
+files. Word overlap, path mentions and contextual quotations help rank files during projection.
+If a scan limit leaves blobs unsearched, each presented file needs an explicit edit target
+in the Worker instructions or the Task requirements. Put one of these selectors at the start
+of a line, optionally after a Markdown list dash.
+
+- Use `Edit handbook.md` or `File: "notes/reading room.md"` to name an exact repository-relative
+  path. The edit verbs are Edit, Update, Change, Revise, Modify and Fix, with an optional
+  `file` or `the file` before the path. Quote paths with spaces or bare names without a slash
+  or extension.
+- Use `Replace "The reading room opens on Tuesday." with "The reading room opens on Thursday."`,
+  `Change "old text…" to "new text…"`, or `Current text:` (also `Old text:`) and `Replacement:`
+  with quoted values on the same or adjacent lines. The old text must contain at least two
+  whitespace-separated words and match exact bytes at word boundaries once in the scanned
+  source. Use a single-line quote with backticks, straight single or double quotes, or
+  paired curly quotes. Apostrophes inside words do not delimit source text.
+
+Requirements text and top-level `goal`, `description`, `instructions`, `requirements`, and
+`acceptance` specification prose can supply selectors. Generated read-first lists and
+structural metadata supply ranking hints only. A bounded scan with no identified target
+that fits the prompt is refused before the source Worker starts. During such a scan
+the model can edit only the presented files and cannot create a new file. Complete scans
+retain ordinary small-file editing and creation.
+
+For an excerpt, the Worker supplies the shown offset and exact old text. AF checks the
+full file digest and applies the edit in the Task workspace before the normal native
+seal. AF validates every proposal, skips identical replacements, and requires at least
+one effective change. The CLI has no shell access to the workspace.
 See the [source span decision](adr/2026-12-05-project-bounded-kimi-source-spans.md).
 On macOS and Linux, Kimi rotates tokens through a symlink from the disposable profile to the
 source profile's verified `oauth/` pathname.

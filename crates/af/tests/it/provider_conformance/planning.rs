@@ -490,28 +490,46 @@ fn assert_aliases_are_not_distinct(binding: &Value) {
 
 #[test]
 fn kimi_write_source_runs_checks_on_the_native_sealed_candidate() {
-    run_kimi_source_fixture(false);
+    run_kimi_source_fixture(KimiSourceFixture::Complete);
 }
 
 #[test]
 fn kimi_write_source_locates_and_seals_one_line_in_a_large_file() {
-    run_kimi_source_fixture(true);
+    run_kimi_source_fixture(KimiSourceFixture::Excerpt);
 }
 
-fn run_kimi_source_fixture(large: bool) {
+#[test]
+fn kimi_write_source_uses_an_instructed_path_with_generic_requirements() {
+    run_kimi_source_fixture(KimiSourceFixture::InstructedPath);
+}
+
+#[derive(Clone, Copy)]
+enum KimiSourceFixture {
+    Complete,
+    Excerpt,
+    InstructedPath,
+}
+
+fn run_kimi_source_fixture(fixture: KimiSourceFixture) {
     use af_contracts::task::event::TaskChangeV1;
     use af_contracts::task::run_report::{TaskNodeOutcomeV1, TaskRunReportV1};
     use af_store::store::task::{is_transition, read_task_transition, task_run_id};
     use std::os::unix::fs::PermissionsExt;
 
-    const TARGET: &str = "cartographer's shoreline cache";
     const OLD_LINE: &str = "    return items  # cartographer's shoreline cache";
     const NEW_LINE: &str =
         "    return items[offset:offset+limit]  # cartographer's shoreline cache";
     const NO_CHANGE: &str = "requires an effective source change";
     const NO_CONTEXT: &str = "found no suitable context within its bounds";
 
-    let rejected: &[(&str, &str)] = if large {
+    let large = matches!(fixture, KimiSourceFixture::Excerpt);
+    let instructed = matches!(fixture, KimiSourceFixture::InstructedPath);
+    let source_path = if instructed {
+        "handbook.md"
+    } else {
+        "pagination.py"
+    };
+    let refusals: &[(&str, &str)] = if large {
         &[
             ("ambiguous", "ambiguous span preimage"),
             ("stale", "stale or unpresented span preimage"),
@@ -519,15 +537,39 @@ fn run_kimi_source_fixture(large: bool) {
             ("whole-file", "presented edit format"),
             ("invalid-reply", "undeclared port"),
             ("identical", NO_CHANGE),
+            ("unrelated", "must name a presented source file"),
+            ("create", "requires a complete projection scan"),
         ]
+    } else if instructed {
+        &[("identical", NO_CHANGE)]
     } else {
         &[
             ("malformed", "invalid repository path"),
             ("identical", NO_CHANGE),
             ("stale-identical", "stale source digest"),
-            ("incidental", NO_CONTEXT),
         ]
     };
+    let no_context = [
+        (
+            "incidental",
+            "The state is `requested`. Enforce server validation.",
+        ),
+        ("possessive", "Update user's profile and team's settings."),
+        ("guidance", "Revise the delivery workflow."),
+        ("metadata", "Revise the routing workflow."),
+        (
+            "replacement-only",
+            r#"Replace "The northern gallery is open" with "The eastern court is closed"."#,
+        ),
+        (
+            "descriptive",
+            r#"The sign says "The eastern court is closed". Adjust scheduling."#,
+        ),
+        (
+            "repeated",
+            r#"Replace "Shared notice for visitors" with "Updated notice for visitors"."#,
+        ),
+    ];
     let machine = Machine::new();
     let (mut registration, _, _) = machine.install_profile(&af_runner_kimi_cli::PROVIDER);
     registration["id"] = json!("kimi-personal");
@@ -558,21 +600,21 @@ fn run_kimi_source_fixture(large: bool) {
         assert not any(f['path'] == 'oversized.txt' for f in files)
         requirements = request['inputs']['requirements'][0]
         assert requirements['artifact_type'] == 'af/Requirements@1'
-        assert mode != 'incidental', 'projection must refuse before invoking the source provider'
         goal = requirements['payload']['text']
+        assert 'Read first (captured by digest from Snapshot ' in goal
         changes = []
         port = 'report'
-        if '"' in goal:
-            phrase = goal.split('"')[1]
+        if goal.startswith('Replace "'):
+            phrase, replacement = goal.split('"')[1:4:2]
             original, = [f for f in files if 'offset' in f and phrase in f['text']]
             assert len(original['text'].encode()) <= 4096
             assert original['offset'] > 64 * 1024
             assert not any(f['path'].startswith('archive/') for f in files)
             assert sum(len(f['text'].encode()) for f in files) < 16 * 1024
-            old, = [line for line in original['text'].splitlines() if phrase in line]
+            old, = [line for line in original['text'].splitlines() if phrase == line]
             edit = {'path': original['path'], 'before': original['before'],
                     'span': {'offset': original['offset'], 'before': old},
-                    'text': old.replace('return items', 'return items[offset:offset+limit]')}
+                    'text': replacement}
             assert edit['text'] != old
             if mode == 'ambiguous':
                 edit['span']['before'] = '# chart edition'
@@ -589,6 +631,21 @@ fn run_kimi_source_fixture(large: bool) {
             elif mode == 'identical':
                 edit['text'] = old
             changes.append(edit)
+            if mode == 'unrelated':
+                import hashlib
+                before = 'sha256:' + hashlib.sha256(b'Requested supplies are ready.\n').hexdigest()
+                changes.append({'path': 'supplies.txt', 'before': before, 'text': 'absent\n'})
+            if mode == 'create':
+                changes.append({'path': 'EXTRA.md', 'before': None, 'text': 'absent\n'})
+        elif goal.startswith('Make the requested correction.'):
+            assert request['instructions'].startswith('Edit handbook.md.')
+            assert requirements['payload']['specification']['acceptance'] == ['Keep the change small.']
+            original, = files
+            assert original['path'] == 'handbook.md' and 'offset' not in original
+            text = original['text']
+            if mode != 'identical':
+                text = text.replace('Tuesday', 'Thursday')
+            changes.append({'path': original['path'], 'before': original['before'], 'text': text})
         else:
             original, = [f for f in files if f['path'] == 'pagination.py']
             assert 'offset' not in original
@@ -626,7 +683,14 @@ fn run_kimi_source_fixture(large: bool) {
     }))
     .unwrap();
     worker["signature"]["attempt"]["tokens"] = 16384.into();
-    fs::write(worker_path, toml::to_string(&worker).unwrap()).unwrap();
+    fs::write(&worker_path, toml::to_string(&worker).unwrap()).unwrap();
+    if instructed {
+        fs::write(
+            worker_path.with_file_name("instructions.md"),
+            "Edit handbook.md. Change the reading room's opening day to Thursday.\n",
+        )
+        .unwrap();
+    }
 
     let catalog_path = repo.join(".af/task-catalog.toml");
     let mut catalog: toml::Value =
@@ -650,14 +714,15 @@ fn run_kimi_source_fixture(large: bool) {
     crate::task_cli::load_safe_limits(&mut task["limits"]);
     task["limits"]["tokens"] = json!(65536);
     task["limits"]["max_attempts"] = json!(7);
-    let source = repo.join("pagination.py");
-    // Force the bounded scan to skip a blob in both the excerpt and small-file cases.
-    fs::write(repo.join("oversized.txt"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    let source = repo.join(source_path);
+    if large || instructed {
+        fs::write(repo.join("oversized.txt"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    }
+    fs::write(repo.join("supplies.txt"), "Requested supplies are ready.\n").unwrap();
+    fs::set_permissions(repo.join("supplies.txt"), fs::Permissions::from_mode(0o755)).unwrap();
     if large {
         // An exact quote in the typed goal is the only cue distinguishing the edited file.
-        task["goal"] = json!(format!(
-            "Correct the result at \"{TARGET}\" so it returns the requested page."
-        ));
+        task["goal"] = json!(format!("Replace \"{OLD_LINE}\" with \"{NEW_LINE}\"."));
         let padding = "# ficha 🧭 coast\r\n".repeat(5000);
         fs::write(
             &source,
@@ -669,6 +734,10 @@ fn run_kimi_source_fixture(large: bool) {
         .unwrap();
         fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(repo.join("NOTES.md"), "Offset and limit select a page.\n").unwrap();
+        fs::write(repo.join("settings.txt"), "s profile and team\n").unwrap();
+        fs::write(repo.join("signage.txt"), "The eastern court is closed\n").unwrap();
+        fs::write(repo.join("daily.txt"), "Shared notice for visitors\n").unwrap();
+        fs::write(repo.join("weekly.txt"), "Shared notice for visitors\n").unwrap();
         fs::create_dir(repo.join("archive")).unwrap();
         for number in 0..400 {
             fs::write(
@@ -677,20 +746,51 @@ fn run_kimi_source_fixture(large: bool) {
             )
             .unwrap();
         }
+    } else if instructed {
+        task["goal"] = json!("Make the requested correction.");
+        task["requirements"] = json!({"acceptance": ["Keep the change small."]});
+        fs::write(&source, "The reading room opens on Tuesday.\n").unwrap();
+        // Keep the shared pagination checks and add a check of the handbook candidate.
+        fs::write(
+            repo.join("pagination.py"),
+            "def paginate(items, offset=0, limit=2):\n    return items[offset:offset+limit]\n",
+        )
+        .unwrap();
+        fs::write(repo.join("NOTES.md"), "Offset and limit select a page.\n").unwrap();
+        let policy = repo.join(".af/code-policy.toml");
+        let text = fs::read_to_string(&policy).unwrap().replace(
+            "== [2,3,4]",
+            "== [2,3,4]; assert open('handbook.md').read() == 'The reading room opens on Thursday.' + chr(10)",
+        );
+        fs::write(policy, text).unwrap();
     } else {
-        task["goal"] = json!("Implement offset/limit pagination in pagination.py.");
-        fs::write(repo.join("supplies.txt"), "Requested supplies are ready.\n").unwrap();
-        fs::set_permissions(repo.join("supplies.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+        task["goal"] = json!("Implement offset and limit pagination.");
     }
     let original = fs::read(&source).unwrap();
     // The task prose must not be searchable as a file in its own source Snapshot.
     fs::write(&first, task.to_string()).unwrap();
-    for (mode, _) in rejected {
+    let mut rejected = refusals.to_vec();
+    for (mode, _) in refusals {
         task["task_id"] = json!(mode);
-        if *mode == "incidental" {
-            task["goal"] = json!("Revise the requested rendering");
-        }
         fs::write(task_files.join(format!("{mode}.json")), task.to_string()).unwrap();
+    }
+    if large {
+        for (mode, goal) in no_context {
+            task["task_id"] = json!(mode);
+            task["goal"] = json!(goal);
+            let mut case = task.clone();
+            if mode == "guidance" {
+                case["context"] = json!(["supplies.txt"]);
+            }
+            if mode == "metadata" {
+                case["requirements"] = json!({
+                    "schema": "supplies.txt",
+                    "source_digest": af_source_git::digest_bytes(b"metadata"),
+                });
+            }
+            fs::write(task_files.join(format!("{mode}.json")), case.to_string()).unwrap();
+            rejected.push((mode, NO_CONTEXT));
+        }
     }
     fs::write(machine.bin.join("edit-mode"), "good").unwrap();
     let pipeline = repo.join(".af/task-packages/fixture/implementation/pipeline.toml");
@@ -766,7 +866,9 @@ fn run_kimi_source_fixture(large: bool) {
     let (_, base) =
         af_source_git::task::read_snapshot(&cas, snapshot.parent_snapshot_id.as_deref().unwrap())
             .unwrap();
-    assert_eq!(base.get("oversized.txt").unwrap().size, 1024 * 1024 + 1);
+    if large || instructed {
+        assert_eq!(base.get("oversized.txt").unwrap().size, 1024 * 1024 + 1);
+    }
     let expected = if large {
         assert!(original.len() > 190 * 1024);
         assert_eq!(
@@ -776,6 +878,8 @@ fn run_kimi_source_fixture(large: bool) {
         String::from_utf8(original.clone())
             .unwrap()
             .replacen(OLD_LINE, NEW_LINE, 1)
+    } else if instructed {
+        "The reading room opens on Thursday.\n".into()
     } else {
         assert_eq!(
             cas.get(&manifest.get("NOTES.md").unwrap().content).unwrap(),
@@ -789,8 +893,8 @@ fn run_kimi_source_fixture(large: bool) {
             1,
         )
     };
-    let changed = manifest.get("pagination.py").unwrap();
-    assert_ne!(changed.content, base.get("pagination.py").unwrap().content);
+    let changed = manifest.get(source_path).unwrap();
+    assert_ne!(changed.content, base.get(source_path).unwrap().content);
     assert_eq!(
         changed.content,
         af_source_git::digest_bytes(expected.as_bytes())
@@ -802,13 +906,13 @@ fn run_kimi_source_fixture(large: bool) {
             .filter(|before| Some(*before) != manifest.get(&before.path))
             .map(|before| before.path.as_str())
             .collect::<Vec<_>>(),
-        ["pagination.py"]
+        [source_path]
     );
     assert_eq!(
         manifest.entries.len(),
-        base.entries.len() + usize::from(!large)
+        base.entries.len() + usize::from(!large && !instructed)
     );
-    assert_eq!(fs::read(repo.join("pagination.py")).unwrap(), original);
+    assert_eq!(fs::read(repo.join(source_path)).unwrap(), original);
     assert!(!machine.auth.join("sessions").exists());
     assert_eq!(
         fs::read_to_string(machine.auth.join("credentials/kimi-code.json")).unwrap(),
@@ -820,7 +924,7 @@ fn run_kimi_source_fixture(large: bool) {
     );
 
     let mut calls = String::from("good\n");
-    for (mode, diagnostic) in rejected {
+    for (mode, diagnostic) in &rejected {
         fs::write(machine.bin.join("edit-mode"), mode).unwrap();
         let file = task_files.join(format!("{mode}.json"));
         let planned = document(
@@ -862,7 +966,7 @@ fn run_kimi_source_fixture(large: bool) {
             outcomes["root.nodes.seal"],
             TaskNodeOutcomeV1::Suppressed { .. }
         ));
-        if *mode != "incidental" {
+        if *diagnostic != NO_CONTEXT {
             calls.push_str(mode);
             calls.push('\n');
         }
@@ -871,8 +975,9 @@ fn run_kimi_source_fixture(large: bool) {
             calls,
             "count of source calls, including any retry or call after a projection refusal"
         );
-        assert_eq!(fs::read(repo.join("pagination.py")).unwrap(), original);
-        assert_eq!(repo.join("NOTES.md").exists(), large);
+        assert_eq!(fs::read(repo.join(source_path)).unwrap(), original);
+        assert_eq!(repo.join("NOTES.md").exists(), large || instructed);
+        assert!(!repo.join("EXTRA.md").exists());
         assert!(!repo.parent().unwrap().join("NOTES.md").exists());
     }
 }

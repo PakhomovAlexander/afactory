@@ -46,6 +46,7 @@ pub(super) struct SourceEdits {
     workdir: PathBuf,
     root: OwnedFd,
     shown: BTreeMap<String, PresentedFile>,
+    incomplete_projection: bool,
     manifest: Manifest,
     contract: WorkerContract,
 }
@@ -114,7 +115,7 @@ impl SourceEdits {
         if prompt.len() > crate::MAX_REQUEST_BYTES {
             return Err("Kimi source prompt exceeds the CLI byte bound".into());
         }
-        let shown = projection::project(
+        let projection = projection::project(
             cas,
             &manifest,
             &source_tree.snapshot_id,
@@ -127,7 +128,8 @@ impl SourceEdits {
             Self {
                 workdir: workdir.into(),
                 root,
-                shown,
+                shown: projection.files,
+                incomplete_projection: projection.incomplete,
                 manifest,
                 contract,
             },
@@ -260,6 +262,9 @@ impl SourceEdits {
                 Some(metadata.permissions().mode() & 0o777)
             }
             None => {
+                if self.incomplete_projection {
+                    return Err("Kimi source creation requires a complete projection scan".into());
+                }
                 if self
                     .manifest
                     .entries

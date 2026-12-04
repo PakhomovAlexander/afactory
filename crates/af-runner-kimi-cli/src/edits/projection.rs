@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use af_contracts::task::{findings::TaskReadFirstV2, source::NormalizedRequirementsV1};
 use af_runner::task::WorkerRequest;
@@ -24,6 +24,11 @@ pub(super) struct PresentedFile {
     pub(super) span: Option<std::ops::Range<usize>>,
 }
 
+pub(super) struct Projection {
+    pub(super) files: BTreeMap<String, PresentedFile>,
+    pub(super) incomplete: bool,
+}
+
 pub(super) fn project(
     cas: &Cas,
     manifest: &Manifest,
@@ -31,7 +36,7 @@ pub(super) fn project(
     request: &WorkerRequest,
     prompt: &mut String,
     check_live: impl Fn() -> Result<(), String>,
-) -> Result<BTreeMap<String, PresentedFile>, String> {
+) -> Result<Projection, String> {
     let query = Query::from_request(request, snapshot_id)?;
     let mut files: Vec<_> = manifest
         .entries
@@ -47,7 +52,8 @@ pub(super) fn project(
 
     let mut remaining = MAX_SCAN_BYTES;
     let mut incomplete = files.len() > MAX_SCAN_FILES;
-    let mut best = Vec::<(Score, &Entry, String, Option<_>)>::new();
+    let mut selector_matches = [0_u8; MAX_LITERALS];
+    let mut best = Vec::<(Score, &Entry, String, Option<_>, Option<usize>)>::new();
     for (path_score, entry) in files.into_iter().take(MAX_SCAN_FILES) {
         check_live()?;
         if entry.size > MAX_BLOB_BYTES.min(remaining) as u64 {
@@ -66,38 +72,62 @@ pub(super) fn project(
             continue;
         };
 
-        let (requirement_literal, literal_len, words, offset) = query.content_score(text);
-        let (named_path, name_words) = path_score;
+        let selector = query.existing_text(text, &mut selector_matches);
+        let (requirement_quote, quote_len, words, offset) = query.content_score(text);
+        let (explicit_path, named_path, name_words) = path_score;
         let score = Score {
-            requirement_literal,
-            literal_len,
+            explicit_path,
+            existing_text: selector.is_some(),
+            requirement_quote,
+            quote_len,
             named_path,
             shared_words: words,
             name_words,
         };
         let span = if size <= MAX_FILE_BYTES {
             None
-        } else if literal_len != 0 || words >= 2 || (named_path && words != 0) {
+        } else if let Some((_, start, len)) = selector {
+            Some(window(text, start + len / 2))
+        } else if explicit_path || quote_len != 0 || words >= 2 || (named_path && words != 0) {
             Some(window(text, offset))
         } else {
             continue;
         };
-        let index = best.partition_point(|(other, _, _, _)| *other >= score);
+        let index = best.partition_point(|(other, ..)| *other >= score);
         if index < MAX_PRESENTED_FILES {
             let excerpt = span.as_ref().map_or(text, |range| &text[range.clone()]);
-            best.insert(index, (score, entry, excerpt.to_owned(), span));
+            best.insert(
+                index,
+                (
+                    score,
+                    entry,
+                    excerpt.to_owned(),
+                    span,
+                    selector.map(|(index, ..)| index),
+                ),
+            );
             best.truncate(MAX_PRESENTED_FILES);
         }
     }
 
     let limit = (prompt.len() + MAX_CONTEXT_BYTES).min(crate::MAX_REQUEST_BYTES);
-    let has_requirement_literal = best
-        .first()
-        .is_some_and(|(score, _, _, _)| score.requirement_literal);
+    let has_requirements_match = best
+        .iter()
+        .any(|(score, ..)| score.requirement_quote || score.existing_text);
     let mut shown = BTreeMap::new();
-    let mut anchored = false;
-    for (score, entry, text, span) in best {
-        if has_requirement_literal && !score.requirement_literal && !score.named_path {
+    for (score, entry, text, span, selector) in best {
+        let identified =
+            score.explicit_path || selector.is_some_and(|index| selector_matches[index] == 1);
+        if incomplete {
+            if !identified {
+                continue;
+            }
+        } else if has_requirements_match
+            && !identified
+            && !score.existing_text
+            && !score.requirement_quote
+            && !score.named_path
+        {
             continue;
         }
         let mut line =
@@ -109,9 +139,6 @@ pub(super) fn project(
         if line.len() < limit - prompt.len() {
             prompt.push_str(&line);
             prompt.push('\n');
-            // Ranking cues can surface useful files during a complete scan. When
-            // bounds leave files unsearched, require an exact anchor in the prompt.
-            anchored |= incomplete && query.has_anchor(&entry.path, &text);
             shown.insert(
                 entry.path.clone(),
                 PresentedFile {
@@ -123,26 +150,32 @@ pub(super) fn project(
             );
         }
     }
-    if (shown.is_empty() && !manifest.entries.is_empty()) || (incomplete && !anchored) {
+    if shown.is_empty() && !manifest.entries.is_empty() {
         return Err("Kimi source projection found no suitable context within its bounds".into());
     }
-    Ok(shown)
+    Ok(Projection {
+        files: shown,
+        incomplete,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Score {
-    requirement_literal: bool,
-    literal_len: usize,
+    explicit_path: bool,
+    existing_text: bool,
+    requirement_quote: bool,
+    quote_len: usize,
     named_path: bool,
     shared_words: u32,
     name_words: usize,
 }
 
 struct Query {
-    names: BTreeMap<String, bool>,
-    literals: Vec<(bool, String)>,
+    paths: BTreeSet<String>,
+    names: BTreeSet<String>,
+    quotes: Vec<(bool, String)>,
+    selectors: Vec<String>,
     words: BTreeMap<String, usize>,
-    has_requirements: bool,
 }
 
 impl Query {
@@ -161,43 +194,85 @@ impl Query {
                     text.truncate(goal.len());
                 }
                 prose.push(text);
-                if let Some(specification) = requirements.specification {
-                    collect_prose(Value::Object(specification), &mut prose);
+                for (key, value) in requirements.specification.into_iter().flatten() {
+                    if matches!(
+                        key.as_str(),
+                        "goal" | "description" | "instructions" | "requirements" | "acceptance"
+                    ) {
+                        match value {
+                            Value::String(text) => prose.push(text),
+                            Value::Array(items) => {
+                                prose.extend(items.into_iter().filter_map(|item| {
+                                    if let Value::String(text) = item {
+                                        Some(text)
+                                    } else {
+                                        None
+                                    }
+                                }))
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        collect_prose(value, &mut guidance);
+                    }
                 }
             }
         }
+        let instructions = request
+            .instructions
+            .split(&read_first)
+            .next()
+            .unwrap_or_default();
+        let directives = prose
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(instructions));
+        let mut paths = BTreeSet::new();
+        let mut selectors = Vec::new();
+        for text in directives {
+            let mut lines = text.lines().map(directive_line).peekable();
+            while let Some(line) = lines.next() {
+                if let Some(path) = edit_path(line) {
+                    paths.insert(path.to_owned());
+                }
+                if selectors.len() < MAX_LITERALS {
+                    let next = lines.peek().copied().unwrap_or_default();
+                    if let Some(old) = existing_selector(line, next) {
+                        if !selectors.iter().any(|selector| selector == old) {
+                            selectors.push(old.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        selectors.sort_by_key(|literal| Reverse(literal.len()));
+
         let search = prose
             .iter()
             .map(|text| (true, text.as_str()))
             .chain(guidance.iter().map(|text| (false, text.as_str())))
             .chain(std::iter::once((false, request.instructions.as_str())));
-        let mut literals = Vec::new();
-        let mut names = BTreeMap::new();
+        let mut quotes = Vec::new();
+        let mut names = BTreeSet::new();
         let mut words = BTreeMap::new();
         for (requirement, text) in search {
-            for name in
-                text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '/' | '_' | '-' | '.'))
-            {
-                let trimmed = name.trim_end_matches('.');
-                if trimmed.contains('.') || name.contains('/') {
-                    names.entry(name.to_owned()).or_insert(requirement);
-                    names.entry(trimmed.to_owned()).or_insert(requirement);
+            for name in text.split(|c: char| !path_char(c)) {
+                if name.contains(['.', '/']) {
+                    names.insert(name.to_owned());
+                    names.insert(name.trim_end_matches('.').to_owned());
                 }
             }
-            for (open, close) in [('`', '`'), ('"', '"'), ('“', '”'), ('\'', '\'')] {
-                let mut rest = text;
-                while literals.len() < MAX_LITERALS {
-                    let Some((_, tail)) = rest.split_once(open) else {
+            for mut line in text.lines() {
+                while quotes.len() + selectors.len() < MAX_LITERALS {
+                    let Some((quoted, rest)) = next_quote(line) else {
                         break;
                     };
-                    let Some((quoted, tail)) = tail.split_once(close) else {
-                        break;
-                    };
-                    rest = tail;
+                    line = rest;
                     if (8..=MAX_SPAN_BYTES / 2).contains(&quoted.len())
-                        && !literals.iter().any(|(_, literal)| literal == quoted)
+                        && !selectors.iter().any(|literal| literal == quoted)
+                        && !quotes.iter().any(|(_, literal)| literal == quoted)
                     {
-                        literals.push((requirement, quoted.to_owned()));
+                        quotes.push((requirement, quoted.to_owned()));
                     }
                 }
             }
@@ -211,43 +286,58 @@ impl Query {
                 }
             }
         }
-        literals.sort_by_key(|(requirement, literal)| Reverse((*requirement, literal.len())));
+        quotes.sort_by_key(|(requirement, literal)| Reverse((*requirement, literal.len())));
         Ok(Self {
+            paths,
             names,
-            literals,
+            quotes,
+            selectors,
             words,
-            has_requirements: !prose.is_empty(),
         })
     }
 
-    fn has_anchor(&self, path: &str, text: &str) -> bool {
-        // Read-first references and reusable Worker instructions help rank context.
-        // A typed Requirements input, when present, supplies the cues for the edit.
-        let task_specific = |requirement| requirement || !self.has_requirements;
-        self.names.get(path).copied().is_some_and(task_specific)
-            || self.literals.iter().any(|(requirement, literal)| {
-                task_specific(*requirement) && (literal == path || text.contains(literal))
-            })
-    }
-
-    fn path_score(&self, entry: &Entry) -> (bool, usize) {
+    fn path_score(&self, entry: &Entry) -> (bool, bool, usize) {
         let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
-        let named = self.names.contains_key(&entry.path)
-            || self
-                .literals
-                .iter()
-                .any(|(_, literal)| literal == &entry.path);
+        let explicit = self.paths.contains(&entry.path);
+        let named = explicit
+            || self.names.contains(&entry.path)
+            || self.quotes.iter().any(|(_, quote)| quote == &entry.path);
         let words = name
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|word| self.words.contains_key(&word.to_ascii_lowercase()))
             .count();
-        (named, words)
+        (explicit, named, words)
+    }
+
+    fn existing_text(
+        &self,
+        text: &str,
+        matches: &mut [u8; MAX_LITERALS],
+    ) -> Option<(usize, usize, usize)> {
+        let mut best = None;
+        for (index, selector) in self.selectors.iter().enumerate() {
+            let Some(start) = text.find(selector) else {
+                continue;
+            };
+            matches[index] = matches[index].saturating_add(1);
+            let end = start + selector.len();
+            let next = start + selector.chars().next().unwrap().len_utf8();
+            // The same exact preimage must be usable by the span validator.
+            if best.is_none()
+                && !text[next..].contains(selector)
+                && source_boundary(text[..start].chars().next_back(), selector.chars().next())
+                && source_boundary(text[end..].chars().next(), selector.chars().next_back())
+            {
+                best = Some((index, start, selector.len()));
+            }
+        }
+        best
     }
 
     fn content_score(&self, text: &str) -> (bool, usize, u32, usize) {
-        for (requirement, literal) in &self.literals {
-            if let Some(offset) = text.find(literal) {
-                return (*requirement, literal.len(), 0, offset + literal.len() / 2);
+        for (requirement, quote) in &self.quotes {
+            if let Some(offset) = text.find(quote) {
+                return (*requirement, quote.len(), 0, offset + quote.len() / 2);
             }
         }
         let lower = text.to_ascii_lowercase();
@@ -269,6 +359,142 @@ impl Query {
         }
         (false, 0, best.0, best.1)
     }
+}
+
+fn directive_line(line: &str) -> &str {
+    let line = line.trim();
+    line.strip_prefix("- ").unwrap_or(line)
+}
+
+fn path_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '/' | '_' | '-' | '.')
+}
+
+fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    text.get(..prefix.len())
+        .filter(|start| start.eq_ignore_ascii_case(prefix))
+        .map(|_| &text[prefix.len()..])
+}
+
+fn edit_path(line: &str) -> Option<&str> {
+    let rest = [
+        "edit ", "update ", "change ", "revise ", "modify ", "fix ", "file: ",
+    ]
+    .iter()
+    .find_map(|verb| strip_prefix_ci(line, verb))?
+    .trim_start();
+    let rest = strip_prefix_ci(rest, "the file ")
+        .or_else(|| strip_prefix_ci(rest, "file "))
+        .unwrap_or(rest);
+    let path = if let Some((path, tail)) = leading_quote(rest) {
+        let tail = tail.trim_start();
+        if strip_prefix_ci(tail, "to ").is_some() || strip_prefix_ci(tail, "with ").is_some() {
+            return None;
+        }
+        path
+    } else {
+        let end = rest.find(|c: char| !path_char(c)).unwrap_or(rest.len());
+        // An unquoted bare word could be the object of an ordinary prose instruction.
+        let token = &rest[..end];
+        let path = token.strip_suffix('.').unwrap_or(token);
+        if !path.contains(['.', '/'])
+            || !rest[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || matches!(c, ',' | ';' | ':'))
+        {
+            return None;
+        }
+        path
+    };
+    (path.len() <= 1024
+        && !path.contains(['%', '\\'])
+        && af_contracts::path::is_valid_repo_path(path))
+    .then_some(path)
+}
+
+fn existing_selector<'a>(line: &'a str, next: &str) -> Option<&'a str> {
+    let old = if let Some(rest) =
+        strip_prefix_ci(line, "current text: ").or_else(|| strip_prefix_ci(line, "old text: "))
+    {
+        let (old, tail) = leading_quote(rest.trim_start())?;
+        let replacement = if tail.trim().is_empty() {
+            next
+        } else {
+            tail.trim_start()
+        };
+        leading_quote(strip_prefix_ci(replacement, "replacement: ")?.trim_start())?;
+        old
+    } else {
+        let (rest, connector) = strip_prefix_ci(line, "replace ")
+            .map(|rest| (rest, "with "))
+            .or_else(|| strip_prefix_ci(line, "change ").map(|rest| (rest, "to ")))?;
+        let rest = [
+            "the line ",
+            "the text ",
+            "the sentence ",
+            "the phrase ",
+            "the current text ",
+            "the existing text ",
+        ]
+        .iter()
+        .find_map(|prefix| strip_prefix_ci(rest, prefix))
+        .unwrap_or(rest);
+        let (old, tail) = leading_quote(rest.trim_start())?;
+        leading_quote(strip_prefix_ci(tail.trim_start(), connector)?.trim_start())?;
+        old
+    };
+    ((8..=MAX_SPAN_BYTES / 2).contains(&old.len())
+        && old
+            .split_whitespace()
+            .filter(|part| part.chars().any(char::is_alphanumeric))
+            .take(2)
+            .count()
+            == 2)
+        .then_some(old)
+}
+
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn source_boundary(neighbor: Option<char>, edge: Option<char>) -> bool {
+    !(neighbor.is_some_and(word_char) && edge.is_some_and(word_char))
+}
+
+fn leading_quote(text: &str) -> Option<(&str, &str)> {
+    let open = text.chars().next()?;
+    let close = match open {
+        '\'' | '"' | '`' => open,
+        '‘' => '’',
+        '“' => '”',
+        _ => return None,
+    };
+    let body = &text[open.len_utf8()..];
+    for (index, _) in body.match_indices(close) {
+        let tail = &body[index + close.len_utf8()..];
+        if !tail.starts_with(|c: char| word_char(c) || c == close)
+            && !body[..index].ends_with(['\\', close])
+        {
+            return Some((&body[..index], tail));
+        }
+    }
+    None
+}
+
+fn next_quote(text: &str) -> Option<(&str, &str)> {
+    let mut previous = None;
+    for (index, c) in text.char_indices() {
+        if matches!(c, '\'' | '‘' | '"' | '`' | '“')
+            && !previous.is_some_and(|ch| {
+                word_char(ch) || matches!(ch, '\\' | '\'' | '‘' | '’' | '"' | '`' | '“' | '”')
+            })
+        {
+            return leading_quote(&text[index..]);
+        }
+        previous = Some(c);
+    }
+    None
 }
 
 fn collect_prose(value: Value, prose: &mut Vec<String>) {
@@ -305,6 +531,31 @@ mod tests {
     use super::*;
     use af_runner::task::WorkerValue;
     use serde_json::json;
+
+    #[test]
+    fn quoted_selectors_follow_replacement_syntax_and_quote_boundaries() {
+        assert_eq!(
+            existing_selector(
+                "Current text: ‘The team's cabinet is locked’",
+                "Replacement: \"The cabinet is open\"",
+            ),
+            Some("The team's cabinet is locked")
+        );
+        assert_eq!(
+            existing_selector(
+                "Replace 'Don't close the hatch' with 'Keep the hatch open'",
+                ""
+            ),
+            Some("Don't close the hatch")
+        );
+        assert_eq!(next_quote("User's profile and team's settings"), None);
+        assert_eq!(next_quote("User’s profile and teams’ settings"), None);
+        assert_eq!(
+            existing_selector("Change \"requested\" to \"ready\"", ""),
+            None
+        );
+        assert_eq!(edit_path("Change \"draft.md\" to \"ready.md\""), None);
+    }
 
     #[test]
     fn oversized_blob_is_not_read_and_missing_context_is_refused() {
@@ -381,11 +632,11 @@ mod tests {
         assert!(project_request(&unrelated, &mut String::new()).is_err());
         for goal in [
             "Revise handbook.md.",
-            "Revise the phrase \"orientation chapter\".",
+            "Replace \"orientation chapter\" with \"opening chapter\".",
         ] {
             let request = request(goal);
             let shown = project_request(&request, &mut String::new()).unwrap();
-            assert!(shown["handbook.md"].span.is_none());
+            assert!(shown.files["handbook.md"].span.is_none());
             let mut full_prompt = " ".repeat(crate::MAX_REQUEST_BYTES - 1);
             assert!(project_request(&request, &mut full_prompt).is_err());
         }
