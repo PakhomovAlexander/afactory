@@ -32,6 +32,7 @@ dependencies = [
  "af-source-issue",
  "af-store",
  "af-telemetry",
+ "afl-ir",
  "base64",
  "clap",
  "clap_complete",
@@ -406,6 +407,16 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-core",
+]
+
+[[package]]
+name = "afl-ir"
+version = "0.15.3-rc.9"
+dependencies = [
+ "afl-lang",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

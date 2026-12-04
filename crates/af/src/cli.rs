@@ -122,6 +122,11 @@ pub(crate) fn usage_error(error: clap::Error) -> clap::Error {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Command {
+    /// Verify and compile AFL workflows offline
+    Lang {
+        #[command(subcommand)]
+        command: crate::lang::Command,
+    },
     /// Connect to an infrastructure scope and observe hosts and allocations
     #[command(display_order = 33)]
     Infra(crate::fleet::InfraArgs),
