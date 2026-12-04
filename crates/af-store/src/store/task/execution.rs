@@ -1851,7 +1851,7 @@ impl EventStore {
         record: TaskExecutionRecordV1,
         time: u64,
     ) -> Result<RunEvent, StoreError> {
-        self.task_execution_record_inner(cas, lease, record, time, None, None)
+        self.task_execution_record_inner(cas, lease, record, time, None, None, None)
     }
 
     fn task_execution_record_from_state(
@@ -1863,10 +1863,41 @@ impl EventStore {
         state: TaskProjection,
         review_prefix: Option<(String, u64)>,
     ) -> Result<RunEvent, StoreError> {
-        let prefix = Some((state.next_sequence, review_prefix));
-        self.task_execution_record_inner(cas, lease, record, time, prefix, Some(state))
+        self.task_execution_record_from_state_with_deadline(
+            cas,
+            lease,
+            record,
+            time,
+            state,
+            review_prefix,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn task_execution_record_from_state_with_deadline(
+        &mut self,
+        cas: &Cas,
+        lease: &TaskLease,
+        record: TaskExecutionRecordV1,
+        time: u64,
+        state: TaskProjection,
+        review_prefix: Option<(String, u64)>,
+        valid_until_bound: Option<u64>,
+    ) -> Result<RunEvent, StoreError> {
+        let prefix = Some((state.next_sequence, review_prefix));
+        self.task_execution_record_inner(
+            cas,
+            lease,
+            record,
+            time,
+            prefix,
+            Some(state),
+            valid_until_bound,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn task_execution_record_inner(
         &mut self,
         cas: &Cas,
@@ -1875,6 +1906,7 @@ impl EventStore {
         time: u64,
         prefix: Option<(u64, Option<(String, u64)>)>,
         checked: Option<TaskProjection>,
+        valid_until_bound: Option<u64>,
     ) -> Result<RunEvent, StoreError> {
         let (kind, payload) = encoding::encode_record(&record)?;
         let (id, _) = cas
@@ -1898,7 +1930,7 @@ impl EventStore {
             Some(state) => Some(state),
             None => self.task_projection(cas, lease.task_id())?,
         };
-        self.append_task_transition_from_state(
+        self.append_task_transition_from_state_with_deadline(
             cas,
             &lease.task_id,
             TaskTransitionV1 {
@@ -1909,6 +1941,7 @@ impl EventStore {
             },
             prefix,
             state,
+            valid_until_bound,
         )
     }
 
@@ -2044,7 +2077,7 @@ impl EventStore {
                 "Task Attempt deadline expired before context binding",
             ));
         }
-        self.task_execution_record_from_state(
+        self.task_execution_record_from_state_with_deadline(
             cas,
             lease,
             TaskExecutionRecordV1::ContextBound {
@@ -2054,6 +2087,7 @@ impl EventStore {
             local_now,
             fresh,
             None,
+            Some(attempt.host_deadline_unix_ms),
         )?;
         Ok(PreparedTaskAttempt {
             task_id: lease.task_id.clone(),
@@ -2110,7 +2144,7 @@ impl EventStore {
                 attempt.node, attempt.host_deadline_unix_ms
             )));
         }
-        self.task_execution_record_from_state(
+        self.task_execution_record_from_state_with_deadline(
             cas,
             lease,
             TaskExecutionRecordV1::Started {
@@ -2119,6 +2153,7 @@ impl EventStore {
             local_now,
             state,
             None,
+            Some(attempt.host_deadline_unix_ms),
         )?;
         Ok(())
     }

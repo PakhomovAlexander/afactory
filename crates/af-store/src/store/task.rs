@@ -2141,9 +2141,37 @@ impl EventStore {
         owned_prefix: Option<(u64, Option<(String, u64)>)>,
         state: Option<TaskProjection>,
     ) -> Result<RunEvent, StoreError> {
-        self.append_task_transition_once(cas, task_id, transition, owned_prefix, state, true)
+        self.append_task_transition_from_state_with_deadline(
+            cas,
+            task_id,
+            transition,
+            owned_prefix,
+            state,
+            None,
+        )
     }
 
+    fn append_task_transition_from_state_with_deadline(
+        &mut self,
+        cas: &Cas,
+        task_id: &str,
+        transition: TaskTransitionV1,
+        owned_prefix: Option<(u64, Option<(String, u64)>)>,
+        state: Option<TaskProjection>,
+        valid_until_bound: Option<u64>,
+    ) -> Result<RunEvent, StoreError> {
+        self.append_task_transition_once(
+            cas,
+            task_id,
+            transition,
+            owned_prefix,
+            state,
+            true,
+            valid_until_bound,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn append_task_transition_once(
         &mut self,
         cas: &Cas,
@@ -2152,6 +2180,7 @@ impl EventStore {
         owned_prefix: Option<(u64, Option<(String, u64)>)>,
         state: Option<TaskProjection>,
         retry_renewal: bool,
+        valid_until_bound: Option<u64>,
     ) -> Result<RunEvent, StoreError> {
         // Retain only the identity/prefix needed to prove a renewal-only race. Domain
         // callbacks are never repeated and owned cross-log transactions keep their fence.
@@ -2203,6 +2232,10 @@ impl EventStore {
             })
         } else {
             None
+        };
+        let valid_until = match (valid_until, valid_until_bound) {
+            (Some(existing), Some(bound)) => Some(existing.min(bound)),
+            (existing, bound) => existing.or(bound),
         };
         let refs = references(cas, &transition.change, state.as_ref())?;
         let run_id = task_run_id(task_id)?;
@@ -2302,6 +2335,7 @@ impl EventStore {
                     prefix,
                     Some(fresh),
                     false,
+                    valid_until_bound,
                 );
             }
         }

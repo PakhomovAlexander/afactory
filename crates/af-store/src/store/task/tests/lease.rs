@@ -1053,3 +1053,52 @@ fn cluster_handoff_preserves_attempt_wall_on_lagging_host() {
         );
     });
 }
+
+#[test]
+fn start_attempt_waiting_past_host_deadline_for_write_lock_commits_nothing() {
+    use std::time::{Duration, Instant};
+    let mut f = Fixture::new(false).with_execution_graph();
+    let lease = f.open();
+    f.propose(&lease);
+    f.store
+        .admit_task_plan(&f.cas, &lease, &f.authority)
+        .unwrap();
+    f.record_execution_inputs(&lease);
+    let reserved = f
+        .store
+        .reserve_task_attempt(&f.cas, &lease, "root.nodes.write", &f.authority)
+        .unwrap();
+    let context_id = f
+        .cas
+        .put_json(&serde_json::json!({ "context": "write-lock-expiry-check" }))
+        .unwrap();
+    let prepared = f
+        .store
+        .bind_task_attempt_context(&f.cas, &lease, &reserved, &context_id, &f.authority)
+        .unwrap();
+    let remaining = prepared
+        .host_deadline_unix_ms()
+        .saturating_sub(now().unwrap());
+    let release = release_after(
+        write_lock(&f.path),
+        Instant::now() + Duration::from_millis(remaining + 200),
+    );
+    let started = f
+        .store
+        .start_task_attempt(&f.cas, &lease, &prepared, &f.authority);
+    release.join().unwrap();
+    assert!(
+        started.is_err(),
+        "start waiting past host_deadline_unix_ms on SQLite write lock must fail closed"
+    );
+    assert_eq!(
+        f.state()
+            .execution
+            .as_ref()
+            .unwrap()
+            .budget
+            .begun_attempts(),
+        0,
+        "expired start must not commit Started or consume an Attempt"
+    );
+}
