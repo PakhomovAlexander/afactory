@@ -2488,6 +2488,11 @@ impl EventStore {
             .ok_or_else(|| conflict("Task Provider event appended no event"))
     }
 
+    /// Hard upper bound on wall-clock lag tolerated when a remote cluster host takes a cleanly
+    /// released Task lease across machines (ADR-0128 2026-12-04 revision). Enforced unconditionally
+    /// inside `af-store` so no caller can widen the bound.
+    pub const MAX_CLUSTER_CLOCK_SKEW_MS: u64 = 30_000;
+
     pub fn take_task_lease(
         &mut self,
         cas: &Cas,
@@ -2495,22 +2500,21 @@ impl EventStore {
         writer: &str,
         lease_ms: u64,
     ) -> Result<TaskLease, StoreError> {
-        self.take_task_lease_at(cas, task_id, writer, lease_ms, None)
+        self.take_task_lease_at(cas, task_id, writer, lease_ms, false)
     }
 
     /// Acquire a Task lease across hosts after the previous writer cleanly released its lease.
     /// When the remote worker's wall clock lags the journal's last recorded timestamp by at most
-    /// `max_clock_skew_ms`, the takeover is stamped at `state.last_time` to preserve monotonic
-    /// policy time without weakening active-lease takeover fencing.
+    /// [`Self::MAX_CLUSTER_CLOCK_SKEW_MS`] (30 s), the takeover is stamped at `state.last_time`
+    /// to preserve monotonic policy time without weakening active-lease takeover fencing.
     pub fn take_cluster_task_lease(
         &mut self,
         cas: &Cas,
         task_id: &str,
         writer: &str,
         lease_ms: u64,
-        max_clock_skew_ms: u64,
     ) -> Result<TaskLease, StoreError> {
-        self.take_task_lease_at(cas, task_id, writer, lease_ms, Some(max_clock_skew_ms))
+        self.take_task_lease_at(cas, task_id, writer, lease_ms, true)
     }
 
     fn take_task_lease_at(
@@ -2519,7 +2523,7 @@ impl EventStore {
         task_id: &str,
         writer: &str,
         lease_ms: u64,
-        max_clock_skew_ms: Option<u64>,
+        allow_clean_release_skew: bool,
     ) -> Result<TaskLease, StoreError> {
         let state = self
             .task_projection(cas, task_id)?
@@ -2529,18 +2533,21 @@ impl EventStore {
             .checked_add(1)
             .ok_or_else(|| conflict("Task epoch overflow"))?;
         let local_now = now()?;
-        let time = match max_clock_skew_ms {
-            Some(limit) if local_now < state.last_time && state.lease_until <= state.last_time => {
-                let skew = state.last_time - local_now;
-                if skew > limit {
-                    return Err(conflict(format!(
-                        "Cluster host clock lags the Task journal by {skew} ms (limit {limit} ms); \
-                         synchronize host clocks"
-                    )));
-                }
-                state.last_time
+        let time = if allow_clean_release_skew
+            && local_now < state.last_time
+            && state.lease_until <= state.last_time
+        {
+            let limit = Self::MAX_CLUSTER_CLOCK_SKEW_MS;
+            let skew = state.last_time - local_now;
+            if skew > limit {
+                return Err(conflict(format!(
+                    "Cluster host clock lags the Task journal by {skew} ms (limit {limit} ms); \
+                     synchronize host clocks"
+                )));
             }
-            _ => local_now,
+            state.last_time
+        } else {
+            local_now
         };
         self.append_task_transition(
             cas,

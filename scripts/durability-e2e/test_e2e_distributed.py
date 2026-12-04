@@ -844,17 +844,7 @@ class LargeBundleCeiling(unittest.TestCase):
                 ev = Path(evidence_dir)
                 (ev / "status.json").write_text(json.dumps(after_compute), encoding="utf-8")
                 (ev / "fetch.json").write_text(json.dumps(fetch_reply), encoding="utf-8")
-                # Keep schema-checked metadata without duplicating the 67 MiB object values.
-                cand_bundle = json.loads(candidate_path.read_bytes())
-                (ev / "candidate-bundle.json").write_text(
-                    json.dumps({
-                        "schema": cand_bundle["schema"],
-                        "binding": cand_bundle["binding"],
-                        "events": cand_bundle["events"],
-                        "objects": {},
-                    }),
-                    encoding="utf-8",
-                )
+                shutil.copyfile(candidate_path, ev / "candidate-bundle.json")
 
             # Artifacts exceeding the 256 MiB ceiling are still refused fail-closed.
             oversized = root / "oversized.bin"

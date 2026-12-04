@@ -65,10 +65,6 @@ pub(crate) fn take_lease(
     take_lease_checked(cas, store, id, writer, |_, _| Ok(()))
 }
 
-/// Maximum wall-clock lag tolerated on a remote cluster worker taking a cleanly-released Task
-/// lease across hosts (NTP drift resilience without weakening active-lease takeover fencing).
-pub(super) const MAX_CLUSTER_CLOCK_SKEW_MS: u64 = 30_000;
-
 pub(super) fn take_lease_checked(
     cas: &Cas,
     store: &mut EventStore,
@@ -103,7 +99,7 @@ pub(super) fn take_cluster_lease_checked(
         |_| false,
         check,
         |error| error.to_string(),
-        Some(MAX_CLUSTER_CLOCK_SKEW_MS),
+        true,
     )?
     .ok_or_else(|| "Task lease was not acquired".into())
 }
@@ -127,7 +123,7 @@ pub(super) fn take_lease_checked_with<E: From<String> + From<&'static str>>(
         already_done,
         check,
         store_error,
-        None,
+        false,
     )
 }
 
@@ -140,7 +136,7 @@ fn take_lease_checked_inner<E: From<String> + From<&'static str>>(
     already_done: impl Fn(&TaskProjection) -> bool,
     check: impl Fn(&EventStore, &TaskProjection) -> Result<(), E>,
     store_error: impl Fn(af_store::StoreError) -> E,
-    cluster_clock_skew_ms: Option<u64>,
+    cluster_handoff: bool,
 ) -> Result<Option<TaskLease>, E> {
     let lease_ms = lease_ms();
     let mut seen: Option<(String, u64, u64)> = None;
@@ -155,9 +151,10 @@ fn take_lease_checked_inner<E: From<String> + From<&'static str>>(
         }
         if !state.lease_held_at(now) {
             check(store, &state)?;
-            let acquired = match cluster_clock_skew_ms {
-                Some(limit) => store.take_cluster_task_lease(cas, id, writer, lease_ms, limit),
-                None => store.take_task_lease(cas, id, writer, lease_ms),
+            let acquired = if cluster_handoff {
+                store.take_cluster_task_lease(cas, id, writer, lease_ms)
+            } else {
+                store.take_task_lease(cas, id, writer, lease_ms)
             };
             return acquired.map(Some).map_err(&store_error);
         }

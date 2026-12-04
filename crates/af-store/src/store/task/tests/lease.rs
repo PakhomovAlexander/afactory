@@ -791,11 +791,11 @@ fn cluster_handoff_lease_tolerates_bounded_clock_skew_and_refuses_excessive_or_a
     assert_eq!(f.state().last_time, 100_000);
     assert_eq!(f.state().lease_until, 100_000);
 
-    // Excessive lag beyond max_clock_skew_ms is refused fail-closed.
+    // Excessive lag beyond MAX_CLUSTER_CLOCK_SKEW_MS (30s) is refused fail-closed.
     test_clock::with_time(69_999, |_| {
         let error = f
             .store
-            .take_cluster_task_lease(&f.cas, "task-1", "worker-lag", 6_000, 30_000)
+            .take_cluster_task_lease(&f.cas, "task-1", "worker-lag", 6_000)
             .unwrap_err();
         assert!(
             error
@@ -809,7 +809,7 @@ fn cluster_handoff_lease_tolerates_bounded_clock_skew_and_refuses_excessive_or_a
     let handoff = test_clock::with_time(95_000, |_| {
         let handoff = f
             .store
-            .take_cluster_task_lease(&f.cas, "task-1", "worker-skew", 6_000, 30_000)
+            .take_cluster_task_lease(&f.cas, "task-1", "worker-skew", 6_000)
             .unwrap();
         assert_eq!(f.state().last_time, 100_000);
         assert_eq!(f.state().lease_until, 106_000);
@@ -820,11 +820,11 @@ fn cluster_handoff_lease_tolerates_bounded_clock_skew_and_refuses_excessive_or_a
     });
     assert_eq!(handoff.epoch, 2);
 
-    // Active (unreleased) lease takeover is STILL refused even within max_clock_skew_ms.
+    // Active (unreleased) lease takeover is STILL refused even within MAX_CLUSTER_CLOCK_SKEW_MS.
     test_clock::with_time(99_000, |_| {
         let error = f
             .store
-            .take_cluster_task_lease(&f.cas, "task-1", "worker-racer", 6_000, 30_000)
+            .take_cluster_task_lease(&f.cas, "task-1", "worker-racer", 6_000)
             .unwrap_err();
         assert!(
             error
