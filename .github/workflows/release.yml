@@ -72,6 +72,7 @@ jobs:
     uses: ./.github/workflows/validate.yml
     with:
       release: ${{ needs.resolve.outputs.tag != '' }}
+      exact_release: ${{ needs.resolve.outputs.tag != '' }}
       test_plan: ${{ needs.resolve.outputs.test_plan }}
 
   build:

@@ -7,6 +7,10 @@ on:
       release:
         type: boolean
         default: false
+      exact_release:
+        description: Require frozen harness provenance for a resolved release
+        type: boolean
+        default: false
       test_plan:
         type: string
         default: ''
@@ -137,7 +141,7 @@ jobs:
         env:
           AF_CI_METRICS: target/base-metrics.jsonl
           AF_HARNESS_PR_BASE: ${{ github.event.pull_request.base.sha }}
-          AF_HARNESS_EXACT_RELEASE: ${{ inputs.release && github.event_name != 'pull_request' }}
+          AF_HARNESS_EXACT_RELEASE: ${{ inputs.exact_release }}
         run: |
           make fmt lint base-check
           python3 scripts/ci-step.py --stage release cli-smoke cargo run --locked --bin af -- --version

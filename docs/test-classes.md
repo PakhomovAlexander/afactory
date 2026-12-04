@@ -556,8 +556,10 @@ existing reusable validator with `release: true`, without running the publishing
 It changes no production default. Dispatch it with the explicit `profile` choice `fast` or
 `full`; fast selects functional/e2e/uix and reports perf **NOT RUN**, while full selects all
 four classes. Both choices run the selected classes and mandatory base checks on Linux and
-macOS. The validator retains its live Linux container probes, selected perf companions,
-artifact admission and fail-closed aggregates.
+macOS. Proof runs on development branches use the harness checks for development checkouts,
+and PR proof runs check the PR base. Only the release workflow requests frozen harness
+provenance after resolving a release tag. The validator retains its live Linux container probes,
+selected perf companions, artifact admission and fail-closed aggregates.
 
 Before merge, the workflow accepts only `pull_request` events whose changed paths include
 this proof workflow itself, with exactly one explicit `release:fast` or `release:full` label.

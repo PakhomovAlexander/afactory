@@ -68,6 +68,41 @@ def copy_inputs(source, destination):
 
 
 class HostedReleaseDependencies(unittest.TestCase):
+    def test_only_resolved_releases_request_exact_harness_validation(self):
+        workflows = ROOT / '.github/workflows'
+        validate = (workflows / 'validate.yml').read_text()
+        self.assertIn('      exact_release:\n', validate)
+        exact_input = validate.split('      exact_release:\n', 1)[1].split('\n      test_plan:', 1)[0]
+        self.assertIn('        type: boolean', exact_input.splitlines())
+        self.assertIn('        default: false', exact_input.splitlines())
+        jobs = workflow_text.jobs(validate)
+        base_check, = (step for step in workflow_text.steps(jobs['base'])
+                       if 'make fmt lint base-check' in '\n'.join(step))
+        self.assertEqual(workflow_text.env(base_check)['AF_HARNESS_EXACT_RELEASE'],
+                         '${{ inputs.exact_release }}')
+        for job in ('base', 'classes'):
+            self.assertIn('os: ${{ fromJSON(inputs.release && \'["ubuntu-latest", "macos-latest"]\'',
+                          '\n'.join(jobs[job]))
+
+        callers = {}
+        for path in workflows.glob('*.yml'):
+            source = path.read_text()
+            if 'uses: ./.github/workflows/validate.yml' not in source:
+                continue
+            for job, lines in workflow_text.jobs(source).items():
+                if workflow_text.key(lines, 'uses') == './.github/workflows/validate.yml':
+                    callers[path.name, job] = dict(re.findall(
+                        r'^      (release|exact_release|test_plan): (.+)$', '\n'.join(lines), re.M))
+        resolved = "${{ needs.resolve.outputs.tag != '' }}"
+        self.assertEqual(callers, {
+            ('ci.yml', 'validation'): {'release': "${{ startsWith(github.head_ref, 'release/') }}"},
+            ('release-validation-proof.yml', 'validate'): {
+                'release': 'true', 'test_plan': '${{ needs.proof.outputs.test_plan }}'},
+            ('release.yml', 'check'): {
+                'release': resolved, 'exact_release': resolved,
+                'test_plan': '${{ needs.resolve.outputs.test_plan }}'},
+        })
+
     def test_current_checkout_release_contract_matrix_and_pin(self):
         for command in (['scripts/release-contract.py'],
                         ['scripts/release_policy.py', '--matrix'],
