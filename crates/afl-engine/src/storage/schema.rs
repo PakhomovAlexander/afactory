@@ -1,10 +1,10 @@
+use super::path::{Location, SIDECARS, regular};
 use super::{Error, Result, STORE_ID};
-use nix::fcntl::OFlag;
+use nix::sys::stat::{FileStat, fstat};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AFL\0");
@@ -74,24 +74,15 @@ fn connect(path: &Path, access: OpenFlags) -> Result<Connection> {
     Ok(conn)
 }
 
-fn parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
 fn sync(file: &File) -> io::Result<()> {
     nix::unistd::fsync(file).map_err(io::Error::from)
 }
 
 pub(super) fn create(path: &Path) -> Result<Connection> {
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let mut sibling = path.as_os_str().to_os_string();
-        sibling.push(suffix);
-        match PathBuf::from(sibling).symlink_metadata() {
-            Ok(_) => return Err(Error::AlreadyExists),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
+    let location = Location::admit(path)?;
+    for suffix in std::iter::once("").chain(SIDECARS) {
+        if location.stat(suffix)?.is_some() {
+            return Err(Error::AlreadyExists);
         }
     }
 
@@ -99,7 +90,7 @@ pub(super) fn create(path: &Path) -> Result<Connection> {
     // point leaves the requested path absent so creation can be retried.
     let staged = tempfile::Builder::new()
         .prefix(".afl-store-")
-        .tempfile_in(parent(path))?;
+        .tempfile_in(location.path.parent().expect("admitted path has a parent"))?;
     let mut conn = connect(staged.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -116,21 +107,26 @@ pub(super) fn create(path: &Path) -> Result<Connection> {
     }
     conn.close().map_err(|(_, err)| err)?;
     sync(staged.as_file())?;
-    staged.persist_noclobber(path).map_err(|err| {
+    staged.persist_noclobber(&location.path).map_err(|err| {
         if err.error.kind() == io::ErrorKind::AlreadyExists {
             Error::AlreadyExists
         } else {
             Error::Io(err.error)
         }
     })?;
-    open(path)
+    open_admitted(&location)
 }
 
 pub(super) fn open(path: &Path) -> Result<Connection> {
-    check_header(path)?;
+    open_admitted(&Location::admit(path)?)
+}
+
+fn open_admitted(location: &Location) -> Result<Connection> {
+    let identity = check_header(location)?;
+    check_entries(location, &identity)?;
     // Validate one SQLite snapshot including any WAL, using only read access.
     // No journal-mode changes or write-capable handles before admission.
-    let mut probe = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut probe = connect(&location.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tx = probe.transaction()?;
     let app_id: i32 = tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
     let version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -150,9 +146,8 @@ pub(super) fn open(path: &Path) -> Result<Connection> {
     {
         return Err(Error::Unrecognized);
     }
-    let identity: String =
-        tx.query_row("SELECT format FROM store_identity", [], |row| row.get(0))?;
-    if identity != STORE_ID {
+    let format: String = tx.query_row("SELECT format FROM store_identity", [], |row| row.get(0))?;
+    if format != STORE_ID {
         return Err(Error::Unrecognized);
     }
     let integrity: String = tx.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
@@ -163,20 +158,37 @@ pub(super) fn open(path: &Path) -> Result<Connection> {
 
     // Another opener can see a newly published file before its creator returns.
     // Sync the parent before any handle can acknowledge a durable operation.
-    sync(&File::open(parent(path))?)?;
-    let conn = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    sync(&location.directory)?;
+    check_entries(location, &identity)?;
+    let conn = connect(&location.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    check_entries(location, &identity)?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "foreign_keys", true)?;
     Ok(conn)
 }
 
-fn check_header(path: &Path) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
-        .open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
+fn check_entries(location: &Location, identity: &FileStat) -> Result<()> {
+    if !location.stat("")?.is_some_and(|stat| {
+        regular(&stat)
+            && stat.st_dev == identity.st_dev
+            && stat.st_ino == identity.st_ino
+            && stat.st_uid == identity.st_uid
+            && stat.st_mode & 0o077 == 0
+    }) {
+        return Err(Error::Invalid("changed Store file"));
+    }
+    for suffix in SIDECARS {
+        if location.stat(suffix)?.is_some_and(|stat| !regular(&stat)) {
+            return Err(Error::Invalid("SQLite sidecar type"));
+        }
+    }
+    Ok(())
+}
+
+fn check_header(location: &Location) -> Result<FileStat> {
+    let mut file = location.read_main()?;
+    let stat = fstat(&file).map_err(io::Error::from)?;
+    if !regular(&stat) {
         return Err(Error::Unrecognized);
     }
     let mut header = [0_u8; 100];
@@ -194,8 +206,8 @@ fn check_header(path: &Path) -> Result<()> {
     {
         return Err(Error::Unrecognized);
     }
-    if metadata.mode() & 0o077 != 0 || metadata.uid() != nix::unistd::geteuid().as_raw() {
+    if stat.st_mode & 0o077 != 0 || stat.st_uid != nix::unistd::geteuid().as_raw() {
         return Err(Error::NotPrivate);
     }
-    Ok(())
+    Ok(stat)
 }

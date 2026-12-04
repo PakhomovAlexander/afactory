@@ -4,6 +4,7 @@
 //! a conservative host time for expiry checks. Receipt signature verification and
 //! remote dispatch belong to callers.
 
+mod path;
 mod schema;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -160,6 +161,7 @@ pub struct Store {
 impl Store {
     /// Creates a fresh private file in a caller-controlled directory on a local
     /// filesystem. An existing path is refused, including an existing AFL Store.
+    /// Path admission is the same as for [Self::open].
     pub fn create(path: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
             conn: schema::create(path.as_ref())?,
@@ -167,7 +169,16 @@ impl Store {
     }
 
     /// Opens an existing private Store. Use separate handles for concurrent work.
-    /// The caller must keep the filename and SQLite sidecars under SQLite's control.
+    /// The caller must keep the directory, filename and sidecars stable for the
+    /// lifetime of the handle, except for changes SQLite makes itself. The path
+    /// must traverse directories controlled by the current user or root. Shared
+    /// sticky ancestors such as a system temp directory are allowed above a
+    /// caller-controlled directory.
+    ///
+    /// SQLite's no-follow mode rejects symlinks anywhere in the database path.
+    /// On macOS, the Store checks the system `/var` and `/tmp` links and uses their
+    /// fixed `/private` spellings before passing the path to SQLite. Other links,
+    /// including the database and its sidecars, are refused.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
             conn: schema::open(path.as_ref())?,

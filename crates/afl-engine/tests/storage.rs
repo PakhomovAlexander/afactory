@@ -4,7 +4,8 @@ use afl_engine::storage::{
 };
 use rusqlite::Connection;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::Path;
 use std::sync::Barrier;
 use std::thread;
 use tempfile::tempdir;
@@ -59,6 +60,144 @@ fn effect() -> EffectRequest {
         idempotency_key: "idem-1".into(),
         consumer: decision().consumer,
     }
+}
+
+fn replay_across_spellings(first: &Path, second: &Path) {
+    let mut store = Store::create(first).unwrap();
+    store.record_run("run-1", &header()).unwrap();
+    drop(store);
+
+    let first_metadata = fs::metadata(first).unwrap();
+    let second_metadata = fs::metadata(second).unwrap();
+    assert_eq!(
+        (first_metadata.dev(), first_metadata.ino()),
+        (second_metadata.dev(), second_metadata.ino())
+    );
+    assert_eq!(second_metadata.permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        Store::open(second).unwrap().run("run-1").unwrap(),
+        Some(header())
+    );
+}
+
+#[test]
+fn store_reopens_via_plain_unix_paths() {
+    let dir = tempdir().unwrap();
+    let physical = dir.path().canonicalize().unwrap();
+    fs::create_dir(physical.join("subdir")).unwrap();
+    replay_across_spellings(
+        &physical.join("store.sqlite"),
+        &physical.join("subdir/../store.sqlite"),
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn store_reopens_across_macos_system_aliases() {
+    // Production paths are never canonicalized this way. The test uses an
+    // OS-provided directory to establish both spellings of the same fixture.
+    let default = tempdir().unwrap();
+    let physical = default.path().canonicalize().unwrap();
+    let var = if physical.starts_with("/private/var") {
+        None
+    } else {
+        let output = std::process::Command::new("/usr/bin/getconf")
+            .arg("DARWIN_USER_TEMP_DIR")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let path = std::str::from_utf8(&output.stdout).unwrap().trim();
+        Some(tempfile::tempdir_in(path).unwrap())
+    };
+    let var_path = match var.as_ref() {
+        Some(dir) => dir.path().canonicalize().unwrap(),
+        None => physical,
+    };
+    let tmp = tempfile::tempdir_in("/private/tmp").unwrap();
+    for (physical_dir, physical_root, alias_root) in [
+        (var_path.as_path(), "/private/var", "/var"),
+        (tmp.path(), "/private/tmp", "/tmp"),
+    ] {
+        let alias_dir =
+            Path::new(alias_root).join(physical_dir.strip_prefix(physical_root).unwrap());
+        assert_eq!(alias_dir.canonicalize().unwrap(), physical_dir);
+        replay_across_spellings(
+            &alias_dir.join("alias.sqlite"),
+            &physical_dir.join("alias.sqlite"),
+        );
+        replay_across_spellings(
+            &physical_dir.join("physical.sqlite"),
+            &alias_dir.join("physical.sqlite"),
+        );
+    }
+}
+
+#[test]
+fn arbitrary_links_cannot_redirect_store_or_sidecar_access() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    drop(Store::create(&path).unwrap());
+    let original = fs::read(&path).unwrap();
+    let unrelated = dir.path().join("unrelated");
+    let absent = dir.path().join("absent");
+    fs::write(&unrelated, b"leave these bytes alone").unwrap();
+
+    let redirected = dir.path().join("redirected");
+    symlink(dir.path().canonicalize().unwrap(), &redirected).unwrap();
+    assert!(Store::open(redirected.join("store.sqlite")).is_err());
+    assert!(Store::create(redirected.join("unexpected.sqlite")).is_err());
+    assert!(!dir.path().join("unexpected.sqlite").exists());
+    let subdir = dir.path().join("subdir");
+    fs::create_dir(&subdir).unwrap();
+    fs::remove_file(&redirected).unwrap();
+    symlink(subdir, &redirected).unwrap();
+    assert!(Store::open(redirected.join("../store.sqlite")).is_err());
+
+    let leaf = dir.path().join("leaf.sqlite");
+    for target in [&path, &unrelated, &absent] {
+        symlink(target, &leaf).unwrap();
+        assert!(Store::open(&leaf).is_err());
+        assert!(matches!(Store::create(&leaf), Err(Error::AlreadyExists)));
+        fs::remove_file(&leaf).unwrap();
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = dir.path().join(format!("store.sqlite{suffix}"));
+        let fresh = dir.path().join("fresh.sqlite");
+        let fresh_sidecar = dir.path().join(format!("fresh.sqlite{suffix}"));
+        for target in [&unrelated, &absent] {
+            symlink(target, &sidecar).unwrap();
+            symlink(target, &fresh_sidecar).unwrap();
+            assert!(Store::open(&path).is_err());
+            assert!(matches!(Store::create(&fresh), Err(Error::AlreadyExists)));
+            assert!(!fresh.exists());
+            assert_eq!(fs::read_link(&sidecar).unwrap(), *target);
+            assert_eq!(fs::read_link(&fresh_sidecar).unwrap(), *target);
+            fs::remove_file(&sidecar).unwrap();
+            fs::remove_file(&fresh_sidecar).unwrap();
+        }
+    }
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(fs::read(&unrelated).unwrap(), b"leave these bytes alone");
+    assert!(!absent.exists());
+}
+
+#[test]
+fn store_refuses_a_parent_that_other_users_can_replace_entries_in() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let subdir = dir.path().join("subdir");
+    fs::create_dir(&subdir).unwrap();
+    drop(Store::create(&path).unwrap());
+    let original = fs::read(&path).unwrap();
+
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(matches!(Store::open(&path), Err(Error::NotPrivate)));
+    assert!(matches!(
+        Store::create(subdir.join("unexpected.sqlite")),
+        Err(Error::NotPrivate)
+    ));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(fs::read_dir(subdir).unwrap().count(), 0);
 }
 
 #[test]
