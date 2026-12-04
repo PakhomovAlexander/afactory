@@ -1,0 +1,189 @@
+afl 1
+
+import "@std/notify@1" as notify
+import "@af/review@1" as rev
+import "@af/git@1" as git
+
+defaults @af/git@1 {
+  timeout: 2m
+  retries: 2
+}
+
+defaults @af/review@1 {
+  timeout: 5m
+  retries: 0
+}
+
+agent template reviewer {
+  read_only: true
+  timeout: 15m
+  result_schema: "@std/agent@1/ReviewReport"
+}
+
+workflow diverse_code_review_and_merge {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    pr_number: Int<1..999999>
+    head_sha: git.Sha
+  }
+
+  limits {
+    max_active_wall: 2h
+    max_wall: 52h
+    max_cost_usd: 15
+    on_budget_threshold: { percent: 90, action: notify }
+  }
+
+  agent carbon from reviewer {
+    provider: env.gemini_carbon
+    model: "gemini-4-carbon-high"
+    role: "Performance and data-plane throughput reviewer"
+  }
+
+  agent sol from reviewer {
+    provider: env.codex_sol
+    model: "gpt-6.2-sol"
+    role: "Concurrency and durability reviewer"
+  }
+
+  agent astra from reviewer {
+    provider: env.codex_astra
+    model: "gpt-6.2-astra"
+    role: "Formal invariants and type soundness reviewer"
+  }
+
+  agent claude_sec from reviewer {
+    provider: env.claude_sec
+    model: "claude-opus-5-5-high"
+    role: "Security, RBAC, and cryptography reviewer"
+  }
+
+  agent terra_infra from reviewer {
+    provider: env.codex_terra
+    model: "gpt-6.1-terra"
+    role: "Packaging, lockfiles, and rollout reviewer"
+  }
+
+  agent ergo from reviewer {
+    provider: env.pi_kimi
+    model: "kimi-for-coding"
+    role: "Developer ergonomics and edge-case reviewer"
+  }
+
+  // VerifiedOp PR snapshot yields trusted diff_ref AND full VerifiedOp contributor set
+  // (PR opener + all commit authors/committers in base..head_sha + latest pusher).
+  step snap = call git.fetch_pr@1(
+    repo: in.repo
+    pr_number: in.pr_number
+    head_sha: in.head_sha
+  )
+
+  context review_ctx {
+    include: [snap.title, snap.changed_files_summary]
+    mounts: {
+      diff_patch: snap.diff_ref
+    }
+    max_tokens: 64000
+    on_overflow: fail
+  }
+
+  step panel = parallel(max_concurrency: 6, fail_fast: false) {
+    carbon: agent.run(agent: carbon, context: review_ctx, input: { focus: "perf" })
+    sol: agent.run(agent: sol, context: review_ctx, input: { focus: "durability" })
+    astra: agent.run(agent: astra, context: review_ctx, input: { focus: "invariants" })
+    sec: agent.run(agent: claude_sec, context: review_ctx, input: { focus: "security" })
+    infra: agent.run(agent: terra_infra, context: review_ctx, input: { focus: "infra" })
+    ergo: optional(grace: 30s) agent.run(
+      agent: ergo
+      context: review_ctx
+      input: { focus: "ergonomics" }
+    )
+  }
+
+  step summary = call rev.summarize_reviews@1(
+    findings: [panel.carbon, panel.sol, panel.astra, panel.sec, panel.infra]
+    optional_findings: panel.ergo
+    diff_digest: snap.diff_digest
+  )
+
+  require summary.blocker_count == 0 else cancel("Blocking review findings prevent merge (" + summary.blocker_count + " blockers)")
+
+  hook alert_maintainers on_decision_requested(target: approve_merge) for diverse_code_review_and_merge {
+    step ping = call notify.send@1(
+      recipient: policy.maintainers
+      message: "PR #" + in.pr_number + " awaiting 2-of-N maintainers + 1 sec_lead sign-off"
+      timeout: 30s
+    )
+  }
+
+  hook alert_ci_owners on_decision_requested(target: approve_protected_merge) for diverse_code_review_and_merge {
+    step ping = call notify.send@1(
+      recipient: policy.ci_owners
+      message: "Protected-path PR #" + in.pr_number + " awaiting 2-of-N maintainers + sec_lead + ci_owners sign-off"
+      timeout: 30s
+    )
+  }
+
+  // Excludes ALL PR contributors/committers/pushers + starter via VerifiedOp list `snap.contributors`.
+  // Protected-path PRs require explicit `policy.ci_owners` co-sign matching `@af/git@1` sink checks.
+  step merge_pub = branch snap.touches_protected_paths {
+    true => {
+      step approve_protected_merge = decide(
+        choice: ["merge", "request_changes", "reject"]
+        authorized_choices: ["merge"]
+        quorum: 2 of policy.maintainers
+        require: [policy.sec_lead, policy.ci_owners]
+        exclude: [snap.contributors, run.started_by]
+        prompt: "Approve protected-path merge of PR #" + in.pr_number + " (" + snap.diff_digest + ")"
+        expires: 48h
+        payload_digest: snap.diff_digest
+        bind: [in.repo, in.pr_number, snap.base_branch, snap.base_sha, in.head_sha, snap.diff_digest]
+      )
+      require approve_protected_merge is "merge" else cancel("Protected-path merge declined or expired")
+
+      // Connector verifies CAS precondition `(base_branch, base_sha, head_sha, diff_digest)` under branch protection.
+      step merged_protected = call git.merge@1(
+        repo: in.repo
+        pr_number: in.pr_number
+        base_branch: snap.base_branch
+        base_sha: snap.base_sha
+        head_sha: in.head_sha
+        diff_digest: snap.diff_digest
+        endorse_with: approve_protected_merge
+      )
+      emit merged_protected
+    }
+    else => {
+      step approve_merge = decide(
+        choice: ["merge", "request_changes", "reject"]
+        authorized_choices: ["merge"]
+        quorum: 2 of policy.maintainers
+        require: [policy.sec_lead]
+        exclude: [snap.contributors, run.started_by]
+        prompt: "Approve merge of PR #" + in.pr_number + " (" + snap.diff_digest + ")"
+        expires: 48h
+        payload_digest: snap.diff_digest
+        bind: [in.repo, in.pr_number, snap.base_branch, snap.base_sha, in.head_sha, snap.diff_digest]
+      )
+      require approve_merge is "merge" else cancel("Merge declined or expired")
+
+      // Connector verifies CAS precondition `(base_branch, base_sha, head_sha, diff_digest)` under branch protection.
+      step merged = call git.merge@1(
+        repo: in.repo
+        pr_number: in.pr_number
+        base_branch: snap.base_branch
+        base_sha: snap.base_sha
+        head_sha: in.head_sha
+        diff_digest: snap.diff_digest
+        endorse_with: approve_merge
+      )
+      emit merged
+    }
+  }
+
+  outputs {
+    merge_sha: merge_pub.commit_sha
+    diff_digest: snap.diff_digest
+    blocker_count: summary.blocker_count
+  }
+}

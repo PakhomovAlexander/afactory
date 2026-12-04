@@ -1,0 +1,284 @@
+{
+  "schema": "afl/sim-suite@1",
+  "scenario": "parquet-etl.afl",
+  "mocks_mode": "strict",
+  "policy": {
+    "etl_sources": [
+      "s3://lake/raw/events/"
+    ]
+  },
+  "trust": {
+    "owners": {
+      "data_owners": [
+        "principal:data-owner@acme.example"
+      ]
+    }
+  },
+  "cases": [
+    {
+      "name": "quarantine_one_poison_shard_and_verify_wasm_filtered_arrow_input",
+      "run_meta": {
+        "started_by": "principal:etl-scheduler@acme.example",
+        "start_time": "2026-12-03T10:00:00Z"
+      },
+      "inputs": {
+        "source_uri": "s3://lake/raw/events/2026-12-03/",
+        "destination_table": "analytics.events_daily",
+        "partition_date": "2026-12-03"
+      },
+      "bytestore_fixtures": {
+        "bytestore://shard/s000": {
+          "arrow_schema": [
+            "event_id:utf8",
+            "tenant_id:utf8",
+            "ip_hash:utf8",
+            "amount_cents:i64",
+            "ts_utc:i64",
+            "unused_tmp:utf8"
+          ],
+          "rows": [
+            [
+              "e-1",
+              "t-1",
+              "h-aa",
+              450,
+              1796300000,
+              "x"
+            ],
+            [
+              "e-2",
+              "t-1",
+              "h-bb",
+              -5,
+              1796300001,
+              "drop_negative"
+            ]
+          ]
+        },
+        "bytestore://shard/s001": {
+          "arrow_schema": [
+            "event_id:utf8",
+            "tenant_id:utf8",
+            "ip_hash:utf8",
+            "amount_cents:i64",
+            "ts_utc:i64",
+            "unused_tmp:utf8"
+          ],
+          "rows": [
+            [
+              "e-3",
+              "t-2",
+              "h-cc",
+              900,
+              1796300002,
+              "ok"
+            ]
+          ]
+        },
+        "sha256:5ae46aace5d17d640015288f806ebc83bbd93410aec6dc1cb86826f4af9f1476": [
+          {
+            "shard_id": "s000",
+            "arrow_stream": "bytestore://shard/s000"
+          },
+          {
+            "shard_id": "s001",
+            "arrow_stream": "bytestore://shard/s001"
+          }
+        ]
+      },
+      "mocks": {
+        "raw_manifest": {
+          "verified_source_uri": "s3://lake/raw/events/2026-12-03/",
+          "manifest": {
+            "digest": "sha256:5ae46aace5d17d640015288f806ebc83bbd93410aec6dc1cb86826f4af9f1476",
+            "shard_count": 2,
+            "rows": 3,
+            "roaring_bitmap_digest": "sha256:5c7e219acbb1a76c62b30f95d38cf6448e7999bccd27e3383509f59fca8aacf8"
+          }
+        },
+        "gate_ok": {
+          "decision": "commit",
+          "signers": [
+            "principal:data-owner@acme.example"
+          ]
+        },
+        "loaded": {
+          "rows_committed": 1
+        },
+        "transformed#s000/enriched_batch": {
+          "expect_input": {
+            "arrow_schema": [
+              "event_id:utf8",
+              "tenant_id:utf8",
+              "ip_hash:utf8",
+              "amount_cents:i64",
+              "ts_utc:i64"
+            ],
+            "rows": [
+              [
+                "e-1",
+                "t-1",
+                "h-aa",
+                450,
+                1796300000
+              ]
+            ]
+          },
+          "output_shard": {
+            "digest": "sha256:02866a0fa9ff2e71e77b83d480f295aeaf1490a65233727585b4ec805b4d4776",
+            "rows": 1
+          }
+        },
+        "transformed#s001/enriched_batch": {
+          "expect_input": {
+            "arrow_schema": [
+              "event_id:utf8",
+              "tenant_id:utf8",
+              "ip_hash:utf8",
+              "amount_cents:i64",
+              "ts_utc:i64"
+            ],
+            "rows": [
+              [
+                "e-3",
+                "t-2",
+                "h-cc",
+                900,
+                1796300002
+              ]
+            ]
+          },
+          "error": "RegionDbTimeout"
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "derived_for_batch": {
+          "transformed.dlq_count": 1
+        },
+        "outputs": {
+          "rows_loaded": 1,
+          "dlq_shards": 1
+        }
+      }
+    },
+    {
+      "name": "pure_wasm_trap_canonicalized_to_dlq_without_calling_enricher",
+      "run_meta": {
+        "started_by": "principal:etl-scheduler@acme.example",
+        "start_time": "2026-12-03T10:00:00Z"
+      },
+      "inputs": {
+        "source_uri": "s3://lake/raw/events/2026-12-04/",
+        "destination_table": "analytics.events_daily",
+        "partition_date": "2026-12-04"
+      },
+      "bytestore_fixtures": {
+        "bytestore://shard/corrupt0": {
+          "simulate_wasm_trap": "PureTransformTrap"
+        },
+        "bytestore://shard/good1": {
+          "arrow_schema": [
+            "event_id:utf8",
+            "tenant_id:utf8",
+            "ip_hash:utf8",
+            "amount_cents:i64",
+            "ts_utc:i64",
+            "unused_tmp:utf8"
+          ],
+          "rows": [
+            [
+              "e-9",
+              "t-9",
+              "h-99",
+              777,
+              1796300099,
+              "ok"
+            ]
+          ]
+        },
+        "sha256:a5f39fad1c906aa2baaee64e5ab0d4c547c8cd78f12f3505dd171f377398525c": [
+          {
+            "shard_id": "s000",
+            "arrow_stream": "bytestore://shard/corrupt0"
+          },
+          {
+            "shard_id": "s001",
+            "arrow_stream": "bytestore://shard/good1"
+          }
+        ]
+      },
+      "mocks": {
+        "raw_manifest": {
+          "verified_source_uri": "s3://lake/raw/events/2026-12-04/",
+          "manifest": {
+            "digest": "sha256:a5f39fad1c906aa2baaee64e5ab0d4c547c8cd78f12f3505dd171f377398525c",
+            "shard_count": 2,
+            "rows": 2,
+            "roaring_bitmap_digest": "sha256:c3ce7b09d14acf590f072317b523f03a0738d52b3604582eb98c7ce0e08fd316"
+          }
+        },
+        "gate_ok": {
+          "decision": "commit",
+          "signers": [
+            "principal:data-owner@acme.example"
+          ]
+        },
+        "loaded": {
+          "rows_committed": 1
+        },
+        "transformed#s001/enriched_batch": {
+          "expect_input": {
+            "arrow_schema": [
+              "event_id:utf8",
+              "tenant_id:utf8",
+              "ip_hash:utf8",
+              "amount_cents:i64",
+              "ts_utc:i64"
+            ],
+            "rows": [
+              [
+                "e-9",
+                "t-9",
+                "h-99",
+                777,
+                1796300099
+              ]
+            ]
+          },
+          "output_shard": {
+            "digest": "sha256:2102a55019932fe50bab1ea24d8555da9d33b17e8d826be0a0666a294bb1b8ba",
+            "rows": 1
+          }
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "derived_for_batch": {
+          "transformed.dlq_count": 1
+        },
+        "outputs": {
+          "rows_loaded": 1,
+          "dlq_shards": 1
+        }
+      }
+    },
+    {
+      "name": "rejects_sibling_prefix_and_traversal_source_uri_before_scan",
+      "run_meta": {
+        "started_by": "principal:etl-scheduler@acme.example",
+        "start_time": "2026-12-03T10:00:00Z"
+      },
+      "inputs": {
+        "source_uri": "s3://lake/raw/events_evil/../secret/",
+        "destination_table": "analytics.events_daily",
+        "partition_date": "2026-12-04"
+      },
+      "mocks": {},
+      "expect": {
+        "status": "failed",
+        "error_code": "E0401"
+      }
+    }
+  ]
+}
