@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-extension-0ff1c321f3fb",
+  "name": "tests-binaries-af-extension-0ff1c321f3fb",
+  "kind": "docs",
+  "title": "tests-binaries af-extension",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-extension"
+  }
+}
