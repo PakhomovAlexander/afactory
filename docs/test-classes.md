@@ -644,7 +644,9 @@ of a prompt refused before model execution. It then compares the adapter's confi
 model aliases with the native catalog using a synthetic profile. Native JSON output may
 contain API keys, so this comparison uses only synthetic credentials. The offline Provider
 conformance matrix covers registration, discovery, status, model listing and typed Task
-dispatch with a synthetic profile and CLI.
+dispatch with a synthetic profile and CLI. The source-writing fixture runs a digest-pinned
+implementation Worker through the native seal and checks the resulting bytes. Adapter tests
+cover typed reply framing, unknown usage, path confinement and deadlines.
 See the [Kimi adapter decision](adr/2026-11-30-stage-kimi-code-cli-profiles-per-attempt.md).
 
 ```sh

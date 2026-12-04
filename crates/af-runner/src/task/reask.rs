@@ -102,12 +102,17 @@ pub fn merge_usage(
 
 /// The reply strictly, else the first balanced object of a reply with prose around it, else why
 /// neither is a reply.
-fn admit(contract: &WorkerContract, bytes: &[u8]) -> Result<WorkerReply, Refusal> {
+fn admit(
+    contract: &WorkerContract,
+    bytes: &[u8],
+    strict_framing: bool,
+) -> Result<WorkerReply, Refusal> {
     let strict = match contract.validate_reply(bytes) {
         Ok(reply) => return Ok(reply),
         Err(error) => error,
     };
-    if let Some(object) = extract_object(bytes)
+    if !strict_framing
+        && let Some(object) = extract_object(bytes)
         && let Ok(reply) = contract.validate_reply(object)
     {
         return Ok(reply);
@@ -315,7 +320,8 @@ fn invoke_with_reask_preparer(
             notes: Default::default(),
         };
     };
-    let first = adapter
+    let strict_framing = adapter.strict_reply_framing();
+    let mut first = adapter
         .invoke_with_activity(
             cas,
             workdir,
@@ -343,7 +349,7 @@ fn invoke_with_reask_preparer(
             };
         }
     };
-    let refusal = match admit(contract, &message) {
+    let refusal = match admit(contract, &message, strict_framing) {
         Ok(reply) => {
             return WorkerReturn {
                 reply: Ok(reply),
@@ -357,6 +363,9 @@ fn invoke_with_reask_preparer(
         }
         Err(refusal) => refusal,
     };
+    if strict_framing && (first.usage_observation.is_some() || first.usage.is_none()) {
+        first.notes.unbounded_format_failure = true;
+    }
     let mut raw = first.raw_artifact_ids.clone();
     let failed = |raw: Vec<String>, first: ModelWorkerReturn, error: String| WorkerReturn {
         reply: Err(error),
@@ -464,7 +473,7 @@ fn invoke_with_reask_preparer(
     });
     let notes = notes.then(second.notes);
     let (reply, feedback_code) = match second.message {
-        Ok(message) => match admit(contract, &message) {
+        Ok(message) => match admit(contract, &message, strict_framing) {
             Ok(reply) => (Ok(reply), None),
             Err(again) => {
                 let second_id = keep(cas, &message, &mut raw)

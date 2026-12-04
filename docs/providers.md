@@ -144,9 +144,14 @@ routes with ambient key lookups, environment fallbacks or custom credential head
 Kimi Workers receive their request in prompt mode with tools disabled. Before launching Kimi,
 AF rechecks the selected route and its credential method in the disposable profile and leaves
 only that route configured there. Typed requests can be up to 120 KiB, including their output
-schemas. AF adds a fixed prompt instruction to return raw JSON with an array for each output
-port and to match each item against the schema in the request. The kernel validates replies.
-Kimi Task bindings record `principal_unavailable` and prompt-mode token usage as unknown.
+schemas. The kernel validates raw JSON replies and replies enclosed in a single whole-message
+Markdown JSON fence. Kimi Task bindings record `principal_unavailable` and prompt-mode token
+usage as unknown. A format refusal ends recovery when there is no certified per-call ceiling.
+
+A source-only Worker receives a bounded text projection of its admitted Snapshot and can
+propose changes to regular UTF-8 files. AF checks those changes and applies them in the Task
+workspace before the normal native seal. The CLI has no shell access to the workspace.
+See the [source-edit decision](adr/2026-12-05-mediate-kimi-prompt-source-edits.md).
 On macOS and Linux, Kimi rotates tokens through a symlink from the disposable profile to the
 source profile's verified `oauth/` pathname.
 AF opens the source profile and OAuth directories with `O_NOFOLLOW` and checks their device and

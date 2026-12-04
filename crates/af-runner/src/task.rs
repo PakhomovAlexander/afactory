@@ -692,6 +692,8 @@ pub struct CallNotes {
     /// the login: its CLI could not start or serve its protocol, or its identity probes proved
     /// nothing within their bounded retries (ADR-0208, ADR-0257).
     pub environment: bool,
+    /// A response was rejected and no billable ceiling permits a format repair.
+    pub unbounded_format_failure: bool,
 }
 
 impl CallNotes {
@@ -701,6 +703,7 @@ impl CallNotes {
         self.events.extend(later.events);
         self.transient = later.transient;
         self.environment = later.environment;
+        self.unbounded_format_failure = later.unbounded_format_failure;
         self.native_failure = later.native_failure;
         self.refusal_category = later.refusal_category.or(self.refusal_category);
         self
@@ -795,6 +798,12 @@ pub trait WorkerModelAdapter: Send + Sync {
     }
 
     fn provider_kind(&self) -> &'static str;
+
+    /// Whether a native transport supplies only whole-message replies.
+    fn strict_reply_framing(&self) -> bool {
+        false
+    }
+
     /// Exact model and effort encoded by the adapter's command builder. None cannot satisfy
     /// a plan binding; provider defaults or aliases must be resolved during host admission.
     fn model_settings(&self) -> Option<(String, String)>;

@@ -1721,6 +1721,7 @@ impl TaskRuntime<'_, '_> {
                     }
                     return Err(reason);
                 }
+                Err(error) if result.notes.unbounded_format_failure => return Err(error),
                 Err(error) => last_error = error,
             }
         }

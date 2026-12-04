@@ -1,4 +1,4 @@
-use crate::{KimiProtocol, Profile, Turn, command, profile};
+use crate::{KimiProtocol, Profile, Turn, command, edits::SourceEdits, profile, prompt_command};
 use af_runner::cli::{WorkerStderr, ended_without_result, transient_ending};
 use af_runner::model::{CliStreamWorker, ModelRunner, RunnerError};
 use af_runner::native_failure::{NativeFailureKind, classify_native_failure, native_auth_seen};
@@ -8,13 +8,17 @@ use af_runner::task::{
 use af_store::Cas;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 fn refuse(reason: String) -> Unstarted {
-    Unstarted(Box::new(ModelWorkerReturn::failed(RunnerError::Refused(
-        reason,
-    ))))
+    unstarted(RunnerError::Refused(reason))
+}
+
+fn unstarted(error: RunnerError) -> Unstarted {
+    let mut returned = ModelWorkerReturn::failed(error);
+    returned.usage = Some(af_contracts::task::usage::TaskTokenUsageV3::charge_only(0));
+    Unstarted(Box::new(returned))
 }
 
 /// Request-only worker for Kimi's prompt protocol. A temporary working directory keeps
@@ -38,6 +42,10 @@ impl KimiWorker {
 impl WorkerModelAdapter for KimiWorker {
     fn provider_kind(&self) -> &'static str {
         "kimi"
+    }
+
+    fn strict_reply_framing(&self) -> bool {
+        true
     }
 
     fn model_settings(&self) -> Option<(String, String)> {
@@ -69,7 +77,7 @@ impl WorkerModelAdapter for KimiWorker {
     fn invoke_started(
         &self,
         cas: &Cas,
-        _workdir: &Path,
+        workdir: &Path,
         input: Vec<u8>,
         timeout: Duration,
         access: WorkerAccess,
@@ -77,9 +85,9 @@ impl WorkerModelAdapter for KimiWorker {
         environment: &[(String, String)],
     ) -> Result<ModelWorkerReturn, Unstarted> {
         let deadline = std::time::Instant::now().checked_add(timeout);
-        if access != WorkerAccess::ReadOnly {
+        if access.has_shell() {
             return Err(refuse(
-                "Kimi prompt mode has no admitted source-writing or shell confinement".into(),
+                "Kimi prompt mode has no admitted shell confinement".into(),
             ));
         }
         if !environment.is_empty() {
@@ -92,6 +100,17 @@ impl WorkerModelAdapter for KimiWorker {
         }
         let input =
             String::from_utf8(input).map_err(|_| refuse("Kimi prompt must be UTF-8".into()))?;
+        if cancellation.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(refuse(
+                "Kimi Worker was cancelled before process start".into(),
+            ));
+        }
+        let (edits, input) = if access == WorkerAccess::WriteSource {
+            let (edits, prompt) = SourceEdits::prepare(cas, workdir, &input).map_err(refuse)?;
+            (Some(edits), prompt)
+        } else {
+            (None, input)
+        };
         let profile = Arc::new(
             Profile::stage(&self.auth_dir)
                 .map_err(|error| refuse(format!("Cannot stage Kimi profile: {error}")))?,
@@ -101,13 +120,14 @@ impl WorkerModelAdapter for KimiWorker {
             d.checked_duration_since(std::time::Instant::now())
                 .is_some_and(|r| !r.is_zero())
         }) else {
-            return Ok(ModelWorkerReturn::failed(RunnerError::TimedOut {
+            return Err(unstarted(RunnerError::TimedOut {
                 after_ms: timeout.as_millis().try_into().unwrap_or(u64::MAX),
             }));
         };
         self.run_prompt(
             cas,
             &input,
+            edits,
             timeout,
             deadline,
             cancellation,
@@ -123,6 +143,7 @@ impl KimiWorker {
         &self,
         cas: &Cas,
         input: &str,
+        edits: Option<SourceEdits>,
         timeout: Duration,
         deadline: std::time::Instant,
         cancellation: Option<&AtomicBool>,
@@ -134,7 +155,21 @@ impl KimiWorker {
             model,
             credentials,
         } = prepared;
-        let command = command(&self.program, input, model.as_deref()).map_err(refuse)?;
+        let command = if edits.is_some() {
+            prompt_command(&self.program, input.to_owned(), model.as_deref())
+        } else {
+            command(&self.program, input, model.as_deref())
+        }
+        .map_err(refuse)?;
+        // The captured request identifies the input Snapshot. Retain the exact bounded expansion
+        // sent by the source-edit transport so its selected file context can also be audited.
+        let prompt_id = edits
+            .as_ref()
+            .map(|_| {
+                cas.put(input.as_bytes())
+                    .map_err(|error| refuse(error.to_string()))
+            })
+            .transpose()?;
         let home = profile
             .home()
             .to_str()
@@ -216,16 +251,17 @@ impl KimiWorker {
         if substituted {
             failure = NativeFailureKind::ModelUnavailable;
         }
-        let message = if let Some(error) = writeback_error {
+        let successful_stream = capture.status.as_ref().is_ok_and(|status| status.success());
+        let mut message = if let Some(error) = writeback_error {
             Err(format!("Cannot save refreshed Kimi OAuth token: {error}"))
         } else if substituted {
             Err("Kimi returned a different model from the exact binding".into())
         } else if turn.auth_rejected {
             Err(format!("Kimi Worker failed: {}", failure.diagnostic()))
-        } else if capture.status.as_ref().is_ok_and(|status| status.success()) {
+        } else if successful_stream {
             turn.reply
                 .filter(|reply| !turn.malformed && reply.len() <= MAX_WORKER_BYTES)
-                .map(String::into_bytes)
+                .map(|reply| unwrap_json_fence(&reply).as_bytes().to_vec())
                 .ok_or_else(|| "Kimi did not return a complete final assistant message".into())
         } else {
             Err(format!(
@@ -234,17 +270,44 @@ impl KimiWorker {
                 ended_without_result(&capture.status, &WorkerStderr::default())
             ))
         };
+        let check_live = || {
+            if cancellation.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err("Kimi Worker was cancelled before source edits were applied".into());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(RunnerError::TimedOut {
+                    after_ms: timeout.as_millis().try_into().unwrap_or(u64::MAX),
+                }
+                .to_string());
+            }
+            Ok(())
+        };
+        let mut unbounded_format_failure = successful_stream
+            && !substituted
+            && !turn.auth_rejected
+            && failure == NativeFailureKind::Unknown
+            && message.is_err();
+        if let (Some(edits), Ok(bytes)) = (edits, &message) {
+            message = edits.apply(bytes, check_live);
+            unbounded_format_failure = message.is_err();
+        }
         let native_failure = (failure != NativeFailureKind::Unknown).then_some(failure);
         let returned = ModelWorkerReturn {
             // Kimi 2.7.2 prompt mode does not document billing counters. Unknown native usage
             // frames are preserved by the parser without assuming which counters are chargeable.
             usage_observation: None,
             message,
-            usage: None,
-            raw_artifact_ids: capture.raw_artifact_ids,
+            usage: (!capture.started)
+                .then(|| af_contracts::task::usage::TaskTokenUsageV3::charge_only(0)),
+            raw_artifact_ids: capture
+                .raw_artifact_ids
+                .into_iter()
+                .chain(prompt_id)
+                .collect(),
             native_failure,
             notes: CallNotes {
                 native_failure,
+                unbounded_format_failure,
                 transient: transient.and_then(|(blank, retry_after)| {
                     let mut ending = transient_ending(&capture.status, failure, blank, "")?;
                     ending.retry_after = retry_after;
@@ -258,6 +321,25 @@ impl KimiWorker {
         } else {
             Err(Unstarted(Box::new(returned)))
         }
+    }
+}
+
+/// Strip a single whole-message JSON fence. The typed decoder still judges its contents.
+fn unwrap_json_fence(reply: &str) -> &str {
+    let trimmed = reply.trim();
+    let Some((opening, body)) = trimmed.split_once('\n') else {
+        return reply;
+    };
+    if opening.trim_end() != "```json" {
+        return reply;
+    }
+    let Some((body, closing)) = body.rsplit_once('\n') else {
+        return reply;
+    };
+    if closing.trim_start() == "```" {
+        body
+    } else {
+        reply
     }
 }
 
@@ -345,6 +427,7 @@ echo touched > "$HOME/.kimi-code/oauth/selected.json"
             let Err(Unstarted(refused)) = worker.run_prompt(
                 &cas,
                 "hello",
+                None,
                 Duration::from_secs(10),
                 std::time::Instant::now() + Duration::from_secs(10),
                 None,
@@ -576,5 +659,152 @@ echo '{"role":"meta","type":"session.resume_hint","session_id":"private"}'
             };
             assert!(refused.message.unwrap_err().contains("route changed"));
         }
+    }
+
+    #[test]
+    fn native_final_message_requires_one_whole_typed_reply() {
+        use af_contracts::task::execution::TaskInvocationV1;
+        use af_runner::task::{WorkerContract, invoke_model};
+        use serde_json::json;
+        use std::collections::BTreeMap;
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        fs::create_dir(&profile).unwrap();
+        fs::write(
+            profile.join("config.toml"),
+            "[providers.fixture]\ntype = 'kimi'\napi_key = 'synthetic'\n[models.fixture]\nprovider = 'fixture'\nmodel = 'fixture'\n",
+        ).unwrap();
+        let program = root.path().join("kimi");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+set -eu
+root=${0%/*}
+echo invoked >> "$root/calls"
+if [ -f "$root/wait" ]; then
+    exec /bin/sleep 60
+fi
+exec /bin/cat "$root/response"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let model = crate::configured_models(&Profile::stage(&profile).unwrap())
+            .unwrap()
+            .models
+            .remove(0)
+            .id;
+        let cas = Cas::open(root.path().join("cas")).unwrap();
+        let worker = KimiWorker::new(program.to_str().unwrap().into(), profile, model);
+        let contract = WorkerContract::capture(
+            &cas,
+            json!({"type":"object"}),
+            BTreeMap::from([(
+                "report".into(),
+                json!({"type":"object","required":["summary"]}),
+            )]),
+        )
+        .unwrap();
+        let context = contract
+            .prepare(
+                &cas,
+                &TaskInvocationV1 {
+                    plan_id: cas.put(b"fixture plan").unwrap(),
+                    node: "root.worker".into(),
+                    inputs: BTreeMap::new(),
+                },
+                &[],
+                "Return a typed report",
+            )
+            .unwrap();
+        let run = |timeout, cancellation| {
+            invoke_model(
+                &cas,
+                root.path(),
+                &worker,
+                &contract,
+                &context,
+                timeout,
+                WorkerAccess::ReadOnly,
+                cancellation,
+                16_384,
+            )
+        };
+        let valid = r#"{"schema":"af.worker-reply/1","outputs":{"report":[{"summary":"ok"}]}}"#;
+        let fenced = format!(" \t```json\r\n{valid}\r\n```\n ");
+        let count = || {
+            fs::read_to_string(root.path().join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        for (message, model, accepted) in [
+            (valid.to_owned(), "fixture", true),
+            (fenced.clone(), "fixture", true),
+            (format!("Intro\n{fenced}"), "fixture", false),
+            (format!("{fenced}\n{fenced}"), "fixture", false),
+            (format!("```json\n{valid}"), "fixture", false),
+            (
+                fenced.replace("\"report\"", "\"foreign\""),
+                "fixture",
+                false,
+            ),
+            (fenced.replace("\"summary\"", "\"wrong\""), "fixture", false),
+            (fenced.clone(), "substitute", false),
+            (
+                format!("{valid}{}", " ".repeat(MAX_WORKER_BYTES)),
+                "fixture",
+                false,
+            ),
+        ] {
+            let prior = count();
+            let meta = json!({"role":"meta","type":"system.version","model":model});
+            let frame = json!({"role":"assistant","content":message, "usage":{"input_tokens":10}});
+            fs::write(root.path().join("response"), format!("{meta}\n{frame}\n")).unwrap();
+            let result = run(Duration::from_secs(15), None);
+            assert_eq!(result.reply.is_ok(), accepted, "{:?}", result.reply);
+            assert!(result.usage.is_none() && result.usage_observation.is_none());
+            assert_eq!(
+                count() - prior,
+                1,
+                "unknown usage must prevent format re-asks"
+            );
+            if let Ok(reply) = result.reply {
+                assert_eq!(reply.outputs["report"][0]["summary"], "ok");
+                assert_eq!(
+                    cas.get(&result.raw_artifact_ids[0]).unwrap(),
+                    message.as_bytes()
+                );
+            }
+        }
+
+        let prior = count();
+        let cancelled = AtomicBool::new(true);
+        let result = run(Duration::from_secs(15), Some(&cancelled));
+        assert!(result.reply.is_err());
+        assert_eq!(result.usage.unwrap().chargeable_tokens.get(), 0);
+        assert_eq!(count(), prior);
+        fs::write(root.path().join("wait"), "").unwrap();
+        let result = run(Duration::from_secs(2), None);
+        let error = result.reply.unwrap_err();
+        assert!(af_runner::model::names_timed_out(&error), "{error}");
+        assert!(result.usage.is_none());
+        assert_eq!(count(), prior + 1);
+
+        cancelled.store(false, Ordering::Release);
+        let result = std::thread::scope(|scope| {
+            let running = scope.spawn(|| run(Duration::from_secs(15), Some(&cancelled)));
+            let wait_until = std::time::Instant::now() + Duration::from_secs(10);
+            while count() == prior + 1 && std::time::Instant::now() < wait_until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cancelled.store(true, Ordering::Release);
+            running.join().unwrap()
+        });
+        let error = result.reply.unwrap_err();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(result.usage.is_none());
+        assert_eq!(count(), prior + 2);
     }
 }

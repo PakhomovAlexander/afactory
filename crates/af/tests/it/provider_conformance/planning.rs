@@ -487,3 +487,159 @@ fn assert_aliases_are_not_distinct(binding: &Value) {
     )
     .unwrap();
 }
+
+#[test]
+fn kimi_write_source_runs_checks_on_the_native_sealed_candidate() {
+    let machine = Machine::new();
+    let (mut registration, _, _) = machine.install_profile(&af_runner_kimi_cli::PROVIDER);
+    registration["id"] = json!("kimi-personal");
+    write_registry(&machine.registry, registration);
+    fs::write(machine.root.path().join(".git-credentials"), "synthetic").unwrap();
+    let script = super::kimi_cli().replace(
+        "    else:\n        instructions, request",
+        r#"    elif args[1].startswith('Propose source edits'):
+        assert not list(pathlib.Path.cwd().iterdir())
+        assert not (home / '.gitconfig').exists()
+        assert not (home / '.git-credentials').exists()
+        assert 'GITHUB_TOKEN' not in os.environ
+        _, prompt = args[1].split('\n\nWorker request:\n', 1)
+        request, files = prompt.split('\n\nSource files (JSON lines):\n', 1)
+        request = json.loads(request)
+        assert request['schema'] == 'af.worker-request/1'
+        assert set(request['output_schemas']) == {'report'}
+        assert request['inputs']['source'][0]['artifact_type'] == 'af/SourceTree@1'
+        files = {f['path']: f for f in map(json.loads, files.splitlines())}
+        original = files['pagination.py']
+        edit = {'path': 'pagination.py', 'before': original['before'],
+                'text': 'def paginate(items, offset=0, limit=2):\n    return items[offset:offset+limit]\n'}
+        fixture = pathlib.Path(sys.argv[0]).parent
+        with (fixture / 'kimi-edits').open('a') as log:
+            print('work', file=log)
+        note = {'path': 'NOTES.md', 'before': None, 'text': 'Offset and limit select one page.\n'}
+        if (fixture / 'malformed').exists():
+            note['path'] = '../NOTES.md'
+        reply = '  ```json\n' + json.dumps({
+            'changes': [edit, note],
+            'reply': {'schema': 'af.worker-reply/1', 'outputs': {'report': [{'summary': 'Documented pagination'}]}}
+        }) + '\n```\n '
+    else:
+        instructions, request"#,
+    );
+    machine.install("kimi", &script);
+    let (repo, _) = crate::task_cli::fixture_named(machine.root.path(), "continue");
+    crate::task_cli::load_safe_walls(&repo);
+    let worker_path = repo.join(".af/task-packages/fixture/implementer/worker.toml");
+    let mut worker: toml::Value =
+        toml::from_str(&fs::read_to_string(&worker_path).unwrap()).unwrap();
+    worker["runner"] = toml::Value::try_from(json!({
+        "kind": "model", "provider_kind": "kimi", "effort": "default",
+        "model": kimi_selector(&machine.auth, KIMI_MODEL)
+    }))
+    .unwrap();
+    worker["signature"]["attempt"]["tokens"] = 16384.into();
+    fs::write(worker_path, toml::to_string(&worker).unwrap()).unwrap();
+
+    let catalog_path = repo.join(".af/task-catalog.toml");
+    let mut catalog: toml::Value =
+        toml::from_str(&fs::read_to_string(&catalog_path).unwrap()).unwrap();
+    catalog["independence"]["distinct_principals"] = false.into();
+    let catalog_entries = catalog.as_table_mut().unwrap();
+    catalog_entries.insert(
+        "providers".into(),
+        toml::Value::try_from(json!({"fixture/implementer": "kimi-personal"})).unwrap(),
+    );
+    catalog_entries.insert(
+        "provider_admission".into(),
+        toml::Value::try_from(json!({"tokens":16384, "wall_ms":45000})).unwrap(),
+    );
+    fs::write(catalog_path, toml::to_string(&catalog).unwrap()).unwrap();
+    let file = repo.join("first.json");
+    let mut task: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    crate::task_cli::load_safe_limits(&mut task["limits"]);
+    task["limits"]["tokens"] = json!(65536);
+    task["limits"]["max_attempts"] = json!(7);
+    fs::write(file, task.to_string()).unwrap();
+    task["task_id"] = json!("rejected-edit");
+    fs::write(repo.join("rejected-edit.json"), task.to_string()).unwrap();
+    let pipeline = repo.join(".af/task-packages/fixture/implementation/pipeline.toml");
+    let mut signed: toml::Value = toml::from_str(&fs::read_to_string(&pipeline).unwrap()).unwrap();
+    signed["max_attempts"] = 7.into();
+    signed["slots"]["implementer"]["max_attempts"] = 2.into();
+    signed["slots"]["implementer"]["allow_local_replacement"] = false.into();
+    fs::write(pipeline, toml::to_string(&signed).unwrap()).unwrap();
+    crate::task_attempt_wall::pin(&repo, "Bind the source-only implementer to synthetic Kimi");
+
+    let path = std::env::join_paths([
+        machine.bin.as_path(),
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+    ])
+    .unwrap();
+    let run = |args: &[&str]| task_command(&machine, &path, &repo, args);
+    let planned = document(
+        &run(&["plan", "--file", "first.json"]),
+        0,
+        TASK_INSPECTION_FILE,
+    );
+    let result = document(
+        &run(&[
+            "run",
+            "first",
+            "--confirm-plan",
+            planned["plan_id"].as_str().unwrap(),
+        ]),
+        0,
+        TASK_INSPECTION_FILE,
+    );
+    assert_eq!(result["result"]["acceptance"], "satisfied", "{result}");
+    assert_eq!(result["unknown_usage_attempts"], 2, "{result}");
+    let source_id = result["result"]["outputs"]["snapshot"]["artifact_ids"][0]
+        .as_str()
+        .unwrap();
+    let cas =
+        crate::common::open_existing_task_cas(repo.with_extension("store").join("cas")).unwrap();
+    let source = cas.get_artifact(source_id).unwrap();
+    let (_, manifest) =
+        af_source_git::task::read_snapshot(&cas, source.payload["snapshot_id"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(
+        cas.get(&manifest.get("NOTES.md").unwrap().content).unwrap(),
+        b"Offset and limit select one page.\n"
+    );
+    assert!(!repo.join("NOTES.md").exists());
+    assert!(!machine.auth.join("sessions").exists());
+    assert_eq!(
+        fs::read_to_string(machine.auth.join("credentials/kimi-code.json")).unwrap(),
+        r#"{"access_token":"fixture-access","refresh_token":"fixture-refresh"}"#
+    );
+    assert_eq!(
+        fs::read_to_string(machine.bin.join("kimi-prompts")).unwrap(),
+        format!("{KIMI_MODEL}\n{KIMI_MODEL}\n")
+    );
+
+    fs::write(machine.bin.join("malformed"), "").unwrap();
+    let planned = document(
+        &run(&["plan", "--file", "rejected-edit.json"]),
+        0,
+        TASK_INSPECTION_FILE,
+    );
+    let refused = run(&[
+        "run",
+        "rejected-edit",
+        "--confirm-plan",
+        planned["plan_id"].as_str().unwrap(),
+    ]);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stdout).contains("invalid repository path")
+            || String::from_utf8_lossy(&refused.stderr).contains("invalid repository path"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(machine.bin.join("kimi-edits")).unwrap(),
+        "work\nwork\n",
+        "no additional call after the format refusal with unknown usage"
+    );
+    assert!(!repo.join("NOTES.md").exists());
+    assert!(!repo.parent().unwrap().join("NOTES.md").exists());
+}
