@@ -1,10 +1,12 @@
 """Check that the native artifact trial judge rejects planted false successes."""
 
 import argparse
+import atexit
 import base64
 import copy
 from contextlib import contextmanager
 import fcntl
+from functools import cache
 import hashlib
 import json
 import os
@@ -23,17 +25,12 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_receipts as receipts  # noqa: E402
+from cluster_artifact_ssh_fixture import sign  # noqa: E402
 from cluster_artifacts import FIXTURE, NODES, Trial, copy_task_fixture, install_curl_fixture, refused, success  # noqa: E402
 
 
 BINARY = os.environ.get("AF_CLUSTER_TEST_BINARY")
 PLACEMENT_DOMAIN = "af.cluster-artifact.placement.v1"
-
-
-def sign(private, domain, message):
-    signed = subprocess.run(["ssh-keygen", "-Y", "sign", "-n", domain, "-f", private, "-"],
-                            input=message, timeout=5, check=True, capture_output=True)
-    return base64.b64encode(signed.stdout).decode("ascii")
 
 
 def generate_key(path):
@@ -42,74 +39,49 @@ def generate_key(path):
     return " ".join(path.with_suffix(".pub").read_text(encoding="utf-8").split()[:2])
 
 
-def replica_wire(root, args):
-    """SSH substitute for client testing. Physical placement and fsync are live lab evidence."""
-    if args[-2] == "mac.invalid":
-        return mac_wire(root, Path(args[args.index("-i") + 1]), args[-1])
-    assert args[-3] == "--" and args[-1] == "af-artifact-v1"
-    assert "StrictHostKeyChecking=yes" in args and "IdentitiesOnly=yes" in args
-    node = args[-2].split(".")[0]
-    volume = root / node
-    if (volume / "offline").exists():
-        return 255
-    placement = json.loads((volume / "placement.json").read_text(encoding="utf-8"))
-    request = json.loads(sys.stdin.buffer.readline())
-    kind = request["op"]
-    if kind == "probe":
-        print(json.dumps(placement))
-        return 0
-    obj = request["object"]
-    raw = volume / obj["version"]
-    if kind == "store":
-        data = sys.stdin.buffer.read()
-        assert (receipts.content_id(data), len(data)) == (obj["content_id"], obj["length"])
-        raw.write_bytes(data)
-        print(json.dumps(sign(volume / "signing", receipts.SIGNING_DOMAIN,
-                              receipts.signed_bytes(obj, placement))))
-    elif kind == "fetch":
-        assert request["pin"]["lease"] and 0 <= request["pin"]["slot"] < 8
-        if not raw.is_file():
-            return 65
-        sys.stdout.buffer.write(raw.read_bytes())
-    else:
-        raise ValueError(kind)
-    return 0
+@cache
+def replica_template():
+    # Signed placement is independent of the trial root and budget. Keep every mutable
+    # replica file private to its trial and leave the template untouched after generation.
+    directory = tempfile.TemporaryDirectory(prefix="af-artifact-ssh-template-")
+    root = Path(directory.name)
+    authority = generate_key(root / "authority")
+    replicas = {}
+    for node in "adc":
+        volume = root / node
+        volume.mkdir()
+        placement = {"replica": node, "incarnation": "first", "host": node, "domain": node,
+                     "provider_disk": f"local-lvm:{node}", "backing_uuid": f"independent-{node}",
+                     "guest_device": "/dev/disk/by-path/cloned-guest-part1"}
+        (volume / "placement.json").write_text(json.dumps(placement), encoding="utf-8")
+        host_key = generate_key(volume / "host")
+        signing_key = generate_key(volume / "signing")
+        message = json.dumps([PLACEMENT_DOMAIN, "123", "g1", "work-build", f"{node}.invalid",
+                              22, "artifact", host_key, signing_key, placement],
+                             separators=(",", ":")).encode("utf-8")
+        replicas[node] = {"host": f"{node}.invalid", "port": 22, "user": "artifact",
+                          "host_key": host_key, "signing_key": signing_key, "placement": placement,
+                          "placement_proof": sign(root / "authority", PLACEMENT_DOMAIN, message)}
+    topology = {"schema": "af/cluster-artifact-topology@1", "authority_key": authority,
+                "replicas": replicas}
+    (root / "lab.replicas.json").write_text(json.dumps(topology), encoding="utf-8")
+    atexit.register(directory.cleanup)
+    return root
 
 
-def mac_wire(root, identity, command):
-    inventory = json.loads((root / "mac-workers.json").read_text(encoding="utf-8"))
-    if identity.read_bytes() == (root / "mac-reader").read_bytes():
-        replies = {
-            "control-api http://localhost/pools": {
-                "static": [], "dynamic": [], "release": "explicit", "available": [],
-            },
-            "control-api http://localhost/dynamic/allocations": [],
-            "af cluster mac-status-v1": inventory,
-        }
-        if command in replies:
-            print(json.dumps(replies[command]))
-            return 0
-    if (command != "af cluster mac-execution-v1"
-            or identity.read_bytes() != (root / "guest-key").read_bytes()):
-        return 77
-    request = json.load(sys.stdin)
-    worker = inventory["workers"][0]["worker"]
-    if (request["schema"] != "af/mac-execution-request@1"
-            or request["scope"] != inventory["scope"]
-            or request["worker"] != worker
-            or (root / "mac-superseded").exists()):
-        return 77
-    print(json.dumps(inventory))
-    return 0
+def install_ssh_fixture(root):
+    ssh = root / "ssh"
+    fixture = Path(__file__).resolve().with_name("cluster_artifact_ssh_fixture.py")
+    program = [sys.executable, "-IBS", str(fixture), str(root)]
+    ssh.write_text(f'#!/bin/sh\nexec {shlex.join(program)} "$@"\n', encoding="utf-8")
+    ssh.chmod(0o700)
+    return ssh
 
 
 def offline_trial(root, *, budget=10):
     curl = root / "curl"
     install_curl_fixture(curl)
-    ssh = root / "ssh"
-    program = [sys.executable, "-IBS", str(Path(__file__).resolve()), "--replica-wire", str(root)]
-    ssh.write_text(f'#!/bin/sh\nexec {shlex.join(program)} "$@"\n', encoding="utf-8")
-    ssh.chmod(0o700)
+    install_ssh_fixture(root)
     voters = {
         node: {"member_id": str(index), "endpoint": f"https://{node}.invalid:2379",
                "peer_endpoint": f"https://{node}.invalid:2380", "physical_host": node,
@@ -125,34 +97,19 @@ def offline_trial(root, *, budget=10):
     state = curl.with_suffix(".json")
     state.write_text(json.dumps({"cluster_id": "123", "voters": voters, "rows": {},
                                  "term": 1, "leader": "a", "revision": 1}), encoding="utf-8")
-    authority = generate_key(root / "authority")
-    replicas = {}
+    template = replica_template()
     for node in voters:
-        volume = root / node
-        volume.mkdir()
-        placement = {"replica": node, "incarnation": "first", "host": node, "domain": node,
-                     "provider_disk": f"local-lvm:{node}", "backing_uuid": f"independent-{node}",
-                     "guest_device": "/dev/disk/by-path/cloned-guest-part1"}
-        (volume / "placement.json").write_text(json.dumps(placement), encoding="utf-8")
-        host_key = generate_key(volume / "host")
-        signing_key = generate_key(volume / "signing")
-        message = json.dumps([PLACEMENT_DOMAIN, "123", "g1", "work-build", f"{node}.invalid",
-                              22, "artifact", host_key, signing_key, placement],
-                             separators=(",", ":")).encode("utf-8")
-        replicas[node] = {"host": f"{node}.invalid", "port": 22, "user": "artifact",
-                          "host_key": host_key, "signing_key": signing_key, "placement": placement,
-                          "placement_proof": sign(root / "authority", PLACEMENT_DOMAIN, message)}
+        shutil.copytree(template / node, root / node)
     config = root / "config"
     profiles = config / "af" / "clusters"
     profiles.mkdir(parents=True)
     for suffix, value in {
         "": profile,
-        ".replicas": {"schema": "af/cluster-artifact-topology@1", "authority_key": authority,
-                      "replicas": replicas},
         ".artifact-grants": {"schema": "af/cluster-artifact-grants@1",
                              "read_key": str(root / "access"), "write_key": str(root / "access")},
     }.items():
         (profiles / f"lab{suffix}.json").write_text(json.dumps(value), encoding="utf-8")
+    shutil.copyfile(template / "lab.replicas.json", profiles / "lab.replicas.json")
     return Trial(SimpleNamespace(binary=Path(BINARY).resolve(), config=config, context="lab"), root)
 
 
@@ -231,6 +188,57 @@ class TrialJudge(unittest.TestCase):
         }}
         with patch.object(Trial, "call", return_value={"outcome": {"ok": True, "value": plan}}):
             self.trial = Trial(SimpleNamespace(context="lab"), root)
+
+    def test_standalone_ssh_requires_pinned_transport(self):
+        root = self.trial.root
+        ssh = install_ssh_fixture(root)
+        template = replica_template()
+        shutil.copytree(template / "a", root / "a")
+        topology = json.loads((template / "lab.replicas.json").read_text(encoding="utf-8"))
+        host_key = topology["replicas"]["a"]["host_key"]
+        known_hosts = root / "known hosts"
+        known_hosts.write_text(f"af-artifact-target {host_key}\n", encoding="utf-8")
+        args = [ssh, "-F", "/dev/null", "-o", "StrictHostKeyChecking=yes",
+                "-o", "IdentitiesOnly=yes", "-o", "GlobalKnownHostsFile=/dev/null",
+                "-o", "HostKeyAlias=af-artifact-target",
+                "-o", f'UserKnownHostsFile="{known_hosts}"', "--", "a.invalid", "af-artifact-v1"]
+        payload = '{"op":"probe"}\n'
+
+        def probe(command):
+            return subprocess.run(command, input=payload, text=True, capture_output=True,
+                                  check=False, timeout=5)
+
+        accepted = probe(args)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual(json.loads(accepted.stdout), topology["replicas"]["a"]["placement"])
+        unpinned = args.copy()
+        unpinned[4] = "StrictHostKeyChecking=no"
+        for command in (unpinned, args):
+            if command is args:
+                wrong_key = topology["replicas"]["d"]["host_key"]
+                known_hosts.write_text(f"af-artifact-target {wrong_key}\n", encoding="utf-8")
+            refused = probe(command)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertEqual(refused.stdout, "")
+
+    def test_offline_trials_copy_one_signed_template(self):
+        first, second = (self.trial.root / name for name in ("first", "second"))
+        with (patch.object(sys.modules[__name__], "BINARY", sys.executable),
+              patch.object(Trial, "call", return_value={
+                  "outcome": {"ok": True, "value": self.trial.plan},
+              })):
+            for root in (first, second):
+                root.mkdir(mode=0o700)
+                offline_trial(root)
+        topology = "config/af/clusters/lab.replicas.json"
+        self.assertEqual((first / topology).read_bytes(), (second / topology).read_bytes())
+        for node in "adc":
+            key = Path(node) / "signing"
+            original = (first / key).read_bytes()
+            self.assertEqual(original, (second / key).read_bytes())
+            (first / key).write_bytes(b"private trial mutation")
+            self.assertEqual(original, (second / key).read_bytes())
+            self.assertEqual(original, (replica_template() / key).read_bytes())
 
     def test_plan_task_can_edit_a_copy_of_a_read_only_fixture(self):
         fixture = self.trial.root / "read-only-fixture"
@@ -1861,8 +1869,6 @@ def qualify_live_mac(argv):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 3 and sys.argv[1] == "--replica-wire":
-        raise SystemExit(replica_wire(Path(sys.argv[2]), sys.argv[3:]))
     if len(sys.argv) >= 2 and sys.argv[1] == "--live-mac":
         qualify_live_mac(sys.argv[2:])
     else:

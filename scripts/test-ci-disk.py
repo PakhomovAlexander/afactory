@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -140,8 +141,19 @@ class CiDisk(unittest.TestCase):
 
     def test_missing_sdk_is_skipped_without_broadening_cleanup(self):
         self.sdks = (self.root / 'absent',)
-        run, _ = self.prepare()
+        with (patch.object(disk.platform, 'system', return_value='Linux'),
+              patch.object(disk, 'UNUSED_SDKS', self.sdks),
+              patch.object(disk.subprocess, 'run') as run,
+              patch.object(disk.shutil, 'disk_usage', side_effect=[
+                  *[SimpleNamespace(free=20 * disk.GIB)] * 3,
+                  *[SimpleNamespace(free=41 * disk.GIB)] * 3,
+              ]),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            disk.prepare(self.env)
         self.assertEqual(len(run.call_args_list), 2)  # Only df, never sudo.
+        self.assertTrue(all(call.args[0][0] == 'df' for call in run.call_args_list))
+        self.assertNotIn('skipping SDK cleanup', output.getvalue())
+        self.assertIn('free=41.0 GiB', output.getvalue())
 
     def test_less_than_build_headroom_plus_production_floor_fails(self):
         with self.assertRaisesRegex(ValueError, '40 GiB free before build'):
