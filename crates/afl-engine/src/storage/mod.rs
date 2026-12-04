@@ -169,16 +169,17 @@ impl Store {
     }
 
     /// Opens an existing private Store. Use separate handles for concurrent work.
-    /// The caller must keep the directory, filename and sidecars stable for the
-    /// lifetime of the handle, except for changes SQLite makes itself. The path
-    /// must traverse directories controlled by the current user or root. Shared
-    /// sticky ancestors such as a system temp directory are allowed above a
-    /// caller-controlled directory.
+    /// Keep the database filename and companion entries stable while handles
+    /// are active, except for changes SQLite makes itself. On macOS, the
+    /// admitted directory can move while a handle is active. On Linux, keep
+    /// its pathname stable for the lifetime of the handle.
     ///
-    /// SQLite's no-follow mode rejects symlinks anywhere in the database path.
-    /// On macOS, the Store checks the system `/var` and `/tmp` links and uses their
-    /// fixed `/private` spellings before passing the path to SQLite. Other links,
-    /// including the database and its sidecars, are refused.
+    /// The path must traverse directories controlled by the current user or
+    /// root. Shared sticky ancestors such as the system temp directory are
+    /// permitted above the Store directory. The standard macOS `/var` and
+    /// `/tmp` aliases are supported. The database and any companions must
+    /// be singly linked regular files owned by the current user with no
+    /// group or other permissions. A rollback journal is refused.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
             conn: schema::open(path.as_ref())?,
