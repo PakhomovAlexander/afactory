@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-pr-workflow-workflow",
+  "name": "release-pr-workflow-workflow",
+  "kind": "docs",
+  "title": "release-pr-workflow workflow",
+  "body": "\"ci.yml\"",
+  "metadata": {
+    "family": "release-pr-workflow",
+    "key": "workflow"
+  }
+}

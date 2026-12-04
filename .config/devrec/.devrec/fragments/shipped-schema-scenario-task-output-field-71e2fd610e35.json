@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-scenario-task-output-field-71e2fd610e35",
+  "name": "shipped-schema-scenario-task-output-field-71e2fd610e35",
+  "kind": "docs",
+  "title": "shipped-schema scenario-task-output-field",
+  "body": "{\"path\": \"scenario-task-output-field-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "scenario-task-output-field"
+  }
+}

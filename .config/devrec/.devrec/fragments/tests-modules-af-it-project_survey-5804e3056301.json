@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-project_survey-5804e3056301",
+  "name": "tests-modules-af-it-project_survey-5804e3056301",
+  "kind": "docs",
+  "title": "tests-modules af::it project_survey",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it project_survey"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-sandbox-malicious_check-5e5c400ea7f7",
+  "name": "tests-binaries-af-sandbox-malicious_check-5e5c400ea7f7",
+  "kind": "docs",
+  "title": "tests-binaries af-sandbox::malicious_check",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-sandbox::malicious_check"
+  }
+}

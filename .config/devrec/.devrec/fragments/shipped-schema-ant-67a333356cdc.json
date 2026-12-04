@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-ant-67a333356cdc",
+  "name": "shipped-schema-ant-67a333356cdc",
+  "kind": "docs",
+  "title": "shipped-schema ant",
+  "body": "{\"path\": \"ant-v12.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "ant"
+  }
+}

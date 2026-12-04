@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-command-catalog-1a2ea63c15d9",
+  "name": "shipped-schema-command-catalog-1a2ea63c15d9",
+  "kind": "docs",
+  "title": "shipped-schema command-catalog",
+  "body": "{\"path\": \"command-catalog-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "command-catalog"
+  }
+}

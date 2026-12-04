@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-scenario-artifact-e7021fc20dd0",
+  "name": "shipped-schema-scenario-artifact-e7021fc20dd0",
+  "kind": "docs",
+  "title": "shipped-schema scenario-artifact",
+  "body": "{\"path\": \"scenario-artifact-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "scenario-artifact"
+  }
+}

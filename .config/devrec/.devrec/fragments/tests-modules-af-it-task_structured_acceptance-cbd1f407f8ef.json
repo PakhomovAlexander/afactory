@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-task_structured_acceptance-cbd1f407f8ef",
+  "name": "tests-modules-af-it-task_structured_acceptance-cbd1f407f8ef",
+  "kind": "docs",
+  "title": "tests-modules af::it task_structured_acceptance",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it task_structured_acceptance"
+  }
+}

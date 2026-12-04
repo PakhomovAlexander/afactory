@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-graph-pipeline-e5e15362fd63",
+  "name": "tests-binaries-af-graph-pipeline-e5e15362fd63",
+  "kind": "docs",
+  "title": "tests-binaries af-graph::pipeline",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-graph::pipeline"
+  }
+}

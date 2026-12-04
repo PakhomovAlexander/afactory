@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-implementation-startup-scope-v2-json-3232076a60fb",
+  "name": "release-feature-schemas-implementation-startup-scope-v2-json-3232076a60fb",
+  "kind": "docs",
+  "title": "release-feature schemas/implementation-startup-scope-v2.json",
+  "body": "[\"af/implementation-startup-scope@2\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/implementation-startup-scope-v2.json"
+  }
+}

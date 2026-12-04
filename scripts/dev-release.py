@@ -26,6 +26,13 @@ SCHEMA = 'af.dev-release-run/3'
 AUTHORIZATION = 'normal-release-pr-check-merge-and-signed-publication-v1'
 DRIVER_DEADLINE = None
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import release_policy  # noqa: E402
+
+_classes_spec = importlib.util.spec_from_file_location('release_test_classes', ROOT / 'scripts/test-classes.py')
+test_classes = importlib.util.module_from_spec(_classes_spec)
+_classes_spec.loader.exec_module(test_classes)
+
 _observation_spec = importlib.util.spec_from_file_location(
     'release_observation', Path(__file__).resolve().with_name('release-observation.py'))
 observation = importlib.util.module_from_spec(_observation_spec)
@@ -638,11 +645,17 @@ class Controller:
         return remote
 
     def preflight(self, source):
-        policy = json.loads((ROOT / 'scripts/release-policy.json').read_text())
-        for name in ('dev', 'scripts/dev-release.py', 'scripts/release-policy.json',
-                     'scripts/release-observation.py', 'rust-toolchain.toml'):
+        for name in ('dev', 'scripts/dev-release.py',
+                     'scripts/release-observation.py', 'scripts/release_policy.py', 'rust-toolchain.toml'):
             if self.blob(source, name) != (ROOT / name).read_text().strip():
                 raise Refusal('authority_source_mismatch: fetched source must contain reviewed ' + name)
+        self.verify_devrec_source(source)
+        try:
+            captured = release_policy.devrec_records.capture(ROOT)
+            projected = release_policy.devrec_records.project(ROOT, captured=captured)
+            policy = release_policy.declaration(ROOT, test_classes.catalog_bytes, projected=projected)
+        except ValueError as error:
+            raise Refusal('policy_version: ' + str(error)) from error
         rules = policy['required_features'].items()
         blobs = self.batch_blobs(source, policy['required_features'])
         feature_digests = {}
@@ -660,7 +673,7 @@ class Controller:
                 raise Refusal('source_inclusion: missing required feature ' + path)
             feature_digests[path] = digest(content)
         if not policy['compatibility'].strip():
-            raise Refusal('compatibility_metadata: review scripts/release-policy.json')
+            raise Refusal('compatibility_metadata: review the DevRec release compatibility records')
         if policy.get('schema') != 'af.dev-release-policy/3':
             raise Refusal('policy_version: unsupported policy')
         planned = (*ALLOWED, 'changelog.d', 'fixtures/performance/kernel-measure')
@@ -686,7 +699,7 @@ class Controller:
         if missing:
             raise Refusal('runner_configuration: missing observable secret names ' + ', '.join(sorted(missing)))
         self.merge_prerequisite(repository)
-        self.validation_policy(source, policy)
+        self.validation_policy(source, policy, captured=captured)
         profile = self.state['plan']['profile'] if self.state else (self.args.profile or 'fast')
         if profile == 'full':
             labels = self.api('labels?per_page=100')
@@ -763,20 +776,69 @@ class Controller:
                 raise Refusal('expected_base_prerequisite: active ruleset allows only no bypass '
                               'or the repository owner pull_request bypass')
 
-    def validation_policy(self, source, policy):
+    def verify_validation_source(self, source, policy, captured=None):
         declaration = policy.get('pr_validation', {})
-        expected = {'workflow', 'source_files'}
-        if (set(declaration) != expected or declaration['workflow'] != 'ci.yml'
-                or set(declaration['source_files']) != {'.github/workflows/ci.yml',
-                    '.github/workflows/validate.yml', 'scripts/test-classes.py',
-                    '.config/test-classes.json'}):
+        record_store = release_policy.devrec_records
+        if captured is None:
+            captured = record_store.capture(ROOT)
+        projected = record_store.project(ROOT, captured=captured)
+        reviewed = release_policy.pr_validation(ROOT, test_classes.catalog_bytes, projected)
+        if (set(declaration) != set(reviewed) or declaration['workflow'] != reviewed['workflow']
+                or set(declaration['source_files']) != set(reviewed['source_files'])):
             raise Refusal('validation_policy: reviewed release PR workflow policy missing')
-        for path, checksum in declaration['source_files'].items():
-            if hashlib.sha256(self.blob(source, path).encode()).hexdigest() != checksum:
+        for path in reviewed['source_files']:
+            if reviewed['source_files'][path] != declaration['source_files'][path]:
+                raise Refusal('authority_source_mismatch: release resolver must match captured source')
+            if path == release_policy.CATALOG_IDENTITY:
+                continue
+            digest_at_source = release_policy.normalized_sha(self.blob(source, path))
+            if digest_at_source != declaration['source_files'][path]:
                 raise Refusal('validation_policy: workflow semantics changed; review ' + path)
-        for path in ('scripts/test-classes.py', '.config/test-classes.json'):
-            if hashlib.sha256((ROOT / path).read_text().strip().encode()).hexdigest() != declaration['source_files'][path]:
-                raise Refusal('authority_source_mismatch: release resolver/catalog must match fetched source')
+        # Compare the fetched records with the reviewed checkout before executing any source
+        # helper. The source may contain other changes, but it cannot replace policy authority.
+        baseline, fragments = captured
+        entries = [(record_store.RECORDS / name, content) for name, content in fragments]
+        if baseline is not None:
+            entries.append((record_store.BASELINE, baseline))
+        paths = [record_store.RECORDS.as_posix(), record_store.BASELINE.as_posix(),
+                 (record_store.STATE / 'transaction.json').as_posix(),
+                 (record_store.STATE / 'config.json').as_posix()]
+        self.verify_git_files(source, {path.as_posix(): content for path, content in entries},
+                              paths, 'DevRec records')
+        if release_policy.declaration(ROOT, test_classes.catalog_bytes, projected=projected) != policy:
+            raise Refusal('authority_source_mismatch: release policy differs from captured source')
+        return declaration
+
+    def verify_devrec_source(self, source):
+        vendor = release_policy.devrec_records.VENDOR
+        if vendor.is_symlink() or not vendor.is_dir():
+            raise Refusal('authority_source_mismatch: invalid vendored DevRec directory')
+        files = {}
+        for path in vendor.rglob('*'):
+            if path.is_symlink() or not (path.is_dir() or path.is_file()):
+                raise Refusal('authority_source_mismatch: invalid vendored DevRec path')
+            if path.is_file():
+                files[path.relative_to(ROOT).as_posix()] = path.read_bytes()
+        self.verify_git_files(source, files, [vendor.relative_to(ROOT).as_posix()], 'vendored DevRec')
+
+    def verify_git_files(self, source, files, paths, description):
+        def blob_id(content):
+            header = ('blob %d\0' % len(content)).encode('ascii')
+            return hashlib.sha1(header + content).hexdigest()
+
+        local = {path: blob_id(content) for path, content in files.items()}
+        fetched = {}
+        for row in self.git('ls-tree', '-r', source, '--', *paths).splitlines():
+            metadata, path = row.split('\t', 1)
+            mode, kind, identity = metadata.split()
+            if mode != '100644' or kind != 'blob':
+                raise Refusal('authority_source_mismatch: invalid fetched path for ' + description)
+            fetched[path] = identity
+        if fetched != local:
+            raise Refusal('authority_source_mismatch: ' + description + ' must match fetched source')
+
+    def validation_policy(self, source, policy, captured=None):
+        declaration = self.verify_validation_source(source, policy, captured)
         workflow = self.api('actions/workflows/' + declaration['workflow'])
         if (workflow.get('state') != 'active' or workflow.get('path') != '.github/workflows/ci.yml'
                 or not isinstance(workflow.get('id'), int)):
@@ -959,7 +1021,7 @@ class Controller:
                                   'VERSION before replanning; no pin was adopted') from None
                 for command in (
                     ['python3', '-I', 'scripts/release-contract.py'],
-                    ['python3', '-I', 'scripts/performance/cli.py', 'harness-digest', '--check'],
+                    ['python3', '-I', 'scripts/performance/cli.py', 'harness-digest', '--preflight'],
                 ):
                     run(command, tree)
             finally:
@@ -1121,7 +1183,8 @@ class Controller:
             'profile': profile, 'executor': digest((ROOT / 'scripts/dev-release.py').read_text()),
             'date': time.strftime('%Y-%m-%d', time.gmtime()),
             'signing_readiness': 'unavailable locally; protected publication runner verifies key usability',
-            'main_policy': 'require active required-status ruleset with no bypass; refuse main movement; verify merged tree and ancestry',
+            'main_policy': ('require active required-status ruleset with at most the owner pull_request '
+                            'bypass; refuse main movement; verify merged tree and ancestry'),
         }, 'authorization': AUTHORIZATION if authorized else None,
             'created': int(time.time()), 'receipts': {}, 'stage': 'preflight', 'status': 'planned'}
         self.state['pin'] = {'state': self.pin_readiness, 'url': None}
@@ -1161,8 +1224,9 @@ class Controller:
         section = ('## [%s] - %s\n\n### Authority compatibility\n\n%s\n\n### Changes\n\n'
                    '- Release of reviewed source `%s`; collected change notes follow.\n' %
                    (p['version'], p['date'], p['policy']['compatibility'], p['source']))
-        run(['python3', 'scripts/changelog-notes.py', '--write', section], self.tree)
-        run(['python3', '-I', 'scripts/performance/cli.py', 'harness-digest', '--write'], self.tree)
+        run(['python3', 'scripts/changelog-notes.py', '--write-release', section], self.tree)
+        run(['python3', '-I', 'scripts/performance/cli.py', 'harness-digest',
+             '--prepare-release', p['source']], self.tree)
         changed = run(['git', 'diff', '--name-only', p['source']], self.tree).splitlines()
         if any(path not in ALLOWED and not path.startswith(('changelog.d/', 'fixtures/performance/kernel-measure/'))
                for path in changed):
@@ -1235,6 +1299,8 @@ class Controller:
         helper = 'scripts/release-observation.py'
         if self.blob(p['source'], helper) != (ROOT / helper).read_text().strip():
             raise Refusal('authority_source_mismatch: release metadata reader must match captured source')
+        self.verify_devrec_source(p['source'])
+        self.verify_validation_source(p['source'], p['policy'])
         tags = self.git('ls-remote', 'origin', 'refs/tags/v' + p['version'])
         if tags:
             prior_pr = self.find_pr() if self.state.get('candidate') else None

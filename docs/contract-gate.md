@@ -14,7 +14,7 @@ cheap inventory checks even when classes are excluded.
 
 ## Inventory and ownership
 
-`scripts/contract-inventory.json` is an authored inventory, not a schema generator. Each family
+[DevRec contract records](../.config/devrec/README.md) declare the inventory. Each family
 names schema documents, reader/writer files, semantic-validation owners and existing test evidence.
 Whole Worker request entries name every physical model-authored output, its canonical schema,
 projection mode and reason. Kernel-captured candidates/development caches and intentionally

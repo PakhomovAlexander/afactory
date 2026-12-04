@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-backlog-markdown-destination-v2-json-6d7accd6a7ea",
+  "name": "release-feature-schemas-backlog-markdown-destination-v2-json-6d7accd6a7ea",
+  "kind": "docs",
+  "title": "release-feature schemas/backlog-markdown-destination-v2.json",
+  "body": "[\"af/backlog-markdown-destination@2\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/backlog-markdown-destination-v2.json"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-kernel-report-task-packages-kernel-analyst-worker-toml-6aa11615bd18",
+  "name": "contract-requests-fixtures-kernel-report-task-packages-kernel-analyst-worker-toml-6aa11615bd18",
+  "kind": "docs",
+  "title": "contract-requests fixtures/kernel-report/task-packages/kernel/analyst/worker.toml",
+  "body": "{\"worker\": \"fixtures/kernel-report/task-packages/kernel/analyst/worker.toml\", \"outputs\": {\"draft\": \"fixtures/kernel-report/task-packages/kernel/analyst/outputs/draft.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"draft\": \"schemas/document-draft-v3.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/kernel-report/task-packages/kernel/analyst/worker.toml"
+  }
+}

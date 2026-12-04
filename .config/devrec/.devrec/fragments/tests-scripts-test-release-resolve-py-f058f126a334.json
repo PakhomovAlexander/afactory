@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-release-resolve-py-f058f126a334",
+  "name": "tests-scripts-test-release-resolve-py-f058f126a334",
+  "kind": "docs",
+  "title": "tests-scripts test-release-resolve.py",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-release-resolve.py"
+  }
+}

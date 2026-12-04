@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-onboard-e14d501a8f74",
+  "name": "tests-modules-af-it-onboard-e14d501a8f74",
+  "kind": "docs",
+  "title": "tests-modules af::it onboard",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it onboard"
+  }
+}

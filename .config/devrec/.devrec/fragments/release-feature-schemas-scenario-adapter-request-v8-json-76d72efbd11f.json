@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-scenario-adapter-request-v8-json-76d72efbd11f",
+  "name": "release-feature-schemas-scenario-adapter-request-v8-json-76d72efbd11f",
+  "kind": "docs",
+  "title": "release-feature schemas/scenario-adapter-request-v8.json",
+  "body": "[\"af/scenario-adapter-request@8\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/scenario-adapter-request-v8.json"
+  }
+}

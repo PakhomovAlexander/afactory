@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-runtime-it-task_implementation-b9df2ee115fb",
+  "name": "tests-modules-af-runtime-it-task_implementation-b9df2ee115fb",
+  "kind": "docs",
+  "title": "tests-modules af-runtime::it task_implementation",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-runtime::it task_implementation"
+  }
+}

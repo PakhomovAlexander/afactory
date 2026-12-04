@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "cli-topic-errors-be4bd5677277",
+  "name": "cli-topic-errors-be4bd5677277",
+  "kind": "docs",
+  "title": "cli-topic errors",
+  "body": "{\"order\": 7, \"description\": \"Stable error causes and their next steps\", \"text\": \"Run `af help errors CAUSE` for one explanation.\"}",
+  "metadata": {
+    "family": "cli-topic",
+    "key": "errors"
+  }
+}

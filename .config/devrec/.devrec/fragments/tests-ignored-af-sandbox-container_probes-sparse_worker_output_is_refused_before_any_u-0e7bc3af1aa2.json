@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-ignored-af-sandbox-container_probes-sparse_worker_output_is_refused_before_any_u-0e7bc3af1aa2",
+  "name": "tests-ignored-af-sandbox-container_probes-sparse_worker_output_is_refused_before_any_u-0e7bc3af1aa2",
+  "kind": "docs",
+  "title": "tests-ignored af-sandbox::container_probes sparse_worker_output_is_refused_before_any_unbounded_host_export",
+  "body": "\"live-container\"",
+  "metadata": {
+    "family": "tests-ignored",
+    "key": "af-sandbox::container_probes sparse_worker_output_is_refused_before_any_unbounded_host_export"
+  }
+}

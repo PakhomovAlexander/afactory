@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-runner-codex-it-task_capture-56c136282ed6",
+  "name": "tests-modules-af-runner-codex-it-task_capture-56c136282ed6",
+  "kind": "docs",
+  "title": "tests-modules af-runner-codex::it task_capture",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-runner-codex::it task_capture"
+  }
+}

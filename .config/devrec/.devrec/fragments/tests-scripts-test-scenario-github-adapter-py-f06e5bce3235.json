@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-scenario-github-adapter-py-f06e5bce3235",
+  "name": "tests-scripts-test-scenario-github-adapter-py-f06e5bce3235",
+  "kind": "docs",
+  "title": "tests-scripts test-scenario-github-adapter.py",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-scenario-github-adapter.py"
+  }
+}

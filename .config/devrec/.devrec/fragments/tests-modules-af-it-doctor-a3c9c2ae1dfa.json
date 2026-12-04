@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-doctor-a3c9c2ae1dfa",
+  "name": "tests-modules-af-it-doctor-a3c9c2ae1dfa",
+  "kind": "docs",
+  "title": "tests-modules af::it doctor",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it doctor"
+  }
+}

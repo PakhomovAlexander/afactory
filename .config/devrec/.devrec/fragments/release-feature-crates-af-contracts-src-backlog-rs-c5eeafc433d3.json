@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-crates-af-contracts-src-backlog-rs-c5eeafc433d3",
+  "name": "release-feature-crates-af-contracts-src-backlog-rs-c5eeafc433d3",
+  "kind": "docs",
+  "title": "release-feature crates/af-contracts/src/backlog.rs",
+  "body": "[\"pub enum BacklogRecordV2\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "crates/af-contracts/src/backlog.rs"
+  }
+}

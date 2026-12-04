@@ -101,7 +101,7 @@ def runtime():
         listed[name] = digest
         directories.update(str(parent) for parent in Path(name).parents if str(parent) != ".")
     require("perflab/__init__.py" in listed, "runtime package source is missing")
-    seen, sources = set(), {}
+    seen, sources, data_files = set(), {}, {}
     pending = [folder]
     count = 0
     while pending:
@@ -123,6 +123,8 @@ def runtime():
                     require(total <= 64 * 1024 * 1024, "runtime source exceeds its byte bound")
                     require(hashlib.sha256(data).hexdigest() == listed[name],
                             "installed runtime changed: " + name)
+                    if name == "perflab/af_wire_versions.tsv":
+                        data_files[str(folder / name)] = data
                     if name.startswith("perflab/") and name.endswith(".py"):
                         parts = name[:-3].split("/")
                         package = parts[-1] == "__init__"
@@ -135,12 +137,19 @@ def runtime():
                         sources[module_name] = (data, str(folder / name), package)
                     seen.add(name)
     require(seen == set(listed), "installed runtime source is missing")
+    require("perflab.af_wire" not in sources or data_files,
+            "installed runtime wire version table is missing")
     class SourceLoader(importlib.abc.Loader):
         def __init__(self, data, filename):
             self.data, self.filename = data, filename
 
         def create_module(self, spec):
             return None
+
+        def get_data(self, path):
+            if path not in data_files:
+                raise FileNotFoundError(path)
+            return data_files[path]
 
         def exec_module(self, module):
             # Execute the exact bytes already hashed, never re-open a mutable source or

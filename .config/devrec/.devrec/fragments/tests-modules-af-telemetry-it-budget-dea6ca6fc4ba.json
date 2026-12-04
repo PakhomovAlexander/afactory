@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-telemetry-it-budget-dea6ca6fc4ba",
+  "name": "tests-modules-af-telemetry-it-budget-dea6ca6fc4ba",
+  "kind": "docs",
+  "title": "tests-modules af-telemetry::it budget",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-telemetry::it budget"
+  }
+}

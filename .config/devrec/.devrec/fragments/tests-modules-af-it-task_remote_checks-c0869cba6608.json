@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-task_remote_checks-c0869cba6608",
+  "name": "tests-modules-af-it-task_remote_checks-c0869cba6608",
+  "kind": "docs",
+  "title": "tests-modules af::it task_remote_checks",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it task_remote_checks"
+  }
+}

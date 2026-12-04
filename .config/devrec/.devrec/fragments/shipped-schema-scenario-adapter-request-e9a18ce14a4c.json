@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-scenario-adapter-request-e9a18ce14a4c",
+  "name": "shipped-schema-scenario-adapter-request-e9a18ce14a4c",
+  "kind": "docs",
+  "title": "shipped-schema scenario-adapter-request",
+  "body": "{\"path\": \"scenario-adapter-request-v8.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "scenario-adapter-request"
+  }
+}

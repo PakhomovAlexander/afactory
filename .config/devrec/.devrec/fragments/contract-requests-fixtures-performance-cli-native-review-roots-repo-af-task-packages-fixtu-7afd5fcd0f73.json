@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-performance-cli-native-review-roots-repo-af-task-packages-fixtu-7afd5fcd0f73",
+  "name": "contract-requests-fixtures-performance-cli-native-review-roots-repo-af-task-packages-fixtu-7afd5fcd0f73",
+  "kind": "docs",
+  "title": "contract-requests fixtures/performance/cli/native-review-roots/repo/.af/task-packages/fixture/bugs/worker.toml",
+  "body": "{\"worker\": \"fixtures/performance/cli/native-review-roots/repo/.af/task-packages/fixture/bugs/worker.toml\", \"outputs\": {\"result\": \"fixtures/performance/cli/native-review-roots/repo/.af/task-packages/fixture/bugs/outputs/result.schema.json\"}, \"strict\": false, \"reason\": \"array without typed items has no strict projection; whole request retains kernel validation\", \"canonical\": {\"result\": \"fixtures/performance/cli/native-review-roots/repo/.af/task-packages/fixture/bugs/outputs/result.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/performance/cli/native-review-roots/repo/.af/task-packages/fixture/bugs/worker.toml"
+  }
+}

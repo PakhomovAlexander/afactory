@@ -14,6 +14,10 @@ python3 scripts/test-quarantine.py confirm --report FILE [--runs N] [--only IDEN
     [--test-threads N] [--load functional|none] [--cargo PATH] [--inventory FILE]
 ```
 
+`--cargo` selects the nextest runner. Catalog validation builds the pinned DevRec host
+CLI with Cargo from `PATH`, or the real Cargo's absolute path in `CARGO` when the
+runner uses a separate tool environment.
+
 - It confirms every entry of the file, or only the `--only` identities (repeatable).
 - Each of the N runs (`--runs`, default 50) is one whole
   `cargo nextest run --workspace --locked --profile ci --no-fail-fast --retries 0` of an exact

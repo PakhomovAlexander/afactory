@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-task_file-582bde4e9f1a",
+  "name": "tests-modules-af-it-task_file-582bde4e9f1a",
+  "kind": "docs",
+  "title": "tests-modules af::it task_file",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it task_file"
+  }
+}

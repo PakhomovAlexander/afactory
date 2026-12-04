@@ -1348,6 +1348,38 @@ fn every_package_declaring_diff_subject_tells_its_worker_to_read_the_input() {
     );
 }
 
+#[test]
+fn implementer_packages_direct_test_classifications_to_devrec() {
+    let root = workspace();
+    let instructions = |package: &str| {
+        std::fs::read_to_string(root.join(package).join("instructions.md")).unwrap()
+    };
+    let check = |package: &str, prompt: &str| {
+        for required in [
+            "docs/test-classes.md#authoring-classification-records",
+            ".config/devrec/.devrec/fragments/",
+            "`tests-modules`",
+            "`tests-binaries`",
+            "`tests-scripts`",
+            "`tests-exact`",
+            "`tests-ignored`",
+            "`<binary-id> <full-test-name>`",
+        ] {
+            assert!(prompt.contains(required), "{package} lacks {required}");
+        }
+        assert!(!prompt.contains(".config/test-classes.json"), "{package}");
+    };
+    for name in ["kimi", "kimi-implementer"] {
+        let installed = format!(".af/task-packages/issue-internal/{name}");
+        let staged = format!("fixtures/issue-workflows/task-packages/issue-internal/{name}");
+        let prompt = instructions(&installed);
+        assert_eq!(prompt, instructions(&staged), "{name}");
+        check(&installed, &prompt);
+    }
+    let pi = "fixtures/native-catalog-contracts/.af/task-packages/pi-light/implementer";
+    check(pi, &instructions(pi));
+}
+
 /// Check the whole installed catalog, including every public and internal Pipeline, rather
 /// than only the kernel pipelines selected by the performance Scenario.
 #[test]

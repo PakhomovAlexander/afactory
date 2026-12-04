@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-telemetry-it-blobs-515b49d7f1e9",
+  "name": "tests-modules-af-telemetry-it-blobs-515b49d7f1e9",
+  "kind": "docs",
+  "title": "tests-modules af-telemetry::it blobs",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-telemetry::it blobs"
+  }
+}

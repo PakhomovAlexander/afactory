@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-source-git-fff60e1ff5c5",
+  "name": "tests-binaries-af-source-git-fff60e1ff5c5",
+  "kind": "docs",
+  "title": "tests-binaries af-source-git",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-source-git"
+  }
+}

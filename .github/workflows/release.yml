@@ -39,11 +39,19 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
       test_plan: ${{ steps.resolve.outputs.test_plan }}
+      build_matrix: ${{ steps.platforms.outputs.build_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 2 # eligibility compares the first-parent workspace version
+      - name: Install pinned Rust toolchain for DevRec
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+      - name: Resolve reviewed release build platforms
+        id: platforms
+        run: |
+          matrix="$(python3 -I scripts/release_policy.py --matrix)"
+          printf 'build_matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
       - name: Decide whether this commit is a release, and tag it
         id: resolve
         env:
@@ -64,6 +72,7 @@ jobs:
     uses: ./.github/workflows/validate.yml
     with:
       release: ${{ needs.resolve.outputs.tag != '' }}
+      exact_release: ${{ needs.resolve.outputs.tag != '' }}
       test_plan: ${{ needs.resolve.outputs.test_plan }}
 
   build:
@@ -72,17 +81,7 @@ jobs:
     if: needs.resolve.outputs.tag != ''
     strategy:
       fail-fast: true
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            cross: none
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-24.04
-            cross: zig
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04
-            cross: zig-qemu
+      matrix: ${{ fromJSON(needs.resolve.outputs.build_matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -92,7 +91,9 @@ jobs:
         # With the components rust-toolchain.toml declares: without them the first cargo
         # invocation makes rustup install them into the toolchain it just wrote, and that
         # collides ("detected conflict: 'bin/cargo-fmt'"). The check job installs them too.
-        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt --target "${{ matrix.target }}"
+        env:
+          TARGET: ${{ matrix.target }}
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt --target "$TARGET"
       - uses: ./.github/actions/cargo-cache
         id: cargo-cache
         with:
@@ -107,7 +108,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: bash scripts/prepare-linux-release-smoke.sh
-      - name: Install qemu (runs the aarch64 binary on this x86_64 runner)
+      - name: Install qemu for cross-target smoke and packaging
         if: matrix.cross == 'zig-qemu'
         run: |
           sudo apt-get update
@@ -115,36 +116,37 @@ jobs:
       - name: Build
         env:
           AF_CI_METRICS: ${{ runner.temp }}/build-metrics.jsonl
+          TARGET: ${{ matrix.target }}
+          CROSS: ${{ matrix.cross }}
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${{ matrix.cross }}" == "none" ]]; then
-            python3 scripts/ci-step.py release-build cargo build --release --locked --bin af --target "${{ matrix.target }}"
+          if [[ "$CROSS" == "none" ]]; then
+            python3 scripts/ci-step.py release-build cargo build --release --locked --bin af --target "$TARGET"
           else
-            python3 scripts/ci-step.py release-build cargo zigbuild --release --locked --bin af --target "${{ matrix.target }}"
+            python3 scripts/ci-step.py release-build cargo zigbuild --release --locked --bin af --target "$TARGET"
           fi
       - name: Prove, plan, and package
         shell: bash
         env:
           AF_SELF_OFFLINE: "1"
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          RUNNER_LABEL: ${{ matrix.os }}
+          CROSS: ${{ matrix.cross }}
         run: |
           set -euo pipefail
-          tag="${{ needs.resolve.outputs.tag }}"
-          target="${{ matrix.target }}"
+          tag="$RELEASE_TAG"
+          target="$TARGET"
           bin="$PWD/target/$target/release/af"
           # How this runner executes the built binary: directly, or through user-mode qemu.
           run="$RUNNER_TEMP/run-af"
-          if [[ "${{ matrix.cross }}" == "zig-qemu" ]]; then
-            printf '#!/bin/sh\nexec qemu-aarch64-static "%s" "$@"\n' "$bin" > "$run"
-          else
-            printf '#!/bin/sh\nexec "%s" "$@"\n' "$bin" > "$run"
-          fi
-          chmod +x "$run"
+          python3 -I scripts/release_policy.py --write-package-runner "$run" "$target" "$RUNNER_LABEL" "$CROSS"
           reported="$("$run" --version)"
           [[ "$reported" == "af ${tag#v}" ]] || { echo "built binary reports '$reported', expected 'af ${tag#v}'"; exit 1; }
           "$run" --version --json | tee version.json
           grep -q '"release_key": "embedded"' version.json || { echo "this build embeds no release key (crates/af/keys/release.pub); a release must"; exit 1; }
-          # A functional smoke of this very binary (the aarch64 one under qemu); every pull
+          # A functional smoke of this very binary (cross targets under qemu); every pull
           # request's base job runs the same script on its debug binary.
           scripts/release-smoke.sh "$run" "$RUNNER_TEMP/smoke"
           # The archive: the binary at its root (what `af self` and install.sh expect), plus
@@ -191,6 +193,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+      - name: Install pinned Rust toolchain for DevRec
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: af-*
@@ -309,6 +313,8 @@ jobs:
         with:
           ref: main
           persist-credentials: false
+      - name: Install pinned Rust toolchain for DevRec
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
       - name: Install signature verifier
         shell: bash
         run: |

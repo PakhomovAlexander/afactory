@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-graph-835631f56c6b",
+  "name": "tests-binaries-af-graph-835631f56c6b",
+  "kind": "docs",
+  "title": "tests-binaries af-graph",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-graph"
+  }
+}

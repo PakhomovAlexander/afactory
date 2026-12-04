@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-source-git-it-task_identity-c6bbfb7c8f90",
+  "name": "tests-modules-af-source-git-it-task_identity-c6bbfb7c8f90",
+  "kind": "docs",
+  "title": "tests-modules af-source-git::it task_identity",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-source-git::it task_identity"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-scenario-adapter-response-v3-json-e34de6b35f0b",
+  "name": "release-feature-schemas-scenario-adapter-response-v3-json-e34de6b35f0b",
+  "kind": "docs",
+  "title": "release-feature schemas/scenario-adapter-response-v3.json",
+  "body": "[\"af/scenario-adapter-response@3\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/scenario-adapter-response-v3.json"
+  }
+}

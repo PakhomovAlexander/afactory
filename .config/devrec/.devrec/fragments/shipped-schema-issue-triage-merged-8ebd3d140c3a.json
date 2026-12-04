@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-issue-triage-merged-8ebd3d140c3a",
+  "name": "shipped-schema-issue-triage-merged-8ebd3d140c3a",
+  "kind": "docs",
+  "title": "shipped-schema issue-triage-merged",
+  "body": "{\"path\": \"issue-triage-merged-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "issue-triage-merged"
+  }
+}

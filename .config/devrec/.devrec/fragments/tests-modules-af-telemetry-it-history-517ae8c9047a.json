@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-telemetry-it-history-517ae8c9047a",
+  "name": "tests-modules-af-telemetry-it-history-517ae8c9047a",
+  "kind": "docs",
+  "title": "tests-modules af-telemetry::it history",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-telemetry::it history"
+  }
+}

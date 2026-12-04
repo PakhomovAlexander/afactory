@@ -277,7 +277,7 @@ python3 -I scripts/performance/scenario.py launcher --config /etc/af-perf/scenar
   --output /opt/af-perf/scenario-adapter > /private/perf/launcher.json
 ```
 
-The launcher pins its entire Python module closure and configuration before importing them. Pin
+The launcher pins its Python modules, wire-version table and configuration before loading them. Pin
 the exact generated executable digest in machine Scenario policy. Changed modules, configuration
 or native binary bytes refuse and require fresh review/pins. Install no credential in a definition.
 

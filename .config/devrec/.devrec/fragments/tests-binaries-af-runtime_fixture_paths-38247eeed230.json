@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-runtime_fixture_paths-38247eeed230",
+  "name": "tests-binaries-af-runtime_fixture_paths-38247eeed230",
+  "kind": "docs",
+  "title": "tests-binaries af::runtime_fixture_paths",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af::runtime_fixture_paths"
+  }
+}

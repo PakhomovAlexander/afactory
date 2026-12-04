@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-it-cluster_metadata-native_admission_direct_task_survives_compute-1c45e813bea6",
+  "name": "tests-exact-af-it-cluster_metadata-native_admission_direct_task_survives_compute-1c45e813bea6",
+  "kind": "docs",
+  "title": "tests-exact af::it cluster_metadata::native_admission_direct_task_survives_compute_loss",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af::it cluster_metadata::native_admission_direct_task_survives_compute_loss"
+  }
+}

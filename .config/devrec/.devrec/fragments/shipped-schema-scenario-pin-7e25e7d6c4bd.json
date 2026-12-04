@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-scenario-pin-7e25e7d6c4bd",
+  "name": "shipped-schema-scenario-pin-7e25e7d6c4bd",
+  "kind": "docs",
+  "title": "shipped-schema scenario-pin",
+  "body": "{\"path\": \"scenario-pin-v12.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "scenario-pin"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-onboarding_quickstart-8a6654f45c63",
+  "name": "tests-modules-af-it-onboarding_quickstart-8a6654f45c63",
+  "kind": "docs",
+  "title": "tests-modules af::it onboarding_quickstart",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it onboarding_quickstart"
+  }
+}

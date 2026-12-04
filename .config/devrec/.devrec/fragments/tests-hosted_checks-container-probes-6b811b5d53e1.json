@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-hosted_checks-container-probes-6b811b5d53e1",
+  "name": "tests-hosted_checks-container-probes-6b811b5d53e1",
+  "kind": "docs",
+  "title": "tests-hosted_checks container-probes",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-hosted_checks",
+    "key": "container-probes"
+  }
+}

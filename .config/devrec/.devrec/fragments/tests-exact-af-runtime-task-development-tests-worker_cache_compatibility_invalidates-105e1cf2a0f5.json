@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-runtime-task-development-tests-worker_cache_compatibility_invalidates-105e1cf2a0f5",
+  "name": "tests-exact-af-runtime-task-development-tests-worker_cache_compatibility_invalidates-105e1cf2a0f5",
+  "kind": "docs",
+  "title": "tests-exact af-runtime task::development::tests::worker_cache_compatibility_invalidates_declared_tools_configuration_dependency_and_profile_keys",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af-runtime task::development::tests::worker_cache_compatibility_invalidates_declared_tools_configuration_dependency_and_profile_keys"
+  }
+}

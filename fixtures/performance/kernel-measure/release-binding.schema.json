@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "release_contract", "artifacts", "integration"],
+  "properties": {
+    "schema": {"const": "af.perf-kernel-release-binding/2"},
+    "release_contract": {"$ref": "#/$defs/sha256"},
+    "artifacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fixtures/performance/kernel-measure/code-policy-measures.toml",
+        "fixtures/performance/kernel-measure/inventory.json"
+      ],
+      "properties": {
+        "fixtures/performance/kernel-measure/code-policy-measures.toml": {"$ref": "#/$defs/sha256"},
+        "fixtures/performance/kernel-measure/inventory.json": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "integration": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["base", "protected_digest"],
+          "properties": {
+            "base": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+            "protected_digest": {"$ref": "#/$defs/sha256"}
+          }
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+  }
+}

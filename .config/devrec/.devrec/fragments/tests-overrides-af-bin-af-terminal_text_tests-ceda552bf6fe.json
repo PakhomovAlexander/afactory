@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-overrides-af-bin-af-terminal_text_tests-ceda552bf6fe",
+  "name": "tests-overrides-af-bin-af-terminal_text_tests-ceda552bf6fe",
+  "kind": "docs",
+  "title": "tests-overrides af::bin/af terminal_text_tests::",
+  "body": "\"uix\"",
+  "metadata": {
+    "family": "tests-overrides",
+    "key": "af::bin/af terminal_text_tests::"
+  }
+}

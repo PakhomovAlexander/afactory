@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "cli-topic-telemetry-16091175048a",
+  "name": "cli-topic-telemetry-16091175048a",
+  "kind": "docs",
+  "title": "cli-topic telemetry",
+  "body": "{\"order\": 14, \"description\": \"What af records about its own work, the four levels, and the [telemetry] table\", \"constant\": \"TELEMETRY\"}",
+  "metadata": {
+    "family": "cli-topic",
+    "key": "telemetry"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-provider_registry-01f84f4fa6ab",
+  "name": "tests-modules-af-it-provider_registry-01f84f4fa6ab",
+  "kind": "docs",
+  "title": "tests-modules af::it provider_registry",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it provider_registry"
+  }
+}

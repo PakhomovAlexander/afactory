@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-issue_workflows-c03b385a8471",
+  "name": "tests-modules-af-it-issue_workflows-c03b385a8471",
+  "kind": "docs",
+  "title": "tests-modules af::it issue_workflows",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it issue_workflows"
+  }
+}

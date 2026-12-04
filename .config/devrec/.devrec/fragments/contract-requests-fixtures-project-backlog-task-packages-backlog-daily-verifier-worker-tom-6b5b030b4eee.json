@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-project-backlog-task-packages-backlog-daily-verifier-worker-tom-6b5b030b4eee",
+  "name": "contract-requests-fixtures-project-backlog-task-packages-backlog-daily-verifier-worker-tom-6b5b030b4eee",
+  "kind": "docs",
+  "title": "contract-requests fixtures/project-backlog/task-packages/backlog/daily-verifier/worker.toml",
+  "body": "{\"worker\": \"fixtures/project-backlog/task-packages/backlog/daily-verifier/worker.toml\", \"outputs\": {\"result\": \"fixtures/project-backlog/task-packages/backlog/daily-verifier/outputs/result.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"result\": \"schemas/report-evaluation-v1.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/project-backlog/task-packages/backlog/daily-verifier/worker.toml"
+  }
+}

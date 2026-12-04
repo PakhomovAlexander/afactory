@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-task_custom-e84b6cfa7d77",
+  "name": "tests-modules-af-it-task_custom-e84b6cfa7d77",
+  "kind": "docs",
+  "title": "tests-modules af::it task_custom",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it task_custom"
+  }
+}

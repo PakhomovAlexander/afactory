@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-self_optimizer-9cca7d81db2b",
+  "name": "tests-modules-af-it-self_optimizer-9cca7d81db2b",
+  "kind": "docs",
+  "title": "tests-modules af::it self_optimizer",
+  "body": "\"perf\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it self_optimizer"
+  }
+}

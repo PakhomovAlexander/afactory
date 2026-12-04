@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-backlog-scenario-artifact-66db07ac0051",
+  "name": "shipped-schema-backlog-scenario-artifact-66db07ac0051",
+  "kind": "docs",
+  "title": "shipped-schema backlog-scenario-artifact",
+  "body": "{\"path\": \"backlog-scenario-artifact-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "backlog-scenario-artifact"
+  }
+}

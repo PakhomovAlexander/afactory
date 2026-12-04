@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-process-output_cap-5e946cd39a2f",
+  "name": "tests-binaries-af-process-output_cap-5e946cd39a2f",
+  "kind": "docs",
+  "title": "tests-binaries af-process::output_cap",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-process::output_cap"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-git-workspace-state-c00754376bee",
+  "name": "shipped-schema-git-workspace-state-c00754376bee",
+  "kind": "docs",
+  "title": "shipped-schema git-workspace-state",
+  "body": "{\"path\": \"git-workspace-state-v6.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "git-workspace-state"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-ignored-af-it-provider_live_smoke-plan_confirmed_paid_smoke-6e33691f7a83",
+  "name": "tests-ignored-af-it-provider_live_smoke-plan_confirmed_paid_smoke-6e33691f7a83",
+  "kind": "docs",
+  "title": "tests-ignored af::it provider_live_smoke::plan_confirmed_paid_smoke",
+  "body": "\"live-provider\"",
+  "metadata": {
+    "family": "tests-ignored",
+    "key": "af::it provider_live_smoke::plan_confirmed_paid_smoke"
+  }
+}

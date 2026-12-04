@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-runtime-task-development-tests-worker_cache_wrong_slot_unapproved_dep-92c15cab5287",
+  "name": "tests-exact-af-runtime-task-development-tests-worker_cache_wrong_slot_unapproved_dep-92c15cab5287",
+  "kind": "docs",
+  "title": "tests-exact af-runtime task::development::tests::worker_cache_wrong_slot_unapproved_dependencies_and_corrupt_manifests_have_explicit_outcomes",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af-runtime task::development::tests::worker_cache_wrong_slot_unapproved_dependencies_and_corrupt_manifests_have_explicit_outcomes"
+  }
+}

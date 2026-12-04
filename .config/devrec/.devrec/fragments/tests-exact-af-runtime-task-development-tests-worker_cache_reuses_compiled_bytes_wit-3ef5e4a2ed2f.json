@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-runtime-task-development-tests-worker_cache_reuses_compiled_bytes_wit-3ef5e4a2ed2f",
+  "name": "tests-exact-af-runtime-task-development-tests-worker_cache_reuses_compiled_bytes_wit-3ef5e4a2ed2f",
+  "kind": "docs",
+  "title": "tests-exact af-runtime task::development::tests::worker_cache_reuses_compiled_bytes_without_rebuilding_and_parallel_clones_are_independently_writable",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af-runtime task::development::tests::worker_cache_reuses_compiled_bytes_without_rebuilding_and_parallel_clones_are_independently_writable"
+  }
+}

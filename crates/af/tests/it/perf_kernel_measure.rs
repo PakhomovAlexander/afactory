@@ -25,9 +25,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use af_contracts::task::measurement::{
-    ComparisonObjective, MeasureObjectiveV1, MeasurementComparisonV1, MeasurementV1,
-    compare_measurements,
+    ComparisonObjective, MeasureObjectiveV1, MeasurementComparisonV1, MeasurementV1, MetricUnitV1,
+    compare_measurements, parse_report,
 };
+use af_runtime::task::code::CodeTaskPolicy;
 use af_store::Cas;
 use serde_json::{Value, json};
 
@@ -38,6 +39,10 @@ const MEASURE: &str = "perf_canonical_validate_small";
 const OBJECTIVE: &str = "perf_canonical_validate_small_elapsed";
 const INSTANCE: &str = "canonical_validate_small__package_small_envelope";
 const STAGED: &str = "fixtures/performance/kernel-measure/code-policy-measures.toml";
+const HARNESS: &str = "scripts/performance/cli.py";
+const RELEASE_CONTRACT: &str = "scripts/release-contract.json";
+const RELEASE_BINDING: &str = "fixtures/performance/kernel-measure/release-binding.json";
+const DEVELOPMENT_SCHEMA: &str = "schemas/consumer-development.json";
 const CANONICAL: &str = "crates/af-store/src/canonical.rs";
 const VALIDATE: &str =
     "pub fn validate_envelope(envelope: &af_contracts::ArtifactEnvelope) -> Result<(), String> {\n";
@@ -52,6 +57,150 @@ fn workspace() -> PathBuf {
     std::env::var_os("AF_WORKSPACE_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
+}
+
+fn devrec_target(fallback: &Path) -> PathBuf {
+    [
+        "AF_DEVREC_TARGET_DIR",
+        "AF_GATE_TARGET_DIR",
+        "CARGO_TARGET_DIR",
+        "AF_CHECK_SCRATCH",
+    ]
+    .into_iter()
+    .filter_map(std::env::var_os)
+    .find(|value| !value.is_empty())
+    .map(|value| std::path::absolute(value).unwrap())
+    .unwrap_or_else(|| fallback.into())
+}
+
+fn staged_projection() -> &'static (Value, String, Vec<u8>) {
+    static PROJECTION: std::sync::OnceLock<(Value, String, Vec<u8>)> = std::sync::OnceLock::new();
+    PROJECTION.get_or_init(|| {
+        let target = tempfile::tempdir().unwrap();
+        let output = Command::new("python3")
+            .args(["-I", HARNESS, "harness-digest", "--write", "--output"])
+            .arg(target.path())
+            .env("AF_DEVREC_TARGET_DIR", devrec_target(target.path()))
+            .current_dir(workspace())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let inventory = std::fs::read(
+            target
+                .path()
+                .join("fixtures/performance/kernel-measure/inventory.json"),
+        )
+        .unwrap();
+        let policy = std::fs::read_to_string(target.path().join(STAGED)).unwrap();
+        (
+            serde_json::from_slice(&inventory).unwrap(),
+            policy,
+            inventory,
+        )
+    })
+}
+
+#[test]
+fn devrec_measure_units_match_the_kernel_policy_and_report_parsers() {
+    let consumer = Consumer::new();
+    let repo = consumer.repo.join(".config/devrec");
+    let input = repo.join("new-measure.json");
+    let metric = "cgroup_peak_memory_bytes";
+    std::fs::write(
+        &input,
+        json!({
+            "schema_version": 1,
+            "id": "test-measure-memory",
+            "title": "Measure memory",
+            "kind": "docs",
+            "metadata": {"family": "performance-measure", "key": "perf_test_memory"},
+            "body": json!({
+                "instance": "canonical_serialize_small__package_small_envelope",
+                "metric": metric,
+                "provenance": "DevRec policy unit regression"
+            }).to_string()
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let devrec = consumer.python("scripts/devrec_records.py", &[]);
+    let created = Command::new(devrec.trim())
+        .arg("--root")
+        .arg(&repo)
+        .args(["new", "new-measure.json"])
+        .output()
+        .unwrap();
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    std::fs::remove_file(input).unwrap();
+    // DevRec's local lock is scratch. The consumer has no .gitignore, so exclude it
+    // from the fixture before pinning, just as the real checkout does.
+    let lock = repo.join(".devrec/lock");
+    if lock.exists() {
+        std::fs::remove_file(lock).unwrap();
+    }
+
+    let digest = consumer.python(HARNESS, &["harness-digest", "--write"]);
+    let authority = consumer.repo.join(".af/code-policy.toml");
+    let old = std::fs::read_to_string(&authority).unwrap();
+    let prefix = old.strip_suffix(&staged_projection().1).unwrap();
+    let staged = std::fs::read_to_string(consumer.repo.join(STAGED)).unwrap();
+    let installed = format!("{prefix}{staged}");
+    std::fs::write(authority, &installed).unwrap();
+    bind_staged(&consumer.repo);
+    git(
+        &consumer.repo,
+        &[
+            "add",
+            "-A",
+            "--",
+            ".config/devrec",
+            "fixtures/performance/kernel-measure",
+            ".af/code-policy.toml",
+        ],
+    );
+    git(
+        &consumer.repo,
+        &[
+            "commit",
+            "-qm",
+            "test the reviewed measure and staged binding",
+        ],
+    );
+    let check = |digest: &str, mode| {
+        let installed =
+            std::fs::read_to_string(consumer.repo.join(".af/code-policy.toml")).unwrap();
+        assert_eq!(consumer.check_staged(), digest, "{mode}");
+        let policy: CodeTaskPolicy = toml::from_str(&installed).unwrap();
+        policy.validate().unwrap();
+        for (name, key, unit) in [
+            ("perf_test_memory", metric, MetricUnitV1::Bytes),
+            (MEASURE, "wall_ms", MetricUnitV1::Ms),
+        ] {
+            let declared = policy.measures[name].declared();
+            assert_eq!(declared[key], unit, "{mode}");
+            let report = json!({
+                "schema": "af.measure-report/1",
+                "metrics": { (key): { "value": "1", "unit": unit } },
+            });
+            assert_eq!(
+                parse_report(report.to_string().as_bytes(), &declared).unwrap()[key].unit,
+                unit,
+                "{mode}"
+            );
+        }
+        println!("metric policy and report parsers passed for {mode}");
+    };
+    check(digest.trim(), "the shipped binding");
+    let successor = consumer.advance_past_release();
+    check(&successor, "post-release development");
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -79,7 +228,8 @@ fn git(repo: &Path, args: &[&str]) -> String {
 /// The files of the workspace a Snapshot of it holds: its tracked and unignored files in a Git
 /// checkout, else every file of the sealed tree but a build target.
 fn workspace_files(root: &Path) -> Vec<String> {
-    if root.join(".git").exists() {
+    let git_path = root.join(".git");
+    if git_path.is_file() || git_path.join("HEAD").is_file() {
         let listed = git(
             root,
             &[
@@ -136,13 +286,9 @@ fn consumer_file(path: &str, protected: &std::collections::BTreeSet<&str>) -> bo
 
 #[test]
 fn guarded_consumer_keeps_the_complete_instrument_and_crates_without_repository_growth() {
-    let consumer = Consumer::new();
+    let (consumer, _, _) = guarded_consumer();
     let workspace = workspace();
-    let inventory: Value = serde_json::from_slice(
-        &std::fs::read(workspace.join("fixtures/performance/kernel-measure/inventory.json"))
-            .unwrap(),
-    )
-    .unwrap();
+    let (inventory, _, _) = staged_projection();
     for entry in inventory["files"].as_array().unwrap() {
         let path = entry["path"].as_str().unwrap();
         assert_eq!(
@@ -162,8 +308,8 @@ fn guarded_consumer_keeps_the_complete_instrument_and_crates_without_repository_
         );
     }
     assert_eq!(
-        std::fs::read(consumer.repo.join(STAGED)).unwrap(),
-        std::fs::read(workspace.join(STAGED)).unwrap()
+        std::fs::read_to_string(consumer.repo.join(STAGED)).unwrap(),
+        staged_projection().1
     );
     for path in [
         "docs/adr/README.md",
@@ -207,6 +353,24 @@ fn guarded_consumer_keeps_the_complete_instrument_and_crates_without_repository_
     );
 }
 
+#[test]
+fn guarded_consumer_executes_a_post_release_development_task() {
+    let (mut consumer, _, _) = guarded_consumer();
+    let successor = consumer.advance_past_release();
+    assert_eq!(consumer.check_staged(), successor);
+
+    let baseline = consumer.measure_with_missing_inputs("post-release-development", &successor);
+    let cas = consumer.cas();
+    let (_, manifest) = af_source_git::task::read_snapshot(&cas, &baseline.snapshot_id).unwrap();
+    let feature_schema = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.path == DEVELOPMENT_SCHEMA)
+        .expect("the measured baseline includes the post-release feature change");
+    assert_eq!(cas.get(&feature_schema.content).unwrap(), b"{}\n");
+    println!("post-release development Task executed and passed the harness guard");
+}
+
 struct Consumer {
     _root: tempfile::TempDir,
     root: PathBuf,
@@ -214,6 +378,34 @@ struct Consumer {
     state: PathBuf,
     markers: PathBuf,
     receipts: Vec<Value>,
+}
+
+fn bind_staged(repo: &Path) {
+    // The disposable consumer renders its own exact pair. Use the production
+    // binding writer with the workspace contract and binding kind.
+    let script = r#"
+import json
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path("scripts/performance").resolve()))
+from perflab import kernel_guard as guard
+pin = Path(guard.RELEASE_BINDING)
+integration = json.loads(pin.read_bytes())["integration"]
+documents = {path: Path(path).read_bytes() for path in guard.STAGED_FILES}
+if integration is not None:
+    integration["protected_digest"] = json.loads(documents[guard.STAGED_INVENTORY])["harness_digest"]
+pin.write_bytes(guard._binding_bytes(Path(guard.RELEASE_CONTRACT).read_bytes(), documents, integration))
+"#;
+    let output = Command::new("python3")
+        .args(["-I", "-B", "-c", script])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 impl Consumer {
@@ -224,11 +416,7 @@ impl Consumer {
         let root = directory.path().canonicalize().unwrap();
         let workspace = workspace();
         let repo = root.join("repo");
-        let inventory: Value = serde_json::from_slice(
-            &std::fs::read(workspace.join("fixtures/performance/kernel-measure/inventory.json"))
-                .unwrap(),
-        )
-        .unwrap();
+        let (inventory, staged, inventory_bytes) = staged_projection();
         let protected = inventory["files"]
             .as_array()
             .unwrap()
@@ -249,6 +437,20 @@ impl Consumer {
             }
             std::fs::set_permissions(&target, permissions).unwrap();
         }
+        std::fs::create_dir_all(repo.join(STAGED).parent().unwrap()).unwrap();
+        std::fs::write(repo.join(STAGED), staged).unwrap();
+        // The strict check validates the projected pair and its release binding.
+        std::fs::write(
+            repo.join("fixtures/performance/kernel-measure/inventory.json"),
+            inventory_bytes,
+        )
+        .unwrap();
+        std::fs::copy(
+            workspace.join(RELEASE_CONTRACT),
+            repo.join(RELEASE_CONTRACT),
+        )
+        .unwrap();
+        bind_staged(&repo);
         install_authority(&workspace, &repo);
         git(&repo, &["init", "-q", "-b", "main"]);
         git(&repo, &["add", "-A"]);
@@ -267,6 +469,109 @@ impl Consumer {
             root,
             _root: directory,
         }
+    }
+
+    fn python(&self, script: &str, args: &[&str]) -> String {
+        let output = Command::new("python3")
+            .args(["-I", "-B", script])
+            .args(args)
+            .env_remove("AF_HARNESS_PR_BASE")
+            .env_remove("AF_HARNESS_EXACT_RELEASE")
+            .env_remove("AF_HARNESS_RELEASE_GIT_DIR")
+            .env_remove("AF_HARNESS_RELEASE_COMMIT")
+            .env("AF_DEVREC_TARGET_DIR", devrec_target(&self.root))
+            .current_dir(&self.repo)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{script} {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn check_staged(&self) -> String {
+        self.python(HARNESS, &["harness-digest", "--check"])
+            .trim()
+            .into()
+    }
+
+    fn advance_past_release(&self) -> String {
+        let workspace = workspace();
+        for path in ["schemas", "fixtures/telemetry-bench"] {
+            task_cli::copy_tree(&workspace.join(path), &self.repo.join(path));
+        }
+        for path in [
+            "scripts/release-contract.py",
+            "scripts/telemetry-overhead.py",
+        ] {
+            std::fs::copy(workspace.join(path), self.repo.join(path)).unwrap();
+        }
+        let policy_path = ".af/code-policy.toml";
+        let policy = std::fs::read_to_string(self.repo.join(policy_path)).unwrap();
+        let staged = std::fs::read_to_string(self.repo.join(STAGED)).unwrap();
+        let prefix = policy.strip_suffix(&staged).unwrap();
+        // Preparation re-renders the successor. Install its guarded measures in the
+        // later development commit, after the release metadata has been committed.
+        self.commit(
+            &[(policy_path, prefix.into())],
+            "add exact capability inputs for the disposable release",
+        );
+        let source = git(&self.repo, &["rev-parse", "HEAD"]);
+        let manifest = self.repo.join("Cargo.toml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        let doc: toml::Value = toml::from_str(&text).unwrap();
+        let old = doc["workspace"]["package"]["version"].as_str().unwrap();
+        let version = semver::Version::parse(old).unwrap();
+        let successor = format!(
+            "{}.{}.{}-rc.1",
+            version.major,
+            version.minor,
+            version.patch + 1
+        );
+        std::fs::write(
+            manifest,
+            text.replacen(
+                &format!("version = \"{old}\""),
+                &format!("version = \"{successor}\""),
+                1,
+            ),
+        )
+        .unwrap();
+        let lock = Command::new(env!("CARGO"))
+            .args(["update", "--workspace", "--offline", "--quiet"])
+            .current_dir(&self.repo)
+            .output()
+            .unwrap();
+        assert!(
+            lock.status.success(),
+            "{}",
+            String::from_utf8_lossy(&lock.stderr)
+        );
+        self.python("scripts/release-contract.py", &["--prepare", source.trim()]);
+        let digest = self.python(
+            HARNESS,
+            &["harness-digest", "--prepare-release", source.trim()],
+        );
+        self.commit(&[], "prepare the successor release");
+        let binding = std::fs::read(self.repo.join(RELEASE_BINDING)).unwrap();
+        let pin: Value = serde_json::from_slice(&binding).unwrap();
+        assert!(pin["integration"].is_null());
+        assert_eq!(self.check_staged(), digest.trim(), "prepared release");
+        let staged = std::fs::read_to_string(self.repo.join(STAGED)).unwrap();
+        self.commit(
+            &[
+                (DEVELOPMENT_SCHEMA, "{}\n".into()),
+                (policy_path, format!("{prefix}{staged}")),
+            ],
+            "change capability inputs while carrying the prepared release binding",
+        );
+        assert_eq!(
+            std::fs::read(self.repo.join(RELEASE_BINDING)).unwrap(),
+            binding
+        );
+        digest.trim().into()
     }
 
     fn commit(&self, edits: &[(&str, String)], message: &str) {
@@ -409,6 +714,33 @@ impl Consumer {
         }
         self.retain(task_id, code, &outcome);
         outcome
+    }
+
+    /// Run an untampered guarded baseline up to its deterministic offline build failure.
+    fn measure_with_missing_inputs(&mut self, task_id: &str, digest: &str) -> MeasurementV1 {
+        let outcome = self.start(task_id, json!({"NOTES.md": "unmeasured\n"}), 4);
+        let cas = self.cas();
+        let baseline = measurement(&cas, &outcome, "baseline");
+        assert_eq!(baseline.plan_id, outcome["plan_id"]);
+        let plan = cas.get_json(&baseline.plan_id).unwrap();
+        assert_eq!(
+            baseline.snapshot_id,
+            plan["payload"]["inputs"]["source"]["snapshot_id"]
+        );
+        assert_eq!(outcome_of(&baseline.outcome), "failed");
+        let failure = baseline.failure.as_ref().unwrap();
+        assert_eq!((failure.repetition, failure.reason.as_str()), (1, "exit"));
+        let stderr = text(&cas, baseline.runs[0].stderr_id.as_ref());
+        assert!(
+            stderr.contains(&format!("protected files match {digest}")),
+            "{stderr}"
+        );
+        assert!(stderr.contains("never fetched"), "{stderr}");
+        assert!(
+            !text(&cas, baseline.runs[0].stdout_id.as_ref()).contains("af.measure-report/1"),
+            "a failed repetition prints no report"
+        );
+        baseline
     }
 
     /// What each measured side and the comparison of a Task came to, for a failure message.
@@ -831,7 +1163,7 @@ fn install_authority(workspace: &Path, repo: &Path) {
         std::fs::write(&path, text.replace(from, &to)).unwrap();
     }
     std::fs::write(packages.join("implementer/worker.py"), IMPLEMENTER).unwrap();
-    let staged = std::fs::read_to_string(workspace.join(STAGED)).unwrap();
+    let staged = &staged_projection().1;
     std::fs::write(
         repo.join(".af/code-policy.toml"),
         format!("{POLICY}\n{staged}"),
@@ -1290,8 +1622,7 @@ fn decode_base64(encoded: &str) -> Vec<u8> {
 fn guarded_improvement_margin_covers_observed_load_within_sample_timeout() {
     use af_contracts::task::measurement::{MeasurementRunV1, summarize};
 
-    let staged: toml::Value =
-        toml::from_str(&std::fs::read_to_string(workspace().join(STAGED)).unwrap()).unwrap();
+    let staged: toml::Value = toml::from_str(&staged_projection().1).unwrap();
     let objective: MeasureObjectiveV1 = staged["objectives"][OBJECTIVE].clone().try_into().unwrap();
     assert_eq!(objective.metric, "elapsed_ms");
     assert_eq!(objective.min_repetitions, 3);
@@ -1374,23 +1705,8 @@ fn guarded_consumer() -> (Consumer, String, String) {
     assert!(canonical.contains(VALIDATE));
     // The repository check agrees with the staged policy installed here: the consumer holds the
     // workspace's exact protected harness, so the staged digest is its digest.
-    let check = Command::new("python3")
-        .args([
-            "-B",
-            "scripts/performance/cli.py",
-            "harness-digest",
-            "--check",
-        ])
-        .current_dir(&consumer.repo)
-        .output()
-        .unwrap();
-    assert!(
-        check.status.success(),
-        "the staged policy is stale for this tree: {}",
-        String::from_utf8_lossy(&check.stderr)
-    );
-    let digest = String::from_utf8(check.stdout).unwrap().trim().to_string();
-    let staged = std::fs::read_to_string(workspace.join(STAGED)).unwrap();
+    let digest = consumer.check_staged();
+    let staged = &staged_projection().1;
     assert!(staged.contains(&format!("value = \"{digest}\"")));
 
     (consumer, canonical, digest)
@@ -1639,19 +1955,7 @@ fn guarded_kernel_experiments_refuse_every_tampered_harness() {
         &[(".af/code-policy.toml", policy.clone())],
         "restore the staged policy",
     );
-    let outcome = consumer.start("missing-inputs", json!({"NOTES.md": "unmeasured\n"}), 4);
-    let cas = consumer.cas();
-    let baseline = measurement(&cas, &outcome, "baseline");
-    assert_eq!(outcome_of(&baseline.outcome), "failed");
-    let failure = baseline.failure.as_ref().unwrap();
-    assert_eq!((failure.repetition, failure.reason.as_str()), (1, "exit"));
-    let stderr = text(&cas, baseline.runs[0].stderr_id.as_ref());
-    assert!(stderr.contains("protected files match"), "{stderr}");
-    assert!(stderr.contains("never fetched"), "{stderr}");
-    assert!(
-        !text(&cas, baseline.runs[0].stdout_id.as_ref()).contains("af.measure-report/1"),
-        "a failed repetition prints no report"
-    );
+    consumer.measure_with_missing_inputs("missing-inputs", &digest);
     // That deliberate attempt can stage a source copy before Cargo fails. It cannot produce
     // the probe binary or the successful-build source record.
     for project in std::fs::read_dir(&cache).unwrap().flatten() {

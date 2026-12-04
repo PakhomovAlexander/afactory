@@ -12,7 +12,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use af_contracts::task::execution::{TaskInvocationV1, TaskOutputV1};
 use af_contracts::task::plan::{ExecutionPlan, IndependencePolicyV1, WorkerExecutionV4};
 use af_contracts::task::{EXECUTION_PLAN_V6, TASK_REVISION_V1, TaskResultV1, TaskRevisionV1};
-use af_graph::task::{CompiledNode, CompiledTask};
+use af_graph::task::{
+    COMPILED_TASK_SCHEMA_V7, CompiledNode, CompiledTask, TASK_ENGINE_SCHEMA_V5, TaskEngineV5,
+};
 use af_pipeline_config::lock::package_digest_from_files;
 use af_pipeline_config::task::catalog::{AdmittedWorkerSettings, TaskPackagePin, TaskPlanCompiler};
 use af_runtime::task::host::{CapturedTaskAuthority, TaskDomain};
@@ -77,6 +79,18 @@ fn compiler(cas: &Cas) -> Result<TaskPlanCompiler, String> {
 }
 
 fn compiler_configured(cas: &Cas, waiter: bool) -> Result<TaskPlanCompiler, String> {
+    // The probe compiles a synthetic Task. Give its engine a stable fixture identity so
+    // the side writer and seed reader can reconstruct the same compiled graph lineage.
+    let engine = TaskEngineV5 {
+        schema: TASK_ENGINE_SCHEMA_V5.into(),
+        binary_digest: af_store::canonical::blob_content_id(b"perf-probe fixture engine"),
+        version: env!("CARGO_PKG_VERSION").into(),
+        graph: COMPILED_TASK_SCHEMA_V7.into(),
+    };
+    engine.validate()?;
+    let engine_id = cas
+        .put_json(&serde_json::to_value(engine).map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())?;
     let policy = cas
         .put_json(&fixtures::policy_document())
         .map_err(|error| error.to_string())?;
@@ -102,7 +116,7 @@ fn compiler_configured(cas: &Cas, waiter: bool) -> Result<TaskPlanCompiler, Stri
         (policy, BTreeMap::new())
     };
     TaskPlanCompiler::new(
-        policy.clone(),
+        engine_id,
         policy,
         installed,
         BTreeMap::from([(

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-task-selection-d30845596821",
+  "name": "shipped-schema-task-selection-d30845596821",
+  "kind": "docs",
+  "title": "shipped-schema task-selection",
+  "body": "{\"path\": \"task-selection-v3.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "task-selection"
+  }
+}

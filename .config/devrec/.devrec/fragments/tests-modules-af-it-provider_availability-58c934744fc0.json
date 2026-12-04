@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-provider_availability-58c934744fc0",
+  "name": "tests-modules-af-it-provider_availability-58c934744fc0",
+  "kind": "docs",
+  "title": "tests-modules af::it provider_availability",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it provider_availability"
+  }
+}

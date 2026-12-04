@@ -7,6 +7,7 @@ Git repository. Passing them is not a hosted run: no workflow here has executed 
 """
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -420,10 +421,18 @@ class Steps(TempDir):
         outputs = self.path("outputs")
         if os.path.exists(outputs):
             os.remove(outputs)
+        devrec_env = {key: os.environ[key] for key in (
+            "CARGO", "CARGO_HOME", "CARGO_NET_OFFLINE", "RUSTUP_HOME") if key in os.environ}
+        devrec_env.setdefault("CARGO_HOME", str(Path.home() / ".cargo"))
+        devrec_env.setdefault("RUSTUP_HOME", str(Path.home() / ".rustup"))
+        devrec_env["AF_DEVREC_TARGET_DIR"] = next((os.environ[key] for key in (
+            "AF_DEVREC_TARGET_DIR", "AF_GATE_TARGET_DIR", "CARGO_TARGET_DIR", "AF_CHECK_SCRATCH")
+            if os.environ.get(key)), os.path.join(ROOT, "target"))
         result, _ = self.run_step("scope", "Read the no-perf label", {
             "EVENT_NAME": event_name, "GITHUB_EVENT_PATH": path, "GITHUB_RUN_ATTEMPT": attempt,
             "NOBUILD": nobuild,
-            "RELEASE_CLAIM": claim, "GITHUB_OUTPUT": outputs, "CONTROL_ROOT": ROOT if control is None else control})
+            "RELEASE_CLAIM": claim, "GITHUB_OUTPUT": outputs,
+            "CONTROL_ROOT": ROOT if control is None else control, **devrec_env})
         return result, (read(outputs).decode() if os.path.exists(outputs) else None)
 
     def test_shared_selection_controls_measurement_and_reruns(self):

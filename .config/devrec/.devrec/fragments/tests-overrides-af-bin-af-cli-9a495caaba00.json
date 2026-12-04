@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-overrides-af-bin-af-cli-9a495caaba00",
+  "name": "tests-overrides-af-bin-af-cli-9a495caaba00",
+  "kind": "docs",
+  "title": "tests-overrides af::bin/af cli::",
+  "body": "\"uix\"",
+  "metadata": {
+    "family": "tests-overrides",
+    "key": "af::bin/af cli::"
+  }
+}

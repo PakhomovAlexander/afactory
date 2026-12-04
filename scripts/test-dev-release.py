@@ -25,7 +25,31 @@ from unittest import mock
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_DEVREC_TARGET = ROOT / 'target'
+
+
+def reviewed_policy(root):
+    import importlib.util
+    sys.path.insert(0, str(root / 'scripts'))
+    import release_policy
+    spec = importlib.util.spec_from_file_location('release_fixture_classes', root / 'scripts/test-classes.py')
+    resolver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(resolver)
+    return release_policy.declaration(root, resolver.catalog_bytes)
+
 GIT = shutil.which('git')
+MINISIGN = shutil.which('minisign')
+RECORD_STATE = Path('.config/devrec/.devrec')
+RECORDS = RECORD_STATE / 'fragments'
+
+
+def validation_record(path, key, body):
+    id_ = 'release-validation-' + key
+    path.write_text(json.dumps({
+        'schema_version': 1, 'id': id_, 'name': id_, 'kind': 'docs', 'title': id_,
+        'metadata': {'family': 'release-validation', 'key': key}, 'body': json.dumps(body),
+    }))
+
 
 
 def publish_fixture_db(path, value):
@@ -246,7 +270,9 @@ if name=='cargo':
  if a!=['update','--workspace','--offline','--quiet']: sys.exit(98)
  effect('metadata',lambda:None);sys.exit(0)
 if name=='rustc': print('rustc 1.88.0 test');sys.exit(0)
-if name=='minisign': sys.exit(1 if d.get('bad_signature') else 0)
+if name=='minisign':
+ if d.get('bad_signature'): sys.exit(1)
+ os.execv(os.environ['REAL_MINISIGN'], [os.environ['REAL_MINISIGN'], *a])
 if name in ('npx','make'): sys.exit(98)
 if name!='gh': sys.exit(99)
 if a[:2]==['pr','checks'] and '--help' in a:
@@ -1455,6 +1481,37 @@ def _cleanup_template_cache():
 atexit.register(_cleanup_template_cache)
 
 
+def fixture_archive(version, target):
+    return f'af-v{version}-{target}.tar.gz'
+
+
+def sign_fixture_sums(secret_key, sums, version):
+    subprocess.run([MINISIGN, '-S', '-q', '-s', str(secret_key), '-m', str(sums),
+                    '-t', f'af v{version}'], check=True, capture_output=True)
+
+
+def write_fixture_pin(source, targets, secret_key, version, publication=None):
+    directory = source / f'.af/release-checksums/v{version}'
+    sums = directory / 'SHA256SUMS'
+    signature = directory / 'SHA256SUMS.minisig'
+    if not directory.exists():
+        directory.mkdir(parents=True)
+        if publication is None:
+            names = [fixture_archive(version, target) for target in targets]
+            sums.write_text(''.join(f'{hashlib.sha256(name.encode()).hexdigest()}  {name}\n'
+                                    for name in names))
+            sign_fixture_sums(secret_key, sums, version)
+        else:
+            shutil.copyfile(publication / sums.name, sums)
+            shutil.copyfile(publication / signature.name, signature)
+    digests = {name: digest for digest, name in
+               (line.split('  ') for line in sums.read_text().splitlines())}
+    (source / '.af/af.lock').write_text(
+        f'[af]\nversion = "{version}"\n\n[af.digests]\n' + ''.join(
+            f'{target} = "sha256:{digests[fixture_archive(version, target)]}"\n'
+            for target in targets))
+
+
 def _release_cli_template(root):
     key = Path(root).resolve()
     cached = _TEMPLATE_CACHE.get(key)
@@ -1475,16 +1532,15 @@ def _release_cli_template(root):
            'GIT_CONFIG_KEY_0': 'maintenance.autoDetach', 'GIT_CONFIG_VALUE_0': 'false',
            'GIT_CONFIG_KEY_1': 'gc.autoDetach', 'GIT_CONFIG_VALUE_1': 'false'}
     for name in ('dev', 'scripts/dev-release.py', 'scripts/release-contract.py',
-                 'scripts/release-contract.json', 'scripts/release-policy.json',
-                 'scripts/release-observation.py', 'scripts/af-pin.py', '.af/af.lock', '.github/workflows/release.yml',
-                 'scripts/changelog-notes.py', 'crates/af/keys/release.pub',
+                 'scripts/release-contract.json', 'scripts/release-observation.py',
+                 'scripts/release_policy.py', 'scripts/devrec_records.py', 'scripts/af-pin.py',
+                 '.github/workflows/release.yml', 'scripts/changelog-notes.py',
                  'CHANGELOG.md', 'rust-toolchain.toml', '.github/workflows/ci.yml',
-                 '.github/workflows/validate.yml', 'scripts/test-classes.py',
-                 '.config/test-classes.json'):
+                 '.github/workflows/validate.yml', 'scripts/test-classes.py'):
         target = source / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(key / name, target)
-    for name in ('schemas', 'scripts/performance/perflab'):
+    for name in ('schemas', 'scripts/performance/perflab', 'scripts/vendor/devrec', '.config/devrec'):
         # Copy bytes, not the sealed source's read-only file modes: these
         # disposable fixture schemas are intentionally mutated below.
         shutil.copytree(key / name, source / name, copy_function=shutil.copyfile)
@@ -1496,7 +1552,7 @@ def _release_cli_template(root):
     for directory in (source, *source.rglob('*')):
         if directory.is_dir():
             directory.chmod(directory.stat().st_mode | stat.S_IRWXU)
-    policy = json.loads((key / 'scripts/release-policy.json').read_text())
+    policy = reviewed_policy(key)
     for name in policy['required_features']:
         path = source / name
         if not path.exists():
@@ -1505,19 +1561,32 @@ def _release_cli_template(root):
     (source / 'changelog.d').mkdir()
     (source / 'changelog.d/README.md').write_text('Fragment instructions.\n')
     (source / 'changelog.d/note.md').write_text('- A reviewed feature.\n')
-    (source / 'Cargo.toml').write_text('[workspace.package]\nversion = "0.15.1-rc.3"\n')
+    (source / 'Cargo.toml').write_text(
+        '[workspace]\nexclude = ["scripts/vendor/devrec"]\n[workspace.package]\nversion = "0.15.1-rc.3"\n')
     declaration_path = source / 'scripts/release-contract.json'
-    declaration = json.loads(declaration_path.read_text())
-    declaration['version'] = '0.15.1-rc.3'
+    prior = json.loads(declaration_path.read_text())
+    declaration = {'schema': 'af.dev-release-contract/2', 'version': '0.15.1-rc.3',
+                   'source': prior['source'], 'capabilities': prior['capabilities']}
     declaration_path.write_text(json.dumps(declaration))
-    (source / 'CHANGELOG.md').write_text('# Changelog\n\n## [Unreleased]\n\n## [0.15.1-rc.3] - today\n\n## [0.15.1-rc.2] - today\n')
-    (source / '.af/af.lock').write_text('[af]\nversion = "0.15.1-rc.3"\n\n[af.digests]\n' + ''.join(
-        target + ' = "sha256:' + 'a' * 64 + '"\n' for target in policy['targets']))
+    targets = sorted(policy['targets'])
+    archive_note = f"<!-- af-release-targets:v1 {' '.join(targets)} -->"
+    secret_key = base / 'release.key'
+    public_key = source / 'crates/af/keys/release.pub'
+    public_key.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([MINISIGN, '-G', '-W', '-s', str(secret_key), '-p', str(public_key)],
+                   check=True, capture_output=True)
+    (source / 'CHANGELOG.md').write_text(
+        '# Changelog\n\n## [Unreleased]\n\n'
+        f'## [0.15.1-rc.3] - today\n\n{archive_note}\n\n'
+        f'## [0.15.1-rc.2] - today\n\n{archive_note}\n')
+    write_fixture_pin(source, targets, secret_key, '0.15.1-rc.2')
+    write_fixture_pin(source, targets, secret_key, '0.15.1-rc.3')
     (source / 'Cargo.lock').write_text('# fixture lock\n')
     harness = source / 'scripts/performance/cli.py'
     harness.write_text(FIXTURE_DB_HELPER +
                        'import json,os,pathlib,sys\np=pathlib.Path("fixtures/performance/kernel-measure/pin")\n'
-                       'if "--write" in sys.argv:\n p.parent.mkdir(parents=True,exist_ok=True);p.write_text("pin")\n'
+                       'if "--prepare-release" in sys.argv:\n p.parent.mkdir(parents=True,exist_ok=True);p.write_text("pin")\n'
+                       'elif sys.argv[1:] == ["harness-digest","--preflight"]: sys.exit(0)\n'
                        'elif sys.argv[1:] == ["harness-digest","--check"]:\n'
                        ' if p.exists():\n'
                        '  f=os.environ["FAKE_DB"]\n'
@@ -1543,7 +1612,9 @@ def _release_cli_template(root):
                             text=True, stderr=subprocess.DEVNULL, env=env)
     initial = subprocess.check_output([GIT, '-C', str(source), 'rev-parse', 'HEAD'],
                                       text=True, stderr=subprocess.DEVNULL, env=env).strip()
-    cached = {'tmp': tmp, 'source': source, 'remote': remote, 'bin': bin_dir, 'fastbin': fast_bin_dir, 'initial': initial}
+    cached = {'tmp': tmp, 'source': source, 'remote': remote, 'bin': bin_dir,
+              'fastbin': fast_bin_dir, 'initial': initial,
+              'targets': targets, 'archive_note': archive_note, 'secret_key': secret_key}
     _TEMPLATE_CACHE[key] = cached
     return cached
 
@@ -1563,12 +1634,23 @@ class ReleaseCLI(unittest.TestCase):
         shutil.copytree(template['remote'], self.remote)
         shutil.copytree(template['bin'], self.bin)
         self.initial = template['initial']
+        self.targets = list(template['targets'])
+        self.archive_note = template['archive_note']
+        self.secret_key = self.base / 'release.key'
+        shutil.copy2(template['secret_key'], self.secret_key)
         publish_fixture_db(self.db, {'remote': str(self.remote), 'source': str(self.source)})
         (self.base / 'tmp').mkdir()
         self.env = {**os.environ,
                     'PATH': str(template['fastbin']) + os.pathsep + str(self.bin) + os.pathsep + os.environ['PATH'],
                     'FAKE_PY_BIN': str(self.bin),
-                    'FAKE_DB': str(self.db), 'REAL_GIT': GIT,
+                    'FAKE_DB': str(self.db), 'REAL_GIT': GIT, 'REAL_MINISIGN': MINISIGN,
+                    # DevRec builds with the real pinned tools. Shell shims serve release probes.
+                    'CARGO': shutil.which(os.environ.get('CARGO', 'cargo')),
+                    'RUSTC': os.environ.get('RUSTC') or shutil.which('rustc'),
+                    'AF_DEVREC_TARGET_DIR': (os.environ.get('AF_DEVREC_TARGET_DIR') or os.environ.get('CARGO_TARGET_DIR')
+                                             or os.environ.get('AF_CHECK_SCRATCH') or str(DEFAULT_DEVREC_TARGET)),
+                    'CARGO_HOME': os.environ.get('CARGO_HOME', str(Path.home() / '.cargo')),
+                    'RUSTUP_HOME': os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup')),
                     'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1',
                     # Automatic maintenance must finish inside each real Git command. Apple
                     # Git's detached maintenance can otherwise recreate metadata during teardown.
@@ -2086,6 +2168,37 @@ class ReleaseCLI(unittest.TestCase):
         self.cli('resume', ok=False)
         self.assertEqual((self.source / 'Cargo.toml').read_text(), 'dirty caller cannot supply bytes')
 
+    def test_overridden_template_freezes_an_added_target_during_preparation_and_retry(self):
+        target = 'i686-unknown-linux-musl'
+        record = 'release-target-' + target
+        path = self.source / RECORDS / (record + '.json')
+        path.write_text(json.dumps({
+            'schema_version': 1, 'id': record, 'kind': 'docs', 'title': record,
+            'metadata': {'family': 'release-target', 'key': target},
+            'body': json.dumps({'os': 'ubuntu-24.04', 'cross': 'zig-qemu', 'order': 40}),
+        }))
+        with mock.patch.object(sys.modules[__name__], 'ROOT', self.source):
+            fixture = ReleaseCLI()
+            self.addCleanup(fixture.doCleanups)
+            fixture.setUp()
+
+        planned = json.loads(fixture.cli('plan').stdout)
+        self.assertIn(target, planned['plan']['policy']['targets'])
+        self.assertNotIn(target, self.targets)
+        fixture.data(checks='pending')
+        fixture.cli('rc')
+        prepared = fixture.state_value()
+        self.assertEqual(prepared['stage'], 'checks')
+        changelog = fixture.state / 'candidate/CHANGELOG.md'
+        self.assertIn(fixture.archive_note, changelog.read_text().split('## [0.15.1-rc.3]', 1)[0])
+        contract = fixture.state / 'candidate/scripts/release-contract.json'
+        self.assertEqual(json.loads(contract.read_bytes())['source'], fixture.initial)
+        snapshot = (contract.read_bytes(), changelog.read_bytes())
+        fixture.cli('resume')
+        self.assertEqual(fixture.state_value()['candidate'], prepared['candidate'])
+        self.assertEqual((contract.read_bytes(), changelog.read_bytes()), snapshot)
+        self.assertEqual(fixture.data()['metadata_check_runs'], 1)
+
     def test_release_notes_exclude_prior_release_and_keep_same_second_changes(self):
         previous = '- release: v0.15.1-rc.3 (#1)'
         changelog = self.source / 'CHANGELOG.md'
@@ -2143,13 +2256,19 @@ class ReleaseCLI(unittest.TestCase):
         self.assertTrue(self.state_value()['published'])
         self.assertEqual(self.state_value()['pin']['state'], 'MERGED')
 
+    def sign_sums(self, sums, version):
+        sign_fixture_sums(self.secret_key, sums, version)
+
+    def write_published_pin(self, version, publication=None):
+        write_fixture_pin(self.source, self.targets, self.secret_key, version, publication)
+
     def publish_assets(self, state):
         tag = 'v' + state['plan']['version']
         self.git('--git-dir', self.remote, 'update-ref', 'refs/tags/' + tag, state['candidate'])
         assets = self.base / 'assets'
         assets.mkdir()
-        names = ['af-' + tag + '-' + t + '.tar.gz' for t in state['plan']['policy']['targets']]
-        import hashlib
+        names = [fixture_archive(state['plan']['version'], target)
+                 for target in state['plan']['policy']['targets']]
         for name in names:
             (assets / name).write_bytes(name.encode())
         (assets / 'release-provenance.json').write_text(json.dumps({
@@ -2158,7 +2277,7 @@ class ReleaseCLI(unittest.TestCase):
             'run_id': str(self.data().get('release_run_id', 1))}))
         names.append('release-provenance.json')
         (assets / 'SHA256SUMS').write_text(''.join(hashlib.sha256((assets / n).read_bytes()).hexdigest() + '  ' + n + '\n' for n in names))
-        (assets / 'SHA256SUMS.minisig').write_text('fixture signature checked by fake minisign')
+        self.sign_sums(assets / 'SHA256SUMS', state['plan']['version'])
         releases = self.data().get('releases', [])
         self.data(assets=str(assets), releases=[*releases, {
             'id': len(releases) + 1, 'tag_name': tag, 'draft': False,
@@ -2167,27 +2286,31 @@ class ReleaseCLI(unittest.TestCase):
 
     def set_published_main(self, version):
         manifest = self.source / 'Cargo.toml'
-        manifest.write_text(f'[workspace.package]\nversion = "{version}"\n')
+        manifest.write_text('[workspace]\nexclude = ["scripts/vendor/devrec"]\n'
+                            f'[workspace.package]\nversion = "{version}"\n')
         path = self.source / 'scripts/release-contract.json'
         declaration = json.loads(path.read_text())
         declaration['version'] = version
         path.write_text(json.dumps(declaration))
-        lock = self.source / '.af/af.lock'
-        lock.write_text(lock.read_text().replace('0.15.1-rc.3', version))
+        self.write_published_pin(version)
         changelog = self.source / 'CHANGELOG.md'
-        changelog.write_text(changelog.read_text().replace(
-            '## [Unreleased]\n', f'## [Unreleased]\n\n## [{version}] - today\n'))
-        self.commit('published source')
+        text = changelog.read_text()
+        if f'## [{version}] - ' not in text:
+            changelog.write_text(text.replace(
+                '## [Unreleased]\n', f'## [Unreleased]\n\n## [{version}] - today\n\n{self.archive_note}\n'))
+        if self.git('-C', self.source, 'status', '--porcelain'):
+            self.commit('published source')
         self.git('-C', self.source, 'push', str(self.remote), 'main')
         self.git('--git-dir', self.remote, 'tag', 'v' + version, 'main')
         self.data(releases=[{'id': 1, 'tag_name': 'v' + version, 'draft': False,
                              'prerelease': '-rc.' in version}])
 
-    def merge_release_pin(self, old, new):
+    def merge_release_pin(self, old, new, publication=None):
         self.git('-C', self.source, 'fetch', str(self.remote), 'main')
         self.git('-C', self.source, 'reset', '--hard', 'FETCH_HEAD')
         lock = self.source / '.af/af.lock'
-        lock.write_text(lock.read_text().replace(old, new))
+        self.assertIn(f'version = "{old}"', lock.read_text())
+        self.write_published_pin(new, publication)
         self.commit('reviewed release pin')
         self.git('-C', self.source, 'push', str(self.remote), 'main')
 
@@ -2218,8 +2341,8 @@ class ReleaseCLI(unittest.TestCase):
                 self.assertTrue(ready['published'])
                 self.assertEqual(ready['pin']['state'], 'PENDING')
                 self.assertEqual(ready['identity'], waiting['identity'])
+                self.merge_release_pin(previous, version, self.base / 'assets')
                 shutil.rmtree(self.base / 'assets')
-                self.merge_release_pin(previous, version)
                 previous = version
         self.assertEqual(self.data()['effects'].count('merge'), 3)
         self.assertEqual(len(list((self.state / 'history').glob('0.15.2-rc.*-*.json'))), 2)
@@ -2278,12 +2401,7 @@ class ReleaseCLI(unittest.TestCase):
         self.publish_assets(self.state_value())
         self.cli('resume')
         # A separate reviewed pin PR, not publication, supplies the next prerequisite.
-        self.git('-C', self.source, 'fetch', str(self.remote), 'main')
-        self.git('-C', self.source, 'reset', '--hard', 'FETCH_HEAD')
-        lock = self.source / '.af/af.lock'
-        lock.write_text(lock.read_text().replace('0.15.1-rc.3', '0.15.1-rc.4'))
-        self.commit('reviewed RC4 pin')
-        self.git('-C', self.source, 'push', str(self.remote), 'main')
+        self.merge_release_pin('0.15.1-rc.3', '0.15.1-rc.4', self.base / 'assets')
         self.cli('plan', '--new')
         self.assertEqual(self.state_value()['plan']['version'], '0.15.1-rc.5')
         self.assertEqual(len(list((self.state / 'history').glob('0.15.1-rc.4-*.json'))), 1)
@@ -2292,7 +2410,7 @@ class ReleaseCLI(unittest.TestCase):
     def test_prospective_pin_fails_before_gate_or_authority_from_fetched_bytes(self):
         path = self.source / '.af/af.lock'
         correct = path.read_text()
-        path.write_text(correct.replace('0.15.1-rc.3', '0.15.1-rc.2'))
+        self.write_published_pin('0.15.1-rc.2')
         self.commit('old pin')
         self.git('-C', self.source, 'push', str(self.remote), 'main')
         path.write_text(correct)
@@ -2304,6 +2422,15 @@ class ReleaseCLI(unittest.TestCase):
         self.assertFalse((self.state / 'candidate').exists())
         self.assertEqual(self.data().get('metadata_check_runs', 0), 0)
         self.assertFalse(self.data().get('effects'))
+
+    def test_prospective_pin_rejects_tampered_signed_evidence(self):
+        evidence = self.source / '.af/release-checksums/v0.15.1-rc.3/SHA256SUMS'
+        lines = evidence.read_text().splitlines(keepends=True)
+        evidence.write_text(''.join(reversed(lines)))
+        self.commit('reordered checksums without a new signature')
+        self.git('-C', self.source, 'push', str(self.remote), 'main')
+        self.assertIn('pin_prerequisite', self.cli('plan', ok=False).stderr)
+        self.assertFalse((self.state / 'run.json').exists())
 
     def test_prerequisite_diagnostics_are_bounded_and_redacted(self):
         (self.source / 'scripts/af-pin.py').write_text(
@@ -2332,7 +2459,7 @@ class ReleaseCLI(unittest.TestCase):
 
     def test_prospective_yanked_and_missing_digest_through_cli(self):
         path = self.source / '.af/af.lock'
-        path.write_text(path.read_text().replace('0.15.1-rc.3', '0.15.1-rc.2'))
+        self.write_published_pin('0.15.1-rc.2')
         changelog = self.source / 'CHANGELOG.md'
         changelog.write_text(changelog.read_text().replace('[0.15.1-rc.3] - today',
                                                         '[0.15.1-rc.3] - today [YANKED]'))
@@ -2371,10 +2498,8 @@ class ReleaseCLI(unittest.TestCase):
     def completed_local_failure(self, gate=False):
         # A real completed validation followed by refusal before branch intent.
         if gate:
-            path = self.source / 'scripts/release-policy.json'
-            policy = json.loads(path.read_text())
-            policy['validation'].append(['scripts/verify.sh', '--profile', 'fast'])
-            path.write_text(json.dumps(policy))
+            path = self.source / RECORDS / 'release-validation-030.json'
+            validation_record(path, '030', ['scripts/verify.sh', '--profile', 'fast'])
             self.commit('declare test-local gate policy')
             self.git('-C', self.source, 'push', str(self.remote), 'main')
             self.data(fail_branch_lookup_after_validation=True)
@@ -2401,7 +2526,7 @@ class ReleaseCLI(unittest.TestCase):
         original = (self.state / 'run.json').read_bytes()
         # New fetched authority uses the ordinary metadata-only policy. The old
         # captured source, policy, controller and authorization stay in the archive.
-        shutil.copyfile(ROOT / 'scripts/release-policy.json', self.source / 'scripts/release-policy.json')
+        (self.source / RECORDS / 'release-validation-030.json').unlink()
         self.commit('restore ordinary metadata-only policy')
         self.git('-C', self.source, 'push', str(self.remote), 'main')
         self.data(fail_branch_lookup_after_validation=False, checks='pending')
@@ -2743,11 +2868,12 @@ class ReleaseCLI(unittest.TestCase):
         self.commit('old features')
         self.git('-C', self.source, 'push', str(self.remote), 'main')
         self.assertIn('source_inclusion', self.cli('plan', ok=False).stderr)
-        (self.source / 'scripts/release-policy.json').write_text('{}')
+        controller = self.source / 'scripts/release_policy.py'
+        controller.write_text(controller.read_text() + '\n# unreviewed controller\n')
         self.assertIn('authority_source_mismatch', self.cli('plan', ok=False).stderr)
 
     def test_fetched_feature_receipts_and_ordered_refusals(self):
-        policy = json.loads((ROOT / 'scripts/release-policy.json').read_text())
+        policy = reviewed_policy(ROOT)
         first, second, *_ = policy['required_features']
         feature = self.source / 'crates/af-contracts/src/backlog.rs'
         feature.write_bytes(b' \t\r\n' + feature.read_bytes().replace(b'\n', b'\r\n') + b'\r\n\t ')
@@ -2819,7 +2945,7 @@ class ReleaseCLI(unittest.TestCase):
             self.assertEqual(path.stat().st_mode, mode, str(path))
 
     def _check_current_contracts_and_captured_authority_slice(self, part, total):
-        policy = json.loads((ROOT / 'scripts/release-policy.json').read_text())
+        policy = reviewed_policy(ROOT)
         # Exercise fetched-source admission on every policy-listed file and token across shards.
         # Each mutation is committed to the disposable remote and restored before the next.
         items = list(policy['required_features'].items())[part::total]
@@ -2865,7 +2991,7 @@ class ReleaseCLI(unittest.TestCase):
         self._check_current_contracts_and_captured_authority_slice(3, 4)
 
     def test_exact_native_and_performance_schema_identities_are_admitted(self):
-        policy = json.loads((ROOT / 'scripts/release-policy.json').read_text())
+        policy = reviewed_policy(ROOT)
         expected = {
             'schemas/scenario-v12.json': 'af/scenario@12',
             'schemas/performance-executor-v5.json': 'af.perf-executor/5',
@@ -2888,7 +3014,7 @@ class ReleaseCLI(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('release_contract', ROOT / 'scripts/release-contract.py')
         contract = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(contract)
-        policy = json.loads((ROOT / 'scripts/release-policy.json').read_text())
+        policy = reviewed_policy(ROOT)
         declaration_path = self.source / 'scripts/release-contract.json'
         original_declaration = declaration_path.read_bytes()
         schemas = [(name, tokens) for name, tokens in policy['required_features'].items()
@@ -3082,35 +3208,24 @@ class ReleaseCLI(unittest.TestCase):
         self.assertEqual(state['receipts']['validation']['status'], 'complete')
 
     def test_resolver_policy_uses_normalized_source_and_refuses_raw_digest(self):
-        resolver = self.source / 'scripts/test-classes.py'
-        policy_path = self.source / 'scripts/release-policy.json'
-        policy = json.loads(policy_path.read_text())
+        name = 'scripts/test-classes.py'
+        resolver = self.source / name
+        policy = reviewed_policy(self.source)
         raw = hashlib.sha256(resolver.read_bytes()).hexdigest()
         normalized = hashlib.sha256(resolver.read_text().strip().encode()).hexdigest()
         self.assertNotEqual(raw, normalized)
-        self.assertEqual(policy['pr_validation']['source_files']['scripts/test-classes.py'],
-                         normalized)
-        self.cli('plan')
-        self.assertEqual(self.data().get('effects', []), [])
-        for checksum, state, accepted in [(raw, 'raw-digest', False),
-                                          (normalized, 'normalized-digest', True)]:
-            policy['pr_validation']['source_files']['scripts/test-classes.py'] = checksum
-            policy_path.write_text(json.dumps(policy))
-            self.state = self.base / state
-            self.commit('fixture ' + state)
-            self.git('-C', self.source, 'push', str(self.remote), 'main')
-            result = self.cli('plan', ok=accepted)
-            if not accepted:
-                self.assertIn('validation_policy: workflow semantics changed; review '
-                              'scripts/test-classes.py', result.stderr)
-            self.assertEqual(self.data().get('effects', []), [])
-        resolver.write_text(resolver.read_text() + '\nUNREVIEWED_RESOLVER_CHANGE = True\n')
-        self.state = self.base / 'semantic-change-state'
-        self.commit('fixture unreviewed resolver change')
-        self.git('-C', self.source, 'push', str(self.remote), 'main')
-        refusal = self.cli('plan', ok=False)
-        self.assertIn('validation_policy: workflow semantics changed; review scripts/test-classes.py',
+        self.assertEqual(policy['pr_validation']['source_files'][name], normalized)
+        state = json.loads(self.cli('plan').stdout)
+        self.assertEqual(state['plan']['policy']['pr_validation']['source_files'][name], normalized)
+        # Exercise policy admission even when the altered plan's identity is consistent.
+        state['plan']['policy']['pr_validation']['source_files'][name] = raw
+        digest = runpy.run_path(str(self.source / 'scripts/dev-release.py'))['digest']
+        state['identity'] = digest(state['plan'])
+        (self.state / 'run.json').write_text(json.dumps(state))
+        refusal = self.cli('rc', ok=False)
+        self.assertIn('authority_source_mismatch: release resolver must match captured source',
                       refusal.stderr)
+        self.assertFalse((self.state / 'candidate').exists())
         self.assertEqual(self.data().get('effects', []), [])
 
     def test_missing_workflow_policy_fails_preflight(self):
@@ -3123,22 +3238,34 @@ class ReleaseCLI(unittest.TestCase):
         # coverage, rather than accepting a self-consistent fixture-only digest.
         self.cli('plan')
         self.assertEqual(self.data().get('effects', []), [])
-        policy = json.loads((ROOT / 'scripts/release-policy.json').read_text())
-        for index, name in enumerate(policy['pr_validation']['source_files']):
+        policy = reviewed_policy(ROOT)
+        other = self.base / 'independent-validation-branch'
+        self.git('clone', '--no-local', self.remote, other)
+        for index, name in enumerate((path for path in policy['pr_validation']['source_files'] if path != 'devrec:test-catalog')):
             with self.subTest(source=name):
                 self.state = self.base / ('drift-state-' + str(index))
-                path = self.source / name
+                path = other / name
                 original = path.read_text()
                 # A blank line preserves workflow/resolver/catalog semantics but
                 # still changes the exact bytes requiring renewed review.
                 path.write_text(original.replace('\n', '\n\n', 1))
-                self.commit('change unreviewed validation source')
-                self.git('-C', self.source, 'push', str(self.remote), 'main')
+                self.git('-C', other, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                         'commit', '-qam', 'change unreviewed validation source')
+                self.git('-C', other, 'push', str(self.remote), 'main')
                 error = self.cli('plan', ok=False).stderr
                 self.assertIn('validation_policy: workflow semantics changed; review ' + name, error)
                 self.assertEqual(self.data().get('effects', []), [])
                 path.write_text(original)
-                self.commit('restore reviewed validation source')
+                self.git('-C', other, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                         'commit', '-qam', 'restore reviewed validation source')
+
+    def test_unreviewed_devrec_interpreter_is_refused_before_effects(self):
+        source = self.source / 'scripts/vendor/devrec/src/main.rs'
+        source.write_bytes(source.read_bytes() + b'\n// unreviewed interpreter\n')
+        result = self.cli('plan', ok=False)
+        self.assertIn('authority_source_mismatch: vendored DevRec must match fetched source',
+                      result.stderr)
+        self.assertEqual(self.data().get('effects', []), [])
 
     def test_main_racing_merge_is_refused_by_server(self):
         self.data(strict_policy=True, race_merge=True)
@@ -3330,10 +3457,14 @@ class ReleaseCLI(unittest.TestCase):
     def test_resume_refuses_modified_resolver_or_catalog(self):
         self.data(ci_missing=True)
         self.cli('rc')
-        for name in ('scripts/test-classes.py', '.config/test-classes.json', 'scripts/release-observation.py'):
+        record = min((self.source / RECORDS).glob('tests-binaries-*.json'),
+                     default=self.source / RECORD_STATE / 'baseline.json')
+        for name in ('scripts/test-classes.py', record.relative_to(self.source), 'scripts/release-observation.py'):
             path = self.source / name
             original = path.read_text()
-            path.write_text(original + '# changed execution authority')
+            # A byte change to a valid record must be refused even when the projected
+            # catalog is identical. Whitespace also exercises a compacted baseline.
+            path.write_text(original + ('\n' if path == record else '# changed execution authority'))
             self.assertIn('authority_source_mismatch', self.cli('resume', ok=False).stderr)
             self.assertNotIn('merge', self.data()['effects'])
             path.write_text(original)
@@ -3352,10 +3483,8 @@ class ReleaseCLI(unittest.TestCase):
         self.assertNotIn('merge', self.data()['effects'])
 
     def test_retired_release_policy_is_refused_before_effects(self):
-        path = self.source / 'scripts/release-policy.json'
-        policy = json.loads(path.read_text())
-        policy['schema'] = 'af.dev-release-policy/2'
-        path.write_text(json.dumps(policy))
+        path = self.source / RECORDS / 'release-validation-010.json'
+        validation_record(path, '010', {'schema': 'af.dev-release-policy/2'})
         self.commit('retired policy')
         self.git('-C', self.source, 'push', str(self.remote), 'main')
         self.assertIn('policy_version', self.cli('plan', ok=False).stderr)
@@ -3515,7 +3644,7 @@ class ReleaseCLI(unittest.TestCase):
         (runner / 'install.sh').write_text('fixture installer')
         (runner / 'notes.md').write_text('reviewed notes')
         (runner / 'scripts').mkdir()
-        shutil.copyfile(ROOT / 'scripts/release-policy.json', runner / 'scripts/release-policy.json')
+        shutil.copytree(ROOT / RECORD_STATE, runner / RECORD_STATE)
         (runner / 'crates/af/keys').mkdir(parents=True)
         # Real independent valid signatures for identical sums, using a disposable key.
         minisign = shutil.which('minisign')
@@ -3604,9 +3733,9 @@ class ReleaseCLI(unittest.TestCase):
                     (runner / 'install.sh').write_text('fixture installer')
                     (runner / 'notes.md').write_text('reviewed notes')
                     (runner / 'scripts').mkdir()
-                    shutil.copyfile(ROOT / 'scripts/release-policy.json', runner / 'scripts/release-policy.json')
+                    shutil.copytree(ROOT / RECORD_STATE, runner / RECORD_STATE)
                     (runner / 'crates/af/keys').mkdir(parents=True)
-                    shutil.copyfile(ROOT / 'crates/af/keys/release.pub', runner / 'crates/af/keys/release.pub')
+                    shutil.copyfile(self.source / 'crates/af/keys/release.pub', runner / 'crates/af/keys/release.pub')
                     remote_assets = runner / 'remote-assets'
                     remote_assets.mkdir()
                     self.data(releases=[], assets=str(remote_assets), crash=effect + ':' + when, effects=[])
@@ -3698,6 +3827,8 @@ class ReleaseCLI(unittest.TestCase):
         sums.write_text('\n'.join(
             hashlib.sha256(provenance.read_bytes()).hexdigest() + '  release-provenance.json'
             if line.endswith('release-provenance.json') else line for line in lines) + '\n')
+        (sums.parent / 'SHA256SUMS.minisig').unlink()
+        self.sign_sums(sums, state['plan']['version'])
         self.assertIn('artifact_provenance', self.cli('resume', ok=False).stderr)
         self.assertFalse(self.state_value()['published'])
         self.git('--git-dir', self.remote, 'update-ref', 'refs/tags/v0.15.1-rc.4', self.initial)

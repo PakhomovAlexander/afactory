@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-contracts-optimization_experiment-22cd7c5d200c",
+  "name": "tests-binaries-af-contracts-optimization_experiment-22cd7c5d200c",
+  "kind": "docs",
+  "title": "tests-binaries af-contracts::optimization_experiment",
+  "body": "\"perf\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-contracts::optimization_experiment"
+  }
+}

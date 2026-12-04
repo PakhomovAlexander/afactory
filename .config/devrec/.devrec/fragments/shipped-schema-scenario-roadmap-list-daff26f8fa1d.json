@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-scenario-roadmap-list-daff26f8fa1d",
+  "name": "shipped-schema-scenario-roadmap-list-daff26f8fa1d",
+  "kind": "docs",
+  "title": "shipped-schema scenario-roadmap-list",
+  "body": "{\"path\": \"scenario-roadmap-list-v3.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "scenario-roadmap-list"
+  }
+}

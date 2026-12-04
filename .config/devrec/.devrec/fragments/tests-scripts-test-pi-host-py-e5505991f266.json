@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-pi-host-py-e5505991f266",
+  "name": "tests-scripts-test-pi-host-py-e5505991f266",
+  "kind": "docs",
+  "title": "tests-scripts test-pi-host.py",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-pi-host.py"
+  }
+}

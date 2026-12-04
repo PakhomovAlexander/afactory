@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-provider-models-992241cd1649",
+  "name": "shipped-schema-provider-models-992241cd1649",
+  "kind": "docs",
+  "title": "shipped-schema provider-models",
+  "body": "{\"current\": true}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "provider-models"
+  }
+}

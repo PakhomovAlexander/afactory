@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-runner-claude-it-task_stream-8cd35ae0fca7",
+  "name": "tests-modules-af-runner-claude-it-task_stream-8cd35ae0fca7",
+  "kind": "docs",
+  "title": "tests-modules af-runner-claude::it task_stream",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-runner-claude::it task_stream"
+  }
+}

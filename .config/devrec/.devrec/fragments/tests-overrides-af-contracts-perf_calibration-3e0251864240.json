@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-overrides-af-contracts-perf_calibration-3e0251864240",
+  "name": "tests-overrides-af-contracts-perf_calibration-3e0251864240",
+  "kind": "docs",
+  "title": "tests-overrides af-contracts perf_calibration::",
+  "body": "\"perf\"",
+  "metadata": {
+    "family": "tests-overrides",
+    "key": "af-contracts perf_calibration::"
+  }
+}

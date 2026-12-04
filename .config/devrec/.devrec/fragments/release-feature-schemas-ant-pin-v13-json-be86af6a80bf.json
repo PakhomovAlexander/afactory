@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-ant-pin-v13-json-be86af6a80bf",
+  "name": "release-feature-schemas-ant-pin-v13-json-be86af6a80bf",
+  "kind": "docs",
+  "title": "release-feature schemas/ant-pin-v13.json",
+  "body": "[\"af/ant-pin@13\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/ant-pin-v13.json"
+  }
+}

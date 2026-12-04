@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_repeated_decl-72c278b639c0",
+  "name": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_repeated_decl-72c278b639c0",
+  "kind": "docs",
+  "title": "tests-exact af::bin/af self_optimizer::optimization_adapters::tests::codex_repeated_declared_id_with_a_foreign_project_quarantines_until_declared_usage",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af::bin/af self_optimizer::optimization_adapters::tests::codex_repeated_declared_id_with_a_foreign_project_quarantines_until_declared_usage"
+  }
+}

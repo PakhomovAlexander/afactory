@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-families-backlog-open-issues-6d8f2d4980ca",
+  "name": "contract-families-backlog-open-issues-6d8f2d4980ca",
+  "kind": "docs",
+  "title": "contract-families backlog-open-issues",
+  "body": "{\"name\": \"backlog-open-issues\", \"reader_writer\": [\"scripts/backlog-open-issues.py\", \"crates/af-contracts/src/backlog/batch/provider_index.rs\"], \"semantic_owner\": [\"scripts/backlog-open-issues.py\"], \"tests\": [\"scripts/test-backlog-open-issues.py\"], \"schemas\": [\"schemas/backlog-open-issues-v1.json\"]}",
+  "metadata": {
+    "family": "contract-families",
+    "key": "backlog-open-issues"
+  }
+}

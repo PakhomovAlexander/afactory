@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-ant-inspection-13a48240766a",
+  "name": "shipped-schema-ant-inspection-13a48240766a",
+  "kind": "docs",
+  "title": "shipped-schema ant-inspection",
+  "body": "{\"path\": \"ant-inspection-v9.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "ant-inspection"
+  }
+}

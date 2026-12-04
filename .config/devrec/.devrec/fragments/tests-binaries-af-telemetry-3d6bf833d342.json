@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-telemetry-3d6bf833d342",
+  "name": "tests-binaries-af-telemetry-3d6bf833d342",
+  "kind": "docs",
+  "title": "tests-binaries af-telemetry",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-telemetry"
+  }
+}

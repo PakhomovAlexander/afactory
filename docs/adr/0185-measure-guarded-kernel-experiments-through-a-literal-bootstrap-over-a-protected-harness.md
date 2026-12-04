@@ -1,6 +1,8 @@
 # ADR-0185: Measure guarded kernel experiments through a literal bootstrap over a protected harness
 
-**Status:** accepted (2026-10-21). Implements package p7 of the
+**Status:** accepted (2026-10-21). Partially superseded by [ADR-2026-11-30](2026-11-30-project-af-development-records-with-devrec.md) for clause 3's development check of the staged policy and inventory.
+
+Implements package p7 of the
 [continuous performance laboratory](../design/continuous-performance.md) (design §13, §15) on
 [ADR-0132](0132-measure-and-compare-source-candidates-in-the-kernel.md)'s `measure` and
 `compare` operators, and repairs the eight reconciled findings on

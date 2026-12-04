@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-ant-pin-8e11e51bc4c6",
+  "name": "shipped-schema-ant-pin-8e11e51bc4c6",
+  "kind": "docs",
+  "title": "shipped-schema ant-pin",
+  "body": "{\"path\": \"ant-pin-v13.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "ant-pin"
+  }
+}

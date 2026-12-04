@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-self-optimizer-catalog-optimization-light-diagnose-model-worker-60881642bb66",
+  "name": "contract-requests-fixtures-self-optimizer-catalog-optimization-light-diagnose-model-worker-60881642bb66",
+  "kind": "docs",
+  "title": "contract-requests fixtures/self-optimizer/catalog/optimization-light-diagnose-model/worker.toml",
+  "body": "{\"worker\": \"fixtures/self-optimizer/catalog/optimization-light-diagnose-model/worker.toml\", \"outputs\": {\"diagnostic\": \"fixtures/self-optimizer/catalog/optimization-light-diagnose-model/outputs/diagnostic.schema.json\"}, \"strict\": false, \"reason\": \"diagnostic: local reference/definitions remain kernel-owned\", \"canonical\": {\"diagnostic\": \"fixtures/self-optimizer/catalog/optimization-light-diagnose-model/outputs/diagnostic.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/self-optimizer/catalog/optimization-light-diagnose-model/worker.toml"
+  }
+}

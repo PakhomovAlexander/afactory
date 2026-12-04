@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-scenario-v11-json-476039caa973",
+  "name": "release-feature-schemas-scenario-v11-json-476039caa973",
+  "kind": "docs",
+  "title": "release-feature schemas/scenario-v11.json",
+  "body": "[\"af/scenario@11\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/scenario-v11.json"
+  }
+}

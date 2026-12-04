@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-scenario-ci-diagnosis-06f6523ccd64",
+  "name": "shipped-schema-scenario-ci-diagnosis-06f6523ccd64",
+  "kind": "docs",
+  "title": "shipped-schema scenario-ci-diagnosis",
+  "body": "{\"path\": \"scenario-ci-diagnosis-v2.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "scenario-ci-diagnosis"
+  }
+}

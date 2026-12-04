@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-process-rusage-3eada3f9f739",
+  "name": "tests-binaries-af-process-rusage-3eada3f9f739",
+  "kind": "docs",
+  "title": "tests-binaries af-process::rusage",
+  "body": "\"perf\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-process::rusage"
+  }
+}

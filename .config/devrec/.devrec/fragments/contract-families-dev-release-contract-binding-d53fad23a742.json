@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-families-dev-release-contract-binding-d53fad23a742",
+  "name": "contract-families-dev-release-contract-binding-d53fad23a742",
+  "kind": "docs",
+  "title": "contract-families dev-release-contract-binding",
+  "body": "{\"name\": \"dev-release-contract-binding\", \"reader_writer\": [\"scripts/release-contract.py\", \"scripts/resolve-release.sh\"], \"semantic_owner\": [\"scripts/release-contract.py\"], \"tests\": [\"scripts/test-release-contract.py\", \"scripts/test-release-resolve.py\"], \"schemas\": [\"scripts/release-contract-binding-v2.schema.json\"]}",
+  "metadata": {
+    "family": "contract-families",
+    "key": "dev-release-contract-binding"
+  }
+}

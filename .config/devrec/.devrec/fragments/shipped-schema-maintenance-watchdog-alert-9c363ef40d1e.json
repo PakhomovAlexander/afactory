@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-maintenance-watchdog-alert-9c363ef40d1e",
+  "name": "shipped-schema-maintenance-watchdog-alert-9c363ef40d1e",
+  "kind": "docs",
+  "title": "shipped-schema maintenance-watchdog-alert",
+  "body": "{\"path\": \"maintenance-watchdog-alert-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "maintenance-watchdog-alert"
+  }
+}

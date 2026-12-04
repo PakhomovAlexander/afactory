@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-telemetry_bench-a67fa3c68b16",
+  "name": "tests-modules-af-it-telemetry_bench-a67fa3c68b16",
+  "kind": "docs",
+  "title": "tests-modules af::it telemetry_bench",
+  "body": "\"perf\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it telemetry_bench"
+  }
+}

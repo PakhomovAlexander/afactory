@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-sandbox-cargo_freshness-569556d50652",
+  "name": "tests-binaries-af-sandbox-cargo_freshness-569556d50652",
+  "kind": "docs",
+  "title": "tests-binaries af-sandbox::cargo_freshness",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-sandbox::cargo_freshness"
+  }
+}

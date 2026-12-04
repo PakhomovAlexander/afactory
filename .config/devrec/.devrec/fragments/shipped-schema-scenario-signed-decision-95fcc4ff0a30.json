@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-scenario-signed-decision-95fcc4ff0a30",
+  "name": "shipped-schema-scenario-signed-decision-95fcc4ff0a30",
+  "kind": "docs",
+  "title": "shipped-schema scenario-signed-decision",
+  "body": "{\"path\": \"scenario-signed-decision-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "scenario-signed-decision"
+  }
+}

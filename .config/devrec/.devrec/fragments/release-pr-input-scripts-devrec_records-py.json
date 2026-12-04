@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-pr-input-scripts-devrec_records-py",
+  "name": "release-pr-input-scripts-devrec_records-py",
+  "kind": "docs",
+  "title": "release-pr-input scripts/devrec_records.py",
+  "body": "\"file\"",
+  "metadata": {
+    "family": "release-pr-input",
+    "key": "scripts/devrec_records.py"
+  }
+}

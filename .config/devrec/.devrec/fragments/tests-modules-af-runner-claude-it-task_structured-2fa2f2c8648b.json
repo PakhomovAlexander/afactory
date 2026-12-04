@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-runner-claude-it-task_structured-2fa2f2c8648b",
+  "name": "tests-modules-af-runner-claude-it-task_structured-2fa2f2c8648b",
+  "kind": "docs",
+  "title": "tests-modules af-runner-claude::it task_structured",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-runner-claude::it task_structured"
+  }
+}

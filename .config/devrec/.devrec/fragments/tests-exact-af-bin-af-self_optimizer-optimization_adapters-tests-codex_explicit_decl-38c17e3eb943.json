@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_explicit_decl-38c17e3eb943",
+  "name": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_explicit_decl-38c17e3eb943",
+  "kind": "docs",
+  "title": "tests-exact af::bin/af self_optimizer::optimization_adapters::tests::codex_explicit_declared_usage_rescopes_before_a_valid_abort_span",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af::bin/af self_optimizer::optimization_adapters::tests::codex_explicit_declared_usage_rescopes_before_a_valid_abort_span"
+  }
+}

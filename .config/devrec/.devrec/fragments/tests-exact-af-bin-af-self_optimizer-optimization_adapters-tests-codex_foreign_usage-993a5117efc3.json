@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_foreign_usage-993a5117efc3",
+  "name": "tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_foreign_usage-993a5117efc3",
+  "kind": "docs",
+  "title": "tests-exact af::bin/af self_optimizer::optimization_adapters::tests::codex_foreign_usage_quarantines_a_following_unscoped_count",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-exact",
+    "key": "af::bin/af self_optimizer::optimization_adapters::tests::codex_foreign_usage_quarantines_a_following_unscoped_count"
+  }
+}

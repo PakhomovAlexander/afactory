@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-issue-workflows-task-packages-issue-internal-bugs-worker-toml-08b4dc1885a1",
+  "name": "contract-requests-fixtures-issue-workflows-task-packages-issue-internal-bugs-worker-toml-08b4dc1885a1",
+  "kind": "docs",
+  "title": "contract-requests fixtures/issue-workflows/task-packages/issue-internal/bugs/worker.toml",
+  "body": "{\"worker\": \"fixtures/issue-workflows/task-packages/issue-internal/bugs/worker.toml\", \"outputs\": {\"result\": \"fixtures/issue-workflows/task-packages/issue-internal/bugs/outputs/result.schema.json\"}, \"strict\": false, \"reason\": \"result: untyped schema remains kernel-owned\", \"canonical\": {\"result\": \"fixtures/issue-workflows/task-packages/issue-internal/bugs/outputs/result.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/issue-workflows/task-packages/issue-internal/bugs/worker.toml"
+  }
+}

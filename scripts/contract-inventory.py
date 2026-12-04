@@ -11,6 +11,8 @@ from urllib.parse import unquote_to_bytes
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent / "performance"))
 from perflab import toml_file  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import devrec_records  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 MAP_KEYS = ('properties', '$defs', 'definitions', 'patternProperties', 'dependentSchemas')
@@ -42,6 +44,9 @@ def discover(root):
     result = {}
     for directory in ('schemas', 'crates', 'fixtures', '.af', 'scripts'):
         for path in sorted((root / directory).rglob('*.json')):
+            if path.is_relative_to(root / 'scripts/vendor/devrec'):
+                # Build-tool contracts belong to the pinned upstream, outside AF's public inventory.
+                continue
             if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
                 raise ValueError(f'symlink/escaping JSON document: {path}')
             try:
@@ -88,8 +93,22 @@ def pointer(value, fragment):
     return value
 
 
+def declaration(root=ROOT):
+    records = devrec_records.project(root, ('contract-families', 'contract-requests'))
+    inventory = {'schema': 'af.contract-inventory/1'}
+    for group, identity in (('families', 'name'), ('requests', 'worker')):
+        rows = []
+        for key, record in sorted(records['contract-' + group].items()):
+            row = json.loads(record['body'])
+            if row.get(identity) != key:
+                raise ValueError(f'{key}: contract {group} record changes its identity')
+            rows.append(row)
+        inventory[group] = rows
+    return inventory
+
+
 def check(root=ROOT):
-    inventory = json.loads((root / 'scripts/contract-inventory.json').read_text())
+    inventory = declaration(root)
     if set(inventory) != {'schema', 'families', 'requests'} or inventory['schema'] != 'af.contract-inventory/1':
         raise ValueError('invalid contract inventory')
     documents = discover(root)
@@ -179,9 +198,13 @@ def check(root=ROOT):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, default=ROOT)
+    parser.add_argument('--json', action='store_true', help='print the resolved ownership declaration')
     args = parser.parse_args()
     started = time.monotonic()
     try:
+        if args.json:
+            print(devrec_records.json_bytes(declaration(args.root)).decode(), end='')
+            return 0
         check(args.root)
     except (ValueError, OSError, json.JSONDecodeError) as error:
         print(f'contract inventory refused: {error}', file=sys.stderr)

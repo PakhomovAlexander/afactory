@@ -870,24 +870,43 @@ pub fn af_claim(parent: &Path, pid: u32) -> PathBuf {
     claim
 }
 
-/// A narrowly injected libc account resolver, not an AF production override. Tests exercise
-/// the actual getpwuid_r path for an unmapped numeric UID and I/O errors without host changes.
-#[cfg(target_os = "linux")]
-pub fn account_resolver(directory: &Path) -> PathBuf {
-    let library = directory.join("account-resolver.so");
-    let source = workspace().join("fixtures/task-wake-probe/account-resolver.c");
-    let output = Command::new("cc")
-        .args(["-shared", "-fPIC", "-Wall", "-Wextra", "-Werror"])
-        .arg(source)
-        .args(["-ldl", "-o"])
-        .arg(&library)
+/// Copy a quiescent checkout or Store with independent files and preserved modes.
+pub fn copy_fixture(source: &Path, destination: &Path) {
+    let output = Command::new("cp")
+        .arg("-a")
+        .args([source, destination])
         .output()
         .unwrap();
     assert!(
         output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        "copying {}: {}",
+        source.display(),
+        err(&output)
     );
+}
+
+/// A narrowly injected libc account resolver, not an AF production override. Tests exercise
+/// the actual getpwuid_r path for an unmapped numeric UID and I/O errors without host changes.
+/// Compile once per process and keep each caller's library at its original fixture location.
+#[cfg(target_os = "linux")]
+pub fn account_resolver(directory: &Path) -> PathBuf {
+    static COMPILED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let compiled = COMPILED.get_or_init(|| {
+        let home = private_home_env()[0].1.clone();
+        let library = home.join("account-resolver.so");
+        let source = workspace().join("fixtures/task-wake-probe/account-resolver.c");
+        let output = Command::new("cc")
+            .args(["-shared", "-fPIC", "-Wall", "-Wextra", "-Werror"])
+            .arg(source)
+            .args(["-ldl", "-o"])
+            .arg(&library)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", err(&output));
+        library
+    });
+    let library = directory.join("account-resolver.so");
+    std::fs::copy(compiled, &library).unwrap();
     library
 }
 

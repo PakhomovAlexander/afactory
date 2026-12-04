@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-process-concurrent_pipes-5cd2b6792b14",
+  "name": "tests-binaries-af-process-concurrent_pipes-5cd2b6792b14",
+  "kind": "docs",
+  "title": "tests-binaries af-process::concurrent_pipes",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-process::concurrent_pipes"
+  }
+}

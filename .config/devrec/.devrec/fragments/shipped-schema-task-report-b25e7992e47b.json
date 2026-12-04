@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-task-report-b25e7992e47b",
+  "name": "shipped-schema-task-report-b25e7992e47b",
+  "kind": "docs",
+  "title": "shipped-schema task-report",
+  "body": "{\"path\": \"task-report-v4.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "task-report"
+  }
+}

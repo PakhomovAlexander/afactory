@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-scenario-ci-notification-evidence-e1f139811bd6",
+  "name": "shipped-schema-scenario-ci-notification-evidence-e1f139811bd6",
+  "kind": "docs",
+  "title": "shipped-schema scenario-ci-notification-evidence",
+  "body": "{\"path\": \"scenario-ci-notification-evidence-v2.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "scenario-ci-notification-evidence"
+  }
+}

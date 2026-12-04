@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-provider_detect-8da101634b03",
+  "name": "tests-modules-af-it-provider_detect-8da101634b03",
+  "kind": "docs",
+  "title": "tests-modules af::it provider_detect",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it provider_detect"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-ignored-af-process-sample-tests-a_namespace_init_kills_and_verifies_a_new_sessio-0d696176ce51",
+  "name": "tests-ignored-af-process-sample-tests-a_namespace_init_kills_and_verifies_a_new_sessio-0d696176ce51",
+  "kind": "docs",
+  "title": "tests-ignored af-process sample::tests::a_namespace_init_kills_and_verifies_a_new_session_escape",
+  "body": "\"namespace-child\"",
+  "metadata": {
+    "family": "tests-ignored",
+    "key": "af-process sample::tests::a_namespace_init_kills_and_verifies_a_new_session_escape"
+  }
+}

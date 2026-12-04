@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-nightly-job-v1-json-38078277753e",
+  "name": "release-feature-schemas-nightly-job-v1-json-38078277753e",
+  "kind": "docs",
+  "title": "release-feature schemas/nightly-job-v1.json",
+  "body": "[\"af/nightly-job@1\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/nightly-job-v1.json"
+  }
+}

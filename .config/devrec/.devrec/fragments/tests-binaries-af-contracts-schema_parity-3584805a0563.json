@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-contracts-schema_parity-3584805a0563",
+  "name": "tests-binaries-af-contracts-schema_parity-3584805a0563",
+  "kind": "docs",
+  "title": "tests-binaries af-contracts::schema_parity",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-contracts::schema_parity"
+  }
+}

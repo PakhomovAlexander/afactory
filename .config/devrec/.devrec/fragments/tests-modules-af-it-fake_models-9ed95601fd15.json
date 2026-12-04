@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-fake_models-9ed95601fd15",
+  "name": "tests-modules-af-it-fake_models-9ed95601fd15",
+  "kind": "docs",
+  "title": "tests-modules af::it fake_models",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it fake_models"
+  }
+}

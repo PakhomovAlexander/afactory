@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-scenario-store-v18-json-f8d166dab150",
+  "name": "release-feature-schemas-scenario-store-v18-json-f8d166dab150",
+  "kind": "docs",
+  "title": "release-feature schemas/scenario-store-v18.json",
+  "body": "[\"af/scenario-store@18\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/scenario-store-v18.json"
+  }
+}

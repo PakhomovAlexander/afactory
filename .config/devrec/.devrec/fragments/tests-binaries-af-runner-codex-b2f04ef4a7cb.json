@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-runner-codex-b2f04ef4a7cb",
+  "name": "tests-binaries-af-runner-codex-b2f04ef4a7cb",
+  "kind": "docs",
+  "title": "tests-binaries af-runner-codex",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-runner-codex"
+  }
+}

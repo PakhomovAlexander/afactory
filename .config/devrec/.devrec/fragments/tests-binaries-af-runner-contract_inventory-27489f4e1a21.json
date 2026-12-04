@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-runner-contract_inventory-27489f4e1a21",
+  "name": "tests-binaries-af-runner-contract_inventory-27489f4e1a21",
+  "kind": "docs",
+  "title": "tests-binaries af-runner::contract_inventory",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-runner::contract_inventory"
+  }
+}

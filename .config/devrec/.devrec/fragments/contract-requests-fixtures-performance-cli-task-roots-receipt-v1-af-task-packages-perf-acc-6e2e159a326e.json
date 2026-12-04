@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-performance-cli-task-roots-receipt-v1-af-task-packages-perf-acc-6e2e159a326e",
+  "name": "contract-requests-fixtures-performance-cli-task-roots-receipt-v1-af-task-packages-perf-acc-6e2e159a326e",
+  "kind": "docs",
+  "title": "contract-requests fixtures/performance/cli/task-roots/receipt-v1/.af/task-packages/perf/accept/worker.toml",
+  "body": "{\"worker\": \"fixtures/performance/cli/task-roots/receipt-v1/.af/task-packages/perf/accept/worker.toml\", \"outputs\": {}, \"strict\": false, \"reason\": \"negative fixture deliberately lacks its model-authored output schema; package admission must refuse\", \"canonical\": {}, \"excluded_outputs\": {\"result\": {\"artifact_type\": \"af/TaskEvaluation@1\", \"reason\": \"negative receipt fixture intentionally lacks output schema; not an executable Worker contract\"}}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/performance/cli/task-roots/receipt-v1/.af/task-packages/perf/accept/worker.toml"
+  }
+}

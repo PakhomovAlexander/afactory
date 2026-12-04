@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "cli-topic-start-cced28c6dc3f",
+  "name": "cli-topic-start-cced28c6dc3f",
+  "kind": "docs",
+  "title": "cli-topic start",
+  "body": "{\"order\": 0, \"description\": \"The first run in four steps: Provider, onboard, commit, review\", \"constant\": \"START\"}",
+  "metadata": {
+    "family": "cli-topic",
+    "key": "start"
+  }
+}

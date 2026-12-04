@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-review-decision-context-45e4ec1f80af",
+  "name": "shipped-schema-review-decision-context-45e4ec1f80af",
+  "kind": "docs",
+  "title": "shipped-schema review-decision-context",
+  "body": "{\"path\": \"review-decision-context-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "review-decision-context"
+  }
+}

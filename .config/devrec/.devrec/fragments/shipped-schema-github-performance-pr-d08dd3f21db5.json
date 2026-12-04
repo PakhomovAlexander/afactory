@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-github-performance-pr-d08dd3f21db5",
+  "name": "shipped-schema-github-performance-pr-d08dd3f21db5",
+  "kind": "docs",
+  "title": "shipped-schema github-performance-pr",
+  "body": "{\"path\": \"github-performance-pr-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "github-performance-pr"
+  }
+}

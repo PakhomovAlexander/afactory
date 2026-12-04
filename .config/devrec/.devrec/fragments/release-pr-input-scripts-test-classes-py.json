@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-pr-input-scripts-test-classes-py",
+  "name": "release-pr-input-scripts-test-classes-py",
+  "kind": "docs",
+  "title": "release-pr-input scripts/test-classes.py",
+  "body": "\"file\"",
+  "metadata": {
+    "family": "release-pr-input",
+    "key": "scripts/test-classes.py"
+  }
+}

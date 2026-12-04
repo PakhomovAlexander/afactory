@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-scenario-git-workspace-py-4d73f7239900",
+  "name": "tests-scripts-test-scenario-git-workspace-py-4d73f7239900",
+  "kind": "docs",
+  "title": "tests-scripts test-scenario-git-workspace.py",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-scenario-git-workspace.py"
+  }
+}

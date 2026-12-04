@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-issue-workflows-task-packages-backlog-triage-verifier-worker-to-c3ec9da29eb6",
+  "name": "contract-requests-fixtures-issue-workflows-task-packages-backlog-triage-verifier-worker-to-c3ec9da29eb6",
+  "kind": "docs",
+  "title": "contract-requests fixtures/issue-workflows/task-packages/backlog/triage-verifier/worker.toml",
+  "body": "{\"worker\": \"fixtures/issue-workflows/task-packages/backlog/triage-verifier/worker.toml\", \"outputs\": {\"result\": \"fixtures/issue-workflows/task-packages/backlog/triage-verifier/outputs/result.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"result\": \"schemas/report-evaluation-v1.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/issue-workflows/task-packages/backlog/triage-verifier/worker.toml"
+  }
+}

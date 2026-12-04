@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-prereqs-py-94de4d13b2e5",
+  "name": "tests-scripts-test-prereqs-py-94de4d13b2e5",
+  "kind": "docs",
+  "title": "tests-scripts test-prereqs.py",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-prereqs.py"
+  }
+}

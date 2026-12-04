@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-telemetry-it-redaction-3528ac9a1bf4",
+  "name": "tests-modules-af-telemetry-it-redaction-3528ac9a1bf4",
+  "kind": "docs",
+  "title": "tests-modules af-telemetry::it redaction",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-telemetry::it redaction"
+  }
+}

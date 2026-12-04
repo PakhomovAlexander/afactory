@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "cli-topic-exit-codes-ef088bb0b293",
+  "name": "cli-topic-exit-codes-ef088bb0b293",
+  "kind": "docs",
+  "title": "cli-topic exit-codes",
+  "body": "{\"order\": 5, \"description\": \"What every exit code means\", \"constant\": \"EXIT_CODES\"}",
+  "metadata": {
+    "family": "cli-topic",
+    "key": "exit-codes"
+  }
+}

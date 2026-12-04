@@ -1,7 +1,7 @@
 //! The fast contract gate exercises actual shipped whole Worker requests, not leaf guesses.
 use af_runner::task::{WorkerContract, WorkerRequest, reply_schema};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, process::Command};
 
 fn root() -> PathBuf {
     std::env::var_os("AF_WORKSPACE_ROOT")
@@ -16,7 +16,17 @@ fn read(path: &str) -> Value {
 
 #[test]
 fn inventory_schemas_compile_and_shipped_whole_requests_have_reviewed_projection_modes() {
-    let inventory = read("scripts/contract-inventory.json");
+    let output = Command::new("python3")
+        .args(["-I", "scripts/contract-inventory.py", "--json"])
+        .current_dir(root())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let inventory: Value = serde_json::from_slice(&output.stdout).unwrap();
     let paths: Vec<_> = inventory["families"]
         .as_array()
         .unwrap()

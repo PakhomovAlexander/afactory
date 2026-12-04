@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-findings-sarif-56232ed4fe73",
+  "name": "shipped-schema-findings-sarif-56232ed4fe73",
+  "kind": "docs",
+  "title": "shipped-schema findings-sarif",
+  "body": "{\"path\": \"findings-sarif-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "findings-sarif"
+  }
+}

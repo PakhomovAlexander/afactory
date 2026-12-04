@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-provider-api-985c2257b012",
+  "name": "tests-binaries-af-provider-api-985c2257b012",
+  "kind": "docs",
+  "title": "tests-binaries af-provider-api",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-provider-api"
+  }
+}

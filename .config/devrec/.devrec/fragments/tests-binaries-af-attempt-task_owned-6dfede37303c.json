@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-attempt-task_owned-6dfede37303c",
+  "name": "tests-binaries-af-attempt-task_owned-6dfede37303c",
+  "kind": "docs",
+  "title": "tests-binaries af-attempt::task_owned",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-attempt::task_owned"
+  }
+}

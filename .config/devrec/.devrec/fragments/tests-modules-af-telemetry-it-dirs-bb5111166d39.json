@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-telemetry-it-dirs-bb5111166d39",
+  "name": "tests-modules-af-telemetry-it-dirs-bb5111166d39",
+  "kind": "docs",
+  "title": "tests-modules af-telemetry::it dirs",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af-telemetry::it dirs"
+  }
+}

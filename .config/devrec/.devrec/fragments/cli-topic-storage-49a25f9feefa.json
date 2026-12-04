@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "cli-topic-storage-49a25f9feefa",
+  "name": "cli-topic-storage-49a25f9feefa",
+  "kind": "docs",
+  "title": "cli-topic storage",
+  "body": "{\"order\": 13, \"description\": \"The disk af keeps between runs, and the [storage] table\", \"constant\": \"STORAGE\"}",
+  "metadata": {
+    "family": "cli-topic",
+    "key": "storage"
+  }
+}

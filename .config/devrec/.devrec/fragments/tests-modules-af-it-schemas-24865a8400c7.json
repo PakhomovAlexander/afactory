@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-schemas-24865a8400c7",
+  "name": "tests-modules-af-it-schemas-24865a8400c7",
+  "kind": "docs",
+  "title": "tests-modules af::it schemas",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it schemas"
+  }
+}

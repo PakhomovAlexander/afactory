@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-performance-cli-default-light-smoke-repo-af-task-packages-defau-c499ee02148a",
+  "name": "contract-requests-fixtures-performance-cli-default-light-smoke-repo-af-task-packages-defau-c499ee02148a",
+  "kind": "docs",
+  "title": "contract-requests fixtures/performance/cli/default-light-smoke/repo/.af/task-packages/default-light/correctness/worker.toml",
+  "body": "{\"worker\": \"fixtures/performance/cli/default-light-smoke/repo/.af/task-packages/default-light/correctness/worker.toml\", \"outputs\": {\"result\": \"fixtures/performance/cli/default-light-smoke/repo/.af/task-packages/default-light/correctness/outputs/result.schema.json\"}, \"strict\": false, \"reason\": \"result: untyped schema remains kernel-owned\", \"canonical\": {\"result\": \"fixtures/performance/cli/default-light-smoke/repo/.af/task-packages/default-light/correctness/outputs/result.schema.json\"}, \"excluded_outputs\": {}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/performance/cli/default-light-smoke/repo/.af/task-packages/default-light/correctness/worker.toml"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-schemas-scenario-list-v12-json-ced9af57bc8f",
+  "name": "release-feature-schemas-scenario-list-v12-json-ced9af57bc8f",
+  "kind": "docs",
+  "title": "release-feature schemas/scenario-list-v12.json",
+  "body": "[\"af/scenario-list@12\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "schemas/scenario-list-v12.json"
+  }
+}

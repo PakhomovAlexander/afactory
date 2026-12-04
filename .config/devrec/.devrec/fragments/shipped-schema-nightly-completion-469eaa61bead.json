@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-nightly-completion-469eaa61bead",
+  "name": "shipped-schema-nightly-completion-469eaa61bead",
+  "kind": "docs",
+  "title": "shipped-schema nightly-completion",
+  "body": "{\"path\": \"nightly-completion-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "nightly-completion"
+  }
+}

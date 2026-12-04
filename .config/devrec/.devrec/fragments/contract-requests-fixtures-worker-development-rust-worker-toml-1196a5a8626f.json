@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "contract-requests-fixtures-worker-development-rust-worker-toml-1196a5a8626f",
+  "name": "contract-requests-fixtures-worker-development-rust-worker-toml-1196a5a8626f",
+  "kind": "docs",
+  "title": "contract-requests fixtures/worker-development/rust/worker.toml",
+  "body": "{\"worker\": \"fixtures/worker-development/rust/worker.toml\", \"outputs\": {\"report\": \"fixtures/worker-development/rust/outputs/report.schema.json\"}, \"strict\": true, \"reason\": \"all output ports have a bounded strict projection; full constraints stay kernel-owned\", \"canonical\": {\"report\": \"fixtures/worker-development/rust/outputs/report.schema.json\"}, \"excluded_outputs\": {\"candidate\": {\"artifact_type\": \"af/CandidateTree@1\", \"reason\": \"kernel-sealed candidate; never a Worker JSON output\"}, \"cache_out\": {\"artifact_type\": \"review.kernel/BuildCache@2\", \"reason\": \"kernel-owned declared development cache output\"}}}",
+  "metadata": {
+    "family": "contract-requests",
+    "key": "fixtures/worker-development/rust/worker.toml"
+  }
+}

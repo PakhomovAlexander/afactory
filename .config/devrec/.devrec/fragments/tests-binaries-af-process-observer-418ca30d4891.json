@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-process-observer-418ca30d4891",
+  "name": "tests-binaries-af-process-observer-418ca30d4891",
+  "kind": "docs",
+  "title": "tests-binaries af-process::observer",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-process::observer"
+  }
+}

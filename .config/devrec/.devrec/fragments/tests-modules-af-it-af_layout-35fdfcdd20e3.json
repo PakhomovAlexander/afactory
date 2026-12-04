@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-af_layout-35fdfcdd20e3",
+  "name": "tests-modules-af-it-af_layout-35fdfcdd20e3",
+  "kind": "docs",
+  "title": "tests-modules af::it af_layout",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it af_layout"
+  }
+}

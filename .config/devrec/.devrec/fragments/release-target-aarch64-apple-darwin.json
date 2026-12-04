@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-target-aarch64-apple-darwin",
+  "name": "release-target-aarch64-apple-darwin",
+  "kind": "docs",
+  "title": "release-target aarch64-apple-darwin",
+  "body": "{\"cross\": \"none\", \"order\": 10, \"os\": \"macos-latest\"}",
+  "metadata": {
+    "family": "release-target",
+    "key": "aarch64-apple-darwin"
+  }
+}

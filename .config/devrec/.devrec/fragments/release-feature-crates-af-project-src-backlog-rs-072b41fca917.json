@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "release-feature-crates-af-project-src-backlog-rs-072b41fca917",
+  "name": "release-feature-crates-af-project-src-backlog-rs-072b41fca917",
+  "kind": "docs",
+  "title": "release-feature crates/af-project/src/backlog.rs",
+  "body": "[\"EventType::BacklogRecordStoredV2\", \"pub fn record_backlog_report\", \"pub fn verified_backlog\"]",
+  "metadata": {
+    "family": "release-feature",
+    "key": "crates/af-project/src/backlog.rs"
+  }
+}

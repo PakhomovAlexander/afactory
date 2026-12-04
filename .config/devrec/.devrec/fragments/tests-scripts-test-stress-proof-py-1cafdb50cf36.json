@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-stress-proof-py-1cafdb50cf36",
+  "name": "tests-scripts-test-stress-proof-py-1cafdb50cf36",
+  "kind": "docs",
+  "title": "tests-scripts test-stress-proof.py",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-stress-proof.py"
+  }
+}

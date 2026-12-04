@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-scenario-task-template-075a6139db73",
+  "name": "shipped-schema-scenario-task-template-075a6139db73",
+  "kind": "docs",
+  "title": "shipped-schema scenario-task-template",
+  "body": "{\"path\": \"scenario-task-template-v2.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "scenario-task-template"
+  }
+}

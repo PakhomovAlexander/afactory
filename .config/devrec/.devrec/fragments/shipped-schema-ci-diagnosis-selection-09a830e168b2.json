@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-ci-diagnosis-selection-09a830e168b2",
+  "name": "shipped-schema-ci-diagnosis-selection-09a830e168b2",
+  "kind": "docs",
+  "title": "shipped-schema ci-diagnosis-selection",
+  "body": "{\"path\": \"ci-diagnosis-selection-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "ci-diagnosis-selection"
+  }
+}

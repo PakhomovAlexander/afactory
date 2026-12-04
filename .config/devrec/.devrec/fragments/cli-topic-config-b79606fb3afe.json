@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "cli-topic-config-b79606fb3afe",
+  "name": "cli-topic-config-b79606fb3afe",
+  "kind": "docs",
+  "title": "cli-topic config",
+  "body": "{\"order\": 2, \"description\": \"How af is configured\", \"constant\": \"CONFIG\"}",
+  "metadata": {
+    "family": "cli-topic",
+    "key": "config"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-dev-release-py-d69131396ba6",
+  "name": "tests-scripts-test-dev-release-py-d69131396ba6",
+  "kind": "docs",
+  "title": "tests-scripts test-dev-release.py",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-dev-release.py"
+  }
+}

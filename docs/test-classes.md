@@ -28,7 +28,7 @@ modules/scripts and the actual nextest inventory, never from historical run tota
 | uix | CLI/TUI interaction, output, help, errors and navigation | `cli_surface`, `help_hygiene`, `task_file_errors`, `tui` |
 | perf | Measurement, the performance laboratory and expensive performance integration checks | `perf_kernel_measure` refusal checks, `perf_probe`, optimizer and telemetry overhead tests |
 
-`.config/test-classes.json` is the versioned, reviewable ownership catalog. Consolidated integration
+The [DevRec test-class records](../.config/devrec/README.md) define the reviewed catalog. Consolidated integration
 binaries list every top-level module explicitly, including fixture-only modules. Adding or removing
 a module requires a catalog update even when that module currently has no tests. Standalone binaries
 are registered explicitly. A newly introduced binary fails the compiled inventory audit. Registered
@@ -109,11 +109,66 @@ assertion or deadline changes.
 Standalone `make test` retains both Rust runner modes. The selected class entry and its timing
 attribution remain unchanged; the phase repair applies to full `make check` and the fast Task gate.
 
+When a local Task gate selects perf, the perf class uses the same development harness preflight
+as the Task's base checks. This verifies the reviewed binding and checks a scratch projection
+of the sealed source. Ordinary and release validation retain release-aware harness preflight.
+
 Ignored tests retain the previous policy. Benchmarks, child-process helpers and namespace-only probes
 are inventoried as ignored, never silently promoted or discarded. Live container probes are an explicit
 e2e job on Linux; missing Docker fails it. `make review-kernel-container-probes` runs exactly the three
 existing probe selections, including their ignored tests. They remain outside default local
 `make check`, as before; selective e2e execution includes them and requires a live daemon.
+
+## Authoring classification records
+
+Add an independent DevRec fragment for each new catalog entry. Use the nextest binary ID and
+the test or module name exactly as nextest reports them. Use the script filename without
+`scripts/` for top-level Python tests.
+
+| `metadata.family` | `metadata.key` | JSON value in `body` |
+| --- | --- | --- |
+| `tests-modules` | `<binary-id> <top-level-module>` for a consolidated integration binary | Class |
+| `tests-binaries` | `<binary-id>` for a standalone binary or a component binary with a default class | Class |
+| `tests-overrides` | `<binary-id> <test-name-prefix>` within a component binary | Class |
+| `tests-exact` | `<binary-id> <full-test-name>` for a single-test override | Class |
+| `tests-scripts` | `<script-filename>` | Class |
+| `tests-ignored` | `<binary-id> <full-test-name>` | Reviewed ignore reason |
+
+Classes are `functional`, `e2e`, `uix` and `perf`. Every ignored test needs both a class
+through the normal rules and a `tests-ignored` record. The allowed reasons are
+`live-container`, `live-provider`, `namespace-child`, `manual-measurement` and
+`subprocess-helper`. For example, set `"body": "\"live-provider\""` for a reviewed
+live-provider test.
+
+For example, to classify a new `module_name` integration module as functional, save this as a
+temporary input named `.config/devrec/classification-input.json`:
+
+```json
+{
+  "schema_version": 1,
+  "kind": "docs",
+  "title": "Classify the module_name integration module",
+  "body": "\"functional\"",
+  "metadata": {"family": "tests-modules", "key": "af::it module_name"}
+}
+```
+
+From the AF repository root, use the pinned DevRec CLI:
+
+```sh
+devrec="$(python3 -I scripts/devrec_records.py)"
+"$devrec" --root .config/devrec new classification-input.json
+"$devrec" --root .config/devrec check
+python3 -I scripts/test-classes.py catalog
+```
+
+Remove the temporary input and commit the generated file under
+`.config/devrec/.devrec/fragments/`. To change an existing entry, keep its family and key,
+set `revises` to the current record ID and `revision` to its revision plus one, and use
+`revise` in place of `new`. The [DevRec record guide](../.config/devrec/README.md)
+covers offline provisioning and conflict resolution. Run `python3 -I scripts/test-classes.py audit`
+to check source declarations. Validation also checks the projected classifications and ignore
+reasons against the compiled nextest inventory.
 
 ## Quarantine
 
@@ -501,8 +556,10 @@ existing reusable validator with `release: true`, without running the publishing
 It changes no production default. Dispatch it with the explicit `profile` choice `fast` or
 `full`; fast selects functional/e2e/uix and reports perf **NOT RUN**, while full selects all
 four classes. Both choices run the selected classes and mandatory base checks on Linux and
-macOS. The validator retains its live Linux container probes, selected perf companions,
-artifact admission and fail-closed aggregates.
+macOS. Proof runs on development branches use the harness checks for development checkouts,
+and PR proof runs check the PR base. Only the release workflow requests frozen harness
+provenance after resolving a release tag. The validator retains its live Linux container probes,
+selected perf companions, artifact admission and fail-closed aggregates.
 
 Before merge, the workflow accepts only `pull_request` events whose changed paths include
 this proof workflow itself, with exactly one explicit `release:fast` or `release:full` label.

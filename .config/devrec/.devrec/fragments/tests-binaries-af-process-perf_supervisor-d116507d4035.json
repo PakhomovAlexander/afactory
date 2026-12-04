@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-process-perf_supervisor-d116507d4035",
+  "name": "tests-binaries-af-process-perf_supervisor-d116507d4035",
+  "kind": "docs",
+  "title": "tests-binaries af-process::perf_supervisor",
+  "body": "\"perf\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-process::perf_supervisor"
+  }
+}

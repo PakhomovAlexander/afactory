@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-adr-py-12494fceb35e",
+  "name": "tests-scripts-test-adr-py-12494fceb35e",
+  "kind": "docs",
+  "title": "tests-scripts test-adr.py",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-adr.py"
+  }
+}

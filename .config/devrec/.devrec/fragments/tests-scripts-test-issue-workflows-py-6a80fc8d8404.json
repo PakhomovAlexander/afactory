@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-issue-workflows-py-6a80fc8d8404",
+  "name": "tests-scripts-test-issue-workflows-py-6a80fc8d8404",
+  "kind": "docs",
+  "title": "tests-scripts test-issue-workflows.py",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-issue-workflows.py"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-performance-pr-proof-request-dedd385a758b",
+  "name": "shipped-schema-performance-pr-proof-request-dedd385a758b",
+  "kind": "docs",
+  "title": "shipped-schema performance-pr-proof-request",
+  "body": "{\"path\": \"performance-pr-proof-request-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "performance-pr-proof-request"
+  }
+}

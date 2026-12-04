@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-modules-af-it-provider_onboarding-ae6aeae940cb",
+  "name": "tests-modules-af-it-provider_onboarding-ae6aeae940cb",
+  "kind": "docs",
+  "title": "tests-modules af::it provider_onboarding",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-modules",
+    "key": "af::it provider_onboarding"
+  }
+}

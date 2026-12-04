@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-process-escaped_descendants-f61897faac14",
+  "name": "tests-binaries-af-process-escaped_descendants-f61897faac14",
+  "kind": "docs",
+  "title": "tests-binaries af-process::escaped_descendants",
+  "body": "\"e2e\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-process::escaped_descendants"
+  }
+}

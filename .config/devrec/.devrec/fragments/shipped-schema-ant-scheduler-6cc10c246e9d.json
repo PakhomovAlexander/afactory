@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "shipped-schema-ant-scheduler-6cc10c246e9d",
+  "name": "shipped-schema-ant-scheduler-6cc10c246e9d",
+  "kind": "docs",
+  "title": "shipped-schema ant-scheduler",
+  "body": "{\"path\": \"ant-scheduler-v1.json\"}",
+  "metadata": {
+    "family": "shipped-schema",
+    "key": "ant-scheduler"
+  }
+}
