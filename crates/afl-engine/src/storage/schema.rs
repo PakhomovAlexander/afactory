@@ -1,5 +1,5 @@
 use super::path::{Location, SIDECARS, regular};
-use super::{Error, Result, STORE_ID};
+use super::{Error, Result, STORE_ID, Store};
 use nix::sys::stat::{FileStat, fstat};
 use rusqlite::{Connection, MAIN_DB, OpenFlags, TransactionBehavior};
 use std::fs::{File, OpenOptions, Permissions};
@@ -68,45 +68,39 @@ const SCHEMA: &[&str] = &[
     "CREATE UNIQUE INDEX effect_receipt ON decision_uses (authority_id, effect_id)",
 ];
 
-fn connect(path: &Path, access: OpenFlags, option: Option<&str>) -> Result<Connection> {
-    // Linux's Unix VFS expands the kernel's /proc/self/fd link in xFullPathname.
-    // Compare the resolved path with the held directory before asking SQLite to
-    // read pages or open any companion files.
-    let flags = if cfg!(target_os = "linux") {
-        access
-    } else {
-        access | OpenFlags::SQLITE_OPEN_NOFOLLOW
-    };
-    let conn = match option {
-        Some(option) => {
-            use std::fmt::Write as _;
+fn connect(
+    path: &Path,
+    access: OpenFlags,
+    immutable: bool,
+    _identity: &FileStat,
+) -> Result<Connection> {
+    let mut flags = access | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let mut uri = String::new();
+    let filename = if immutable || cfg!(target_os = "linux") {
+        use std::fmt::Write as _;
 
-            let mut uri = String::from("file:");
-            for byte in path.as_os_str().as_encoded_bytes() {
-                write!(&mut uri, "%{byte:02x}").expect("writing to String cannot fail");
-            }
-            uri.push('?');
-            uri.push_str(option);
-            Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
+        uri.push_str("file:");
+        for byte in path.as_os_str().as_encoded_bytes() {
+            write!(&mut uri, "%{byte:02x}").expect("writing to String cannot fail");
         }
-        None => Connection::open_with_flags(path, flags)?,
+        write!(&mut uri, "?immutable={}", u8::from(immutable))
+            .expect("writing to String cannot fail");
+        #[cfg(target_os = "linux")]
+        write!(
+            &mut uri,
+            "&afl_device={}&afl_inode={}",
+            _identity.st_dev, _identity.st_ino
+        )
+        .expect("writing to String cannot fail");
+        flags |= OpenFlags::SQLITE_OPEN_URI;
+        Path::new(&uri)
+    } else {
+        path
     };
     #[cfg(target_os = "linux")]
-    {
-        let parent = path.parent().ok_or(Error::Invalid("Store path"))?;
-        let expected = std::fs::read_link(parent)?
-            .join(path.file_name().ok_or(Error::Invalid("Store filename"))?);
-        let expected_path = expected.as_os_str().as_encoded_bytes();
-        let matching_path = conn.query_row("PRAGMA database_list", [], |row| {
-            Ok(matches!(
-                row.get_ref(2)?,
-                rusqlite::types::ValueRef::Text(path) if path == expected_path
-            ))
-        })?;
-        if !matching_path {
-            return Err(Error::Invalid("changed Store directory"));
-        }
-    }
+    let conn = Connection::open_with_flags_and_vfs(filename, flags, "afl-anchored")?;
+    #[cfg(not(target_os = "linux"))]
+    let conn = Connection::open_with_flags(filename, flags)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "trusted_schema", false)?;
     Ok(conn)
@@ -116,11 +110,11 @@ fn sync(file: &File) -> io::Result<()> {
     nix::unistd::fsync(file).map_err(io::Error::from)
 }
 
-pub(super) fn create(path: &Path) -> Result<Connection> {
+pub(super) fn create(path: &Path) -> Result<Store> {
     create_admitted(&Location::admit(path)?)
 }
 
-fn create_admitted(location: &Location) -> Result<Connection> {
+fn create_admitted(location: &Location) -> Result<Store> {
     for suffix in std::iter::once("").chain(SIDECARS) {
         if location.stat(suffix)?.is_some() {
             return Err(Error::AlreadyExists);
@@ -134,7 +128,13 @@ fn create_admitted(location: &Location) -> Result<Connection> {
     let staged = tempfile::Builder::new()
         .prefix(".afl-store-")
         .tempfile_in(&directory)?;
-    let mut conn = connect(staged.path(), OpenFlags::SQLITE_OPEN_READ_WRITE, None)?;
+    let identity = fstat(staged.as_file()).map_err(io::Error::from)?;
+    let mut conn = connect(
+        staged.path(),
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+        false,
+        &identity,
+    )?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for statement in SCHEMA {
@@ -163,11 +163,11 @@ fn create_admitted(location: &Location) -> Result<Connection> {
     open_admitted(location)
 }
 
-pub(super) fn open(path: &Path) -> Result<Connection> {
+pub(super) fn open(path: &Path) -> Result<Store> {
     open_admitted(&Location::admit(path)?)
 }
 
-fn open_admitted(location: &Location) -> Result<Connection> {
+fn open_admitted(location: &Location) -> Result<Store> {
     let identity = location
         .stat("")?
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
@@ -180,7 +180,7 @@ fn open_admitted(location: &Location) -> Result<Connection> {
     // Sync the parent before any handle can acknowledge a durable operation.
     sync(&location.directory)?;
     check_entries(location, &identity)?;
-    let conn = connect(&path, OpenFlags::SQLITE_OPEN_READ_WRITE, None)?;
+    let conn = connect(&path, OpenFlags::SQLITE_OPEN_READ_WRITE, false, &identity)?;
     check_entries(location, &identity)?;
     if conn.is_readonly(MAIN_DB)? {
         return Err(Error::NotPrivate);
@@ -191,7 +191,10 @@ fn open_admitted(location: &Location) -> Result<Connection> {
     }
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "foreign_keys", true)?;
-    Ok(conn)
+    Ok(Store {
+        conn,
+        _directory: location.directory.clone(),
+    })
 }
 
 fn validate_admission(location: &Location, path: &Path, identity: &FileStat) -> Result<()> {
@@ -209,7 +212,7 @@ fn validate_admission(location: &Location, path: &Path, identity: &FileStat) -> 
         // SQLite owns the main descriptor and defers closing it while the
         // process has live SQLite locks on the inode. The immutable connection
         // reads the checkpointed file without attaching to its WAL or SHM.
-        let mut main = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY, Some("immutable=1"))?;
+        let mut main = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY, true, identity)?;
         let validation = match wal.as_ref() {
             Some(wal) => validate_with_wal(location, &mut main, wal),
             None => validate(&mut main, true).map(Some),
@@ -383,6 +386,31 @@ fn check_private(stat: &FileStat) -> Result<()> {
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sqlite_refuses_a_main_file_with_a_different_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("store.sqlite");
+        drop(create(&path).unwrap());
+        let location = Location::admit(&path).unwrap();
+        let identity = location.stat("").unwrap().unwrap();
+
+        let replacement = temp.path().join("replacement.sqlite");
+        drop(create(&replacement).unwrap());
+        std::fs::rename(replacement, &path).unwrap();
+        let anchored = location.anchored_directory().unwrap().join(location.name());
+        assert!(matches!(
+            connect(
+                &anchored,
+                OpenFlags::SQLITE_OPEN_READ_WRITE,
+                false,
+                &identity
+            ),
+            Err(Error::Sqlite(_)),
+        ));
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn admission_survives_parent_rename_before_staging_and_opening() {

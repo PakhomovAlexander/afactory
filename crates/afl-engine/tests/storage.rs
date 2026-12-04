@@ -103,12 +103,19 @@ fn store_reopens_across_macos_system_aliases() {
     let var = if physical.starts_with("/private/var") {
         None
     } else {
-        let output = std::process::Command::new("/usr/bin/getconf")
-            .arg("DARWIN_USER_TEMP_DIR")
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        let path = std::str::from_utf8(&output.stdout).unwrap().trim();
+        // A gate can supply a writable scratch directory under /private/var
+        // when the system user temp directory is outside its writable roots.
+        let scratch = std::env::var_os("AF_CHECK_SCRATCH")
+            .and_then(|path| fs::canonicalize(path).ok())
+            .filter(|path| path.starts_with("/private/var"));
+        let path = scratch.unwrap_or_else(|| {
+            let output = std::process::Command::new("/usr/bin/getconf")
+                .arg("DARWIN_USER_TEMP_DIR")
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            std::str::from_utf8(&output.stdout).unwrap().trim().into()
+        });
         Some(tempfile::tempdir_in(path).unwrap())
     };
     let var_path = match var.as_ref() {
@@ -432,7 +439,7 @@ fn schema_changed_in_uncheckpointed_wal_is_refused_without_changes() {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn live_store_follows_its_directory_after_rename() {
     let dir = tempdir().unwrap();
@@ -443,17 +450,31 @@ fn live_store_follows_its_directory_after_rename() {
 
     fs::rename(&original, &moved).unwrap();
     fs::create_dir(&original).unwrap();
+    let mut unrelated = Store::create(original.join("store.sqlite")).unwrap();
+    unrelated.record_run("unrelated", &header()).unwrap();
+    drop(unrelated);
     fs::write(original.join("store.sqlite-wal"), b"unrelated").unwrap();
     let before = fingerprint(&original);
     store.record_run("run-1", &header()).unwrap();
-    assert_eq!(
-        Store::open(moved.join("store.sqlite"))
+    let moved_database = moved.join("store.sqlite");
+    let mut peer = Store::open(&moved_database).unwrap();
+    assert_eq!(peer.run("run-1").unwrap(), Some(header()));
+    for suffix in ["", "-wal", "-shm"] {
+        let mode = fs::metadata(moved.join(format!("store.sqlite{suffix}")))
             .unwrap()
-            .run("run-1")
-            .unwrap(),
-        Some(header()),
-    );
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
     drop(store);
+    peer.record_run("run-2", &header()).unwrap();
+    drop(peer);
+    assert_eq!(fs::read_dir(&moved).unwrap().count(), 1);
+
+    let reopened = Store::open(moved_database).unwrap();
+    assert_eq!(reopened.run("run-1").unwrap(), Some(header()));
+    assert_eq!(reopened.run("run-2").unwrap(), Some(header()));
     assert_eq!(fingerprint(&original), before);
 }
 

@@ -418,6 +418,8 @@ dependencies = [
 name = "afl-engine"
 version = "0.15.3-rc.9"
 dependencies = [
+ "cc",
+ "libsqlite3-sys",
  "nix 0.31.3",
  "rusqlite",
  "tempfile",
