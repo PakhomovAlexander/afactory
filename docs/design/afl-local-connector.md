@@ -39,6 +39,17 @@ buffering past it, then receives the descriptors in `ancillary_index` order with
 `receive_descriptors`. The child receives no host pathname for these mounts.
 
 The connector currently accepts pure and read-only subprocess operations.
-Overlay execution, patch sealing, legacy Provider composition and reconcilable
-mutations remain unavailable. Each platform requires independent execution of
-the confinement probes before qualification.
+It rejects `@std/agent.run@1` before starting a subprocess, including when a
+custom operation table declares that name. The Unix socket's permit callback
+can consume one exact HTTPS GET, which cannot carry a provider inference request.
+A provider route requires a host-verified pinned harness and signed authority for
+the exact inference operation and resource, with authentication confined to the
+host broker.
+
+The legacy Task adapters use Codex `exec`, Claude stream JSON, a Pi SDK host
+with a selected auth context, and Antigravity stream JSON. The existing Codex
+app-server and Antigravity ACP paths probe readiness and discover models.
+Wiring provider inference through AFL requires a confined inference transport
+for each route. Overlay execution, patch sealing and reconcilable mutations
+also remain unavailable. Each platform requires independent execution of the
+confinement probes before qualification.

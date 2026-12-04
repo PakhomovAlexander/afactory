@@ -34,6 +34,7 @@ pub enum Error {
     ProtocolMismatch,
     Frame,
     OperationUnavailable,
+    ProviderTransportUnavailable,
     MountUnavailable,
     ConfinementUnavailable,
     PermitDenied,
@@ -49,6 +50,10 @@ impl std::fmt::Display for Error {
         match self {
             Self::Remote(message) => write!(output, "extension error: {message}"),
             Self::AgentDiagnostic(message) => write!(output, "extension process failed: {message}"),
+            Self::ProviderTransportUnavailable => write!(
+                output,
+                "@std/agent.run@1 requires a pinned provider harness and a signed inference broker; this connector supports only scoped HTTPS GET permits"
+            ),
             error => write!(output, "{error:?}"),
         }
     }
@@ -203,6 +208,10 @@ impl Connector {
         transport: Transport,
         launch: impl FnOnce(&Path) -> Result<Command, Error>,
     ) -> Result<Value, Error> {
+        // A custom subprocess declaration cannot stand in for a built-in provider route.
+        if invocation.operation == "@std/agent.run@1" {
+            return Err(Error::ProviderTransportUnavailable);
+        }
         let operation = self
             .operations
             .get(invocation.operation)

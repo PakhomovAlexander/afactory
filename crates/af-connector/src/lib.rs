@@ -49,6 +49,7 @@ impl Connector {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use protocol::{EffectClass, ToolDescriptor};
     use serde_json::json;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
@@ -70,5 +71,38 @@ mod tests {
             }),
             Err(Error::OperationUnavailable)
         );
+    }
+
+    #[test]
+    fn public_connector_cannot_route_agent_run_through_a_custom_worker() {
+        let schema = json!({"type": "object"});
+        let digest = schema_digest(&schema).unwrap();
+        let protocol = Protocol::rc1(digest.clone(), digest.clone()).unwrap();
+        let operation = "@std/agent.run@1";
+        let declaration = Operation::new(
+            ToolDescriptor {
+                name: operation.into(),
+                args_schema_digest: digest,
+                args_schema: schema.as_object().unwrap().clone(),
+                effect_class: EffectClass::ReadOnly,
+                max_result_bytes: 100,
+            },
+            &schema,
+        )
+        .unwrap();
+        let connector = Connector::new("/missing-worker".into(), protocol, [declaration]).unwrap();
+        let error = connector
+            .invoke(Invocation {
+                operation,
+                arguments: json!({}),
+                mounts: vec![],
+                resource: None,
+                permit: None,
+                timeout: Duration::from_secs(2),
+                cancellation: &AtomicBool::new(false),
+            })
+            .unwrap_err();
+        assert_eq!(error, Error::ProviderTransportUnavailable);
+        assert!(error.to_string().contains("signed inference broker"));
     }
 }
