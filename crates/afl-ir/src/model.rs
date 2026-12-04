@@ -7,7 +7,7 @@ use serde_json::{Value as Json, json};
 use crate::{Location, Result, error};
 
 /// The two incomparable authorities meet at VerifiedOp.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Trust {
     Untrusted,
     TaskOutput,
@@ -248,7 +248,7 @@ pub struct Compilation {
     pub source_map: SourceMap,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ir {
     pub schema: String,
@@ -262,7 +262,7 @@ pub struct Ir {
     pub opt_mode: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Opcode {
     pub path: String,
@@ -270,19 +270,29 @@ pub struct Opcode {
     pub operands: Json,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Edge {
     pub from: String,
     pub to: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceMap {
-    pub schema: &'static str,
+    pub schema: String,
     pub source_digest: String,
     pub ir_digest: String,
     pub spans: BTreeMap<String, Location>,
+}
+
+impl SourceMap {
+    pub fn file(&self) -> Option<&str> {
+        self.spans
+            .values()
+            .next()
+            .map(|location| location.file.as_str())
+    }
 }
 
 impl Ir {
@@ -297,24 +307,29 @@ impl Ir {
     /// Inspect an offline identity IR transport without granting execution authority.
     pub fn parse_identity(source: &str) -> std::result::Result<Self, String> {
         let mut ir: Self = serde_json::from_str(source).map_err(|error| error.to_string())?;
-        if ir.schema != "afl/ir@1" || ir.afl_version != 1 || ir.opt_mode != "none" {
+        ir.check_identity()?;
+        Ok(ir)
+    }
+
+    pub fn check_identity(&mut self) -> std::result::Result<(), String> {
+        if self.schema != "afl/ir@1" || self.afl_version != 1 || self.opt_mode != "none" {
             return Err("expected afl/ir@1 in identity mode".into());
         }
-        if ir.inputs.iter().any(|field| {
+        if self.inputs.iter().any(|field| {
             !closed_fields(field, &["name", "type", "range", "within", "default"])
                 || !field["name"].is_string()
                 || !field["type"].is_object()
                 || !(field["range"].is_null() || field["range"].is_array())
                 || !(field["within"].is_null() || field["within"].is_string())
                 || !(field["default"].is_null() || field["default"].is_object())
-        }) || ir.outputs.iter().any(|field| {
+        }) || self.outputs.iter().any(|field| {
             !closed_fields(field, &["name", "value"])
                 || !field["name"].is_string()
                 || !field["value"].is_object()
         }) {
             return Err("invalid IR input or output declaration".into());
         }
-        if ir.opcodes.iter().any(|opcode| {
+        if self.opcodes.iter().any(|opcode| {
             !matches!(
                 opcode.op.as_str(),
                 "policy"
@@ -344,15 +359,14 @@ impl Ir {
         }) {
             return Err("invalid RC1 opcode".into());
         }
-        let digest = ir.compute_digest();
-        if ir.ir_digest != digest {
+        let digest = self.compute_digest();
+        if self.ir_digest != digest {
             return Err("IR digest does not match the document".into());
         }
-        Ok(ir)
+        Ok(())
     }
 
     pub fn check_policy_integer(&self, key: &str, value: i64) -> std::result::Result<(), String> {
-        crate::package::check_standard_policy_integer(key, value)?;
         let bounds = self
             .opcodes
             .iter()

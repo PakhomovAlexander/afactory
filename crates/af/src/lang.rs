@@ -1,14 +1,19 @@
-//! Source-only AFL commands. Dispatch before self-management and storage setup.
+//! Offline AFL commands. Dispatch before self-management and storage setup.
 
 use std::path::PathBuf;
 
-use afl_ir::package::{self, LoadError, LockMode};
+use afl_ir::{
+    package::{self, LoadError, LoadedSource, LockMode},
+    trust::VerifiedTrust,
+};
 use clap::{Args, Subcommand, ValueEnum};
 
+mod compiled;
 mod config;
 mod guide;
 mod scaffold;
 mod simulation;
+mod trust;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
@@ -19,9 +24,9 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: PackageCommand,
     },
-    /// Verify an AFL source file offline, like check
+    /// Verify AFL source or compiled identity IR offline, like check
     Validate(ValidateArgs),
-    /// Verify an AFL source file offline
+    /// Verify AFL source or compiled identity IR offline
     Check(SourceArgs),
     /// Verify offline and print identity IR with its source map as JSON
     Compile(SourceArgs),
@@ -139,9 +144,15 @@ pub(crate) struct SourceArgs {
     /// Read an offline environment file without resolving credentials
     #[arg(long)]
     env: Option<PathBuf>,
-    /// Trust file input refused pending authenticated machine admission
+    /// Authenticate and apply an offline signed trust file
     #[arg(long)]
     trust: Option<PathBuf>,
+    /// Owner-provisioned anchor file when the machine has no anchor
+    #[arg(long, requires_all = ["trust", "trust_anchor_digest"])]
+    trust_anchor: Option<PathBuf>,
+    /// Independently obtained SHA-256 digest of the owner anchor file
+    #[arg(long, requires = "trust_anchor")]
+    trust_anchor_digest: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -271,18 +282,13 @@ fn verify(args: &SourceArgs, verb: &str) -> i32 {
     if !matches!(args.opt, Optimizer::None) {
         return deferred(&args.file, args.json, "optimizing IR", "Stage 6");
     }
-    if args.trust.is_some() {
-        return fail(
-            verb,
-            &args.file,
-            args.json,
-            "trust requires an authenticated machine admission policy",
-            3,
-        );
-    }
+    let trust = match trust::load(args) {
+        Ok(trust) => trust,
+        Err(error) => return fail(verb, &args.file, args.json, &error, 3),
+    };
     let file = args.file.to_string_lossy();
     if verb != "compile" && file.ends_with(".ir.json") {
-        return verify_ir(args, verb);
+        return verify_ir(args, verb, trust.as_ref());
     }
     if args
         .file
@@ -301,43 +307,121 @@ fn verify(args: &SourceArgs, verb: &str) -> i32 {
         Ok(loaded) => loaded,
         Err(error) => return load_error(verb, &args.file, args.json, error),
     };
+    verify_loaded(args, verb, &loaded, &file, trust.as_ref(), None)
+}
+
+fn verify_ir(args: &SourceArgs, verb: &str, trust: Option<&VerifiedTrust>) -> i32 {
+    let bytes = match std::fs::read_to_string(&args.file) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return fail(
+                verb,
+                &args.file,
+                args.json,
+                &format!("cannot read IR: {error}"),
+                1,
+            );
+        }
+    };
+    let invalid = |message| invalid_ir(args, &bytes, message);
+    let mut artifact = match compiled::Input::parse(&bytes) {
+        Ok(artifact) => artifact,
+        Err(error) => return invalid(format!("invalid compiled input: {error}")),
+    };
+    if artifact.schema != compiled::SCHEMA {
+        return invalid(format!("expected {}", compiled::SCHEMA));
+    }
+    if let Err(error) = artifact.ir.check_identity() {
+        return invalid(error);
+    }
+    if artifact.source_map.schema != "afl/sourcemap@1"
+        || artifact.source_map.ir_digest != artifact.ir.ir_digest
+    {
+        return invalid("IR source map does not identify this IR".into());
+    }
+    if artifact.source_map.source_digest != afl_ir::source_digest(&artifact.source) {
+        return invalid("embedded AFL source does not match the source map digest".into());
+    }
+    let loaded = match package::load_embedded(
+        &args.file,
+        std::mem::take(&mut artifact.source).into_owned(),
+        &artifact.closure_digest,
+    ) {
+        Ok(loaded) => loaded,
+        Err(error) => return load_error(verb, &args.file, args.json, error),
+    };
+    let file = args.file.to_string_lossy();
+    verify_loaded(
+        args,
+        verb,
+        &loaded,
+        artifact.source_map.file().unwrap_or(&file),
+        trust,
+        Some((&artifact, &bytes)),
+    )
+}
+
+fn verify_loaded(
+    args: &SourceArgs,
+    verb: &str,
+    loaded: &LoadedSource,
+    source_label: &str,
+    trust: Option<&VerifiedTrust>,
+    expected: Option<(&compiled::Input<'_>, &str)>,
+) -> i32 {
     if let Err(error) = check_config(args, |key, value| loaded.check_policy_integer(key, value)) {
         return fail(verb, &args.file, args.json, &error, 3);
     }
-    match loaded.compile(&file, None) {
-        Ok(compiled) if verb == "compile" => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&compiled).expect("compiled AFL serializes")
+    let compiled = match loaded.compile(source_label, trust.map(VerifiedTrust::owners)) {
+        Ok(compiled) => compiled,
+        Err(diagnostics) => return emit_diagnostics(&diagnostics, args.json),
+    };
+    if let Some((artifact, bytes)) = expected {
+        if artifact.ir != compiled.ir {
+            return invalid_ir(
+                args,
+                bytes,
+                "IR does not match verified identity lowering of the embedded source".into(),
             );
-            0
         }
-        Ok(compiled) => verified(
+        if artifact.source_map != compiled.source_map {
+            return invalid_ir(
+                args,
+                bytes,
+                "IR source map does not match the verified source spans".into(),
+            );
+        }
+    }
+    if let Some(trust) = trust
+        && let Err(error) = trust.check_program(&compiled.ir)
+    {
+        return fail(verb, &args.file, args.json, &error, 3);
+    }
+    if verb != "compile" {
+        return verified(
             args.json,
             &compiled.source_map.source_digest,
             &compiled.ir.ir_digest,
-        ),
-        Err(diagnostics) => emit_diagnostics(&diagnostics, args.json),
+        );
     }
+    let artifact = compiled::Input {
+        schema: compiled::SCHEMA.into(),
+        ir: compiled.ir,
+        source_map: compiled.source_map,
+        source: loaded.source().into(),
+        closure_digest: loaded.closure_digest().into(),
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&artifact).expect("compiled AFL serializes")
+    );
+    0
 }
 
-fn verify_ir(args: &SourceArgs, verb: &str) -> i32 {
-    let source = match std::fs::read_to_string(&args.file) {
-        Ok(source) => source,
-        Err(error) => return fail(verb, &args.file, args.json, &error.to_string(), 1),
-    };
-    let ir = match afl_ir::Ir::parse_identity(&source) {
-        Ok(ir) => ir,
-        Err(error) => {
-            let diagnostics =
-                afl_ir::Diagnostics::single(&args.file.to_string_lossy(), &source, "E0101", error);
-            return emit_diagnostics(&diagnostics, args.json);
-        }
-    };
-    if let Err(error) = check_config(args, |key, value| ir.check_policy_integer(key, value)) {
-        return fail(verb, &args.file, args.json, &error, 3);
-    }
-    verified(args.json, &afl_ir::source_digest(&source), &ir.ir_digest)
+fn invalid_ir(args: &SourceArgs, bytes: &str, error: String) -> i32 {
+    let diagnostics =
+        afl_ir::Diagnostics::single(&args.file.to_string_lossy(), bytes, "E0101", error);
+    emit_diagnostics(&diagnostics, args.json)
 }
 
 fn check_config(

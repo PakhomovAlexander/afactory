@@ -89,7 +89,10 @@ fn check_and_compile_quickstart_are_offline() {
     let default_output = run(&["lang", "compile", "--opt=none", "quick.afl"]);
     assert!(default_output.status.success(), "{}", err(&default_output));
     assert_eq!(compile.stdout, default_output.stdout);
+    let fresh = tempfile::tempdir().unwrap();
+    std::fs::write(fresh.path().join("quick.ir.json"), &compile.stdout).unwrap();
     let compile: Value = serde_json::from_str(&out(&compile)).unwrap();
+    valid(&validator("afl-compilation-v1.json"), &compile);
     valid(&validator("afl-ir-v1.json"), &compile["ir"]);
     valid(&validator("afl-sourcemap-v1.json"), &compile["source_map"]);
     assert_eq!(compile["ir"]["schema"], "afl/ir@1");
@@ -102,9 +105,15 @@ fn check_and_compile_quickstart_are_offline() {
         compile["ir"]["ir_digest"],
         compile["source_map"]["ir_digest"]
     );
+    for verb in ["check", "validate"] {
+        let portable = run_in_offline_directory(fresh.path(), &[verb, "quick.ir.json", "--json"]);
+        let verified: Value = serde_json::from_str(&success(portable)).unwrap();
+        assert_eq!(verified, check);
+    }
     assert!(!state.exists());
     assert!(!data.exists());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(fresh.path()).unwrap().count(), 1);
 }
 
 #[test]
@@ -130,6 +139,17 @@ fn check_and_compile_report_the_same_static_diagnostic_and_exit() {
 
 fn lang(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
     af().current_dir(dir)
+        .arg("lang")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn run_in_offline_directory(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    af().current_dir(dir)
+        .env("AF_VERSION", "unavailable")
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("XDG_DATA_HOME", dir.join("data"))
         .arg("lang")
         .args(args)
         .output()
@@ -366,6 +386,16 @@ native_deps_cas = []
     refuses(check(), 3, "cannot read afl.lock");
     success(lock());
     success(check());
+    let compiled = success(lang(root, &["compile", "workflow/quick.afl"]));
+    let portable = root.join("portable");
+    std::fs::create_dir(&portable).unwrap();
+    std::fs::write(portable.join("quick.ir.json"), compiled).unwrap();
+    let verify_portable = || lang(root, &["validate", "portable/quick.ir.json"]);
+    refuses(verify_portable(), 3, "cannot read package");
+    std::fs::rename(&package, portable.join("pkg")).unwrap();
+    success(verify_portable());
+    std::fs::rename(portable.join("pkg"), &package).unwrap();
+
     let lock_path = workspace.join("afl.lock");
     let original = std::fs::read(&lock_path).unwrap();
     let document: Value = serde_json::from_slice(&original).unwrap();
@@ -513,6 +543,24 @@ workflow bounds {
     refuses(dev(), 3, "max_dev_rounds");
     std::fs::write(&policy_file, policy(3, 12)).unwrap();
     refuses(research(), 3, "max_research_experiments");
+
+    std::fs::write(root.join("bounds.afl"), bounded.replace("1..3", "1..10")).unwrap();
+    let wide = success(lang(root, &["compile", "bounds.afl"]));
+    std::fs::write(root.join("wide.ir.json"), wide).unwrap();
+    std::fs::write(&policy_file, policy(4, 6)).unwrap();
+    for file in ["bounds.afl", "wide.ir.json"] {
+        success(lang(root, &["validate", file, "--policy", "policy.toml"]));
+    }
+    std::fs::write(root.join("bounds.afl"), bounded).unwrap();
+    let narrow = success(lang(root, &["compile", "bounds.afl"]));
+    std::fs::write(root.join("narrow.ir.json"), narrow).unwrap();
+    for file in ["bounds.afl", "narrow.ir.json"] {
+        refuses(
+            lang(root, &["validate", file, "--policy", "policy.toml"]),
+            3,
+            "policy.max_dev_rounds must be in 1..=3",
+        );
+    }
 
     std::fs::write(root.join("bounds.afl"), bounded.replace("1..3", "1..2")).unwrap();
     std::fs::write(&policy_file, policy(3, 6)).unwrap();
@@ -811,7 +859,6 @@ fn check_and_validate_accept_identity_ir_and_refuse_tampered_or_open_documents()
     std::fs::write(root.join("quick.afl"), QUICKSTART).unwrap();
     let compilation: Value =
         serde_json::from_str(&success(lang(root, &["compile", "quick.afl"]))).unwrap();
-    let mut ir = compilation["ir"].clone();
     let path = root.join("quick.ir.json");
     let check_ir = |verb| {
         let result = lang(root, &[verb, "--opt=none", "quick.ir.json", "--json"]);
@@ -819,31 +866,337 @@ fn check_and_validate_accept_identity_ir_and_refuse_tampered_or_open_documents()
         valid(&validator("afl-diagnostics-v1.json"), &document);
         (result.status.code(), document)
     };
-    std::fs::write(&path, serde_json::to_vec_pretty(&ir).unwrap()).unwrap();
+    let write = |value: &Value| std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+    let refused_by_both = |message: &str| {
+        let (exit, diagnostics) = check_ir("check");
+        assert_eq!(check_ir("validate"), (exit, diagnostics.clone()));
+        assert_eq!(exit, Some(1));
+        assert!(
+            diagnostics["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(message),
+            "{diagnostics}"
+        );
+    };
+    write(&compilation);
     assert_eq!(check_ir("check"), check_ir("validate"));
     assert_eq!(check_ir("check").0, Some(0));
 
-    ir["extra"] = true.into();
-    std::fs::write(&path, serde_json::to_vec(&ir).unwrap()).unwrap();
-    let (exit, diagnostics) = check_ir("check");
-    assert_eq!(exit, Some(1));
-    assert!(
-        diagnostics["diagnostics"][0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("unknown field")
+    let duplicate = serde_json::to_string(&compilation).unwrap().replacen(
+        r#""op":"call""#,
+        r#""op":"let","op":"call""#,
+        1,
     );
-    ir.as_object_mut().unwrap().remove("extra");
-    ir["workflow_id"] = "tampered".into();
-    std::fs::write(&path, serde_json::to_vec(&ir).unwrap()).unwrap();
-    let (exit, diagnostics) = check_ir("validate");
-    assert_eq!(exit, Some(1));
-    assert!(
-        diagnostics["diagnostics"][0]["message"]
-            .as_str()
+    std::fs::write(&path, duplicate).unwrap();
+    refused_by_both("duplicate JSON member");
+
+    let mut invalid = compilation.clone();
+    invalid["ir"]["extra"] = true.into();
+    write(&invalid);
+    refused_by_both("unknown field");
+
+    let mut invalid = compilation.clone();
+    invalid["ir"]["workflow_id"] = "tampered".into();
+    write(&invalid);
+    refused_by_both("IR digest");
+
+    let mut invalid = compilation.clone();
+    invalid["source"] = "afl 1".into();
+    write(&invalid);
+    refused_by_both("embedded AFL source");
+
+    let mut invalid = compilation.clone();
+    invalid.as_object_mut().unwrap().remove("source");
+    write(&invalid);
+    refused_by_both("missing field `source`");
+
+    let mut invalid = compilation.clone();
+    invalid["source_map"]["spans"]["diff"]["byte_end"] = 0.into();
+    write(&invalid);
+    refused_by_both("verified source spans");
+
+    // Identity integrity and matching source-map digests do not prove static validity.
+    for path in ["diff", "merged", "$limits"] {
+        let mut invalid = compilation.clone();
+        let opcode = invalid["ir"]["opcodes"]
+            .as_array_mut()
             .unwrap()
-            .contains("IR digest")
+            .iter_mut()
+            .find(|op| op["path"] == path)
+            .unwrap();
+        opcode["operands"] = serde_json::json!({});
+        rehash_ir(&mut invalid);
+        write(&invalid);
+        refused_by_both("verified identity lowering");
+    }
+    let mut invalid = compilation.clone();
+    invalid["ir"]["edges"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"from": "missing", "to": "diff"}));
+    rehash_ir(&mut invalid);
+    write(&invalid);
+    refused_by_both("verified identity lowering");
+
+    let mut invalid = compilation;
+    invalid["closure_digest"] = format!("sha256:{}", "1".repeat(64)).into();
+    write(&invalid);
+    refuses(lang(root, &["check", "quick.ir.json"]), 3, "closure digest");
+}
+
+fn rehash_ir(artifact: &mut Value) {
+    let mut ir: afl_ir::Ir = serde_json::from_value(artifact["ir"].clone()).unwrap();
+    ir.ir_digest.clear();
+    ir.ir_digest = format!("sha256:{}", sha256_hex(&serde_json::to_vec(&ir).unwrap()));
+    artifact["source_map"]["ir_digest"] = ir.ir_digest.clone().into();
+    artifact["ir"] = serde_json::to_value(ir).unwrap();
+}
+
+struct TrustFixture {
+    root: ed25519_dalek::SigningKey,
+    admin: ed25519_dalek::SigningKey,
+    owner: ed25519_dalek::SigningKey,
+}
+
+impl TrustFixture {
+    fn new() -> Self {
+        Self {
+            root: ed25519_dalek::SigningKey::from_bytes(&[11; 32]),
+            admin: ed25519_dalek::SigningKey::from_bytes(&[22; 32]),
+            owner: ed25519_dalek::SigningKey::from_bytes(&[33; 32]),
+        }
+    }
+
+    fn public(key: &ed25519_dalek::SigningKey) -> String {
+        use std::fmt::Write as _;
+
+        let mut public = String::from("ed25519:");
+        for byte in key.verifying_key().to_bytes() {
+            write!(&mut public, "{byte:02x}").unwrap();
+        }
+        public
+    }
+
+    fn host(&self, revoked: &str, admin: &ed25519_dalek::SigningKey) -> String {
+        format!(
+            r#"revoked_principals = [{revoked}]
+[anchor]
+minimum_serial = 2
+[anchor.roots]
+threshold = 1
+[anchor.roots.keys]
+test_root = "{}"
+[anchor.policy_admins]
+threshold = 1
+[anchor.policy_admins.keys]
+test_admin = "{}"
+"#,
+            Self::public(&self.root),
+            Self::public(admin),
+        )
+    }
+
+    fn body(&self) -> String {
+        format!(
+            r#"schema = "afl-trust/1"
+serial = 2
+expires_at = "2099-12-01T00:00:00Z"
+[principals."principal:test-owner"]
+pubkey = "{}"
+[owners]
+maintainers = ["principal:test-owner"]
+
+[workflows.quick_pr_check]
+repositories = ["example/test-only"]
+allowed_ops = ["@af/git@1.fetch_pr@1", "@af/git@1.merge@1", "@std/agent@1.run@1", "@std/control@1.decide@1"]
+allow_self_approval = false
+quorum_group = "maintainers"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+
+[packages."@af/git@1"]
+allowed_ops = ["fetch_pr", "merge"]
+allowed_effect_classes = ["read_only", "reconcilable_mutation"]
+[packages."@std/agent@1"]
+allowed_ops = ["run"]
+allowed_effect_classes = ["sandbox_exec"]
+[packages."@std/control@1"]
+allowed_ops = ["decide"]
+allowed_effect_classes = ["pure"]
+"#,
+            Self::public(&self.owner),
+        )
+    }
+
+    fn sign(&self, body: &str) -> String {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        use ed25519_dalek::Signer as _;
+
+        // Independent wire preimage for these ASCII fixture keys. Populate the
+        // optional fields the lifecycle wire format includes as null or empty.
+        let table: toml::Table = toml::from_str(body).unwrap();
+        let mut wire = serde_json::to_value(&table).unwrap();
+        for name in [
+            "identity_directory",
+            "payee_directory",
+            "requester_delegates",
+        ] {
+            wire[name] = serde_json::json!({});
+        }
+        for workflow in wire["workflows"].as_object_mut().unwrap().values_mut() {
+            workflow["sole_operator"] = Value::Null;
+            workflow["protected_group"] = Value::Null;
+            workflow["all_of_groups"] = serde_json::json!([]);
+        }
+        for package in wire["packages"].as_object_mut().unwrap().values_mut() {
+            package["max_output_trust"] = Value::Null;
+            package["protected_paths"] = serde_json::json!([]);
+            package["allowed_attestations"] = serde_json::json!([]);
+        }
+        let bytes = af_store::canonicalize(&wire).unwrap();
+        assert_eq!(
+            bytes,
+            afl_ir::trust::VerifiedTrust::signing_bytes(body).unwrap()
+        );
+        let signature =
+            |key: &ed25519_dalek::SigningKey| URL_SAFE_NO_PAD.encode(key.sign(&bytes).to_bytes());
+        format!(
+            r#"root_signatures = [{{signer = "test_root", signature = "ed25519:{}"}}]
+policy_admin_signatures = [{{signer = "test_admin", signature = "ed25519:{}"}}]
+{body}"#,
+            signature(&self.root),
+            signature(&self.admin),
+        )
+    }
+}
+
+#[test]
+fn offline_compilation_authenticates_trust_and_applies_signed_ceilings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let fixture = TrustFixture::new();
+    let body = fixture.body();
+    let trust = fixture.sign(&body);
+    let host = fixture.host("", &fixture.admin);
+    std::fs::write(root.join("quick.afl"), QUICKSTART).unwrap();
+    std::fs::write(root.join("trust.toml"), &trust).unwrap();
+    refuses(
+        lang(root, &["check", "quick.afl", "--trust", "trust.toml"]),
+        3,
+        "machine admission policy",
     );
+    let run = |verb: &str, file: &str, anchor: &str, json: bool| {
+        std::fs::write(root.join("anchor.toml"), anchor).unwrap();
+        let digest = format!("sha256:{}", sha256_hex(anchor.as_bytes()));
+        let mut args = vec![
+            verb,
+            file,
+            "--trust",
+            "trust.toml",
+            "--trust-anchor",
+            "anchor.toml",
+            "--trust-anchor-digest",
+            &digest,
+        ];
+        if json {
+            args.push("--json");
+        }
+        run_in_offline_directory(root, &args)
+    };
+
+    // Compile symbolically as well as with authenticated trust.
+    let compiled = success(run("compile", "quick.afl", &host, false));
+    assert_eq!(compiled, success(lang(root, &["compile", "quick.afl"])));
+    std::fs::write(root.join("quick.ir.json"), compiled).unwrap();
+    for verb in ["check", "validate"] {
+        for file in ["quick.afl", "quick.ir.json"] {
+            success(run(verb, file, &host, false));
+        }
+    }
+    refuses(
+        run(
+            "check",
+            "quick.ir.json",
+            &fixture.host("", &fixture.owner),
+            false,
+        ),
+        3,
+        "invalid trust signature",
+    );
+    refuses(
+        run(
+            "validate",
+            "quick.afl",
+            &fixture.host("", &fixture.root),
+            false,
+        ),
+        3,
+        "distinct keys",
+    );
+    refuses(
+        run(
+            "compile",
+            "quick.afl",
+            &fixture.host(r#""test_root""#, &fixture.admin),
+            false,
+        ),
+        3,
+        "revoked trust signer",
+    );
+    let denied = [
+        (body.replace("2099-12-01", "2000-12-01"), "expired"),
+        (body.replace("serial = 2", "serial = 1"), "serial"),
+        (
+            body.replace("reconcilable_mutation", "cas_mutation"),
+            "signed package ceiling",
+        ),
+    ];
+    for (body, message) in denied {
+        std::fs::write(root.join("trust.toml"), fixture.sign(&body)).unwrap();
+        refuses(run("validate", "quick.ir.json", &host, false), 3, message);
+    }
+    std::fs::write(root.join("trust.toml"), &trust).unwrap();
+
+    let impossible = QUICKSTART.replace("quorum: 1", "quorum: 2");
+    std::fs::write(root.join("quick.afl"), &impossible).unwrap();
+    let symbolic = success(lang(root, &["compile", "quick.afl"]));
+    std::fs::write(root.join("quick.ir.json"), symbolic).unwrap();
+    let failure = run("compile", "quick.afl", &host, true);
+    assert_eq!(failure.status.code(), Some(1));
+    let diagnostics: Value = serde_json::from_slice(&failure.stdout).unwrap();
+    valid(&validator("afl-diagnostics-v1.json"), &diagnostics);
+    assert_eq!(diagnostics["diagnostics"][0]["code"], "E0503");
+    for verb in ["check", "validate"] {
+        for file in ["quick.afl", "quick.ir.json"] {
+            let failure = run(verb, file, &host, true);
+            assert_eq!(failure.status.code(), Some(1));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&failure.stdout).unwrap(),
+                diagnostics
+            );
+        }
+    }
+
+    // A required slot and the quorum cannot both count the same principal.
+    let overlapping = r#"afl 1
+workflow quick_pr_check {
+  step vote = decide(
+    choice: ["approve", "reject"],
+    authorized_choices: ["approve"],
+    quorum: 1 of policy.maintainers,
+    require: [policy.maintainers],
+    expires: 1h
+  )
+}
+"#;
+    std::fs::write(root.join("quick.afl"), overlapping).unwrap();
+    let failure = run("check", "quick.afl", &host, true);
+    assert_eq!(failure.status.code(), Some(1));
+    assert!(out(&failure).contains("cannot be satisfied by distinct principals"));
+    assert!(!root.join("state").exists());
+    assert!(!root.join("data").exists());
 }
 
 #[test]

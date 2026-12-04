@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-compilation:1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "ir", "source_map", "source", "closure_digest"],
+  "properties": {
+    "schema": { "const": "afl/compilation@1" },
+    "ir": { "$ref": "urn:af:schema:afl-ir:1" },
+    "source_map": { "$ref": "urn:af:schema:afl-sourcemap:1" },
+    "source": { "type": "string" },
+    "closure_digest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" }
+  }
+}

@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 
 use afl_lang::Span;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod authority;
@@ -13,13 +13,15 @@ mod expression;
 mod model;
 pub mod package;
 mod steps;
+pub mod trust;
 
 pub use authority::{OwnerGroups, distinct_signers};
 pub use model::{Compilation, Ir, Opcode, SourceMap, Trust, Type, Value};
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Location {
-    file: String,
+    pub(crate) file: String,
     line: usize,
     col: usize,
     byte_start: usize,

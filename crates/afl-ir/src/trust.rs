@@ -1,0 +1,563 @@
+//! Signed offline trust admission shared by the verifier and future pin consumers.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{Ir, OwnerGroups, Trust, catalog};
+
+type Result<T> = std::result::Result<T, String>;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustAnchor {
+    pub minimum_serial: i64,
+    pub roots: KeyQuorum,
+    pub policy_admins: KeyQuorum,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyQuorum {
+    pub threshold: usize,
+    pub keys: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Proof {
+    signer: String,
+    signature: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Identity {
+    pubkey: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkflowPolicy {
+    repositories: BTreeSet<String>,
+    allowed_ops: BTreeSet<String>,
+    allow_self_approval: bool,
+    sole_operator: Option<String>,
+    quorum_group: String,
+    minimum_quorum: i64,
+    required_groups: BTreeSet<String>,
+    #[serde(default)]
+    all_of_groups: BTreeSet<String>,
+    protected_group: Option<String>,
+    protected_paths: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EffectClass {
+    Pure,
+    ReadOnly,
+    SandboxExec,
+    IdempotentNotify,
+    CasMutation,
+    ReconcilableMutation,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PackagePolicy {
+    allowed_ops: BTreeSet<String>,
+    allowed_effect_classes: BTreeSet<EffectClass>,
+    #[serde(default)]
+    protected_paths: BTreeSet<String>,
+    #[serde(default)]
+    max_output_trust: Option<Trust>,
+    #[serde(default)]
+    allowed_attestations: BTreeSet<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Body {
+    schema: String,
+    serial: i64,
+    expires_at: String,
+    principals: BTreeMap<String, Identity>,
+    owners: OwnerGroups,
+    workflows: BTreeMap<String, WorkflowPolicy>,
+    packages: BTreeMap<String, PackagePolicy>,
+    #[serde(default)]
+    identity_directory: BTreeMap<String, String>,
+    #[serde(default)]
+    payee_directory: BTreeMap<String, String>,
+    #[serde(default)]
+    requester_delegates: BTreeMap<String, BTreeSet<String>>,
+}
+
+pub struct VerifiedTrust {
+    body: Body,
+    owners: OwnerGroups,
+}
+
+impl VerifiedTrust {
+    /// Return the canonical body used by both signature roles.
+    pub fn signing_bytes(text: &str) -> Result<Vec<u8>> {
+        let mut table: toml::Table = toml::from_str(text).map_err(|err| err.to_string())?;
+        table.remove("root_signatures");
+        table.remove("policy_admin_signatures");
+        let body: Body = table
+            .try_into()
+            .map_err(|err: toml::de::Error| err.to_string())?;
+        canonical(&body)
+    }
+
+    pub fn verify(
+        text: &str,
+        anchor: &TrustAnchor,
+        revoked: &BTreeSet<String>,
+        now_ms: i64,
+    ) -> Result<Self> {
+        let mut table: toml::Table = toml::from_str(text).map_err(|err| err.to_string())?;
+        let mut proofs = |field| -> Result<Vec<Proof>> {
+            table
+                .remove(field)
+                .ok_or_else(|| format!("missing trust signatures in {field}"))?
+                .try_into()
+                .map_err(|err: toml::de::Error| err.to_string())
+        };
+        let roots = proofs("root_signatures")?;
+        let admins = proofs("policy_admin_signatures")?;
+        let body: Body = table
+            .try_into()
+            .map_err(|err: toml::de::Error| err.to_string())?;
+        let expiry = chrono::DateTime::parse_from_rfc3339(&body.expires_at)
+            .map_err(|_| "invalid trust expiry")?
+            .timestamp_millis();
+        if body.schema != "afl-trust/1" || body.serial <= 0 || body.serial < anchor.minimum_serial {
+            return Err("invalid trust version or serial".into());
+        }
+        if now_ms < 0 || now_ms >= expiry {
+            return Err("trust document expired".into());
+        }
+        let bytes = canonical(&body)?;
+        if anchor
+            .roots
+            .keys
+            .keys()
+            .any(|name| anchor.policy_admins.keys.contains_key(name))
+        {
+            return Err("trust signing roles must use distinct signers".into());
+        }
+        let mut anchor_keys = BTreeSet::new();
+        verify_quorum(&anchor.roots, &roots, &bytes, revoked, &mut anchor_keys)?;
+        verify_quorum(
+            &anchor.policy_admins,
+            &admins,
+            &bytes,
+            revoked,
+            &mut anchor_keys,
+        )?;
+
+        let owners = verify_directory(&body, anchor, revoked)?;
+        Ok(Self { body, owners })
+    }
+
+    pub fn owners(&self) -> &OwnerGroups {
+        &self.owners
+    }
+
+    /// Check signed ceilings on freshly verified instructions. Runtime repository,
+    /// actor, path, and attestation evidence remain runtime inputs.
+    pub fn check_program(&self, ir: &Ir) -> Result<()> {
+        let workflow = self
+            .body
+            .workflows
+            .get(&ir.workflow_id)
+            .ok_or("workflow outside signed scope")?;
+        for opcode in &ir.opcodes {
+            let operation = match opcode.op.as_str() {
+                "decide" => "@std/control@1.decide@1",
+                "call" => opcode.operands["operation"]
+                    .as_str()
+                    .ok_or("missing verified operation")?,
+                _ => continue,
+            };
+            if !workflow.allowed_ops.contains(operation) {
+                return Err(format!(
+                    "{operation} outside signed workflow scope at {}",
+                    opcode.path
+                ));
+            }
+            let ceiling = self.operation_ceiling(operation)?;
+            let completion = if opcode.op == "decide" {
+                Trust::HumanSigned
+            } else {
+                serde_json::from_value(opcode.operands["completion"].clone())
+                    .map_err(|_| "invalid verified operation completion trust")?
+            };
+            let output_trust = if opcode.op == "decide" {
+                completion
+            } else {
+                let pc = serde_json::from_value(opcode.operands["pc_entry"].clone())
+                    .map_err(|_| "invalid verified operation control trust")?;
+                let observed = operation
+                    .rsplit_once('.')
+                    .and_then(|(package, local)| {
+                        let (name, version) = local.rsplit_once('@')?;
+                        catalog::operation(package, name, version)
+                    })
+                    .is_some_and(|signature| !signature.verified_fields.is_empty());
+                if observed {
+                    Trust::VerifiedOp.meet(pc)
+                } else {
+                    completion.meet(pc)
+                }
+            };
+            if ceiling
+                .max_output_trust
+                .is_some_and(|max| !max.satisfies(output_trust))
+            {
+                return Err(format!(
+                    "{operation} exceeds signed output trust ceiling at {}",
+                    opcode.path
+                ));
+            }
+            if opcode.op == "decide" {
+                self.check_decision(workflow, &opcode.operands["authority"])
+                    .map_err(|error| format!("{}: {error}", opcode.path))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn operation_ceiling(&self, id: &str) -> Result<&PackagePolicy> {
+        let (package, operation) = id.rsplit_once('.').ok_or("operation lacks package")?;
+        let (namespace, _) = package.split_once('/').ok_or("operation lacks namespace")?;
+        let (name, version) = operation
+            .rsplit_once('@')
+            .ok_or("operation lacks version")?;
+        let ceiling = self
+            .body
+            .packages
+            .get(package)
+            .or_else(|| self.body.packages.get(&format!("{namespace}/*")))
+            .ok_or_else(|| format!("{id} has no signed package ceiling"))?;
+        let effect = match (package, name) {
+            ("@std/control@1", "decide") | (catalog::REVIEW, _) => EffectClass::Pure,
+            (catalog::AGENT | catalog::EXEC, _)
+            | (catalog::GIT, "seal_snapshot" | "release_worktree" | "checkout_worktree") => {
+                EffectClass::SandboxExec
+            }
+            (catalog::NOTIFY, _) => EffectClass::IdempotentNotify,
+            (catalog::GIT, "merge" | "open_pr" | "tag") => EffectClass::ReconcilableMutation,
+            _ if catalog::operation(package, name, version).is_some_and(|op| op.observation) => {
+                EffectClass::ReadOnly
+            }
+            _ => return Err(format!("no signed effect classification for {id}")),
+        };
+        if !ceiling.allowed_ops.contains(name) || !ceiling.allowed_effect_classes.contains(&effect)
+        {
+            return Err(format!("{id} outside signed package ceiling"));
+        }
+        Ok(ceiling)
+    }
+
+    fn check_decision(&self, policy: &WorkflowPolicy, authority: &Value) -> Result<()> {
+        let quorum = &authority["quorum"];
+        let k = quorum["k"]
+            .as_u64()
+            .ok_or("invalid verified decision quorum")?;
+        let groups = authority["require_groups"]
+            .as_array()
+            .ok_or("invalid verified required groups")?;
+        let all = authority["all_of_groups"]
+            .as_array()
+            .ok_or("invalid verified all-of groups")?;
+        if quorum["group"] != policy.quorum_group
+            || k < policy.minimum_quorum as u64
+            || policy
+                .required_groups
+                .iter()
+                .any(|group| !groups.contains(&Value::from(group.as_str())))
+            || policy
+                .all_of_groups
+                .iter()
+                .any(|group| !all.contains(&Value::from(group.as_str())))
+            || (!policy.allow_self_approval && authority["allow_self_approval"] != false)
+        {
+            return Err("decision falls outside signed workflow quorum policy".into());
+        }
+        for group in all {
+            if let Some(group) = group.as_str()
+                && self.owners.get(group) != self.body.owners.get(group)
+            {
+                return Err(format!(
+                    "all-of group `{group}` includes a revoked principal"
+                ));
+            }
+        }
+        if let Some(sole) = &policy.sole_operator {
+            let members = |group: &Value| group.as_str().and_then(|name| self.owners.get(name));
+            let slots = k.saturating_add(groups.len() as u64);
+            let all_members = all.iter().filter_map(members).flatten().collect::<Vec<_>>();
+            if slots != 1
+                || !all_members.is_empty()
+                || members(&quorum["group"]).is_none_or(|group| !group.contains(sole))
+            {
+                return Err("decision cannot be satisfied by the sole signed operator".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn verify_directory(
+    body: &Body,
+    anchor: &TrustAnchor,
+    revoked: &BTreeSet<String>,
+) -> Result<OwnerGroups> {
+    let revoked_keys = anchor
+        .roots
+        .keys
+        .iter()
+        .chain(&anchor.policy_admins.keys)
+        .filter(|(name, _)| revoked.contains(*name))
+        .map(|(_, key)| Ok(verifying_key(key)?.to_bytes()))
+        .collect::<Result<BTreeSet<_>>>()?;
+    let mut public_keys = BTreeSet::new();
+    let mut principals = BTreeSet::new();
+    for (name, identity) in &body.principals {
+        let key = verifying_key(&identity.pubkey)?.to_bytes();
+        if !name.strip_prefix("principal:").is_some_and(|name| {
+            !name.is_empty()
+                && name.bytes().all(|byte| {
+                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_.@:+-".contains(&byte)
+                })
+        }) {
+            return Err(format!("invalid trust principal `{name}`"));
+        }
+        if !public_keys.insert(key) {
+            return Err("public key assigned to multiple principals".into());
+        }
+        if !revoked.contains(name) && !revoked_keys.contains(&key) {
+            principals.insert(name);
+        }
+    }
+    for members in body
+        .owners
+        .values()
+        .chain(body.requester_delegates.values())
+    {
+        if members.is_empty()
+            || members
+                .iter()
+                .any(|name| !body.principals.contains_key(name))
+        {
+            return Err("empty or unresolved group or delegate principal".into());
+        }
+    }
+    for name in body
+        .identity_directory
+        .values()
+        .chain(body.payee_directory.values())
+        .chain(body.requester_delegates.keys())
+    {
+        if !body.principals.contains_key(name) {
+            return Err("unresolved identity directory principal".into());
+        }
+    }
+    for policy in body.workflows.values() {
+        if policy.repositories.is_empty()
+            || policy.allowed_ops.is_empty()
+            || policy.minimum_quorum <= 0
+            || (!policy.protected_paths.is_empty() && policy.protected_group.is_none())
+            || policy
+                .sole_operator
+                .as_ref()
+                .is_some_and(|name| !principals.contains(name))
+            || policy
+                .required_groups
+                .iter()
+                .chain(&policy.all_of_groups)
+                .chain(&policy.protected_group)
+                .chain([&policy.quorum_group])
+                .any(|name| !body.owners.contains_key(name))
+        {
+            return Err("invalid signed workflow scope, operator or groups".into());
+        }
+        check_paths(&policy.protected_paths)?;
+    }
+    for ceiling in body.packages.values() {
+        check_paths(&ceiling.protected_paths)?;
+    }
+    Ok(body
+        .owners
+        .iter()
+        .map(|(name, members)| {
+            (
+                name.clone(),
+                members
+                    .iter()
+                    .filter(|name| principals.contains(name))
+                    .cloned()
+                    .collect(),
+            )
+        })
+        .collect())
+}
+
+fn check_paths(patterns: &BTreeSet<String>) -> Result<()> {
+    for path in patterns {
+        globset::GlobBuilder::new(path)
+            .literal_separator(true)
+            .backslash_escape(false)
+            .build()
+            .map_err(|_| format!("invalid protected path glob `{path}`"))?;
+    }
+    Ok(())
+}
+
+/// The trust wire body contains only integral JSON numbers. JCS uses
+/// UTF-16 member order and the interoperable integer range.
+fn canonical(body: &Body) -> Result<Vec<u8>> {
+    fn write(value: &Value, out: &mut Vec<u8>) -> Result<()> {
+        match value {
+            Value::Object(fields) => {
+                let mut keys: Vec<_> = fields.keys().collect();
+                keys.sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+                out.push(b'{');
+                for (index, key) in keys.into_iter().enumerate() {
+                    if index != 0 {
+                        out.push(b',');
+                    }
+                    literal(key, out)?;
+                    out.push(b':');
+                    write(&fields[key], out)?;
+                }
+                out.push(b'}');
+            }
+            Value::Array(items) => {
+                out.push(b'[');
+                for (index, item) in items.iter().enumerate() {
+                    if index != 0 {
+                        out.push(b',');
+                    }
+                    write(item, out)?;
+                }
+                out.push(b']');
+            }
+            Value::Number(num) if num.as_i64().is_none_or(|n| n.unsigned_abs() >= (1 << 53)) => {
+                return Err("trust integer exceeds the interoperable range".into());
+            }
+            _ => literal(value, out)?,
+        }
+        Ok(())
+    }
+
+    fn literal(value: &impl Serialize, out: &mut Vec<u8>) -> Result<()> {
+        serde_json::to_writer(out, value).map_err(|err| err.to_string())
+    }
+
+    let value = serde_json::to_value(body).map_err(|err| err.to_string())?;
+    let mut out = Vec::new();
+    write(&value, &mut out)?;
+    Ok(out)
+}
+
+fn verify_quorum(
+    quorum: &KeyQuorum,
+    proofs: &[Proof],
+    bytes: &[u8],
+    revoked: &BTreeSet<String>,
+    anchor_keys: &mut BTreeSet<[u8; 32]>,
+) -> Result<()> {
+    if quorum.threshold == 0 || quorum.threshold > quorum.keys.len() {
+        return Err("invalid host trust quorum".into());
+    }
+    for key in quorum.keys.values() {
+        if !anchor_keys.insert(verifying_key(key)?.to_bytes()) {
+            return Err("trust signing roles must use distinct keys".into());
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for proof in proofs {
+        let key = quorum
+            .keys
+            .get(&proof.signer)
+            .ok_or_else(|| format!("unknown trust signer `{}`", proof.signer))?;
+        if revoked.contains(&proof.signer) {
+            return Err(format!("revoked trust signer `{}`", proof.signer));
+        }
+        if !seen.insert(&proof.signer) {
+            return Err("duplicate trust signer".into());
+        }
+        verify_signature(key, &proof.signature, bytes)?;
+    }
+    if seen.len() < quorum.threshold {
+        return Err("trust signature threshold not met".into());
+    }
+    Ok(())
+}
+
+fn verifying_key(encoded: &str) -> Result<VerifyingKey> {
+    let material: [u8; 32] = if let Some(hex) = encoded.strip_prefix("ed25519:") {
+        if hex.len() != 64
+            || !hex
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err("invalid Ed25519 key".into());
+        }
+        let mut bytes = [0; 32];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16)
+                .map_err(|_| "invalid Ed25519 key")?;
+        }
+        bytes
+    } else if let Some(key) = encoded.strip_prefix("minisign:") {
+        minisign_verify::PublicKey::from_base64(key).map_err(|_| "invalid minisign key")?;
+        let bytes = STANDARD.decode(key).map_err(|_| "invalid minisign key")?;
+        bytes
+            .get(10..)
+            .and_then(|key| key.try_into().ok())
+            .ok_or("invalid minisign key")?
+    } else {
+        return Err("unsupported trust public key".into());
+    };
+    let key = VerifyingKey::from_bytes(&material).map_err(|_| "invalid trust public key")?;
+    if key.is_weak()
+        || key
+            .to_montgomery()
+            .to_edwards(material[31] >> 7)
+            .is_none_or(|point| point.compress().to_bytes() != material)
+    {
+        return Err("weak or noncanonical trust public key".into());
+    }
+    Ok(key)
+}
+
+fn verify_signature(key: &str, signature: &str, bytes: &[u8]) -> Result<()> {
+    const INVALID: &str = "invalid trust signature";
+    if signature.len() > 4096 {
+        return Err(INVALID.into());
+    }
+    if let Some(key) = key.strip_prefix("minisign:") {
+        let signature = minisign_verify::Signature::decode(signature).map_err(|_| INVALID)?;
+        return minisign_verify::PublicKey::from_base64(key)
+            .map_err(|_| INVALID)?
+            .verify(bytes, &signature, false)
+            .map_err(|_| INVALID.into());
+    }
+    let signature = signature.strip_prefix("ed25519:").ok_or(INVALID)?;
+    let signature = URL_SAFE_NO_PAD.decode(signature).map_err(|_| INVALID)?;
+    let signature = Signature::from_slice(&signature).map_err(|_| INVALID)?;
+    verifying_key(key)?
+        .verify_strict(bytes, &signature)
+        .map_err(|_| INVALID.into())
+}

@@ -79,6 +79,7 @@ devrec = { path = "../../scripts/vendor/devrec" }
 serde_json = "1.0.149"
 
 [dev-dependencies]
+ed25519-dalek = "2.2.0"
 devrec = { path = "../../scripts/vendor/devrec" }
 jsonschema = { version = "0.58.4", default-features = false }
 # A real CommonMark and GFM parser: the human report export is judged by what it renders.

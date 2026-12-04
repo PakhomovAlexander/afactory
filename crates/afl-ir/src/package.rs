@@ -110,21 +110,6 @@ fn package_error(message: impl Into<String>) -> LoadError {
     LoadError::Package(message.into())
 }
 
-pub(crate) fn check_standard_policy_integer(
-    key: &str,
-    value: i64,
-) -> std::result::Result<(), String> {
-    let max = match key {
-        "max_dev_rounds" => 3,
-        "max_research_experiments" => 6,
-        _ => return Ok(()),
-    };
-    if !(1..=max).contains(&value) {
-        return Err(format!("policy.{key} must be in 1..={max}"));
-    }
-    Ok(())
-}
-
 pub struct LoadedSource {
     source: String,
     resolved_imports: BTreeMap<String, String>,
@@ -142,7 +127,6 @@ impl LoadedSource {
 
     /// Check a provided integer against the workflow's declared policy bound.
     pub fn check_policy_integer(&self, key: &str, value: i64) -> std::result::Result<(), String> {
-        check_standard_policy_integer(key, value)?;
         let Ok(program) = afl_lang::parse(&self.source) else {
             // A malformed source is reported by the compiler.
             return Ok(());
@@ -165,6 +149,10 @@ impl LoadedSource {
             }
         }
         Ok(())
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
     pub fn lock_bytes(&self) -> Vec<u8> {
@@ -206,6 +194,21 @@ pub fn load(file: &Path, mode: LockMode<'_>) -> Result<LoadedSource> {
             Err(error) if error.kind() == io::ErrorKind::NotFound && !required => {}
             Err(error) => return Err(package_error(format!("cannot read {LOCK}: {error}"))),
         }
+    }
+    Ok(loaded)
+}
+
+/// Resolve an embedded source independently of its original directory or lock.
+/// The IR's directory anchors local package paths. The declared closure binds
+/// the exact source and package bytes resolved at that destination.
+pub fn load_embedded(file: &Path, source: String, expected: &str) -> Result<LoadedSource> {
+    digest_hex(expected)?;
+    let (root, _) = descriptor::entry(file).map_err(LoadError::Source)?;
+    let loaded = resolve(Some(&root), source, false)?;
+    if loaded.closure_digest() != expected {
+        return Err(package_error(
+            "IR package closure digest does not match the resolved closure",
+        ));
     }
     Ok(loaded)
 }

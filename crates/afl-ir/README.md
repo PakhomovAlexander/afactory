@@ -23,17 +23,20 @@ Run `af lang help` for the seven offline verifier gates and feature availability
 [explanation contract](../../schemas/afl-explain-v1.json).
 
 ```sh
-af lang compile quick_pr_check.afl --json > compile.json
-jq '.ir' compile.json > quick_pr_check.ir.json
+af lang compile quick_pr_check.afl > quick_pr_check.ir.json
 af lang check --json quick_pr_check.ir.json
+af lang validate quick_pr_check.ir.json
 ```
 
-`check` and `validate` accept `.afl` source or the standalone
-`afl/ir@1` identity document extracted as above. On IR input they inspect the
-closed transport and verify its digest. Source input goes through package
-resolution and the static verifier. `compile` takes `.afl` and emits the
-IR and source map. These three commands read their inputs and accept flags
-on either side of the input path. The optimizer defaults to `none`.
+`check` and `validate` accept `.afl` source or the complete `.ir.json`
+document written by `compile`. For a compiled document, they check the IR and
+source digests, resolve the bound package closure, rerun the same static
+verifier on the embedded source, and compare the complete lowered IR and
+source spans. With built-in packages, the document can be checked by itself
+from a fresh directory. For local packages, carry the original relative package
+tree alongside the document. The original source file, lock file, and AF Store
+are unnecessary for this check. All three commands accept flags on either side
+of the input path. The optimizer defaults to `none`.
 Deferred optimizer modes, bundle validation, pool fit and validation writes
 report `E0901`. `check` has no `--write` option.
 
@@ -104,9 +107,21 @@ af lang check quick_pr_check.afl \
 The starter [policy](../../schemas/afl-policy-v9.json) declares allowlists
 and bounds. It sets `max_dev_rounds = 3` and `max_research_experiments = 6`.
 The [environment](../../schemas/afl-env-v1.json) describes operational
-bindings without resolving credentials. Neither file establishes owner
-groups, signing keys, or host admission permissions. A CLI `--trust` file
-is refused until a machine-controlled admission layer can authenticate it.
+bindings without resolving credentials. Concrete policy integers are checked
+against the workflow's declared ranges. Owners and package constraints remain
+symbolic until supplied through an authenticated `afl-trust/1` document.
+
+Pass `--trust FILE` to any of the three commands to apply concrete trust. A
+root-controlled `/etc/af/host-admission.toml` can supply the `[anchor]` with
+`minimum_serial`, `roots` and `policy_admins` key quorums, plus optional
+`revoked_principals`. Without a machine anchor, a caller can supply an
+owner-provisioned admission file using `--trust-anchor FILE` and its
+independently obtained `--trust-anchor-digest sha256:HEX`. The trust document
+requires both independent signature quorums over the canonical body, a current
+expiry and a serial at or above the anchor floor. The compiler checks signed
+owner groups and distinct signers, workflow operation scope, and package
+operation and effect ceilings. Supply the trust, policy and environment arguments
+again when checking compiled IR under those constraints.
 
 | Exit | Meaning |
 | --- | --- |
@@ -117,8 +132,9 @@ is refused until a machine-controlled admission layer can authenticate it.
 
 ## Compiler output
 
-Compile writes one JSON object with `ir` and `source_map`. The
-[IR schema](../../schemas/afl-ir-v1.json) defines the program envelope.
+Compile writes an [`afl/compilation@1` document](../../schemas/afl-compilation-v1.json)
+with `ir`, `source_map`, the exact `source` text, and its `closure_digest`.
+The [IR schema](../../schemas/afl-ir-v1.json) defines the program envelope.
 An opcode carries a structural path and operands. Named operations retain
 their names, parallel arms append the lane name, and lowered approvals use
 `<step>/approval`. Control operations carry their ordered blocks or lanes as

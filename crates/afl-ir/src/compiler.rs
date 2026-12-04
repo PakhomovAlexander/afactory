@@ -530,7 +530,7 @@ impl<'s> Compiler<'s> {
         ir.ir_digest = ir.compute_digest();
         Ok(Compilation {
             source_map: SourceMap {
-                schema: "afl/sourcemap@1",
+                schema: "afl/sourcemap@1".into(),
                 source_digest: source_digest.into(),
                 ir_digest: ir.ir_digest.clone(),
                 spans: self.spans,
