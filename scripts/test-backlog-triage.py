@@ -119,10 +119,13 @@ PARAGRAPH_CASES = {
     'blank-boundaries': ('Is this fixed?\n\n- Fixed #432.\n \t\nThe report says.', True),
 }
 
+REVIEWER_NOTES_ATTRIBUTION = 'The reviewer notes:\n- Status: #432 has been completed.'
+
 STATUS_FIXES = (
     'Status: #432 has been completed.',
     '- Status: #432 has been completed.',
     '- Status:\n  #432 has been completed.',
+    '- Status: #432 has been completed: updated reviewer notes.',
 )
 
 
@@ -422,6 +425,7 @@ class GitFixture(Fixture):
             (cls.repo / 'changelog.d/nonasserted.md').write_text('\n\n'.join(NONASSERTED_FIXES) + '\n')
             (cls.repo / 'changelog.d/context-refusals.md').write_text('\n\n'.join(CONTEXT_REFUSALS) + '\n')
             (cls.repo / 'changelog.d/context-positives.md').write_text('\n\n'.join(CONTEXT_POSITIVES) + '\n')
+            (cls.repo / 'changelog.d/reviewer-notes.md').write_text(REVIEWER_NOTES_ATTRIBUTION + '\n')
             (cls.repo / 'changelog.d/status.md').write_text('\n\n'.join(STATUS_FIXES) + '\n')
             for index, text in enumerate(DISTANT_CONTEXT):
                 (cls.repo / ('changelog.d/distant-%d.md' % index)).write_text(text)
@@ -502,6 +506,15 @@ class CompleteClauses(GitFixture):
                 self.assertEqual(self.api.rows[432]['comments'], [])
             self.assertEqual(self.api.rows[432]['state'], 'open')
             self.assertEqual(self.tasks.calls, 0)
+
+    def test_captured_reviewer_notes_attribution_is_private_on_replay(self):
+        path = 'changelog.d/reviewer-notes.md'
+        citations = [c for c in self.manifest.citations(432) if c['path'] == path]
+        self.assertEqual(len(citations), 1)
+        positive, review = R.sweep_evidence(citations, [], 432)
+        self.assertEqual(positive, [])
+        self.assertEqual(len(review), 1)
+        self.assert_captured_paragraph_replay(path, False, REVIEWER_NOTES_ATTRIBUTION)
 
     def test_captured_distant_attribution_before_completion_is_private_on_replay(self):
         self.assert_captured_paragraph_replay('changelog.d/distant-0.md', False, DISTANT_CONTEXT[0])
@@ -645,6 +658,9 @@ class CompleteClauses(GitFixture):
 
     def test_captured_wrapped_status_completion_publishes_once(self):
         self.assert_captured_status_published_once(2)
+
+    def test_captured_status_reviewer_notes_explanation_publishes_once(self):
+        self.assert_captured_status_published_once(3)
 
 
 class Sources(GitFixture):
