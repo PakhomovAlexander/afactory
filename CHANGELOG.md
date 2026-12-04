@@ -19,6 +19,123 @@ publish step — so everything it carried shipped in `0.9.0-rc.6`.
 Changes since the last release are notes under [`changelog.d/`](changelog.d/), one file per
 pull request; the release pull request collects them here.
 
+## [0.15.3] - 2026-12-04
+
+<!-- af-release-targets:v1 aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl -->
+
+### Authority compatibility
+
+Breaking combined Scenario/Ant and publication shapes: Scenario definitions/bundles 12, policy 8, pins/runs/list 12, Store 18 with retained driver 2 and typed bounded preflight waits; Ant definition 12, pin/tick 13, state/list 14, inspection 9; adapter request 8/response 3, workspace config 3/state 6 and GitHub journal 9, native Git candidate request/export 2. Nightly config/publish 2 and native nightly service/job/completion 1 retain separate release scope and external signing permission. Implementation startup scope 2 retains exact native scoped publication, finite progress and bounded repairs. Builtin backlog Actions settle native verified Documents and dispatch to receiver-owned native, GitHub, Markdown or Jira destinations. Markdown configuration and configured publication observations use version 2. Generic signed and performance authority stay separate. Direct cluster Task confirmations use version 3 and execution status uses version 7, execution version 3 and bundles version 4. Cluster Scenario Runs and child bindings use version 1. The RunEvent version 6 journal records the exact Gate Decision. Finish or discard prior-release state; no migration or replay of retired shapes. Review and commit authority and refresh its lock before adoption. Performance executor 5, history 2, equivalence 2 and schedule 3 remain required. Native Task kernel failures are execution_failed/kernel_execution (exit 8); Task state/status/findings 3, inspection 24 and report/checks 4 replace their earlier public formats. Scenario terminal outcome 2 carries that failure without repair or publication authority. CI Health Phase 1 retains typed accepted/refused diagnosis, exact-head evidence and report-only remedies. Its watchdog remains inactive. Mac host offer receipts use version 2. Mac lifecycle, journal and worker contracts use version 1. Mac supervisor requests use version 2 and bind native Task execution to guest boot proof. Placed Tasks capture separate run authority version 2.
+
+### Changes
+
+- Release of reviewed source `7427de833631f0018af3dface0208a9fa7d0b150`; collected change notes follow.
+
+- Validate combined DevRec performance records in sealed feature Tasks and check release
+  tags against the same metadata paths used by release preparation and validation.
+- Keep the Scenario result JSON example aligned with the shipped schema selected by DevRec.
+
+- Integrate DevRec record projections with the current cluster, report collection and release
+  contracts. Retain the published release contract and bind the adoption harness to the exact
+  reviewed main commit. Carry over main's exact e2e assignments, compiler cache setup and
+  optimized build profiles. Retain fast release test dispatch, the reviewed target matrix
+  and signed predecessor pins.
+
+- Allow release-target records to merge independently while the repository still pins the
+  current publication. Release preparation records the combined target inventory for the new
+  version. Pin refresh verifies its signed checksums against that inventory, and hosted
+  `nobuild` continues to use the reviewed base without compiling DevRec.
+- Rehearse DevRec release preparation and retry with the published pin's complete target
+  digests and retained signed evidence where required.
+
+- Use development harness preflight for the perf class in sealed Task gates and keep release
+  validation bound to prepared release evidence.
+- Report release-preflight comparison medians for the required feature count in the reviewed
+  policy.
+- Fetch the release commit's first parent in hosted class jobs so the selected perf preflight
+  can verify the exact release paths from a shallow checkout.
+
+- Store release, performance, shipped-schema, help, contract ownership and test classification
+  declarations as independent DevRec records. AF projects the combined checkout into its
+  existing validation, packaging and release entry points, including release build targets and
+  reviewed validation inputs. Both projection paths read compacted DevRec history with pending
+  revisions and refuse unfinished transactions until DevRec recovers them. The Python
+  projections build the pinned host CLI from verified copies for offline, sealed checks.
+  Packaged performance launchers read the shared wire-version table from their verified inputs.
+  The protected Cargo build script emits the commit identity, so a change to its Git logic
+  invalidates the guarded performance fingerprint.
+  Task-state and Scenario help use current wire IDs from the shipped schema declarations.
+  The standalone Scenario guide explains how to discover these IDs and sign exact decision bytes.
+- Render guarded measure units from the protected suite and require both staged harness
+  files to match the combined checkout. Release preparation re-pins both files after
+  changing the workspace version.
+
+- Validate independent DevRec changes against a scratch projection of the combined
+  performance harness in local and CI checks. Prepared and integrated releases verify
+  the exact staged pair, release contract and binding. Release preparation re-pins the
+  tracked pair and binding for the new version.
+- Check every reviewed AF pin digest on `nobuild` pull requests without building DevRec.
+
+- Use each target's matching runner when smoking and packaging release binaries. Refuse
+  incompatible release target, runner and build mode combinations during matrix admission.
+
+- Restore the performance harness refusal text for changes outside approved release metadata.
+
+- Write the current Task engine record in performance probe seeds so the AF CLI can replay
+  Task history and wait on live fixture Tasks.
+- Route the Provider CLI and Git fixture captures through the shared child reaper.
+
+- Keep hosted release validation passing when feature branches add supported targets through
+  DevRec by giving the release-pin merge test its own starting inventory.
+
+- Require both harness validation commands to prove release source and capabilities when exact
+  release validation is requested. During development, check the staged harness against current
+  protected inputs while carrying the reviewed release capability fingerprint forward.
+- Verify that prepared, merged and sealed releases change only release metadata in their
+  committed trees. Preserve index and working-tree checks and keep the adoption rehearsal's
+  Git diagnostics read-only.
+
+- Verify sealed release harness artifacts against an externally selected prepared release
+  commit and recompute capabilities at the release boundary. Let the release controller
+  manage deadlines during local release rehearsal and retry. In Git, require the selected
+  commit to identify the prepared checkout or the prepared parent and exact tree of the
+  authorized release merge.
+- Exercise the release harness regression from both the adoption checkout and a prepared
+  successor, including sealed checks with missing or incorrect release authority.
+
+- Direct Kimi and Pi implementer packages to independent DevRec records for test classes
+  and reviewed ignore reasons.
+
+- Bind guarded performance policy exports to the exact DevRec fragment and compacted baseline
+  bytes in the protected harness inventory. Refuse exports when local Git exclusions hide
+  records from the inventory.
+
+- Retain original signed checksum manifests in new AF pin PRs and authenticate every
+  digest during offline release validation. Hosted no-build validation requires a
+  pin and checksum evidence already reviewed at the PR base.
+
+- Restore manual fast and full release validation proof on development branches. Proof still runs
+  on Linux and macOS, and resolved releases still require frozen harness provenance.
+
+- Retry signed release pin refreshes after an interruption or before committing a manual pin.
+
+- Runner diagnostics and Telemetry now share credential detection and bounded diagnostic text
+  redaction through the dependency-free `af-redact` crate.
+
+- Reduce end-to-end fixture setup by reusing signed offline placements and compiled test helpers.
+  Run independent issue workflow and account isolation cases concurrently, and exercise the
+  missing-SDK cleanup regression below the CI disk headroom threshold.
+
+- Enforce the two local Telemetry dependencies and keep new crates outside
+  Telemetry's historical reverse dependency graph.
+  [Dependency decision](../docs/adr/2026-12-04-isolate-telemetry-from-new-crates.md)
+
+- Fix direct cluster Task bundle unpack and recovery to attach the compiled Provider catalog (`with_provider_catalog`), unblocking remote model-backed (`codex`/`claude`/`kimi`/`pi`) Workers on distributed clusters.
+- Enable direct cluster placement and execution for single-Gate `ReviewedImplementation` pipelines (`onboard/implementation-reviewed`, `bugfix/*`, `impl/*`), including cross-host Gate execution, post-Gate independent reviewers, fail-closed Gate rejection (`gate_rejected`), and graph-structural `ComputeBefore` downstream guarding even when a Gate is suppressed.
+- Raise the direct cluster artifact and bundle ceiling from `45 MiB` raw / `64 MiB` encoded to `180 MiB` raw / `256 MiB` encoded across the runtime and published cluster JSON schemas (`af/cluster-direct-bundle@4`, `af/cluster-artifacts@5`, `af/cluster-metadata@4`, `af/cluster-task-status@7`, `af/cluster-task-inputs@1`, `af/cluster-mac-assignment@1`) so `afactory`-sized repositories transfer cleanly over the replica plane.
+- Handle bounded cross-host NTP clock skew (up to 30 seconds) monotonically on cleanly-released cluster Task lease handoffs (`take_cluster_task_lease` and monotonic `renew_task_lease`) while refusing excessive lag and preserving active-lease takeover fencing.
+- Add the fast hermetic `e2e-distributed` integration suite (`make e2e-distributed`, `crates/af/tests/it/e2e_distributed.rs`) covering model-backed distributed Tasks, reviewed implementation accept/reject flows, concurrent replica locking, large-repo bundle transfer, and cross-host clock skew.
+
 ## [0.15.3-rc.9] - 2026-12-03
 
 ### Authority compatibility
