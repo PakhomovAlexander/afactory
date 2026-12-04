@@ -1,0 +1,267 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-run-report:1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "payload",
+    "digest",
+    "signature"
+  ],
+  "properties": {
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "pin",
+        "run",
+        "decision",
+        "approval",
+        "decision_digest",
+        "subject",
+        "git",
+        "gate",
+        "checks_digest",
+        "evidence_digest",
+        "body",
+        "body_digest",
+        "issue",
+        "consumer_frame",
+        "effect_id",
+        "idempotency_key",
+        "sponsor_logins",
+        "sponsors",
+        "publisher_login",
+        "dispatched_at_ms"
+      ],
+      "properties": {
+        "schema": {
+          "const": "afl/run-report@1"
+        },
+        "pin": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "source_digest",
+            "ir_digest",
+            "env_digest",
+            "lock_digest",
+            "trust_digest",
+            "trust_serial"
+          ],
+          "properties": {
+            "source_digest": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            "ir_digest": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            "env_digest": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            "lock_digest": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            "trust_digest": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            "trust_serial": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "run": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "pin_digest",
+            "trust_digest",
+            "trust_serial",
+            "workflow",
+            "run_id",
+            "repository",
+            "inputs_digest",
+            "on_behalf_of",
+            "started_by"
+          ],
+          "properties": {
+            "pin_digest": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            "trust_digest": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            "trust_serial": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "workflow": {
+              "type": "string",
+              "minLength": 1
+            },
+            "run_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "repository": {
+              "type": "string",
+              "minLength": 1
+            },
+            "inputs_digest": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            "on_behalf_of": {
+              "type": "string",
+              "minLength": 1
+            },
+            "started_by": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "decision": {
+          "$ref": "urn:af:schema:afl-decision:3"
+        },
+        "approval": {
+          "$ref": "urn:af:schema:afl-signed-decision:3"
+        },
+        "decision_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "subject": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "repository",
+            "base_branch",
+            "base_sha",
+            "head_sha"
+          ],
+          "properties": {
+            "repository": {
+              "type": "string",
+              "minLength": 1
+            },
+            "base_branch": {
+              "type": "string",
+              "minLength": 1
+            },
+            "base_sha": {
+              "type": "string",
+              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+            },
+            "head_sha": {
+              "type": "string",
+              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+            }
+          }
+        },
+        "git": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "tree_sha",
+            "diff_digest",
+            "changed_paths"
+          ],
+          "properties": {
+            "tree_sha": {
+              "type": "string",
+              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+            },
+            "diff_digest": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            "changed_paths": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            }
+          }
+        },
+        "gate": {
+          "$ref": "urn:af:schema:afl-publication-gate:1"
+        },
+        "checks_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "evidence_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1
+        },
+        "body_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "consumer_frame": {
+          "type": "string",
+          "minLength": 1
+        },
+        "effect_id": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "idempotency_key": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "sponsor_logins": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "sponsors": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "publisher_login": {
+          "type": "string",
+          "minLength": 1
+        },
+        "dispatched_at_ms": {
+          "type": "integer"
+        }
+      }
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "signature": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

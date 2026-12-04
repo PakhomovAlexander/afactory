@@ -21,6 +21,10 @@ const REQUESTER: &str = "principal:requester@example.test";
 const ROOT: &str = "root";
 const ADMIN: &str = "admin";
 const OPEN: &str = "@af/git@1.open_pr@1";
+const MERGE: &str = "@af/git@1.merge@1";
+
+#[path = "publication/mod.rs"]
+mod publication;
 
 struct Fixture {
     root: SigningKey,
@@ -80,12 +84,16 @@ owner = ["{OWNER}"]
 maintainers = ["{MAINTAINER}", "{CI}", "{REQUESTER}"]
 ci_owners = ["{CI}"]
 
+[identity_directory]
+"github:issue-owner" = "{OWNER}"
+"github:publication-bot" = "{OWNER}"
+
 [requester_delegates]
 "{REQUESTER}" = ["{OWNER}"]
 
 [workflows.owner]
 repositories = ["{REPO}"]
-allowed_ops = ["{OPEN}"]
+allowed_ops = ["{OPEN}", "{MERGE}"]
 allow_self_approval = true
 sole_operator = "{OWNER}"
 quorum_group = "owner"
@@ -96,7 +104,7 @@ protected_paths = []
 
 [workflows.reference]
 repositories = ["{REPO}"]
-allowed_ops = ["{OPEN}"]
+allowed_ops = ["{OPEN}", "{MERGE}"]
 allow_self_approval = false
 quorum_group = "maintainers"
 minimum_quorum = 1
@@ -105,7 +113,7 @@ protected_group = "ci_owners"
 protected_paths = []
 
 [packages."@af/git@1"]
-allowed_ops = ["open_pr"]
+allowed_ops = ["open_pr", "merge"]
 allowed_effect_classes = ["reconcilable_mutation"]
 protected_paths = [".github/**", "build.rs", ".cargo/**"]
 "#,

@@ -6,6 +6,7 @@ use afl_ir::package::{self, LoadError, LockMode};
 use clap::{Args, Subcommand, ValueEnum};
 
 mod config;
+mod run_report;
 mod scaffold;
 
 #[derive(Debug, Subcommand)]
@@ -23,6 +24,11 @@ pub(crate) enum Command {
     Check(SourceArgs),
     /// Verify and emit identity IR with its source map
     Compile(SourceArgs),
+    /// Create and verify portable signed AFL publication evidence
+    RunReport {
+        #[command(subcommand)]
+        command: run_report::Command,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -76,6 +82,7 @@ pub(crate) fn run(command: &Command) -> i32 {
         Command::Check(args) => verify(args, "check"),
         Command::Validate(args) => verify(args, "validate"),
         Command::Compile(args) => verify(args, "compile"),
+        Command::RunReport { command } => run_report::run(command),
     }
 }
 

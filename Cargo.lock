@@ -32,6 +32,7 @@ dependencies = [
  "af-source-issue",
  "af-store",
  "af-telemetry",
+ "afl-engine",
  "afl-ir",
  "base64",
  "clap",
@@ -433,6 +434,7 @@ name = "afl-engine"
 version = "0.15.3-rc.9"
 dependencies = [
  "af-contracts",
+ "af-process",
  "af-store",
  "base64",
  "chrono",

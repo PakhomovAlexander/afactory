@@ -137,11 +137,11 @@ impl<'de> Deserialize<'de> for Int {
     }
 }
 
-pub(super) fn canonical(value: &impl Serialize) -> Result<Vec<u8>> {
+pub(crate) fn canonical(value: &impl Serialize) -> Result<Vec<u8>> {
     Ok(af_store::canonicalize(&serde_json::to_value(value)?)?)
 }
 
-pub(super) fn hash(bytes: &[u8]) -> String {
+pub(crate) fn hash(bytes: &[u8]) -> String {
     format!(
         "sha256:{}",
         af_contracts::hex::encode(&Sha256::digest(bytes))

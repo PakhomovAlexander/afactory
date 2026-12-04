@@ -84,6 +84,21 @@ fn refuses(output: std::process::Output, code: i32, message: &str) {
 }
 
 #[test]
+fn publication_report_tooling_runs_offline_and_redacts_parse_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let help = success(lang(root, &["run-report", "--help"]));
+    for command in ["preimage", "attach", "verify"] {
+        assert!(help.contains(command), "{help}");
+    }
+    let token = "sensitive-untrusted-input";
+    std::fs::write(root.join("payload.json"), token).unwrap();
+    let output = lang(root, &["run-report", "preimage", "payload.json"]);
+    assert!(!err(&output).contains(token));
+    refuses(output, 3, "AFL run report refused");
+}
+
+#[test]
 fn init_preserves_occupied_directory_and_lock_reproduces_offline() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

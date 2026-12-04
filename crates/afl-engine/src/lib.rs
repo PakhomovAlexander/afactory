@@ -3,3 +3,4 @@
 pub mod storage;
 
 pub mod approval;
+pub mod publication;
