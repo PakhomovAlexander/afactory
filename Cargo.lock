@@ -409,6 +409,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "afl-lang"
+version = "0.15.3-rc.9"
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
