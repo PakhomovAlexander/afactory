@@ -35,9 +35,17 @@ compiler's mock selectors and result-field placeholders.
   consume a receipt. Simulation uses the same source and package loader
   as `af lang check`, including its lock validation. Every connector response
   comes from the fixture or the in-memory fake remote ledger.
-- Fault injection loses selected mutation completions after the fake remote
-  has committed. The seed and step path determine the schedule. Recovery gets
-  the recorded result using the same frame, operation and arguments.
+- Ordinary mock errors spend the attempt latency and declared backoff on each
+  retry. AFL diagnostic codes and the explicit mock error `non_retryable`
+  stop after one attempt. Exhausted retries preserve the mock error.
+- Fault injection selects lost acknowledgements for reconcilable mutations
+  after the remote commits. It also lets selected timed-out requests commit
+  at their fixture latency. The seed and step path determine the schedule.
+  The scheduler checks the independent ledger using the same frame, operation
+  and arguments before retrying. A confirmed absence permits a retry, a known
+  commit returns its result, and an unresolved effect escalates as
+  `AmbiguousEffect`. Reconciliation spends its configured timeout in virtual
+  active and wall time. A timed-out reconciliation also spends cancel grace.
 
 ## RC1 fault run
 
@@ -47,7 +55,19 @@ failures. The simulated workflows had these terminal outcomes and effect counts.
 | Suite | Cases × seeds | Succeeded | Cancelled | Escalated | Effect calls | Remote commits | Receipts consumed | Lost completions reconciled |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | af-dev-issue | 10 × 100 | 400 | 400 | 200 | 12,700 | 400 | 400 | 193 |
-| review-pipeline | 7 × 100 | 200 | 300 | 200 | 6,200 | 200 | 200 | 99 |
+| review-pipeline | 7 × 100 | 200 | 300 | 200 | 6,200 | 200 | 200 | 0 |
 
-All 292 lost completions reconciled. Each successful publication used one
-receipt and recorded one simulated remote commit.
+All 193 lost acknowledgements for `git.open_pr` reconciled. The catalog
+classifies `git.merge` as a mutation without reconciliation, so the
+acknowledgement-loss fault is scoped to `git.open_pr`. Each successful
+publication used one receipt and recorded one simulated remote commit.
+
+The development oracle previously allowed zero active and boot milliseconds
+for those successful cases. With fault recovery enabled, an affected case
+spends the original 0 ms plus one 120,000 ms reconciliation. The workflow
+declares a 2-minute call timeout and one retry, with zero backoff and cancel
+grace. Reconciliation defaults to the call timeout. The signed active bound
+allocates `(1 + 1) × (120,000 + 0) = 240,000 ms` for reconciliation and
+`(1 + 1) × 120,000 + 0 + 240,000 = 480,000 ms` for the call as a whole.
+The test asserts the measured virtual reconciliation interval separately
+and retains the original bounds for the rest of each case.

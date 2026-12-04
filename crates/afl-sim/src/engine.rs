@@ -94,7 +94,7 @@ impl<'a> Plan<'a> {
                 .failures
                 .push(fail("E0802", format!("unused mock {selector}")));
         }
-        run.report.counts.remote_mutations = run.connector.commits();
+        run.report.counts.remote_mutations = run.connector.commits(run.clock.boot);
         run.report.boot_ms = run.clock.boot;
         run.report.active_ms = run.clock.active;
         run.report.utc_ms = run.clock.utc();
@@ -286,9 +286,13 @@ impl<'a> Execution<'a> {
     }
 
     fn event(&mut self, step: &str, kind: &'static str) {
+        self.event_at(step, kind, self.clock.boot);
+    }
+
+    fn event_at(&mut self, step: &str, kind: &'static str, boot_ms: u64) {
         self.report.events.push(Event {
             sequence: self.report.events.len(),
-            boot_ms: self.clock.boot,
+            boot_ms,
             step: step.into(),
             kind,
         });
