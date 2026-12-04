@@ -3,6 +3,10 @@
 mod broker;
 mod confinement;
 pub mod protocol;
+#[cfg(unix)]
+mod rpc_fd;
+#[cfg(unix)]
+pub use rpc_fd::{UnixMount, receive_descriptors};
 
 use af_process::{ExitPolicy, SupervisedError, run_supervised_duplex_signals};
 pub use broker::ReadPermit;
@@ -19,6 +23,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
+
+const MAX_MOUNTS: usize = 8;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -138,6 +144,12 @@ pub struct Connector {
     operations: BTreeMap<String, Operation>,
 }
 
+enum Transport {
+    Pipes,
+    #[cfg(unix)]
+    RpcFd(Vec<UnixMount>),
+}
+
 impl Connector {
     pub fn new(
         program: PathBuf,
@@ -166,9 +178,29 @@ impl Connector {
         self.invoke_using(invocation, confinement::command)
     }
 
+    /// Invoke a one-shot worker on a private connected Unix socket, advertised as
+    /// `--rpc-fd 0`. No named socket, listening port or pathname mount is exposed.
+    #[cfg(unix)]
+    pub fn invoke_rpc_fd(
+        &self,
+        invocation: Invocation<'_>,
+        mounts: Vec<UnixMount>,
+    ) -> Result<Value, Error> {
+        self.invoke_inner(invocation, Transport::RpcFd(mounts), confinement::command)
+    }
+
     fn invoke_using(
         &self,
         invocation: Invocation<'_>,
+        launch: impl FnOnce(&Path) -> Result<Command, Error>,
+    ) -> Result<Value, Error> {
+        self.invoke_inner(invocation, Transport::Pipes, launch)
+    }
+
+    fn invoke_inner(
+        &self,
+        invocation: Invocation<'_>,
+        transport: Transport,
         launch: impl FnOnce(&Path) -> Result<Command, Error>,
     ) -> Result<Value, Error> {
         let operation = self
@@ -210,7 +242,7 @@ impl Connector {
         let mut names = BTreeSet::new();
         let mut artifacts = BTreeMap::new();
         let mut handles = Vec::new();
-        if invocation.mounts.len() > 8 {
+        if invocation.mounts.len() > MAX_MOUNTS {
             return Err(Error::InvalidDeclaration);
         }
         for mount in invocation.mounts {
@@ -221,6 +253,19 @@ impl Connector {
                 return Err(Error::InvalidDeclaration);
             }
             handles.push(mount.handle);
+        }
+        #[cfg(unix)]
+        if let Transport::RpcFd(mounts) = &transport {
+            if mounts.len() > MAX_MOUNTS - handles.len() {
+                return Err(Error::InvalidDeclaration);
+            }
+            for (index, mount) in mounts.iter().enumerate() {
+                if !names.insert(mount.name().to_owned()) {
+                    return Err(Error::InvalidDeclaration);
+                }
+                check_active()?;
+                handles.push(mount.handle(index, check_active)?);
+            }
         }
         let call = Call {
             operation: invocation.operation.into(),
@@ -236,95 +281,115 @@ impl Connector {
         let abort = AtomicBool::new(false);
         let failure = Mutex::new(None);
         let negotiated = AtomicBool::new(false);
-        let output = run_supervised_duplex_signals(
-            &mut command,
-            deadline.saturating_duration_since(Instant::now()),
-            ExitPolicy::KillProcessGroup,
-            &[invocation.cancellation, &abort],
-            |stdin| {
-                write_frame(stdin, &HostMessage::Hello(hello.clone()))?;
-                for frame in receive {
-                    stdin.write_all(&frame).map_err(|_| Error::Frame)?;
-                    stdin.flush().map_err(|_| Error::Frame)?;
+        let mut hello_frame = Vec::new();
+        write_frame(&mut hello_frame, &HostMessage::Hello(hello.clone()))?;
+        let reader = |stdout: &mut dyn std::io::Read| {
+            let send = send;
+            let result = (|| {
+                let AgentMessage::Hello(offered) = read_frame(stdout)? else {
+                    return Err(Error::ProtocolMismatch);
+                };
+                self.protocol.negotiate(&offered.protocol)?;
+                if offered.launch_nonce != hello.launch_nonce {
+                    return Err(Error::ProtocolMismatch);
                 }
-                Ok::<_, Error>(())
-            },
-            |stdout| {
-                let send = send;
-                let result = (|| {
-                    let AgentMessage::Hello(offered) = read_frame(stdout)? else {
-                        return Err(Error::ProtocolMismatch);
-                    };
-                    self.protocol.negotiate(&offered.protocol)?;
-                    if offered.launch_nonce != hello.launch_nonce {
-                        return Err(Error::ProtocolMismatch);
-                    }
-                    negotiated.store(true, Ordering::Release);
-                    check_active()?;
-                    send.send(call_frame).map_err(|_| Error::Frame)?;
+                negotiated.store(true, Ordering::Release);
+                check_active()?;
+                send.send(call_frame).map_err(|_| Error::Frame)?;
 
-                    let mut permit = invocation.permit;
-                    let mut artifacts = artifacts;
-                    for _ in 0..(4 + artifacts.len()) {
-                        let message = read_frame(stdout)?;
-                        check_active()?;
-                        match message {
-                            AgentMessage::Result(value) => {
-                                drop(send); // EOF on stdin before asking the agent to exit.
-                                if serde_json::to_vec(&value)
-                                    .map_err(|_| Error::InvalidResult)?
-                                    .len()
-                                    > operation.descriptor.max_result_bytes
-                                    || !operation.result.is_valid(&value)
-                                {
-                                    return Err(Error::InvalidResult);
-                                }
-                                if stdout.read(&mut [0]).map_err(|_| Error::Frame)? != 0 {
-                                    return Err(Error::Frame);
-                                }
-                                return Ok(value);
+                let mut permit = invocation.permit;
+                let mut artifacts = artifacts;
+                for _ in 0..(4 + artifacts.len()) {
+                    let message = read_frame(stdout)?;
+                    check_active()?;
+                    match message {
+                        AgentMessage::Result(value) => {
+                            drop(send); // EOF on stdin before asking the agent to exit.
+                            if serde_json::to_vec(&value)
+                                .map_err(|_| Error::InvalidResult)?
+                                .len()
+                                > operation.descriptor.max_result_bytes
+                                || !operation.result.is_valid(&value)
+                            {
+                                return Err(Error::InvalidResult);
                             }
-                            AgentMessage::Error(message) => {
-                                return Err(Error::Remote(sanitize(&message)));
+                            if stdout.read(&mut [0]).map_err(|_| Error::Frame)? != 0 {
+                                return Err(Error::Frame);
                             }
-                            AgentMessage::ConsumePermit(token) => {
-                                let reply = if permit_token.as_ref() == Some(&token) {
-                                    permit.take().map_or(PermitResult::Denied, |permit| {
-                                        permit.consume(deadline, invocation.cancellation)
-                                    })
-                                } else {
-                                    PermitResult::Denied
-                                };
-                                check_active()?;
-                                let mut frame = Vec::new();
-                                write_frame(&mut frame, &HostMessage::PermitResult(reply))?;
-                                send.send(frame).map_err(|_| Error::Frame)?;
-                            }
-                            AgentMessage::ReadArtifact(reference) => {
-                                let reply = artifacts
-                                    .remove(&reference)
-                                    .map_or(ArtifactResult::Denied, ArtifactResult::Ok);
-                                let mut frame = Vec::new();
-                                write_frame(&mut frame, &HostMessage::ArtifactResult(reply))?;
-                                send.send(frame).map_err(|_| Error::Frame)?;
-                            }
-                            AgentMessage::Hello(_) => return Err(Error::ProtocolMismatch),
+                            return Ok(value);
                         }
-                    }
-                    Err(Error::Frame)
-                })();
-                match result {
-                    Ok(value) => Some(value),
-                    Err(error) => {
-                        if error != Error::Frame || negotiated.load(Ordering::Acquire) {
-                            *failure.lock().expect("single failure writer") = Some(error);
-                            abort.store(true, Ordering::Release);
+                        AgentMessage::Error(message) => {
+                            return Err(Error::Remote(sanitize(&message)));
                         }
-                        None
+                        AgentMessage::ConsumePermit(token) => {
+                            let reply = if permit_token.as_ref() == Some(&token) {
+                                permit.take().map_or(PermitResult::Denied, |permit| {
+                                    permit.consume(deadline, invocation.cancellation)
+                                })
+                            } else {
+                                PermitResult::Denied
+                            };
+                            check_active()?;
+                            let mut frame = Vec::new();
+                            write_frame(&mut frame, &HostMessage::PermitResult(reply))?;
+                            send.send(frame).map_err(|_| Error::Frame)?;
+                        }
+                        AgentMessage::ReadArtifact(reference) => {
+                            let reply = artifacts
+                                .remove(&reference)
+                                .map_or(ArtifactResult::Denied, ArtifactResult::Ok);
+                            let mut frame = Vec::new();
+                            write_frame(&mut frame, &HostMessage::ArtifactResult(reply))?;
+                            send.send(frame).map_err(|_| Error::Frame)?;
+                        }
+                        AgentMessage::Hello(_) => return Err(Error::ProtocolMismatch),
                     }
                 }
-            },
-        );
+                Err(Error::Frame)
+            })();
+            match result {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    if error != Error::Frame || negotiated.load(Ordering::Acquire) {
+                        *failure.lock().expect("single failure writer") = Some(error);
+                        abort.store(true, Ordering::Release);
+                    }
+                    None
+                }
+            }
+        };
+        let signals = [invocation.cancellation, &abort];
+        let output = match transport {
+            Transport::Pipes => run_supervised_duplex_signals(
+                &mut command,
+                deadline.saturating_duration_since(Instant::now()),
+                ExitPolicy::KillProcessGroup,
+                &signals,
+                |stdin| {
+                    write_bytes(stdin, &hello_frame)?;
+                    write_remaining(stdin, receive)
+                },
+                reader,
+            ),
+            #[cfg(unix)]
+            Transport::RpcFd(mounts) => {
+                command.args(["--rpc-fd", "0"]);
+                af_process::run_supervised_socket(
+                    &mut command,
+                    deadline,
+                    ExitPolicy::KillProcessGroup,
+                    &signals,
+                    |socket| {
+                        write_bytes(socket, &hello_frame)?;
+                        let call = receive.recv().map_err(|_| Error::Frame)?;
+                        write_bytes(socket, &call)?;
+                        rpc_fd::send_descriptors(&*socket, &mounts)?;
+                        write_remaining(socket, receive)
+                    },
+                    |socket| reader(socket),
+                )
+            }
+        };
         if invocation.cancellation.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
@@ -359,6 +424,23 @@ impl Connector {
         output.input?;
         output.output.ok_or(Error::Frame)
     }
+}
+
+fn write_bytes(output: &mut dyn std::io::Write, bytes: &[u8]) -> Result<(), Error> {
+    output
+        .write_all(bytes)
+        .and_then(|()| output.flush())
+        .map_err(|_| Error::Frame)
+}
+
+fn write_remaining(
+    output: &mut dyn std::io::Write,
+    frames: mpsc::Receiver<Vec<u8>>,
+) -> Result<(), Error> {
+    for frame in frames {
+        write_bytes(output, &frame)?;
+    }
+    Ok(())
 }
 
 fn nonce() -> Result<String, Error> {

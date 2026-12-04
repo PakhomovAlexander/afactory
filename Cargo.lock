@@ -85,6 +85,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "af-connector"
+version = "0.15.3-rc.9"
+dependencies = [
+ "af-extension",
+ "serde_json",
+]
+
+[[package]]
 name = "af-contracts"
 version = "0.15.3-rc.9"
 dependencies = [
@@ -106,6 +114,7 @@ dependencies = [
  "af-redact",
  "getrandom 0.4.3",
  "jsonschema",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.0",

@@ -258,6 +258,22 @@ fn only_af_links_the_reader_module_and_af_process_links_nothing() {
     let telemetry = workspace_package(&metadata, "af-telemetry");
     let provider_api = workspace_package(&metadata, "af-provider-api");
     let redact = workspace_package(&metadata, "af-redact");
+    let extension = workspace_package(&metadata, "af-extension");
+    let connector = workspace_package(&metadata, "af-connector");
+    let process = workspace_package(&metadata, "af-process");
+    assert_eq!(
+        resolved_local_dependencies(&metadata, connector),
+        BTreeSet::from([extension["id"].as_str().unwrap()]),
+        "af-connector's only local dependency is the sealed extension transport"
+    );
+    assert_eq!(
+        resolved_local_dependencies(&metadata, extension),
+        BTreeSet::from([
+            process["id"].as_str().unwrap(),
+            redact["id"].as_str().unwrap()
+        ]),
+        "the extension transport uses only the process and redaction leaves"
+    );
     assert_eq!(
         resolved_local_dependencies(&metadata, telemetry),
         BTreeSet::from([

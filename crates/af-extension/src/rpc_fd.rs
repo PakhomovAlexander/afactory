@@ -1,0 +1,188 @@
+//! Descriptor transfer on the private launch socket.
+
+use crate::{
+    Error, MAX_MOUNTS, hex,
+    protocol::{MountHandle, MountTransport, VerifiedReadOnly, valid_digest},
+};
+use rustix::fs::{OFlags, fcntl_getfl};
+use rustix::io::{FdFlags, fcntl_setfd};
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+};
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{IoSlice, IoSliceMut};
+use std::mem::MaybeUninit;
+use std::os::fd::AsFd;
+use std::os::unix::{fs::FileExt, net::UnixStream};
+
+const MARKER: u8 = b'M';
+
+/// A pinned, already opened regular file. The host is responsible for ensuring the
+/// underlying file remains immutable throughout the call. No path is sent to the worker.
+pub struct UnixMount {
+    name: String,
+    digest: String,
+    size_bytes: u64,
+    artifact_ref: Option<String>,
+    file: File,
+}
+
+impl UnixMount {
+    pub fn bind(
+        name: String,
+        digest: String,
+        size_bytes: u64,
+        artifact_ref: Option<String>,
+        file: File,
+    ) -> Result<Self, Error> {
+        if !(1..=128).contains(&name.len())
+            || !valid_digest(&digest)
+            || artifact_ref
+                .as_ref()
+                .is_some_and(|reference| !(1..=128).contains(&reference.len()))
+        {
+            return Err(Error::InvalidDeclaration);
+        }
+        check_file(&file, size_bytes)?;
+        Ok(Self {
+            name,
+            digest,
+            size_bytes,
+            artifact_ref,
+            file,
+        })
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn handle(
+        &self,
+        index: usize,
+        check_active: impl Fn() -> Result<(), Error>,
+    ) -> Result<MountHandle, Error> {
+        check_file(&self.file, self.size_bytes)?;
+        let mut sha = Sha256::new();
+        let mut offset = 0;
+        let mut buffer = [0; 64 * 1024];
+        while offset < self.size_bytes {
+            check_active()?;
+            let chunk = (self.size_bytes - offset).min(buffer.len() as u64) as usize;
+            self.file
+                .read_exact_at(&mut buffer[..chunk], offset)
+                .map_err(|_| Error::MountUnavailable)?;
+            sha.update(&buffer[..chunk]);
+            offset += chunk as u64;
+        }
+        if self.digest != format!("sha256:{}", hex(&sha.finalize())) {
+            return Err(Error::MountUnavailable);
+        }
+        Ok(MountHandle {
+            name: self.name.clone(),
+            digest: self.digest.clone(),
+            size_bytes: self.size_bytes,
+            artifact_ref: self.artifact_ref.clone(),
+            transport: MountTransport::UnixScmRightsFd {
+                ancillary_index: index.try_into().map_err(|_| Error::InvalidDeclaration)?,
+                verified_ro: VerifiedReadOnly,
+            },
+        })
+    }
+}
+
+fn check_file(file: &File, size: u64) -> Result<(), Error> {
+    let flags = fcntl_getfl(file).map_err(|_| Error::MountUnavailable)?;
+    let metadata = file.metadata().map_err(|_| Error::MountUnavailable)?;
+    if flags.intersection(OFlags::ACCMODE) != OFlags::RDONLY
+        || !metadata.is_file()
+        || metadata.len() != size
+    {
+        return Err(Error::MountUnavailable);
+    }
+    #[cfg(target_os = "linux")]
+    if flags.contains(OFlags::PATH) {
+        return Err(Error::MountUnavailable);
+    }
+    Ok(())
+}
+
+pub(crate) fn send_descriptors(socket: &UnixStream, mounts: &[UnixMount]) -> Result<(), Error> {
+    if mounts.is_empty() {
+        return Ok(());
+    }
+    let fds: Vec<_> = mounts.iter().map(|mount| mount.file.as_fd()).collect();
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_MOUNTS))];
+    let mut ancillary = SendAncillaryBuffer::new(&mut space);
+    if !ancillary.push(SendAncillaryMessage::ScmRights(&fds)) {
+        return Err(Error::MountUnavailable);
+    }
+    #[cfg(target_os = "macos")]
+    rustix::net::sockopt::set_socket_nosigpipe(socket, true)
+        .map_err(|_| Error::MountUnavailable)?;
+    #[cfg(target_os = "linux")]
+    let flags = SendFlags::NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let flags = SendFlags::empty();
+    match sendmsg(socket, &[IoSlice::new(&[MARKER])], &mut ancillary, flags) {
+        Ok(1) => Ok(()),
+        _ => Err(Error::MountUnavailable),
+    }
+}
+
+/// Receive the descriptor list immediately after reading the call frame, in
+/// `ancillary_index` order. Call before starting other threads or children.
+pub fn receive_descriptors(
+    socket: &UnixStream,
+    mounts: &[MountHandle],
+) -> Result<Vec<File>, Error> {
+    if mounts.len() > MAX_MOUNTS {
+        return Err(Error::MountUnavailable);
+    }
+    let mut sizes = Vec::new();
+    for mount in mounts {
+        match mount.transport {
+            MountTransport::UnixScmRightsFd {
+                ancillary_index, ..
+            } if ancillary_index as usize == sizes.len() => sizes.push(mount.size_bytes),
+            MountTransport::BrokerArtifactStream { .. } => {}
+            _ => return Err(Error::MountUnavailable),
+        }
+    }
+    if sizes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_MOUNTS))];
+    let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+    let mut marker = [0];
+    #[cfg(target_os = "linux")]
+    let flags = RecvFlags::CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = RecvFlags::empty();
+    let received = recvmsg(
+        socket,
+        &mut [IoSliceMut::new(&mut marker)],
+        &mut ancillary,
+        flags,
+    )
+    .map_err(|_| Error::MountUnavailable)?;
+    let Some(RecvAncillaryMessage::ScmRights(rights)) = ancillary.drain().next() else {
+        return Err(Error::MountUnavailable);
+    };
+    let files: Vec<_> = rights.map(File::from).collect();
+    if received.bytes != 1
+        || marker != [MARKER]
+        || received.flags.contains(ReturnFlags::CTRUNC)
+        || sizes.len() != files.len()
+        || ancillary.drain().next().is_some()
+    {
+        return Err(Error::MountUnavailable);
+    }
+    for (file, size) in files.iter().zip(sizes) {
+        fcntl_setfd(file, FdFlags::CLOEXEC).map_err(|_| Error::MountUnavailable)?;
+        check_file(file, size)?;
+    }
+    Ok(files)
+}
