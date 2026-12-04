@@ -75,6 +75,34 @@ fn proc_stat(pid: i32) -> String {
         .unwrap_or_else(|error| format!("/proc/{pid}/stat unreadable: {error}"))
 }
 
+#[cfg(unix)]
+#[test]
+fn cancelling_a_socket_child_reaps_it_and_closes_the_channel() {
+    use std::io::{BufRead, BufReader, Read};
+
+    let cancellation = AtomicBool::new(false);
+    let pid = std::sync::OnceLock::new();
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "echo $$ >&0; exec /bin/sleep 60"]);
+    let result = af_process::run_supervised_socket(
+        &mut command,
+        Instant::now() + LOAD_SAFE_WALL,
+        af_process::ExitPolicy::KillProcessGroup,
+        &[&cancellation],
+        |_| Ok::<(), std::io::Error>(()),
+        |socket| {
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            pid.set(line.trim().parse::<i32>().unwrap()).unwrap();
+            cancellation.store(true, Ordering::Release);
+            assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+        },
+    );
+    assert!(matches!(result, Err(SupervisedError::Cancelled)));
+    assert!(gone(*pid.get().unwrap()));
+}
+
 #[test]
 fn cancellation_before_spawn_cannot_execute_the_command() {
     let directory = Directory::new();

@@ -373,14 +373,84 @@ where
     F: FnOnce(&mut dyn Write) -> Result<(), I> + Send,
     G: FnOnce(&mut dyn Read) -> R + Send,
 {
+    let mut child = spawn_duplex(command, deadline, signals, Stdio::piped(), Stdio::piped())?;
+    let mut stdin = child.stdin.take().expect("stdin was piped");
+    let mut stdout = child.stdout.take().expect("stdout was piped");
+    supervise_duplex_child(
+        child,
+        deadline,
+        exit_policy,
+        signals,
+        move || writer(&mut stdin),
+        move || reader(&mut stdout),
+    )
+}
+
+/// Supervise framed RPC on a private inherited Unix socket at descriptor zero. The child
+/// has no ambient input and its stdout is discarded.
+#[cfg(unix)]
+pub fn run_supervised_socket<I, R, F, G>(
+    command: &mut std::process::Command,
+    deadline: Instant,
+    exit_policy: ExitPolicy,
+    signals: &[&std::sync::atomic::AtomicBool],
+    writer: F,
+    reader: G,
+) -> Result<SupervisedDuplexOutput<I, R>, SupervisedError>
+where
+    I: Send,
+    R: Send,
+    F: FnOnce(&mut std::os::unix::net::UnixStream) -> Result<(), I> + Send,
+    G: FnOnce(&mut std::os::unix::net::UnixStream) -> R + Send,
+{
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    let (mut input, mut output, agent) = {
+        let _creation = spawn::creation();
+        let (host, agent) = UnixStream::pair().map_err(SupervisedError::Spawn)?;
+        let output = host.try_clone().map_err(SupervisedError::Spawn)?;
+        (host, output, agent)
+    };
+    let child = spawn_duplex(
+        command,
+        deadline,
+        signals,
+        Stdio::from(OwnedFd::from(agent)),
+        Stdio::null(),
+    );
+    // Command keeps the original Stdio after spawning. Release the child's endpoint here,
+    // or the parent's read won't see EOF when the child exits.
+    command.stdin(Stdio::null());
+    let child = child?;
+    supervise_duplex_child(
+        child,
+        deadline,
+        exit_policy,
+        signals,
+        move || {
+            let result = writer(&mut input);
+            let _ = input.shutdown(std::net::Shutdown::Write);
+            result
+        },
+        move || reader(&mut output),
+    )
+}
+
+fn spawn_duplex(
+    command: &mut std::process::Command,
+    deadline: Instant,
+    signals: &[&std::sync::atomic::AtomicBool],
+    stdin: Stdio,
+    stdout: Stdio,
+) -> Result<std::process::Child, SupervisedError> {
     if signals
         .iter()
         .any(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
     {
         return Err(SupervisedError::Cancelled);
     }
-    command.stdin(Stdio::piped());
-    command.stdout(Stdio::piped());
+    command.stdin(stdin);
+    command.stdout(stdout);
     command.stderr(Stdio::piped());
     #[cfg(unix)]
     {
@@ -388,23 +458,29 @@ where
         command.process_group(0);
     }
 
-    let mut child = spawn::spawn_until(command, deadline, signals, None)?;
-    let mut stdin = child.stdin.take().expect("stdin was piped");
-    let mut stdout = child.stdout.take().expect("stdout was piped");
+    spawn::spawn_until(command, deadline, signals, None)
+}
+
+fn supervise_duplex_child<I: Send, R: Send>(
+    mut child: std::process::Child,
+    deadline: Instant,
+    exit_policy: ExitPolicy,
+    signals: &[&std::sync::atomic::AtomicBool],
+    writer: impl FnOnce() -> Result<(), I> + Send,
+    reader: impl FnOnce() -> R + Send,
+) -> Result<SupervisedDuplexOutput<I, R>, SupervisedError> {
     let stderr_pipe = child.stderr.take().expect("stderr was piped");
     let leader = Leader::new(child);
     std::thread::scope(|scope| {
         let (input_send, input_receive) = std::sync::mpsc::channel();
         scope.spawn(move || {
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| writer(&mut stdin)));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(writer));
             let _ = input_send.send(result);
         });
 
         let (output_send, output_receive) = std::sync::mpsc::channel();
         scope.spawn(move || {
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader(&mut stdout)));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(reader));
             let _ = output_send.send(result);
         });
 

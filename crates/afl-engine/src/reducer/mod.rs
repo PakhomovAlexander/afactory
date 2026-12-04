@@ -1,9 +1,13 @@
 //! Synchronous structural evaluation of verified compiler IR.
 //!
-//! This layer has no dispatch authority. Effectful boundaries require an
-//! executor that has independently admitted the operation and its arguments.
+//! Effectful frames require an authenticated run and an independently admitted host.
 
+<<<<<<< a797028bdd7166ea798303744b60361dd90dccd7
 mod decision;
+=======
+mod effects;
+pub mod execution;
+>>>>>>> 3979d4905b0bd5cfb884ab4b3c21780818f4cc0a
 mod expression;
 
 use std::collections::BTreeMap;
@@ -37,6 +41,16 @@ pub enum Error {
     Unavailable(String),
     #[error("AFL program, closure or input differs from the stored run pin")]
     PinMismatch,
+    #[error("AFL call outcome is unresolved at {0}")]
+    UnknownOutcome(String),
+    #[error("AFL dispatch at {frame} has no confirmed outcome: {source}")]
+    UncertainDispatch { frame: String, source: Box<Error> },
+    #[error("AFL deadline, cancellation or boot continuity check failed")]
+    Deadline,
+    #[error(transparent)]
+    Approval(#[from] crate::approval::Error),
+    #[error(transparent)]
+    Connector(#[from] af_connector::Error),
     #[error("AFL compiler refused the source: {0}")]
     Compile(String),
     #[error(transparent)]
@@ -45,7 +59,7 @@ pub enum Error {
     Json(#[from] serde_json::Error),
 }
 
-type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = std::result::Result<T, Error>;
 
 /// Compiler-produced IR and the verified package closure digest used to build it.
 pub struct Program {
@@ -252,7 +266,11 @@ impl Program {
         store: &mut Store,
         run_id: &str,
         mut state: State,
+<<<<<<< a797028bdd7166ea798303744b60361dd90dccd7
         admission: Option<&approval::Admission<'_>>,
+=======
+        execution: Option<execution::Execution<'_>>,
+>>>>>>> 3979d4905b0bd5cfb884ab4b3c21780818f4cc0a
     ) -> Result<Outcome> {
         let ops: Vec<_> = self
             .ir
@@ -267,12 +285,18 @@ impl Program {
         let mut journal = Some(Journal {
             store,
             run_id,
+<<<<<<< a797028bdd7166ea798303744b60361dd90dccd7
             admission,
         });
         let control = match Reducer.block(&ops, "", &mut state, &mut journal) {
             Err(Error::Waiting(key)) => return Ok(Outcome::Waiting(key)),
             other => other?,
         };
+=======
+            execution,
+        });
+        let control = Reducer.block(&ops, "", &mut state, &mut journal)?;
+>>>>>>> 3979d4905b0bd5cfb884ab4b3c21780818f4cc0a
         match control {
             Control::Next => Ok(Outcome::Succeeded(
                 state.values.remove("$outputs").unwrap_or_else(|| json!({})),
@@ -327,6 +351,7 @@ fn decode_input(ty: &Value, value: &Value) -> Result<Value> {
                 "Int" => value.is_i64(),
                 "Bool" => value.is_boolean(),
                 "Text" => value.is_string(),
+<<<<<<< a797028bdd7166ea798303744b60361dd90dccd7
                 "@af/git@1.RepoSlug" => value.as_str().is_some_and(|repo| {
                     repo.split_once('/').is_some_and(|(owner, name)| {
                         [owner, name].iter().all(|part| {
@@ -338,6 +363,12 @@ fn decode_input(ty: &Value, value: &Value) -> Result<Value> {
                     })
                 }),
                 _ => return Err(Error::Invalid("unsupported input scalar type")),
+=======
+                _ => {
+                    effects::bindable(ty, value)?.signing_bytes()?;
+                    true
+                }
+>>>>>>> 3979d4905b0bd5cfb884ab4b3c21780818f4cc0a
             };
             if !valid {
                 return Err(Error::Invalid("input type"));
@@ -415,10 +446,14 @@ struct Checkpoint {
 
 const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@1";
 
-struct Journal<'a> {
+struct Journal<'a, 'host> {
     store: &'a mut Store,
     run_id: &'a str,
+<<<<<<< a797028bdd7166ea798303744b60361dd90dccd7
     admission: Option<&'a approval::Admission<'a>>,
+=======
+    execution: Option<execution::Execution<'host>>,
+>>>>>>> 3979d4905b0bd5cfb884ab4b3c21780818f4cc0a
 }
 
 #[derive(Clone, Copy)]
@@ -436,7 +471,7 @@ impl Reducer {
         ops: &[Step<'_>],
         prefix: &str,
         state: &mut State,
-        journal: &mut Option<Journal<'_>>,
+        journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let nested = if prefix.is_empty() {
             String::new()
@@ -466,7 +501,7 @@ impl Reducer {
         ops: &[Step<'_>],
         step: Step<'_>,
         state: &State,
-        journal: &mut Option<Journal<'_>>,
+        journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let key = state.frame(step.path)?;
         if let Some(journal) = journal.as_ref()
@@ -501,7 +536,7 @@ impl Reducer {
         ops: &[Step<'_>],
         step: Step<'_>,
         state: &mut State,
-        journal: &mut Option<Journal<'_>>,
+        journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let Step {
             path,
@@ -512,6 +547,9 @@ impl Reducer {
         Ok(match opcode {
             "policy" | "limits" => Control::Next,
             "let" => Control::Bind(expression()?),
+            "context" if journal.as_ref().is_some_and(|j| j.execution.is_some()) => {
+                Control::Bind(self.context(args, state)?)
+            }
             "emit" | "yield" => Control::Emit(expression()?),
             "continue" => Control::Continue(expression()?),
             "break" => Control::Break(expression()?),
@@ -569,12 +607,17 @@ impl Reducer {
                 Control::Bind(Value::Object(results))
             }
             "revise" => self.revise(ops, path, args, state, journal)?,
+<<<<<<< a797028bdd7166ea798303744b60361dd90dccd7
             "call" => {
                 return Err(Error::AdapterUnavailable(
                     string(&args["operation"])?.into(),
                 ));
             }
             "decide" => self.decision(path, args, state, journal)?,
+=======
+            "call" => return self.effect(ops, step, state, journal),
+            "decide" => return self.decision(ops, step, state, journal),
+>>>>>>> 3979d4905b0bd5cfb884ab4b3c21780818f4cc0a
             _ => return Err(Error::Unavailable(opcode.into())),
         })
     }
@@ -584,7 +627,7 @@ impl Reducer {
         ops: &[Step<'_>],
         args: &Value,
         state: &State,
-        journal: &mut Option<Journal<'_>>,
+        journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let subject = self.eval(&args["subject"]["expression"], state)?;
         for arm in array(&args["arms"])? {
@@ -627,7 +670,7 @@ impl Reducer {
         path: &str,
         args: &Value,
         state: &State,
-        journal: &mut Option<Journal<'_>>,
+        journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let mut value = self.eval(&args["initial"]["expression"], state)?;
         let count = self.eval(&args["max_iterations"]["expression"], state)?;

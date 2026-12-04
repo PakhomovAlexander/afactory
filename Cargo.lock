@@ -90,6 +90,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "af-connector"
+version = "0.15.3-rc.9"
+dependencies = [
+ "af-extension",
+ "serde_json",
+]
+
+[[package]]
 name = "af-contracts"
 version = "0.15.3-rc.9"
 dependencies = [
@@ -111,6 +119,7 @@ dependencies = [
  "af-redact",
  "getrandom 0.4.3",
  "jsonschema",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -436,10 +445,14 @@ dependencies = [
 name = "afl-engine"
 version = "0.15.3-rc.9"
 dependencies = [
+<<<<<<< a797028bdd7166ea798303744b60361dd90dccd7
 <<<<<<< 89d97fffdb49b1742d57f9cfcfb3e5c4c3177e74
  "cc",
  "libsqlite3-sys",
 =======
+=======
+ "af-connector",
+>>>>>>> 3979d4905b0bd5cfb884ab4b3c21780818f4cc0a
  "af-contracts",
  "afl-ir",
  "base64",

@@ -1,0 +1,18 @@
+[package]
+name = "af-connector"
+description = "Public host contract for confined AFL subprocess connectors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+af-extension = { path = "../af-extension" }
+serde_json = { version = "1.0.149", features = ["preserve_order"] }
+
+[lints]
+workspace = true
