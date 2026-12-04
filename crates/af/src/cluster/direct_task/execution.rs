@@ -767,7 +767,7 @@ pub(super) fn run(
                 if !events.try_exists().map_err(|error| error.to_string())? {
                     return Err(call_error(Failure::AlreadyAssigned));
                 }
-                let cas = af_store::Cas::open_existing(state.join("cas"))
+                let cas = crate::providers::open_existing_task_cas(state.join("cas"))
                     .map_err(|error| error.to_string())?;
                 let store = af_store::EventStore::open_read_only(events)
                     .map_err(|error| error.to_string())?;

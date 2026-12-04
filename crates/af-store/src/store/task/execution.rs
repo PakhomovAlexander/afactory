@@ -199,6 +199,10 @@ pub struct ReservedTaskAttempt {
     id: String,
     node: String,
     reservation: TaskReservation,
+    /// Attempt deadline in the reserving host's wall clock: equals `reservation.deadline_unix_ms`
+    /// unless the Store applied a monotonic clock floor on a lagging cluster host, in which case
+    /// the floor offset is subtracted so physical execution never exceeds the declared Attempt wall.
+    host_deadline_unix_ms: u64,
     feedback_ids: Vec<String>,
 }
 
@@ -218,6 +222,9 @@ impl ReservedTaskAttempt {
     pub fn reservation(&self) -> &TaskReservation {
         &self.reservation
     }
+    pub fn host_deadline_unix_ms(&self) -> u64 {
+        self.host_deadline_unix_ms
+    }
     pub fn invocation_id(&self) -> &str {
         &self.invocation_id
     }
@@ -234,6 +241,8 @@ pub struct PreparedTaskAttempt {
     id: String,
     node: String,
     reservation: TaskReservation,
+    /// Attempt deadline in the executing host's wall clock (see [`ReservedTaskAttempt`]).
+    host_deadline_unix_ms: u64,
     context_id: String,
 }
 
@@ -256,6 +265,9 @@ impl PreparedTaskAttempt {
     }
     pub fn reservation(&self) -> &TaskReservation {
         &self.reservation
+    }
+    pub fn host_deadline_unix_ms(&self) -> u64 {
+        self.host_deadline_unix_ms
     }
     pub fn context_id(&self) -> &str {
         &self.context_id
@@ -1839,7 +1851,7 @@ impl EventStore {
         record: TaskExecutionRecordV1,
         time: u64,
     ) -> Result<RunEvent, StoreError> {
-        self.task_execution_record_inner(cas, lease, record, time, None, None)
+        self.task_execution_record_inner(cas, lease, record, time, None, None, None)
     }
 
     fn task_execution_record_from_state(
@@ -1851,10 +1863,41 @@ impl EventStore {
         state: TaskProjection,
         review_prefix: Option<(String, u64)>,
     ) -> Result<RunEvent, StoreError> {
-        let prefix = Some((state.next_sequence, review_prefix));
-        self.task_execution_record_inner(cas, lease, record, time, prefix, Some(state))
+        self.task_execution_record_from_state_with_deadline(
+            cas,
+            lease,
+            record,
+            time,
+            state,
+            review_prefix,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn task_execution_record_from_state_with_deadline(
+        &mut self,
+        cas: &Cas,
+        lease: &TaskLease,
+        record: TaskExecutionRecordV1,
+        time: u64,
+        state: TaskProjection,
+        review_prefix: Option<(String, u64)>,
+        valid_until_bound: Option<u64>,
+    ) -> Result<RunEvent, StoreError> {
+        let prefix = Some((state.next_sequence, review_prefix));
+        self.task_execution_record_inner(
+            cas,
+            lease,
+            record,
+            time,
+            prefix,
+            Some(state),
+            valid_until_bound,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn task_execution_record_inner(
         &mut self,
         cas: &Cas,
@@ -1863,6 +1906,7 @@ impl EventStore {
         time: u64,
         prefix: Option<(u64, Option<(String, u64)>)>,
         checked: Option<TaskProjection>,
+        valid_until_bound: Option<u64>,
     ) -> Result<RunEvent, StoreError> {
         let (kind, payload) = encoding::encode_record(&record)?;
         let (id, _) = cas
@@ -1886,7 +1930,7 @@ impl EventStore {
             Some(state) => Some(state),
             None => self.task_projection(cas, lease.task_id())?,
         };
-        self.append_task_transition_from_state(
+        self.append_task_transition_from_state_with_deadline(
             cas,
             &lease.task_id,
             TaskTransitionV1 {
@@ -1897,6 +1941,7 @@ impl EventStore {
             },
             prefix,
             state,
+            valid_until_bound,
         )
     }
 
@@ -1953,8 +1998,11 @@ impl EventStore {
             .invocations
             .get(node)
             .ok_or_else(|| conflict("Unknown Task invocation"))?;
-        let time = now()?;
+        let local_now = now()?;
+        let time = state.lease_time(&lease.writer, lease.epoch, local_now);
         let reservation = execution.budget.prepare(node, time).map_err(conflict)?;
+        let clock_floor_ms = time.saturating_sub(local_now);
+        let host_deadline_unix_ms = reservation.deadline_unix_ms.saturating_sub(clock_floor_ms);
         let attempt = execution.ledger.dispatch(node);
         let reserved = ReservedTaskAttempt {
             task_id: lease.task_id.clone(),
@@ -1964,6 +2012,7 @@ impl EventStore {
             id: attempt.0,
             node: node.into(),
             reservation,
+            host_deadline_unix_ms,
             feedback_ids: execution.retry_feedback(node),
         };
         let fresh = if callback {
@@ -2011,22 +2060,34 @@ impl EventStore {
         if recorded.context_id.is_some() {
             return Err(conflict("Task reservation already has a bound context"));
         }
+        if now()? >= attempt.host_deadline_unix_ms {
+            return Err(conflict(
+                "Task Attempt deadline expired before context binding",
+            ));
+        }
         let input = invocation(cas, &attempt.invocation_id)?;
         authority
             .validate_context(cas, &state.revision, &plan, &input, attempt, context_id)
             .map_err(conflict)?;
         // Domain callbacks cannot leave stale plan, revocation or artifact authority admitted.
         let fresh = self.checked_task_dispatch(cas, lease, authority)?.0;
-        self.task_execution_record_from_state(
+        let local_now = now()?;
+        if local_now >= attempt.host_deadline_unix_ms {
+            return Err(conflict(
+                "Task Attempt deadline expired before context binding",
+            ));
+        }
+        self.task_execution_record_from_state_with_deadline(
             cas,
             lease,
             TaskExecutionRecordV1::ContextBound {
                 attempt_id: attempt.id.clone(),
                 context_id: context_id.into(),
             },
-            now()?,
+            local_now,
             fresh,
             None,
+            Some(attempt.host_deadline_unix_ms),
         )?;
         Ok(PreparedTaskAttempt {
             task_id: lease.task_id.clone(),
@@ -2034,6 +2095,7 @@ impl EventStore {
             id: attempt.id.clone(),
             node: attempt.node.clone(),
             reservation: attempt.reservation.clone(),
+            host_deadline_unix_ms: attempt.host_deadline_unix_ms,
             context_id: context_id.into(),
         })
     }
@@ -2074,15 +2136,24 @@ impl EventStore {
     ) -> Result<(), StoreError> {
         let (state, _) = self.checked_task_dispatch(cas, lease, authority)?;
         state.check_prepared_capability(lease, attempt)?;
-        self.task_execution_record_from_state(
+        let local_now = now()?;
+        if local_now >= attempt.host_deadline_unix_ms {
+            return Err(conflict(format!(
+                "Task reservation for node {} is not dispatchable: \
+                 its Attempt deadline passed: now {local_now} ms >= deadline {} ms",
+                attempt.node, attempt.host_deadline_unix_ms
+            )));
+        }
+        self.task_execution_record_from_state_with_deadline(
             cas,
             lease,
             TaskExecutionRecordV1::Started {
                 attempt_id: attempt.id.clone(),
             },
-            now()?,
+            local_now,
             state,
             None,
+            Some(attempt.host_deadline_unix_ms),
         )?;
         Ok(())
     }
@@ -2117,10 +2188,13 @@ impl EventStore {
             .as_ref()
             .expect("checked prepared execution")
             .attempts[attempt.id()];
+        let local_now = now()?;
         if !recorded.started
             || recorded.released
             || recorded.settlement.is_some()
-            || now()? >= recorded.reservation.deadline_unix_ms
+            || state.lease_time(&lease.writer, lease.epoch, local_now)
+                >= recorded.reservation.deadline_unix_ms
+            || local_now >= attempt.host_deadline_unix_ms
         {
             return Err(conflict("Task Attempt is not current started work"));
         }

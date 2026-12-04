@@ -277,6 +277,7 @@ impl WorkerModelAdapter for ClaudeTaskAdapter {
         environment: &[(String, String)],
         contract: ReplyContract,
     ) -> Result<ModelWorkerReturn, Unstarted> {
+        let deadline = std::time::Instant::now().checked_add(timeout);
         if cancellation.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
             return Ok(ModelWorkerReturn {
                 notes: Default::default(),
@@ -320,7 +321,19 @@ impl WorkerModelAdapter for ClaudeTaskAdapter {
         // model answers; the identity check in `model_usage::account` stays the authority
         // (ADR-0102, ADR-0147). The working directory is the sandbox root the kernel
         // materialized.
-        let mut runner = ModelRunner::new(workdir, timeout)
+        let Some((deadline, remaining)) = deadline.and_then(|d| {
+            d.checked_duration_since(std::time::Instant::now())
+                .filter(|r| !r.is_zero())
+                .map(|r| (d, r))
+        }) else {
+            return Ok(ModelWorkerReturn::failed(
+                af_runner::RunnerError::TimedOut {
+                    after_ms: timeout.as_millis().try_into().unwrap_or(u64::MAX),
+                },
+            ));
+        };
+        let mut runner = ModelRunner::new(workdir, remaining)
+            .with_deadline(deadline)
             .isolating_ticket_auth()
             .with_harness("anthropic", self.model_settings().map(|(model, _)| model))
             .with_env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")

@@ -240,6 +240,49 @@ pub(super) fn invoke(
     policy: super::ModelCallPolicy,
     activity: Option<crate::activity::Sink>,
 ) -> WorkerReturn {
+    invoke_with_reask_preparer(
+        cas,
+        workdir,
+        adapter,
+        contract,
+        request,
+        timeout,
+        access,
+        cancellation,
+        reserved_tokens,
+        environment,
+        policy,
+        activity,
+        |cas, request, refusal, raw_reply_id, raw| {
+            let reask = reask_request(cas, request, refusal, raw_reply_id)?;
+            let reask_id = keep(cas, &reask, raw)?;
+            Ok((reask, reask_id))
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invoke_with_reask_preparer(
+    cas: &Cas,
+    workdir: &Path,
+    adapter: &dyn WorkerModelAdapter,
+    contract: &WorkerContract,
+    request: Vec<u8>,
+    timeout: Duration,
+    access: WorkerAccess,
+    cancellation: Option<&AtomicBool>,
+    reserved_tokens: u64,
+    environment: &[(String, String)],
+    policy: super::ModelCallPolicy,
+    activity: Option<crate::activity::Sink>,
+    prepare_reask: impl FnOnce(
+        &Cas,
+        &[u8],
+        &Refusal,
+        &str,
+        &mut Vec<String>,
+    ) -> Result<(Vec<u8>, String), String>,
+) -> WorkerReturn {
     let allowance = match super::RemainingTokenAllowance::new(reserved_tokens) {
         Ok(allowance) => allowance,
         Err(error) => {
@@ -255,18 +298,35 @@ pub(super) fn invoke(
         }
     };
     let started = Instant::now();
+    let deadline = started.checked_add(timeout);
+    let first_request = request.clone();
+    let first_activity = activity.clone();
+    let Some(first_timeout) = deadline
+        .and_then(|d| d.checked_duration_since(Instant::now()))
+        .filter(|remaining| !remaining.is_zero())
+    else {
+        return WorkerReturn {
+            reply: Err("Worker deadline expired before process start".into()),
+            feedback_code: Some(TaskFeedbackCodeV1::ProviderFailure),
+            usage: Some(TaskTokenUsageV3::charge_only(0)),
+            usage_observation: None,
+            raw_artifact_ids: vec![],
+            native_failure: None,
+            notes: Default::default(),
+        };
+    };
     let first = adapter
         .invoke_with_activity(
             cas,
             workdir,
-            request.clone(),
-            timeout,
+            first_request,
+            first_timeout,
             access,
             cancellation,
             environment,
             allowance,
             super::reply_schema::ReplyContract::Request,
-            activity.clone(),
+            first_activity,
         )
         .unwrap_or_else(|unstarted| *unstarted.0);
     let message = match &first.message {
@@ -325,19 +385,28 @@ pub(super) fn invoke(
             format!("{kept}; not re-asked: structured Worker Attempt permits one model call"),
         );
     }
-    let remaining = timeout.checked_sub(started.elapsed());
+    let remaining = deadline
+        .and_then(|d| d.checked_duration_since(Instant::now()))
+        .filter(|remaining| !remaining.is_zero());
     if let Some(why) = no_reask(&first, reserved_tokens, remaining, cancellation) {
         return failed(raw, first, format!("{kept}; not re-asked: {why}"));
     }
-    let reask = match reask_request(cas, &request, &refusal, &raw_reply_id) {
-        Ok(reask) => reask,
+    let (reask, reask_id) = match prepare_reask(cas, &request, &refusal, &raw_reply_id, &mut raw) {
+        Ok(prepared) => prepared,
         Err(why) => return failed(raw, first, format!("{kept}; not re-asked: {why}")),
     };
-    let reask_id = match keep(cas, &reask, &mut raw) {
-        Ok(id) => id,
-        Err(why) => return failed(raw, first, format!("{kept}; not re-asked: {why}")),
+    // Recompute remaining wall after preparing and persisting the re-ask payload so CAS I/O
+    // cannot extend or launch the second call past the original monotonic Attempt deadline.
+    let Some(remaining) = deadline
+        .and_then(|d| d.checked_duration_since(Instant::now()))
+        .filter(|remaining| !remaining.is_zero())
+    else {
+        return failed(
+            raw,
+            first,
+            format!("{kept}; not re-asked: the Attempt's wall is spent"),
+        );
     };
-    let remaining = remaining.expect("checked above");
     let second = adapter
         .invoke_with_activity(
             cas,
@@ -487,5 +556,148 @@ mod tests {
         assert!(around.contains("BROKEN"), "{around}");
         assert!(around.chars().count() <= 512);
         assert_eq!(excerpt(b"short", None, None), "short");
+    }
+
+    #[test]
+    fn delayed_reask_preparation_deducts_and_exhaustion_refuses_second_call() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ReaskAdapter {
+            calls: AtomicUsize,
+            timeouts: Mutex<Vec<Duration>>,
+        }
+        impl ReaskAdapter {
+            fn new() -> Self {
+                Self {
+                    calls: AtomicUsize::new(0),
+                    timeouts: Mutex::new(Vec::new()),
+                }
+            }
+        }
+        impl WorkerModelAdapter for ReaskAdapter {
+            fn provider_kind(&self) -> &'static str {
+                "fixture"
+            }
+            fn model_settings(&self) -> Option<(String, String)> {
+                None
+            }
+            fn invoke(
+                &self,
+                _cas: &Cas,
+                _workdir: &Path,
+                _input: Vec<u8>,
+                timeout: Duration,
+                _access: WorkerAccess,
+                _cancellation: Option<&AtomicBool>,
+                _environment: &[(String, String)],
+            ) -> ModelWorkerReturn {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                self.timeouts.lock().unwrap().push(timeout);
+                let message = if call == 0 {
+                    // Malformed first reply triggers the RecoverWithinAttempt re-ask path.
+                    b"not valid json".to_vec()
+                } else {
+                    serde_json::to_vec(&serde_json::json!({
+                        "schema": "af.worker-reply/1",
+                        "outputs": { "draft": [{ "ok": true }] }
+                    }))
+                    .unwrap()
+                };
+                ModelWorkerReturn {
+                    notes: Default::default(),
+                    usage_observation: None,
+                    raw_artifact_ids: vec![],
+                    message: Ok(message),
+                    usage: Some(TaskTokenUsageV3::charge_only(1)),
+                    native_failure: None,
+                }
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let cas = Cas::open(directory.path().join("cas")).unwrap();
+        let contract = WorkerContract::capture(
+            &cas,
+            serde_json::json!({"type": "object"}),
+            std::collections::BTreeMap::from([(
+                "draft".to_string(),
+                serde_json::json!({"type": "object"}),
+            )]),
+        )
+        .unwrap();
+        let invocation = af_contracts::task::execution::TaskInvocationV1 {
+            plan_id: cas.put(b"plan").unwrap(),
+            node: "root.author".into(),
+            inputs: std::collections::BTreeMap::new(),
+        };
+        let context_id = contract
+            .prepare(&cas, &invocation, &[], "Write it.")
+            .unwrap();
+        let (_, request) = contract.read_context(&cas, &context_id).unwrap();
+
+        // 1. Delayed re-ask preparation must be deducted from the second adapter call's timeout.
+        let adapter = ReaskAdapter::new();
+        let returned = invoke_with_reask_preparer(
+            &cas,
+            directory.path(),
+            &adapter,
+            &contract,
+            request.clone(),
+            Duration::from_millis(1250),
+            WorkerAccess::ReadOnly,
+            None,
+            100,
+            &[],
+            crate::task::ModelCallPolicy::RecoverWithinAttempt,
+            None,
+            |cas, req, refusal, raw_reply_id, raw| {
+                std::thread::sleep(Duration::from_millis(80));
+                let reask = reask_request(cas, req, refusal, raw_reply_id)?;
+                let reask_id = keep(cas, &reask, raw)?;
+                Ok((reask, reask_id))
+            },
+        );
+        assert!(returned.reply.is_ok(), "{:?}", returned.reply);
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 2);
+        let second_timeout = adapter.timeouts.lock().unwrap()[1];
+        assert!(
+            second_timeout <= Duration::from_millis(1180),
+            "second call timeout {second_timeout:?} must deduct 80ms re-ask preparation from 1250ms"
+        );
+
+        // 2. When re-ask preparation exhausts the Attempt wall (even after passing the 1s
+        // MIN_REASK_WALL gate before preparation), the second call is NEVER invoked.
+        let exhausted = ReaskAdapter::new();
+        let outcome = invoke_with_reask_preparer(
+            &cas,
+            directory.path(),
+            &exhausted,
+            &contract,
+            request,
+            Duration::from_millis(1050),
+            WorkerAccess::ReadOnly,
+            None,
+            100,
+            &[],
+            crate::task::ModelCallPolicy::RecoverWithinAttempt,
+            None,
+            |cas, req, refusal, raw_reply_id, raw| {
+                std::thread::sleep(Duration::from_millis(1100));
+                let reask = reask_request(cas, req, refusal, raw_reply_id)?;
+                let reask_id = keep(cas, &reask, raw)?;
+                Ok((reask, reask_id))
+            },
+        );
+        let error = outcome.reply.unwrap_err();
+        assert!(
+            error.contains("the Attempt's wall is spent"),
+            "expected wall exhaustion refusal, got: {error}"
+        );
+        assert_eq!(
+            exhausted.calls.load(Ordering::SeqCst),
+            1,
+            "second model call must not start after preparation exhausted the Attempt wall"
+        );
     }
 }

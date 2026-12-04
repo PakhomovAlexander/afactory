@@ -21,7 +21,7 @@ use super::transitions::{Action, Operation};
 use super::{ConnectionArgs, Failure, Result};
 use transport::Endpoint;
 
-const MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub(super) const MAX_VERSIONS: usize = 128;
 pub(super) const READ_SLOTS: usize = 8;
 const BUFFER: usize = 64 * 1024;

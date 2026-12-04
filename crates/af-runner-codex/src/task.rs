@@ -186,6 +186,7 @@ impl CodexTaskAdapter {
         contract: ReplyContract,
         activity: Option<af_runner::activity::Sink>,
     ) -> Result<ModelWorkerReturn, Unstarted> {
+        let deadline = std::time::Instant::now().checked_add(timeout);
         if cancellation.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
             return Ok(ModelWorkerReturn {
                 notes: Default::default(),
@@ -269,7 +270,17 @@ impl CodexTaskAdapter {
                 )));
             }
         };
-        let mut runner = ModelRunner::new(workdir, timeout)
+        let Some((deadline, remaining)) = deadline.and_then(|d| {
+            d.checked_duration_since(std::time::Instant::now())
+                .filter(|r| !r.is_zero())
+                .map(|r| (d, r))
+        }) else {
+            return Ok(ModelWorkerReturn::failed(RunnerError::TimedOut {
+                after_ms: timeout.as_millis().try_into().unwrap_or(u64::MAX),
+            }));
+        };
+        let mut runner = ModelRunner::new(workdir, remaining)
+            .with_deadline(deadline)
             .isolating_ticket_auth()
             .with_env("HOME", home)
             .with_harness("openai", self.model_settings().map(|(model, _)| model))
@@ -680,3 +691,49 @@ fn add_task_usage(total: &mut Option<af_contracts::task::usage::DecimalU128>, am
 
 #[cfg(test)]
 mod usage_tests;
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn codex_exhausted_deadline_during_staging_refuses_without_spawning_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = Cas::open(dir.path().join("cas")).unwrap();
+        let marker = dir.path().join("spawned.marker");
+        let fake_codex = dir.path().join("fake-codex");
+        std::fs::write(
+            &fake_codex,
+            format!("#!/bin/sh\necho spawned > {}\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_codex).unwrap().permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&fake_codex, perms).unwrap();
+
+        let adapter = CodexTaskAdapter {
+            program: fake_codex.to_string_lossy().into_owned(),
+            model_flags: vec!["--model".into(), "gpt-6.1-terra".into()],
+            codex_home: None,
+        };
+        let returned = adapter.invoke(
+            &cas,
+            dir.path(),
+            b"OK".to_vec(),
+            Duration::ZERO,
+            WorkerAccess::ReadOnly,
+            None,
+            &[],
+        );
+        let error = returned.message.unwrap_err();
+        assert!(
+            af_runner::model::names_timed_out(&error),
+            "expected timeout refusal when staging exhausts wall, got: {error}"
+        );
+        assert!(
+            !marker.exists(),
+            "Codex process must not spawn after staging exhausted the Attempt wall"
+        );
+    }
+}

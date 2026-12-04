@@ -1061,8 +1061,44 @@ pub fn invoke_model_with_activity(
     policy: ModelCallPolicy,
     activity: Option<crate::activity::Sink>,
 ) -> WorkerReturn {
-    let bytes = match contract.read_context(cas, context_id) {
-        Ok((_, bytes)) => bytes,
+    invoke_model_with_context_loader(
+        cas,
+        workdir,
+        adapter,
+        contract,
+        timeout,
+        access,
+        cancellation,
+        reserved_tokens,
+        environment,
+        policy,
+        activity,
+        || {
+            contract
+                .read_context(cas, context_id)
+                .map(|(_, bytes)| bytes)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invoke_model_with_context_loader(
+    cas: &Cas,
+    workdir: &Path,
+    adapter: &dyn WorkerModelAdapter,
+    contract: &WorkerContract,
+    timeout: Duration,
+    access: WorkerAccess,
+    cancellation: Option<&AtomicBool>,
+    reserved_tokens: u64,
+    environment: &[(String, String)],
+    policy: ModelCallPolicy,
+    activity: Option<crate::activity::Sink>,
+    load_context: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> WorkerReturn {
+    let deadline = std::time::Instant::now().checked_add(timeout);
+    let bytes = match load_context() {
+        Ok(bytes) => bytes,
         Err(error) => {
             return WorkerReturn {
                 notes: Default::default(),
@@ -1075,13 +1111,27 @@ pub fn invoke_model_with_activity(
             };
         }
     };
+    let Some(remaining) = deadline
+        .and_then(|d| d.checked_duration_since(std::time::Instant::now()))
+        .filter(|remaining| !remaining.is_zero())
+    else {
+        return WorkerReturn {
+            notes: Default::default(),
+            usage_observation: None,
+            reply: Err("Worker deadline expired before process start".into()),
+            usage: Some(af_contracts::task::usage::TaskTokenUsageV3::charge_only(0)),
+            raw_artifact_ids: vec![],
+            feedback_code: Some(TaskFeedbackCodeV1::ProviderFailure),
+            native_failure: None,
+        };
+    };
     reask::invoke(
         cas,
         workdir,
         adapter,
         contract,
         bytes,
-        timeout,
+        remaining,
         access,
         cancellation,
         reserved_tokens,
@@ -1384,5 +1434,165 @@ mod request_tests {
                         && entry.required_by == "admitted retry feedback evidence"
                 )
         );
+    }
+}
+
+#[cfg(test)]
+mod model_deadline_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RecordingAdapter {
+        calls: AtomicUsize,
+        timeouts: Mutex<Vec<Duration>>,
+    }
+
+    impl RecordingAdapter {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                timeouts: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl WorkerModelAdapter for RecordingAdapter {
+        fn provider_kind(&self) -> &'static str {
+            "fixture"
+        }
+
+        fn model_settings(&self) -> Option<(String, String)> {
+            None
+        }
+
+        fn invoke(
+            &self,
+            _cas: &Cas,
+            _workdir: &Path,
+            _input: Vec<u8>,
+            timeout: Duration,
+            _access: WorkerAccess,
+            _cancellation: Option<&AtomicBool>,
+            _environment: &[(String, String)],
+        ) -> ModelWorkerReturn {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.timeouts.lock().unwrap().push(timeout);
+            let reply = serde_json::to_vec(&serde_json::json!({
+                "schema": "af.worker-reply/1",
+                "outputs": { "draft": [{ "ok": true }] }
+            }))
+            .unwrap();
+            ModelWorkerReturn {
+                notes: Default::default(),
+                usage_observation: None,
+                raw_artifact_ids: vec![],
+                message: Ok(reply),
+                usage: Some(af_contracts::task::usage::TaskTokenUsageV3::charge_only(1)),
+                native_failure: None,
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_model_context_read_deducts_and_exhaustion_refuses_without_invoking_adapter() {
+        let directory = tempfile::tempdir().unwrap();
+        let cas = Cas::open(directory.path().join("cas")).unwrap();
+        let contract = WorkerContract::capture(
+            &cas,
+            serde_json::json!({"type": "object"}),
+            BTreeMap::from([("draft".to_string(), serde_json::json!({"type": "object"}))]),
+        )
+        .unwrap();
+        let invocation = TaskInvocationV1 {
+            plan_id: cas.put(b"plan").unwrap(),
+            node: "root.author".into(),
+            inputs: BTreeMap::new(),
+        };
+        let context_id = contract
+            .prepare(&cas, &invocation, &[], "Write it.")
+            .unwrap();
+
+        // 1. A delayed context read consumes part of the timeout; the adapter receives only
+        // the remaining wall rather than the full pre-read timeout.
+        let adapter = RecordingAdapter::new();
+        let returned = invoke_model_with_context_loader(
+            &cas,
+            directory.path(),
+            &adapter,
+            &contract,
+            Duration::from_millis(250),
+            WorkerAccess::ReadOnly,
+            None,
+            100,
+            &[],
+            ModelCallPolicy::SingleCall,
+            None,
+            || {
+                std::thread::sleep(Duration::from_millis(60));
+                contract
+                    .read_context(&cas, &context_id)
+                    .map(|(_, bytes)| bytes)
+            },
+        );
+        assert!(returned.reply.is_ok(), "{:?}", returned.reply);
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+        let seen = adapter.timeouts.lock().unwrap()[0];
+        assert!(
+            seen <= Duration::from_millis(200),
+            "adapter timeout {seen:?} must deduct the 60ms context load from 250ms"
+        );
+
+        // 2. When context loading exhausts the remaining wall, the adapter is NEVER invoked.
+        let exhausted_adapter = RecordingAdapter::new();
+        let exhausted = invoke_model_with_context_loader(
+            &cas,
+            directory.path(),
+            &exhausted_adapter,
+            &contract,
+            Duration::from_millis(25),
+            WorkerAccess::ReadOnly,
+            None,
+            100,
+            &[],
+            ModelCallPolicy::SingleCall,
+            None,
+            || {
+                std::thread::sleep(Duration::from_millis(50));
+                contract
+                    .read_context(&cas, &context_id)
+                    .map(|(_, bytes)| bytes)
+            },
+        );
+        let error = exhausted.reply.unwrap_err();
+        assert!(
+            error.contains("Worker deadline expired before process start"),
+            "{error}"
+        );
+        assert_eq!(exhausted_adapter.calls.load(Ordering::SeqCst), 0);
+
+        // 3. Public `invoke_model_with_activity` with zero remaining timeout refuses before
+        // invoking the adapter.
+        let zero_adapter = RecordingAdapter::new();
+        let zero = invoke_model_with_activity(
+            &cas,
+            directory.path(),
+            &zero_adapter,
+            &contract,
+            &context_id,
+            Duration::ZERO,
+            WorkerAccess::ReadOnly,
+            None,
+            100,
+            &[],
+            ModelCallPolicy::SingleCall,
+            None,
+        );
+        assert!(
+            zero.reply
+                .unwrap_err()
+                .contains("Worker deadline expired before process start")
+        );
+        assert_eq!(zero_adapter.calls.load(Ordering::SeqCst), 0);
     }
 }

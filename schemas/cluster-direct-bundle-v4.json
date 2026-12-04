@@ -211,7 +211,7 @@
         "length": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 67108864
+          "maximum": 268435456
         }
       }
     },
