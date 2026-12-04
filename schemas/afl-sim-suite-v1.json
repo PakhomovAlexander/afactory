@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-sim-suite:1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "scenario", "mocks_mode", "policy", "trust", "cases"],
+  "properties": {
+    "schema": { "const": "afl/sim-suite@1" },
+    "scenario": { "$ref": "#/$defs/name" },
+    "mocks_mode": { "enum": ["strict", "permissive"] },
+    "policy": {
+      "type": "object",
+      "additionalProperties": {
+        "anyOf": [{ "type": "integer" }, { "$ref": "#/$defs/names" }]
+      }
+    },
+    "trust": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["owners"],
+      "properties": {
+        "owners": { "type": "object", "additionalProperties": { "$ref": "#/$defs/names" } },
+        "identity_directory": { "$ref": "#/$defs/directory" },
+        "payee_directory": { "$ref": "#/$defs/directory" },
+        "grant_delegations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["authority_group", "allowed_ops", "max_sends", "scope_keys"],
+            "properties": {
+              "authority_group": { "$ref": "#/$defs/name" },
+              "allowed_ops": { "$ref": "#/$defs/names" },
+              "max_sends": { "$ref": "#/$defs/count" },
+              "scope_keys": { "$ref": "#/$defs/names" }
+            }
+          }
+        }
+      }
+    },
+    "cases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "run_meta", "inputs", "mocks", "expect"],
+        "properties": {
+          "name": { "$ref": "#/$defs/name" },
+          "run_meta": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["started_by", "start_time"],
+            "properties": {
+              "started_by": { "$ref": "#/$defs/name" },
+              "requested_by": { "$ref": "#/$defs/name" },
+              "start_time": { "type": "string", "format": "date-time" },
+              "requester_attestation": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["nonce", "verified"],
+                "properties": {
+                  "nonce": { "$ref": "#/$defs/name" },
+                  "verified": { "type": "boolean" },
+                  "status": { "enum": ["ok", "missing", "stale", "replayed"] }
+                }
+              }
+            }
+          },
+          "inputs": { "type": "object" },
+          "mocks": {
+            "type": "object",
+            "propertyNames": {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*(@([0-9]+|\\*))?(#[A-Za-z_][A-Za-z0-9_]*)?(/[A-Za-z_][A-Za-z0-9_]*(@([0-9]+|\\*))?(#[A-Za-z_][A-Za-z0-9_]*)?)*$"
+            },
+            "additionalProperties": { "type": "object" }
+          },
+          "bytestore_fixtures": { "type": "object" },
+          "expect": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status"],
+            "properties": {
+              "status": {
+                "enum": ["running", "waiting_decision", "waiting_monitor", "suspended_call",
+                         "succeeded", "cancelled", "escalated", "failed"]
+              },
+              "reason": {
+                "enum": ["decide_expired", "decide_expired_short_quorum", "decide_excluded_and_expired",
+                         "decide_unsatisfiable_escalated", "max_quarantine_exceeded", "monitor_exhausted"]
+              },
+              "error_code": { "$ref": "#/$defs/name" },
+              "outputs": { "type": "object" },
+              "derived_for_batch": {},
+              "audited_dropped_signers": {},
+              "valid_quorum_count": { "$ref": "#/$defs/count" },
+              "events_observed": {},
+              "within_grant_limit": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "name": { "type": "string", "minLength": 1 },
+    "names": { "type": "array", "items": { "$ref": "#/$defs/name" } },
+    "count": { "type": "integer", "minimum": 0 },
+    "directory": { "type": "object", "additionalProperties": { "$ref": "#/$defs/name" } }
+  }
+}

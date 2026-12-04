@@ -200,15 +200,15 @@ fn approval_exclusions_must_be_verified_and_cover_the_target() {
 fn deferrals_and_unknown_operations_fail_closed() {
     for (source, code) in [
         (
-            include_str!("../../../docs/design/afl-v1/scenarios/autoresearch.afl"),
+            include_str!("../../afl-lang/tests/fixtures/autoresearch.afl"),
             "E0901",
         ),
         (
-            include_str!("../../../docs/design/afl-v1/scenarios/parquet-etl.afl"),
+            include_str!("../../afl-lang/tests/fixtures/parquet-etl.afl"),
             "E0901",
         ),
         (
-            include_str!("../../../docs/design/afl-v1/scenarios/podcast-episode.afl"),
+            include_str!("../../afl-lang/tests/fixtures/podcast-episode.afl"),
             "E0901",
         ),
     ] {
@@ -315,8 +315,8 @@ fn trust_diamond_is_symmetric_and_associative() {
 #[test]
 fn accepted_rc1_design_scenarios_verify() {
     for source in [
-        include_str!("../../../docs/design/afl-v1/scenarios/review-pipeline.afl"),
-        include_str!("../../../docs/design/afl-v1/scenarios/af-dev-issue.afl"),
+        include_str!("../../afl-lang/tests/fixtures/review-pipeline.afl"),
+        include_str!("../../afl-lang/tests/fixtures/af-dev-issue.afl"),
     ] {
         verify(source);
     }

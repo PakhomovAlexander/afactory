@@ -1,0 +1,159 @@
+use std::{collections::BTreeMap, path::Path};
+
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    schema: String,
+    #[serde(default, rename = "allowed_repos")]
+    _allowed_repos: Vec<String>,
+    #[serde(default, rename = "allowed_metrics")]
+    _allowed_metrics: Vec<String>,
+    #[serde(default, rename = "etl_sources")]
+    _etl_sources: Vec<String>,
+    #[serde(default, rename = "trusted_issue_authors")]
+    _trusted_issue_authors: Vec<String>,
+    #[serde(default, rename = "allowed_recipients")]
+    _allowed_recipients: Vec<String>,
+    #[serde(rename = "org_ns")]
+    _org_ns: Option<String>,
+    max_dev_rounds: Option<i64>,
+    max_research_experiments: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Environment {
+    schema: String,
+    #[serde(rename = "runtime")]
+    _runtime: Runtime,
+    #[serde(default)]
+    providers: BTreeMap<String, Provider>,
+    #[serde(default, rename = "pools")]
+    _pools: BTreeMap<String, Pool>,
+    #[serde(default)]
+    extensions: BTreeMap<String, Extension>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Runtime {
+    #[serde(rename = "max_slew_ppm")]
+    _max_slew_ppm: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BudgetEnforcement {
+    Hard,
+    SoftPerAttempt,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Provider {
+    backend: String,
+    endpoint: String,
+    model: String,
+    reasoning_effort: String,
+    max_attempt_cost_usd: f64,
+    #[serde(rename = "budget_enforcement")]
+    _budget_enforcement: BudgetEnforcement,
+    credential_ref: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Os {
+    Linux,
+    Macos,
+    Windows,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pool {
+    #[serde(rename = "os_targets")]
+    _os_targets: Vec<Os>,
+    #[serde(rename = "worker_fingerprint")]
+    _worker_fingerprint: String,
+    #[serde(rename = "max_lanes")]
+    _max_lanes: u32,
+    #[serde(rename = "max_shm_bytes")]
+    _max_shm_bytes: u64,
+    #[serde(rename = "placement_labels")]
+    _placement_labels: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Extension {
+    cas_root_rel: String,
+    #[serde(rename = "target_override")]
+    _target_override: Option<String>,
+}
+
+pub(super) fn policy(path: &Path, source: &afl_ir::package::LoadedSource) -> Result<(), String> {
+    let policy: Policy = read(path)?;
+    if policy.schema != "afl/policy@9" {
+        return Err("expected policy schema afl/policy@9".into());
+    }
+    for (key, value, max) in [
+        ("max_dev_rounds", policy.max_dev_rounds, 3),
+        (
+            "max_research_experiments",
+            policy.max_research_experiments,
+            6,
+        ),
+    ] {
+        if let Some(value) = value {
+            if !(1..=max).contains(&value) {
+                return Err(format!("policy.{key} must be in 1..={max}"));
+            }
+            source.check_policy_integer(key, value)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn environment(path: &Path) -> Result<(), String> {
+    let environment: Environment = read(path)?;
+    if environment.schema != "afl-env/1" {
+        return Err("expected environment schema afl-env/1".into());
+    }
+    for (id, provider) in environment.providers {
+        if !provider.max_attempt_cost_usd.is_finite()
+            || provider.max_attempt_cost_usd <= 0.0
+            || [
+                provider.backend,
+                provider.endpoint,
+                provider.model,
+                provider.reasoning_effort,
+                provider.credential_ref,
+            ]
+            .iter()
+            .any(String::is_empty)
+        {
+            return Err(format!("invalid provider binding `{id}`"));
+        }
+    }
+    for (id, extension) in environment.extensions {
+        if extension
+            .cas_root_rel
+            .split('/')
+            .any(|part| part.is_empty() || matches!(part, "." | ".."))
+            || extension.cas_root_rel.contains(['\\', ':', '\0'])
+        {
+            return Err(format!("invalid relative CAS root for `{id}`"));
+        }
+    }
+    Ok(())
+}
+
+fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let bytes = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    toml::from_str(&bytes)
+        .map_err(|error| format!("invalid configuration {}: {error}", path.display()))
+}

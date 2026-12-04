@@ -430,9 +430,11 @@ name = "afl-ir"
 version = "0.15.3-rc.9"
 dependencies = [
  "afl-lang",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "toml",
 ]
 
 [[package]]

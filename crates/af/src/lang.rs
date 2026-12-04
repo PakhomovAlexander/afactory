@@ -2,14 +2,46 @@
 
 use std::path::PathBuf;
 
+use afl_ir::package::{self, LoadError, LockMode};
 use clap::{Args, Subcommand, ValueEnum};
+
+mod config;
+mod scaffold;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
+    /// Create the offline AFL quickstart
+    Init(InitArgs),
+    /// Resolve reproducible AFL package locks
+    Pkg {
+        #[command(subcommand)]
+        command: PackageCommand,
+    },
+    /// Verify an AFL source file offline
+    Validate(SourceArgs),
     /// Verify an AFL source file offline
     Check(SourceArgs),
     /// Verify and emit identity IR with its source map
     Compile(SourceArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct InitArgs {
+    file: PathBuf,
+    #[arg(long)]
+    from: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum PackageCommand {
+    /// Rebuild afl.lock from an AFL source file, without accessing a registry
+    Lock {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -22,6 +54,12 @@ pub(crate) struct SourceArgs {
     /// Optimizer mode
     #[arg(long, value_enum, default_value = "none")]
     opt: Optimizer,
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    #[arg(long)]
+    env: Option<PathBuf>,
+    #[arg(long)]
+    trust: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -30,32 +68,114 @@ enum Optimizer {
 }
 
 pub(crate) fn run(command: &Command) -> i32 {
-    let (args, emit) = match command {
-        Command::Check(args) => (args, false),
-        Command::Compile(args) => (args, true),
-    };
-    let result = std::fs::read_to_string(&args.file);
-    let file = args.file.to_string_lossy();
-    let source = match result {
-        Ok(source) => source,
-        Err(error) => {
-            let message = format!("cannot read AFL source: {error}");
+    match command {
+        Command::Init(args) => init(args),
+        Command::Pkg {
+            command: PackageCommand::Lock { file, json },
+        } => lock(file, *json),
+        Command::Check(args) => verify(args, "check"),
+        Command::Validate(args) => verify(args, "validate"),
+        Command::Compile(args) => verify(args, "compile"),
+    }
+}
+
+fn init(args: &InitArgs) -> i32 {
+    match scaffold::init(&args.file, &args.from) {
+        Ok(files) => {
             if args.json {
-                let verb = if emit { "compile" } else { "check" };
-                let message = format!("{file}: {message}");
+                println!("{}", serde_json::json!({"files": files}));
+            } else {
+                for file in files {
+                    println!("Created {}", crate::terminal_text(&file.to_string_lossy()));
+                }
+            }
+            0
+        }
+        Err(error) => fail("init", &args.file, args.json, &error, 1),
+    }
+}
+
+fn lock(file: &std::path::Path, json: bool) -> i32 {
+    if file.extension().and_then(|ext| ext.to_str()) != Some("afl") {
+        return fail("pkg lock", file, json, "expected an .afl source file", 1);
+    }
+    let loaded = match package::load(file, LockMode::Generate) {
+        Ok(loaded) => loaded,
+        Err(error) => return load_error("pkg lock", file, json, error),
+    };
+    match scaffold::write_lock(file, &loaded.lock_bytes()) {
+        Ok(path) => {
+            if json {
                 println!(
                     "{}",
-                    crate::error_document::document(&format!("af lang {verb}"), &message, 1, None)
+                    serde_json::json!({"lock": path, "closure_digest": loaded.closure_digest()})
                 );
             } else {
-                eprintln!("{}: E0101: {message}", crate::terminal_text(&file));
+                println!(
+                    "Locked {} ({})",
+                    crate::terminal_text(&path.to_string_lossy()),
+                    loaded.closure_digest()
+                );
             }
-            return 1;
+            0
         }
+        Err(error) => fail(
+            "pkg lock",
+            file,
+            json,
+            &format!("cannot write afl.lock: {error}"),
+            3,
+        ),
+    }
+}
+
+fn load_error(verb: &str, file: &std::path::Path, json: bool, error: LoadError) -> i32 {
+    let exit = match error {
+        LoadError::Source(_) => 1,
+        LoadError::Package(_) => 3,
     };
-    match afl_ir::compile(&file, &source) {
+    fail(verb, file, json, &error.to_string(), exit)
+}
+
+fn fail(verb: &str, file: &std::path::Path, json: bool, message: &str, exit: i32) -> i32 {
+    let message = format!("{}: {message}", file.display());
+    if json {
+        println!(
+            "{}",
+            crate::error_document::document(&format!("af lang {verb}"), &message, exit, None)
+        );
+    } else {
+        eprintln!("{}", crate::terminal_text(&message));
+    }
+    exit
+}
+
+fn verify(args: &SourceArgs, verb: &str) -> i32 {
+    if args.trust.is_some() {
+        return fail(
+            verb,
+            &args.file,
+            args.json,
+            "trust requires an authenticated machine admission policy",
+            3,
+        );
+    }
+    let loaded = match package::load(&args.file, LockMode::Check) {
+        Ok(loaded) => loaded,
+        Err(error) => return load_error(verb, &args.file, args.json, error),
+    };
+    let config = args
+        .policy
+        .as_deref()
+        .map(|path| config::policy(path, &loaded))
+        .transpose()
+        .and_then(|_| args.env.as_deref().map(config::environment).transpose());
+    if let Err(error) = config {
+        return fail(verb, &args.file, args.json, &error, 3);
+    }
+    match loaded.compile(&args.file.to_string_lossy(), None) {
         Ok(compiled) => {
-            if emit {
+            if verb == "compile" {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&compiled).expect("compiled AFL serializes")

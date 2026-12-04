@@ -166,6 +166,7 @@ pub(crate) fn compile<'s>(
     source: &'s str,
     source_digest: &str,
     owners: Option<&'s OwnerGroups>,
+    resolved_imports: &BTreeMap<String, String>,
 ) -> Result<Compilation> {
     if let Some(feature) = program.deferred.first() {
         return Err(error(
@@ -202,11 +203,15 @@ pub(crate) fn compile<'s>(
                         "package is deferred beyond RC1",
                     ));
                 }
+                if let Some(selector) = resolved_imports.get(&package) {
+                    insert(&mut compiler.imports, alias, selector.clone())?;
+                    continue;
+                }
                 if !catalog::known_package(&package) {
                     return Err(error(
                         "E0102",
                         specifier.span,
-                        "unresolved RC1 package; only bundled versioned imports are available",
+                        "unresolved RC1 package selector",
                     ));
                 }
                 insert(&mut compiler.imports, alias, package)?;

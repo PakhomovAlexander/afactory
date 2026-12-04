@@ -13,11 +13,10 @@ pub(crate) const REPO: &str = "@af/git@1.RepoSlug";
 pub(crate) const SHA: &str = "@af/git@1.Sha";
 pub(crate) const BRANCH: &str = "@af/git@1.Branch";
 
+pub(crate) const PACKAGES: &[&str] = &[AGENT, GIT, GITHUB, REVIEW, EXEC, NOTIFY, TYPES];
+
 pub(crate) fn known_package(package: &str) -> bool {
-    matches!(
-        package,
-        AGENT | GIT | GITHUB | REVIEW | EXEC | NOTIFY | TYPES | "@std/control@1"
-    )
+    PACKAGES.contains(&package) || package == "@std/control@1"
 }
 
 pub(crate) fn deferred(name: &str) -> bool {

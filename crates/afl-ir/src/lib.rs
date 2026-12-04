@@ -1,4 +1,6 @@
 //! Offline AFL source verification and identity lowering.
+use std::collections::BTreeMap;
+
 use afl_lang::Span;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -9,6 +11,7 @@ mod compiler;
 mod control;
 mod expression;
 mod model;
+pub mod package;
 mod steps;
 
 pub use authority::OwnerGroups;
@@ -116,6 +119,15 @@ pub fn compile_with_owners(
     source: &str,
     owners: Option<&OwnerGroups>,
 ) -> std::result::Result<Compilation, Diagnostics> {
+    compile_resolved(file, source, owners, &BTreeMap::new())
+}
+
+fn compile_resolved(
+    file: &str,
+    source: &str,
+    owners: Option<&OwnerGroups>,
+    imports: &BTreeMap<String, String>,
+) -> std::result::Result<Compilation, Diagnostics> {
     let source_digest = digest(source.as_bytes());
     let result = afl_lang::parse(source)
         .map_err(|e| {
@@ -125,7 +137,9 @@ pub fn compile_with_owners(
             };
             error(code, e.span, e.message)
         })
-        .and_then(|program| compiler::compile(&program, file, source, &source_digest, owners));
+        .and_then(|program| {
+            compiler::compile(&program, file, source, &source_digest, owners, imports)
+        });
     result.map_err(|e| {
         let fixes = e
             .edit
