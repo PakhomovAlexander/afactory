@@ -200,6 +200,19 @@ pub trait TaskOperatorHost: Sync {
         attempt: Option<&PreparedTaskAttempt>,
         cancellation: Option<&AtomicBool>,
     ) -> TaskWorkOutput;
+
+    /// Allow a captured model Worker to commit conservative repair accounting before dispatch.
+    fn execute_with_reask_accounting(
+        &self,
+        cas: &Cas,
+        input: &TaskInvocationV1,
+        definition: &af_graph::task::CompiledNode,
+        attempt: Option<&PreparedTaskAttempt>,
+        cancellation: Option<&AtomicBool>,
+        _commit_capped_reask: Option<af_runner::task::CommitCappedReask<'_>>,
+    ) -> TaskWorkOutput {
+        self.execute(cas, input, definition, attempt, cancellation)
+    }
 }
 
 /// A cluster assignment dispatches one side of the native Gate boundary.
@@ -547,16 +560,16 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
     /// refused before the host runs, charging nothing.
     /// One Attempt's work: the host's call, called again after a transient Provider failure
     /// within the Attempt's own wall and reservation (ADR-0208). Each wait is recorded as a
-    /// `TaskProviderEvent@1` before it begins, so `af task show` names it while it lasts; it is
+    /// `TaskProviderEvent@2` before it begins, so `af task show` names it while it lasts; it is
     /// cut short by cancellation, and it never extends a deadline or resets the reservation.
     fn execute_attempt(
         &self,
         input: &TaskInvocationV1,
         attempt: Option<&PreparedTaskAttempt>,
     ) -> TaskWorkOutput {
-        let call = || {
+        let call = |first_call| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.execute_host(input, attempt)
+                self.execute_host(input, attempt, first_call)
             }))
             .unwrap_or_else(|_| TaskWorkOutput {
                 notes: Default::default(),
@@ -571,7 +584,7 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
                 refused_input: false,
             })
         };
-        let mut result = call();
+        let mut result = call(true);
         let Some(attempt) = attempt else {
             return result;
         };
@@ -631,7 +644,7 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
                 result.outputs = Err(error);
                 break;
             }
-            let mut next = call();
+            let mut next = call(false);
             self.record_provider_events(input, attempt, &mut next);
             result = retry::merge(result, next);
         }
@@ -648,6 +661,14 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
         result: &mut TaskWorkOutput,
     ) {
         for event in std::mem::take(&mut result.notes.events) {
+            if matches!(
+                event,
+                af_contracts::task::provider_event::ProviderEventV2::CappedReplyReask { .. }
+            ) {
+                result.outputs =
+                    Err("Capped format repair must be recorded before dispatch".into());
+                continue;
+            }
             let recorded = self
                 .store
                 .lock()
@@ -679,6 +700,7 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
         &self,
         input: &TaskInvocationV1,
         attempt: Option<&PreparedTaskAttempt>,
+        first_call: bool,
     ) -> TaskWorkOutput {
         if let Err(error) = control::check(self.cancellation) {
             return control::refused(error);
@@ -687,13 +709,35 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
             Ok(value) => value,
             Err(error) => return control::refused(error),
         };
+        let commit = |event| {
+            control::check(self.cancellation)?;
+            if let Some(fence) = self.effect_fence {
+                fence()?;
+            }
+            self.check_dispatch_authority()?;
+            self.store
+                .lock()
+                .expect("Task Store")
+                .record_task_provider_event(
+                    self.cas,
+                    &self.lease,
+                    attempt.ok_or("Missing repair Attempt")?.id(),
+                    &input.node,
+                    event,
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        };
+        let commit = (first_call && attempt.is_some() && self.direct_stage.is_none())
+            .then_some(&commit as af_runner::task::CommitCappedReask<'_>);
         let execute = || {
-            self.host.execute(
+            self.host.execute_with_reask_accounting(
                 self.cas,
                 input,
                 &resolved.definition,
                 attempt,
                 self.cancellation,
+                commit,
             )
         };
         if let Some(fence) = self.effect_fence
@@ -1352,7 +1396,9 @@ impl TaskRuntime<'_, '_> {
                     }
                     if !observation.charge_complete {
                         charge_incomplete = true;
-                        refuse_billing(&mut result.outputs, INCOMPLETE_BILLING);
+                        if result.notes.capped_format_charge == 0 {
+                            refuse_billing(&mut result.outputs, INCOMPLETE_BILLING);
+                        }
                     }
                 }
                 let charge = result
@@ -1373,6 +1419,7 @@ impl TaskRuntime<'_, '_> {
                 if observation
                     .as_ref()
                     .is_some_and(|o| !o.charge_complete && o.reported_usage.is_some())
+                    && result.notes.capped_format_charge == 0
                 {
                     charge_floor = Some(u128::from(attempt.reservation().tokens));
                 }
@@ -1436,8 +1483,12 @@ impl TaskRuntime<'_, '_> {
                 if let Some(observation) = &observation {
                     if !observation.charge_complete {
                         charge_incomplete = true;
-                        refuse_billing(&mut result.outputs, INCOMPLETE_BILLING);
-                        if observation.reported_usage.is_some() {
+                        if result.notes.capped_format_charge == 0 {
+                            refuse_billing(&mut result.outputs, INCOMPLETE_BILLING);
+                        }
+                        if observation.reported_usage.is_some()
+                            && result.notes.capped_format_charge == 0
+                        {
                             charge_floor = Some(u128::from(attempt.reservation().tokens));
                         }
                     }
@@ -1520,7 +1571,7 @@ impl TaskRuntime<'_, '_> {
                     (None, false) => "complete",
                 },
                 unknown_usage.as_ref(),
-                charged,
+                charged.max(u128::from(result.notes.capped_format_charge)),
             );
             let reported = result.usage.clone();
             if attempt.is_none() && (charged != 0 || result.usage_observation.is_some()) {
@@ -1682,7 +1733,7 @@ impl TaskRuntime<'_, '_> {
                 };
                 crate::telemetry::attempt_end(
                     &attempt_span,
-                    charged,
+                    charged.max(u128::from(result.notes.capped_format_charge)),
                     reported.as_ref(),
                     unknown_usage.as_ref(),
                     produced

@@ -13,6 +13,10 @@ pub(super) const MAX_BLOB_BYTES: usize = 1024 * 1024;
 const MAX_CONTEXT_BYTES: usize = 64 * 1024;
 const MAX_SCAN_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SCAN_FILES: usize = 8192;
+const MAX_LOOKUP_BYTES: usize = 64 * 1024 * 1024;
+const MAX_LOOKUP_FILES: usize = 16384;
+const MAX_LOOKUP_BLOB_BYTES: usize = 8 * 1024 * 1024;
+const NO_CONTEXT: &str = "Kimi source projection found no suitable context within its bounds";
 const MAX_PRESENTED_FILES: usize = 32;
 const MAX_LITERALS: usize = 16;
 const MAX_WORDS: usize = 64;
@@ -51,29 +55,38 @@ pub(super) fn project(
     files.sort_unstable_by_key(|(score, entry)| (Reverse(*score), &entry.path));
 
     let mut remaining = MAX_SCAN_BYTES;
-    let mut incomplete = files.len() > MAX_SCAN_FILES;
-    let mut selector_matches = [0_u8; MAX_LITERALS];
+    let incomplete = files.len() > MAX_SCAN_FILES
+        || files.iter().any(|(_, entry)| {
+            if entry.size > MAX_BLOB_BYTES.min(remaining) as u64 {
+                return true;
+            }
+            remaining -= entry.size as usize;
+            false
+        });
+    let limit = (prompt.len() + MAX_CONTEXT_BYTES).min(crate::MAX_REQUEST_BYTES);
+    if incomplete && (query.excess_selectors || !query.selectors.is_empty()) {
+        if query.excess_selectors {
+            return Err(format!("{NO_CONTEXT}: too many existing-text selectors"));
+        }
+        return project_exact(cas, &files, &query, prompt, limit, check_live);
+    }
+
+    let mut remaining = MAX_SCAN_BYTES;
     let mut best = Vec::<(Score, &Entry, String, Option<_>, Option<usize>)>::new();
-    for (path_score, entry) in files.into_iter().take(MAX_SCAN_FILES) {
+    for (path_score, entry) in files.iter().copied().take(MAX_SCAN_FILES) {
         check_live()?;
-        if entry.size > MAX_BLOB_BYTES.min(remaining) as u64 {
-            incomplete = true;
+        if incomplete && !path_score.0 || entry.size > MAX_BLOB_BYTES.min(remaining) as u64 {
             continue;
         }
         let size = entry.size as usize;
         remaining -= size;
-        let bytes = cas
-            .get_bounded(&entry.content, entry.size)
-            .map_err(|e| e.to_string())?;
-        if bytes.len() != size || digest_bytes(&bytes) != entry.content {
-            return Err("Kimi source projection disagrees with its admitted blob".into());
-        }
+        let bytes = verified_blob(cas, entry)?;
         let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
 
         let (explicit_path, named_path, name_words) = path_score;
-        let selector = query.existing_text(text, &mut selector_matches, explicit_path);
+        let selector = query.existing_text(text);
         let (requirement_quote, quote_len, words, offset) = query.content_score(text);
         let score = Score {
             explicit_path,
@@ -110,54 +123,177 @@ pub(super) fn project(
         }
     }
 
-    let limit = (prompt.len() + MAX_CONTEXT_BYTES).min(crate::MAX_REQUEST_BYTES);
     let has_requirements_match = best.iter().any(|(score, ..)| score.requirement_quote);
     let mut shown = BTreeMap::new();
     for (score, entry, text, span, selector) in best {
-        if incomplete {
-            let in_scope = query.paths.is_empty() || score.explicit_path;
-            let anchored = if query.selectors.is_empty() {
-                score.explicit_path
-            } else {
-                selector.is_some_and(|index| selector_matches[index] == 1)
-            };
-            if !in_scope || !anchored {
-                continue;
-            }
-        } else if has_requirements_match
+        if !incomplete
+            && has_requirements_match
             && !selector.is_some_and(|index| query.selectors[index].0)
             && !score.requirement_quote
             && !score.named_path
         {
             continue;
         }
-        let mut line =
-            serde_json::json!({"path": entry.path, "before": entry.content, "text": text});
-        if let Some(range) = &span {
-            line["offset"] = serde_json::json!(range.start);
-        }
-        let line = line.to_string();
-        if line.len() < limit - prompt.len() {
-            prompt.push_str(&line);
-            prompt.push('\n');
-            shown.insert(
-                entry.path.clone(),
-                PresentedFile {
-                    digest: entry.content.clone(),
-                    kind: entry.kind,
-                    size: entry.size as usize,
-                    span,
-                },
-            );
+        if present(prompt, limit, entry, &text, span.as_ref()) {
+            shown.insert(entry.path.clone(), presented_file(entry, span));
         }
     }
     if shown.is_empty() && !manifest.entries.is_empty() {
-        return Err("Kimi source projection found no suitable context within its bounds".into());
+        return Err(NO_CONTEXT.into());
     }
     Ok(Projection {
         files: shown,
         incomplete,
     })
+}
+
+fn verified_blob(cas: &Cas, entry: &Entry) -> Result<Vec<u8>, String> {
+    let bytes = cas
+        .get_bounded(&entry.content, entry.size)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 != entry.size || digest_bytes(&bytes) != entry.content {
+        return Err("Kimi source projection disagrees with its admitted blob".into());
+    }
+    Ok(bytes)
+}
+
+type PathScore = (bool, bool, usize);
+
+fn project_exact(
+    cas: &Cas,
+    files: &[(PathScore, &Entry)],
+    query: &Query,
+    prompt: &mut String,
+    limit: usize,
+    check_live: impl Fn() -> Result<(), String>,
+) -> Result<Projection, String> {
+    let mut remaining = MAX_LOOKUP_BYTES;
+    let scope = files
+        .iter()
+        .filter(|((explicit, ..), _)| query.paths.is_empty() || *explicit);
+    let mut matches = vec![None; query.selectors.len()];
+    for (index, (_, entry)) in scope.enumerate() {
+        check_live()?;
+        if index >= MAX_LOOKUP_FILES || entry.size > MAX_LOOKUP_BLOB_BYTES.min(remaining) as u64 {
+            return Err(format!(
+                "{NO_CONTEXT}: existing-text lookup could not scan every eligible file"
+            ));
+        }
+        remaining -= entry.size as usize;
+        let bytes = verified_blob(cas, entry).map_err(|error| {
+            format!(
+                "{NO_CONTEXT}: cannot verify eligible file {}: {error}",
+                entry.path
+            )
+        })?;
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            // A non-editable blob can still contain a competing copy of the old text.
+            for (_, literal) in &query.selectors {
+                check_live()?;
+                if bytes
+                    .utf8_chunks()
+                    .any(|chunk| source_matches(chunk.valid(), literal).next().is_some())
+                {
+                    return Err(format!(
+                        "{NO_CONTEXT}: an existing-text selector matches non-UTF-8 file {}",
+                        entry.path
+                    ));
+                }
+            }
+            continue;
+        };
+        for (index, (_, literal)) in query.selectors.iter().enumerate() {
+            check_live()?;
+            let mut starts = source_matches(text, literal);
+            if let Some(start) = starts.next() {
+                if matches[index].is_some() || starts.next().is_some() {
+                    return Err(format!(
+                        "{NO_CONTEXT}: existing-text selector {} is ambiguous",
+                        index + 1
+                    ));
+                }
+                matches[index] = Some((*entry, start..start + literal.len()));
+            }
+        }
+    }
+
+    let mut targets = BTreeMap::<_, (&Entry, std::ops::Range<usize>)>::new();
+    for (index, hit) in matches.into_iter().enumerate() {
+        let (entry, range) = hit.ok_or_else(|| {
+            format!(
+                "{NO_CONTEXT}: existing-text selector {} is missing from the eligible files",
+                index + 1
+            )
+        })?;
+        targets
+            .entry(&entry.path)
+            .and_modify(|(_, extent)| {
+                extent.start = extent.start.min(range.start);
+                extent.end = extent.end.max(range.end);
+            })
+            .or_insert((entry, range));
+    }
+    let mut shown = BTreeMap::new();
+    for (path, (entry, extent)) in targets {
+        check_live()?;
+        let cannot_present =
+            || format!("{NO_CONTEXT}: cannot present all requested preimages in {path}");
+        if entry.size > MAX_BLOB_BYTES as u64 {
+            return Err(cannot_present());
+        }
+        let bytes = verified_blob(cas, entry)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| cannot_present())?;
+        let span =
+            (text.len() > MAX_FILE_BYTES).then(|| window(text, extent.start + extent.len() / 2));
+        if span
+            .as_ref()
+            .is_some_and(|span| extent.start < span.start || extent.end > span.end)
+            || shown.len() >= MAX_PRESENTED_FILES
+            || !present(
+                prompt,
+                limit,
+                entry,
+                span.as_ref().map_or(text, |range| &text[range.clone()]),
+                span.as_ref(),
+            )
+        {
+            return Err(cannot_present());
+        }
+        shown.insert(path.clone(), presented_file(entry, span));
+    }
+    Ok(Projection {
+        files: shown,
+        incomplete: true,
+    })
+}
+
+fn present(
+    prompt: &mut String,
+    limit: usize,
+    entry: &Entry,
+    text: &str,
+    span: Option<&std::ops::Range<usize>>,
+) -> bool {
+    let mut line = serde_json::json!({"path": entry.path, "before": entry.content, "text": text});
+    if let Some(range) = span {
+        line["offset"] = serde_json::json!(range.start);
+    }
+    let line = line.to_string();
+    if line.len() >= limit.saturating_sub(prompt.len()) {
+        return false;
+    }
+    prompt.push_str(&line);
+    prompt.push('\n');
+    true
+}
+
+fn presented_file(entry: &Entry, span: Option<std::ops::Range<usize>>) -> PresentedFile {
+    PresentedFile {
+        digest: entry.content.clone(),
+        kind: entry.kind,
+        size: entry.size as usize,
+        span,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -177,6 +313,7 @@ struct Query {
     quotes: Vec<(bool, String)>,
     selectors: Vec<(bool, String)>,
     words: BTreeMap<String, usize>,
+    excess_selectors: bool,
 }
 
 impl Query {
@@ -235,6 +372,7 @@ impl Query {
             .chain(std::iter::once((false, instructions)));
         let mut paths = BTreeSet::new();
         let mut selectors = Vec::new();
+        let mut excess_selectors = false;
         let mut replacements = BTreeSet::new();
         for (requirement, text) in directives {
             let mut sentences = text
@@ -259,11 +397,12 @@ impl Query {
                     replacement_pair(sentence, sentences.peek().copied().unwrap_or_default())
                 {
                     replacements.insert(replacement);
-                    if selectors.len() < MAX_LITERALS
-                        && distinctive(old)
-                        && !selectors.iter().any(|(_, selector)| selector == old)
-                    {
-                        selectors.push((requirement, old.to_owned()));
+                    if distinctive(old) && !selectors.iter().any(|(_, selector)| selector == old) {
+                        if selectors.len() < MAX_LITERALS {
+                            selectors.push((requirement, old.to_owned()));
+                        } else {
+                            excess_selectors = true;
+                        }
                     }
                 }
             }
@@ -317,10 +456,11 @@ impl Query {
             quotes,
             selectors,
             words,
+            excess_selectors,
         })
     }
 
-    fn path_score(&self, entry: &Entry) -> (bool, bool, usize) {
+    fn path_score(&self, entry: &Entry) -> PathScore {
         let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
         let explicit = self.paths.contains(&entry.path);
         let named = explicit
@@ -333,28 +473,18 @@ impl Query {
         (explicit, named, words)
     }
 
-    fn existing_text(
-        &self,
-        text: &str,
-        matches: &mut [u8; MAX_LITERALS],
-        explicit_path: bool,
-    ) -> Option<(usize, usize, usize)> {
-        let mut best = None;
-        let in_scope = self.paths.is_empty() || explicit_path;
-        for (index, (_, selector)) in self.selectors.iter().enumerate() {
-            let mut starts = source_matches(text, selector);
-            let Some(start) = starts.next() else {
-                continue;
-            };
-            let multiple = starts.next().is_some();
-            if in_scope {
-                matches[index] = matches[index].saturating_add(if multiple { 2 } else { 1 });
-            }
-            if best.is_none() && !multiple {
-                best = Some((index, start, selector.len()));
-            }
-        }
-        best
+    fn existing_text(&self, text: &str) -> Option<(usize, usize, usize)> {
+        self.selectors
+            .iter()
+            .enumerate()
+            .find_map(|(index, (_, selector))| {
+                let mut starts = source_matches(text, selector);
+                let start = starts.next()?;
+                starts
+                    .next()
+                    .is_none()
+                    .then_some((index, start, selector.len()))
+            })
     }
 
     fn content_score(&self, text: &str) -> (bool, usize, u32, usize) {
@@ -709,7 +839,7 @@ mod tests {
             Entry {
                 path: "oversized.txt".into(),
                 kind: EntryKind::File,
-                content: digest_bytes(b"not stored"),
+                content: cas.put(&vec![b'x'; MAX_BLOB_BYTES + 1]).unwrap(),
                 size: MAX_BLOB_BYTES as u64 + 1,
             },
         ])
@@ -730,6 +860,28 @@ mod tests {
                 BTreeMap::new(),
             )
         };
+        let mut missing = manifest.clone();
+        let oversized = missing
+            .entries
+            .iter_mut()
+            .find(|entry| entry.path == "oversized.txt")
+            .unwrap();
+        oversized.content = digest_bytes(b"not stored");
+        let goal = request("Replace ‘Requested supplies’ with ‘Expected inventory’.");
+        let error = project(
+            &cas,
+            &missing,
+            &snapshot_id,
+            &goal,
+            &mut String::new(),
+            || Ok(()),
+        )
+        .err()
+        .expect("an unread eligible file cannot prove uniqueness");
+        assert!(
+            error.contains("cannot verify eligible file oversized.txt"),
+            "{error}"
+        );
         let unrelated = request("Revise the requested rendering.");
         let project_request = |request: &WorkerRequest, prompt: &mut String| {
             project(&cas, &manifest, &snapshot_id, request, prompt, || Ok(()))

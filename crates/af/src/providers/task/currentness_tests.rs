@@ -663,7 +663,7 @@ fn an_identity_probe_that_times_out_is_sent_again_and_then_fails_as_the_environm
     assert_eq!(silences, &[ProbeSilenceV1::TimedOut; 3]);
     assert_eq!(
         events,
-        &[2, 3].map(|probe| ProviderEventV1::IdentityReprobed {
+        &[2, 3].map(|probe| ProviderEventV2::IdentityReprobed {
             cause: ProbeSilenceV1::TimedOut,
             probe,
         })
@@ -756,7 +756,7 @@ fn a_cli_update_with_the_same_account_passes_and_the_capture_follows_it() {
         .unwrap_or_else(|_| panic!("an update alone was refused"));
     assert_eq!(
         rechecked.events,
-        [ProviderEventV1::IdentityRefreshed {
+        [ProviderEventV2::IdentityRefreshed {
             provider: "fixture".into(),
             previous_version: "2.1.299 (Claude Code)".into(),
             current_version: "2.1.300 (Claude Code)".into(),
@@ -793,7 +793,7 @@ fn a_cli_update_with_the_same_account_passes_and_the_capture_follows_it() {
         .unwrap_or_else(|_| panic!("an update alone was refused"));
     assert_eq!(
         rechecked.events,
-        [ProviderEventV1::IdentityRefreshed {
+        [ProviderEventV2::IdentityRefreshed {
             provider: "fixture".into(),
             previous_version: "unknown".into(),
             current_version: "2.1.300 (Claude Code)".into(),

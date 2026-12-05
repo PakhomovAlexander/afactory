@@ -199,8 +199,8 @@ fn entry(
             line.at_unix_ms = retry.now_unix_ms;
             line.change = TaskEventChangeV1::GateRetried;
         }
-        EventType::TaskProviderEventV1 => {
-            let provider: af_contracts::task::provider_event::TaskProviderEventV1 = payload(event)?;
+        EventType::TaskProviderEventV2 => {
+            let provider: af_contracts::task::provider_event::TaskProviderEventV2 = payload(event)?;
             line.at_unix_ms = provider.now_unix_ms;
             line.change = TaskEventChangeV1::ProviderEvent;
             line.detail = Some(kind_of(&provider.event)?);

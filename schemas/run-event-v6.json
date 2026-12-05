@@ -36,7 +36,7 @@
         "TaskExecutionStarted@1",
         "TaskGateDecided@1",
         "TaskGateRetried@1",
-        "TaskProviderEvent@1",
+        "TaskProviderEvent@2",
         "CheckCompleted@1",
         "ChangeAttested@1",
         "DemandRecorded@1",
@@ -241,7 +241,7 @@
       "if": {
         "properties": {
           "type": {
-            "const": "TaskProviderEvent@1"
+            "const": "TaskProviderEvent@2"
           }
         },
         "required": [
@@ -251,7 +251,7 @@
       "then": {
         "properties": {
           "payload": {
-            "$ref": "urn:af:schema:task-provider-event:1"
+            "$ref": "urn:af:schema:task-provider-event:2"
           }
         }
       }

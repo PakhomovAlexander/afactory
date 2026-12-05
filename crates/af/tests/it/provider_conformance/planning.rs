@@ -569,6 +569,30 @@ fn run_kimi_source_fixture(fixture: KimiSourceFixture) {
             "repeated",
             r#"Replace "Shared notice for visitors" with "Updated notice for visitors"."#,
         ),
+        (
+            "ambiguous-then-valid",
+            "Edit visitor-guide.md.\nReplace ‘The reading room is open’ with ‘The reading room is closed’.\nReplace ‘Maps are near the entrance’ with ‘Maps are at reception’.",
+        ),
+        (
+            "valid-then-ambiguous",
+            "Edit visitor-guide.md.\nReplace ‘Maps are near the entrance’ with ‘Maps are at reception’.\nReplace ‘The reading room is open’ with ‘The reading room is closed’.",
+        ),
+        (
+            "missing-then-valid",
+            "Edit visitor-guide.md.\nReplace ‘The path to the gallery is marked’ with ‘Follow the blue signs’.\nReplace ‘Maps are near the entrance’ with ‘Maps are at reception’.",
+        ),
+        (
+            "valid-then-missing",
+            "Edit visitor-guide.md.\nReplace ‘Maps are near the entrance’ with ‘Maps are at reception’.\nReplace ‘The path to the gallery is marked’ with ‘Follow the blue signs’.",
+        ),
+        (
+            "hidden-duplicate",
+            "Replace ‘Maps are near the entrance’ with ‘Maps are at reception’.\nReplace ‘Return books at the desk’ with ‘Return books by the door’.",
+        ),
+        (
+            "excerpt-cannot-cover-both",
+            "Edit long-guide.md.\nReplace ‘Two tickets remain available’ with ‘Three tickets remain available’.\nReplace ‘The next tour begins at noon’ with ‘The next tour begins at ten’.",
+        ),
     ];
     let machine = Machine::new();
     let (mut registration, _, _) = machine.install_profile(&af_runner_kimi_cli::PROVIDER);
@@ -731,7 +755,19 @@ fn run_kimi_source_fixture(fixture: KimiSourceFixture) {
     }
     fs::write(repo.join("supplies.txt"), "Requested supplies are ready.\n").unwrap();
     fs::set_permissions(repo.join("supplies.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+    let visitor_guide = "The reading room is open.\nMaps are near the entrance.\nThe reading room is open.\nReturn books at the desk.\n";
+    let long_guide = format!(
+        "Two tickets remain available.\n{}The next tour begins at noon.\n",
+        "Historical note.\n".repeat(1100)
+    );
     if large {
+        fs::write(repo.join("visitor-guide.md"), visitor_guide).unwrap();
+        fs::write(repo.join("long-guide.md"), &long_guide).unwrap();
+        let oversized = repo.join("oversized.txt");
+        let mut padding = fs::read(&oversized).unwrap();
+        let duplicate = b"Maps are near the entrance\n";
+        padding[..duplicate.len()].copy_from_slice(duplicate);
+        fs::write(oversized, padding).unwrap();
         // An exact quote in the typed goal is the only cue distinguishing the edited file.
         task["goal"] = json!(format!("Replace \"{OLD_LINE}\" with \"{NEW_LINE}\"."));
         let padding = "# ficha 🧭 coast\r\n".repeat(5000);
@@ -1000,6 +1036,25 @@ fn run_kimi_source_fixture(fixture: KimiSourceFixture) {
                 .contains(diagnostic),
             "{failure:?}"
         );
+        let detail = match *mode {
+            "ambiguous-then-valid" | "valid-then-ambiguous" | "hidden-duplicate" => {
+                Some("is ambiguous")
+            }
+            "missing-then-valid" | "valid-then-missing" | "outside-target" => {
+                Some("is missing from the eligible files")
+            }
+            "excerpt-cannot-cover-both" => Some("cannot present all requested preimages"),
+            _ => None,
+        };
+        if let Some(detail) = detail {
+            assert!(
+                failure.payload["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(detail),
+                "{failure:?}"
+            );
+        }
         assert!(matches!(
             outcomes["root.nodes.seal"],
             TaskNodeOutcomeV1::Suppressed { .. }
@@ -1015,6 +1070,16 @@ fn run_kimi_source_fixture(fixture: KimiSourceFixture) {
         );
         assert_eq!(fs::read(repo.join(source_path)).unwrap(), original);
         assert_eq!(repo.join("NOTES.md").exists(), large || instructed);
+        if large {
+            assert_eq!(
+                fs::read_to_string(repo.join("visitor-guide.md")).unwrap(),
+                visitor_guide
+            );
+            assert_eq!(
+                fs::read_to_string(repo.join("long-guide.md")).unwrap(),
+                long_guide
+            );
+        }
         assert!(!repo.join("EXTRA.md").exists());
         assert!(!repo.parent().unwrap().join("NOTES.md").exists());
     }

@@ -408,6 +408,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn explicit_path_projects_every_replacement_inside_one_excerpt() {
+        exercise_issue_replacement(
+            "placards/entrance.txt",
+            "The eastern gallery is open.\nPrinted maps are beside the door.",
+            "The eastern gallery is closed.\nPrinted maps are at reception.",
+            json!({
+                "text": "Edit placards/entrance.txt.\nReplace ‘The eastern gallery is open.’ with ‘The eastern gallery is closed.’\nReplace ‘Printed maps are beside the door.’ with ‘Printed maps are at reception.’"
+            }),
+        );
+    }
+
     fn exercise_issue_replacement(path: &str, old: &str, new: &str, mut requirements: Value) {
         use af_contracts::task::findings::TaskReadFirstV2;
         use af_contracts::task::source::NormalizedRequirementsV1;
@@ -510,7 +522,13 @@ mod tests {
         assert_eq!(excerpt, &source[offset..offset + excerpt.len()]);
         assert!(excerpt.len() <= MAX_SPAN_BYTES);
         assert!(offset > MAX_FILE_BYTES);
-        assert!(excerpt.lines().any(|line| line == old));
+        assert!(
+            excerpt
+                .lines()
+                .collect::<Vec<_>>()
+                .windows(old.lines().count())
+                .any(|lines| lines.iter().copied().eq(old.lines()))
+        );
         assert!(!excerpt.contains(new));
 
         let file = workdir.join(path);

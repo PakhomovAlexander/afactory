@@ -17,8 +17,8 @@ pub enum EventType {
     TaskGateDecidedV1,
     #[serde(rename = "TaskGateRetried@1")]
     TaskGateRetriedV1,
-    #[serde(rename = "TaskProviderEvent@1")]
-    TaskProviderEventV1,
+    #[serde(rename = "TaskProviderEvent@2")]
+    TaskProviderEventV2,
     #[serde(rename = "CheckCompleted@1")]
     CheckCompletedV1,
     #[serde(rename = "ChangeAttested@1")]
@@ -83,7 +83,7 @@ impl EventType {
         Self::TaskExecutionStartedV1,
         Self::TaskGateDecidedV1,
         Self::TaskGateRetriedV1,
-        Self::TaskProviderEventV1,
+        Self::TaskProviderEventV2,
         Self::CheckCompletedV1,
         Self::ChangeAttestedV1,
         Self::DemandRecordedV1,
@@ -120,7 +120,7 @@ impl EventType {
             Self::TaskExecutionStartedV1 => "TaskExecutionStarted@1",
             Self::TaskGateDecidedV1 => "TaskGateDecided@1",
             Self::TaskGateRetriedV1 => "TaskGateRetried@1",
-            Self::TaskProviderEventV1 => "TaskProviderEvent@1",
+            Self::TaskProviderEventV2 => "TaskProviderEvent@2",
             Self::CheckCompletedV1 => "CheckCompleted@1",
             Self::ChangeAttestedV1 => "ChangeAttested@1",
             Self::DemandRecordedV1 => "DemandRecorded@1",
@@ -158,7 +158,7 @@ impl EventType {
             Self::TaskExecutionStartedV1 => ("TaskExecutionStarted", 1),
             Self::TaskGateDecidedV1 => ("TaskGateDecided", 1),
             Self::TaskGateRetriedV1 => ("TaskGateRetried", 1),
-            Self::TaskProviderEventV1 => ("TaskProviderEvent", 1),
+            Self::TaskProviderEventV2 => ("TaskProviderEvent", 2),
             Self::CheckCompletedV1 => ("CheckCompleted", 1),
             Self::ChangeAttestedV1 => ("ChangeAttested", 1),
             Self::DemandRecordedV1 => ("DemandRecorded", 1),
@@ -237,7 +237,7 @@ impl std::str::FromStr for EventType {
             "TaskExecutionStarted@1" => Ok(Self::TaskExecutionStartedV1),
             "TaskGateDecided@1" => Ok(Self::TaskGateDecidedV1),
             "TaskGateRetried@1" => Ok(Self::TaskGateRetriedV1),
-            "TaskProviderEvent@1" => Ok(Self::TaskProviderEventV1),
+            "TaskProviderEvent@2" => Ok(Self::TaskProviderEventV2),
             "CheckCompleted@1" => Ok(Self::CheckCompletedV1),
             "ChangeAttested@1" => Ok(Self::ChangeAttestedV1),
             "DemandRecorded@1" => Ok(Self::DemandRecordedV1),
@@ -412,12 +412,12 @@ pub fn validate_event_payload(
                 .validate()
                 .map_err(|error| format!("TaskGateDecided@1: {error}"))
         }
-        EventType::TaskProviderEventV1 => serde_json::from_value::<
-            crate::task::provider_event::TaskProviderEventV1,
+        EventType::TaskProviderEventV2 => serde_json::from_value::<
+            crate::task::provider_event::TaskProviderEventV2,
         >(payload.clone())
-        .map_err(|error| format!("TaskProviderEvent@1: {error}"))?
+        .map_err(|error| format!("TaskProviderEvent@2: {error}"))?
         .validate()
-        .map_err(|error| format!("TaskProviderEvent@1: {error}")),
+        .map_err(|error| format!("TaskProviderEvent@2: {error}")),
         EventType::CheckCompletedV1 => {
             let value: CheckCompletedPayloadV1 = serde_json::from_value(payload.clone())
                 .map_err(|error| format!("CheckCompleted@1: {error}"))?;

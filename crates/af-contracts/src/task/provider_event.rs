@@ -1,17 +1,17 @@
-//! `af/TaskProviderEvent@1` (ADR-0208): what one started Attempt did about its Provider without
+//! `af/TaskProviderEvent@2` (ADR-0208): what one started Attempt did about its Provider without
 //! failing — a wait before it calls again after a transient failure, a re-ask of a typed reply
-//! that did not parse, an identity recheck that probed again or found only a CLI update, an
+//! that did not parse, a capped re-ask admission, an identity recheck that probed again or found only a CLI update, an
 //! admission probe sent again in its alternate wording. It is its own event kind of the Task's
-//! log, `TaskProviderEvent@1`, beside `TaskTransition@7` and `TaskExecutionStarted@1`, whose
+//! log, `TaskProviderEvent@2`, beside `TaskTransition@7` and `TaskExecutionStarted@1`, whose
 //! shapes it leaves unchanged (ADR-0145). It names the lease that wrote it, the Attempt and its
-//! node; it references no artifact, never changes a charge, a reservation, a deadline or the
-//! Task's result, and the Store refuses it for an Attempt that is not started and unsettled.
+//! node. The Store refuses it for an Attempt that is not started and unsettled. Only capped
+//! re-ask admission commits a charge within the Attempt's existing reservation.
 
 use serde::{Deserialize, Serialize};
 
 use super::{is_name, require, safe_number};
 
-pub const TASK_PROVIDER_EVENT_V1: &str = "af/TaskProviderEvent@1";
+pub const TASK_PROVIDER_EVENT_V2: &str = "af/TaskProviderEvent@2";
 
 /// The most retries one Attempt makes after transient Provider failures.
 pub const MAX_PROVIDER_RETRIES: u32 = 3;
@@ -79,7 +79,7 @@ impl ProbeSilenceV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ProviderEventV1 {
+pub enum ProviderEventV2 {
     /// A transient failure: the Attempt waits `wait_ms` before call `retry + 1`. The wait counts
     /// against the Attempt's own wall; it never extends a deadline or resets a reservation.
     RetryWait {
@@ -94,6 +94,13 @@ pub enum ProviderEventV1 {
     /// with the parse error and the offending excerpt. Both digests name CAS blobs the Attempt
     /// keeps as raw evidence: the reply and the re-ask request.
     ReplyReasked {
+        raw_reply_id: String,
+        reask_id: String,
+    },
+    /// Commit both certified invocation ceilings against the existing Attempt reservation
+    /// before dispatching the one format repair. These are budget charges, not usage.
+    CappedReplyReask {
+        ceiling_tokens: u64,
         raw_reply_id: String,
         reask_id: String,
     },
@@ -120,8 +127,8 @@ pub enum ProviderEventV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TaskProviderEventV1 {
-    /// Always [`TASK_PROVIDER_EVENT_V1`].
+pub struct TaskProviderEventV2 {
+    /// Always [`TASK_PROVIDER_EVENT_V2`].
     pub schema: String,
     /// The lease that wrote it, judged against the Task's current lease as a transition's is.
     pub writer: String,
@@ -130,7 +137,7 @@ pub struct TaskProviderEventV1 {
     /// The started, unsettled Attempt it concerns, and that Attempt's node.
     pub attempt_id: String,
     pub node: String,
-    pub event: ProviderEventV1,
+    pub event: ProviderEventV2,
 }
 
 /// A short printable word: a version, a Provider ID, a refusal category.
@@ -140,17 +147,17 @@ fn word(value: &str) -> bool {
         && value.chars().all(|c| c.is_ascii_graphic() || c == ' ')
 }
 
-impl TaskProviderEventV1 {
+impl TaskProviderEventV2 {
     pub fn new(
         writer: impl Into<String>,
         epoch: u64,
         now_unix_ms: u64,
         attempt_id: impl Into<String>,
         node: impl Into<String>,
-        event: ProviderEventV1,
+        event: ProviderEventV2,
     ) -> Self {
         Self {
-            schema: TASK_PROVIDER_EVENT_V1.into(),
+            schema: TASK_PROVIDER_EVENT_V2.into(),
             writer: writer.into(),
             epoch,
             now_unix_ms,
@@ -162,7 +169,7 @@ impl TaskProviderEventV1 {
 
     pub fn validate(&self) -> Result<(), String> {
         require(
-            self.schema == TASK_PROVIDER_EVENT_V1,
+            self.schema == TASK_PROVIDER_EVENT_V2,
             "A Provider event needs its schema",
         )?;
         require(
@@ -180,7 +187,7 @@ impl TaskProviderEventV1 {
             "A Provider event needs its exact Attempt and qualified node",
         )?;
         match &self.event {
-            ProviderEventV1::RetryWait {
+            ProviderEventV2::RetryWait {
                 retry,
                 max_retries,
                 wait_ms,
@@ -192,7 +199,7 @@ impl TaskProviderEventV1 {
                     && safe_number(*wait_ms),
                 "A Provider retry wait needs a bounded retry number and a positive wait",
             ),
-            ProviderEventV1::ReplyReasked {
+            ProviderEventV2::ReplyReasked {
                 raw_reply_id,
                 reask_id,
             } => require(
@@ -201,11 +208,23 @@ impl TaskProviderEventV1 {
                     && raw_reply_id != reask_id,
                 "A reply re-ask names the reply and the re-ask request it kept",
             ),
-            ProviderEventV1::IdentityReprobed { probe, .. } => require(
+            ProviderEventV2::CappedReplyReask {
+                ceiling_tokens,
+                raw_reply_id,
+                reask_id,
+            } => require(
+                *ceiling_tokens > 0
+                    && safe_number(*ceiling_tokens)
+                    && crate::is_digest(raw_reply_id)
+                    && crate::is_digest(reask_id)
+                    && raw_reply_id != reask_id,
+                "A capped reply re-ask needs a positive invocation ceiling and its evidence digests",
+            ),
+            ProviderEventV2::IdentityReprobed { probe, .. } => require(
                 (2..=3).contains(probe),
                 "An identity re-probe is the second or third probe",
             ),
-            ProviderEventV1::IdentityRefreshed {
+            ProviderEventV2::IdentityRefreshed {
                 provider,
                 previous_version,
                 current_version,
@@ -216,7 +235,7 @@ impl TaskProviderEventV1 {
                     && previous_version != current_version,
                 "An identity refresh names its Provider and two different CLI versions",
             ),
-            ProviderEventV1::AdmissionReprobed { category } => require(
+            ProviderEventV2::AdmissionReprobed { category } => require(
                 category.as_deref().is_none_or(word),
                 "An admission re-probe names at most a short refusal category",
             ),
@@ -226,7 +245,7 @@ impl TaskProviderEventV1 {
     /// The line `af task show` prints for this event while its Attempt runs.
     pub fn describe(&self) -> String {
         match &self.event {
-            ProviderEventV1::RetryWait {
+            ProviderEventV2::RetryWait {
                 class,
                 retry,
                 max_retries,
@@ -237,15 +256,18 @@ impl TaskProviderEventV1 {
                 wait_ms.div_ceil(1000),
                 class.label()
             ),
-            ProviderEventV1::ReplyReasked { raw_reply_id, .. } => format!(
+            ProviderEventV2::ReplyReasked { raw_reply_id, .. } => format!(
                 "re-asked the Worker once for a typed reply that did not parse; raw reply kept: \
                  {raw_reply_id}"
             ),
-            ProviderEventV1::IdentityReprobed { cause, probe } => format!(
+            ProviderEventV2::CappedReplyReask { ceiling_tokens, .. } => format!(
+                "admitted one format re-ask and charged two certified {ceiling_tokens}-token ceilings"
+            ),
+            ProviderEventV2::IdentityReprobed { cause, probe } => format!(
                 "identity probe {} and was sent again (probe {probe} of 3)",
                 cause.as_str()
             ),
-            ProviderEventV1::IdentityRefreshed {
+            ProviderEventV2::IdentityRefreshed {
                 provider,
                 previous_version,
                 current_version,
@@ -253,7 +275,7 @@ impl TaskProviderEventV1 {
                 "Provider {provider} CLI updated from {previous_version} to {current_version}; \
                  the same account continues"
             ),
-            ProviderEventV1::AdmissionReprobed { category } => match category {
+            ProviderEventV2::AdmissionReprobed { category } => match category {
                 Some(category) => {
                     format!("admission probe refused ({category}); sent the alternate probe once")
                 }
@@ -267,8 +289,8 @@ impl TaskProviderEventV1 {
 mod tests {
     use super::*;
 
-    fn event(event: ProviderEventV1) -> TaskProviderEventV1 {
-        TaskProviderEventV1::new(
+    fn event(event: ProviderEventV2) -> TaskProviderEventV2 {
+        TaskProviderEventV2::new(
             "cli-1",
             1,
             10,
@@ -280,7 +302,7 @@ mod tests {
 
     #[test]
     fn a_retry_wait_reads_as_the_show_line_and_bounds_its_numbers() {
-        let wait = event(ProviderEventV1::RetryWait {
+        let wait = event(ProviderEventV2::RetryWait {
             class: TransientClassV1::Capacity,
             retry: 2,
             max_retries: 3,
@@ -290,7 +312,7 @@ mod tests {
         wait.validate().unwrap();
         assert_eq!(wait.describe(), "waiting 120 s for capacity (retry 2 of 3)");
         for (retry, max, ms) in [(0, 3, 1), (4, 3, 1), (1, 4, 1), (1, 3, 0)] {
-            let bad = event(ProviderEventV1::RetryWait {
+            let bad = event(ProviderEventV2::RetryWait {
                 class: TransientClassV1::Network,
                 retry,
                 max_retries: max,
@@ -303,24 +325,24 @@ mod tests {
 
     #[test]
     fn identity_and_admission_events_bound_what_they_name() {
-        let refreshed = event(ProviderEventV1::IdentityRefreshed {
+        let refreshed = event(ProviderEventV2::IdentityRefreshed {
             provider: "claude-main".into(),
             previous_version: "2.1.299 (Claude Code)".into(),
             current_version: "2.1.300 (Claude Code)".into(),
         });
         refreshed.validate().unwrap();
-        let same = event(ProviderEventV1::IdentityRefreshed {
+        let same = event(ProviderEventV2::IdentityRefreshed {
             provider: "claude-main".into(),
             previous_version: "2.1.299".into(),
             current_version: "2.1.299".into(),
         });
         assert!(same.validate().is_err());
-        let control = event(ProviderEventV1::AdmissionReprobed {
+        let control = event(ProviderEventV2::AdmissionReprobed {
             category: Some("cyber\nharm".into()),
         });
         assert!(control.validate().is_err());
         assert!(
-            event(ProviderEventV1::IdentityReprobed {
+            event(ProviderEventV2::IdentityReprobed {
                 cause: ProbeSilenceV1::TimedOut,
                 probe: 1,
             })

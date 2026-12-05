@@ -646,7 +646,11 @@ contain API keys, so this comparison uses only synthetic credentials. The offlin
 conformance matrix covers registration, discovery, status, model listing and typed Task
 dispatch with a synthetic profile and CLI. The source-writing fixture runs a digest-pinned
 implementation Worker through the native seal and checks the resulting bytes. Adapter tests
-cover typed reply framing, unknown usage, path confinement and deadlines.
+cover typed reply framing, unknown usage, path confinement and deadlines. When the source
+scan is incomplete, replacements with distinctive old text require unique matches across
+all eligible Snapshot files or the explicit file scope. A separate 64 MiB lookup verifies
+the old text without expanding the prompt. If any requested preimage is missing, ambiguous
+or outside the bounded excerpts, the adapter refuses before launching Kimi.
 See the [Kimi adapter decision](adr/2026-11-30-stage-kimi-code-cli-profiles-per-attempt.md).
 
 ```sh

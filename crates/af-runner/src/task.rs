@@ -684,7 +684,7 @@ pub struct CallNotes {
     /// The call failed for a reason the same input may get past after a wait.
     pub transient: Option<crate::native_failure::Transient>,
     /// What the call did about its Provider without failing, in order.
-    pub events: Vec<af_contracts::task::provider_event::ProviderEventV1>,
+    pub events: Vec<af_contracts::task::provider_event::ProviderEventV2>,
     /// The policy category of a safety-classifier refusal, when the native stream named one
     /// (`stop_details.category`).
     pub refusal_category: Option<String>,
@@ -694,6 +694,8 @@ pub struct CallNotes {
     pub environment: bool,
     /// A response was rejected and no billable ceiling permits a format repair.
     pub unbounded_format_failure: bool,
+    /// Conservative charge committed by the Task Store before a format re-ask.
+    pub capped_format_charge: u64,
 }
 
 impl CallNotes {
@@ -802,6 +804,13 @@ pub trait WorkerModelAdapter: Send + Sync {
     /// Whether a native transport supplies only whole-message replies.
     fn strict_reply_framing(&self) -> bool {
         false
+    }
+
+    /// The trusted adapter's enforced upper bound on all chargeable tokens of one invocation
+    /// on this configured route, including internal turns, tools and retries. A configured
+    /// output-token limit alone is insufficient. Unsupported routes leave this absent.
+    fn certified_invocation_ceiling(&self) -> Option<std::num::NonZeroU64> {
+        None
     }
 
     /// Exact model and effort encoded by the adapter's command builder. None cannot satisfy
@@ -1070,6 +1079,43 @@ pub fn invoke_model_with_activity(
     policy: ModelCallPolicy,
     activity: Option<crate::activity::Sink>,
 ) -> WorkerReturn {
+    invoke_model_with_reask_accounting(
+        cas,
+        workdir,
+        adapter,
+        contract,
+        context_id,
+        timeout,
+        access,
+        cancellation,
+        reserved_tokens,
+        environment,
+        policy,
+        activity,
+        None,
+    )
+}
+
+/// The Task runtime's pre-dispatch durable accounting boundary for a capped repair.
+pub type CommitCappedReask<'a> =
+    &'a dyn Fn(af_contracts::task::provider_event::ProviderEventV2) -> Result<(), String>;
+
+#[allow(clippy::too_many_arguments)]
+pub fn invoke_model_with_reask_accounting(
+    cas: &Cas,
+    workdir: &Path,
+    adapter: &dyn WorkerModelAdapter,
+    contract: &WorkerContract,
+    context_id: &str,
+    timeout: Duration,
+    access: WorkerAccess,
+    cancellation: Option<&AtomicBool>,
+    reserved_tokens: u64,
+    environment: &[(String, String)],
+    policy: ModelCallPolicy,
+    activity: Option<crate::activity::Sink>,
+    commit_capped_reask: Option<CommitCappedReask<'_>>,
+) -> WorkerReturn {
     invoke_model_with_context_loader(
         cas,
         workdir,
@@ -1082,6 +1128,7 @@ pub fn invoke_model_with_activity(
         environment,
         policy,
         activity,
+        commit_capped_reask,
         || {
             contract
                 .read_context(cas, context_id)
@@ -1103,6 +1150,7 @@ fn invoke_model_with_context_loader(
     environment: &[(String, String)],
     policy: ModelCallPolicy,
     activity: Option<crate::activity::Sink>,
+    commit_capped_reask: Option<CommitCappedReask<'_>>,
     load_context: impl FnOnce() -> Result<Vec<u8>, String>,
 ) -> WorkerReturn {
     let deadline = std::time::Instant::now().checked_add(timeout);
@@ -1147,6 +1195,7 @@ fn invoke_model_with_context_loader(
         environment,
         policy,
         activity,
+        commit_capped_reask,
     )
 }
 
@@ -1537,6 +1586,7 @@ mod model_deadline_tests {
             &[],
             ModelCallPolicy::SingleCall,
             None,
+            None,
             || {
                 std::thread::sleep(Duration::from_millis(60));
                 contract
@@ -1565,6 +1615,7 @@ mod model_deadline_tests {
             100,
             &[],
             ModelCallPolicy::SingleCall,
+            None,
             None,
             || {
                 std::thread::sleep(Duration::from_millis(50));

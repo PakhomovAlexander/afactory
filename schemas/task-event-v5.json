@@ -91,7 +91,7 @@
             "TaskExecutionStarted@1",
             "TaskGateDecided@1",
             "TaskGateRetried@1",
-            "TaskProviderEvent@1"
+            "TaskProviderEvent@2"
           ]
         },
         "at_unix_ms": {
@@ -209,7 +209,7 @@
           "then": {
             "properties": {
               "event_type": {
-                "const": "TaskProviderEvent@1"
+                "const": "TaskProviderEvent@2"
               }
             }
           }
