@@ -180,7 +180,12 @@ fn agent_negotiates_then_consumes_exactly_one_host_read() {
         request.permit = Some(ReadPermit::loopback(port));
         assert_eq!(
             agent
-                .invoke_inner(request, Transport::RpcFd(Vec::new()), fixture("allow"))
+                .invoke_inner(
+                    request,
+                    Transport::RpcFd(Vec::new()),
+                    None,
+                    fixture("allow")
+                )
                 .unwrap(),
             json!("scoped")
         );
@@ -223,6 +228,7 @@ fn unix_mount_checks_digest_and_transfers_read_only_descriptor() {
         agent.invoke_inner(
             invocation(&cancellation),
             Transport::RpcFd(vec![mount(source, bad_digest).unwrap()]),
+            None,
             fixture("descriptor"),
         ),
         Err(Error::MountUnavailable)
@@ -234,6 +240,7 @@ fn unix_mount_checks_digest_and_transfers_read_only_descriptor() {
             .invoke_inner(
                 invocation(&cancellation),
                 Transport::RpcFd(vec![mount(source, expected_digest).unwrap()]),
+                None,
                 fixture("descriptor"),
             )
             .unwrap(),

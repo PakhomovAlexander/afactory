@@ -28,27 +28,7 @@ impl ReadPermit {
         pinned_ip: IpAddr,
         path: String,
     ) -> Result<Self, Error> {
-        let valid_host = host.len() <= 253
-            && host.split('.').all(|label| {
-                !label.is_empty()
-                    && label.len() <= 63
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label.bytes().all(|byte| {
-                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
-                    })
-            })
-            && host.bytes().any(|byte| byte.is_ascii_lowercase());
-        let valid_path = path.len() <= 2048
-            && path.strip_prefix('/').is_some_and(|suffix| {
-                suffix.split('/').all(|segment| {
-                    !matches!(segment, "" | "." | "..")
-                        && segment
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte))
-                })
-            });
-        if operation.is_empty() || resource.is_empty() || !valid_host || !valid_path {
+        if operation.is_empty() || resource.is_empty() || !valid_https_route(&host, &path) {
             return Err(Error::InvalidDeclaration);
         }
         Ok(Self {
@@ -142,4 +122,28 @@ impl ReadPermit {
         permit.loopback_port = Some(port);
         permit
     }
+}
+
+pub(crate) fn valid_https_route(host: &str, path: &str) -> bool {
+    let valid_host = host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        })
+        && host.bytes().any(|byte| byte.is_ascii_lowercase());
+    let valid_path = path.len() <= 2048
+        && path.strip_prefix('/').is_some_and(|suffix| {
+            suffix.split('/').all(|segment| {
+                !matches!(segment, "" | "." | "..")
+                    && segment
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte))
+            })
+        });
+    valid_host && valid_path
 }

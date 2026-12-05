@@ -118,6 +118,7 @@ impl From<VerifiedReadOnly> for bool {
 pub enum EffectClass {
     Pure,
     ReadOnly,
+    Inference,
     SandboxExec,
     CasMutation,
 }
@@ -150,6 +151,8 @@ pub enum HostMessage {
     Call(Call),
     #[serde(rename = "permit/result")]
     PermitResult(PermitResult),
+    #[serde(rename = "inference/result")]
+    InferenceResult(InferenceResult),
     #[serde(rename = "artifact/result")]
     ArtifactResult(ArtifactResult),
 }
@@ -165,6 +168,8 @@ pub enum AgentMessage {
     Error(String),
     #[serde(rename = "req.consume_permit")]
     ConsumePermit(String),
+    #[serde(rename = "req.inference")]
+    Inference(InferenceCall),
     #[serde(rename = "req.read_artifact")]
     ReadArtifact(String),
 }
@@ -243,4 +248,62 @@ impl Write for LimitedWriter<'_> {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Input to the one-shot inference callback. The permit is opaque to the harness.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceCall {
+    pub permit: String,
+    pub request: InferenceRequest,
+}
+
+/// The model input surface has no tools, execution options, endpoint or headers.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceRequest {
+    pub model: String,
+    pub effort: String,
+    pub messages: Vec<InferenceMessage>,
+    pub max_output_tokens: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceMessage {
+    pub role: InferenceRole,
+    pub content: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InferenceRole {
+    System,
+    User,
+    Assistant,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InferenceResult {
+    Ok { response: InferenceResponse },
+    Denied {},
+    Failed {},
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceResponse {
+    pub bytes: Vec<u8>,
+    pub usage: InferenceUsage,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InferenceUsage {
+    Unknown {},
+    Observed {
+        input_tokens: u64,
+        output_tokens: u64,
+    },
 }
