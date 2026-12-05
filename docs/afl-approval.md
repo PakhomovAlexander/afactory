@@ -106,19 +106,32 @@ flags the host-authenticated local principal requests its own run. An
 `--inputs-signature`, when supplied or required by the host, signs the exact JSON
 file bytes. Changing whitespace changes the inputs digest.
 
-`af lang status RUN --json` and `af lang wait RUN --json` observe the persisted
-result or external wait boundary. `af lang resume RUN` revalidates the pin and
-admission and passes the saved inputs and checkpoints to the durable reducer.
+`af lang start`, `resume`, `wait` and `status` emit
+[`afl/status@1`](../schemas/afl-status-v1.json) with `--json`. Status and wait
+observe the durable result or wait boundary. A run waiting for a signature reports
+`waiting_decision` with the active frame and its pending decision. A terminal run
+reports empty `active_frames` and `pending_decisions`. Resume revalidates the pin
+and admission and passes the saved inputs and checkpoints to the durable reducer.
 
 Structural decisions use the signed `@std/control@1.decide@1` workflow operation
-and its package ceiling. Run `af lang decide RUN --step STEP --inspect --json`
-to obtain the choice-specific canonical preimages. Submit an
-`afl/signed-decision@3` document on stdin to
-`af lang decide RUN --step STEP --choice CHOICE`. Status retains signed denials.
-The CLI currently admits structural execution. Calls and decisions requiring an external
-adapter fail before reserving or sending an effect. `--show-diff` verifies available patch bytes against the signed
-Git subject before printing signing preimages. It refuses missing or mismatched
-patches.
+and its package ceiling. Inspect with
+`af lang decide RUN --step STEP --inspect --json` to get an
+[`afl/decision@3`](../schemas/afl-decision-v3.json) document. The
+[inspection example](../fixtures/afl-approval/decision.json) includes both offered
+choices and their preimages. For your selected
+choice, canonicalize its `choice_preimages[CHOICE].canonical_jcs_object` using
+RFC 8785 and check that the bytes hash to the entry's `sha256`. Sign those exact
+UTF-8 bytes and submit an `afl/signed-decision@3` document on stdin to
+`af lang decide RUN --step STEP --choice CHOICE`. A verified choice outside
+`authorized_choices` cancels the structural run and retains the signed denial
+in the Store. The displayed exclusions include current host revocations. The
+signed exclusion digest binds the exclusions from decision preparation.
+The CLI admits structural execution. Calls and decisions requiring
+an external adapter fail before reserving or sending an effect.
+
+With `--show-diff`, inspection verifies the saved patch bytes against the signed
+Git subject before emitting the decision. It writes the exact patch to stderr
+and the decision to stdout. Missing or mismatched patch bytes block inspection.
 
 `af lang trust-dev-init --unsafe-local-dev --out trust.toml` creates disposable
 trust for the structural `local_dev` workflow. The host must enable
@@ -155,3 +168,20 @@ authority, per-call timeout and cancellation, and the effect identity at the
 remote sink. Git publication requires a freshly derived cumulative subject as
 well as a signed receipt. Remote adapters must provide any operation-specific
 atomic compare-and-swap and authoritative reconciliation.
+
+## Qualifying process confinement on macOS
+
+Run these commands on a macOS host that can install a Seatbelt profile.
+
+```sh
+AF_REQUIRE_OVERLAY_CONFINEMENT=1 cargo test --locked -p af-connector --lib
+AF_REQUIRE_OVERLAY_CONFINEMENT=1 cargo test --locked -p af-extension --lib macos_worker_launches_a_real_signed_child
+AF_REQUIRE_OVERLAY_CONFINEMENT=1 cargo test --locked -p afl-engine --test approval actual_local_connector_advances_compiled_call_if_confinement_is_available
+```
+
+The qualification requires the signed `/usr/bin/true` worker, the native Git and
+shell overlay across two cumulative patches, and the compiled one-shot connector.
+Seatbelt needs to open the root directory for dyld's `openat` lookup and read
+the OS cryptex's dyld cache. The profiles admit the cache and metadata for its
+ancestors. Executable identity and overlay tree and vendor access remain scoped
+to their declared paths.

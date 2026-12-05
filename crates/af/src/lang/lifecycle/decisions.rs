@@ -1,30 +1,42 @@
+use std::io::Write;
+
 use afl_engine::{
-    approval::{self, Admission, SignedDecision},
+    approval::{self, Admission, RunContext, SignedDecision},
     storage::{DecisionKey, DecisionStatus, Store},
 };
-use serde_json::json;
 
 use super::{
-    Decide, Result, RunOutcome, State, Status, advance, digest, emit, host, invalid, io, now,
-    refused, run_pin, terminal, text,
+    Decide, Result, State, Status, advance, emit, host, invalid, io, now, refused, run_pin,
+    terminal, text,
 };
 
-pub(super) fn status(store: &Store, key: &DecisionKey, pin: &str) -> Result<Status> {
-    let outcome = match approval::inspect(store, key).map_err(refused)?.1 {
-        DecisionStatus::Denied => RunOutcome::Denied {
-            step: key.step_id.clone(),
-            receipt: approval::inspect_receipt(store, key)
-                .map_err(refused)?
-                .ok_or_else(|| refused("recorded denial has no signed receipt"))?,
-        },
-        DecisionStatus::Consumed { .. } => RunOutcome::Admitted,
-        _ => RunOutcome::Waiting {
-            step: key.step_id.clone(),
-            frame: key.frame.as_str().into(),
-            nonce: key.nonce.clone(),
-        },
-    };
-    Ok(Status::create(&key.run_id, pin, outcome))
+pub(super) fn status<'a>(
+    store: &Store,
+    key: &DecisionKey,
+    context: &'a RunContext,
+    host: &host::Host,
+) -> Result<Status<'a>> {
+    let (document, disposition) =
+        approval::inspect_decision(store, key, &host.revoked_principals).map_err(refused)?;
+    match disposition {
+        DecisionStatus::Pending => {
+            let mut status = Status::new(context, "waiting_decision");
+            status.active_frames.push(key.frame.as_str().into());
+            status.pending_decisions.push(document);
+            Ok(status)
+        }
+        DecisionStatus::Consumed { .. } | DecisionStatus::Revoked => {
+            let mut status = Status::new(context, "running");
+            status.active_frames.push(key.frame.as_str().into());
+            Ok(status)
+        }
+        DecisionStatus::Denied => {
+            // A structural denial is durable before the reducer writes the terminal checkpoint.
+            let mut status = Status::new(context, "cancelled");
+            status.reason = Some(approval::DECLINED.into());
+            Ok(status)
+        }
+    }
 }
 
 pub(super) fn run(args: &Decide) -> Result<()> {
@@ -41,7 +53,7 @@ pub(super) fn run(args: &Decide) -> Result<()> {
     let mut store = state.store(false)?;
     let host = host::Host::load()?;
     let (context, pin, inputs) = run_pin(&state, &store, &args.run.run_id, &host, false)?;
-    if terminal(&store, &context.run_id, &context.pin_digest)?.is_some() {
+    if terminal(&store, &context)?.is_some() {
         return Err(refused("run is already terminal"));
     }
     let key = approval::waiting_decision(&store, &context.run_id)
@@ -60,35 +72,23 @@ pub(super) fn run(args: &Decide) -> Result<()> {
             args.step == path || args.step == frame
         })
         .ok_or_else(|| refused("no waiting decision at that step"))?;
-    let (decision, disposition) = approval::inspect(&store, &key).map_err(refused)?;
     if args.inspect {
-        let patch = if args.show_diff {
-            let id = decision
-                .diff_digest()
-                .map_err(refused)?
+        let (document, _) =
+            approval::inspect_decision(&store, &key, &host.revoked_principals).map_err(refused)?;
+        if args.show_diff {
+            let id = document["diff_ref"]
+                .as_str()
                 .ok_or_else(|| refused("the decision has no bound Git patch bytes to verify"))?;
-            let bytes = state.get("patch", &id)?;
-            Some(json!({"diff_digest": id, "text": bytes}))
-        } else {
-            None
-        };
-        let preimages = decision.choices().iter().map(|choice| {
-            let bytes = decision.signing_bytes(choice).map_err(refused)?;
-            Ok(json!({"choice": choice, "canonical_preimage_jcs": String::from_utf8_lossy(&bytes), "sha256": digest(&bytes)}))
-        }).collect::<Result<Vec<_>>>()?;
-        let document = json!({
-            "decision": decision,
-            "status": status(&store, &key, &context.pin_digest)?,
-            "signing_choices": preimages,
-            "patch": patch,
-        });
+            let bytes = state.verified_object("patch", id)?;
+            io::stderr().lock().write_all(&bytes).map_err(refused)?;
+        }
         return emit(
             args.run.json,
             &document,
             &serde_json::to_string_pretty(&document).map_err(invalid)?,
         );
     }
-    if disposition != DecisionStatus::Pending {
+    if approval::inspect(&store, &key).map_err(refused)?.1 != DecisionStatus::Pending {
         return Err(refused("decision is already settled"));
     }
     let choice = args
@@ -101,12 +101,8 @@ pub(super) fn run(args: &Decide) -> Result<()> {
         revoked: &host.revoked_principals,
         now_ms: now()?,
     };
-    match approval::apply_structural_decision(&mut store, &key, choice, receipt, &admission)
-        .map_err(refused)?
-    {
-        approval::Outcome::Denied => status(&store, &key, &context.pin_digest)?.emit(args.run.json),
-        approval::Outcome::Approved(_) => {
-            advance(&mut store, &context, &pin, &inputs, &host)?.emit(args.run.json)
-        }
-    }
+    let _outcome =
+        approval::apply_structural_decision(&mut store, &key, choice, receipt, &admission)
+            .map_err(refused)?;
+    advance(&mut store, &context, &pin, &inputs, &host)?.execution_result(args.run.json)
 }

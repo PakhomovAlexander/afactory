@@ -94,7 +94,6 @@ name = "af-connector"
 version = "0.15.3"
 dependencies = [
  "af-extension",
- "af-process",
  "serde",
  "serde_json",
  "tempfile",

@@ -161,20 +161,31 @@ pub fn admit_local_actor(
     Ok(())
 }
 
-pub fn read_run(store: &Store, run_id: &str, trust: &VerifiedTrust) -> Result<RunContext> {
+fn admitted_header(store: &Store, run_id: &str) -> Result<(AuthChallenge, Vec<u8>)> {
     let header = store.run(run_id)?.ok_or(Error::Challenge)?;
     let challenge: AuthChallenge = serde_json::from_slice(&header.bytes)?;
     if challenge.schema != CHALLENGE
         || challenge.run.run_id != run_id
         || challenge.run.pin_digest != header.pin_digest
-        || challenge.run.trust_digest != trust.digest
-        || challenge.run.trust_serial != trust.serial()
         || header.bytes != challenge.signing_bytes()?
     {
         return Err(Error::Challenge);
     }
+    Ok((challenge, header.bytes))
+}
+
+/// Read the durable run binding for status display. Execution uses read_run.
+pub fn recorded_run(store: &Store, run_id: &str) -> Result<RunContext> {
+    Ok(admitted_header(store, run_id)?.0.run)
+}
+
+pub fn read_run(store: &Store, run_id: &str, trust: &VerifiedTrust) -> Result<RunContext> {
+    let (challenge, bytes) = admitted_header(store, run_id)?;
+    if challenge.run.trust_digest != trust.digest || challenge.run.trust_serial != trust.serial() {
+        return Err(Error::Challenge);
+    }
     let proof = store
-        .requester_proof(&challenge.nonce, &header.bytes)?
+        .requester_proof(&challenge.nonce, &bytes)?
         .ok_or(Error::Challenge)?;
     if proof == LOCAL_PROOF {
         if challenge.run.started_by != challenge.run.on_behalf_of {

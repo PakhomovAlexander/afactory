@@ -123,6 +123,9 @@ fn settle(
             admission,
         )?;
     }
+    if approval::inspect(store, &key)?.1 == crate::storage::DecisionStatus::Denied {
+        return Ok(Control::Cancelled(approval::DECLINED.into()));
+    }
     if let Some(choice) = approval::structural_choice(store, &key, admission)? {
         return Ok(Control::Bind(json!({"choice": choice})));
     }

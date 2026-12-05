@@ -178,7 +178,7 @@ impl Reducer {
                 return Err(Error::Invalid("inline approval transition"));
             };
             if value["choice"] != "approve" {
-                return Ok(Control::Cancelled("approval declined".into()));
+                return Ok(Control::Cancelled(approval::DECLINED.into()));
             }
             nested.values.insert(approval_path, value);
         }

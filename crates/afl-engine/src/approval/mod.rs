@@ -8,7 +8,7 @@ mod trust;
 pub use encoding::{Bindable, ManifestRef};
 pub use requester::{
     AuthChallenge, RunContext, admit_local_actor, admit_requester, check_run,
-    inspect_auth_challenge, issue_auth_challenge, read_run,
+    inspect_auth_challenge, issue_auth_challenge, read_run, recorded_run,
 };
 pub use trust::{KeyQuorum, Proof, TrustAnchor, VerifiedTrust, WorkflowPolicy};
 
@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-const DECISION: &str = "afl/decision@3";
+const PREPARED: &str = "afl/prepared-decision@1";
 const SIGNED: &str = "afl/signed-decision@3";
 const LEGACY_SIGNED: &str = "afl/signed-decision@2";
 pub(crate) const GIT_OPS: [&str; 2] = ["@af/git@1.open_pr@1", "@af/git@1.merge@1"];
@@ -269,9 +269,85 @@ impl PreparedDecision {
         Ok(Some(value.into()))
     }
 
+    fn document(
+        &self,
+        status: &DecisionStatus,
+        receipt: Option<&SignedDecision>,
+        revoked: &BTreeSet<String>,
+    ) -> Result<Value> {
+        let preimage = &self.preimage;
+        let authority = &preimage.authority;
+        let binding: Value = serde_json::from_str(&preimage.consumer_binding.args_jcs)?;
+        let choice_preimages = self
+            .choices
+            .iter()
+            .map(|choice| {
+                let bytes = self.signing_bytes(choice)?;
+                Ok((
+                    choice,
+                    json!({
+                        "canonical_jcs_object": serde_json::from_slice::<Value>(&bytes)?,
+                        "sha256": hash(&bytes),
+                    }),
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let received: BTreeSet<_> = receipt
+            .into_iter()
+            .flat_map(|receipt| &receipt.signatures)
+            .map(|proof| &proof.signer)
+            .collect();
+        let frame = preimage
+            .frame_key
+            .strip_prefix("fk1:")
+            .ok_or(Error::Binding)?;
+        let step_path = frame
+            .split('/')
+            .map(|part| part.split_once('@').map_or(part, |(step, _)| step))
+            .collect::<Vec<_>>()
+            .join("/");
+        let mut document = json!({
+            "schema": "afl/decision@3",
+            "run_id": preimage.run_id,
+            "step_path": step_path,
+            "frame_key": preimage.frame_key,
+            "pin_digest": preimage.pin_digest,
+            "nonce": preimage.nonce,
+            "authority": {
+                "quorum": {"group": authority.quorum.group, "k": authority.quorum.k.0},
+                "require_groups": authority.require_groups,
+                "all_of_groups": authority.all_of_groups,
+                "exclude_principals_digest": authority.exclude_principals_digest,
+                "allow_self_approval": authority.allow_self_approval,
+            },
+            "prompt_digest": preimage.prompt_digest,
+            "state": match status {
+                DecisionStatus::Pending => "pending",
+                DecisionStatus::Consumed { .. } => "approved",
+                DecisionStatus::Denied | DecisionStatus::Revoked => "cancelled",
+            },
+            "consumer_op_id": preimage.consumer_binding.op_id,
+            "consumer_args_jcs": preimage.consumer_binding.args_jcs,
+            "authorized_choices": preimage.authorized_choices,
+            "choice_preimages": choice_preimages,
+            "received_principals": received,
+            "excluded_principals": self.exclude_principals.union(revoked).collect::<BTreeSet<_>>(),
+            "expires_at_ms": self.expires_at_ms(),
+        });
+        if let Some(receipt) = receipt {
+            document["signed_preimage_sha256"] =
+                json!(hash(receipt.canonical_preimage_jcs.as_bytes()));
+        }
+        if let Some(reference) = self.diff_digest()? {
+            document["diff_ref"] = json!(reference);
+            document["changed_paths"] = binding["git"]["changed_paths"].clone();
+        }
+        Ok(document)
+    }
+
     /// Exact RFC 8785 bytes sent to the external signing tool.
     pub fn signing_bytes(&self, choice: &str) -> Result<Vec<u8>> {
-        if self.schema != DECISION
+        if self.schema != PREPARED
             || self.preimage.schema != SIGNED
             || !self.choices.contains(choice)
         {
@@ -549,7 +625,7 @@ fn prepare_inner(
         );
     }
     let mut prepared = PreparedDecision {
-        schema: DECISION.into(),
+        schema: PREPARED.into(),
         preimage: Preimage {
             schema: SIGNED.into(),
             pin_digest: run.pin_digest.clone(),
@@ -598,7 +674,9 @@ fn prepare_inner(
             }
             if ttl_ms.is_some() {
                 current.check_consumer(&spec.consumer, &run, admission.trust)?;
-                current.check_quorum(admission.trust, &current.eligible(&run, admission)?)?;
+                if status != DecisionStatus::Denied {
+                    current.check_quorum(admission.trust, &current.eligible(&run, admission)?)?;
+                }
                 if status == DecisionStatus::Pending
                     && admission.now_ms >= current.preimage.expires_at_ms.0
                 {
@@ -704,7 +782,7 @@ pub fn inspect(store: &Store, key: &DecisionKey) -> Result<(PreparedDecision, De
     let bytes = store.decision_preimage(key)?.ok_or(Error::Binding)?;
     let prepared: PreparedDecision = serde_json::from_slice(&bytes)?;
     let (pending, status) = store.decision(key)?.ok_or(Error::Binding)?;
-    if prepared.schema != DECISION
+    if prepared.schema != PREPARED
         || prepared.preimage.schema != SIGNED
         || bytes != canonical(&prepared)?
         || prepared.key()? != *key
@@ -716,6 +794,30 @@ pub fn inspect(store: &Store, key: &DecisionKey) -> Result<(PreparedDecision, De
     }
     Ok((prepared, status))
 }
+
+/// Project the checked durable preparation and receipt into the public signing document.
+pub fn inspect_decision(
+    store: &Store,
+    key: &DecisionKey,
+    revoked: &BTreeSet<String>,
+) -> Result<(Value, DecisionStatus)> {
+    let (prepared, status) = inspect(store, key)?;
+    let receipt = inspect_receipt(store, key)?;
+    if receipt.is_some()
+        != matches!(
+            status,
+            DecisionStatus::Consumed { .. } | DecisionStatus::Denied
+        )
+    {
+        return Err(Error::Binding);
+    }
+    Ok((
+        prepared.document(&status, receipt.as_ref(), revoked)?,
+        status,
+    ))
+}
+
+pub const DECLINED: &str = "approval declined";
 
 /// Read the first signature evidence associated with a completed decision.
 pub fn inspect_receipt(store: &Store, key: &DecisionKey) -> Result<Option<SignedDecision>> {

@@ -769,8 +769,8 @@ fn schema_valid(name: &str, value: &impl Serialize) {
 }
 
 #[test]
-fn public_wire_fixture_and_typed_encoding_are_canonical() {
-    let fixture = include_str!("../../../fixtures/afl-approval/decision.json");
+fn prepared_fixture_and_public_signing_bytes_are_canonical() {
+    let fixture = include_str!("../../../fixtures/afl-approval/prepared-decision.json");
     let prepared: PreparedDecision = serde_json::from_str(fixture).unwrap();
     assert_eq!(prepared.diff_digest().unwrap(), None);
     let bytes = prepared.signing_bytes("open_pr").unwrap();
@@ -778,7 +778,7 @@ fn public_wire_fixture_and_typed_encoding_are_canonical() {
         bytes,
         include_bytes!("../../../fixtures/afl-approval/decision-preimage.jcs")
     );
-    schema_valid("decision-v3", &prepared);
+    schema_valid("prepared-decision-v1", &prepared);
     schema_valid(
         "decision-preimage-v3",
         &serde_json::from_slice::<Value>(&bytes).unwrap(),
@@ -793,7 +793,7 @@ fn public_wire_fixture_and_typed_encoding_are_canonical() {
     assert!(!schema_is_valid("signed-decision-v3", &bad));
     let mut bad: Value = serde_json::from_str(fixture).unwrap();
     bad["preimage"]["unexpected"] = json!(true);
-    assert!(!schema_is_valid("decision-v3", &bad));
+    assert!(!schema_is_valid("prepared-decision-v1", &bad));
     assert!(serde_json::from_value::<PreparedDecision>(bad).is_err());
     assert_eq!(
         Bindable::Int(i64::MIN).signing_bytes().unwrap(),

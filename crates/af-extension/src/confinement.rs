@@ -23,22 +23,90 @@ fn executable(program: &Path) -> Result<std::path::PathBuf, Error> {
     Ok(program)
 }
 
-/// A separate no-network launcher for one host-selected command over a private
-/// writable tree. The optional vendor cache is a host-pinned read-only snapshot.
+/// One bounded command over an admitted writable tree and optional read-only cache.
 #[cfg(unix)]
-pub fn overlay_command(
-    program: &Path,
-    tree: &Path,
-    vendor: Option<&Path>,
-) -> Result<Command, Error> {
-    let program = executable(program)?;
-    if !tree.is_absolute()
-        || !tree.is_dir()
-        || vendor.is_some_and(|path| !path.is_absolute() || !path.is_dir())
-    {
+pub struct OverlayInvocation<'a> {
+    pub program: &'a Path,
+    pub tree: &'a Path,
+    pub vendor: Option<&'a Path>,
+    pub arguments: &'a [&'a str],
+    pub environment: &'a [(&'a str, &'a str)],
+    pub input: Option<Vec<u8>>,
+    pub deadline: std::time::Instant,
+    pub cancellation: &'a std::sync::atomic::AtomicBool,
+    pub output_limit: usize,
+}
+
+#[cfg(unix)]
+pub struct OverlayOutput {
+    pub status: std::process::ExitStatus,
+    pub stdout: Vec<u8>,
+    pub complete: bool,
+}
+
+#[cfg(unix)]
+impl OverlayInvocation<'_> {
+    pub fn run(self) -> Result<OverlayOutput, Error> {
+        use af_process::{ExitPolicy, SupervisedError, run_supervised_captured_bounded_until};
+
+        let program = executable(self.program)?;
+        let tree = directory(self.tree)?;
+        let vendor = self.vendor.map(directory).transpose()?;
+        let mut command = platform_overlay(&program, &tree, vendor.as_deref())?;
+        if self.environment.iter().any(|(key, _)| {
+            !matches!(
+                *key,
+                "LC_ALL"
+                    | "GIT_CONFIG_NOSYSTEM"
+                    | "GIT_CONFIG_GLOBAL"
+                    | "GIT_ATTR_NOSYSTEM"
+                    | "GIT_AUTHOR_NAME"
+                    | "GIT_AUTHOR_EMAIL"
+                    | "GIT_AUTHOR_DATE"
+                    | "GIT_COMMITTER_NAME"
+                    | "GIT_COMMITTER_EMAIL"
+                    | "GIT_COMMITTER_DATE"
+                    | "CARGO_NET_OFFLINE"
+            )
+        }) {
+            return Err(Error::InvalidDeclaration);
+        }
+        command
+            .args(self.arguments)
+            .envs(self.environment.iter().copied());
+        let output = run_supervised_captured_bounded_until(
+            &mut command,
+            self.input,
+            self.deadline,
+            ExitPolicy::KillProcessGroup,
+            Some(self.cancellation),
+            self.output_limit,
+        )
+        .into_result()
+        .map_err(|error| match error {
+            SupervisedError::Spawn(_) => Error::ConfinementUnavailable,
+            SupervisedError::Cancelled => Error::Cancelled,
+            SupervisedError::TimedOut { .. } => Error::TimedOut,
+            _ => Error::AgentFailed,
+        })?;
+        Ok(OverlayOutput {
+            status: output.status,
+            stdout: output.stdout,
+            complete: !output.stderr_held && output.truncation.stdout.is_none(),
+        })
+    }
+}
+
+#[cfg(unix)]
+fn directory(path: &Path) -> Result<std::path::PathBuf, Error> {
+    if !path.is_absolute() {
         return Err(Error::InvalidDeclaration);
     }
-    platform_overlay(&program, tree, vendor)
+    let path = path.canonicalize().map_err(|_| Error::InvalidDeclaration)?;
+    if !path.is_dir() {
+        return Err(Error::InvalidDeclaration);
+    }
+    Ok(path)
 }
 
 #[cfg(target_os = "linux")]
@@ -90,13 +158,33 @@ fn platform_overlay(program: &Path, tree: &Path, vendor: Option<&Path>) -> Resul
 }
 
 #[cfg(target_os = "macos")]
+const DYLD: &str = r#"
+; libignition opens / as its openat root before locating the OS cryptex.
+(allow file-read-data file-read-metadata file-test-existence (literal "/"))
+(allow file-read-metadata file-test-existence
+       (path-ancestors "/System/Cryptexes/OS/System/Library/dyld")
+       (path-ancestors "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld"))
+(allow file-read* file-test-existence file-map-executable
+       (subpath "/System/Library/dyld"
+                "/System/Cryptexes/OS/System/Library/dyld"
+                "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld"))
+; Match the native bootstrap operations in dyld-support.sb. Path rules still
+; govern these operations' filesystem access.
+(allow syscall-unix
+       (syscall-number SYS_open SYS_openat SYS_fstatat SYS_fstatat64 SYS_dup
+                       SYS_getfsstat SYS_getfsstat64 SYS_map_with_linking_np SYS___mac_syscall))
+(allow system-fcntl (fcntl-command F_ADDFILESIGS_RETURN F_CHECK_LV F_GETPATH))
+(allow system-mac-syscall (require-all (mac-policy-name "Sandbox") (mac-syscall-number 2)))
+"#;
+
+#[cfg(target_os = "macos")]
 fn platform_command(program: &Path) -> Result<Command, Error> {
     // Deny fork as well as network: the one-process harness cannot leave descendants holding
     // its pipes or escape the supervisor's process group. Grant only the runtime and binary.
     const PROFILE: &str = r#"
 (version 1)
 (deny default)
-(allow file-read* (literal (param "WORKER") "/dev/null")
+(allow file-read* file-test-existence (literal (param "WORKER") "/dev/null")
                   (subpath "/usr/lib" "/System/Library"))
 (allow process-exec (literal (param "WORKER")))
 (deny network*)
@@ -109,7 +197,7 @@ fn platform_overlay(program: &Path, tree: &Path, vendor: Option<&Path>) -> Resul
     const PROFILE: &str = r#"
 (version 1)
 (deny default)
-(allow file-read* (literal (param "WORKER") "/dev/null")
+(allow file-read* file-test-existence (literal (param "WORKER") "/dev/null")
                   (subpath "/usr/lib" "/System/Library" (param "TREE") (param "VENDOR")))
 (allow file-write* (subpath (param "TREE")))
 (allow process-exec (literal (param "WORKER")))
@@ -144,7 +232,9 @@ exec { $ARGV[0] } @ARGV or die "cannot start sandbox";
     let mut command = Command::new("/usr/bin/perl");
     command
         .args(["-e", CLOSE_DESCRIPTORS, "--", "/usr/bin/sandbox-exec"])
-        .args(["-p", profile, "-D"])
+        .arg("-p")
+        .arg(format!("{profile}{DYLD}"))
+        .arg("-D")
         .arg(format!("WORKER={program}"));
     for (key, path) in paths {
         let path = path.to_str().ok_or(Error::InvalidDeclaration)?;

@@ -124,10 +124,10 @@ pub(crate) struct Decide {
     /// Decision step path or exact frame path
     #[arg(long)]
     step: String,
-    /// Print the pending decision and its signing preimages
+    /// Print the afl/decision@3 document with preimages keyed by choice
     #[arg(long)]
     inspect: bool,
-    /// Include the verified patch bound to the pending decision
+    /// Write the exact verified patch to stderr
     #[arg(long, requires = "inspect")]
     show_diff: bool,
     /// Submit this choice with its signed decision document on stdin
@@ -201,20 +201,21 @@ fn digest_name(value: &str) -> Result<&str> {
         .ok_or_else(|| refused("expected a sha256 digest"))
 }
 
+const DOCUMENT_LIMIT: u64 = 16 * 1024 * 1024;
+
 fn text(reader: impl Read) -> Result<String> {
-    const LIMIT: u64 = 16 * 1024 * 1024;
     let mut value = String::new();
     reader
-        .take(LIMIT + 1)
+        .take(DOCUMENT_LIMIT + 1)
         .read_to_string(&mut value)
         .map_err(refused)?;
-    if value.len() as u64 > LIMIT {
+    if value.len() as u64 > DOCUMENT_LIMIT {
         return Err(refused("AFL document exceeds the input size limit"));
     }
     Ok(value)
 }
 
-fn read_text(path: &Path) -> Result<String> {
+fn open_regular(path: &Path) -> Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = fs::OpenOptions::new()
         .read(true)
@@ -224,7 +225,11 @@ fn read_text(path: &Path) -> Result<String> {
     if !file.metadata().map_err(refused)?.is_file() {
         return Err(refused("expected a regular AFL file"));
     }
-    text(file)
+    Ok(file)
+}
+
+fn read_text(path: &Path) -> Result<String> {
+    text(open_regular(path)?)
 }
 
 struct State(PathBuf);
@@ -278,12 +283,23 @@ impl State {
         }
     }
 
-    fn get(&self, kind: &str, id: &str) -> Result<String> {
-        let bytes = read_text(&self.object(kind, id)?)?;
-        if digest(bytes.as_bytes()) != id {
+    fn verified_object(&self, kind: &str, id: &str) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        open_regular(&self.object(kind, id)?)?
+            .take(DOCUMENT_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(refused)?;
+        if bytes.len() as u64 > DOCUMENT_LIMIT {
+            return Err(refused("AFL document exceeds the input size limit"));
+        }
+        if digest(&bytes) != id {
             return Err(refused(format!("{kind} digest does not match")));
         }
         Ok(bytes)
+    }
+
+    fn get(&self, kind: &str, id: &str) -> Result<String> {
+        String::from_utf8(self.verified_object(kind, id)?).map_err(refused)
     }
 }
 
@@ -526,7 +542,7 @@ pub(super) fn auth_challenge(args: &Challenge) -> i32 {
     finish("auth-challenge", &args.pin, args.json, run())
 }
 
-fn start_run(args: &Start, host: &host::Host, state: &State) -> Result<Status> {
+fn start_run(args: &Start, host: &host::Host, state: &State) -> Result<()> {
     let pin = LoadedPin::reopen(state, &args.pin, host, args.allow_unsafe_local_trust)?;
     let inputs = Inputs::parse(read_text(&args.inputs)?)?;
     let mut context = pin.context(&args.pin, &inputs, host, args.on_behalf_of.as_deref())?;
@@ -586,66 +602,70 @@ fn start_run(args: &Start, host: &host::Host, state: &State) -> Result<Status> {
         )
         .map_err(refused)?;
     }
-    advance(&mut store, &context, &pin, &inputs, host)
+    advance(&mut store, &context, &pin, &inputs, host)?.execution_result(args.json)
 }
 
 pub(super) fn start(args: &Start) -> i32 {
-    let run = || {
-        let status = start_run(args, &host::Host::load()?, &State::locate(false)?)?;
-        status.execution_result(args.json)
-    };
+    let run = || start_run(args, &host::Host::load()?, &State::locate(false)?);
     finish("start", &args.pin, args.json, run())
 }
 
 #[derive(Serialize)]
-struct Status {
-    schema: String,
-    run_id: String,
-    pin_digest: String,
-    #[serde(flatten)]
-    outcome: RunOutcome,
+struct Status<'a> {
+    schema: &'static str,
+    run_id: &'a str,
+    workflow_id: &'a str,
+    pin_digest: &'a str,
+    status: &'static str,
+    active_frames: Vec<String>,
+    pending_decisions: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outputs: Option<Value>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-enum RunOutcome {
-    Admitted,
-    Succeeded {
-        outputs: Value,
-    },
-    Cancelled {
-        reason: String,
-    },
-    Escalated {
-        reason: String,
-    },
-    Waiting {
-        step: String,
-        frame: String,
-        nonce: String,
-    },
-    Failed {
-        reason: String,
-    },
-    Denied {
-        step: String,
-        receipt: approval::SignedDecision,
-    },
+enum TerminalOutcome {
+    Succeeded { outputs: Value },
+    Cancelled { reason: String },
+    Escalated { reason: String },
+    Failed { reason: String },
 }
 
-impl Status {
-    fn create(run_id: &str, pin_digest: &str, outcome: RunOutcome) -> Self {
+impl<'a> Status<'a> {
+    fn new(context: &'a RunContext, status: &'static str) -> Self {
         Self {
-            schema: "afl/run-status@1".into(),
-            run_id: run_id.into(),
-            pin_digest: pin_digest.into(),
-            outcome,
+            schema: "afl/status@1",
+            run_id: &context.run_id,
+            workflow_id: &context.workflow,
+            pin_digest: &context.pin_digest,
+            status,
+            active_frames: Vec::new(),
+            pending_decisions: Vec::new(),
+            reason: None,
+            outputs: None,
+        }
+    }
+
+    fn terminal(context: &'a RunContext, outcome: TerminalOutcome) -> Self {
+        let (status, reason, outputs) = match outcome {
+            TerminalOutcome::Succeeded { outputs } => ("succeeded", None, Some(outputs)),
+            TerminalOutcome::Cancelled { reason } => ("cancelled", Some(reason), None),
+            TerminalOutcome::Escalated { reason } => ("escalated", Some(reason), None),
+            TerminalOutcome::Failed { reason } => ("failed", Some(reason), None),
+        };
+        Self {
+            reason,
+            outputs,
+            ..Self::new(context, status)
         }
     }
 
     fn execution_result(&self, machine: bool) -> Result<()> {
         self.emit(machine)?;
-        if matches!(self.outcome, RunOutcome::Failed { .. }) {
+        if self.status == "failed" {
             return Err(Failure {
                 exit: 1,
                 message: String::new(),
@@ -673,35 +693,36 @@ fn terminal_frame() -> FrameKey {
     FrameKey::new("fk1:$cli_terminal").expect("reserved structural frame")
 }
 
-fn terminal(store: &Store, run: &str, pin: &str) -> Result<Option<Status>> {
+const TERMINAL_SCHEMA: &str = "afl/cli-terminal@1";
+
+fn terminal<'a>(store: &Store, context: &'a RunContext) -> Result<Option<Status<'a>>> {
     store
-        .checkpoint(run, &terminal_frame())
+        .checkpoint(&context.run_id, &terminal_frame())
         .map_err(refused)?
         .map(|bytes| {
             let mut document: serde_json::Map<String, Value> =
                 serde_json::from_slice(&bytes).map_err(refused)?;
-            if document.remove("schema") != Some(json!("afl/run-status@1"))
-                || document.remove("run_id") != Some(json!(run))
-                || document.remove("pin_digest") != Some(json!(pin))
+            if document.remove("schema") != Some(json!(TERMINAL_SCHEMA))
+                || document.remove("run_id") != Some(json!(context.run_id))
+                || document.remove("pin_digest") != Some(json!(context.pin_digest))
             {
                 return Err(refused("invalid run status binding"));
             }
             let outcome = serde_json::from_value(Value::Object(document)).map_err(refused)?;
-            let status = Status::create(run, pin, outcome);
-            Ok(status)
+            Ok(Status::terminal(context, outcome))
         })
         .transpose()
 }
 
-fn advance(
+fn advance<'a>(
     store: &mut Store,
-    context: &RunContext,
+    context: &'a RunContext,
     pin: &LoadedPin,
     inputs: &Inputs,
     host: &host::Host,
-) -> Result<Status> {
+) -> Result<Status<'a>> {
     let run = &context.run_id;
-    if let Some(status) = terminal(store, run, &context.pin_digest)? {
+    if let Some(status) = terminal(store, context)? {
         return Ok(status);
     }
     let admission = approval::Admission {
@@ -717,30 +738,33 @@ fn advance(
         &pin.env,
         &admission,
     ) {
-        Ok(reducer::Outcome::Succeeded(outputs)) => RunOutcome::Succeeded { outputs },
-        Ok(reducer::Outcome::Cancelled(reason)) => RunOutcome::Cancelled { reason },
-        Ok(reducer::Outcome::Escalated(reason)) => RunOutcome::Escalated { reason },
+        Ok(reducer::Outcome::Succeeded(outputs)) => TerminalOutcome::Succeeded { outputs },
+        Ok(reducer::Outcome::Cancelled(reason)) => TerminalOutcome::Cancelled { reason },
+        Ok(reducer::Outcome::Escalated(reason)) => TerminalOutcome::Escalated { reason },
         Ok(reducer::Outcome::Waiting(key)) => {
-            return decisions::status(store, &key, &context.pin_digest);
+            return decisions::status(store, &key, context, host);
         }
         Err(
             error @ (reducer::Error::Store(_)
             | reducer::Error::Json(_)
             | reducer::Error::Approval(_)),
         ) => return Err(refused(error)),
-        Err(error) => RunOutcome::Failed {
+        Err(error) => TerminalOutcome::Failed {
             reason: error.to_string(),
         },
     };
-    let status = Status::create(run, &context.pin_digest, outcome);
+    let mut document = serde_json::to_value(&outcome).map_err(invalid)?;
+    document["schema"] = json!(TERMINAL_SCHEMA);
+    document["run_id"] = json!(run);
+    document["pin_digest"] = json!(context.pin_digest);
     store
         .record_checkpoint(
             run,
             &terminal_frame(),
-            &serde_json::to_vec(&status).map_err(invalid)?,
+            &serde_json::to_vec(&document).map_err(invalid)?,
         )
         .map_err(refused)?;
-    Ok(status)
+    Ok(Status::terminal(context, outcome))
 }
 
 fn run_pin(
@@ -787,18 +811,15 @@ pub(super) fn resume(args: &Resume) -> i32 {
 pub(super) fn observe(args: &RunId, verb: &str) -> i32 {
     let run = || {
         let store = State::locate(false)?.store(false)?;
-        let id = &args.run_id;
-        let header = store
-            .run(id)
-            .map_err(refused)?
-            .ok_or_else(|| refused("run was not found"))?;
-        let pin = &header.pin_digest;
-        let status = if let Some(status) = terminal(&store, id, pin)? {
+        let context = approval::recorded_run(&store, &args.run_id).map_err(refused)?;
+        let status = if let Some(status) = terminal(&store, &context)? {
             status
-        } else if let Some(key) = approval::waiting_decision(&store, id).map_err(refused)? {
-            decisions::status(&store, &key, pin)?
+        } else if let Some(key) =
+            approval::waiting_decision(&store, &context.run_id).map_err(refused)?
+        {
+            decisions::status(&store, &key, &context, &host::Host::load()?)?
         } else {
-            Status::create(id, pin, RunOutcome::Admitted)
+            Status::new(&context, "running")
         };
         status.emit(args.json)
     };

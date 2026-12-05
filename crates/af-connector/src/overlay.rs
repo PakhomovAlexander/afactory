@@ -1,13 +1,9 @@
 use crate::{Error, Invocation, Operation, UnixMount};
-use af_extension::artifact_digest as digest;
-use af_process::{
-    ExitPolicy, SupervisedError, SupervisedOutput, run_supervised_captured_bounded_until,
-};
+use af_extension::{OverlayInvocation, OverlayOutput, artifact_digest as digest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -52,7 +48,7 @@ pub struct Overlay {
     operations: BTreeMap<String, Operation>,
     artifacts: Mutex<BTreeMap<String, Arc<Candidate>>>,
     #[cfg(test)]
-    launcher: fn(&Path, &Path, Option<&Path>) -> Result<Command, Error>,
+    fixture_execute: Option<fn(OverlayInvocation<'_>) -> Result<OverlayOutput, Error>>,
 }
 
 #[derive(Deserialize)]
@@ -140,7 +136,7 @@ impl Overlay {
             operations: admitted,
             artifacts: Mutex::default(),
             #[cfg(test)]
-            launcher: af_extension::overlay_command,
+            fixture_execute: None,
         })
     }
 
@@ -294,18 +290,6 @@ impl Overlay {
         }
         Ok(())
     }
-
-    fn command(
-        &self,
-        program: &Path,
-        tree: &Path,
-        vendor: Option<&Path>,
-    ) -> Result<Command, Error> {
-        #[cfg(test)]
-        return (self.launcher)(program, tree, vendor);
-        #[cfg(not(test))]
-        af_extension::overlay_command(program, tree, vendor)
-    }
 }
 
 struct Run<'a> {
@@ -369,32 +353,6 @@ impl Run<'_> {
         repository.git(&["read-tree", base], None)?;
         Ok(repository)
     }
-
-    fn execute(
-        &self,
-        command: &mut Command,
-        input: Option<Vec<u8>>,
-        cap: usize,
-    ) -> Result<SupervisedOutput, Error> {
-        self.active()?;
-        let output = run_supervised_captured_bounded_until(
-            command,
-            input,
-            self.deadline,
-            ExitPolicy::KillProcessGroup,
-            Some(self.cancellation),
-            cap,
-        )
-        .into_result()
-        .map_err(|error| match error {
-            SupervisedError::Spawn(_) => Error::ConfinementUnavailable,
-            SupervisedError::Cancelled => Error::Cancelled,
-            SupervisedError::TimedOut { .. } => Error::TimedOut,
-            _ => Error::AgentFailed,
-        })?;
-        self.active()?;
-        Ok(output)
-    }
 }
 
 struct Repository<'a> {
@@ -403,32 +361,51 @@ struct Repository<'a> {
 }
 
 impl Repository<'_> {
-    fn git_output(&self, args: &[&str], input: Option<Vec<u8>>) -> Result<SupervisedOutput, Error> {
-        let mut command =
-            self.run
-                .overlay
-                .command(&self.run.overlay.git, self.directory.path(), None)?;
-        command
-            .env("LC_ALL", "C")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_ATTR_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "AFL")
-            .env("GIT_AUTHOR_EMAIL", "afl@example.invalid")
-            .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
-            .env("GIT_COMMITTER_NAME", "AFL")
-            .env("GIT_COMMITTER_EMAIL", "afl@example.invalid")
-            .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
-            .args([
-                "-c",
-                "core.protectHFS=true",
-                "-c",
-                "core.protectNTFS=true",
-                "-c",
-                "core.hooksPath=/dev/null",
-            ])
-            .args(args);
-        self.run.execute(&mut command, input, MAX_DIFF)
+    fn git_output(&self, args: &[&str], input: Option<Vec<u8>>) -> Result<OverlayOutput, Error> {
+        let mut arguments = vec![
+            "-c",
+            "core.protectHFS=true",
+            "-c",
+            "core.protectNTFS=true",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ];
+        arguments.extend_from_slice(args);
+        self.execute(OverlayInvocation {
+            program: &self.run.overlay.git,
+            tree: self.directory.path(),
+            vendor: None,
+            arguments: &arguments,
+            environment: &[
+                ("LC_ALL", "C"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_ATTR_NOSYSTEM", "1"),
+                ("GIT_AUTHOR_NAME", "AFL"),
+                ("GIT_AUTHOR_EMAIL", "afl@example.invalid"),
+                ("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z"),
+                ("GIT_COMMITTER_NAME", "AFL"),
+                ("GIT_COMMITTER_EMAIL", "afl@example.invalid"),
+                ("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z"),
+            ],
+            input,
+            deadline: self.run.deadline,
+            cancellation: self.run.cancellation,
+            output_limit: MAX_DIFF,
+        })
+    }
+
+    fn execute(&self, invocation: OverlayInvocation<'_>) -> Result<OverlayOutput, Error> {
+        self.run.active()?;
+        #[cfg(test)]
+        let output = match self.run.overlay.fixture_execute {
+            Some(execute) => execute(invocation),
+            None => invocation.run(),
+        }?;
+        #[cfg(not(test))]
+        let output = invocation.run()?;
+        self.run.active()?;
+        Ok(output)
     }
 
     fn git(&self, args: &[&str], input: Option<Vec<u8>>) -> Result<Vec<u8>, Error> {
@@ -436,7 +413,7 @@ impl Repository<'_> {
         if !output.status.success() {
             return Err(Error::AgentFailed);
         }
-        if output.stderr_held || output.truncation.stdout.is_some() {
+        if !output.complete {
             return Err(Error::InvalidResult);
         }
         Ok(output.stdout)
@@ -569,15 +546,18 @@ impl Repository<'_> {
         // Checks see only the selected tree, never the pack, index or Git configuration.
         std::fs::remove_dir_all(self.directory.path().join(".git"))
             .map_err(|_| Error::AgentFailed)?;
-        let mut command = self.run.overlay.command(
-            &profile.program,
-            self.directory.path(),
-            profile.vendor_cargo_home.as_deref(),
-        )?;
-        command
-            .env("CARGO_NET_OFFLINE", "true")
-            .args(&profile.arguments);
-        let output = self.run.execute(&mut command, None, 16 * 1024)?;
+        let arguments: Vec<_> = profile.arguments.iter().map(String::as_str).collect();
+        let output = self.execute(OverlayInvocation {
+            program: &profile.program,
+            tree: self.directory.path(),
+            vendor: profile.vendor_cargo_home.as_deref(),
+            arguments: &arguments,
+            environment: &[("CARGO_NET_OFFLINE", "true")],
+            input: None,
+            deadline: self.run.deadline,
+            cancellation: self.run.cancellation,
+            output_limit: 16 * 1024,
+        })?;
         let exit_code = output.status.code().ok_or(Error::AgentFailed)?;
         Ok(json!({"passed": output.status.success(), "exit_code": exit_code}))
     }

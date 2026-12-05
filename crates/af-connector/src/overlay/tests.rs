@@ -6,7 +6,8 @@ use crate::{
 };
 use std::fs::{self, File};
 use std::io::Write;
-use std::process::Stdio;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 struct Fixture {
@@ -96,7 +97,12 @@ impl Fixture {
         output.stdout
     }
 
-    fn connector(&self, confined: bool) -> Connector {
+    fn connector(&self, git: &Path, confined: bool) -> Connector {
+        let vendor = self.root.path().join("vendor");
+        fs::create_dir_all(&vendor).unwrap();
+        fs::write(vendor.join("cache-entry"), b"pinned\n").unwrap();
+        let alias = self.root.path().join("vendor-alias");
+        std::os::unix::fs::symlink(vendor, &alias).unwrap();
         let profiles = BTreeMap::from([
             (
                 "answer".into(),
@@ -106,7 +112,24 @@ impl Fixture {
                 "followup".into(),
                 profile("IFS= read -r line < answer && [ \"$line\" = 'after again' ]"),
             ),
+            (
+                "vendor".into(),
+                CheckProfile {
+                    vendor_cargo_home: Some(alias),
+                    ..profile(
+                        r#"IFS= read -r line < "$CARGO_HOME/cache-entry" && [ "$line" = pinned ]"#,
+                    )
+                },
+            ),
+            (
+                "vendor_write".into(),
+                CheckProfile {
+                    vendor_cargo_home: Some(self.root.path().join("vendor-alias")),
+                    ..profile(r#": > "$CARGO_HOME/cache-entry""#)
+                },
+            ),
             ("cancel".into(), profile(": > started; while :; do :; done")),
+            ("other_binary".into(), profile("exec /usr/bin/true")),
             (
                 "isolation".into(),
                 profile(&format!(
@@ -121,7 +144,7 @@ impl Fixture {
                 base_tree_ref: digest(&self.pack),
                 changed_paths: BTreeSet::from(["answer".into()]),
             },
-            self.git.clone(),
+            git.to_owned(),
             self.root.path().into(),
             profiles,
             [
@@ -154,13 +177,7 @@ impl Fixture {
         )
         .unwrap();
         if !confined {
-            // Separate fixture for Git plumbing on Workers where nesting is forbidden.
-            // Production dispatch has no such constructor or execution path.
-            overlay.launcher = |program, tree, _| {
-                let mut command = Command::new(program);
-                command.env_clear().current_dir(tree);
-                Ok(command)
-            };
+            overlay.fixture_execute = Some(execute_fixture);
         }
         let protocol_digest = schema_digest(&json!({})).unwrap();
         let protocol = Protocol::rc1(protocol_digest.clone(), protocol_digest).unwrap();
@@ -242,6 +259,44 @@ impl Fixture {
             self.base
         );
     }
+}
+
+// The small deterministic Git fixtures also run inside Workers that cannot
+// nest a sandbox. Production has only the confined transport.
+fn execute_fixture(invocation: OverlayInvocation<'_>) -> Result<OverlayOutput, Error> {
+    let input = invocation.input.as_deref().unwrap_or_default();
+    assert!(input.len() <= 4096, "fixture stdin must fit in a pipe");
+    let mut child = Command::new(invocation.program)
+        .current_dir(invocation.tree)
+        .env_clear()
+        .envs(invocation.environment.iter().copied())
+        .args(invocation.arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    while child.try_wait().unwrap().is_none() {
+        let stopped = if invocation.cancellation.load(Ordering::Acquire) {
+            Error::Cancelled
+        } else if Instant::now() >= invocation.deadline {
+            Error::TimedOut
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        };
+        let _ = child.kill();
+        child.wait().unwrap();
+        return Err(stopped);
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.stdout.len() <= invocation.output_limit);
+    Ok(OverlayOutput {
+        status: output.status,
+        stdout: output.stdout,
+        complete: true,
+    })
 }
 
 fn mount(name: &str, bytes: &[u8]) -> UnixMount {
@@ -342,29 +397,77 @@ fn exercise(fixture: &Fixture, connector: &Connector) {
 #[test]
 fn stage_seal_and_check_real_bytes_through_public_dispatch() {
     let fixture = Fixture::new();
-    exercise(&fixture, &fixture.connector(false));
+    exercise(&fixture, &fixture.connector(&fixture.git, false));
+}
+
+fn confinement_refused() -> bool {
+    if std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_some() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let probe = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                r#"(version 1)(deny default)(allow process-exec (literal "/usr/bin/true"))"#,
+                "/usr/bin/true",
+            ])
+            .output()
+            .unwrap();
+        !probe.status.success()
+            && String::from_utf8_lossy(&probe.stderr)
+                .contains("sandbox_apply: Operation not permitted")
+    }
+    #[cfg(not(target_os = "macos"))]
+    true
 }
 
 #[test]
-fn real_launcher_checks_tree_or_refuses_before_dispatch() {
+fn real_launcher_checks_tree_applies_seals_and_checks_two_rounds() {
     let fixture = Fixture::new();
-    let connector = fixture.connector(true);
+    let connector = fixture.connector(&fixture.git, true);
     let base = digest(&fixture.pack);
     let run = fixture.exec(&connector, &base, "isolation", &AtomicBool::new(false));
-    if run == Err(Error::ConfinementUnavailable)
-        && std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none()
-    {
+    if run == Err(Error::ConfinementUnavailable) && confinement_refused() {
+        eprintln!(
+            "Nested confinement unavailable. Set AF_REQUIRE_OVERLAY_CONFINEMENT=1 on a qualifying host."
+        );
         fixture.clean();
         return;
     }
     assert_eq!(run, Ok(json!({"passed": true, "exit_code": 0})));
+    let cancel = AtomicBool::new(false);
+    assert_eq!(
+        fixture.exec(&connector, &base, "vendor", &cancel),
+        Ok(json!({"passed": true, "exit_code": 0}))
+    );
+    for profile in ["vendor_write", "other_binary"] {
+        let denied = fixture.exec(&connector, &base, profile, &cancel).unwrap();
+        assert_eq!(denied["passed"], false, "{profile}");
+    }
+    assert_eq!(
+        fs::read(fixture.root.path().join("vendor/cache-entry")).unwrap(),
+        b"pinned\n"
+    );
     exercise(&fixture, &connector);
+}
+
+#[test]
+fn unavailable_launcher_never_runs_a_check() {
+    let fixture = Fixture::new();
+    let connector = fixture.connector(&fixture.root.path().join("missing-git"), true);
+    let base = digest(&fixture.pack);
+    assert_eq!(
+        fixture.exec(&connector, &base, "answer", &AtomicBool::new(false)),
+        Err(Error::ConfinementUnavailable)
+    );
+    fixture.clean();
 }
 
 #[test]
 fn refuses_wrong_base_scope_mounts_and_publication() {
     let fixture = Fixture::new();
-    let connector = fixture.connector(false);
+    let connector = fixture.connector(&fixture.git, false);
     let base = digest(&fixture.pack);
     let cancel = AtomicBool::new(false);
     let mut args = fixture.patch_args(&base, &digest(&fixture.patch));
@@ -413,14 +516,6 @@ fn refuses_wrong_base_scope_mounts_and_publication() {
         Err(Error::PermitDenied)
     );
     assert_eq!(
-        fixture.apply(&connector, &base, &fixture.disallowed),
-        Err(Error::PermitDenied)
-    );
-    assert_eq!(
-        fixture.apply(&connector, &base, b"not a patch"),
-        Err(Error::AgentFailed)
-    );
-    assert_eq!(
         fixture.call(
             &connector,
             APPLY,
@@ -434,13 +529,19 @@ fn refuses_wrong_base_scope_mounts_and_publication() {
         fixture.call(&connector, "@af/git.open_pr@1", json!({}), None, &cancel),
         Err(Error::OperationUnavailable)
     );
+    let disallowed = fixture.apply(&connector, &base, &fixture.disallowed);
+    assert_eq!(disallowed, Err(Error::PermitDenied));
+    assert_eq!(
+        fixture.apply(&connector, &base, b"not a patch"),
+        Err(Error::AgentFailed)
+    );
     fixture.clean();
 }
 
 #[test]
 fn cancellation_kills_the_running_check_and_removes_its_tree() {
     let fixture = Fixture::new();
-    let connector = fixture.connector(false);
+    let connector = fixture.connector(&fixture.git, false);
     let base = digest(&fixture.pack);
     let cancel = AtomicBool::new(false);
     std::thread::scope(|scope| {

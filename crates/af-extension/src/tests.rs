@@ -414,3 +414,32 @@ fn broker_mount_delivers_only_the_admitted_bytes() {
         json!("synthetic mount")
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_worker_launches_a_real_signed_child() {
+    let mut command = confinement::command(Path::new("/usr/bin/true")).unwrap();
+    let output = af_process::run_supervised_captured_bounded(
+        &mut command,
+        None,
+        std::time::Duration::from_secs(5),
+        af_process::ExitPolicy::KillProcessGroup,
+        None,
+        4096,
+    )
+    .into_result()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success()
+        && stderr.contains("sandbox_apply: Operation not permitted")
+        && std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none()
+    {
+        eprintln!("{stderr}");
+        return;
+    }
+    assert!(
+        output.status.success(),
+        "/usr/bin/true: {} {stderr}",
+        output.status
+    );
+}

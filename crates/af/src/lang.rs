@@ -60,11 +60,11 @@ pub(crate) enum Command {
     Pin(lifecycle::PinArgs),
     /// Admit and run an exact pinned workflow
     Start(lifecycle::Start),
-    /// Report the latest durable run state without advancing the run
+    /// Report durable run state as afl/status@1 without advancing the run
     Status(lifecycle::RunId),
-    /// Observe a run at its current completion or external wait boundary
+    /// Report afl/status@1 at the current completion or external wait boundary
     Wait(lifecycle::RunId),
-    /// Inspect a waiting decision or submit its detached signed receipt on stdin
+    /// Inspect afl/decision@3 or submit its detached signed receipt on stdin
     Decide(lifecycle::Decide),
     /// Revalidate the pin and replay the run
     Resume(lifecycle::Resume),

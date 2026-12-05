@@ -615,19 +615,24 @@ fn actual_local_connector_advances_compiled_call_if_confinement_is_available() {
             if matches!(source.as_ref(), ReduceError::Connector(af_connector::Error::ConfinementUnavailable))
     ) {
         #[cfg(target_os = "macos")]
-        assert!(
-            !Command::new("/usr/bin/sandbox-exec")
+        {
+            let probe = Command::new("/usr/bin/sandbox-exec")
                 .args([
                     "-p",
-                    "(version 1) (allow default) (deny network*)",
-                    "/usr/bin/true"
+                    r#"(version 1)(deny default)(allow process-exec (literal "/usr/bin/true"))"#,
+                    "/usr/bin/true",
                 ])
                 .output()
-                .unwrap()
-                .status
-                .success(),
-            "confinement is available but the connector did not launch"
-        );
+                .unwrap();
+            assert!(
+                std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none()
+                    && !probe.status.success()
+                    && String::from_utf8_lossy(&probe.stderr)
+                        .contains("sandbox_apply: Operation not permitted"),
+                "required confined connector launch failed: {outcome:?}; probe: {}",
+                String::from_utf8_lossy(&probe.stderr)
+            );
+        }
         eprintln!("The host refused process confinement. The call stayed uncheckpointed.");
         assert!(store.checkpoint("run_reference", &frame).unwrap().is_none());
     } else {

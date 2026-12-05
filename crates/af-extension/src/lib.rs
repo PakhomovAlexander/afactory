@@ -3,7 +3,7 @@
 mod broker;
 mod confinement;
 #[cfg(unix)]
-pub use confinement::overlay_command;
+pub use confinement::{OverlayInvocation, OverlayOutput};
 pub mod protocol;
 #[cfg(unix)]
 mod rpc_fd;
