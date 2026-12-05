@@ -32,10 +32,7 @@ dependencies = [
  "af-source-issue",
  "af-store",
  "af-telemetry",
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
  "afl-engine",
-=======
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
  "afl-ir",
  "afl-sim",
  "base64",
@@ -450,7 +447,6 @@ dependencies = [
 ]
 
 [[package]]
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
 name = "afl-engine"
 version = "0.15.3"
 dependencies = [
@@ -481,20 +477,15 @@ dependencies = [
 ]
 
 [[package]]
-=======
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 name = "afl-ir"
 version = "0.15.3"
 dependencies = [
  "afl-lang",
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-=======
  "base64",
  "chrono",
  "ed25519-dalek",
  "globset",
  "minisign-verify",
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
  "rustix",
  "serde",
  "serde_json",

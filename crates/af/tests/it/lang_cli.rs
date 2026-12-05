@@ -42,7 +42,6 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
         ("af lang dev", Some(json!([]))),
         ("af lang explain", Some(json!([]))),
         ("af lang help", Some(json!([]))),
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
         (
             "af lang trust-dev-init",
             Some(json!([{"state": "files", "when": null}])),
@@ -78,16 +77,12 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
         ("af lang run-report preimage", Some(json!([]))),
         ("af lang run-report attach", Some(json!([]))),
         ("af lang run-report verify", Some(json!([]))),
-=======
-        ("af lang restart", Some(json!([]))),
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     ];
     let commands = document["commands"].as_array().unwrap();
     assert_eq!(commands.len(), expected.len());
     for (command, (name, writes)) in commands.iter().zip(expected) {
         assert_eq!(command["command"], name);
         assert_eq!(command["runnable"], writes.is_some());
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
         let human = if name == "af lang merge" {
             json!([{"need": "approval", "when": null}])
         } else {
@@ -96,12 +91,6 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
         let effects = writes.map_or(Value::Null, |writes| {
             json!({"tokens": "free", "charges_when": null, "writes": writes, "human": human})
         });
-=======
-        let effects = writes.map_or(
-            Value::Null,
-            |writes| json!({"tokens": "free", "charges_when": null, "writes": writes, "human": []}),
-        );
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
         assert_eq!(command["effects"], effects, "{name}");
     }
 }
@@ -138,14 +127,10 @@ fn check_and_compile_quickstart_are_offline() {
     let default_output = run(&["lang", "compile", "--opt=none", "quick.afl"]);
     assert!(default_output.status.success(), "{}", err(&default_output));
     assert_eq!(compile.stdout, default_output.stdout);
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-    let compile: Value = serde_json::from_str(&out(&compile)).unwrap();
-=======
     let fresh = tempfile::tempdir().unwrap();
     std::fs::write(fresh.path().join("quick.ir.json"), &compile.stdout).unwrap();
     let compile: Value = serde_json::from_str(&out(&compile)).unwrap();
     valid(&validator("afl-compilation-v2.json"), &compile);
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     valid(&validator("afl-ir-v1.json"), &compile["ir"]);
     valid(&validator("afl-sourcemap-v1.json"), &compile["source_map"]);
     assert_eq!(compile["ir"]["schema"], "afl/ir@1");
@@ -158,11 +143,6 @@ fn check_and_compile_quickstart_are_offline() {
         compile["ir"]["ir_digest"],
         compile["source_map"]["ir_digest"]
     );
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-    assert!(!state.exists());
-    assert!(!data.exists());
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-=======
     for verb in ["check", "validate"] {
         let portable = run_in_offline_directory(fresh.path(), &[verb, "quick.ir.json", "--json"]);
         let verified: Value = serde_json::from_str(&success(portable)).unwrap();
@@ -172,7 +152,6 @@ fn check_and_compile_quickstart_are_offline() {
     assert!(!data.exists());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     assert_eq!(std::fs::read_dir(fresh.path()).unwrap().count(), 1);
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 }
 
 #[test]
@@ -204,8 +183,6 @@ fn lang(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-=======
 fn run_in_offline_directory(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
     af().current_dir(dir)
         .env("AF_VERSION", "unavailable")
@@ -217,7 +194,6 @@ fn run_in_offline_directory(dir: &std::path::Path, args: &[&str]) -> std::proces
         .unwrap()
 }
 
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 fn sim_fixtures() -> PathBuf {
     std::env::var_os("AF_WORKSPACE_ROOT")
         .map(PathBuf::from)
@@ -254,7 +230,6 @@ fn refuses(output: std::process::Output, code: i32, message: &str) {
 }
 
 #[test]
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
 fn publication_report_tooling_runs_offline_and_redacts_parse_errors() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
@@ -277,8 +252,6 @@ fn publication_report_tooling_runs_offline_and_redacts_parse_errors() {
 }
 
 #[test]
-=======
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 fn init_preserves_occupied_directory_and_lock_reproduces_offline() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -313,10 +286,6 @@ fn init_preserves_occupied_directory_and_lock_reproduces_offline() {
     assert_eq!(suite["scenario"], "quick.afl");
     let dev: Value =
         serde_json::from_str(&success(lang(root, &["dev", "--json", "quick.afl"]))).unwrap();
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-    valid(&validator("afl-sim-test-report-v1.json"), &dev);
-    assert_eq!(dev["passed"], 1);
-=======
     valid(&validator("afl-sim-test-report-v2.json"), &dev);
     assert_eq!(dev["passed"], 1);
     assert_eq!(dev["cost_mode"], "symbolic_local_mocks");
@@ -330,7 +299,6 @@ fn init_preserves_occupied_directory_and_lock_reproduces_offline() {
         3,
         "requires --env with explicit provider ceilings",
     );
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 
     let lock = root.join("afl.lock");
     let original = std::fs::read(&lock).unwrap();
@@ -489,8 +457,6 @@ native_deps_cas = []
     refuses(check(), 3, "cannot read afl.lock");
     success(lock());
     success(check());
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-=======
     let compiled = success(lang(root, &["compile", "workflow/quick.afl"]));
     let compiled: Value = serde_json::from_str(&compiled).unwrap();
     let schema = validator("afl-compilation-v2.json");
@@ -553,7 +519,6 @@ native_deps_cas = []
         }
     }
 
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     let lock_path = workspace.join("afl.lock");
     let original = std::fs::read(&lock_path).unwrap();
     let document: Value = serde_json::from_slice(&original).unwrap();
@@ -660,10 +625,7 @@ workflow bounds {
   policy {
     max_dev_rounds: Int<1..3>
     max_research_experiments: Int<1..6>
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-=======
     max_retries: Int<2..5>
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
   }
 }
 "#;
@@ -686,27 +648,6 @@ workflow bounds {
         std::fs::write(&policy_file, policy(dev, research)).unwrap();
         refuses(check(), 3, key);
     }
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-    std::fs::write(
-        root.join("dev.afl"),
-        include_str!("../../../afl-lang/tests/fixtures/af-dev-issue.afl"),
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("research.afl"),
-        include_str!("../../../afl-lang/tests/fixtures/autoresearch.afl"),
-    )
-    .unwrap();
-    let dev = || lang(root, &["check", "dev.afl", "--policy", "policy.toml"]);
-    let research = || lang(root, &["check", "research.afl", "--policy", "policy.toml"]);
-    std::fs::write(&policy_file, policy(3, 6)).unwrap();
-    success(dev());
-    refuses(research(), 1, "E0901");
-    std::fs::write(&policy_file, policy(4, 6)).unwrap();
-    refuses(dev(), 3, "max_dev_rounds");
-    std::fs::write(&policy_file, policy(3, 12)).unwrap();
-    refuses(research(), 3, "max_research_experiments");
-=======
     std::fs::write(root.join("bounds.afl"), bounded.replace("1..3", "1..10")).unwrap();
     let wide = success(lang(root, &["compile", "bounds.afl"]));
     std::fs::write(root.join("wide.ir.json"), wide).unwrap();
@@ -758,7 +699,6 @@ workflow bounds {
             "policy.max_dev_rounds must be in 1..=3",
         );
     }
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 
     std::fs::write(root.join("bounds.afl"), bounded.replace("1..3", "1..2")).unwrap();
     std::fs::write(&policy_file, policy(3, 6)).unwrap();
@@ -769,9 +709,6 @@ workflow bounds {
         policy(3, 6) + "[owners]\nmaintainers = ['self']\n",
     )
     .unwrap();
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-    refuses(check(), 3, "unknown field");
-=======
     refuses(check(), 3, "invalid configuration");
 }
 
@@ -892,7 +829,6 @@ fn policy_v9_starter_and_reference_workflows_use_declared_integers() {
             "policy.max_research_experiments must be in 1..=6",
         );
     }
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 }
 
 #[test]
@@ -927,16 +863,9 @@ fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
     assert_eq!(repeated_seed.stdout, second.stdout);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     let report: Value = serde_json::from_slice(&first.stdout).unwrap();
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-    valid(&validator("afl-sim-test-report-v1.json"), &report);
-    assert_eq!(report["passed"], 1700);
-    assert_eq!(report["failed"], 0);
-    let mut reconciliations = 0;
-=======
     valid(&validator("afl-sim-test-report-v2.json"), &report);
     assert_eq!(report["passed"], 1700);
     assert_eq!(report["failed"], 0);
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     let bounds: Value =
         serde_json::from_str(include_str!("../fixtures/afl-sim-report-assertions.json")).unwrap();
     for (suite, name) in report["suites"]
@@ -945,10 +874,7 @@ fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
         .iter()
         .zip(["af-dev-issue", "review-pipeline"])
     {
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-=======
         let mut reconciliations = 0;
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
         for case in suite["cases"].as_array().unwrap() {
             let expected = &bounds[name][case["name"].as_str().unwrap()];
             for count in [
@@ -963,12 +889,6 @@ fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
                     case["name"]
                 );
             }
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-            for clock in ["boot_ms", "active_ms"] {
-                assert!(
-                    case[clock].as_u64().unwrap()
-                        <= expected[format!("max_{clock}")].as_u64().unwrap(),
-=======
             // The original bounds cover the workflow outside fault recovery.
             // Both publication operations inherit a 2m call and reconciliation timeout.
             let recoveries = case["counts"]["fault_reconciliations"].as_u64().unwrap();
@@ -982,7 +902,6 @@ fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
                         .is_some_and(
                             |base| base <= expected[format!("max_{clock}")].as_u64().unwrap()
                         ),
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
                     "{name} {}",
                     case["name"]
                 );
@@ -1002,12 +921,6 @@ fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
                 case["counts"]["fault_reconciliations"],
                 count("remote_reconciled")
             );
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-            reconciliations += count("remote_reconciled");
-        }
-    }
-    assert!(reconciliations > 0);
-=======
             if recoveries > 0 {
                 assert_eq!(recoveries, 1);
                 let find = |kind: &str| events.iter().find(|event| event["kind"] == kind).unwrap();
@@ -1033,7 +946,6 @@ fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
             if name == "af-dev-issue" { 193 } else { 99 }
         );
     }
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 }
 
 struct SuiteCopy {
@@ -1066,8 +978,6 @@ impl SuiteCopy {
 }
 
 #[test]
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-=======
 fn compiled_review_merges_reserve_reconciliation_in_gate6() {
     let dir = tempfile::tempdir().unwrap();
     let compile = |source: &str| {
@@ -1517,7 +1427,6 @@ workflow optional_deadline {{
 }
 
 #[test]
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 fn simulation_fails_a_mutated_oracle_and_rejects_unexpected_inputs() {
     let mut copy = SuiteCopy::review_case(0);
     copy.suite["cases"][0]["expect"]["status"] = "cancelled".into();
@@ -1686,10 +1595,6 @@ fn check_and_validate_accept_identity_ir_and_refuse_tampered_or_open_documents()
     std::fs::write(root.join("quick.afl"), QUICKSTART).unwrap();
     let compilation: Value =
         serde_json::from_str(&success(lang(root, &["compile", "quick.afl"]))).unwrap();
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-    let mut ir = compilation["ir"].clone();
-=======
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     let path = root.join("quick.ir.json");
     let check_ir = |verb| {
         let result = lang(root, &[verb, "--opt=none", "quick.ir.json", "--json"]);
@@ -1697,33 +1602,6 @@ fn check_and_validate_accept_identity_ir_and_refuse_tampered_or_open_documents()
         valid(&validator("afl-diagnostics-v1.json"), &document);
         (result.status.code(), document)
     };
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-    std::fs::write(&path, serde_json::to_vec_pretty(&ir).unwrap()).unwrap();
-    assert_eq!(check_ir("check"), check_ir("validate"));
-    assert_eq!(check_ir("check").0, Some(0));
-
-    ir["extra"] = true.into();
-    std::fs::write(&path, serde_json::to_vec(&ir).unwrap()).unwrap();
-    let (exit, diagnostics) = check_ir("check");
-    assert_eq!(exit, Some(1));
-    assert!(
-        diagnostics["diagnostics"][0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("unknown field")
-    );
-    ir.as_object_mut().unwrap().remove("extra");
-    ir["workflow_id"] = "tampered".into();
-    std::fs::write(&path, serde_json::to_vec(&ir).unwrap()).unwrap();
-    let (exit, diagnostics) = check_ir("validate");
-    assert_eq!(exit, Some(1));
-    assert!(
-        diagnostics["diagnostics"][0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("IR digest")
-    );
-=======
     let write = |value: &Value| std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
     let refused_by_both = |message: &str| {
         let (exit, diagnostics) = check_ir("check");
@@ -2167,7 +2045,6 @@ workflow quick_pr_check {
     assert!(out(&failure).contains("cannot be satisfied by distinct principals"));
     assert!(!root.join("state").exists());
     assert!(!root.join("data").exists());
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 }
 
 #[test]
@@ -2304,7 +2181,6 @@ fn decision_binding_fix_checks_exact_bytes_and_recompiles_through_cli() {
     success(lang(root, &["compile", "--json", "tag.afl"]));
 }
 
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
 #[test]
 fn installed_cli_requires_pin_inputs_and_rejects_bad_authority_before_state_setup() {
     let dir = tempfile::tempdir().unwrap();
@@ -2413,7 +2289,7 @@ fn production_binary_keeps_host_admission_outside_the_test_override() {
         assert!(out(&baseline).contains("unsafe local trust requires host admission"));
     }
 }
-=======
+
 fn simulated_call_suite(scenario: &str, mocks: Value, expect: Value) -> Value {
     serde_json::json!({
         "schema": "afl/sim-suite@1",
@@ -2673,4 +2549,3 @@ workflow shared_budget {
         "invalid provider binding `alpha`",
     );
 }
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea

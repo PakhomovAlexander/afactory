@@ -122,11 +122,7 @@ pub(crate) fn usage_error(error: clap::Error) -> clap::Error {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Command {
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
     /// Scaffold, verify, compile, simulate, and run AFL workflows
-=======
-    /// Scaffold, verify, compile, and simulate AFL workflows offline
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     #[command(display_order = 35, disable_help_subcommand = true)]
     Lang {
         #[command(subcommand)]

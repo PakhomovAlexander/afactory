@@ -359,7 +359,7 @@ impl LoadedPin {
             .as_deref()
             .map(|bytes| {
                 super::config::policy_bytes(bytes, |key, value| {
-                    loaded.check_policy_integer(key, value)
+                    loaded.check_declared_policy_integer(key, value)
                 })
             })
             .transpose()

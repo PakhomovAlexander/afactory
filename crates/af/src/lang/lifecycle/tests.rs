@@ -187,6 +187,10 @@ root = "{}"
     }
 
     fn run(&self, args: &[&str], stdin: Option<&Value>) -> Output {
+        self.run_until(args, stdin, false)
+    }
+
+    fn run_until(&self, args: &[&str], stdin: Option<&Value>, stop_after_decision: bool) -> Output {
         let argv: Vec<_> = ["lang"]
             .into_iter()
             .chain(args.iter().copied())
@@ -202,6 +206,10 @@ root = "{}"
             ])
             .env("AF_TEST_AFL_ARGS", serde_json::to_string(&argv).unwrap())
             .env("AF_TEST_AFL_HOST_FILE", self.dir.path().join("host.toml"))
+            .env(
+                "AF_TEST_AFL_STOP_AFTER_DECISION",
+                if stop_after_decision { "1" } else { "0" },
+            )
             .env("HOME", self.dir.path())
             .env("XDG_STATE_HOME", self.dir.path().join("state"))
             .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
@@ -559,6 +567,96 @@ fn waiting_decisions_apply_signed_approval_and_retain_signed_denial() {
             &serde_json::from_slice(&checkpoint).unwrap(),
         );
     }
+}
+
+#[test]
+fn resume_reuses_loop_checkpoints_and_settles_the_same_signed_local_effect() {
+    use afl_engine::storage::{DecisionStatus, EffectState};
+
+    let f = Fixture::new();
+    f.write("inputs.json", "{}");
+    f.write("policy.toml", "schema = \"afl/policy@9\"\nmax_rounds = 2\n");
+    let pin = f.pin(
+        r#"afl 1
+workflow gated {
+  policy { max_rounds: Int<1..3> }
+  limits { max_wall: 2h, max_active_wall: 1h }
+  step result = revise(initial: { number: 0 }, max_iterations: policy.max_rounds, on_exhaust: emit_state) state {
+    let next = state.number + 1
+    continue { number: next }
+  }
+  step allow = decide(choice: ["yes", "no"], authorized_choices: ["yes"], quorum: 1 of policy.reviewers, expires: 1h, bind: [result.number])
+  outputs { count: result.number }
+}
+"#,
+        true,
+    );
+    let started = f.json(&["start", &pin, "--inputs", "inputs.json"], 0, None);
+    assert_eq!(started["status"], "waiting_decision");
+    let run = started["run_id"].as_str().unwrap();
+    let path = f.dir.path().join("state/afl/runs.sqlite");
+    let frame = FrameKey::new("fk1:result@1/next").unwrap();
+    let store = Store::open(&path).unwrap();
+    let checkpoint = store.checkpoint(run, &frame).unwrap().unwrap();
+    drop(store);
+    assert_eq!(f.json(&["resume", run], 0, None), started);
+
+    let inspected = f.json(&["decide", run, "--step", "allow", "--inspect"], 0, None);
+    assert_eq!(inspected, started["pending_decisions"][0]);
+    let preimage = fixture_jcs(&inspected["choice_preimages"]["yes"]["canonical_jcs_object"]);
+    let receipt = json!({
+        "schema": "afl/signed-decision@3",
+        "canonical_preimage_jcs": preimage,
+        "signatures": [{"signer": APPROVER, "signature": sign(&f.approver, preimage.as_bytes())}],
+    });
+    let submit = ["decide", run, "--step", "allow", "--choice", "yes"];
+    let stopped = f.run_until(&submit, Some(&receipt), true);
+    assert_eq!(stopped.status.code(), Some(86), "{stopped:?}");
+
+    let store = Store::open(&path).unwrap();
+    let key = approval::waiting_decision(&store, run).unwrap().unwrap();
+    let (_, consumed) = store.decision(&key).unwrap().unwrap();
+    let DecisionStatus::Consumed { receipt_id, effect } = &consumed else {
+        panic!("decision not committed: {consumed:?}");
+    };
+    assert_eq!(key.nonce, inspected["nonce"]);
+    assert_eq!(receipt_id, &digest(preimage.as_bytes()));
+    assert_eq!(effect.effect_id, digest(key.nonce.as_bytes()));
+    let (request, state) = store.effect(effect).unwrap().unwrap();
+    assert_eq!(state, EffectState::Reserved);
+    assert!(store.checkpoint(run, &terminal_frame()).unwrap().is_none());
+    drop(store);
+
+    let resumed = f.json(&["resume", run], 0, None);
+    assert_eq!(resumed["run_id"], run);
+    assert_eq!(resumed["pin_digest"], pin);
+    assert_eq!(resumed["status"], "succeeded");
+    assert_eq!(resumed["outputs"], json!({"count": 2}));
+    assert_eq!(f.json(&["resume", run], 0, None), resumed);
+    f.json(&submit, 3, Some(&receipt));
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.decision(&key).unwrap().unwrap().1, consumed);
+    let saved = approval::inspect_receipt(&store, &key).unwrap().unwrap();
+    assert_eq!(serde_json::to_value(saved).unwrap(), receipt);
+    assert_eq!(
+        store.effect(effect).unwrap().unwrap(),
+        (
+            request,
+            EffectState::Completed(br#"{"choice":"yes"}"#.to_vec())
+        ),
+    );
+    assert_eq!(store.checkpoint(run, &frame).unwrap().unwrap(), checkpoint);
+    let db =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let effect_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM effects WHERE run_id = ?1",
+            [run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(effect_count, 1);
 }
 
 #[test]

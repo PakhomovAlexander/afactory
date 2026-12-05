@@ -7,11 +7,7 @@ use serde_json::{Value as Json, json};
 use crate::{Location, Result, error};
 
 /// The two incomparable authorities meet at VerifiedOp.
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-=======
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 pub enum Trust {
     Untrusted,
     TaskOutput,
@@ -252,11 +248,7 @@ pub struct Compilation {
     pub source_map: SourceMap,
 }
 
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-#[derive(Debug, Serialize, Deserialize)]
-=======
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 #[serde(deny_unknown_fields)]
 pub struct Ir {
     pub schema: String,
@@ -270,11 +262,7 @@ pub struct Ir {
     pub opt_mode: String,
 }
 
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-#[derive(Debug, Serialize, Deserialize)]
-=======
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 #[serde(deny_unknown_fields)]
 pub struct Opcode {
     pub path: String,
@@ -282,34 +270,22 @@ pub struct Opcode {
     pub operands: Json,
 }
 
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-#[derive(Debug, Serialize, Deserialize)]
-=======
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 #[serde(deny_unknown_fields)]
 pub struct Edge {
     pub from: String,
     pub to: String,
 }
 
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-#[derive(Debug, Serialize)]
-pub struct SourceMap {
-    pub schema: &'static str,
-=======
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceMap {
     pub schema: String,
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     pub source_digest: String,
     pub ir_digest: String,
     pub spans: BTreeMap<String, Location>,
 }
 
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-=======
 impl SourceMap {
     pub fn file(&self) -> Option<&str> {
         self.spans
@@ -319,7 +295,6 @@ impl SourceMap {
     }
 }
 
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 impl Ir {
     /// Hash the typed envelope with an empty digest slot.
     pub(crate) fn compute_digest(&mut self) -> String {
@@ -332,12 +307,6 @@ impl Ir {
     /// Inspect an offline identity IR transport without granting execution authority.
     pub fn parse_identity(source: &str) -> std::result::Result<Self, String> {
         let mut ir: Self = serde_json::from_str(source).map_err(|error| error.to_string())?;
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-        if ir.schema != "afl/ir@1" || ir.afl_version != 1 || ir.opt_mode != "none" {
-            return Err("expected afl/ir@1 in identity mode".into());
-        }
-        if ir.inputs.iter().any(|field| {
-=======
         ir.check_identity()?;
         Ok(ir)
     }
@@ -347,29 +316,20 @@ impl Ir {
             return Err("expected afl/ir@1 in identity mode".into());
         }
         if self.inputs.iter().any(|field| {
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
             !closed_fields(field, &["name", "type", "range", "within", "default"])
                 || !field["name"].is_string()
                 || !field["type"].is_object()
                 || !(field["range"].is_null() || field["range"].is_array())
                 || !(field["within"].is_null() || field["within"].is_string())
                 || !(field["default"].is_null() || field["default"].is_object())
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-        }) || ir.outputs.iter().any(|field| {
-=======
         }) || self.outputs.iter().any(|field| {
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
             !closed_fields(field, &["name", "value"])
                 || !field["name"].is_string()
                 || !field["value"].is_object()
         }) {
             return Err("invalid IR input or output declaration".into());
         }
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-        if ir.opcodes.iter().any(|opcode| {
-=======
         if self.opcodes.iter().any(|opcode| {
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
             !matches!(
                 opcode.op.as_str(),
                 "policy"
@@ -399,17 +359,6 @@ impl Ir {
         }) {
             return Err("invalid RC1 opcode".into());
         }
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-        let digest = ir.compute_digest();
-        if ir.ir_digest != digest {
-            return Err("IR digest does not match the document".into());
-        }
-        Ok(ir)
-    }
-
-    pub fn check_policy_integer(&self, key: &str, value: i64) -> std::result::Result<(), String> {
-        crate::package::check_standard_policy_integer(key, value)?;
-=======
         let digest = self.compute_digest();
         if self.ir_digest != digest {
             return Err("IR digest does not match the document".into());
@@ -418,7 +367,6 @@ impl Ir {
     }
 
     pub fn check_policy_integer(&self, key: &str, value: i64) -> std::result::Result<(), String> {
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
         let bounds = self
             .opcodes
             .iter()

@@ -17,46 +17,68 @@ use std::{
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Print the exact canonical bytes for an external publisher signer
-    Preimage { payload: PathBuf },
+    Preimage {
+        /// Unsigned AFL run report payload
+        payload: PathBuf,
+    },
     /// Embed a detached publisher signature in the PR body
     Attach {
+        /// Unsigned AFL run report payload
         payload: PathBuf,
+        /// Detached publisher signature file
         signature: PathBuf,
     },
     /// Verify a PR body against local Git objects and an independent trust root
+    #[command(
+        override_usage = "af lang run-report verify [OPTIONS] --repo <REPO> --source <SOURCE> --ir <IR>\n       --pin-digest <PIN_DIGEST> --repository <REPOSITORY> --base-branch <BASE_BRANCH>\n       --base-sha <BASE_SHA> --head-sha <HEAD_SHA> --trust <TRUST> --trust-anchor <TRUST_ANCHOR>\n       --revoked <REVOKED> --publisher-key <PUBLISHER_KEY> --publisher-login <PUBLISHER_LOGIN>\n       <BODY>"
+    )]
     Verify(Box<Verify>),
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct Verify {
+    /// File containing the pull request body and signed report
     body: PathBuf,
+    /// Local Git repository containing the base and head objects
     #[arg(long)]
     repo: PathBuf,
+    /// Exact AFL source file bound to the report
     #[arg(long)]
     source: PathBuf,
+    /// Exact identity IR file bound to the report
     #[arg(long)]
     ir: PathBuf,
+    /// Expected workflow Pin digest from the verifier
     #[arg(long)]
     pin_digest: String,
+    /// Repository in owner/name form
     #[arg(long)]
     repository: String,
+    /// Expected pull request base branch
     #[arg(long)]
     base_branch: String,
+    /// Expected base commit SHA
     #[arg(long)]
     base_sha: String,
+    /// Expected head commit SHA
     #[arg(long)]
     head_sha: String,
     /// Bind verification to the exact refs/heads/... identity reported by the host
     #[arg(long)]
     head_ref: Option<String>,
+    /// Signed AFL trust document
     #[arg(long)]
     trust: PathBuf,
+    /// Independent trust anchor JSON file
     #[arg(long)]
     trust_anchor: PathBuf,
+    /// JSON list of currently revoked principals
     #[arg(long)]
     revoked: PathBuf,
+    /// Expected publisher public key file
     #[arg(long)]
     publisher_key: PathBuf,
+    /// Expected publisher account login
     #[arg(long)]
     publisher_login: String,
 }
@@ -68,12 +90,16 @@ pub(crate) struct Merge {
     /// Host-private Store containing the settled open and the prepared merge
     #[arg(long)]
     store: PathBuf,
+    /// Exact frame key for the approved merge
     #[arg(long)]
     consumer_frame: String,
+    /// Pull request number to merge
     #[arg(long)]
     pull_request: i64,
+    /// Prepared merge decision JSON file
     #[arg(long)]
     prepared: PathBuf,
+    /// Detached signed merge decision JSON file
     #[arg(long)]
     signed: PathBuf,
     /// Dedicated non-bypass login admitted for this repository on the host

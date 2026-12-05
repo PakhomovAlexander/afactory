@@ -150,10 +150,7 @@ pub(crate) struct Compiler<'s> {
     pub stack: Vec<&'s str>,
     pub decisions: BTreeMap<String, Decision>,
     pub owners: Option<&'s OwnerGroups>,
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-=======
     pub trust: Option<&'s crate::trust::VerifiedTrust>,
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     pub file: &'s str,
     pub source: &'s str,
     pub opcodes: Vec<Opcode>,
@@ -169,10 +166,7 @@ pub(crate) fn compile<'s>(
     source_digest: &str,
     owners: Option<&'s OwnerGroups>,
     resolved_imports: &BTreeMap<String, String>,
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-=======
     trust: Option<&'s crate::trust::VerifiedTrust>,
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 ) -> Result<Compilation> {
     if let Some(feature) = program.deferred.first() {
         return Err(error(
@@ -190,10 +184,7 @@ pub(crate) fn compile<'s>(
         stack: Vec::new(),
         decisions: BTreeMap::new(),
         owners,
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-=======
         trust,
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
         file,
         source,
         opcodes: Vec::new(),
@@ -542,11 +533,7 @@ impl<'s> Compiler<'s> {
         ir.ir_digest = ir.compute_digest();
         Ok(Compilation {
             source_map: SourceMap {
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-                schema: "afl/sourcemap@1",
-=======
                 schema: "afl/sourcemap@1".into(),
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
                 source_digest: source_digest.into(),
                 ir_digest: ir.ir_digest.clone(),
                 spans: self.spans,

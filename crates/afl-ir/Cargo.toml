@@ -8,14 +8,11 @@ license.workspace = true
 
 [dependencies]
 afl-lang = { path = "../afl-lang" }
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-=======
 base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 ed25519-dalek = "2.2.0"
 globset = "0.4.18"
 minisign-verify = "0.3.0"
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 rustix = { version = "1.1.4", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

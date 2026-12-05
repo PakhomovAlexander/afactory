@@ -104,5 +104,9 @@ pub(super) fn run(args: &Decide) -> Result<()> {
     let _outcome =
         approval::apply_structural_decision(&mut store, &key, choice, receipt, &admission)
             .map_err(refused)?;
+    #[cfg(test)]
+    if std::env::var("AF_TEST_AFL_STOP_AFTER_DECISION").as_deref() == Ok("1") {
+        std::process::exit(86);
+    }
     advance(&mut store, &context, &pin, &inputs, &host)?.execution_result(args.run.json)
 }

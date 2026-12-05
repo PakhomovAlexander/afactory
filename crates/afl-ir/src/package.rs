@@ -2,20 +2,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-    fs::File,
-    io,
-=======
     io::{self, Read},
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     path::Path,
 };
 
 use afl_lang::ast::{DeclarationKind, HeaderKind};
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-=======
 use base64::{Engine, engine::general_purpose::STANDARD};
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -26,10 +18,7 @@ mod target;
 use descriptor::{Directory, Relative};
 use target::Target;
 
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-=======
 const MAX_PACKAGE_BYTES: usize = 32 * 1024 * 1024;
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 const LOCK: &str = "afl.lock";
 const LOCK_SCHEMA: &str = "afl-lock/1";
 
@@ -37,19 +26,12 @@ const LOCK_SCHEMA: &str = "afl-lock/1";
 pub enum LockMode<'a> {
     Generate,
     Check,
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+    Compile,
     Require,
     Pinned(&'a str),
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-=======
-    Compile,
-    Pinned(&'a str),
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 #[serde(deny_unknown_fields)]
 struct Artifact {
     path: String,
@@ -69,11 +51,7 @@ struct Manifest {
     targets: Vec<Target>,
 }
 
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-=======
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 #[serde(deny_unknown_fields)]
 struct Package {
     selector: String,
@@ -84,15 +62,9 @@ struct Package {
     targets: Vec<Target>,
 }
 
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Closure {
-=======
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Closure {
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     source_digest: String,
     imports: BTreeMap<String, String>,
     packages: Vec<Package>,
@@ -141,32 +113,11 @@ fn package_error(message: impl Into<String>) -> LoadError {
     LoadError::Package(message.into())
 }
 
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-pub(crate) fn check_standard_policy_integer(
-    key: &str,
-    value: i64,
-) -> std::result::Result<(), String> {
-    let max = match key {
-        "max_dev_rounds" => 3,
-        "max_research_experiments" => 6,
-        _ => return Ok(()),
-    };
-    if !(1..=max).contains(&value) {
-        return Err(format!("policy.{key} must be in 1..={max}"));
-    }
-    Ok(())
-}
-
-=======
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 pub struct LoadedSource {
     source: String,
     resolved_imports: BTreeMap<String, String>,
     lock: Lock,
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-=======
     package_files: BTreeMap<String, String>,
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 }
 
 impl LoadedSource {
@@ -175,14 +126,6 @@ impl LoadedSource {
         file: &str,
         owners: Option<&OwnerGroups>,
     ) -> std::result::Result<Compilation, Diagnostics> {
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-        compile_resolved(file, &self.source, owners, &self.resolved_imports)
-    }
-
-    /// Check a provided integer against the workflow's declared policy bound.
-    pub fn check_policy_integer(&self, key: &str, value: i64) -> std::result::Result<(), String> {
-        check_standard_policy_integer(key, value)?;
-=======
         compile_resolved(file, &self.source, owners, &self.resolved_imports, None)
     }
 
@@ -220,15 +163,11 @@ impl LoadedSource {
         value: i64,
         require_declaration: bool,
     ) -> std::result::Result<(), String> {
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
         let Ok(program) = afl_lang::parse(&self.source) else {
             // A malformed source is reported by the compiler.
             return Ok(());
         };
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-=======
         let mut bounded = false;
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
         for declaration in program.declarations {
             let DeclarationKind::Workflow { body, .. } = declaration.kind else {
                 continue;
@@ -238,29 +177,15 @@ impl LoadedSource {
                     continue;
                 };
                 for field in fields.iter().filter(|field| field.kind.name.kind == key) {
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-                    if let Ok(Some((min, max))) = crate::compiler::type_range(&field.kind.ty)
-                        && !(min..=max).contains(&value)
-                    {
-                        return Err(format!("policy.{key} must be in {min}..={max}"));
-=======
                     if let Ok(Some((min, max))) = crate::compiler::type_range(&field.kind.ty) {
                         bounded = true;
                         if !(min..=max).contains(&value) {
                             return Err(format!("policy.{key} must be in {min}..={max}"));
                         }
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
                     }
                 }
             }
         }
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-        Ok(())
-    }
-
-    pub fn source_digest(&self) -> String {
-        crate::source_digest(&self.source)
-=======
         if require_declaration && !bounded {
             return Err(format!(
                 "unknown field `{key}`: policy integers require a bounded workflow declaration"
@@ -277,9 +202,12 @@ impl LoadedSource {
         &self.package_files
     }
 
+    pub fn source_digest(&self) -> String {
+        self.lock.closure.source_digest.clone()
+    }
+
     pub fn source(&self) -> &str {
         &self.source
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     }
 
     pub fn lock_bytes(&self) -> Vec<u8> {
@@ -298,13 +226,6 @@ impl LoadedSource {
 pub fn load(file: &Path, mode: LockMode<'_>) -> Result<LoadedSource> {
     let (root, name) = descriptor::entry(file).map_err(LoadError::Source)?;
     let source = root.text(&name).map_err(LoadError::Source)?;
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-    let loaded = resolve(Some(&root), source, matches!(mode, LockMode::Generate))?;
-    if !matches!(mode, LockMode::Generate) {
-        let lock_path = Relative::name(LOCK);
-        let required = !loaded.resolved_imports.is_empty()
-            || matches!(mode, LockMode::Require | LockMode::Pinned(_));
-=======
     let files = if matches!(mode, LockMode::Compile) {
         Files::Capture(&root)
     } else {
@@ -313,8 +234,8 @@ pub fn load(file: &Path, mode: LockMode<'_>) -> Result<LoadedSource> {
     let loaded = resolve(files, source, matches!(mode, LockMode::Generate))?;
     if !matches!(mode, LockMode::Generate) {
         let lock_path = Relative::name(LOCK);
-        let required = !loaded.resolved_imports.is_empty() || matches!(mode, LockMode::Pinned(_));
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
+        let required = !loaded.resolved_imports.is_empty()
+            || matches!(mode, LockMode::Require | LockMode::Pinned(_));
         match root.text(&lock_path) {
             Ok(bytes) => {
                 let lock: Lock = serde_json::from_str(&bytes)
@@ -338,16 +259,6 @@ pub fn load(file: &Path, mode: LockMode<'_>) -> Result<LoadedSource> {
     Ok(loaded)
 }
 
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-/// Resolve the shipped quickstart before scaffold files exist.
-pub fn starter_lock(source: &str) -> Result<Vec<u8>> {
-    Ok(resolve(None, source.into(), true)?.lock_bytes())
-}
-
-fn resolve(root: Option<&Directory>, source: String, generating: bool) -> Result<LoadedSource> {
-    let mut resolver = Resolver {
-        root,
-=======
 /// Verify a portable closure without reading packages or locks from disk.
 pub fn load_embedded(
     source: String,
@@ -417,7 +328,6 @@ fn resolve(files: Files<'_>, source: String, generating: bool) -> Result<LoadedS
         files,
         captured: BTreeMap::new(),
         remaining: MAX_PACKAGE_BYTES,
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
         packages: BTreeMap::new(),
         paths: BTreeMap::new(),
         visiting: BTreeSet::new(),
@@ -457,12 +367,9 @@ fn resolve(files: Files<'_>, source: String, generating: bool) -> Result<LoadedS
         Err(error) if generating => return Err(package_error(error.message)),
         Err(_) => {}
     }
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-=======
     if matches!(&resolver.files, Files::Embedded { files, .. } if !files.is_empty()) {
         return Err(package_error("unexpected file in embedded package closure"));
     }
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     let lock = Lock::new(Closure {
         source_digest: digest(source.as_bytes()),
         imports,
@@ -472,21 +379,14 @@ fn resolve(files: Files<'_>, source: String, generating: bool) -> Result<LoadedS
         source,
         resolved_imports,
         lock,
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-=======
         package_files: resolver.captured,
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     })
 }
 
 struct Resolver<'a> {
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-    root: Option<&'a Directory>,
-=======
     files: Files<'a>,
     captured: BTreeMap<String, String>,
     remaining: usize,
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     packages: BTreeMap<String, Package>,
     paths: BTreeMap<Relative, String>,
     visiting: BTreeSet<Relative>,
@@ -536,14 +436,6 @@ impl Resolver<'_> {
             )));
         }
 
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-        let root = self
-            .root
-            .ok_or_else(|| package_error("a starter cannot import local packages"))?;
-        let text = root
-            .text(path)
-            .map_err(|error| package_error(format!("cannot read package {path}: {error}")))?;
-=======
         let text = match self.files {
             Files::Directory(root) => root
                 .text(path)
@@ -558,7 +450,6 @@ impl Resolver<'_> {
                 "embedded package descriptor digest mismatch at {path}"
             )));
         }
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
         let manifest: Manifest = toml::from_str(&text)
             .map_err(|error| package_error(format!("invalid package {path}: {error}")))?;
         let selector = manifest.package;
@@ -590,11 +481,7 @@ impl Resolver<'_> {
         let mut artifacts = BTreeMap::new();
         for artifact in manifest.artifacts {
             let relative = Relative::parse(&artifact.path)?;
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-            verify(root, &path.sibling(&relative), &artifact.digest)?;
-=======
             self.verify(&path.sibling(&relative), &artifact.digest)?;
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
             if artifacts.insert(artifact.path, artifact.digest).is_some() {
                 return Err(package_error(format!("duplicate artifact in {path}")));
             }
@@ -607,15 +494,7 @@ impl Resolver<'_> {
                 let artifact_path = format!("cas/{hex}");
                 match artifacts.entry(artifact_path) {
                     Entry::Vacant(entry) => {
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-                        verify(
-                            root,
-                            &path.sibling(&Relative::parse(entry.key())?),
-                            expected,
-                        )?;
-=======
                         self.verify(&path.sibling(&Relative::parse(entry.key())?), expected)?;
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
                         entry.insert(expected.into());
                     }
                     Entry::Occupied(entry) if entry.get() != expected => {
@@ -651,23 +530,6 @@ impl Resolver<'_> {
         self.paths.insert(path.clone(), selector.clone());
         Ok(selector)
     }
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-}
-
-fn verify(root: &Directory, path: &Relative, expected: &str) -> Result<()> {
-    digest_hex(expected)?;
-    let actual = (|| -> io::Result<String> {
-        let mut bytes: File = root.file(path)?;
-        let mut hash = Sha256::new();
-        io::copy(&mut bytes, &mut hash)?;
-        Ok(format!("sha256:{:x}", hash.finalize()))
-    })()
-    .map_err(|error| package_error(format!("cannot read artifact {path}: {error}")))?;
-    if actual != expected {
-        return Err(package_error(format!("artifact digest mismatch at {path}")));
-    }
-    Ok(())
-=======
     fn portable_bytes(&mut self, path: &Relative, limit: usize) -> Result<Vec<u8>> {
         let key = path.to_string();
         let decoding = |encoded: &str, limit: usize| {
@@ -734,7 +596,6 @@ fn verify(root: &Directory, path: &Relative, expected: &str) -> Result<()> {
         }
         Ok(())
     }
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 }
 
 fn local_selector(selector: &str) -> Option<(&str, &str)> {

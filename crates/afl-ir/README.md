@@ -23,19 +23,6 @@ Run `af lang help` for the seven offline verifier gates and feature availability
 [explanation contract](../../schemas/afl-explain-v1.json).
 
 ```sh
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-af lang compile quick_pr_check.afl --json > compile.json
-jq '.ir' compile.json > quick_pr_check.ir.json
-af lang check --json quick_pr_check.ir.json
-```
-
-`check` and `validate` accept `.afl` source or the standalone
-`afl/ir@1` identity document extracted as above. On IR input they inspect the
-closed transport and verify its digest. Source input goes through package
-resolution and the static verifier. `compile` takes `.afl` and emits the
-IR and source map. These three commands read their inputs and accept flags
-on either side of the input path. The optimizer defaults to `none`.
-=======
 af lang compile quick_pr_check.afl > quick_pr_check.ir.json
 af lang check --json quick_pr_check.ir.json
 af lang validate quick_pr_check.ir.json
@@ -50,7 +37,6 @@ from a fresh directory. For local packages, carry the original relative package
 tree alongside the document. The original source file, lock file, and AF Store
 are unnecessary for this check. All three commands accept flags on either side
 of the input path. The optimizer defaults to `none`.
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 Deferred optimizer modes, bundle validation, pool fit and validation writes
 report `E0901`. `check` has no `--write` option.
 
@@ -118,14 +104,6 @@ af lang check quick_pr_check.afl \
   --env afl.env.example.toml
 ```
 
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-The starter [policy](../../schemas/afl-policy-v9.json) declares allowlists
-and bounds. It sets `max_dev_rounds = 3` and `max_research_experiments = 6`.
-The [environment](../../schemas/afl-env-v1.json) describes operational
-bindings without resolving credentials. Neither file establishes owner
-groups, signing keys, or host admission permissions. A CLI `--trust` file
-is refused until a machine-controlled admission layer can authenticate it.
-=======
 The frozen language design at `1c524b83f` assigns the first policy wire identity
 `afl/policy@9`. The AF v0.15.3 release commit
 `b8e1b92a56ffb6e3a066fb3934c55b58c0d5647a` predates the
@@ -176,7 +154,6 @@ A repository input can use a runtime refinement against `policy.allowed_repos`
 when the supplied policy allowlist is wholly contained in the signed set.
 Supply the trust, policy and environment arguments again when checking
 compiled IR under those constraints.
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 
 | Exit | Meaning |
 | --- | --- |
@@ -187,10 +164,6 @@ compiled IR under those constraints.
 
 ## Compiler output
 
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-Compile writes one JSON object with `ir` and `source_map`. The
-[IR schema](../../schemas/afl-ir-v1.json) defines the program envelope.
-=======
 Compile writes an [`afl/compilation@2` document](../../schemas/afl-compilation-v2.json)
 with `ir`, `source_map`, exact `source` text, the package `closure` and its
 `closure_digest`, and base64-encoded `package_files`. The package files contain
@@ -199,7 +172,6 @@ verify the embedded closure and recompile from those bytes without an adjacent
 lock or package directory. The compiled file is limited to 128 MiB and its
 decoded package files to 32 MiB total.
 The [IR schema](../../schemas/afl-ir-v1.json) defines the program envelope.
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 An opcode carries a structural path and operands. Named operations retain
 their names, parallel arms append the lane name, and lowered approvals use
 `<step>/approval`. Control operations carry their ordered blocks or lanes as
@@ -262,13 +234,8 @@ and leaves `authorized_choices` unspecified.
 
 The library's `compile_with_owners` entry point and the loaded source
 compiler can reject infeasible distinct signer assignments given an owner
-<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
-directory already authenticated by the caller. CLI compilation runs
-symbolically.
-=======
 directory already authenticated by the caller. CLI compilation uses symbolic
 owner groups when invoked without `--trust`.
->>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 
 A runtime must authenticate trust, verify the pinned lock and environment,
 evaluate refinements and URI prefixes, and enforce wall and attempt ceilings,
