@@ -871,6 +871,16 @@
    "size": 1005
   },
   {
+   "path": ".config/devrec/.devrec/fragments/docs-8af24046504307005718731bfbd0fb34.json",
+   "sha256": "sha256:d665a52d0a82cc90bee2975164bfed9787c1f744417d45a906d5b0090dde9848",
+   "size": 402
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/docs-ed62c862303db8cf4968ce53d7064169.json",
+   "sha256": "sha256:c289aea8229f83fea70ba185b39b2ff735e2d3c993db9d7d712c1e27583328cc",
+   "size": 431
+  },
+  {
    "path": ".config/devrec/.devrec/fragments/performance-measure-perf_canonical_serialize_small-e0f0410bb586.json",
    "sha256": "sha256:fd4d267232c6abdcfce17922315230b5c5ff938cee4acbc9f945d57f0ac28fcf",
    "size": 501
@@ -4202,13 +4212,13 @@
   },
   {
    "path": "Cargo.lock",
-   "sha256": "sha256:c9da53045433f6b51d9f785c7ebdc4f3870efae6bb424aa4f09976083780021d",
-   "size": 64527
+   "sha256": "sha256:17c8871ebd0edad339d15c740971280e91397d8079b1b6f2329ca3e4f2415bec",
+   "size": 64491
   },
   {
    "path": "Cargo.toml",
-   "sha256": "sha256:81e587529af169275019be0535d92448ee32c3b11ecfcb3c46c91cdb70f6a79e",
-   "size": 3010
+   "sha256": "sha256:43154612591925cd4cecea8dc218f26561a3ba74af0ea42d9acc799f6477fd8b",
+   "size": 3072
   },
   {
    "path": "crates/af-attempt/Cargo.toml",
@@ -4286,6 +4296,11 @@
    "size": 392
   },
   {
+   "path": "crates/af-redact/Cargo.toml",
+   "sha256": "sha256:aa46e1328edc16d37382ec87c023c0083c5e3732a160469bfec656899216c897",
+   "size": 290
+  },
+  {
    "path": "crates/af-runner-antigravity/Cargo.toml",
    "sha256": "sha256:919fb618dac7116a997be7dc3174e1c2f904c9606217ece10c2acf9684fb3f65",
    "size": 940
@@ -4312,8 +4327,8 @@
   },
   {
    "path": "crates/af-runner/Cargo.toml",
-   "sha256": "sha256:22c7412a955e199d8c868df0c9cf81ee42e6538dc5fc8cf37da1664dccfaa13d",
-   "size": 1020
+   "sha256": "sha256:d1d4cd5cf29c1833181594e0b5edef415702d02103aa33b9f6a0034ffd28729f",
+   "size": 1058
   },
   {
    "path": "crates/af-runtime/Cargo.toml",
@@ -4382,8 +4397,8 @@
   },
   {
    "path": "crates/af-telemetry/Cargo.toml",
-   "sha256": "sha256:bdf906d94190a988310da7e25423c104791471fede48a338944f6276a511d0fb",
-   "size": 1342
+   "sha256": "sha256:c4dc9b7b78bddc181c1faa49678736cf80c5636e1eeb503bf82ffc3d10187224",
+   "size": 1402
   },
   {
    "path": "crates/af/Cargo.toml",
@@ -8631,7 +8646,7 @@
    "size": 9295
   }
  ],
- "harness_digest": "sha256:0c1bc54499edb5f52ffd00c592ee9199c729c9690ac05adcce59069fc1dc5521",
+ "harness_digest": "sha256:753747226481f0cf98a7bd23e99ceea4e99fe1ec38c7954081db694980a4c1c8",
  "inner_metric": "pending",
  "inner_metric_reason": "the selected inner metric is recorded in every Measurement but no staged objective selects it until the guard's real kernel integration and tampered-candidate tests are accepted on the sealed source and a reviewed human change installs and selects it",
  "objective_metric": "elapsed_ms",
