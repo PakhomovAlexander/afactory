@@ -1715,7 +1715,8 @@ def sweep_context_refused(paragraph):
     if re.search(
             r'(?i)\b(?:claims?|assertions?|statements?|incorrect|inaccurate|false|mistaken|'
             r'erroneous|misleading|allegedly|report(?:s|ed|ing)?|quot(?:e[ds]?|ing|ation))\b|'
-            r'\b(?:according\s+to|says?|said|states?|stated|wrote|written|previously|historically)\b',
+            r'\b(?:according\s+to|says?|said|states?|stated|wrote|written|previously|historically)\b|'
+            r'\breviewer\s+notes\s*:',
             paragraph):
         return True
     return bool(re.search(
