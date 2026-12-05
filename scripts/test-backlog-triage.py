@@ -71,6 +71,11 @@ NONASSERTED_FIXES = (
     'Status: #432 has been completed was an incorrect claim.',
 )
 
+WRONG_UNTRUE_DISAVOWALS = (
+    'Fixed #432: this is wrong.',
+    'Fixed #432. This is untrue.',
+)
+
 # Each paragraph is captured from Git, then exercised through Runner.sweep twice.
 CONTEXT_REFUSALS = (
     'Fixed #432: this was an incorrect claim.',
@@ -420,6 +425,7 @@ class GitFixture(Fixture):
         (cls.repo / 'changelog.d/historical.md').write_text('\n\n'.join(HISTORICAL_FIXES) + '\n')
         if getattr(cls, 'completion_clauses', False):
             (cls.repo / 'changelog.d/nonasserted.md').write_text('\n\n'.join(NONASSERTED_FIXES) + '\n')
+            (cls.repo / 'changelog.d/disavowals.md').write_text('\n\n'.join(WRONG_UNTRUE_DISAVOWALS) + '\n')
             (cls.repo / 'changelog.d/context-refusals.md').write_text('\n\n'.join(CONTEXT_REFUSALS) + '\n')
             (cls.repo / 'changelog.d/context-positives.md').write_text('\n\n'.join(CONTEXT_POSITIVES) + '\n')
             (cls.repo / 'changelog.d/status.md').write_text('\n\n'.join(STATUS_FIXES) + '\n')
@@ -551,6 +557,26 @@ class CompleteClauses(GitFixture):
         self.assertEqual(len(retained), len(NONASSERTED_FIXES))
         for text in NONASSERTED_FIXES:
             self.assertTrue(any(' '.join(text.splitlines()) in entry['citation'] for entry in retained))
+        self.assertEqual(self.api.writes, [])
+        self.assertEqual(self.api.rows[432]['comments'], [])
+        self.assertEqual(self.api.rows[432]['labels'], issue(432)['labels'])
+        self.assertEqual(self.api.rows[432]['state'], 'open')
+        self.assertEqual(self.tasks.calls, 0)
+
+    def test_captured_wrong_and_untrue_disavowals_have_zero_sweep_effects_on_replay(self):
+        citations = [c for c in self.manifest.citations(432)
+                     if c['path'] == 'changelog.d/disavowals.md']
+        self.assertEqual(len(citations), len(WRONG_UNTRUE_DISAVOWALS))
+        positive, review = R.sweep_evidence(citations, [], 432)
+        self.assertEqual(positive, [])
+        self.assertEqual(len(review), len(WRONG_UNTRUE_DISAVOWALS))
+        with mock.patch.object(self.manifest, 'citations', side_effect=lambda n: citations if n == 432 else []):
+            self.runner.sweep()
+            self.runner.sweep()
+        retained = list(self.journal.data['owner_review'].values())
+        self.assertEqual(len(retained), len(WRONG_UNTRUE_DISAVOWALS))
+        for text in WRONG_UNTRUE_DISAVOWALS:
+            self.assertTrue(any(text in entry['citation'] for entry in retained))
         self.assertEqual(self.api.writes, [])
         self.assertEqual(self.api.rows[432]['comments'], [])
         self.assertEqual(self.api.rows[432]['labels'], issue(432)['labels'])
