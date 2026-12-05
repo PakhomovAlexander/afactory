@@ -452,11 +452,8 @@ version = "0.15.3"
 dependencies = [
  "af-connector",
  "af-contracts",
-<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
- "afl-ir",
-=======
  "af-process",
->>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
+ "afl-ir",
  "base64",
  "cc",
  "chrono",

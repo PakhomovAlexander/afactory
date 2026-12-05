@@ -534,6 +534,8 @@ impl Repository<'_> {
 
     fn check(&self, profile: &CheckProfile) -> Result<Value, Error> {
         self.validate_index()?;
+        let worktree = self.directory.path().join("worktree");
+        std::fs::create_dir(&worktree).map_err(|_| Error::AgentFailed)?;
         // Materialize staged bytes without attributes expanding or transcoding the blobs.
         let info = self.directory.path().join(".git/info");
         std::fs::create_dir_all(&info).map_err(|_| Error::AgentFailed)?;
@@ -542,14 +544,11 @@ impl Repository<'_> {
             b"* -text -eol -crlf -filter -ident -working-tree-encoding\n",
         )
         .map_err(|_| Error::AgentFailed)?;
-        self.git(&["checkout-index", "--all"], None)?;
-        // Checks see only the selected tree, never the pack, index or Git configuration.
-        std::fs::remove_dir_all(self.directory.path().join(".git"))
-            .map_err(|_| Error::AgentFailed)?;
+        self.git(&["checkout-index", "--all", "--prefix=worktree/"], None)?;
         let arguments: Vec<_> = profile.arguments.iter().map(String::as_str).collect();
         let output = self.execute(OverlayInvocation {
             program: &profile.program,
-            tree: self.directory.path(),
+            tree: &worktree,
             vendor: profile.vendor_cargo_home.as_deref(),
             arguments: &arguments,
             environment: &[("CARGO_NET_OFFLINE", "true")],

@@ -767,7 +767,7 @@ fn report_schema_parity(report: &RunReport) {
     let read =
         |name| -> Value { serde_json::from_slice(&fs::read(root.join(name)).unwrap()).unwrap() };
     let names = [
-        "afl-decision-v3.json",
+        "afl-prepared-decision-v1.json",
         "afl-signed-decision-v3.json",
         "afl-publication-gate-v1.json",
     ];
@@ -790,6 +790,10 @@ fn report_schema_parity(report: &RunReport) {
         "{:?}",
         validator.validate(&value)
     );
+    let mut wrong_schema = value.clone();
+    wrong_schema["payload"]["decision"]["schema"] = json!("afl/prepared-decision@1");
+    assert!(!validator.is_valid(&wrong_schema));
+    assert!(serde_json::from_value::<RunReport>(wrong_schema).is_err());
     value["payload"]["unexpected"] = json!(true);
     assert!(!validator.is_valid(&value));
     assert!(serde_json::from_value::<RunReport>(value).is_err());

@@ -23,22 +23,10 @@ const DOMAIN_CONTENT: &[u8] = b"review.kernel/content-id/v1\0";
 /// Domain separator for `artifact_id` — hashes the envelope, excluding `artifact_id` itself.
 const DOMAIN_ARTIFACT: &[u8] = b"review.kernel/artifact-id/v1\0";
 
-<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
-pub use af_contracts::canonical_json::CanonicalError;
-use af_contracts::canonical_json::{Sink, write_string, write_value};
-
-/// Serialize a value to RFC 8785 canonical JSON bytes.
-pub fn canonicalize(value: &Value) -> Result<Vec<u8>, CanonicalError> {
-    let _span = af_contracts::perf_trace::span(af_contracts::perf_trace::Phase::Canonicalize);
-    let mut bytes = Vec::new();
-    write_value(value, &mut bytes)?;
-    Ok(bytes)
-=======
 /// Serialize a value to RFC 8785 canonical JSON bytes.
 pub fn canonicalize(value: &Value) -> Result<Vec<u8>, CanonicalError> {
     let _span = af_contracts::perf_trace::span(af_contracts::perf_trace::Phase::Canonicalize);
     canonical_json::canonicalize(value)
->>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
 }
 
 struct HashSink {

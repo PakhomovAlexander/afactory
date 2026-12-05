@@ -3,11 +3,7 @@
 
 pub(crate) mod encoding;
 pub(crate) mod requester;
-<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
-mod trust;
-=======
 pub(crate) mod trust;
->>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
 
 pub use encoding::{Bindable, ManifestRef};
 pub use requester::{
@@ -230,6 +226,38 @@ pub struct PreparedDecision {
     choices: BTreeSet<String>,
     exclude_principals: BTreeSet<String>,
     issued_at_ms: Int,
+}
+
+/// The publication envelope uses its own wire spelling for the preparation.
+/// Preserve that spelling when reconstructing the publisher's signed bytes.
+pub(crate) mod publication_decision {
+    use super::{Deserialize, PREPARED, PreparedDecision, Serialize};
+    use serde::{Deserializer, Serializer, de, ser};
+
+    const REPORT_DECISION: &str = "afl/decision@3";
+
+    pub(crate) fn serialize<S: Serializer>(
+        decision: &PreparedDecision,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if decision.schema != PREPARED {
+            return Err(ser::Error::custom("invalid prepared decision schema"));
+        }
+        let mut wire = decision.clone();
+        wire.schema = REPORT_DECISION.into();
+        wire.serialize(serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<PreparedDecision, D::Error> {
+        let mut wire = PreparedDecision::deserialize(deserializer)?;
+        if wire.schema != REPORT_DECISION {
+            return Err(de::Error::custom("invalid report decision schema"));
+        }
+        wire.schema = PREPARED.into();
+        Ok(wire)
+    }
 }
 
 impl PreparedDecision {

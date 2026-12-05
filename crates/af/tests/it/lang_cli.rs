@@ -69,16 +69,28 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
             Some(json!([{"state": "store", "when": null}])),
         ),
         ("af lang restart", Some(json!([]))),
+        (
+            "af lang merge",
+            Some(json!([{"state": "store", "when": null}, {"state": "remote", "when": null}])),
+        ),
+        ("af lang run-report", None),
+        ("af lang run-report preimage", Some(json!([]))),
+        ("af lang run-report attach", Some(json!([]))),
+        ("af lang run-report verify", Some(json!([]))),
     ];
     let commands = document["commands"].as_array().unwrap();
     assert_eq!(commands.len(), expected.len());
     for (command, (name, writes)) in commands.iter().zip(expected) {
         assert_eq!(command["command"], name);
         assert_eq!(command["runnable"], writes.is_some());
-        let effects = writes.map_or(
-            Value::Null,
-            |writes| json!({"tokens": "free", "charges_when": null, "writes": writes, "human": []}),
-        );
+        let human = if name == "af lang merge" {
+            json!([{"need": "approval", "when": null}])
+        } else {
+            json!([])
+        };
+        let effects = writes.map_or(Value::Null, |writes| {
+            json!({"tokens": "free", "charges_when": null, "writes": writes, "human": human})
+        });
         assert_eq!(command["effects"], effects, "{name}");
     }
 }

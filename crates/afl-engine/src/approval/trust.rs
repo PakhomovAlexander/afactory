@@ -10,11 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Root of admission provisioned by the host independently of the Pin and repository.
-<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
 #[derive(Serialize, Deserialize)]
-=======
-#[derive(Deserialize)]
->>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
 #[serde(deny_unknown_fields)]
 pub struct TrustAnchor {
     pub minimum_serial: i64,
@@ -22,11 +18,7 @@ pub struct TrustAnchor {
     pub policy_admins: KeyQuorum,
 }
 
-<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
 #[derive(Serialize, Deserialize)]
-=======
-#[derive(Deserialize)]
->>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
 #[serde(deny_unknown_fields)]
 pub struct KeyQuorum {
     pub threshold: usize,
@@ -345,7 +337,6 @@ impl VerifiedTrust {
         Ok(())
     }
 
-<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
     pub(crate) fn check_execution_operation(&self, op_id: &str) -> Result<()> {
         let (_, ceiling, _) = self.package(op_id)?;
         self.check_operation(op_id)?;
@@ -373,8 +364,6 @@ impl VerifiedTrust {
         Ok(())
     }
 
-    pub(super) fn protected(&self, workflow: &str, op_id: &str, paths: &[String]) -> Result<bool> {
-=======
     pub(crate) fn protected_paths(
         &self,
         workflow: &str,
@@ -382,7 +371,6 @@ impl VerifiedTrust {
         paths: &[String],
     ) -> Result<BTreeSet<String>> {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
->>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
         let (package, _, _) = self.package(op_id)?;
         let workflow_globs = self
             .protected

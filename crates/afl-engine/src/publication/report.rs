@@ -43,6 +43,7 @@ pub struct UnsignedReport {
     schema: String,
     pin: Pin,
     run: RunContext,
+    #[serde(with = "approval::publication_decision")]
     decision: PreparedDecision,
     approval: SignedDecision,
     decision_digest: String,

@@ -98,7 +98,7 @@ impl Fixture {
     }
 
     fn connector(&self, git: &Path, confined: bool) -> Connector {
-        let vendor = self.root.path().join("vendor");
+        let vendor = self.root.path().join("cache-root/vendor");
         fs::create_dir_all(&vendor).unwrap();
         fs::write(vendor.join("cache-entry"), b"pinned\n").unwrap();
         let alias = self.root.path().join("vendor-alias");
@@ -131,9 +131,18 @@ impl Fixture {
             ("cancel".into(), profile(": > started; while :; do :; done")),
             ("other_binary".into(), profile("exec /usr/bin/true")),
             (
+                "worktree".into(),
+                profile(
+                    r#"IFS= read -r line < other && [ "$line" = keep ] &&
+                       [ ! -e .git ] && [ "${CARGO_NET_OFFLINE-}" = true ] &&
+                       [ -z "${GIT_CONFIG_GLOBAL+x}${GIT_AUTHOR_NAME+x}${CARGO_HOME+x}" ]"#,
+                ),
+            ),
+            (
                 "isolation".into(),
                 profile(&format!(
-                    "[ ! -e .git ] && [ -z \"${{HOME-}}\" ] && ! IFS= read -r hidden < '{}'",
+                    "[ -z \"${{HOME-}}\" ] && ! IFS= read -r setup < ../.git/config &&
+                     ! IFS= read -r hidden < '{}'",
                     self.original.join("other").display()
                 )),
             ),
@@ -315,7 +324,14 @@ fn mount(name: &str, bytes: &[u8]) -> UnixMount {
 
 fn profile(script: &str) -> CheckProfile {
     CheckProfile {
-        program: "/bin/sh".into(),
+        // macOS sh dispatches to another executable. Declare the shell that
+        // actually runs the script so Seatbelt can admit only that executable.
+        program: if cfg!(target_os = "macos") {
+            "/bin/bash"
+        } else {
+            "/bin/sh"
+        }
+        .into(),
         arguments: vec!["-c".into(), script.into()],
         vendor_cargo_home: None,
     }
@@ -342,6 +358,11 @@ fn descriptor(name: &str, effect_class: EffectClass, args: &[&str], result: &[&s
 fn exercise(fixture: &Fixture, connector: &Connector) {
     let base = digest(&fixture.pack);
     let cancel = AtomicBool::new(false);
+    assert_eq!(
+        fixture.exec(connector, &base, "worktree", &cancel),
+        Ok(json!({"passed": true, "exit_code": 0})),
+        "materialized worktree and check environment"
+    );
     assert_eq!(
         fixture.exec(connector, &base, "answer", &cancel),
         Ok(json!({"passed": false, "exit_code": 1}))
@@ -435,18 +456,23 @@ fn real_launcher_checks_tree_applies_seals_and_checks_two_rounds() {
         fixture.clean();
         return;
     }
-    assert_eq!(run, Ok(json!({"passed": true, "exit_code": 0})));
+    assert_eq!(
+        run,
+        Ok(json!({"passed": true, "exit_code": 0})),
+        "host source and home isolation"
+    );
     let cancel = AtomicBool::new(false);
     assert_eq!(
         fixture.exec(&connector, &base, "vendor", &cancel),
-        Ok(json!({"passed": true, "exit_code": 0}))
+        Ok(json!({"passed": true, "exit_code": 0})),
+        "declared read-only vendor input"
     );
     for profile in ["vendor_write", "other_binary"] {
         let denied = fixture.exec(&connector, &base, profile, &cancel).unwrap();
         assert_eq!(denied["passed"], false, "{profile}");
     }
     assert_eq!(
-        fs::read(fixture.root.path().join("vendor/cache-entry")).unwrap(),
+        fs::read(fixture.root.path().join("cache-root/vendor/cache-entry")).unwrap(),
         b"pinned\n"
     );
     exercise(&fixture, &connector);
@@ -549,7 +575,7 @@ fn cancellation_kills_the_running_check_and_removes_its_tree() {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !fs::read_dir(fixture.root.path())
             .unwrap()
-            .any(|entry| entry.unwrap().path().join("started").exists())
+            .any(|entry| entry.unwrap().path().join("worktree/started").exists())
         {
             assert!(Instant::now() < deadline, "check never started");
             std::thread::sleep(Duration::from_millis(10));

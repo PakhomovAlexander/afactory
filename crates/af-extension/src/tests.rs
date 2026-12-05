@@ -42,19 +42,11 @@ fn invocation(cancellation: &AtomicBool) -> Invocation<'_> {
 
 fn fixture(mode: &str) -> impl FnOnce(&Path) -> Result<Command, Error> + '_ {
     move |program| {
-        let crate_root = std::env::var_os("AF_WORKSPACE_ROOT")
-            .map(PathBuf::from)
-            .map(|root| root.join("crates/af-extension"))
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
         let mut process = Command::new(program);
         process
             .env_clear()
             .arg("-I")
-<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
             .arg(crate_root().join("fixtures/agent.py"))
-=======
-            .arg(crate_root.join("fixtures/agent.py"))
->>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
             .arg(mode);
         Ok(process)
     }

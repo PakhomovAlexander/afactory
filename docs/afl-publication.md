@@ -91,6 +91,11 @@ encoded copy of the detached envelope so CI can verify it without an author
 Store. Pin and publisher-key inputs come from independent operator
 configuration.
 
+The envelope's `decision` field carries the preparation with its
+`afl/decision@3` wire tag. The Store uses `afl/prepared-decision@1` for its
+preparation record. Report verification preserves the envelope tag in the
+publisher's signed bytes and reuses the Store's approval checks in memory.
+
 The host can provide the publisher callback with a detached signing tool.
 The two CLI commands for a captured report payload work with signing material
 kept outside AF.

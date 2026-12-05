@@ -261,6 +261,21 @@ root = "{}"
         validate("pin-v1", &pinned["pin"]);
         pinned["pin_digest"].as_str().unwrap().into()
     }
+
+    fn requester_challenge(&self, pin: &str) -> Value {
+        self.json(
+            &[
+                "auth-challenge",
+                pin,
+                "--inputs",
+                "inputs.json",
+                "--on-behalf-of",
+                STARTER,
+            ],
+            0,
+            None,
+        )
+    }
 }
 
 #[test]
@@ -268,18 +283,7 @@ fn signed_requester_and_structural_result_survive_fresh_processes() {
     let f = Fixture::new();
     let pin = f.pin(SIMPLE, false);
     f.write("inputs.json", r#"{"count":3}"#);
-    let challenge = f.json(
-        &[
-            "auth-challenge",
-            &pin,
-            "--inputs",
-            "inputs.json",
-            "--on-behalf-of",
-            STARTER,
-        ],
-        0,
-        None,
-    );
+    let challenge = f.requester_challenge(&pin);
     validate("auth-challenge-v1", &challenge);
     let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
     let preimage: Value = serde_json::from_str(canonical).unwrap();
@@ -421,8 +425,25 @@ fn waiting_decisions_apply_signed_approval_and_retain_signed_denial() {
     let f = Fixture::new();
     f.write("inputs.json", "{}");
     let pin = f.pin(DECISION, true);
-    for choice in ["yes", "no"] {
-        let started = f.json(&["start", &pin, "--inputs", "inputs.json"], 0, None);
+    for (choice, signed_start) in [("yes", false), ("no", false), ("yes", true), ("no", true)] {
+        let start = ["start", &pin, "--inputs", "inputs.json"];
+        let started = if signed_start {
+            let challenge = f.requester_challenge(&pin);
+            let preimage = challenge["canonical_preimage_jcs"].as_str().unwrap();
+            let signature = sign(&f.starter, preimage.as_bytes());
+            let mut args = start.to_vec();
+            args.extend([
+                "--on-behalf-of",
+                STARTER,
+                "--requester-nonce",
+                challenge["nonce"].as_str().unwrap(),
+                "--requester-signature",
+                &signature,
+            ]);
+            f.json(&args, 0, None)
+        } else {
+            f.json(&start, 0, None)
+        };
         validate("status-v1", &started);
         assert_eq!(started["schema"], "afl/status@1");
         assert_eq!(started["workflow_id"], "gated");

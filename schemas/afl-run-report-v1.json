@@ -131,7 +131,26 @@
           }
         },
         "decision": {
-          "$ref": "urn:af:schema:afl-decision:3"
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["schema", "preimage", "choices", "exclude_principals", "issued_at_ms"],
+          "properties": {
+            "schema": {
+              "const": "afl/decision@3"
+            },
+            "preimage": {
+              "$ref": "urn:af:schema:afl-prepared-decision:1#/properties/preimage"
+            },
+            "choices": {
+              "$ref": "urn:af:schema:afl-prepared-decision:1#/properties/choices"
+            },
+            "exclude_principals": {
+              "$ref": "urn:af:schema:afl-prepared-decision:1#/properties/exclude_principals"
+            },
+            "issued_at_ms": {
+              "$ref": "urn:af:schema:afl-prepared-decision:1#/properties/issued_at_ms"
+            }
+          }
         },
         "approval": {
           "$ref": "urn:af:schema:afl-signed-decision:3"

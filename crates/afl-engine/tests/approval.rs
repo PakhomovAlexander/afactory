@@ -148,11 +148,7 @@ allowed_ops = ["send"]
 allowed_effect_classes = ["idempotent_notify"]
 
 [packages."@af/git@1"]
-<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
-allowed_ops = ["open_pr", "tag"]
-=======
-allowed_ops = ["open_pr", "merge"]
->>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
+allowed_ops = ["open_pr", "tag", "merge"]
 allowed_effect_classes = ["reconcilable_mutation"]
 protected_paths = [".github/**", "build.rs", ".cargo/**"]
 "#,
@@ -770,14 +766,7 @@ fn workspace() -> std::path::PathBuf {
 }
 
 fn schema_is_valid(name: &str, value: &Value) -> bool {
-<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
-    let root = std::env::var_os("AF_WORKSPACE_ROOT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .join("schemas");
-=======
     let root = workspace().join("schemas");
->>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
     let bytes = std::fs::read(root.join(format!("afl-{name}.json"))).unwrap();
     let schema: Value = serde_json::from_slice(&bytes).unwrap();
     jsonschema::validator_for(&schema).unwrap().is_valid(value)

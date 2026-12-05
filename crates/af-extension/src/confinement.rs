@@ -201,7 +201,8 @@ fn platform_overlay(program: &Path, tree: &Path, vendor: Option<&Path>) -> Resul
 (deny default)
 (allow file-read* file-test-existence (literal (param "WORKER") "/dev/null")
                   (subpath "/usr/lib" "/System/Library" (param "TREE") (param "VENDOR")))
-(allow file-read-metadata file-test-existence (path-ancestors (param "TREE")))
+(allow file-read-metadata file-test-existence
+       (path-ancestors (param "TREE")) (path-ancestors (param "VENDOR")))
 (allow file-write-data (literal "/dev/null"))
 (allow file-write* (subpath (param "TREE")))
 (allow process-exec (literal (param "WORKER")))

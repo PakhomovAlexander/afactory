@@ -70,15 +70,19 @@ diff and changed paths. These outputs carry candidate evidence for a later
 decision. The local tools have no publication operation.
 
 Exec rebuilds the selected tree in its own disposable overlay and verifies the
-replayed Git tree ID before checking. It materializes the staged file bytes and
-removes the temporary Git metadata before launching the check. The caller
-selects a named profile. The host fixes the executable and arguments and may
-provide a pinned, read-only Cargo cache for offline checks. Linux uses
+replayed Git tree ID before checking. It materializes the staged file bytes in a
+separate worktree. The check receives that worktree as its working directory with
+a fresh offline environment. The Git setup directory and its environment stay
+with the setup commands. The caller selects a named profile. The host fixes the
+executable and arguments and may provide a pinned, read-only Cargo cache at
+`CARGO_HOME`. Linux uses
 Bubblewrap's isolated filesystem, network and PID namespaces. macOS uses a
 no-network Seatbelt profile with the executable, system runtime, writable
-overlay and optional read-only cache. Git needs metadata lookup on the overlay's
-ancestors to resolve its working directory and read-write access to the literal
-`/dev/null` device. macOS profiles run a single process. All commands share the
+overlay and optional read-only cache. The profile grants metadata lookup on the
+ancestors of those directories and read-write access to the literal `/dev/null`
+device for Git. macOS profiles run a single process and must declare the actual
+executable. For example, declare `/bin/bash` directly for a Bash check, since the
+system `/bin/sh` launcher delegates to another executable. All commands share the
 call's deadline and cancellation, and each call disposes of its overlay after
 settlement.
 
