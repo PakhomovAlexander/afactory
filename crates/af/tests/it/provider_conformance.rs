@@ -119,6 +119,14 @@ else:
         reply = json.dumps({'schema':'af.worker-reply/1','outputs':{
             'capitalized':[{'text':note['payload']['text'].upper(),
                             'source_artifact_ids':[note['artifact_id']]}]}})
+        framing = pathlib.Path(sys.argv[0]).with_name('kimi-reply-framing')
+        if framing.exists():
+            reply = {
+                'mixed': 'Explanation before the reply.\n' + reply,
+                'multiple': reply + '\n' + reply,
+                'truncated': '```json\n' + reply,
+                'fenced': '```json\n' + reply + '\n```',
+            }[framing.read_text()]
     print(json.dumps({'role':'assistant','content':reply}))
 "#
     .replace("ADMISSION_PROBE", &json!(probe).to_string())

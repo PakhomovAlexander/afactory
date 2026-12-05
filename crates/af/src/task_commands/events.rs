@@ -1,5 +1,5 @@
-//! `af task events ID` (ADR-0250): a Task's log as JSON lines, one `af/task-event@5` document per
-//! event the Store recorded, followed until the Task settles and ended by one terminal record.
+//! `af task events ID` (ADR-0250): a Task's log as JSON lines, followed until the Task settles.
+//! The v5 line and terminal contracts retain their meaning. A v2 Provider event uses a v6 line.
 //! Every line is read from the Task's own log and projection, never from a second record: an
 //! event's `sequence` is the Store's, so the stream is gap-free and `--after N` resumes it.
 
@@ -199,8 +199,12 @@ fn entry(
             line.at_unix_ms = retry.now_unix_ms;
             line.change = TaskEventChangeV1::GateRetried;
         }
-        EventType::TaskProviderEventV2 => {
-            let provider: af_contracts::task::provider_event::TaskProviderEventV2 = payload(event)?;
+        EventType::TaskProviderEventV1 | EventType::TaskProviderEventV2 => {
+            let provider = af_store::store::task::read_provider_event(event)
+                .map_err(|error| error.to_string())?;
+            if event.event_type == EventType::TaskProviderEventV2 {
+                line.schema = TASK_EVENT_V6.into();
+            }
             line.at_unix_ms = provider.now_unix_ms;
             line.change = TaskEventChangeV1::ProviderEvent;
             line.detail = Some(kind_of(&provider.event)?);

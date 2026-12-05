@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:task-event:6",
+  "title": "Task Provider event af/task-event@6",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "record",
+    "schema",
+    "task_id",
+    "sequence",
+    "event_id",
+    "event_type",
+    "at_unix_ms",
+    "change",
+    "detail",
+    "node",
+    "attempt_id",
+    "result",
+    "charged_tokens"
+  ],
+  "properties": {
+    "record": {
+      "const": "event"
+    },
+    "schema": {
+      "const": "af/task-event@6"
+    },
+    "task_id": {
+      "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
+    },
+    "sequence": {
+      "$ref": "#/$defs/sequence"
+    },
+    "event_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{26}$"
+    },
+    "event_type": {
+      "const": "TaskProviderEvent@2"
+    },
+    "at_unix_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "change": {
+      "const": "provider_event"
+    },
+    "detail": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9_]*$"
+    },
+    "node": {
+      "$ref": "#/$defs/text"
+    },
+    "attempt_id": {
+      "$ref": "#/$defs/text"
+    },
+    "result": {
+      "type": "null"
+    },
+    "charged_tokens": {
+      "type": "null"
+    }
+  },
+  "$defs": {
+    "sequence": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "text": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "pattern": "\\S"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  }
+}

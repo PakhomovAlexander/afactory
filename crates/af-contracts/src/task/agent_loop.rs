@@ -23,6 +23,7 @@ pub const TASK_CANCELLED_V3: &str = "af/task-cancelled@3";
 pub const TASK_RUN_PROCESS_V1: &str = "af/task-run-process@1";
 pub const TASK_CANCEL_REQUEST_V1: &str = "af/task-cancel-request@1";
 pub const TASK_EVENT_V5: &str = "af/task-event@5";
+pub const TASK_EVENT_V6: &str = "af/task-event@6";
 
 /// The longest text a document carries in one field: a reviewer's evidence, an evaluator's
 /// reason or a host name. Longer text is cut by its writer, never refused by its reader.
@@ -683,7 +684,15 @@ pub struct TaskEventEntryV1 {
 
 impl TaskEventEntryV1 {
     pub fn validate(&self) -> Result<(), String> {
-        schema_is(&self.schema, TASK_EVENT_V5)?;
+        let provider_v2 = self.event_type == "TaskProviderEvent@2";
+        schema_is(
+            &self.schema,
+            if provider_v2 {
+                TASK_EVENT_V6
+            } else {
+                TASK_EVENT_V5
+            },
+        )?;
         require(
             is_name(&self.task_id)
                 && self.sequence <= crate::json::SAFE_INTEGER_MAX as u64
@@ -697,7 +706,12 @@ impl TaskEventEntryV1 {
             "A Task event names its Task, its sequence, the Store's event ID and its time",
         )?;
         require(
-            self.event_type == self.change.event_type(),
+            self.event_type
+                == if self.change == TaskEventChangeV1::ProviderEvent && !provider_v2 {
+                    "TaskProviderEvent@1"
+                } else {
+                    self.change.event_type()
+                },
             "A Task event's change is one its Store event type records",
         )?;
         require(

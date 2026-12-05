@@ -30,7 +30,7 @@ use af_contracts::{
 };
 use serde_json::{Value, json};
 
-const SCHEMAS: [&str; 287] = [
+const SCHEMAS: [&str; 293] = [
     "task-wake-traversal-v1.json",
     "task-wake-route-traversal-v1.json",
     "task-wake-pi-config-v1.json",
@@ -95,6 +95,7 @@ const SCHEMAS: [&str; 287] = [
     "task-detached-v4.json",
     "task-cancelled-v3.json",
     "task-event-v5.json",
+    "task-event-v6.json",
     "task-run-process-v1.json",
     "task-cancel-request-v1.json",
     "task-delivery-proof-v1.json",
@@ -166,6 +167,7 @@ const SCHEMAS: [&str; 287] = [
     "optimization-evaluation-v1.json",
     "experimental-slot-v2.json",
     TASK_INSPECTION_FILE,
+    "task-inspection-v24.json",
     "experiment-execution-plan-v3.json",
     "task-runtime-evidence-v1.json",
     "optimization-sources-v1.json",
@@ -259,6 +261,7 @@ const SCHEMAS: [&str; 287] = [
     "task-gate-decided-v1.json",
     "task-storage-sweep-v2.json",
     "task-execution-started-v1.json",
+    "task-provider-event-v1.json",
     "task-provider-event-v2.json",
     "task-delivery-record-v1.json",
     "task-invocation-v1.json",
@@ -296,7 +299,10 @@ const SCHEMAS: [&str; 287] = [
     "review-slice-v1.json",
     "reviewer-result-v2.json",
     "resolution-challenge-v1.json",
+    "cluster-direct-bundle-v4.json",
+    "cluster-direct-bundle-v5.json",
     "run-event-v6.json",
+    "run-event-v7.json",
     "backlog-batch-audit-v3.json",
     "backlog-assessment-v2.json",
     "backlog-collected-batch-v3.json",
@@ -1361,9 +1367,15 @@ fn current_contract_owners_and_retained_observation_schemas_are_explicit() {
     assert_eq!(
         versions,
         std::collections::BTreeMap::from([
+            // Provider-event containment and replay are covered by both wire generations below.
+            ("cluster-direct-bundle", vec![4, 5]),
             ("performance-executor-request", vec![1, 2, 3]),
             ("performance-executor-result", vec![2, 3]),
             ("provider-models", vec![2, 4, current_provider_models]),
+            ("run-event", vec![6, 7]),
+            ("task-event", vec![5, 6]),
+            ("task-inspection", vec![24, 25]),
+            ("task-provider-event", vec![1, 2]),
         ]),
         "additional coexisting schema versions need a concrete current owner and proof"
     );
@@ -2048,6 +2060,7 @@ fn run_event_schema_and_rust_vocabulary_are_identical() {
     let declared = schema["properties"]["type"]["enum"].as_array().unwrap();
     let rust: Vec<Value> = EventType::ALL
         .into_iter()
+        .filter(|event_type| event_type.envelope_schema() == RunEvent::SCHEMA)
         .map(|event_type| serde_json::to_value(event_type).unwrap())
         .collect();
     assert_eq!(declared, &rust);
@@ -3774,7 +3787,55 @@ fn a_provider_event_is_its_own_task_log_event() {
         })
         .unwrap();
         assert_eq!(wire["type"], "TaskProviderEvent@2");
-        assert_valid("run-event-v6.json", &wire);
+        assert_valid("run-event-v7.json", &wire);
+        assert_invalid("run-event-v6.json", &wire, "a v7 Provider record");
+        let mut bundle = json!({
+            "schema": "af/cluster-direct-bundle@5",
+            "binding": {"kind": "input"},
+            "events": [wire.clone()],
+            "objects": {}
+        });
+        assert_valid("cluster-direct-bundle-v5.json", &bundle);
+        bundle["schema"] = json!("af/cluster-direct-bundle@4");
+        assert_invalid(
+            "cluster-direct-bundle-v4.json",
+            &bundle,
+            "a v7 journal envelope in a v4 bundle",
+        );
+        let current: RunEvent = serde_json::from_value(wire.clone()).unwrap();
+        let mut wrong_envelope = wire.clone();
+        wrong_envelope["schema"] = json!(RunEvent::SCHEMA);
+        assert_invalid(
+            "run-event-v6.json",
+            &wrong_envelope,
+            "a v2 record under a v6 envelope",
+        );
+        assert!(serde_json::from_value::<RunEvent>(wrong_envelope).is_err());
+
+        let mut historical = value;
+        historical["schema"] = json!(TASK_PROVIDER_EVENT_V1);
+        let mut historical_wire = wire;
+        historical_wire["schema"] = json!(RunEvent::SCHEMA);
+        historical_wire["type"] = json!("TaskProviderEvent@1");
+        historical_wire["payload"] = historical.clone();
+        if matches!(event.event, ProviderEventV2::CappedReplyReask { .. }) {
+            assert_invalid(
+                "run-event-v6.json",
+                &historical_wire,
+                "a v1 claim carrying a certified charge",
+            );
+            assert!(
+                TaskProviderEventV2::read(EventType::TaskProviderEventV1, &historical).is_err()
+            );
+        } else {
+            assert_valid("run-event-v6.json", &historical_wire);
+            bundle["events"] = json!([historical_wire.clone()]);
+            assert_valid("cluster-direct-bundle-v4.json", &bundle);
+            let prior: RunEvent = serde_json::from_value(historical_wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(prior).unwrap(), historical_wire);
+            assert!(TaskProviderEventV2::read(EventType::TaskProviderEventV1, &historical).is_ok());
+        }
+        assert_eq!(current.event_type, EventType::TaskProviderEventV2);
     }
     let base = serde_json::to_value(TaskProviderEventV2::new(
         "cli-4242",

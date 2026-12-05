@@ -52,24 +52,25 @@ pub fn is_transition(event: &RunEvent) -> bool {
 }
 /// Whether `event` of a Task log is what an Attempt did about its Provider (ADR-0208).
 pub fn is_provider_event(event: &RunEvent) -> bool {
-    event.event_type == EventType::TaskProviderEventV2
+    matches!(
+        event.event_type,
+        EventType::TaskProviderEventV1 | EventType::TaskProviderEventV2
+    )
 }
 pub fn read_provider_event(
     event: &RunEvent,
 ) -> Result<af_contracts::task::provider_event::TaskProviderEventV2, StoreError> {
-    if event.event_type != EventType::TaskProviderEventV2 {
-        return Err(conflict("Expected a Task Provider event"));
-    }
-    let value: af_contracts::task::provider_event::TaskProviderEventV2 =
-        serde_json::from_value(event.payload.clone())?;
-    value.validate().map_err(conflict)?;
-    Ok(value)
+    af_contracts::task::provider_event::TaskProviderEventV2::read(event.event_type, &event.payload)
+        .map_err(conflict)
 }
 pub(super) fn encode_provider_event(
     value: &af_contracts::task::provider_event::TaskProviderEventV2,
 ) -> Result<(EventType, serde_json::Value), StoreError> {
     value.validate().map_err(conflict)?;
-    Ok((EventType::TaskProviderEventV2, serde_json::to_value(value)?))
+    Ok((
+        value.event_type().map_err(conflict)?,
+        serde_json::to_value(value)?,
+    ))
 }
 pub(super) fn encode_execution_started(
     value: &af_contracts::task::execution_started::TaskExecutionStartedV1,

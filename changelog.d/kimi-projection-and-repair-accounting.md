@@ -7,3 +7,8 @@
   per-invocation ceiling and the Task Store can charge both ceilings in advance. Provider usage
   remains unknown or incomplete as reported. See the
   [format repair decision](../docs/adr/2026-12-05-charge-certified-ceilings-before-format-repair.md).
+- Parse complete Kimi edit target lists, including quoted paths with spaces or literal percent
+  signs. Refuse ambiguous targets from incomplete projections before starting the Worker.
+- Enforce single-envelope Kimi replies through the signed Provider wrapper. Certified repair
+  records use versioned Task event, inspection and journal contracts while preserving historical
+  Provider records.

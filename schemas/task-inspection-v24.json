@@ -558,7 +558,7 @@
       }
     },
     "provider_events": {
-      "description": "What started Attempts did about their Provider without failing, in log order (ADR-0208): each `TaskProviderEvent@2` event of the Task's log with its sequence. Absent when there is none.",
+      "description": "What started Attempts did about their Provider without failing, in log order (ADR-0208): each `TaskProviderEvent@1` event of the Task's log with its sequence. Absent when there is none.",
       "type": "array",
       "minItems": 1,
       "items": {
@@ -575,7 +575,7 @@
             "maximum": 9007199254740991
           },
           "record": {
-            "$ref": "urn:af:schema:task-provider-event:2"
+            "$ref": "urn:af:schema:task-provider-event:1"
           }
         }
       }

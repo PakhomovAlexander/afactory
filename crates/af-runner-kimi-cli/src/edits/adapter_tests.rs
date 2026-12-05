@@ -30,7 +30,7 @@ impl Fixture {
                     fs::create_dir_all(destination.parent().unwrap()).unwrap();
                     fs::write(destination, text).unwrap();
                     Entry {
-                        path: (*path).into(),
+                        path: encode_path(path.as_bytes()),
                         content: cas.put(text.as_bytes()).unwrap(),
                         kind: EntryKind::File,
                         size: text.len() as u64,
@@ -86,6 +86,14 @@ exec /bin/cat "$root/response"
     }
 
     fn invoke(&self, goal: &str, changes: Vec<Value>) -> Result<Result<Vec<u8>, String>, String> {
+        self.invoke_requirements(json!({"text": goal}), changes)
+    }
+
+    fn invoke_requirements(
+        &self,
+        requirements: Value,
+        changes: Vec<Value>,
+    ) -> Result<Result<Vec<u8>, String>, String> {
         let request = WorkerRequest::new(
             "Return a typed report.",
             BTreeMap::from([
@@ -104,7 +112,7 @@ exec /bin/cat "$root/response"
                         artifact_id: digest_bytes(b"requirements"),
                         artifact_type: "af/Requirements@1".into(),
                         snapshot_id: None,
-                        payload: json!({"text": goal}),
+                        payload: requirements,
                     }],
                 ),
             ]),
@@ -247,6 +255,80 @@ fn incomplete_scan_includes_every_explicit_path_or_refuses_before_start() {
 }
 
 #[test]
+fn incomplete_scan_admits_full_operand_lists_and_canonical_paths() {
+    let first = "The reading room is open.\n";
+    let note = "Keep the existing note.\n";
+    let oversized = "z".repeat(MAX_BLOB_BYTES + 1);
+    let inputs = [
+        ("docs/a.md", first),
+        ("docs/b.md", note),
+        ("docs/100% ready.md", note),
+        ("oversized.txt", &oversized),
+    ];
+    for directive in [
+        "Edit docs/a.md and docs/b.md.",
+        "Update docs/a.md, docs/b.md, and \"docs/100% ready.md\".",
+        "File: \"docs/100%25%20ready.md\", docs/a.md and docs/b.md.",
+    ] {
+        let fixture = Fixture::new(&inputs);
+        let goal = format!(
+            "{directive} Replace \"The reading room is open\" with \"The reading room is closed\"."
+        );
+        let mut changes = vec![
+            replace_file("docs/a.md", first, "The reading room is closed.\n"),
+            replace_file("docs/b.md", note, "A revised note.\n"),
+        ];
+        if directive.contains('%') {
+            changes.push(replace_file("docs/100%25%20ready.md", note, "Ready.\n"));
+        }
+        let count = changes.len();
+        fixture.invoke(&goal, changes).unwrap().unwrap();
+        assert_eq!(fixture.presented().len(), count, "{directive}");
+        fixture.assert_contents("docs/b.md", "A revised note.\n");
+        if count == 3 {
+            fixture.assert_contents("docs/100% ready.md", "Ready.\n");
+        }
+    }
+
+    for (directive, error) in [
+        ("Edit docs/a.md. Edit \"docs/100%.md\".", "docs/100%25.md"),
+        (
+            "Edit docs/a.md, \"docs/missing file.md\" and docs/b.md.",
+            "docs/missing file.md",
+        ),
+        ("Edit docs/a.md or docs/b.md.", "unsupported edit directive"),
+        (
+            "Edit docs/a.md\nand docs/b.md.",
+            "unsupported edit directive",
+        ),
+        (
+            "Edit docs/a.md. Edit README and LICENSE.",
+            "cannot present requested file LICENSE",
+        ),
+        (
+            "Edit docs/a.md, docs/b.md and",
+            "unsupported edit directive",
+        ),
+        (
+            "Edit docs/a.md and \"docs/b.md",
+            "unsupported edit directive",
+        ),
+        (
+            "Edit docs/a.md, docs/b.md with the new wording.",
+            "unsupported edit directive",
+        ),
+    ] {
+        let fixture = Fixture::new(&inputs);
+        let goal = format!(
+            "{directive}\nReplace \"The reading room is open\" with \"The reading room is closed\"."
+        );
+        fixture.assert_unstarted(fixture.invoke(&goal, vec![]), error);
+        fixture.assert_contents("docs/a.md", first);
+        fixture.assert_contents("docs/b.md", note);
+    }
+}
+
+#[test]
 fn incomplete_scan_refuses_a_required_path_that_exceeds_the_prompt_budget() {
     let full_file = "x".repeat(MAX_FILE_BYTES);
     let oversized = "x".repeat(MAX_BLOB_BYTES + 1);
@@ -294,6 +376,51 @@ fn incomplete_selector_and_apply_count_the_same_source_tokens() {
     let fixture = Fixture::new(&[("guide.md", &duplicate), ("zz.txt", &oversized)]);
     fixture.assert_unstarted(fixture.invoke(&goal, vec![]), "selector 1 is ambiguous");
     fixture.assert_contents("guide.md", &duplicate);
+}
+
+#[test]
+fn report_help_calibration_on_5050_files_changes_one_line_with_an_offline_reply() {
+    const PATH: &str = "crates/af/src/cli.rs";
+    const SOURCE: &str = include_str!("../../../af/src/cli.rs");
+    const OLD: &str = "Report exact native Task accounting and Review history";
+    const NEW: &str = "Show recorded Task usage and review history";
+    let file_names: Vec<_> = (0..5048)
+        .map(|index| format!("background/{index:04}.txt"))
+        .collect();
+    let oversized = "x".repeat(MAX_BLOB_BYTES + 1);
+    let mut files = vec![(PATH, SOURCE), ("oversized.txt", oversized.as_str())];
+    files.extend(
+        file_names
+            .iter()
+            .map(|name| (name.as_str(), "Unrelated context.\n")),
+    );
+    assert_eq!(files.len(), 5050);
+    assert_eq!(SOURCE.matches(OLD).count(), 1);
+    let fixture = Fixture::new(&files);
+    let requirements = json!({
+        "text": "Clarify the description of af review report in its CLI help.",
+        "specification": {
+            "issue_text": format!("This private wording calibration changes exactly one description. The current first line of af review report --help is “{OLD}”. Replace it with “{NEW}”.")
+        }
+    });
+    let mut offset = (SOURCE.find(OLD).unwrap() + OLD.len() / 2).saturating_sub(MAX_SPAN_BYTES / 2);
+    while !SOURCE.is_char_boundary(offset) {
+        offset += 1;
+    }
+    let mut edit = replace_file(PATH, SOURCE, NEW);
+    edit["span"] = json!({"offset": offset, "before": OLD});
+    assert!(!fixture.root.path().join("prompt").exists());
+    fixture
+        .invoke_requirements(requirements, vec![edit])
+        .unwrap()
+        .unwrap();
+    // The only executable invoked is the fixture shell that reads the canned response.
+    let presented = fixture.presented();
+    assert_eq!(presented.len(), 1);
+    assert_eq!(presented[0]["path"], PATH);
+    assert_eq!(presented[0]["offset"], offset);
+    assert!(presented[0]["text"].as_str().unwrap().len() <= MAX_SPAN_BYTES);
+    fixture.assert_contents(PATH, &SOURCE.replacen(OLD, NEW, 1));
 }
 
 #[test]

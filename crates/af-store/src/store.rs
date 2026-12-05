@@ -50,12 +50,21 @@ fn event_envelope_conflict() -> StoreError {
 
 // The SQLite layout version binds the database to the RunEvent envelope. The row
 // carries the full identity so replay also refuses a mixed or damaged log.
-const EVENT_LAYOUT_VERSION: u32 = 6;
+const EVENT_LAYOUT_VERSION: u32 = 7;
+const LEGACY_EVENT_LAYOUT_VERSION: u32 = 6;
+
+const ENVELOPE_CHECK_V7: &str = "CHECK (envelope = CASE type WHEN 'TaskProviderEvent@2' THEN 'review.kernel/RunEvent@7' ELSE 'review.kernel/RunEvent@6' END)";
+static LEGACY_EVENT_TABLE: LazyLock<String> = LazyLock::new(|| {
+    EVENT_TABLE.replace(
+        ENVELOPE_CHECK_V7,
+        "CHECK (envelope = 'review.kernel/RunEvent@6')",
+    )
+});
 
 // SQLite stores each CREATE statement in sqlite_schema without IF NOT EXISTS
 // or the terminating semicolon. Keep the spelling of the AF-produced layout.
 const EVENT_TABLE: &str = "CREATE TABLE events (
-                 envelope       TEXT NOT NULL CHECK (envelope = 'review.kernel/RunEvent@6'),
+                 envelope       TEXT NOT NULL CHECK (envelope = CASE type WHEN 'TaskProviderEvent@2' THEN 'review.kernel/RunEvent@7' ELSE 'review.kernel/RunEvent@6' END),
                  run_id         TEXT    NOT NULL,
                  sequence       INTEGER NOT NULL,
                  event_id       TEXT    NOT NULL UNIQUE,
@@ -105,13 +114,24 @@ fn required_layout() -> impl Iterator<Item = &'static str> {
     std::iter::once(EVENT_TABLE)
         .chain(EVENT_AUXILIARY_LAYOUT.iter().copied())
         .chain(wake::SCHEMA.iter().copied())
+        .chain(wake::EVENT_TRIGGERS.iter().copied())
 }
 
-fn check_event_layout(conn: &Connection) -> Result<bool, StoreError> {
+#[derive(PartialEq, Eq)]
+enum EventLayout {
+    Empty,
+    Legacy,
+    Current,
+}
+
+fn check_event_layout(conn: &Connection) -> Result<EventLayout, StoreError> {
     static QUERY: LazyLock<String> = LazyLock::new(|| {
         let required_count = required_layout().count();
-        let definitions = (1..=required_count)
-            .map(|index| format!("?{index}"))
+        let legacy_table = required_count + 2;
+        let definitions = std::iter::once(format!(
+            "CASE (SELECT user_version FROM pragma_user_version) WHEN {LEGACY_EVENT_LAYOUT_VERSION} THEN ?{legacy_table} ELSE ?1 END"
+        ))
+            .chain((2..=required_count).map(|index| format!("?{index}")))
             .collect::<Vec<_>>()
             .join(", ");
         let writer = required_count + 1;
@@ -146,24 +166,27 @@ fn check_event_layout(conn: &Connection) -> Result<bool, StoreError> {
     // The provenance table is optional until the first append.
     let (version, empty, complete, writer_valid): (u32, bool, bool, bool) = conn.query_row(
         &QUERY,
-        rusqlite::params_from_iter(required_layout().chain(std::iter::once(writers::CREATE))),
+        rusqlite::params_from_iter(
+            required_layout().chain([writers::CREATE, LEGACY_EVENT_TABLE.as_str()]),
+        ),
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
     match (version, empty, complete, writer_valid) {
-        (0, true, _, _) => Ok(false),
-        (EVENT_LAYOUT_VERSION, _, true, true) => Ok(true),
+        (0, true, _, _) => Ok(EventLayout::Empty),
+        (LEGACY_EVENT_LAYOUT_VERSION, _, true, true) => Ok(EventLayout::Legacy),
+        (EVENT_LAYOUT_VERSION, _, true, true) => Ok(EventLayout::Current),
         _ => Err(event_envelope_conflict()),
     }
 }
 
 fn require_event_layout(conn: &Connection) -> Result<(), StoreError> {
-    if !check_event_layout(conn)? {
+    if check_event_layout(conn)? == EventLayout::Empty {
         return Err(event_envelope_conflict());
     }
     Ok(())
 }
 
-fn prepare_event_journal(conn: &Connection) -> Result<bool, StoreError> {
+fn prepare_event_journal(conn: &Connection) -> Result<EventLayout, StoreError> {
     use std::time::{Duration, Instant};
 
     // SQLite can skip its busy handler when two first openers both try to
@@ -715,7 +738,7 @@ impl EventStore {
         // FULL, not NORMAL: an accepted effect must survive process death, which is the entire
         // reason the log exists.
         conn.pragma_update(None, "synchronous", "FULL")?;
-        if !initialized {
+        if initialized != EventLayout::Current {
             Self::initialize_layout(&mut conn)?;
         }
         conn.set_db_config(checkpoint, false)?;
@@ -729,16 +752,37 @@ impl EventStore {
 
     fn initialize_layout(conn: &mut Connection) -> Result<(), StoreError> {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // A concurrent first opener may have installed the layout while we took the lock.
-        if check_event_layout(&tx)? {
-            return Ok(());
+        // A concurrent opener may have installed or upgraded the layout while we took the lock.
+        let layout = check_event_layout(&tx)?;
+        match layout {
+            EventLayout::Current => return Ok(()),
+            EventLayout::Empty => {
+                for definition in required_layout() {
+                    tx.execute(definition, [])?;
+                }
+                // The provenance marker is written with the first append.
+                tx.execute(writers::CREATE, [])?;
+            }
+            EventLayout::Legacy => {
+                tx.execute("ALTER TABLE events RENAME TO events_v6", [])?;
+                tx.execute(EVENT_TABLE, [])?;
+                // Carry historical envelopes, sequence numbers, payload bytes and IDs verbatim.
+                tx.execute("INSERT INTO events SELECT * FROM events_v6", [])?;
+                tx.execute("DROP TABLE events_v6", [])?;
+                // Dropping the renamed table removes its indexes and wake triggers.
+                for definition in EVENT_AUXILIARY_LAYOUT
+                    .iter()
+                    .take_while(|sql| sql.starts_with("CREATE INDEX"))
+                    .chain(wake::EVENT_TRIGGERS)
+                {
+                    tx.execute(definition, [])?;
+                }
+            }
         }
-        for definition in required_layout() {
-            tx.execute(definition, [])?;
-        }
-        // The table only: this release's marker is written with its first appended event.
-        tx.execute(writers::CREATE, [])?;
         tx.pragma_update(None, "user_version", EVENT_LAYOUT_VERSION)?;
+        if layout == EventLayout::Legacy && check_event_layout(&tx)? != EventLayout::Current {
+            return Err(event_envelope_conflict());
+        }
         tx.commit()?;
         Ok(())
     }
@@ -826,6 +870,7 @@ impl EventStore {
                             | EventType::TaskGateDecidedV1
                             | EventType::TaskExecutionStartedV1
                             | EventType::TaskGateRetriedV1
+                            | EventType::TaskProviderEventV1
                             | EventType::TaskProviderEventV2
                     )
                 {
@@ -986,6 +1031,7 @@ impl EventStore {
                     | EventType::TaskGateDecidedV1
                     | EventType::TaskExecutionStartedV1
                     | EventType::TaskGateRetriedV1
+                    | EventType::TaskProviderEventV1
                     | EventType::TaskProviderEventV2
             )
         }) && task_permit.is_none()
@@ -1282,7 +1328,7 @@ impl EventStore {
             // exact failure the publication ordering exists to prevent, on the read side.
             let (mut event, raw_sequence, refs, payload, envelope) =
                 row.map_err(StoreError::from)?;
-            if envelope != RunEvent::SCHEMA {
+            if envelope != event.event_type.envelope_schema() {
                 return Err(event_envelope_conflict().into());
             }
             *bytes = bytes.saturating_add(payload.len() as u64);
@@ -1570,7 +1616,7 @@ fn insert_preverified_events(
                 event.correlation_id,
                 refs,
                 payload,
-                RunEvent::SCHEMA,
+                event.event_type.envelope_schema(),
             ],
         )
         .map_err(|e| match e {
@@ -2203,7 +2249,7 @@ mod tests {
             ),
             (
                 "missing envelope check",
-                EVENT_TABLE.replace(" CHECK (envelope = 'review.kernel/RunEvent@6')", ""),
+                EVENT_TABLE.replace(ENVELOPE_CHECK_V7, ""),
             ),
         ] {
             let directory = tempfile::tempdir().unwrap();
@@ -2348,7 +2394,7 @@ mod tests {
             let conn = Connection::open(&path).unwrap();
             conn.pragma_update(None, "journal_mode", "WAL").unwrap();
             conn.execute(
-                &EVENT_TABLE.replace(RunEvent::SCHEMA, "review.kernel/RunEvent@5"),
+                &LEGACY_EVENT_TABLE.replace(RunEvent::SCHEMA, "review.kernel/RunEvent@5"),
                 [],
             )
             .unwrap();
@@ -2425,6 +2471,92 @@ mod tests {
         let reader = EventStore::open_read_only(&path).unwrap();
         assert_eq!(reader.replay("run").unwrap(), [event]);
         assert_eq!(reader.writer_releases().unwrap(), [writers::AF_VERSION]);
+    }
+
+    #[test]
+    fn opens_historical_provider_events_and_appends_v2_without_rewriting_history() {
+        use af_contracts::task::provider_event::{
+            ProviderEventV2, TASK_PROVIDER_EVENT_V1, TaskProviderEventV2,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.sqlite");
+        let cas = Cas::open(directory.path().join("cas")).unwrap();
+        let provider_event = |event| {
+            TaskProviderEventV2::new(
+                "fixture",
+                1,
+                123,
+                "01jd8m4qz9k7v3n2p6r8t0w200",
+                "root.nodes.write",
+                event,
+            )
+        };
+        let mut old = provider_event(ProviderEventV2::AdmissionReprobed { category: None });
+        old.schema = TASK_PROVIDER_EVENT_V1.into();
+        let previous_payload = serde_json::to_string(&old).unwrap();
+
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(&LEGACY_EVENT_TABLE, []).unwrap();
+            for sql in required_layout().skip(1) {
+                conn.execute(sql, []).unwrap();
+            }
+            conn.pragma_update(None, "user_version", LEGACY_EVENT_LAYOUT_VERSION)
+                .unwrap();
+            conn.execute(
+                "INSERT INTO events (envelope,run_id,sequence,event_id,type,occurred_at,artifact_refs,payload)
+                 VALUES (?1,'provider-fixture',0,?2,'TaskProviderEvent@1','2026-12-05T00:00:00Z','[]',?3)",
+                params![RunEvent::SCHEMA, derive_event_id("provider-fixture", 0), previous_payload],
+            ).unwrap();
+        }
+        let reader = EventStore::open_unchanged(&path).unwrap();
+        let historical = reader.replay("provider-fixture").unwrap();
+        assert_eq!(historical[0].event_type, EventType::TaskProviderEventV1);
+        drop(reader);
+
+        let mut store = EventStore::open(&path).unwrap();
+        let current = provider_event(ProviderEventV2::CappedReplyReask {
+            ceiling_tokens: 100,
+            raw_reply_id: cas.put(b"invalid reply").unwrap(),
+            reask_id: cas.put(b"repair request").unwrap(),
+        });
+        let payload = serde_json::to_value(current).unwrap();
+        af_contracts::event::validate_event_payload(EventType::TaskProviderEventV2, &payload)
+            .unwrap();
+        let transaction = store.conn.transaction().unwrap();
+        let mut written = insert_events(
+            &transaction,
+            &cas,
+            "provider-fixture",
+            &[NewEvent::new(EventType::TaskProviderEventV2, payload)],
+            1,
+        )
+        .unwrap();
+        transaction.commit().unwrap();
+        let written = written.pop().unwrap();
+        let reopened = store.reopen(std::time::Duration::ZERO).unwrap();
+        assert_eq!(
+            reopened.replay("provider-fixture").unwrap(),
+            [historical[0].clone(), written]
+        );
+        let (old_envelope, old_payload): (String, String) = reopened
+            .conn
+            .query_row(
+                "SELECT envelope, payload FROM events WHERE sequence=0",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(old_envelope, RunEvent::SCHEMA);
+        assert_eq!(old_payload, previous_payload);
+        let new_envelope: String = reopened
+            .conn
+            .query_row("SELECT envelope FROM events WHERE sequence=1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(new_envelope, RunEvent::PROVIDER_V2_SCHEMA);
     }
 
     #[test]

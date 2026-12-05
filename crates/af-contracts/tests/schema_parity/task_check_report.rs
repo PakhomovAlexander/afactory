@@ -281,7 +281,7 @@ fn a_gate_retry_event_names_its_lease_result_and_failed_gates() {
     }
 }
 
-/// `af task show --json` (`af/task-inspection@24`) carries a gate's evidence under `gate`
+/// `af task show --json` (`af/task-inspection@25`) carries a gate's evidence under `gate`
 /// beside its summary: each check node's latest check report, as recorded, and every gate
 /// retry of the Task's log (here a retry whose writer was lost before its check finished).
 /// Both are optional, never empty, and hold only those two shapes.

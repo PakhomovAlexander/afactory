@@ -862,6 +862,13 @@ impl CurrentTaskProviderAdapter {
         let mut current = self.current.lock().expect("Task Provider adapter");
         availability::check(&current.0.spec)?;
         if !is_executable(&current.0.program) {
+            // A replacement has no authority to spend under the captured adapter's ceiling.
+            if current.1.certified_invocation_ceiling().is_some() {
+                return Err(
+                    "Captured Provider executable with a certified invocation ceiling is missing"
+                        .into(),
+                );
+            }
             if current.0.spec.kind.is_sdk() {
                 return Err("Captured Pi Node executable is missing; restore the installed executable or replan with the intended installation".into());
             }
@@ -918,6 +925,12 @@ impl WorkerModelAdapter for CurrentTaskProviderAdapter {
     }
     fn provider_kind(&self) -> &'static str {
         self.native_kind().name()
+    }
+    fn strict_reply_framing(&self) -> bool {
+        self.native().strict_reply_framing()
+    }
+    fn certified_invocation_ceiling(&self) -> Option<std::num::NonZeroU64> {
+        self.native().certified_invocation_ceiling()
     }
     fn model_settings(&self) -> Option<(String, String)> {
         self.native().model_settings()

@@ -712,3 +712,46 @@ fn event_stream_lines_are_closed() {
         )],
     );
 }
+
+#[test]
+fn task_provider_event_lines_preserve_both_wire_versions() {
+    for (schema, path, event_type, detail, other) in [
+        (
+            TASK_EVENT_V5,
+            "task-event-v5.json",
+            "TaskProviderEvent@1",
+            "reply_reasked",
+            "task-event-v6.json",
+        ),
+        (
+            TASK_EVENT_V6,
+            "task-event-v6.json",
+            "TaskProviderEvent@2",
+            "capped_reply_reask",
+            "task-event-v5.json",
+        ),
+    ] {
+        let entry = TaskEventV1::Event(TaskEventEntryV1 {
+            schema: schema.into(),
+            task_id: "provider-repair".into(),
+            sequence: 3,
+            event_id: "a".repeat(26),
+            event_type: event_type.into(),
+            at_unix_ms: 100,
+            change: TaskEventChangeV1::ProviderEvent,
+            detail: Some(detail.into()),
+            node: Some("write".into()),
+            attempt_id: Some("01jd8m4qz9k7v3n2p6r8t0w200".into()),
+            result: None,
+            charged_tokens: None,
+        });
+        entry.validate().unwrap();
+        let mut wire = serde_json::to_value(entry).unwrap();
+        assert_valid(path, &wire);
+        assert_invalid(other, &wire, "other event line generation");
+        wire["event_type"] = json!("TaskTransition@7");
+        assert_invalid(path, &wire, "provider event relabelled as a transition");
+        let invalid: TaskEventV1 = serde_json::from_value(wire).unwrap();
+        assert!(invalid.validate().is_err());
+    }
+}

@@ -1,9 +1,11 @@
 //! Prompt-mode transport for host-mediated edits to an admitted source checkout.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -81,7 +83,7 @@ struct SpanEdit {
 
 struct CheckedEdit {
     directory: OwnedFd,
-    name: String,
+    name: OsString,
     existing: bool,
     replacement: Option<tempfile::NamedTempFile>,
 }
@@ -191,7 +193,7 @@ impl SourceEdits {
     fn check_edit(&self, edit: Edit, staging: &Path) -> Result<Option<CheckedEdit>, String> {
         let raw = decode_path(&edit.path);
         if !is_valid_repo_path(&edit.path)
-            || edit.path.contains(['%', '\\'])
+            || raw.contains(&b'\\')
             || encode_path(&raw) != edit.path
             || git_refuses_path(&raw, EntryKind::File)
             || edit.path.len() > 1024
@@ -218,10 +220,19 @@ impl SourceEdits {
                 parent
                     .split('/')
                     .filter(|part| !part.is_empty())
-                    .try_fold(fd, |fd, part| openat(fd, part, DIR_FLAGS, Mode::empty()))
+                    .try_fold(fd, |fd, part| {
+                        openat(
+                            fd,
+                            OsStr::from_bytes(&decode_path(part)),
+                            DIR_FLAGS,
+                            Mode::empty(),
+                        )
+                    })
             })
             .map_err(|e| format!("Cannot open Kimi source edit directory: {e}"))?;
 
+        let raw_name = decode_path(name);
+        let name = OsStr::from_bytes(&raw_name);
         let mut preimage = Vec::new();
         let mut range = 0..0;
         let permissions = match edit.before {

@@ -1638,7 +1638,7 @@ fn fold_task_event(
             .apply_gate_decision(cas, event, &value)?;
         return Ok(());
     }
-    if event.event_type == EventType::TaskProviderEventV2 {
+    if journal::is_provider_event(event) {
         let value = read_provider_event(event)?;
         state
             .as_mut()

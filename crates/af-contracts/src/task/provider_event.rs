@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{is_name, require, safe_number};
 
+pub const TASK_PROVIDER_EVENT_V1: &str = "af/TaskProviderEvent@1";
 pub const TASK_PROVIDER_EVENT_V2: &str = "af/TaskProviderEvent@2";
 
 /// The most retries one Attempt makes after transient Provider failures.
@@ -167,11 +168,33 @@ impl TaskProviderEventV2 {
         }
     }
 
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn event_type(&self) -> Result<crate::EventType, String> {
+        match self.schema.as_str() {
+            TASK_PROVIDER_EVENT_V1
+                if !matches!(self.event, ProviderEventV2::CappedReplyReask { .. }) =>
+            {
+                Ok(crate::EventType::TaskProviderEventV1)
+            }
+            TASK_PROVIDER_EVENT_V2 => Ok(crate::EventType::TaskProviderEventV2),
+            _ => Err(
+                "A Provider event needs its schema and a variant admitted by that version".into(),
+            ),
+        }
+    }
+
+    pub fn read(event_type: crate::EventType, payload: &serde_json::Value) -> Result<Self, String> {
+        let value: Self =
+            serde_json::from_value(payload.clone()).map_err(|error| error.to_string())?;
         require(
-            self.schema == TASK_PROVIDER_EVENT_V2,
-            "A Provider event needs its schema",
+            value.event_type()? == event_type,
+            "Provider event type and schema disagree",
         )?;
+        value.validate()?;
+        Ok(value)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.event_type()?;
         require(
             is_name(&self.writer)
                 && self.epoch > 0

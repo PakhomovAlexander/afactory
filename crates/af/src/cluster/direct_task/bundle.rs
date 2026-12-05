@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 
-use af_contracts::event::RunEvent;
+use af_contracts::event::{EventType, RunEvent};
 use af_contracts::task::event::TaskChangeV1;
 use af_store::store::task::{read_task_transition, task_run_id};
 use af_store::{Cas, EventStore};
@@ -22,6 +22,8 @@ const MAX_OBJECTS: usize = 25_000;
 enum Version {
     #[serde(rename = "af/cluster-direct-bundle@4")]
     V4,
+    #[serde(rename = "af/cluster-direct-bundle@5")]
+    V5,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -166,8 +168,16 @@ fn collect(
         }
         objects.insert(id, STANDARD.encode(bytes));
     }
+    let schema = if events
+        .iter()
+        .any(|event| event.event_type == EventType::TaskProviderEventV2)
+    {
+        Version::V5
+    } else {
+        Version::V4
+    };
     Ok(Bundle {
-        schema: Version::V4,
+        schema,
         binding,
         events,
         objects,
@@ -237,6 +247,14 @@ pub(super) fn unpack(
     check_package_size(&source)?;
     let bundle: Bundle =
         serde_json::from_reader(BufReader::new(source)).map_err(|error| error.to_string())?;
+    if matches!(bundle.schema, Version::V4)
+        && bundle
+            .events
+            .iter()
+            .any(|event| event.event_type == EventType::TaskProviderEventV2)
+    {
+        return Err("A v4 direct Task bundle cannot contain v7 RunEvents".into());
+    }
     if &bundle.binding != expected {
         return Err("The direct Task package is not bound to this assignment".into());
     }

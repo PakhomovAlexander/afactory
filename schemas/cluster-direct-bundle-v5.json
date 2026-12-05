@@ -1,0 +1,285 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:cluster-direct-bundle:5",
+  "title": "Bounded, exact native Task transport",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "binding",
+    "events",
+    "objects"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/cluster-direct-bundle@5"
+    },
+    "events": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "oneOf": [
+          {"$ref": "urn:review-kernel:schema:run-event:6"},
+          {"$ref": "urn:review-kernel:schema:run-event:7"}
+        ]
+      }
+    },
+    "objects": {
+      "type": "object",
+      "maxProperties": 25000,
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^sha256:[a-f0-9]{64}$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "contentEncoding": "base64"
+      }
+    },
+    "binding": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "input"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "input",
+            "compute"
+          ],
+          "properties": {
+            "kind": {
+              "const": "candidate"
+            },
+            "input": {
+              "$ref": "#/$defs/object"
+            },
+            "compute": {
+              "$ref": "#/$defs/worker"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "candidate",
+            "builder"
+          ],
+          "properties": {
+            "kind": {
+              "const": "gate"
+            },
+            "candidate": {
+              "$ref": "#/$defs/candidate"
+            },
+            "builder": {
+              "$ref": "#/$defs/worker"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "gate",
+            "answer",
+            "assignment"
+          ],
+          "properties": {
+            "kind": {
+              "const": "completion"
+            },
+            "gate": {
+              "$ref": "#/$defs/gate_result"
+            },
+            "answer": {
+              "$ref": "#/$defs/answer"
+            },
+            "assignment": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["worker", "generation"],
+              "properties": {
+                "worker": {"$ref": "#/$defs/worker"},
+                "generation": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "compute",
+        "package",
+        "snapshot"
+      ],
+      "properties": {
+        "compute": {
+          "$ref": "#/$defs/worker"
+        },
+        "package": {
+          "$ref": "#/$defs/object"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/digest"
+        }
+      }
+    },
+    "worker": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "worker",
+        "epoch",
+        "host",
+        "capability",
+        "os",
+        "arch"
+      ],
+      "properties": {
+        "schema": {
+          "const": "af/cluster-worker-presence@1"
+        },
+        "worker": {
+          "$ref": "#/$defs/label"
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "host": {
+          "$ref": "#/$defs/label"
+        },
+        "capability": {
+          "enum": [
+            "compute",
+            "build"
+          ]
+        },
+        "os": {
+          "$ref": "#/$defs/label"
+        },
+        "arch": {
+          "$ref": "#/$defs/label"
+        }
+      }
+    },
+    "object": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cluster",
+        "generation",
+        "namespace",
+        "version",
+        "content_id",
+        "length"
+      ],
+      "properties": {
+        "cluster": {
+          "$ref": "#/$defs/revision"
+        },
+        "generation": {
+          "$ref": "#/$defs/label"
+        },
+        "namespace": {
+          "$ref": "#/$defs/label"
+        },
+        "version": {
+          "$ref": "#/$defs/label"
+        },
+        "content_id": {
+          "$ref": "#/$defs/digest"
+        },
+        "length": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 268435456
+        }
+      }
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "label": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "revision": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,19}$"
+    },
+    "gate_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "candidate",
+        "builder",
+        "package",
+        "receipt",
+        "passed"
+      ],
+      "properties": {
+        "candidate": {
+          "$ref": "#/$defs/candidate"
+        },
+        "builder": {
+          "$ref": "#/$defs/worker"
+        },
+        "package": {
+          "$ref": "#/$defs/object"
+        },
+        "receipt": {
+          "$ref": "#/$defs/digest"
+        },
+        "passed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "answer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "result",
+        "choice"
+      ],
+      "properties": {
+        "schema": {
+          "const": "af/cluster-direct-decision@1"
+        },
+        "result": {
+          "$ref": "#/$defs/digest"
+        },
+        "choice": {
+          "enum": [
+            "accept",
+            "reject"
+          ]
+        }
+      }
+    }
+  }
+}

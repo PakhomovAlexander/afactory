@@ -391,7 +391,7 @@ fn prepared_task_opening_uses_current_output_contracts() {
             Some("af/task-event@5"),
             Some("review.kernel/RunEvent@6"),
             "review.kernel/RunEvent@6",
-            6,
+            7,
         )
     );
     assert_eq!(shown["task_id"], id);

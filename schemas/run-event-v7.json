@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:review-kernel:schema:run-event:7",
+  "title": "review.kernel/RunEvent@7 envelope",
+  "description": "A RunEvent envelope for a v2 Task Provider event.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "event_id",
+    "run_id",
+    "sequence",
+    "type",
+    "occurred_at",
+    "payload"
+  ],
+  "properties": {
+    "event_id": {
+      "$ref": "#/$defs/id"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sequence": {
+      "description": "Monotonic per-run sequence allocated by the single sequencer. Dense and gapless: a gap means loss, not reordering.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "type": {
+      "const": "TaskProviderEvent@2"
+    },
+    "occurred_at": {
+      "description": "Wall-clock observation, for humans and forensics. NOT an ordering authority — `sequence` is. Replay must never depend on this field.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "node_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "attempt_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "causation_id": {
+      "description": "The event this one was caused by. Absent for a run's first event.",
+      "$ref": "#/$defs/id"
+    },
+    "correlation_id": {
+      "description": "Subject this event is about across its lifetime, e.g. a Finding ID.",
+      "type": "string",
+      "minLength": 1
+    },
+    "artifact_refs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^sha256:[0-9a-f]{64}$"
+      }
+    },
+    "payload": {
+      "$ref": "urn:af:schema:task-provider-event:2"
+    },
+    "schema": {
+      "const": "review.kernel/RunEvent@7"
+    }
+  },
+  "$defs": {
+    "id": {
+      "description": "Monotonic sortable identifier (ULID-style), lowercase.",
+      "type": "string",
+      "pattern": "^[0-9a-z]{26}$"
+    }
+  }
+}

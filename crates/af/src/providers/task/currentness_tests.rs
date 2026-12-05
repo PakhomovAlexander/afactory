@@ -835,3 +835,187 @@ fn dispatch_refuses_unregistered_kinds_and_wrong_authority_before_spawning() {
         assert!(unspawned(directory.path()));
     }
 }
+
+#[test]
+fn signed_wrapper_passes_certified_allowances_to_both_repair_calls() {
+    use af_contracts::task::execution::TaskInvocationV1;
+    use af_runner::task::{
+        ModelCallPolicy, RemainingTokenAllowance, WorkerAccess, WorkerContract,
+        invoke_model_with_reask_accounting,
+    };
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU64;
+
+    struct CountedAdapter(Mutex<Vec<u64>>);
+
+    impl WorkerModelAdapter for CountedAdapter {
+        fn provider_kind(&self) -> &'static str {
+            "kimi"
+        }
+
+        fn model_settings(&self) -> Option<(String, String)> {
+            None
+        }
+
+        fn certified_invocation_ceiling(&self) -> Option<NonZeroU64> {
+            NonZeroU64::new(100)
+        }
+
+        fn invoke(
+            &self,
+            _: &Cas,
+            _: &Path,
+            _: Vec<u8>,
+            _: Duration,
+            _: WorkerAccess,
+            _: Option<&AtomicBool>,
+            _: &[(String, String)],
+        ) -> ModelWorkerReturn {
+            panic!("certified fixture requires an explicit allowance")
+        }
+
+        fn invoke_with_allowance(
+            &self,
+            _: &Cas,
+            _: &Path,
+            _: Vec<u8>,
+            _: Duration,
+            _: WorkerAccess,
+            _: Option<&AtomicBool>,
+            _: &[(String, String)],
+            allowance: RemainingTokenAllowance,
+            _: ReplyContract,
+        ) -> Result<ModelWorkerReturn, Unstarted> {
+            let mut calls = self.0.lock().unwrap();
+            assert!(allowance.tokens() <= self.certified_invocation_ceiling().unwrap().get());
+            calls.push(allowance.tokens());
+            let message = if calls.len() == 1 {
+                b"malformed first reply".to_vec()
+            } else {
+                br#"{"schema":"af.worker-reply/1","outputs":{"report":[{}]}}"#.to_vec()
+            };
+            Ok(ModelWorkerReturn {
+                notes: Default::default(),
+                message: Ok(message),
+                usage: None,
+                usage_observation: None,
+                raw_artifact_ids: vec![],
+                native_failure: None,
+            })
+        }
+    }
+
+    const CHILD: &str = "AF_SIGNED_CEILING_TEST_HOME";
+    let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let directory = crate::providers::fixture_fs::tempdir().unwrap();
+        let registry = directory.path().join("registry.toml");
+        crate::providers::fixture_fs::write(
+            &registry,
+            format!(
+                "version = {}\n[[providers]]\nid = 'fixture'\nkind = 'kimi'\nauth_dir = {:?}\n",
+                af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION,
+                directory.path().to_str().unwrap(),
+            ),
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "providers::task::currentness_tests::signed_wrapper_passes_certified_allowances_to_both_repair_calls"])
+            .env(CHILD, directory.path())
+            .env("AF_PROVIDERS_FILE", registry)
+            .env("HOME", directory.path())
+            .env("USER", "fixture")
+            .env("XDG_STATE_HOME", directory.path().join("state"))
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    };
+    let (program, _) = fixture(ProviderKind::Kimi, &root, "exit 99");
+    let identity = TaskProviderIdentity {
+        spec: configured_spec("fixture").unwrap(),
+        pi_ready: None,
+        binary: BinaryStamp::of(&program),
+        program,
+        principal_id: None,
+        auth_method: String::new(),
+        org: None,
+        cli_version: None,
+        probe_wall: None,
+        probe_path: sanitized_path(),
+        home: std::env::var_os("HOME"),
+        user: std::env::var_os("USER"),
+    };
+    let cas = Cas::open(root.join("cas")).unwrap();
+    let contract = WorkerContract::capture(
+        &cas,
+        json!({"type": "object"}),
+        BTreeMap::from([("report".into(), json!({"type":"object"}))]),
+    )
+    .unwrap();
+    let context_id = contract
+        .prepare(
+            &cas,
+            &TaskInvocationV1 {
+                node: "root.nodes.write".into(),
+                plan_id: format!("sha256:{}", "a".repeat(64)),
+                inputs: BTreeMap::new(),
+            },
+            &[],
+            "Return a report.",
+        )
+        .unwrap();
+    for reserved in [199, 200] {
+        let native = Arc::new(CountedAdapter(Mutex::new(Vec::new())));
+        let adapter = CurrentTaskProviderAdapter {
+            model: "fixture".into(),
+            effort: "default".into(),
+            resolve: |_| None,
+            current: Mutex::new((identity.clone(), native.clone())),
+        };
+        let committed = std::cell::Cell::new(false);
+        let commit = |event| {
+            assert_eq!(*native.0.lock().unwrap(), [100]);
+            assert!(matches!(
+                event,
+                ProviderEventV2::CappedReplyReask {
+                    ceiling_tokens: 100,
+                    ..
+                }
+            ));
+            committed.set(true);
+            Ok(())
+        };
+        let result = invoke_model_with_reask_accounting(
+            &cas,
+            &root,
+            &adapter,
+            &contract,
+            &context_id,
+            LOAD_SAFE_WALL,
+            WorkerAccess::ReadOnly,
+            None,
+            reserved,
+            &[],
+            ModelCallPolicy::RecoverWithinAttempt,
+            None,
+            Some(&commit),
+        );
+        if reserved == 200 {
+            assert!(result.reply.is_ok(), "{:?}", result.reply);
+            assert_eq!(*native.0.lock().unwrap(), [100, 100]);
+            assert!(committed.get());
+            assert!(!result.usage_observation.unwrap().charge_complete);
+        } else {
+            let error = result.reply.unwrap_err();
+            assert!(error.contains("do not fit the Attempt budget"), "{error}");
+            assert_eq!(*native.0.lock().unwrap(), [100]);
+            assert!(!committed.get());
+        }
+    }
+}

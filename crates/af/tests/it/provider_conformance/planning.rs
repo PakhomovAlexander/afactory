@@ -429,6 +429,67 @@ fn kimi_binds_the_selected_credential_and_refuses_a_changed_route() {
     assert_eq!(fs::read_to_string(prompts).unwrap().lines().count(), 2);
 }
 
+#[test]
+fn kimi_read_only_signed_worker_rejects_extra_or_incomplete_framing() {
+    let machine = Machine::new();
+    machine.install_cli(&af_runner_kimi_cli::PROVIDER);
+    write_kimi_profile(&machine.auth);
+    write_registry(
+        &machine.registry,
+        json!({
+            "id": ID, "kind": "kimi", "auth_dir": machine.auth,
+        }),
+    );
+    let model = kimi_selector(&machine.auth, KIMI_MODEL);
+    let fixture = Fixture {
+        id: ID,
+        kind: "kimi",
+        model: &model,
+        effort: "default",
+        distinct_principals: false,
+        projection: Projection::KernelOnly,
+    };
+    let path = std::env::join_paths([
+        machine.bin.as_path(),
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+    ])
+    .unwrap();
+    let calls = machine.bin.join("kimi-prompts");
+    for framing in ["mixed", "multiple", "truncated", "fenced"] {
+        fixture_fs::write(machine.bin.join("kimi-reply-framing"), framing).unwrap();
+        let repo = fixture.commit(&machine.root.path().join(framing));
+        let plan = document(&plan_task(&machine, &path, &repo), 0, TASK_INSPECTION_FILE);
+        let plan = plan["plan_id"].as_str().unwrap();
+        let run = task_command(
+            &machine,
+            &path,
+            &repo,
+            &["run", TASK, "--confirm-plan", plan],
+        );
+        let output = String::from_utf8_lossy(&run.stdout);
+        let error = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(
+            run.status.success(),
+            framing == "fenced",
+            "{framing}: {output} {error}"
+        );
+        assert_eq!(
+            fs::read_to_string(&calls).unwrap().lines().count(),
+            2,
+            "{framing}: {output} {error}"
+        );
+        fs::remove_file(&calls).unwrap();
+        let shown = document(
+            &task_command(&machine, &path, &repo, &["show", TASK]),
+            0,
+            TASK_INSPECTION_FILE,
+        );
+        assert_eq!(shown["unknown_usage_attempts"], 2, "{framing}: {shown}");
+        assert!(shown.get("provider_events").is_none(), "{framing}: {shown}");
+    }
+}
+
 fn run_kimi_task(machine: &Machine, path: &std::ffi::OsStr, repo: &Path, plan: &str) {
     let task = |args: &[&str]| task_command(machine, path, repo, args);
     let run = task(&["run", TASK, "--confirm-plan", plan]);
