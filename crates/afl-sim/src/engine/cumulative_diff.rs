@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use afl_ir::trust::VerifiedTrust;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use serde_json::Value;
@@ -50,11 +51,29 @@ impl Kind {
     }
 }
 
-pub(super) fn checked_paths(fixtures: Option<&Object>, args: &Object) -> StepResult<Vec<String>> {
+pub(super) fn checked_paths(
+    trust: &VerifiedTrust,
+    fixtures: Option<&Object>,
+    args: &Object,
+) -> StepResult<Vec<String>> {
+    let field = |key| args.get(key).and_then(Value::as_str);
+    let baseline = || {
+        denied(
+            "E0401",
+            "missing or mismatched authenticated repository capture",
+        )
+    };
+    let repo = field("repo").ok_or_else(baseline)?;
+    let base_ref = format!("refs/heads/{}", field("base_branch").ok_or_else(baseline)?);
+    let base_sha = field("base_sha").ok_or_else(baseline)?;
+    let head_sha = field("head_sha").ok_or_else(baseline)?;
+    if !trust.has_repository_capture(repo, &base_ref, base_sha, head_sha) {
+        return Err(baseline());
+    }
     let missing = || {
         denied(
             "E0401",
-            "signed path policy requires a verified cumulative diff",
+            "signed mutation requires a verified cumulative diff",
         )
     };
     let digest = args

@@ -120,19 +120,27 @@ impl Execution<'_> {
         let response = (!missing).then(|| mock.value.clone().unwrap_or_else(|| json!(mock.fields)));
         self.check_call_start(agent, wait)?;
         let endorsed = &operands["endorse_with"];
-        let verified_paths = if operands["protected_path_policy"].is_null() {
-            None
-        } else {
-            if self.trust.is_none() || endorsed.is_null() {
+        let verified_paths = if let Some(trust) = self.trust
+            && matches!(operation, "@af/git@1.open_pr@1" | "@af/git@1.merge@1")
+        {
+            if endorsed.is_null() {
                 return Err(denied(
                     "E0401",
-                    "signed path policy requires authenticated approval",
+                    "signed mutation requires authenticated approval",
                 ));
             }
             Some(super::cumulative_diff::checked_paths(
+                trust,
                 self.case.cumulative_diff_proofs.as_ref(),
                 &args,
             )?)
+        } else if !operands["protected_path_policy"].is_null() {
+            return Err(denied(
+                "E0401",
+                "signed path policy requires authenticated approval",
+            ));
+        } else {
+            None
         };
         if !endorsed.is_null() {
             let receipt = super::eval(endorsed, scope, frame)?;

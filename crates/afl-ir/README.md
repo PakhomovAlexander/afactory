@@ -289,7 +289,18 @@ applies AFL type wrappers before RFC 8785 JSON canonicalization. Every
 encode their elements and fields recursively. Union encoding follows the
 selected type, so an `Identifier` and `Text` with the same spelling have
 different signed bytes. Generic JCS keeps JSON numbers numeric. Version 2
-decision receipts retain their original bytes and pins.
+decision receipts retain their original bytes and Pins.
+
+The read-only `decision_archive::verify_signature` API takes exact original
+decision and Pin bytes, an independently obtained Pin digest, and the
+authenticated trust snapshot selected by the Pin's canonical trust digest
+and serial. The [offline decision Pin schema](../../schemas/afl-offline-decision-pin-v1.json)
+records the decision wire version alongside the source, IR, compiler,
+optimizer, closure, policy, trust, and environment identities. The
+archive API verifies the detached signature on the original JCS preimage
+under that version. It returns signature verification only. Approval of
+enhanced group or self-approval authority requires fresh version 3 signing
+in the live decision path.
 
 [RC1 simulation](../afl-sim/README.md) runs the identity IR offline with
 fixtures and provides a separate assertion exit code.

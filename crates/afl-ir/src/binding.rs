@@ -332,6 +332,44 @@ mod tests {
     }
 
     #[test]
+    fn signed_decision_v3_matches_independent_runtime_preimage() {
+        // The native approval runtime produced the expected bytes in
+        // fixtures/afl-approval/decision-preimage.jcs at b4de0d3e8a65868ea2805e3c5c34796a010e007f.
+        let actual = SignedDecision {
+            pin_digest: "sha256:64f46a7526a186d2346552453ae478ca51244674f5b21ba150bd483b39f7c812",
+            run_id: "run_example",
+            frame_key: "fk1:approve",
+            decide_step_id: "approve",
+            nonce: "n_example",
+            expires_at_ms: 1_796_472_000_000,
+            authority: DecisionAuthority {
+                group: "maintainers",
+                quorum: 1,
+                require_groups: &json!(["ci_owners"]),
+                all_of_groups: &json!([]),
+                exclude: &BTreeSet::new(),
+                allow_self_approval: false,
+            },
+            authorized_choices: &json!(["open_pr"]),
+            choice: "open_pr",
+            prompt_digest: "sha256:cf07194ee232eb531e15f690000d19846dea69cf05504782658afcfacb9228a2",
+            op_id: "@test/example@1.apply@1",
+            args_jcs: concat!(
+                r#"{"business_args":{"amount":{"$i64":"9223372036854775807"},"reviewer":"#,
+                r#"{"$principal":"principal:owner@example.test"}},"consumer_frame":"fk1:open","git":"#,
+                r#"null,"repository":"PakhomovAlexander/afactory","workflow":"reference"}"#,
+            ),
+        }
+        .canonical_v3()
+        .unwrap();
+        assert_eq!(actual.len(), 961);
+        assert_eq!(
+            actual,
+            include_str!("../tests/fixtures/signed-decision-v3-qualification.jcs.json")
+        );
+    }
+
+    #[test]
     fn canonical_json_preserves_number_type_and_uses_jcs_ordering_and_notation() {
         let args = json!({"\u{e000}": 9_007_199_254_740_992_i64, "\u{10000}": 1, "q": "\n\"",
             "numbers": [-0.0, 1e-7, 1e-6, 1e20, 1e21]});

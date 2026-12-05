@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use afl_ir::trust::{TrustAnchor, VerifiedTrust};
+use afl_ir::trust::{RepositoryCapture, TrustAnchor, VerifiedTrust};
 use serde::Deserialize;
 
 const HOST_ADMISSION: &str = "/etc/af/host-admission.toml";
@@ -17,6 +17,8 @@ struct Host {
     anchor: Option<TrustAnchor>,
     #[serde(default)]
     revoked_principals: BTreeSet<String>,
+    #[serde(default)]
+    simulation_repositories: Vec<RepositoryCapture>,
     #[serde(default, rename = "allow_unsafe_local_trust")]
     _allow_unsafe_local_trust: bool,
     #[serde(default, rename = "actors")]
@@ -58,11 +60,13 @@ pub(super) fn load(args: &TrustArgs) -> Result<Option<VerifiedTrust>, String> {
             .map_err(|error| format!("invalid trust anchor {}: {error}", path.display()))?;
         host.anchor = supplied.anchor;
         host.revoked_principals.extend(supplied.revoked_principals);
+        host.simulation_repositories
+            .extend(supplied.simulation_repositories);
     }
     let anchor = host.anchor.ok_or("trust requires an authenticated machine admission policy or an explicitly digest-pinned owner anchor")?;
     let bytes = read(path)?;
     VerifiedTrust::verify(&bytes, &anchor, &host.revoked_principals, now_ms())
-        .map(Some)
+        .map(|trust| Some(trust.with_host_repository_captures(host.simulation_repositories)))
         .map_err(|error| format!("trust {}: {error}", path.display()))
 }
 

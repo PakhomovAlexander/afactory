@@ -130,7 +130,7 @@ stay within signed scope and any supplied offline policy allowlist.
 A decision mock with a choice supplies `decision_proof` with schema
 `afl/sim-decision-proof@2` and a map of principals to detached signatures.
 Each signature covers the normative RFC 8785 `afl/signed-decision@3` object.
-The offline pin is the compiled IR digest. Simulation derives `run_id` as
+This simulation-only signing context binds the compiled IR digest. Simulation derives `run_id` as
 `run_` plus the SHA-256 hex of the canonical JSON object with `domain` set to
 `afl/sim-run@1` and fields `pin_digest`, `scenario`, `case`, `started_by`,
 `requested_by` (null when absent), `start_time`, `inputs`, and `seed`.
@@ -144,15 +144,40 @@ the digest of the sorted, unique excluded principals. The consumer's
 `args_jcs` is the canonical JSON string of the typed argument map. A standalone
 decision uses `@std/control@1.decide@1` with its typed `bindings` array.
 
-For a mutation subject to signed path policy, place the Git evidence in
-`cumulative_diff_proofs`, keyed by the SHA-256 digest of the canonical proof
-JSON. Each proof has schema `afl/sim-cumulative-diff@2`, `repo`, `base_sha`,
-`head_sha`, and `objects`. An object entry maps a Git object ID
-(`sha1:<hex>` or `sha256:<hex>`) to its `kind` (`commit`, `tree`, or `blob`) and
-`data` (unpadded base64url of the raw Git object payload). The receipt binds
-the proof digest as `diff_digest`. The simulator authenticates the commits
-and their complete root trees, including every referenced blob, then compares
-paths, modes and object IDs offline. A matching protected path, including a
-deletion, requires the signed protected group. Missing objects and unsupported
-tree entries such as submodules fail closed. The optional v1
-`bytestore_fixtures` field carries the deferred Arrow fixture data.
+For a signed `git.open_pr` or `git.merge` simulation, the operator must
+capture the repository identity, full base ref, and exact base and head
+commit IDs from a trusted repository before preparing the suite. For a
+local fixture, resolve the base ref and the selected head in the known
+checkout, and record those observations in the host admission file.
+Use the machine-controlled admission file or include the following table
+in the separately supplied owner anchor. The digest passed via
+`--trust-anchor-digest` must come from the capture step over the original
+anchor bytes.
+
+```toml
+[[simulation_repositories]]
+schema = "afl/sim-repository-capture@1"
+repo = "example/test-only"
+base_ref = "refs/heads/main"
+base_sha = "sha1:1111111111111111111111111111111111111111"
+head_sha = "sha1:2222222222222222222222222222222222222222"
+```
+
+These values must match the mutation arguments before the simulator
+processes the supplied Git objects. The
+[repository capture schema](../../schemas/afl-sim-repository-capture-v1.json)
+is independent of the suite's cumulative diff proof.
+
+Place the Git objects in `cumulative_diff_proofs`, keyed by the SHA-256
+digest of the canonical proof JSON. Each proof has schema
+`afl/sim-cumulative-diff@2`, `repo`, `base_sha`, `head_sha`, and
+`objects`. An object entry maps a Git object ID (`sha1:<hex>` or
+`sha256:<hex>`) to its `kind` (`commit`, `tree`, or `blob`) and `data`
+(unpadded base64url of the raw Git object payload). The receipt binds
+the proof digest as `diff_digest`. The simulator verifies the object hashes
+for the captured commits, their complete root trees, and referenced
+blobs before comparing paths, modes and object IDs offline. A matching
+protected path, including a deletion, requires the signed protected group.
+Missing objects and unsupported tree entries such as submodules fail
+closed. The optional v1 `bytestore_fixtures` field carries deferred Arrow
+fixture data.

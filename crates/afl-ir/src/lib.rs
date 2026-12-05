@@ -10,6 +10,7 @@ pub mod binding;
 mod catalog;
 mod compiler;
 mod control;
+pub mod decision_archive;
 mod expression;
 mod model;
 pub mod package;

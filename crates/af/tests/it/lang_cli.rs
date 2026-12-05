@@ -1859,6 +1859,86 @@ policy_admin_signatures = [{{signer = "test_admin", signature = "ed25519:{}"}}]
 }
 
 #[test]
+fn archive_verifies_original_decision_bytes_and_both_pinned_wire_versions() {
+    use afl_ir::{
+        decision_archive,
+        trust::{TrustAnchor, VerifiedTrust},
+    };
+
+    let fixture = TrustFixture::new();
+    let host: toml::Table = toml::from_str(&fixture.host("", &fixture.admin)).unwrap();
+    let anchor: TrustAnchor = host["anchor"].clone().try_into().unwrap();
+    let body = fixture.body();
+    let trust =
+        VerifiedTrust::verify(&fixture.sign(&body), &anchor, &Default::default(), 0).unwrap();
+    let archive = |pin_digest, pin: &[u8], preimage: &[u8], signature| {
+        decision_archive::verify_signature(
+            &trust,
+            pin_digest,
+            pin,
+            preimage,
+            "principal:test-owner",
+            signature,
+        )
+    };
+    let v2_pin = include_bytes!("../../../afl-ir/tests/fixtures/decision-archive-v2-pin.json");
+    let v3_pin = include_bytes!("../../../afl-ir/tests/fixtures/decision-archive-v3-pin.json");
+    let v2 = include_bytes!("../../../afl-ir/tests/fixtures/decision-archive-v2.jcs.json");
+    let v3 = include_bytes!("../../../afl-ir/tests/fixtures/decision-archive-v3.jcs.json");
+    let v2_sig = include_str!("../../../afl-ir/tests/fixtures/decision-archive-v2.sig");
+    let v3_sig = include_str!("../../../afl-ir/tests/fixtures/decision-archive-v3.sig");
+    let v2_pin_digest = "sha256:99d6edfc99fbcd9406aaf7356fa34a5920444dedb57272ef454ef12296f5c697";
+    let v3_pin_digest = "sha256:96bfb7993eecfc83874e05f142fb396a0dfc4486687907a828e09b8c00cc230d";
+    for (pin_digest, pin, preimage, signature, receipt_digest) in [
+        (
+            v2_pin_digest,
+            v2_pin.as_slice(),
+            v2.as_slice(),
+            v2_sig,
+            "7a325befb4ddc80386a38ecc726be4881570d2554faa94c50ea9bc076bf4185c",
+        ),
+        (
+            v3_pin_digest,
+            v3_pin.as_slice(),
+            v3.as_slice(),
+            v3_sig,
+            "686372ccc13a9e64f4d692950c95e22d008266a5a77787535ad2ef29f2f2dee0",
+        ),
+    ] {
+        valid(
+            &validator("afl-offline-decision-pin-v1.json"),
+            &serde_json::from_slice(pin).unwrap(),
+        );
+        assert_eq!(sha256_hex(preimage), receipt_digest);
+        archive(pin_digest, pin, preimage, signature).unwrap();
+
+        let mut noncanonical = preimage.to_vec();
+        noncanonical.push(b' ');
+        assert_eq!(
+            archive(pin_digest, pin, &noncanonical, signature).unwrap_err(),
+            "archived decision bytes are not canonical",
+        );
+    }
+    for result in [
+        archive(v2_pin_digest, v2_pin, v3, v3_sig),
+        archive(v3_pin_digest, v3_pin, v2, v2_sig),
+    ] {
+        assert_eq!(
+            result.unwrap_err(),
+            "archived decision version differs from original Pin"
+        );
+    }
+    assert_eq!(
+        archive(v3_pin_digest, v2_pin, v2, v2_sig).unwrap_err(),
+        "original decision Pin digest mismatch",
+    );
+    assert_eq!(
+        archive(v2_pin_digest, v2_pin, v2, v3_sig).unwrap_err(),
+        "invalid trust signature",
+    );
+}
+
+#[test]
 fn offline_compilation_authenticates_trust_and_applies_signed_ceilings() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -2665,57 +2745,60 @@ workflow hooks {
     assert_eq!(complete["active_ms"], 6);
 }
 
-// Build a real Git deletion without initializing a repository or writing any
-// objects. Git independently supplies the IDs the simulator must authenticate.
-fn git_deletion_evidence(root: &std::path::Path, path: &str) -> (String, String, Value) {
+// Capture the immutable object IDs from a disposable repository before authoring mocks.
+fn git_deletion_evidence(path: &str) -> (String, String, Value) {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use serde_json::{Map, json};
-    use std::{
-        io::Write,
-        process::{Command, Stdio},
-    };
+    use std::process::Command;
 
-    let mut objects = Map::new();
-    let mut object = |kind: &str, data: &[u8]| {
-        let mut child = Command::new("git")
-            .current_dir(root)
-            .env("GIT_DEFAULT_HASH", "sha1")
-            .args(["hash-object", "-t", kind, "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(repo.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+            ])
+            .args(args)
+            .output()
             .unwrap();
-        child.stdin.take().unwrap().write_all(data).unwrap();
-        let id = success(child.wait_with_output().unwrap()).trim().to_owned();
+        assert!(output.status.success(), "{args:?}: {}", err(&output));
+        output.stdout
+    };
+    let rev = |reference| {
+        String::from_utf8(git(&["rev-parse", reference]))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    git(&["init", "--object-format=sha1", "-b", "main"]);
+    let file = repo.path().join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "removed content\n").unwrap();
+    git(&["add", "--", path]);
+    git(&["commit", "-m", "base"]);
+    git(&["switch", "--detach"]);
+    git(&["rm", "--", path]);
+    git(&["commit", "-m", "sample deletion"]);
+    let base = rev("refs/heads/main");
+    let head = rev("HEAD");
+    let reachable =
+        String::from_utf8(git(&["rev-list", "--objects", "--no-object-names", "HEAD"])).unwrap();
+    let head_tree = rev("HEAD^{tree}");
+    let mut objects = Map::new();
+    for oid in reachable.lines().chain(std::iter::once(head_tree.as_str())) {
+        let kind = String::from_utf8(git(&["cat-file", "-t", oid])).unwrap();
+        let kind = kind.trim();
+        let bytes = git(&["cat-file", kind, oid]);
         objects.insert(
-            format!("sha1:{id}"),
-            json!({"kind": kind, "data": URL_SAFE_NO_PAD.encode(data)}),
+            format!("sha1:{oid}"),
+            json!({"kind": kind, "data": URL_SAFE_NO_PAD.encode(bytes)}),
         );
-        id
-    };
-    let tree_entry = |mode: &str, name: &str, oid: &str| {
-        let mut entry = format!("{mode} {name}\0").into_bytes();
-        entry.extend(
-            oid.as_bytes()
-                .chunks_exact(2)
-                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()),
-        );
-        entry
-    };
-    let mut oid = object("blob", b"removed content\n");
-    for (index, component) in path.rsplit('/').enumerate() {
-        let mode = if index == 0 { "100644" } else { "40000" };
-        oid = object("tree", &tree_entry(mode, component, &oid));
     }
-    let commit = |tree: &str, parent: Option<&str>| {
-        format!(
-            "tree {tree}\n{}author Fixture <fixture@example.test> 0 +0000\ncommitter Fixture <fixture@example.test> 0 +0000\n\nfixture\n",
-            parent.map_or_else(String::new, |id| format!("parent {id}\n"))
-        )
-    };
-    let base = object("commit", commit(&oid, None).as_bytes());
-    let empty = object("tree", b"");
-    let head = object("commit", commit(&empty, Some(&base)).as_bytes());
     (
         format!("sha1:{base}"),
         format!("sha1:{head}"),
@@ -2741,23 +2824,23 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
         .replace("protected_paths = []", "protected_paths = [\".github/**\"]\nprotected_group = \"ci_owners\"")
         .replace("allowed_ops = [\"fetch_pr\", \"merge\"]", "allowed_ops = [\"fetch_pr\", \"merge\"]\nprotected_paths = [\"build.rs\"]");
     let anchor = fixture.host("", &fixture.admin);
-    let digest = format!("sha256:{}", sha256_hex(anchor.as_bytes()));
-    std::fs::write(root.join("anchor.toml"), anchor).unwrap();
+    let anchor_digest = format!("sha256:{}", sha256_hex(anchor.as_bytes()));
+    std::fs::write(root.join("anchor.toml"), &anchor).unwrap();
     std::fs::write(
         root.join("policy.toml"),
         "schema = \"afl/policy@9\"\nallowed_repos = ['example/test-only']\n",
     )
     .unwrap();
-    let run = |verb, file| {
+    let run_with_anchor = |verb: &str, file: &str, anchor_name: &str, anchor_digest: &str| {
         let mut args = vec![
             verb,
             file,
             "--trust",
             "trust.toml",
             "--trust-anchor",
-            "anchor.toml",
+            anchor_name,
             "--trust-anchor-digest",
-            &digest,
+            anchor_digest,
             "--policy",
             "policy.toml",
         ];
@@ -2766,6 +2849,7 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
         }
         lang(root, &args)
     };
+    let run = |verb, file| run_with_anchor(verb, file, "anchor.toml", &anchor_digest);
     let write = |source: &str, body: &str| {
         std::fs::write(root.join("fixture.afl"), source).unwrap();
         std::fs::write(root.join("trust.toml"), fixture.sign(body)).unwrap();
@@ -2808,7 +2892,38 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
         let frame = decision["path"].as_str().unwrap();
         let repo = "example/test-only";
         let ordinary = "src/lib.rs";
-        let (base, head, objects) = git_deletion_evidence(root, path);
+        let (captured_base, head, objects) = git_deletion_evidence(path);
+        let base_ref = if evidence == "wrong base ref" {
+            "other"
+        } else {
+            "main"
+        };
+        let base = if evidence == "substituted valid base" {
+            &head
+        } else {
+            &captured_base
+        };
+        let capture = json!({
+            "schema": "afl/sim-repository-capture@1",
+            "repo": if evidence == "wrong captured repository" { "other/repository" } else { repo },
+            "base_ref": "refs/heads/main",
+            "base_sha": captured_base,
+            "head_sha": if evidence == "wrong captured head" { &captured_base } else { &head },
+        });
+        valid(&validator("afl-sim-repository-capture-v1.json"), &capture);
+        let mut anchor_with_capture: toml::Table = toml::from_str(&anchor).unwrap();
+        anchor_with_capture.insert(
+            "simulation_repositories".into(),
+            toml::Value::try_from(vec![capture]).unwrap(),
+        );
+        let encoded = toml::to_string(&anchor_with_capture).unwrap();
+        let capture = if evidence == "missing capture" {
+            &anchor
+        } else {
+            &encoded
+        };
+        let capture_digest = format!("sha256:{}", sha256_hex(capture.as_bytes()));
+        std::fs::write(root.join("captured-anchor.toml"), capture).unwrap();
         let mut diff = json!({
             "schema": "afl/sim-cumulative-diff@2", "repo": repo,
             "base_sha": base, "head_sha": head, "objects": objects,
@@ -2819,10 +2934,10 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
                 diff["objects"]
                     .as_object_mut()
                     .unwrap()
-                    .remove(&base)
+                    .remove(base)
                     .unwrap();
             }
-            "forged base" => diff["objects"][&base] = diff["objects"][&head].clone(),
+            "forged base" => diff["objects"][base] = diff["objects"][&head].clone(),
             _ => {}
         }
         // ASCII keys and JSON strings/objects permit independent JCS encoding.
@@ -2847,7 +2962,7 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
         let frame_key = format!("fk1:{frame}");
         let nonce = digest(json!([run_id, frame_key, frame, "0"]));
         let mut arguments = json!({
-            "repo": repo, "base_branch": "main", "pr_number": {"$i64":"1"},
+            "repo": repo, "base_branch": base_ref, "pr_number": {"$i64":"1"},
             "base_sha": {"$digest":base}, "head_sha": {"$digest":head},
             "diff_digest": {"$digest":diff_digest}, "review_summary": "approved fixture",
         });
@@ -2871,8 +2986,16 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
         if evidence == "wrong pin" {
             wire["pin_digest"] = json!(format!("sha256:{}", "0".repeat(64)));
         }
-        if evidence == "wrong version" {
+        if matches!(evidence, "wrong version" | "historical wire") {
             wire["schema"] = json!("afl/signed-decision@2");
+        }
+        if evidence == "historical wire" {
+            wire["authority"] = json!({
+                "role": "maintainer",
+                "group": authority["quorum"]["group"],
+                "quorum_k": {"$i64": authority["quorum"]["k"].to_string()},
+                "exclude_principals_digest": digest(json!([started_by])),
+            });
         }
         wire.sort_all_objects();
         let bytes = wire.to_string();
@@ -2895,7 +3018,7 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
             "diff": {
                 "title": "Fixture change", "changed_files_summary": ordinary,
                 "diff_ref": format!("artifact:{diff_digest}@text/x-patch:42"),
-                "base_branch": "main", "base_sha": base, "diff_digest": diff_digest,
+                "base_branch": base_ref, "base_sha": base, "diff_digest": diff_digest,
                 "contributors": [started_by], "touches_protected_paths": false,
             },
             "report": {"blockers": 0, "summary": "approved fixture"},
@@ -2925,7 +3048,23 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
         }
         valid(&validator("afl-sim-suite-v1.json"), &suite);
         std::fs::write(root.join("fixture.afl.sim.json"), suite.to_string()).unwrap();
-        let output = run("test", "fixture.afl");
+        if evidence == "unpinned capture" {
+            let output = run_with_anchor(
+                "test",
+                "fixture.afl",
+                "captured-anchor.toml",
+                &anchor_digest,
+            );
+            assert_eq!(output.status.code(), Some(3));
+            assert!(out(&output).contains("trust anchor digest mismatch"));
+            return;
+        }
+        let output = run_with_anchor(
+            "test",
+            "fixture.afl",
+            "captured-anchor.toml",
+            &capture_digest,
+        );
         assert!(
             output.status.success(),
             "{name}: {} {}",
@@ -2934,6 +3073,19 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
         );
         let report: Value = serde_json::from_str(&out(&output)).unwrap();
         let case = &report["suites"][0]["cases"][0];
+        if matches!(
+            evidence,
+            "missing capture"
+                | "wrong captured repository"
+                | "wrong base ref"
+                | "substituted valid base"
+                | "wrong captured head"
+        ) {
+            assert_eq!(
+                case["detail"],
+                "missing or mismatched authenticated repository capture"
+            );
+        }
         if evidence == "forged base" {
             assert!(
                 case["detail"]
@@ -3068,6 +3220,23 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
     ] {
         simulate(name, path, evidence, &[owner], status, error);
     }
+    for evidence in [
+        "missing capture",
+        "wrong captured repository",
+        "wrong base ref",
+        "substituted valid base",
+        "wrong captured head",
+        "unpinned capture",
+    ] {
+        simulate(
+            evidence,
+            ".github/workflows/check.yml",
+            evidence,
+            &[owner],
+            "failed",
+            Some("E0401"),
+        );
+    }
     let mut stripped: Value =
         serde_json::from_str(&std::fs::read_to_string(root.join("fixture.ir.json")).unwrap())
             .unwrap();
@@ -3127,6 +3296,14 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
         &[owner, second, ("principal:test-ci", &ci)],
         "succeeded",
         None,
+    );
+    simulate(
+        "protected approval requires fresh version-three signing",
+        "build.rs",
+        "historical wire",
+        &[owner, second, ("principal:test-ci", &ci)],
+        "failed",
+        Some("E0506"),
     );
     simulate(
         "protected missing CI approval",

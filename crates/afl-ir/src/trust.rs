@@ -103,6 +103,24 @@ struct Body {
 pub struct VerifiedTrust {
     body: Body,
     owners: OwnerGroups,
+    simulation_repositories: Vec<RepositoryCapture>,
+}
+
+/// A repository observation supplied by authenticated host admission.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryCapture {
+    schema: RepositoryCaptureSchema,
+    repo: String,
+    base_ref: String,
+    base_sha: String,
+    head_sha: String,
+}
+
+#[derive(Deserialize)]
+enum RepositoryCaptureSchema {
+    #[serde(rename = "afl/sim-repository-capture@1")]
+    V1,
 }
 
 impl VerifiedTrust {
@@ -165,7 +183,41 @@ impl VerifiedTrust {
         )?;
 
         let owners = verify_directory(&body, anchor, revoked)?;
-        Ok(Self { body, owners })
+        Ok(Self {
+            body,
+            owners,
+            simulation_repositories: Vec::new(),
+        })
+    }
+
+    /// Attach observations only after the caller has authenticated their containing
+    /// host admission document. Suite data and connector replies cannot supply these.
+    pub fn with_host_repository_captures(mut self, captures: Vec<RepositoryCapture>) -> Self {
+        self.simulation_repositories = captures;
+        self
+    }
+
+    pub fn has_repository_capture(
+        &self,
+        repo: &str,
+        base_ref: &str,
+        base_sha: &str,
+        head_sha: &str,
+    ) -> bool {
+        self.simulation_repositories.iter().any(|capture| {
+            let RepositoryCaptureSchema::V1 = capture.schema;
+            capture.repo == repo
+                && capture.base_ref == base_ref
+                && capture.base_sha == base_sha
+                && capture.head_sha == head_sha
+        })
+    }
+
+    pub(crate) fn check_archive_identity(&self, digest: &str, serial: i64) -> Result<()> {
+        if self.body.serial != serial || crate::digest(&canonical(&self.body)?) != digest {
+            return Err("archive trust differs from original Pin".into());
+        }
+        Ok(())
     }
 
     pub fn owners(&self) -> &OwnerGroups {
@@ -174,6 +226,15 @@ impl VerifiedTrust {
 
     /// Authenticate a proof from a principal admitted by this directory.
     pub fn verify_simulated_decision_signature(
+        &self,
+        signer: &str,
+        signature: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.verify_decision_signature(signer, signature, bytes)
+    }
+
+    pub(crate) fn verify_decision_signature(
         &self,
         signer: &str,
         signature: &str,
