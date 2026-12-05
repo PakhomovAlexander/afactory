@@ -160,6 +160,28 @@ pub(crate) struct Compiler<'s> {
     pub inline_expressions: usize,
 }
 
+pub(crate) fn check_rc1(program: &Program<'_>) -> Result<()> {
+    if let Some(feature) = program.deferred.first() {
+        return Err(error(
+            "E0901",
+            feature.span,
+            format!("{:?} is deferred beyond RC1", feature.kind),
+        ));
+    }
+    for declaration in &program.declarations {
+        if let DeclarationKind::Import { specifier, .. } = &declaration.kind
+            && catalog::deferred(&decode(specifier.kind, specifier.span)?)
+        {
+            return Err(error(
+                "E0901",
+                specifier.span,
+                "package is deferred beyond RC1",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn compile<'s>(
     program: &'s Program<'s>,
     file: &'s str,
@@ -169,13 +191,7 @@ pub(crate) fn compile<'s>(
     resolved_imports: &BTreeMap<String, String>,
     trust: Option<&'s crate::trust::VerifiedTrust>,
 ) -> Result<Compilation> {
-    if let Some(feature) = program.deferred.first() {
-        return Err(error(
-            "E0901",
-            feature.span,
-            format!("{:?} is deferred beyond RC1", feature.kind),
-        ));
-    }
+    check_rc1(program)?;
     let mut compiler = Compiler {
         imports: BTreeMap::new(),
         defaults: BTreeMap::new(),
@@ -199,13 +215,6 @@ pub(crate) fn compile<'s>(
         match &decl.kind {
             DeclarationKind::Import { specifier, alias } => {
                 let package = decode(specifier.kind, specifier.span)?;
-                if catalog::deferred(&package) {
-                    return Err(error(
-                        "E0901",
-                        specifier.span,
-                        "package is deferred beyond RC1",
-                    ));
-                }
                 if let Some(selector) = resolved_imports.get(&package) {
                     insert(&mut compiler.imports, alias, selector.clone())?;
                     continue;

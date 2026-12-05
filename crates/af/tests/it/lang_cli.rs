@@ -7,6 +7,70 @@ const QUICKSTART: &str = include_str!("../../../afl-lang/tests/fixtures/quicksta
 const MISSING: &str = include_str!("../../../afl-ir/tests/fixtures/missing-authorized-choices.afl");
 
 #[test]
+fn frozen_workflows_reach_the_public_stage_one_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source, supported) in [
+        (
+            "af-dev-issue",
+            include_str!("../../../afl-lang/tests/fixtures/af-dev-issue.afl"),
+            true,
+        ),
+        ("review-pipeline", REVIEW_SOURCE, true),
+        (
+            "autoresearch",
+            include_str!("../../../afl-lang/tests/fixtures/autoresearch.afl"),
+            false,
+        ),
+        (
+            "parquet-etl",
+            include_str!("../../../afl-lang/tests/fixtures/parquet-etl.afl"),
+            false,
+        ),
+        (
+            "podcast-episode",
+            include_str!("../../../afl-lang/tests/fixtures/podcast-episode.afl"),
+            false,
+        ),
+    ] {
+        let file = format!("{name}.afl");
+        std::fs::write(dir.path().join(&file), source).unwrap();
+        let output = lang(dir.path(), &["compile", &file, "--json"]);
+        if supported {
+            let compiled: Value = serde_json::from_str(&success(output)).unwrap();
+            valid(&validator("afl-compilation-v2.json"), &compiled);
+        } else {
+            assert_eq!(output.status.code(), Some(1), "{name}: {}", err(&output));
+            let diagnostic: Value = serde_json::from_str(&out(&output)).unwrap();
+            valid(&validator("afl-diagnostics-v1.json"), &diagnostic);
+            assert_eq!(diagnostic["diagnostics"][0]["code"], "E0901", "{name}");
+        }
+    }
+}
+
+#[test]
+fn frozen_arrow_maps_still_validate_under_the_v1_suite_schema() {
+    // These are both nonempty bytestore_fixtures maps projected unchanged from
+    // parquet-etl.afl.sim.json at 1c524b83fc49ad6826712cbfd7ca17035003292a.
+    let maps: Vec<Value> = serde_json::from_str(include_str!(
+        "../fixtures/afl-parquet-bytestore-fixtures.json"
+    ))
+    .unwrap();
+    assert_eq!(maps.len(), 2);
+    let schema = validator("afl-sim-suite-v1.json");
+    for map in maps {
+        assert_eq!(map.as_object().unwrap().len(), 3);
+        let mut suite = simulated_call_suite(
+            "parquet-etl.afl",
+            serde_json::json!({}),
+            serde_json::json!({"status": "succeeded"}),
+        );
+        suite["cases"][0]["bytestore_fixtures"] = map;
+        valid(&schema, &suite);
+        afl_sim::Suite::parse(&suite.to_string()).unwrap();
+    }
+}
+
+#[test]
 fn generated_reference_lists_the_offline_commands_and_their_effects() {
     use serde_json::json;
 
@@ -2601,6 +2665,64 @@ workflow hooks {
     assert_eq!(complete["active_ms"], 6);
 }
 
+// Build a real Git deletion without initializing a repository or writing any
+// objects. Git independently supplies the IDs the simulator must authenticate.
+fn git_deletion_evidence(root: &std::path::Path, path: &str) -> (String, String, Value) {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use serde_json::{Map, json};
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    let mut objects = Map::new();
+    let mut object = |kind: &str, data: &[u8]| {
+        let mut child = Command::new("git")
+            .current_dir(root)
+            .env("GIT_DEFAULT_HASH", "sha1")
+            .args(["hash-object", "-t", kind, "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(data).unwrap();
+        let id = success(child.wait_with_output().unwrap()).trim().to_owned();
+        objects.insert(
+            format!("sha1:{id}"),
+            json!({"kind": kind, "data": URL_SAFE_NO_PAD.encode(data)}),
+        );
+        id
+    };
+    let tree_entry = |mode: &str, name: &str, oid: &str| {
+        let mut entry = format!("{mode} {name}\0").into_bytes();
+        entry.extend(
+            oid.as_bytes()
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()),
+        );
+        entry
+    };
+    let mut oid = object("blob", b"removed content\n");
+    for (index, component) in path.rsplit('/').enumerate() {
+        let mode = if index == 0 { "100644" } else { "40000" };
+        oid = object("tree", &tree_entry(mode, component, &oid));
+    }
+    let commit = |tree: &str, parent: Option<&str>| {
+        format!(
+            "tree {tree}\n{}author Fixture <fixture@example.test> 0 +0000\ncommitter Fixture <fixture@example.test> 0 +0000\n\nfixture\n",
+            parent.map_or_else(String::new, |id| format!("parent {id}\n"))
+        )
+    };
+    let base = object("commit", commit(&oid, None).as_bytes());
+    let empty = object("tree", b"");
+    let head = object("commit", commit(&empty, Some(&base)).as_bytes());
+    (
+        format!("sha1:{base}"),
+        format!("sha1:{head}"),
+        Value::Object(objects),
+    )
+}
+
 #[test]
 fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups() {
     use serde_json::json;
@@ -2685,42 +2807,72 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
             .unwrap();
         let frame = decision["path"].as_str().unwrap();
         let repo = "example/test-only";
-        let base = format!("sha1:{}", "a".repeat(40));
-        let head = format!("sha1:{}", "b".repeat(40));
         let ordinary = "src/lib.rs";
-        let entry = format!("sha256:{}", "c".repeat(64));
+        let (base, head, objects) = git_deletion_evidence(root, path);
         let mut diff = json!({
-            "schema": "afl/sim-cumulative-diff@1", "repo": repo, "base_sha": base, "head_sha": head,
-            // Omit a protected path from the head to exercise cumulative deletions.
-            "base": { (path): entry }, "head": {},
+            "schema": "afl/sim-cumulative-diff@2", "repo": repo,
+            "base_sha": base, "head_sha": head, "objects": objects,
         });
-        if evidence == "wrong repository" {
-            diff["repo"] = json!("other/repository");
+        match evidence {
+            "wrong repository" => diff["repo"] = json!("other/repository"),
+            "missing object" => {
+                diff["objects"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(&base)
+                    .unwrap();
+            }
+            "forged base" => diff["objects"][&base] = diff["objects"][&head].clone(),
+            _ => {}
         }
-        // ASCII keys and only JSON strings/objects permit an independent JCS fixture.
-        diff.sort_all_objects();
-        let diff_digest = format!("sha256:{}", sha256_hex(diff.to_string().as_bytes()));
+        // ASCII keys and JSON strings/objects permit independent JCS encoding.
+        let digest = |mut value: Value| {
+            value.sort_all_objects();
+            format!("sha256:{}", sha256_hex(value.to_string().as_bytes()))
+        };
+        let diff_digest = digest(diff.clone());
         if evidence == "tampered evidence" {
-            diff["head"][ordinary] = json!(entry);
+            diff["head_sha"] = json!(base);
         }
         let started_by = "principal:test-requester";
         let start_time = "2026-01-01T00:00:00Z";
-        let mut authority = decision["operands"]["authority"].clone();
-        authority["exclude"] = json!([started_by]);
+        let inputs = json!({"repo":repo,"head_sha":head,"pr_number":1});
+        let pin = &compilation["ir"]["ir_digest"];
+        let run_digest = digest(json!({
+            "domain": "afl/sim-run@1", "pin_digest": pin,
+            "scenario": "fixture.afl", "case": name, "started_by": started_by,
+            "requested_by": null, "start_time": start_time, "inputs": inputs, "seed": 1,
+        }));
+        let run_id = format!("run_{}", &run_digest[7..]);
+        let frame_key = format!("fk1:{frame}");
+        let nonce = digest(json!([run_id, frame_key, frame, "0"]));
+        let mut arguments = json!({
+            "repo": repo, "base_branch": "main", "pr_number": {"$i64":"1"},
+            "base_sha": {"$digest":base}, "head_sha": {"$digest":head},
+            "diff_digest": {"$digest":diff_digest}, "review_summary": "approved fixture",
+        });
+        arguments.sort_all_objects();
+        let authority = &decision["operands"]["authority"];
         let mut wire = json!({
-            "schema": "afl/sim-decision-proof@1",
-            "ir_digest": compilation["ir"]["ir_digest"],
-            "frame": frame, "started_by": started_by, "start_time": start_time,
-            "requested_at_ms": 0, "choice": "approve", "authority": authority,
-            "operation": "@af/git@1.merge@1", "payload_digest": null,
-            "arguments": {
-                "repo": repo, "base_branch": "main", "pr_number": {"$i64":"1"},
-                "base_sha": {"$digest":base}, "head_sha": {"$digest":head},
-                "diff_digest": {"$digest":diff_digest}, "review_summary": "approved fixture",
-            }
+            "schema": "afl/signed-decision@3",
+            "pin_digest": pin,
+            "run_id": run_id, "frame_key": frame_key,
+            "decide_step_id": frame.rsplit('/').next().unwrap(), "nonce": format!("n_{}", &nonce[7..]),
+            "expires_at_ms": {"$i64": "1767312000000"},
+            "authority": {
+                "quorum": {"group": authority["quorum"]["group"], "k": {"$i64": authority["quorum"]["k"].to_string()}},
+                "require_groups": authority["require_groups"], "all_of_groups": authority["all_of_groups"],
+                "exclude_principals_digest": digest(json!([started_by])), "allow_self_approval": false,
+            },
+            "authorized_choices": ["approve"], "choice": "approve",
+            "prompt_digest": digest(json!({"prompt": null, "payload_digest": null})),
+            "consumer_binding": {"op_id": "@af/git@1.merge@1", "args_jcs": arguments.to_string()},
         });
         if evidence == "wrong pin" {
-            wire["ir_digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+            wire["pin_digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+        }
+        if evidence == "wrong version" {
+            wire["schema"] = json!("afl/signed-decision@2");
         }
         wire.sort_all_objects();
         let bytes = wire.to_string();
@@ -2751,7 +2903,7 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
         });
         if evidence != "missing signature" {
             mocks[frame]["decision_proof"] = json!({
-                "schema": "afl/sim-decision-proof@1", "signatures": signatures
+                "schema": "afl/sim-decision-proof@2", "signatures": signatures
             });
         }
         // The mock is loaded before path admission, but dispatch still requires the proof.
@@ -2764,12 +2916,12 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
         let case = &mut suite["cases"][0];
         case["name"] = json!(name);
         case["run_meta"] = json!({"started_by": started_by, "start_time": start_time});
-        case["inputs"] = json!({"repo":repo,"head_sha":head,"pr_number":1});
+        case["inputs"] = inputs;
         if let Some(error) = error {
             case["expect"]["error_code"] = json!(error);
         }
         if evidence != "missing evidence" {
-            case["bytestore_fixtures"] = json!({ (diff_digest): diff });
+            case["cumulative_diff_proofs"] = json!({ (diff_digest): diff });
         }
         valid(&validator("afl-sim-suite-v1.json"), &suite);
         std::fs::write(root.join("fixture.afl.sim.json"), suite.to_string()).unwrap();
@@ -2782,6 +2934,23 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
         );
         let report: Value = serde_json::from_str(&out(&output)).unwrap();
         let case = &report["suites"][0]["cases"][0];
+        if evidence == "forged base" {
+            assert!(
+                case["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Git object digest mismatch")
+            );
+        }
+        if evidence == "missing object" {
+            assert!(
+                case["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("missing Git object")
+            );
+        }
+
         assert_eq!(
             case["counts"]["remote_mutations"],
             u64::from(status == "succeeded"),
@@ -2853,6 +3022,27 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
             "wrong repository",
             "failed",
             Some("E0401"),
+        ),
+        (
+            "missing Git object",
+            "src/lib.rs",
+            "missing object",
+            "failed",
+            Some("E0401"),
+        ),
+        (
+            "re-signed fixture with an unauthenticated base commit",
+            ".github/workflows/check.yml",
+            "forged base",
+            "failed",
+            Some("E0401"),
+        ),
+        (
+            "cross-version signature",
+            "src/lib.rs",
+            "wrong version",
+            "failed",
+            Some("E0506"),
         ),
         (
             "missing signature",
@@ -3325,30 +3515,60 @@ workflow nested {
 }
 
 #[test]
-fn statement_branch_and_match_continue_to_the_pure_arm_result() {
+fn pure_arms_require_let_initializers_before_emit() {
     use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for dispatch in [
+        "branch true { true => { emit 7 } else => { emit 0 } }",
+        "match some(7) { some(n) => { emit n }, none => { emit 0 } }",
+    ] {
+        let source = format!(
+            r#"afl 1
+workflow nested {{
+  let result = branch true {{
+    true => {{
+      {dispatch}
+      emit 7
+    }}
+    else => {{ emit 0 }}
+  }}
+  outputs {{ result: result }}
+}}
+"#
+        );
+        std::fs::write(root.join("values.afl"), &source).unwrap();
+        let suite = simulated_call_suite("values.afl", json!({}), json!({"status":"succeeded"}));
+        std::fs::write(root.join("values.afl.sim.json"), suite.to_string()).unwrap();
+        for verb in ["compile", "test"] {
+            refuses(lang(root, &[verb, "values.afl"]), 1, "E0101");
+        }
+        let valid = source
+            .replace(dispatch, &format!("let inner = {dispatch}"))
+            .replace("      emit 7", "      emit inner");
+        compile_and_simulate_values(&valid, json!({}), json!({"result": 7}));
+    }
+}
+
+#[test]
+fn statement_dispatches_still_run_in_workflow_blocks() {
     compile_and_simulate_values(
         r#"afl 1
-workflow nested_statement {
-  let result = branch true {
-    true => {
-      branch true {
-        true => { let n = 1 }
-        else => { let n = 2 }
-      }
-      match some(3) {
-        some(n) => { let checked = n + 1 }
-        none => { let checked = 0 }
-      }
-      emit 7
-    }
-    else => { emit 0 }
+workflow normal_statements {
+  branch true {
+    true => { let n = 1 }
+    else => { let n = 2 }
   }
-  outputs { result: result }
+  match some(3) {
+    some(n) => { let checked = n + 1 }
+    none => { let checked = 0 }
+  }
+  outputs { result: 7 }
 }
 "#,
-        json!({}),
-        json!({"result": 7}),
+        serde_json::json!({}),
+        serde_json::json!({"result": 7}),
     );
 }
 

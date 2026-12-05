@@ -170,6 +170,9 @@
           "$ref": "#/$defs/Expect"
         },
         "bytestore_fixtures": {
+          "type": "object"
+        },
+        "cumulative_diff_proofs": {
           "type": "object",
           "propertyNames": {
             "pattern": "^sha256:[0-9a-f]{64}$"
@@ -230,29 +233,38 @@
     "CumulativeDiff": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["schema", "repo", "base_sha", "head_sha", "base", "head"],
+      "required": ["schema", "repo", "base_sha", "head_sha", "objects"],
       "properties": {
-        "schema": { "const": "afl/sim-cumulative-diff@1" },
+        "schema": { "const": "afl/sim-cumulative-diff@2" },
         "repo": { "type": "string" },
-        "base_sha": { "type": "string" },
-        "head_sha": { "type": "string" },
-        "base": { "$ref": "#/$defs/TreeEntries" },
-        "head": { "$ref": "#/$defs/TreeEntries" }
+        "base_sha": { "$ref": "#/$defs/GitObjectId" },
+        "head_sha": { "$ref": "#/$defs/GitObjectId" },
+        "objects": {
+          "type": "object",
+          "maxProperties": 10000,
+          "propertyNames": { "$ref": "#/$defs/GitObjectId" },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "data"],
+            "properties": {
+              "kind": { "enum": ["commit", "tree", "blob"] },
+              "data": { "type": "string", "pattern": "^[A-Za-z0-9_-]*$" }
+            }
+          }
+        }
       }
     },
-    "TreeEntries": {
-      "type": "object",
-      "additionalProperties": {
-        "type": "string",
-        "pattern": "^(sha1:[0-9a-f]{40}|sha256:[0-9a-f]{64})$"
-      }
+    "GitObjectId": {
+      "type": "string",
+      "pattern": "^(sha1:[0-9a-f]{40}|sha256:[0-9a-f]{64})$"
     },
     "DecisionProof": {
       "type": "object",
       "additionalProperties": false,
       "required": ["schema", "signatures"],
       "properties": {
-        "schema": { "const": "afl/sim-decision-proof@1" },
+        "schema": { "const": "afl/sim-decision-proof@2" },
         "signatures": {
           "type": "object",
           "additionalProperties": { "type": "string" }

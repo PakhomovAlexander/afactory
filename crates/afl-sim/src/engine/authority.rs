@@ -1,6 +1,10 @@
 use std::collections::BTreeSet;
 
-use afl_ir::{Opcode, OwnerGroups, distinct_signers};
+use afl_ir::{
+    Opcode, OwnerGroups,
+    binding::{self, DecisionAuthority, SignedDecision},
+    distinct_signers, source_digest,
+};
 use serde_json::{Value, json};
 
 use crate::{Object, Reason, Result, Status, fail, values};
@@ -76,6 +80,7 @@ impl Execution<'_> {
 
         self.event(frame, "decision_requested");
         let requested = self.clock.boot;
+        let requested_utc = self.clock.utc();
         self.fire_hooks(
             "on_decision_requested",
             op.path.rsplit('/').next().expect("decision has a name"),
@@ -135,29 +140,85 @@ impl Execution<'_> {
                     .decision_proof
                     .as_ref()
                     .ok_or_else(|| denied("E0506", "missing decision signatures"))?;
-                let crate::DecisionProofSchema::V1 = proof.schema;
+                let crate::DecisionProofSchema::V2 = proof.schema;
                 if proof.signatures.is_empty() {
                     return Err(denied("E0506", "missing decision signatures"));
                 }
-                let wire = json!({
-                    "schema": "afl/sim-decision-proof@1",
-                    "ir_digest": self.plan.ir.ir_digest,
-                    "frame": frame,
-                    "started_by": self.case.run_meta.started_by,
-                    "start_time": self.case.run_meta.start_time,
-                    "requested_at_ms": requested,
-                    "choice": choice,
-                    "authority": resolved_authority,
-                    "operation": binding["op_id"],
-                    "arguments": serde_json::from_str::<Value>(&bound_args).expect("canonical argument JSON"),
-                    "payload_digest": if args["payload_digest"].is_null() {
-                        Value::Null
+                let digest = |value: &Value| {
+                    binding::canonical(value)
+                        .map(|bytes| source_digest(&bytes))
+                        .map_err(|detail| denied("E0506", detail))
+                };
+                let pin = &self.plan.ir.ir_digest;
+                let meta = &self.case.run_meta;
+                let run_digest = digest(&json!({
+                    "domain": "afl/sim-run@1", "pin_digest": pin,
+                    "scenario": self.suite.scenario, "case": self.case.name,
+                    "started_by": meta.started_by, "requested_by": meta.requested_by,
+                    "start_time": meta.start_time, "inputs": self.case.inputs,
+                    "seed": self.report.seed,
+                }))?;
+                let run_id = format!("run_{}", &run_digest["sha256:".len()..]);
+                let frame_key = format!("fk1:{frame}");
+                let nonce_digest =
+                    digest(&json!([run_id, frame_key, op.path, requested.to_string()]))?;
+                let nonce = format!("n_{}", &nonce_digest["sha256:".len()..]);
+                let expires = args["expires_ms"]
+                    .as_i64()
+                    .and_then(|ttl| requested_utc.checked_add(ttl))
+                    .ok_or_else(|| denied("E0506", "decision expiry exceeds signed i64"))?;
+                let evaluate = |key: &str| {
+                    if args[key].is_null() {
+                        Ok(Value::Null)
                     } else {
-                        self.value(&args["payload_digest"], scope, &op.path)?
+                        self.value(&args[key], scope, &op.path)
+                    }
+                };
+                let prompt_digest = digest(&json!({
+                    "prompt": evaluate("prompt")?,
+                    "payload_digest": evaluate("payload_digest")?,
+                }))?;
+                let standalone_args;
+                let (op_id, args_jcs) = if let Some(op_id) = binding["op_id"].as_str() {
+                    (op_id, bound_args.as_str())
+                } else {
+                    let values = list(&args["bind"])
+                        .iter()
+                        .map(|arg| {
+                            let value = self.value(arg, scope, &op.path)?;
+                            binding::encode_v3(&arg["type"], &value)
+                                .map_err(|detail| fail("E0506", detail))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    standalone_args = binding::canonical(&json!({"bindings": values}))
+                        .map_err(|detail| denied("E0506", detail))?;
+                    ("@std/control@1.decide@1", standalone_args.as_str())
+                };
+                let bytes = SignedDecision {
+                    pin_digest: pin,
+                    run_id: &run_id,
+                    frame_key: &frame_key,
+                    decide_step_id: op.path.rsplit('/').next().expect("decision has a name"),
+                    nonce: &nonce,
+                    expires_at_ms: expires,
+                    authority: DecisionAuthority {
+                        group: quorum_name,
+                        quorum: authority["quorum"]["k"]
+                            .as_i64()
+                            .ok_or_else(|| denied("E0506", "decision quorum exceeds signed i64"))?,
+                        require_groups: &authority["require_groups"],
+                        all_of_groups: &authority["all_of_groups"],
+                        exclude: &excluded,
+                        allow_self_approval: authority["allow_self_approval"] == true,
                     },
-                });
-                let bytes =
-                    afl_ir::binding::canonical(&wire).map_err(|detail| denied("E0506", detail))?;
+                    authorized_choices: &args["authorized_choices"],
+                    choice,
+                    prompt_digest: &prompt_digest,
+                    op_id,
+                    args_jcs,
+                }
+                .canonical_v3()
+                .map_err(|detail| denied("E0506", detail))?;
                 for (signer, signature) in &proof.signatures {
                     trust
                         .verify_simulated_decision_signature(signer, signature, bytes.as_bytes())

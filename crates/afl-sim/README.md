@@ -128,20 +128,31 @@ supplies the simulation's owner groups. The suite's repository allowlist must
 stay within signed scope and any supplied offline policy allowlist.
 
 A decision mock with a choice supplies `decision_proof` with schema
-`afl/sim-decision-proof@1` and a map of principals to detached signatures.
-Each signature covers the JCS object with the schema, `ir_digest`, `frame`,
-`started_by`, `start_time`, `requested_at_ms`, `choice`, `authority`, `operation`,
-`arguments` and `payload_digest`. The authority object comes from the compiled
-decision with `exclude` resolved to the sorted, unique principals. The argument
-object uses the version 3 typed encoding. Operation and payload digest are
-null when absent. The proof is specific to offline simulation.
+`afl/sim-decision-proof@2` and a map of principals to detached signatures.
+Each signature covers the normative RFC 8785 `afl/signed-decision@3` object.
+The offline pin is the compiled IR digest. Simulation derives `run_id` as
+`run_` plus the SHA-256 hex of the canonical JSON object with `domain` set to
+`afl/sim-run@1` and fields `pin_digest`, `scenario`, `case`, `started_by`,
+`requested_by` (null when absent), `start_time`, `inputs`, and `seed`.
+The frame key is `fk1:` followed by the case's decision selector. The nonce is
+`n_` plus the SHA-256 hex of the canonical array of run ID, frame key,
+compiled decision path and request boot milliseconds (decimal string).
+The expiry is the request's virtual UTC milliseconds plus the decision timeout.
+The prompt digest covers the canonical object with the evaluated `prompt` and
+`payload_digest`, using null for absent fields. The signed authority includes
+the digest of the sorted, unique excluded principals. The consumer's
+`args_jcs` is the canonical JSON string of the typed argument map. A standalone
+decision uses `@std/control@1.decide@1` with its typed `bindings` array.
 
-For a mutation subject to signed path policy, put the complete simulated
-base and head trees in `bytestore_fixtures`. Each entry has schema
-`afl/sim-cumulative-diff@1`, the `repo`, `base_sha`, `head_sha` and two maps
-`base` and `head` from repository-relative path to tree entry digest. The
-entry's key is the SHA-256 digest of its canonical JSON. The receipt binds
-that digest as `diff_digest`. Simulation recomputes the changed paths from
-the two maps, including deletions, and requires the signed protected group
-when a verified path matches its policy. All evidence and effects stay within
-the offline fixture.
+For a mutation subject to signed path policy, place the Git evidence in
+`cumulative_diff_proofs`, keyed by the SHA-256 digest of the canonical proof
+JSON. Each proof has schema `afl/sim-cumulative-diff@2`, `repo`, `base_sha`,
+`head_sha`, and `objects`. An object entry maps a Git object ID
+(`sha1:<hex>` or `sha256:<hex>`) to its `kind` (`commit`, `tree`, or `blob`) and
+`data` (unpadded base64url of the raw Git object payload). The receipt binds
+the proof digest as `diff_digest`. The simulator authenticates the commits
+and their complete root trees, including every referenced blob, then compares
+paths, modes and object IDs offline. A matching protected path, including a
+deletion, requires the signed protected group. Missing objects and unsupported
+tree entries such as submodules fail closed. The optional v1
+`bytestore_fixtures` field carries the deferred Arrow fixture data.

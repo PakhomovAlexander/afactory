@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 
 use crate::{Object, Result, fail};
@@ -346,8 +348,7 @@ pub(crate) fn eval(expr: &Value, scope: &Object, frame: &str) -> Result<Value> {
         }
     }
     if let Some(ops) = expr["dispatch"].as_array() {
-        return pure_block(ops, "", scope, frame)?
-            .ok_or_else(|| fail("E0803", "pure block produced no value"));
+        return pure_dispatch(ops, scope, frame);
     }
     Err(fail("E0803", format!("unsupported IR expression {expr}")))
 }
@@ -427,39 +428,54 @@ pub(crate) fn arm_scope(guard: &Value, subject: &Value, path: &str, scope: &Obje
     scope
 }
 
-fn pure_block(ops: &[Value], parent: &str, scope: &Object, frame: &str) -> Result<Option<Value>> {
-    let mut scope = scope.clone();
-    for op in ops {
-        let path = op["path"].as_str().expect("compiled path");
-        if path.rsplit_once('/').map_or("", |(parent, _)| parent) != parent {
-            continue;
+fn pure_dispatch(ops: &[Value], scope: &Object, frame: &str) -> Result<Value> {
+    let invalid = || fail("E0803", "invalid pure value dispatch");
+    let root = ops.first().ok_or_else(invalid)?;
+    let path = root["path"].as_str().ok_or_else(invalid)?;
+    if path.contains('/') || !matches!(root["op"].as_str(), Some("branch" | "match")) {
+        return Err(invalid());
+    }
+    let operands = &root["operands"];
+    let arms = operands["arms"].as_array().ok_or_else(invalid)?;
+    let mut blocks = BTreeMap::<_, Vec<_>>::new();
+    for op in &ops[1..] {
+        let (parent, _) = op["path"]
+            .as_str()
+            .and_then(|path| path.rsplit_once('/'))
+            .ok_or_else(invalid)?;
+        blocks.entry(parent).or_default().push(op);
+    }
+    // Validate every arm, even when the subject would select a different one.
+    let mut bodies = Vec::with_capacity(arms.len());
+    for arm in arms {
+        let body = arm["body"].as_str().ok_or_else(invalid)?;
+        if body.rsplit_once('/').map(|(parent, _)| parent) != Some(path) {
+            return Err(invalid());
         }
-        let operands = &op["operands"];
-        match op["op"].as_str() {
-            Some("emit" | "yield") => {
-                return eval(&operands["expression"], &scope, frame).map(Some);
-            }
-            Some("let") => {
-                scope.insert(path.into(), eval(&operands["expression"], &scope, frame)?);
-            }
-            Some("branch" | "match") => {
-                let expression = &operands["subject"];
-                let subject = eval(&expression["expression"], &scope, frame)?;
-                for arm in operands["arms"].as_array().expect("compiled arms") {
-                    let guard = &arm["guard"];
-                    if arm_matches(guard, &subject, &expression["ty"], &scope, frame)? {
-                        let body = arm["body"].as_str().expect("compiled body");
-                        let nested = arm_scope(guard, &subject, body, &scope);
-                        let value = pure_block(ops, body, &nested, frame)?;
-                        if parent.is_empty() || path.ends_with("/$exit") {
-                            return Ok(value);
-                        }
-                        break;
-                    }
+        let statements = blocks.remove(body).ok_or_else(invalid)?;
+        let (emit, lets) = statements.split_last().ok_or_else(invalid)?;
+        if emit["op"] != "emit" || lets.iter().any(|op| op["op"] != "let") {
+            return Err(invalid());
+        }
+        bodies.push((body, statements));
+    }
+    if !blocks.is_empty() {
+        return Err(invalid());
+    }
+    let expression = &operands["subject"];
+    let subject = eval(&expression["expression"], scope, frame)?;
+    for (arm, (body, statements)) in arms.iter().zip(bodies) {
+        let guard = &arm["guard"];
+        if arm_matches(guard, &subject, &expression["ty"], scope, frame)? {
+            let mut nested = arm_scope(guard, &subject, body, scope);
+            for op in statements {
+                let value = eval(&op["operands"]["expression"], &nested, frame)?;
+                if op["op"] == "emit" {
+                    return Ok(value);
                 }
+                nested.insert(op["path"].as_str().ok_or_else(invalid)?.into(), value);
             }
-            _ => return Err(fail("E0803", "unsupported pure block operation")),
         }
     }
-    Ok(None)
+    Err(fail("E0803", "pure block produced no value"))
 }

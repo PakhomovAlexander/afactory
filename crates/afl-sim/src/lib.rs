@@ -90,7 +90,9 @@ struct Case {
     #[serde(deserialize_with = "unique_mocks")]
     mocks: BTreeMap<String, Mock>,
     expect: Expect,
-    bytestore_fixtures: Option<Object>,
+    #[serde(rename = "bytestore_fixtures")]
+    _bytestore_fixtures: Option<Object>,
+    cumulative_diff_proofs: Option<Object>,
 }
 
 #[derive(Deserialize)]
@@ -144,8 +146,8 @@ struct DecisionProof {
 
 #[derive(Deserialize)]
 enum DecisionProofSchema {
-    #[serde(rename = "afl/sim-decision-proof@1")]
-    V1,
+    #[serde(rename = "afl/sim-decision-proof@2")]
+    V2,
 }
 
 fn unique_mocks<'de, D: serde::Deserializer<'de>>(

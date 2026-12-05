@@ -95,6 +95,7 @@ type Result<T> = std::result::Result<T, LoadError>;
 pub enum LoadError {
     Source(io::Error),
     Package(String),
+    Diagnostics(Diagnostics),
 }
 
 impl std::fmt::Display for LoadError {
@@ -102,6 +103,7 @@ impl std::fmt::Display for LoadError {
         match self {
             Self::Source(error) => write!(f, "cannot read AFL source: {error}"),
             Self::Package(message) => f.write_str(message),
+            Self::Diagnostics(diagnostics) => diagnostics.diagnostics[0].fmt(f),
         }
     }
 }
@@ -226,7 +228,20 @@ pub fn load(file: &Path, mode: LockMode<'_>) -> Result<LoadedSource> {
     } else {
         Files::Directory(&root)
     };
-    let loaded = resolve(files, source, matches!(mode, LockMode::Generate))?;
+    let file = file.to_string_lossy();
+    let source_mode = match mode {
+        LockMode::Compile => SourceMode::Verify {
+            file: &file,
+            stage_boundary: true,
+        },
+        LockMode::Check => SourceMode::Verify {
+            file: &file,
+            stage_boundary: false,
+        },
+        LockMode::Generate => SourceMode::Generate,
+        LockMode::Pinned(_) => SourceMode::Closure,
+    };
+    let loaded = resolve(files, source, source_mode)?;
     if !matches!(mode, LockMode::Generate) {
         let lock_path = Relative::name(LOCK);
         let required = !loaded.resolved_imports.is_empty() || matches!(mode, LockMode::Pinned(_));
@@ -292,7 +307,7 @@ pub fn load_embedded(
             descriptors,
         },
         source,
-        false,
+        SourceMode::Closure,
     )?;
     if loaded.closure() != closure {
         return Err(package_error(
@@ -304,7 +319,7 @@ pub fn load_embedded(
 
 /// Resolve the shipped quickstart before scaffold files exist.
 pub fn starter_lock(source: &str) -> Result<Vec<u8>> {
-    Ok(resolve(Files::Builtin, source.into(), true)?.lock_bytes())
+    Ok(resolve(Files::Builtin, source.into(), SourceMode::Generate)?.lock_bytes())
 }
 
 enum Files<'a> {
@@ -317,7 +332,23 @@ enum Files<'a> {
     },
 }
 
-fn resolve(files: Files<'_>, source: String, generating: bool) -> Result<LoadedSource> {
+#[derive(Clone, Copy)]
+enum SourceMode<'a> {
+    Generate,
+    Verify { file: &'a str, stage_boundary: bool },
+    Closure,
+}
+
+fn resolve(files: Files<'_>, source: String, mode: SourceMode<'_>) -> Result<LoadedSource> {
+    let generating = matches!(mode, SourceMode::Generate);
+    let diagnose = |file, error| {
+        LoadError::Diagnostics(crate::source_diagnostics(
+            file,
+            &source,
+            crate::source_digest(&source),
+            error,
+        ))
+    };
     let mut resolver = Resolver {
         files,
         captured: BTreeMap::new(),
@@ -335,6 +366,15 @@ fn resolve(files: Files<'_>, source: String, generating: bool) -> Result<LoadedS
     let mut resolved_imports = BTreeMap::new();
     match afl_lang::parse(&source) {
         Ok(program) => {
+            if let SourceMode::Verify {
+                file,
+                stage_boundary: true,
+            } = mode
+            {
+                // Package locks still gate every supported source. Stage 1 can
+                // reject recognized deferred syntax without loading its packages.
+                crate::compiler::check_rc1(&program).map_err(|error| diagnose(file, error))?;
+            }
             for decl in program.declarations {
                 let DeclarationKind::Import { specifier, .. } = decl.kind else {
                     continue;
@@ -359,7 +399,11 @@ fn resolve(files: Files<'_>, source: String, generating: bool) -> Result<LoadedS
             }
         }
         Err(error) if generating => return Err(package_error(error.message)),
-        Err(_) => {}
+        Err(error) => {
+            if let SourceMode::Verify { file, .. } = mode {
+                return Err(diagnose(file, crate::parse_error(error)));
+            }
+        }
     }
     if matches!(&resolver.files, Files::Embedded { files, .. } if !files.is_empty()) {
         return Err(package_error("unexpected file in embedded package closure"));

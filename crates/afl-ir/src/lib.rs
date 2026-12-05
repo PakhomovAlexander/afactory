@@ -173,13 +173,7 @@ fn compile_resolved(
 ) -> std::result::Result<Compilation, Diagnostics> {
     let source_digest = source_digest(source);
     let result = afl_lang::parse(source)
-        .map_err(|e| {
-            let code = match e.kind {
-                afl_lang::DiagnosticKind::MissingReviseExit => "E0305",
-                _ => "E0101",
-            };
-            error(code, e.span, e.message)
-        })
+        .map_err(parse_error)
         .and_then(|program| {
             compiler::compile(
                 &program,
@@ -191,43 +185,53 @@ fn compile_resolved(
                 trust,
             )
         });
-    result.map_err(|e| {
-        let fixes = e
-            .edit
-            .into_iter()
-            .map(|edit| Fix {
-                description: edit.description,
-                applicability: edit.applicability,
-                requires_source_digest: source_digest.clone(),
-                edits: vec![Edit {
-                    file: file.into(),
-                    byte_start: edit.span.start,
-                    byte_end: edit.span.end,
-                    replacement: edit.replacement,
-                }],
-            })
-            .collect();
-        Diagnostics {
-            schema: "afl/diagnostics@1",
-            source_digest,
-            error_count: 1,
-            warning_count: 0,
-            diagnostics: vec![Diagnostic {
-                code: e.code,
-                severity: "error",
-                message: e.message,
-                primary_span: Location::new(file, source, e.span),
-                fixes,
-                next_actions: (e.code == "E0506")
-                    .then_some(NextAction {
-                        cmd: ["af", "lang", "explain", "E0506", "--json"],
-                        actor: "agent",
-                    })
-                    .into_iter()
-                    .collect(),
+    result.map_err(|e| source_diagnostics(file, source, source_digest, e))
+}
+
+fn parse_error(e: afl_lang::Diagnostic) -> Error {
+    let code = match e.kind {
+        afl_lang::DiagnosticKind::MissingReviseExit => "E0305",
+        _ => "E0101",
+    };
+    error(code, e.span, e.message)
+}
+
+fn source_diagnostics(file: &str, source: &str, source_digest: String, e: Error) -> Diagnostics {
+    let fixes = e
+        .edit
+        .into_iter()
+        .map(|edit| Fix {
+            description: edit.description,
+            applicability: edit.applicability,
+            requires_source_digest: source_digest.clone(),
+            edits: vec![Edit {
+                file: file.into(),
+                byte_start: edit.span.start,
+                byte_end: edit.span.end,
+                replacement: edit.replacement,
             }],
-        }
-    })
+        })
+        .collect();
+    Diagnostics {
+        schema: "afl/diagnostics@1",
+        source_digest,
+        error_count: 1,
+        warning_count: 0,
+        diagnostics: vec![Diagnostic {
+            code: e.code,
+            severity: "error",
+            message: e.message,
+            primary_span: Location::new(file, source, e.span),
+            fixes,
+            next_actions: (e.code == "E0506")
+                .then_some(NextAction {
+                    cmd: ["af", "lang", "explain", "E0506", "--json"],
+                    actor: "agent",
+                })
+                .into_iter()
+                .collect(),
+        }],
+    }
 }
 
 /// Classify a bundled operation using the same catalog that verifies calls.

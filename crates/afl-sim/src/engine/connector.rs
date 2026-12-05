@@ -130,7 +130,7 @@ impl Execution<'_> {
                 ));
             }
             Some(super::cumulative_diff::checked_paths(
-                self.case.bytestore_fixtures.as_ref(),
+                self.case.cumulative_diff_proofs.as_ref(),
                 &args,
             )?)
         };

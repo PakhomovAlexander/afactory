@@ -1,7 +1,62 @@
 //! Typed decision values and their RFC 8785 JSON serialization.
 
+use std::collections::BTreeSet;
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
+
+/// The public version-three decision preimage. The caller resolves run and
+/// authority state and supplies the canonical, typed consumer arguments.
+pub struct SignedDecision<'a> {
+    pub pin_digest: &'a str,
+    pub run_id: &'a str,
+    pub frame_key: &'a str,
+    pub decide_step_id: &'a str,
+    pub nonce: &'a str,
+    pub expires_at_ms: i64,
+    pub authority: DecisionAuthority<'a>,
+    pub authorized_choices: &'a Value,
+    pub choice: &'a str,
+    pub prompt_digest: &'a str,
+    pub op_id: &'a str,
+    pub args_jcs: &'a str,
+}
+
+pub struct DecisionAuthority<'a> {
+    pub group: &'a str,
+    pub quorum: i64,
+    pub require_groups: &'a Value,
+    pub all_of_groups: &'a Value,
+    pub exclude: &'a BTreeSet<String>,
+    pub allow_self_approval: bool,
+}
+
+impl SignedDecision<'_> {
+    pub fn canonical_v3(&self) -> Result<String, &'static str> {
+        let authority = &self.authority;
+        let excluded = canonical(&json!(authority.exclude))?;
+        canonical(&json!({
+            "schema": "afl/signed-decision@3",
+            "pin_digest": self.pin_digest,
+            "run_id": self.run_id,
+            "frame_key": self.frame_key,
+            "decide_step_id": self.decide_step_id,
+            "nonce": self.nonce,
+            "expires_at_ms": {"$i64": self.expires_at_ms.to_string()},
+            "authority": {
+                "quorum": {"group": authority.group, "k": {"$i64": authority.quorum.to_string()}},
+                "require_groups": authority.require_groups,
+                "all_of_groups": authority.all_of_groups,
+                "exclude_principals_digest": crate::source_digest(&excluded),
+                "allow_self_approval": authority.allow_self_approval,
+            },
+            "authorized_choices": self.authorized_choices,
+            "choice": self.choice,
+            "prompt_digest": self.prompt_digest,
+            "consumer_binding": {"op_id": self.op_id, "args_jcs": self.args_jcs},
+        }))
+    }
+}
 
 /// Preserve the chosen runtime alternative before encoding the typed wire value.
 pub fn tagged(ty: &Value, value: Value) -> Value {
@@ -242,6 +297,39 @@ fn write_number(number: f64, output: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_decision_v3_matches_frozen_spec_vector() {
+        // Independently encoded from the Normative Signed Object in §4.2,
+        // with ASCII keys, typed string integers and canonical consumer JSON.
+        let actual = SignedDecision {
+            pin_digest: &format!("sha256:{}", "a".repeat(64)),
+            run_id: "run_fixture",
+            frame_key: "fk1:review@0/approve_pr",
+            decide_step_id: "approve_pr",
+            nonce: "n_fixture",
+            expires_at_ms: 1_796_472_000_000,
+            authority: DecisionAuthority {
+                group: "maintainers",
+                quorum: 1,
+                require_groups: &json!(["ci_owners"]),
+                all_of_groups: &json!([]),
+                exclude: &BTreeSet::from(["principal:requester".into()]),
+                allow_self_approval: false,
+            },
+            authorized_choices: &json!(["open_pr"]),
+            choice: "open_pr",
+            prompt_digest: &format!("sha256:{}", "b".repeat(64)),
+            op_id: "@af/git@1.open_pr@1",
+            args_jcs: r#"{"pr":{"$i64":"9007199254740993"},"target":{"$ident":"patch"}}"#,
+        }
+        .canonical_v3()
+        .unwrap();
+        assert_eq!(
+            actual,
+            include_str!("../tests/fixtures/signed-decision-v3.jcs.json").trim_end()
+        );
+    }
 
     #[test]
     fn canonical_json_preserves_number_type_and_uses_jcs_ordering_and_notation() {

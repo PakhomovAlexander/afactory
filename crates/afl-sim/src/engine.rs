@@ -243,7 +243,7 @@ impl<'a> Execution<'a> {
 
     fn start(&mut self) -> StepResult<()> {
         selectors::validate(self.plan, self.case)?;
-        if self.case.bytestore_fixtures.is_some() && self.trust.is_none() {
+        if self.case.cumulative_diff_proofs.is_some() && self.trust.is_none() {
             return Err(fail(
                 "E0801",
                 "cumulative diff fixtures require authenticated trust",

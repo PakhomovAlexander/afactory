@@ -1,0 +1,97 @@
+[
+  {
+    "bytestore://shard/s000": {
+      "arrow_schema": [
+        "event_id:utf8",
+        "tenant_id:utf8",
+        "ip_hash:utf8",
+        "amount_cents:i64",
+        "ts_utc:i64",
+        "unused_tmp:utf8"
+      ],
+      "rows": [
+        [
+          "e-1",
+          "t-1",
+          "h-aa",
+          450,
+          1796300000,
+          "x"
+        ],
+        [
+          "e-2",
+          "t-1",
+          "h-bb",
+          -5,
+          1796300001,
+          "drop_negative"
+        ]
+      ]
+    },
+    "bytestore://shard/s001": {
+      "arrow_schema": [
+        "event_id:utf8",
+        "tenant_id:utf8",
+        "ip_hash:utf8",
+        "amount_cents:i64",
+        "ts_utc:i64",
+        "unused_tmp:utf8"
+      ],
+      "rows": [
+        [
+          "e-3",
+          "t-2",
+          "h-cc",
+          900,
+          1796300002,
+          "ok"
+        ]
+      ]
+    },
+    "sha256:5ae46aace5d17d640015288f806ebc83bbd93410aec6dc1cb86826f4af9f1476": [
+      {
+        "shard_id": "s000",
+        "arrow_stream": "bytestore://shard/s000"
+      },
+      {
+        "shard_id": "s001",
+        "arrow_stream": "bytestore://shard/s001"
+      }
+    ]
+  },
+  {
+    "bytestore://shard/corrupt0": {
+      "simulate_wasm_trap": "PureTransformTrap"
+    },
+    "bytestore://shard/good1": {
+      "arrow_schema": [
+        "event_id:utf8",
+        "tenant_id:utf8",
+        "ip_hash:utf8",
+        "amount_cents:i64",
+        "ts_utc:i64",
+        "unused_tmp:utf8"
+      ],
+      "rows": [
+        [
+          "e-9",
+          "t-9",
+          "h-99",
+          777,
+          1796300099,
+          "ok"
+        ]
+      ]
+    },
+    "sha256:a5f39fad1c906aa2baaee64e5ab0d4c547c8cd78f12f3505dd171f377398525c": [
+      {
+        "shard_id": "s000",
+        "arrow_stream": "bytestore://shard/corrupt0"
+      },
+      {
+        "shard_id": "s001",
+        "arrow_stream": "bytestore://shard/good1"
+      }
+    ]
+  }
+]

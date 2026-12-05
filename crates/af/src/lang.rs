@@ -248,12 +248,15 @@ fn lock(file: &std::path::Path, json: bool) -> i32 {
 }
 
 fn load_error(verb: &str, file: &std::path::Path, json: bool, error: LoadError) -> i32 {
+    if let LoadError::Diagnostics(diagnostics) = error {
+        return emit_diagnostics(&diagnostics, json);
+    }
     fail(verb, file, json, &error.to_string(), load_exit(&error))
 }
 
 fn load_exit(error: &LoadError) -> i32 {
     match error {
-        LoadError::Source(_) => 1,
+        LoadError::Source(_) | LoadError::Diagnostics(_) => 1,
         LoadError::Package(_) => 3,
     }
 }
