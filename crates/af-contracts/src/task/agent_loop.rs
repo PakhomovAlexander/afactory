@@ -590,7 +590,7 @@ pub enum TaskEventChangeV1 {
     GateRetried,
     /// The exact native Gate Decision was applied.
     GateDecided,
-    /// `TaskProviderEvent@1`: an Attempt waited, re-asked or probed its Provider again.
+    /// `TaskProviderEvent@2`: an Attempt waited, re-asked or probed its Provider again.
     ProviderEvent,
 }
 
@@ -629,7 +629,7 @@ impl TaskEventChangeV1 {
             Self::ExecutionStarted => "TaskExecutionStarted@1",
             Self::GateDecided => "TaskGateDecided@1",
             Self::GateRetried => "TaskGateRetried@1",
-            Self::ProviderEvent => "TaskProviderEvent@1",
+            Self::ProviderEvent => "TaskProviderEvent@2",
             _ => "TaskTransition@7",
         }
     }

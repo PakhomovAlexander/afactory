@@ -259,7 +259,7 @@ const SCHEMAS: [&str; 287] = [
     "task-gate-decided-v1.json",
     "task-storage-sweep-v2.json",
     "task-execution-started-v1.json",
-    "task-provider-event-v1.json",
+    "task-provider-event-v2.json",
     "task-delivery-record-v1.json",
     "task-invocation-v1.json",
     "task-output-v1.json",
@@ -3705,8 +3705,8 @@ mod project_collection;
 #[path = "schema_parity/store_writer.rs"]
 mod store_writer;
 
-/// ADR-0208 and ADR-0145: `af/TaskProviderEvent@1` is its own event kind of the Task log,
-/// `TaskProviderEvent@1`, naming its lease, Attempt and node and referencing no artifact. Every
+/// ADR-0208 and ADR-0145: `af/TaskProviderEvent@2` is its own event kind of the Task log,
+/// `TaskProviderEvent@2`, naming its lease, Attempt and node and referencing no artifact. Every
 /// event kind it carries is accepted by the schema and the typed contract alike, and the same
 /// forgeries are refused by both.
 #[test]
@@ -3714,33 +3714,38 @@ fn a_provider_event_is_its_own_task_log_event() {
     use af_contracts::task::provider_event::*;
     let digest = |c: char| format!("sha256:{}", c.to_string().repeat(64));
     let events = [
-        ProviderEventV1::RetryWait {
+        ProviderEventV2::RetryWait {
             class: TransientClassV1::Capacity,
             retry: 2,
             max_retries: 3,
             wait_ms: 120_000,
             retry_after: false,
         },
-        ProviderEventV1::ReplyReasked {
+        ProviderEventV2::ReplyReasked {
             raw_reply_id: digest('a'),
             reask_id: digest('b'),
         },
-        ProviderEventV1::IdentityReprobed {
+        ProviderEventV2::CappedReplyReask {
+            ceiling_tokens: 500,
+            raw_reply_id: digest('a'),
+            reask_id: digest('b'),
+        },
+        ProviderEventV2::IdentityReprobed {
             cause: ProbeSilenceV1::TimedOut,
             probe: 2,
         },
-        ProviderEventV1::IdentityRefreshed {
+        ProviderEventV2::IdentityRefreshed {
             provider: "claude-main".into(),
             previous_version: "2.1.299 (Claude Code)".into(),
             current_version: "2.1.300 (Claude Code)".into(),
         },
-        ProviderEventV1::AdmissionReprobed {
+        ProviderEventV2::AdmissionReprobed {
             category: Some("cyber".into()),
         },
-        ProviderEventV1::AdmissionReprobed { category: None },
+        ProviderEventV2::AdmissionReprobed { category: None },
     ];
     for kind in events {
-        let event = TaskProviderEventV1::new(
+        let event = TaskProviderEventV2::new(
             "cli-4242",
             2,
             100,
@@ -3750,15 +3755,15 @@ fn a_provider_event_is_its_own_task_log_event() {
         );
         event.validate().unwrap();
         let value = serde_json::to_value(&event).unwrap();
-        assert_eq!(value["schema"], TASK_PROVIDER_EVENT_V1);
-        assert_valid("task-provider-event-v1.json", &value);
-        af_contracts::event::validate_event_payload(EventType::TaskProviderEventV1, &value)
+        assert_eq!(value["schema"], TASK_PROVIDER_EVENT_V2);
+        assert_valid("task-provider-event-v2.json", &value);
+        af_contracts::event::validate_event_payload(EventType::TaskProviderEventV2, &value)
             .unwrap();
         let wire = serde_json::to_value(RunEvent {
             event_id: "a".repeat(26),
             run_id: "task:4242".into(),
             sequence: 3,
-            event_type: EventType::TaskProviderEventV1,
+            event_type: EventType::TaskProviderEventV2,
             occurred_at: "2026-10-22T00:00:00Z".into(),
             node_id: None,
             attempt_id: None,
@@ -3768,16 +3773,16 @@ fn a_provider_event_is_its_own_task_log_event() {
             payload: value.clone(),
         })
         .unwrap();
-        assert_eq!(wire["type"], "TaskProviderEvent@1");
+        assert_eq!(wire["type"], "TaskProviderEvent@2");
         assert_valid("run-event-v6.json", &wire);
     }
-    let base = serde_json::to_value(TaskProviderEventV1::new(
+    let base = serde_json::to_value(TaskProviderEventV2::new(
         "cli-4242",
         2,
         100,
         "01jd8m4qz9k7v3n2p6r8t0w200",
         "root.nodes.review",
-        ProviderEventV1::RetryWait {
+        ProviderEventV2::RetryWait {
             class: TransientClassV1::Network,
             retry: 1,
             max_retries: 3,
@@ -3787,7 +3792,7 @@ fn a_provider_event_is_its_own_task_log_event() {
     ))
     .unwrap();
     for (why, pointer, forged) in [
-        ("schema", "/schema", json!("af/TaskProviderEvent@2")),
+        ("retired schema", "/schema", json!("af/TaskProviderEvent@1")),
         ("zero epoch", "/epoch", json!(0)),
         ("attempt", "/attempt_id", json!("short")),
         ("node", "/node", json!("root..review")),
@@ -3799,18 +3804,34 @@ fn a_provider_event_is_its_own_task_log_event() {
     ] {
         let mut value = base.clone();
         *value.pointer_mut(pointer).unwrap() = forged;
-        assert_invalid("task-provider-event-v1.json", &value, why);
+        assert_invalid("task-provider-event-v2.json", &value, why);
         assert!(
-            af_contracts::event::validate_event_payload(EventType::TaskProviderEventV1, &value)
+            af_contracts::event::validate_event_payload(EventType::TaskProviderEventV2, &value)
                 .is_err(),
             "{why}"
         );
     }
+    let mut capped = base.clone();
+    capped["event"] = json!({
+        "kind": "capped_reply_reask",
+        "ceiling_tokens": 0,
+        "raw_reply_id": digest('a'),
+        "reask_id": digest('b')
+    });
+    assert_invalid(
+        "task-provider-event-v2.json",
+        &capped,
+        "zero invocation ceiling",
+    );
+    assert!(
+        af_contracts::event::validate_event_payload(EventType::TaskProviderEventV2, &capped)
+            .is_err()
+    );
     let mut extra = base.clone();
     extra["event"]["note"] = json!("free text");
-    assert_invalid("task-provider-event-v1.json", &extra, "unknown field");
+    assert_invalid("task-provider-event-v2.json", &extra, "unknown field");
     assert!(
-        af_contracts::event::validate_event_payload(EventType::TaskProviderEventV1, &extra)
+        af_contracts::event::validate_event_payload(EventType::TaskProviderEventV2, &extra)
             .is_err()
     );
 }

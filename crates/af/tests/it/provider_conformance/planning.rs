@@ -487,3 +487,600 @@ fn assert_aliases_are_not_distinct(binding: &Value) {
     )
     .unwrap();
 }
+
+#[test]
+fn kimi_write_source_runs_checks_on_the_native_sealed_candidate() {
+    run_kimi_source_fixture(KimiSourceFixture::Complete);
+}
+
+#[test]
+fn kimi_write_source_locates_and_seals_one_line_in_a_large_file() {
+    run_kimi_source_fixture(KimiSourceFixture::Excerpt);
+}
+
+#[test]
+fn kimi_write_source_uses_an_instructed_path_with_generic_requirements() {
+    run_kimi_source_fixture(KimiSourceFixture::InstructedPath);
+}
+
+#[derive(Clone, Copy)]
+enum KimiSourceFixture {
+    Complete,
+    Excerpt,
+    InstructedPath,
+}
+
+fn run_kimi_source_fixture(fixture: KimiSourceFixture) {
+    use af_contracts::task::event::TaskChangeV1;
+    use af_contracts::task::run_report::{TaskNodeOutcomeV1, TaskRunReportV1};
+    use af_store::store::task::{is_transition, read_task_transition, task_run_id};
+    use std::os::unix::fs::PermissionsExt;
+
+    const OLD_LINE: &str = "    return items  # cartographer's shoreline cache";
+    const NEW_LINE: &str =
+        "    return items[offset:offset+limit]  # cartographer's shoreline cache";
+    const NO_CHANGE: &str = "requires an effective source change";
+    const NO_CONTEXT: &str = "found no suitable context within its bounds";
+
+    let large = matches!(fixture, KimiSourceFixture::Excerpt);
+    let instructed = matches!(fixture, KimiSourceFixture::InstructedPath);
+    let source_path = if instructed {
+        "handbook.md"
+    } else {
+        "pagination.py"
+    };
+    let refusals: &[(&str, &str)] = if large {
+        &[
+            ("ambiguous", "ambiguous span preimage"),
+            ("stale", "stale or unpresented span preimage"),
+            ("offset", "invalid or unpresented span"),
+            ("whole-file", "presented edit format"),
+            ("invalid-reply", "undeclared port"),
+            ("identical", NO_CHANGE),
+            ("unrelated", "must name a presented source file"),
+            ("create", "requires a complete projection scan"),
+        ]
+    } else if instructed {
+        &[("identical", NO_CHANGE)]
+    } else {
+        &[
+            ("malformed", "invalid repository path"),
+            ("identical", NO_CHANGE),
+            ("stale-identical", "stale source digest"),
+        ]
+    };
+    let no_context = [
+        (
+            "incidental",
+            "The state is `requested`. Enforce server validation.",
+        ),
+        ("possessive", "Update user's profile and team's settings."),
+        ("guidance", "Revise the delivery workflow."),
+        ("metadata", "Revise the routing workflow."),
+        (
+            "replacement-only",
+            r#"Replace "The northern gallery is open" with "The eastern court is closed"."#,
+        ),
+        (
+            "descriptive",
+            r#"The sign says "The eastern court is closed". Adjust scheduling."#,
+        ),
+        (
+            "repeated",
+            r#"Replace "Shared notice for visitors" with "Updated notice for visitors"."#,
+        ),
+        (
+            "ambiguous-then-valid",
+            "Edit visitor-guide.md.\nReplace ‘The reading room is open’ with ‘The reading room is closed’.\nReplace ‘Maps are near the entrance’ with ‘Maps are at reception’.",
+        ),
+        (
+            "valid-then-ambiguous",
+            "Edit visitor-guide.md.\nReplace ‘Maps are near the entrance’ with ‘Maps are at reception’.\nReplace ‘The reading room is open’ with ‘The reading room is closed’.",
+        ),
+        (
+            "missing-then-valid",
+            "Edit visitor-guide.md.\nReplace ‘The path to the gallery is marked’ with ‘Follow the blue signs’.\nReplace ‘Maps are near the entrance’ with ‘Maps are at reception’.",
+        ),
+        (
+            "valid-then-missing",
+            "Edit visitor-guide.md.\nReplace ‘Maps are near the entrance’ with ‘Maps are at reception’.\nReplace ‘The path to the gallery is marked’ with ‘Follow the blue signs’.",
+        ),
+        (
+            "hidden-duplicate",
+            "Replace ‘Maps are near the entrance’ with ‘Maps are at reception’.\nReplace ‘Return books at the desk’ with ‘Return books by the door’.",
+        ),
+        (
+            "excerpt-cannot-cover-both",
+            "Edit long-guide.md.\nReplace ‘Two tickets remain available’ with ‘Three tickets remain available’.\nReplace ‘The next tour begins at noon’ with ‘The next tour begins at ten’.",
+        ),
+    ];
+    let machine = Machine::new();
+    let (mut registration, _, _) = machine.install_profile(&af_runner_kimi_cli::PROVIDER);
+    registration["id"] = json!("kimi-personal");
+    write_registry(&machine.registry, registration);
+    fs::write(machine.root.path().join(".git-credentials"), "synthetic").unwrap();
+    let script = super::kimi_cli().replace(
+        "    else:\n        instructions, request",
+        r#"    elif args[1].startswith('Propose source edits'):
+        assert not list(pathlib.Path.cwd().iterdir())
+        assert not (home / '.gitconfig').exists()
+        assert not (home / '.git-credentials').exists()
+        assert 'GITHUB_TOKEN' not in os.environ
+        _, prompt = args[1].split('\n\nWorker request:\n', 1)
+        request, files = prompt.split('\n\nSource files (JSON lines):\n', 1)
+        request = json.loads(request)
+        assert request['schema'] == 'af.worker-request/1'
+        assert set(request['output_schemas']) == {'report'}
+        assert request['inputs']['source'][0]['artifact_type'] == 'af/SourceTree@1'
+        assert len(files.encode()) <= 64 * 1024
+        files = [json.loads(line) for line in files.splitlines()]
+        fixture = pathlib.Path(sys.argv[0]).parent
+        import traceback
+        sys.excepthook = lambda *error: (fixture / 'kimi-fixture-error').write_text(
+            ''.join(traceback.format_exception(*error)))
+        mode = (fixture / 'edit-mode').read_text()
+        with (fixture / 'kimi-edits').open('a') as log:
+            print(mode, file=log)
+        assert not any(f['path'] == 'oversized.txt' for f in files)
+        requirements = request['inputs']['requirements'][0]
+        assert requirements['artifact_type'] == 'af/Requirements@1'
+        goal = requirements['payload']['text']
+        assert 'Read first (captured by digest from Snapshot ' in goal
+        changes = []
+        port = 'report'
+        if goal.startswith('Replace "'):
+            phrase, replacement = goal.split('"')[1:4:2]
+            original, = [f for f in files if 'offset' in f and phrase in f['text']]
+            assert len(original['text'].encode()) <= 4096
+            assert original['offset'] > 64 * 1024
+            assert not any(f['path'].startswith('archive/') for f in files)
+            assert sum(len(f['text'].encode()) for f in files) < 16 * 1024
+            old, = [line for line in original['text'].splitlines() if phrase == line]
+            edit = {'path': original['path'], 'before': original['before'],
+                    'span': {'offset': original['offset'], 'before': old},
+                    'text': replacement}
+            assert edit['text'] != old
+            if mode == 'ambiguous':
+                edit['span']['before'] = '# chart edition'
+                assert original['text'].count(edit['span']['before']) == 1
+            elif mode == 'stale':
+                edit['span']['before'] = old + ' stale'
+            elif mode == 'offset':
+                edit['span']['offset'] += 1
+            elif mode == 'whole-file':
+                del edit['span']
+                edit['text'] = None
+            elif mode == 'invalid-reply':
+                port = 'extra'
+            elif mode == 'identical':
+                edit['text'] = old
+            changes.append(edit)
+            if mode == 'unrelated':
+                import hashlib
+                before = 'sha256:' + hashlib.sha256(b'Requested supplies are ready.\n').hexdigest()
+                changes.append({'path': 'supplies.txt', 'before': before, 'text': 'absent\n'})
+            if mode == 'create':
+                changes.append({'path': 'EXTRA.md', 'before': None, 'text': 'absent\n'})
+        elif goal.startswith('Make the requested correction.'):
+            assert request['instructions'].startswith('Edit handbook.md.')
+            assert requirements['payload']['specification']['acceptance'] == ['Keep the change small.']
+            original, = files
+            assert original['path'] == 'handbook.md' and 'offset' not in original
+            text = original['text']
+            if mode != 'identical':
+                text = text.replace('Tuesday', 'Thursday')
+            changes.append({'path': original['path'], 'before': original['before'], 'text': text})
+        else:
+            original, = [f for f in files if f['path'] == 'pagination.py']
+            assert 'offset' not in original
+            assert 'Change "return items" to ' in request['instructions']
+            edit = {'path': original['path'], 'before': original['before'],
+                    'text': original['text'].replace('return items', 'return items[offset:offset+limit]')}
+            if mode == 'identical':
+                edit['text'] = original['text']
+            changes.append(edit)
+            if mode != 'identical':
+                untouched, = [f for f in files if f['path'] == 'supplies.txt']
+                keep = {key: untouched[key] for key in ('path', 'before', 'text')}
+                if mode == 'stale-identical':
+                    keep['before'] = original['before']
+                changes.append(keep)
+                test, = [f for f in files if f['path'] == 'test_pagination.py']
+                assert files.index(original) < files.index(test)
+                changes.append({'path': test['path'], 'before': test['before'],
+                                'text': test['text'].replace('== items', '== [2, 3, 4]')})
+                note = {'path': 'NOTES.md', 'before': None, 'text': 'Offset and limit select one page.\n'}
+                if mode == 'malformed':
+                    note['path'] = '../NOTES.md'
+                changes.append(note)
+        reply = '  ```json\n' + json.dumps({
+            'changes': changes,
+            'reply': {'schema': 'af.worker-reply/1', 'outputs': {port: [{'summary': 'Fixed the return value'}]}}
+        }) + '\n```\n '
+    else:
+        instructions, request"#,
+    );
+    machine.install("kimi", &script);
+    let (repo, _) = crate::task_cli::fixture_named(machine.root.path(), "continue");
+    crate::task_cli::load_safe_walls(&repo);
+    let worker_path = repo.join(".af/task-packages/fixture/implementer/worker.toml");
+    let mut worker: toml::Value =
+        toml::from_str(&fs::read_to_string(&worker_path).unwrap()).unwrap();
+    worker["runner"] = toml::Value::try_from(json!({
+        "kind": "model", "provider_kind": "kimi", "effort": "default",
+        "model": kimi_selector(&machine.auth, KIMI_MODEL)
+    }))
+    .unwrap();
+    worker["signature"]["attempt"]["tokens"] = 16384.into();
+    fs::write(&worker_path, toml::to_string(&worker).unwrap()).unwrap();
+    if instructed {
+        fs::write(
+            worker_path.with_file_name("instructions.md"),
+            "Edit handbook.md. Change the reading room's opening day to Thursday.\n",
+        )
+        .unwrap();
+    } else if !large {
+        fs::write(
+            worker_path.with_file_name("instructions.md"),
+            r#"Change "return items" to "return items[offset:offset+limit]"."#,
+        )
+        .unwrap();
+    }
+
+    let catalog_path = repo.join(".af/task-catalog.toml");
+    let mut catalog: toml::Value =
+        toml::from_str(&fs::read_to_string(&catalog_path).unwrap()).unwrap();
+    catalog["independence"]["distinct_principals"] = false.into();
+    let catalog_entries = catalog.as_table_mut().unwrap();
+    catalog_entries.insert(
+        "providers".into(),
+        toml::Value::try_from(json!({"fixture/implementer": "kimi-personal"})).unwrap(),
+    );
+    catalog_entries.insert(
+        "provider_admission".into(),
+        toml::Value::try_from(json!({"tokens":16384, "wall_ms":45000})).unwrap(),
+    );
+    fs::write(catalog_path, toml::to_string(&catalog).unwrap()).unwrap();
+    let task_files = machine.root.path().join("tasks");
+    fs::create_dir(&task_files).unwrap();
+    let first = task_files.join("first.json");
+    let mut task: Value =
+        serde_json::from_slice(&fs::read(repo.join("first.json")).unwrap()).unwrap();
+    crate::task_cli::load_safe_limits(&mut task["limits"]);
+    task["limits"]["tokens"] = json!(65536);
+    task["limits"]["max_attempts"] = json!(7);
+    let source = repo.join(source_path);
+    if large || instructed {
+        fs::write(repo.join("oversized.txt"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    }
+    fs::write(repo.join("supplies.txt"), "Requested supplies are ready.\n").unwrap();
+    fs::set_permissions(repo.join("supplies.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+    let visitor_guide = "The reading room is open.\nMaps are near the entrance.\nThe reading room is open.\nReturn books at the desk.\n";
+    let long_guide = format!(
+        "Two tickets remain available.\n{}The next tour begins at noon.\n",
+        "Historical note.\n".repeat(1100)
+    );
+    if large {
+        fs::write(repo.join("visitor-guide.md"), visitor_guide).unwrap();
+        fs::write(repo.join("long-guide.md"), &long_guide).unwrap();
+        let oversized = repo.join("oversized.txt");
+        let mut padding = fs::read(&oversized).unwrap();
+        let duplicate = b"Maps are near the entrance\n";
+        padding[..duplicate.len()].copy_from_slice(duplicate);
+        fs::write(oversized, padding).unwrap();
+        // An exact quote in the typed goal is the only cue distinguishing the edited file.
+        task["goal"] = json!(format!("Replace \"{OLD_LINE}\" with \"{NEW_LINE}\"."));
+        let padding = "# ficha 🧭 coast\r\n".repeat(5000);
+        fs::write(
+            &source,
+            format!(
+                "# chart edition\r\n{padding}# chart edition\r\n\
+                 def paginate(items, offset=0, limit=2):\r\n{OLD_LINE}\r\n{padding}"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(repo.join("NOTES.md"), "Offset and limit select a page.\n").unwrap();
+        fs::write(repo.join("settings.txt"), "s profile and team\n").unwrap();
+        fs::write(repo.join("signage.txt"), "The eastern court is closed\n").unwrap();
+        fs::write(repo.join("daily.txt"), "Shared notice for visitors\n").unwrap();
+        fs::write(repo.join("weekly.txt"), "Shared notice for visitors\n").unwrap();
+        fs::create_dir(repo.join("archive")).unwrap();
+        for number in 0..400 {
+            fs::write(
+                repo.join(format!("archive/{number:04}.txt")),
+                "Correct the requested page result before archiving.\n",
+            )
+            .unwrap();
+        }
+    } else if instructed {
+        task["goal"] = json!("Make the requested correction.");
+        task["requirements"] = json!({"acceptance": ["Keep the change small."]});
+        fs::write(&source, "The reading room opens on Tuesday.\n").unwrap();
+        // Keep the shared pagination checks and add a check of the handbook candidate.
+        fs::write(
+            repo.join("pagination.py"),
+            "def paginate(items, offset=0, limit=2):\n    return items[offset:offset+limit]\n",
+        )
+        .unwrap();
+        fs::write(repo.join("NOTES.md"), "Offset and limit select a page.\n").unwrap();
+        let policy = repo.join(".af/code-policy.toml");
+        let text = fs::read_to_string(&policy).unwrap().replace(
+            "== [2,3,4]",
+            "== [2,3,4]; assert open('handbook.md').read() == 'The reading room opens on Thursday.' + chr(10)",
+        );
+        fs::write(policy, text).unwrap();
+    } else {
+        task["goal"] = json!("Implement offset and limit pagination and update its test.");
+        fs::write(
+            repo.join("test_pagination.py"),
+            "from pagination import paginate\nitems = list(range(10))\nassert paginate(items, 2, 3) == items\n",
+        )
+        .unwrap();
+        let policy = repo.join(".af/code-policy.toml");
+        let text = fs::read_to_string(&policy).unwrap().replace(
+            "== [2,3,4]",
+            "== [2,3,4]; exec(open('test_pagination.py').read())",
+        );
+        fs::write(policy, text).unwrap();
+    }
+    let original = fs::read(&source).unwrap();
+    // The task prose must not be searchable as a file in its own source Snapshot.
+    fs::write(&first, task.to_string()).unwrap();
+    let mut rejected = refusals.to_vec();
+    for (mode, _) in refusals {
+        task["task_id"] = json!(mode);
+        fs::write(task_files.join(format!("{mode}.json")), task.to_string()).unwrap();
+    }
+    if large {
+        for (mode, goal) in no_context {
+            task["task_id"] = json!(mode);
+            task["goal"] = json!(goal);
+            let mut case = task.clone();
+            if mode == "guidance" {
+                case["context"] = json!(["supplies.txt"]);
+            }
+            if mode == "metadata" {
+                case["requirements"] = json!({
+                    "schema": "supplies.txt",
+                    "source_digest": af_source_git::digest_bytes(b"metadata"),
+                });
+            }
+            fs::write(task_files.join(format!("{mode}.json")), case.to_string()).unwrap();
+            rejected.push((mode, NO_CONTEXT));
+        }
+    }
+    if instructed {
+        task["task_id"] = json!("outside-target");
+        task["requirements"]["issue_text"] = json!(
+            "The current inventory notice is ‘Requested supplies are ready’. Replace it with ‘Inventory opens tomorrow’."
+        );
+        fs::write(task_files.join("outside-target.json"), task.to_string()).unwrap();
+        rejected.push(("outside-target", NO_CONTEXT));
+    }
+    fs::write(machine.bin.join("edit-mode"), "good").unwrap();
+    let pipeline = repo.join(".af/task-packages/fixture/implementation/pipeline.toml");
+    let mut signed: toml::Value = toml::from_str(&fs::read_to_string(&pipeline).unwrap()).unwrap();
+    signed["max_attempts"] = 7.into();
+    signed["slots"]["implementer"]["max_attempts"] = 2.into();
+    signed["slots"]["implementer"]["allow_local_replacement"] = false.into();
+    fs::write(pipeline, toml::to_string(&signed).unwrap()).unwrap();
+    crate::task_attempt_wall::pin(&repo, "Bind the source-only implementer to synthetic Kimi");
+
+    let path = std::env::join_paths([
+        machine.bin.as_path(),
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+    ])
+    .unwrap();
+    let run = |args: &[&str]| task_command(&machine, &path, &repo, args);
+    let planned = document(
+        &run(&["plan", "--file", first.to_str().unwrap()]),
+        0,
+        TASK_INSPECTION_FILE,
+    );
+    let applied = run(&[
+        "run",
+        "first",
+        "--confirm-plan",
+        planned["plan_id"].as_str().unwrap(),
+    ]);
+    if let Ok(error) = fs::read_to_string(machine.bin.join("kimi-fixture-error")) {
+        panic!("{error}");
+    }
+    let result = document(&applied, 0, TASK_INSPECTION_FILE);
+    assert_eq!(result["result"]["acceptance"], "satisfied", "{result}");
+    assert_eq!(result["unknown_usage_attempts"], 2, "{result}");
+    let source_id = result["result"]["outputs"]["snapshot"]["artifact_ids"][0]
+        .as_str()
+        .unwrap();
+    let cas =
+        crate::common::open_existing_task_cas(repo.with_extension("store").join("cas")).unwrap();
+    let replay_report = |task: &str| {
+        let store = af_store::EventStore::open_read_only(
+            repo.with_extension("store").join("events.sqlite"),
+        )
+        .unwrap();
+        let events = store.replay(&task_run_id(task).unwrap()).unwrap();
+        let report_id = events
+            .iter()
+            .filter(|event| is_transition(event))
+            .find_map(|event| match read_task_transition(event).unwrap().change {
+                TaskChangeV1::RunReported { report_id } => Some(report_id),
+                _ => None,
+            })
+            .expect("Task event stream must record the run report");
+        let report: TaskRunReportV1 =
+            serde_json::from_value(cas.get_artifact(&report_id).unwrap().payload).unwrap();
+        report
+            .nodes
+            .into_iter()
+            .map(|node| (node.node, node.outcome))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let outcomes = replay_report("first");
+    for node in ["root.nodes.implement", "root.nodes.seal"] {
+        assert!(matches!(
+            outcomes[node],
+            TaskNodeOutcomeV1::Completed { .. }
+        ));
+    }
+    let source = cas.get_artifact(source_id).unwrap();
+    let (snapshot, manifest) =
+        af_source_git::task::read_snapshot(&cas, source.payload["snapshot_id"].as_str().unwrap())
+            .unwrap();
+    let (_, base) =
+        af_source_git::task::read_snapshot(&cas, snapshot.parent_snapshot_id.as_deref().unwrap())
+            .unwrap();
+    if large || instructed {
+        assert_eq!(base.get("oversized.txt").unwrap().size, 1024 * 1024 + 1);
+    }
+    let expected = if large {
+        assert!(original.len() > 190 * 1024);
+        assert_eq!(
+            manifest.get("pagination.py").unwrap().kind,
+            af_source_git::EntryKind::Executable
+        );
+        String::from_utf8(original.clone())
+            .unwrap()
+            .replacen(OLD_LINE, NEW_LINE, 1)
+    } else if instructed {
+        "The reading room opens on Thursday.\n".into()
+    } else {
+        assert_eq!(
+            cas.get(&manifest.get("NOTES.md").unwrap().content).unwrap(),
+            b"Offset and limit select one page.\n"
+        );
+        assert!(!repo.join("NOTES.md").exists());
+        assert_eq!(manifest.get("supplies.txt"), base.get("supplies.txt"));
+        assert_eq!(
+            cas.get(&manifest.get("test_pagination.py").unwrap().content).unwrap(),
+            b"from pagination import paginate\nitems = list(range(10))\nassert paginate(items, 2, 3) == [2, 3, 4]\n"
+        );
+        String::from_utf8(original.clone()).unwrap().replacen(
+            "return items",
+            "return items[offset:offset+limit]",
+            1,
+        )
+    };
+    let changed = manifest.get(source_path).unwrap();
+    assert_ne!(changed.content, base.get(source_path).unwrap().content);
+    assert_eq!(
+        changed.content,
+        af_source_git::digest_bytes(expected.as_bytes())
+    );
+    assert_eq!(cas.get(&changed.content).unwrap(), expected.as_bytes());
+    assert_eq!(
+        base.entries
+            .iter()
+            .filter(|before| Some(*before) != manifest.get(&before.path))
+            .map(|before| before.path.as_str())
+            .collect::<Vec<_>>(),
+        if large || instructed {
+            vec![source_path]
+        } else {
+            vec![source_path, "test_pagination.py"]
+        }
+    );
+    assert_eq!(
+        manifest.entries.len(),
+        base.entries.len() + usize::from(!large && !instructed)
+    );
+    assert_eq!(fs::read(repo.join(source_path)).unwrap(), original);
+    assert!(!machine.auth.join("sessions").exists());
+    assert_eq!(
+        fs::read_to_string(machine.auth.join("credentials/kimi-code.json")).unwrap(),
+        r#"{"access_token":"fixture-access","refresh_token":"fixture-refresh"}"#
+    );
+    assert_eq!(
+        fs::read_to_string(machine.bin.join("kimi-prompts")).unwrap(),
+        format!("{KIMI_MODEL}\n{KIMI_MODEL}\n")
+    );
+
+    let mut calls = String::from("good\n");
+    for (mode, diagnostic) in &rejected {
+        fs::write(machine.bin.join("edit-mode"), mode).unwrap();
+        let file = task_files.join(format!("{mode}.json"));
+        let planned = document(
+            &run(&["plan", "--file", file.to_str().unwrap()]),
+            0,
+            TASK_INSPECTION_FILE,
+        );
+        let refused = run(&[
+            "run",
+            mode,
+            "--confirm-plan",
+            planned["plan_id"].as_str().unwrap(),
+        ]);
+        if let Ok(error) = fs::read_to_string(machine.bin.join("kimi-fixture-error")) {
+            panic!("{error}");
+        }
+        assert!(!refused.status.success(), "{refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stdout).contains(diagnostic)
+                || String::from_utf8_lossy(&refused.stderr).contains(diagnostic),
+            "{refused:?}"
+        );
+        let inspection: Value = serde_json::from_slice(&refused.stdout).unwrap();
+        assert!(inspection["result"]["outputs"].get("snapshot").is_none());
+        let outcomes = replay_report(mode);
+        let TaskNodeOutcomeV1::Failed { diagnostic_id, .. } = &outcomes["root.nodes.implement"]
+        else {
+            panic!("expected a failed Worker outcome: {outcomes:?}");
+        };
+        let failure = cas.get_artifact(diagnostic_id).unwrap();
+        assert!(
+            failure.payload["message"]
+                .as_str()
+                .unwrap()
+                .contains(diagnostic),
+            "{failure:?}"
+        );
+        let detail = match *mode {
+            "ambiguous-then-valid" | "valid-then-ambiguous" | "hidden-duplicate" => {
+                Some("is ambiguous")
+            }
+            "missing-then-valid" | "valid-then-missing" | "outside-target" => {
+                Some("is missing from the eligible files")
+            }
+            "excerpt-cannot-cover-both" => Some("cannot present all requested preimages"),
+            _ => None,
+        };
+        if let Some(detail) = detail {
+            assert!(
+                failure.payload["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(detail),
+                "{failure:?}"
+            );
+        }
+        assert!(matches!(
+            outcomes["root.nodes.seal"],
+            TaskNodeOutcomeV1::Suppressed { .. }
+        ));
+        if *diagnostic != NO_CONTEXT {
+            calls.push_str(mode);
+            calls.push('\n');
+        }
+        assert_eq!(
+            fs::read_to_string(machine.bin.join("kimi-edits")).unwrap(),
+            calls,
+            "count of source calls, including any retry or call after a projection refusal"
+        );
+        assert_eq!(fs::read(repo.join(source_path)).unwrap(), original);
+        assert_eq!(repo.join("NOTES.md").exists(), large || instructed);
+        if large {
+            assert_eq!(
+                fs::read_to_string(repo.join("visitor-guide.md")).unwrap(),
+                visitor_guide
+            );
+            assert_eq!(
+                fs::read_to_string(repo.join("long-guide.md")).unwrap(),
+                long_guide
+            );
+        }
+        assert!(!repo.join("EXTRA.md").exists());
+        assert!(!repo.parent().unwrap().join("NOTES.md").exists());
+    }
+}

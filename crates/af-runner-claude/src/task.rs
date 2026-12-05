@@ -563,9 +563,9 @@ impl WorkerModelAdapter for ClaudeTaskAdapter {
             notes: af_runner::task::CallNotes {
                 native_failure,
                 transient,
-                events: Vec::new(),
                 refusal_category,
                 environment: native_failure == Some(NativeFailureKind::Environment),
+                ..Default::default()
             },
         };
         if capture.started {

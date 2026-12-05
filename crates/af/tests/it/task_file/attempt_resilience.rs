@@ -1,6 +1,6 @@
 //! ADR-0208, issue #295, end to end: a fake `claude` whose business call fails with a model at
 //! capacity. `af review run` waits inside the Attempt and calls again; the wait is a recorded
-//! `TaskProviderEvent@1`, so `af task show` names it while it lasts and `af task show --json`
+//! `TaskProviderEvent@2`, so `af task show` names it while it lasts and `af task show --json`
 //! lists it; a failure that outlasts three retries fails the node with its class, and `af task
 //! show` prints that class and the diagnostic's first line.
 use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
@@ -257,7 +257,7 @@ fn a_model_at_capacity_is_waited_out_in_its_attempt_and_show_names_the_wait() {
     let events = shown["provider_events"].as_array().unwrap();
     assert_eq!(events.len(), 1, "{shown}");
     let record = &events[0]["record"];
-    assert_eq!(record["schema"], "af/TaskProviderEvent@1");
+    assert_eq!(record["schema"], "af/TaskProviderEvent@2");
     assert_eq!(
         record["event"],
         serde_json::json!({"kind":"retry_wait","class":"capacity","retry":1,"max_retries":3,"wait_ms":5000,"retry_after":false})

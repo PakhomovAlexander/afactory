@@ -144,9 +144,45 @@ routes with ambient key lookups, environment fallbacks or custom credential head
 Kimi Workers receive their request in prompt mode with tools disabled. Before launching Kimi,
 AF rechecks the selected route and its credential method in the disposable profile and leaves
 only that route configured there. Typed requests can be up to 120 KiB, including their output
-schemas. AF adds a fixed prompt instruction to return raw JSON with an array for each output
-port and to match each item against the schema in the request. The kernel validates replies.
-Kimi Task bindings record `principal_unavailable` and prompt-mode token usage as unknown.
+schemas. The kernel validates raw JSON replies and replies enclosed in a single whole-message
+Markdown JSON fence. Kimi Task bindings record `principal_unavailable` and prompt-mode token
+usage as unknown. A format refusal ends recovery when there is no certified per-call ceiling.
+
+A source-only Worker receives a bounded text projection of its admitted Snapshot and can
+propose changes to regular UTF-8 files. AF presents complete small files or excerpts of larger
+files. Word overlap, path mentions and contextual quotations help rank files during projection.
+If a scan limit leaves blobs unsearched, each presented file needs an explicit edit target
+in the Worker instructions or the Task requirements. Start a sentence or line with an
+edit directive, optionally after a Markdown list dash.
+
+- Use `Edit handbook.md` or `File: "notes/reading room.md"` to name an exact repository-relative
+  path. The edit verbs are Edit, Update, Change, Revise, Modify and Fix, with an optional
+  `file` or `the file` before the path. Quote paths with spaces or bare names without a slash
+  or extension.
+- Use `Replace "The reading room opens on Tuesday." with "The reading room opens on Thursday."`,
+  `Change "old text…" to "new text…"`, or `Current text:` (also `Old text:`) and `Replacement:`
+  with quoted values on the same or adjacent lines. Issue text can also describe a current
+  value and immediately ask to replace it, as in `The current inscription reads ‘Door closed’.
+  Replace it with ‘Door open’.` The old text must contain at least two whitespace-separated
+  words and match exact bytes at word boundaries once in the eligible scanned source.
+  Use a single-line quote with backticks, straight single or double quotes, or paired curly
+  quotes. Apostrophes inside words do not delimit source text.
+- When both kinds of selector are present, the explicit paths limit where the old text can
+  select a file in an incomplete scan.
+
+Requirements text and top-level `goal`, `description`, `instructions`, `requirements`,
+`acceptance` and `issue_text` specification prose can supply selectors. Generated read-first lists and
+structural metadata supply ranking hints only. A bounded scan with no identified target
+that fits the prompt is refused before the source Worker starts. During such a scan
+the model can edit only the presented files and cannot create a new file. Complete scans
+retain ordinary small-file editing and creation. An existing-text selector can rank its
+target while keeping related small files eligible for editing.
+
+For an excerpt, the Worker supplies the shown offset and exact old text. AF checks the
+full file digest and applies the edit in the Task workspace before the normal native
+seal. AF validates every proposal, skips identical replacements, and requires at least
+one effective change. The CLI has no shell access to the workspace.
+See the [source span decision](adr/2026-12-05-project-bounded-kimi-source-spans.md).
 On macOS and Linux, Kimi rotates tokens through a symlink from the disposable profile to the
 source profile's verified `oauth/` pathname.
 AF opens the source profile and OAuth directories with `O_NOFOLLOW` and checks their device and

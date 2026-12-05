@@ -94,6 +94,7 @@ pub(super) fn validate(
                 .map_or(0, |u| u.chargeable_tokens.get())
             || (!observation.charge_complete
                 && floor
+                && !attempt.capped_reask
                 && charged_tokens < u128::from(attempt.reservation.tokens))
         {
             return Err(conflict(

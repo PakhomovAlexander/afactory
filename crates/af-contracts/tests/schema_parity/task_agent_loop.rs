@@ -586,7 +586,7 @@ fn event_stream_lines_are_closed() {
                 "a settlement without its result",
             ),
             (
-                Box::new(|v: &mut Value| v["event_type"] = json!("TaskProviderEvent@1")),
+                Box::new(|v: &mut Value| v["event_type"] = json!("TaskProviderEvent@2")),
                 "an execution record the Provider event type does not record",
             ),
             (

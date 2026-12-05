@@ -826,7 +826,7 @@ impl EventStore {
                             | EventType::TaskGateDecidedV1
                             | EventType::TaskExecutionStartedV1
                             | EventType::TaskGateRetriedV1
-                            | EventType::TaskProviderEventV1
+                            | EventType::TaskProviderEventV2
                     )
                 {
                     return Err(StoreError::Conflict(
@@ -986,7 +986,7 @@ impl EventStore {
                     | EventType::TaskGateDecidedV1
                     | EventType::TaskExecutionStartedV1
                     | EventType::TaskGateRetriedV1
-                    | EventType::TaskProviderEventV1
+                    | EventType::TaskProviderEventV2
             )
         }) && task_permit.is_none()
         {
