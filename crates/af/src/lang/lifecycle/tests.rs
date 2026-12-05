@@ -661,7 +661,15 @@ workflow gated {
     assert_eq!(stopped.status.code(), Some(86), "{stopped:?}");
 
     let duplicate = f.json(&submit, 3, Some(&receipt));
-    assert_eq!(duplicate["error"], "decision is already settled");
+    assert_eq!(
+        duplicate,
+        json!({
+            "schema": "af/error@2",
+            "command": "af lang decide",
+            "error": format!("{run}: decision is already settled"),
+            "exit_code": 3,
+        })
+    );
 
     let store = Store::open(&path).unwrap();
     let key = approval::waiting_decision(&store, run).unwrap().unwrap();
@@ -699,14 +707,15 @@ workflow gated {
     let db =
         rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();
-    let effect_count: i64 = db
+    let counts: (i64, i64) = db
         .query_row(
-            "SELECT count(*) FROM effects WHERE run_id = ?1",
+            "SELECT (SELECT count(*) FROM decisions WHERE run_id = ?1),
+                    (SELECT count(*) FROM effects WHERE run_id = ?1)",
             [run],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert_eq!(effect_count, 1);
+    assert_eq!(counts, (1, 1));
 }
 
 #[test]

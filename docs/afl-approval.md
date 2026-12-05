@@ -138,6 +138,11 @@ An effectful decision advances through the same execution engine as start and
 resume. The engine applies the signed response to the matching prepared frame
 and uses its normal decision and reservation transaction.
 
+If a run is still at a decision that has already settled, resubmission exits
+with code `3`. With `--json`, the
+[`af/error@2`](../schemas/error-v2.json) document reports
+`RUN: decision is already settled`, where `RUN` is the run ID.
+
 With `--show-diff`, inspection verifies the saved patch bytes against the signed
 Git subject before emitting the decision. It writes the exact patch to stderr
 and the decision to stdout. Missing or mismatched patch bytes block inspection.
