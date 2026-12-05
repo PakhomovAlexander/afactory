@@ -108,3 +108,76 @@ documented in [AFL approval](afl-approval.md). The trust-anchor JSON contains
 `minimum_serial`, `roots` and `policy_admins`. Each quorum contains its
 `threshold` and a map of `keys` by key ID. The revocation file is a JSON array
 of revoked principal IDs.
+
+## Hosted pull request verification
+
+The `AFL run report` job in [PR report](../.github/workflows/pr-report.yml)
+requires a signed envelope for every same-repository `af-publication/` head
+and every pull request opened by the configured publication account. An
+envelope marker also triggers verification. These rules apply independently
+of the native report exemptions. The publisher and its generated branch must
+both match. An ordinary fork without an AFL claim passes this job with
+`AFL run report: not required for this pull request`, even when hosted AFL
+trust has yet to be configured. A fork cannot qualify as a GitHub AFL
+publication because the GitHub publication adapter creates its ref in the
+target repository.
+
+### Operator setup
+
+1. Protect the target branch and review changes to the verifier, the
+   workflow, and its public verification files through the repository's
+   existing controls. Reserve `af-publication/**` for the publication
+   account with repository ref rules. Use a dedicated account and keep the
+   signing key on the operator host or in its signing service. The hosted
+   job needs only GitHub read permissions.
+2. Merge these files into `.af/afl-pr-report/` on the target branch through
+   an independently reviewed setup change.
+
+   | File | Contents |
+   | --- | --- |
+   | `publisher-login` | Exact GitHub PR author login, including `[bot]` for a GitHub App |
+   | `publisher.pub` | Authorized detached-signature public key |
+   | `trust.toml` | Signed AFL trust document for the workflow |
+   | `trust-anchor.json` | Independently selected public root and policy-admin quorums |
+   | `revoked.json` | Current revoked principal IDs, or an explicit empty array |
+   | `pin-digest` | Digest of the approved run Pin, in `sha256:<hex>` form |
+   | `workflow.afl` | Exact approved workflow source bytes |
+   | `workflow.ir.json` | Exact approved compiler IR bytes, including their serialization |
+
+   This directory admits one publication Pin at a time. Rotate the public
+   verification inputs in a reviewed base change before qualifying a run under
+   a new Pin. An AFL publication with missing base setup fails.
+3. Require the trusted workflow's `AFL run report` check alongside the existing
+   `af task report` and project CI requirements. Use a required workflow rule
+   tied to the trusted workflow where available. If using named status checks,
+   also require independent review of workflow changes, and confirm the check
+   comes from this `pull_request_target` workflow during qualification. Require
+   the PR to be current with its base. [GitHub rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
+4. Open the test PR with the configured publisher. Once the open has settled,
+   leave the original signed report and its envelope comment at the start of
+   the description, byte for byte. Append the genuine `af task report` block
+   and any required Lines added and test quarantine blocks. Use the block
+   markers without extra headings after the signed comment. The native job
+   can fill or refresh Lines added. Take the author Store offline before
+   qualifying the hosted jobs. Check that both report jobs pass on the exact
+   PR and that removing the envelope makes the AFL job fail.
+
+The verifier builds `af` from the exact reviewed base commit using the base's
+Rust toolchain and Cargo lock. It checks the current GitHub PR identity and
+description, reads the trusted inputs as Git blobs on that base, and inspects
+the event's exact candidate commit as Git objects. It does not check out or
+execute candidate code. The published envelope is tied to the branch derived
+from its signed idempotency key. The signed decision and check receipt
+digests attest to what the approved run recorded. The repository's own CI
+continues to run its usual validation. A changed base or head requires
+publication evidence for that exact pair.
+
+This qualifies hosted PR validation. The AFL merge adapter still requires
+the exact opening body and its local sponsor linkage. The hosted check's
+handling of appended native blocks grants no AFL merge authority. The
+existing native PR and merge policies still apply.
+
+The local hosted-check regression imports Git objects into a disposable
+repository. Its public fixtures come from the real publication path using
+fixture-only signers, and include a publication signed under a different
+root from the one installed on its base. No fixture includes an AF Store.

@@ -46,6 +46,9 @@ pub(crate) struct Verify {
     base_sha: String,
     #[arg(long)]
     head_sha: String,
+    /// Exact refs/heads/... identity reported by the hosting service
+    #[arg(long)]
+    head_ref: Option<String>,
     #[arg(long)]
     trust: PathBuf,
     #[arg(long)]
@@ -136,6 +139,7 @@ impl Evidence {
                 base_branch: args.base_branch.clone(),
                 base_sha: args.base_sha.clone(),
                 head_sha: args.head_sha.clone(),
+<<<<<<< fdf9517dc2ff84b3449e8090d4a239447d08a2a4
             },
         })
     }
@@ -176,6 +180,25 @@ pub(super) fn merge(args: &Merge) -> i32 {
                 );
             eprintln!("AFL GitHub merge refused: {}", crate::terminal_text(&cause));
             3
+=======
+            };
+            let report = RunReport::from_body(&body)?.verify(&Verification {
+                git: &args.repo,
+                source: &read(&args.source)?,
+                ir: &read(&args.ir)?,
+                pin_digest: &args.pin_digest,
+                subject: &expected,
+                trust: &trust,
+                revoked: &serde_json::from_slice(&read(&args.revoked)?)?,
+                publisher_key: String::from_utf8(read(&args.publisher_key)?)?.trim(),
+                publisher_login: &args.publisher_login,
+                now_ms,
+            })?;
+            if let Some(head_ref) = &args.head_ref {
+                report.verify_head_ref(head_ref)?;
+            }
+            Ok(b"Verified afl/run-report@1\n".to_vec())
+>>>>>>> 7460c2f500f8d3de17dc8ca09cf7783db7d224f2
         }
     }
 }
