@@ -107,8 +107,9 @@ af lang check quick_pr_check.afl \
 The starter [policy](../../schemas/afl-policy-v9.json) declares allowlists
 and bounds. It sets `max_dev_rounds = 3` and `max_research_experiments = 6`.
 The [environment](../../schemas/afl-env-v1.json) describes operational
-bindings without resolving credentials. Concrete policy integers are checked
-against the workflow's declared ranges. Owners and package constraints remain
+bindings without resolving credentials. The policy schema checks the document
+shape and integer representation. Each additional integer key must name a
+bounded integer declared by the workflow, and its value must fit that range. Owners and package constraints remain
 symbolic until supplied through an authenticated `afl-trust/1` document.
 
 Pass `--trust FILE` to any of the three commands to apply concrete trust. A
@@ -120,8 +121,13 @@ independently obtained `--trust-anchor-digest sha256:HEX`. The trust document
 requires both independent signature quorums over the canonical body, a current
 expiry and a serial at or above the anchor floor. The compiler checks signed
 owner groups and distinct signers, workflow operation scope, and package
-operation and effect ceilings. Supply the trust, policy and environment arguments
-again when checking compiled IR under those constraints.
+operation and effect ceilings. A signed package must grant `observation` in
+`allowed_attestations` to promote observation fields or completion trust.
+Literal repository arguments must be in the signed workflow's repository set.
+A repository input can use a runtime refinement against `policy.allowed_repos`
+when the supplied policy allowlist is wholly contained in the signed set.
+Supply the trust, policy and environment arguments again when checking
+compiled IR under those constraints.
 
 | Exit | Meaning |
 | --- | --- |
@@ -132,8 +138,13 @@ again when checking compiled IR under those constraints.
 
 ## Compiler output
 
-Compile writes an [`afl/compilation@1` document](../../schemas/afl-compilation-v1.json)
-with `ir`, `source_map`, the exact `source` text, and its `closure_digest`.
+Compile writes an [`afl/compilation@2` document](../../schemas/afl-compilation-v2.json)
+with `ir`, `source_map`, exact `source` text, the package `closure` and its
+`closure_digest`, and base64-encoded `package_files`. The package files contain
+the exact transitive descriptors and referenced artifacts. Check and validate
+verify the embedded closure and recompile from those bytes without an adjacent
+lock or package directory. The compiled file is limited to 128 MiB and its
+decoded package files to 32 MiB total.
 The [IR schema](../../schemas/afl-ir-v1.json) defines the program envelope.
 An opcode carries a structural path and operands. Named operations retain
 their names, parallel arms append the lane name, and lowered approvals use
@@ -197,8 +208,8 @@ and leaves `authorized_choices` unspecified.
 
 The library's `compile_with_owners` entry point and the loaded source
 compiler can reject infeasible distinct signer assignments given an owner
-directory already authenticated by the caller. CLI compilation runs
-symbolically.
+directory already authenticated by the caller. CLI compilation uses symbolic
+owner groups when invoked without `--trust`.
 
 A runtime must authenticate trust, verify the pinned lock and environment,
 evaluate refinements and URI prefixes, and enforce wall and attempt ceilings,

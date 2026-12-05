@@ -3,7 +3,9 @@
   "scenario": "quick_pr_check.afl",
   "mocks_mode": "strict",
   "policy": {
-    "allowed_repos": ["afactory/af"]
+    "allowed_repos": ["afactory/af"],
+    "max_dev_rounds": 3,
+    "max_research_experiments": 6
   },
   "trust": {
     "owners": {

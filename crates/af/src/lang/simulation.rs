@@ -2,7 +2,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use afl_ir::package::{self, LockMode};
-use afl_sim::{CaseReport, Suite};
+use afl_sim::{CaseReport, ProviderCosts, Suite};
 use clap::Args;
 use serde::Serialize;
 
@@ -14,11 +14,14 @@ pub(crate) struct TestArgs {
     /// Inject deterministic loss of simulated remote completion receipts
     #[arg(long)]
     faults: bool,
+    /// Read offline provider cost ceilings for simulated paid attempts
+    #[arg(long)]
+    env: Option<PathBuf>,
     /// Inclusive seed range, in N..M form
     #[arg(long, default_value = "1..1", value_parser = seed_range)]
     seed: RangeInclusive<u64>,
     /// Print step selectors and result fields for authoring mocks
-    #[arg(long, conflicts_with_all = ["faults", "seed"])]
+    #[arg(long, conflicts_with_all = ["faults", "seed", "env"])]
     scaffold_mocks: bool,
     /// Print a machine-readable report
     #[arg(long)]
@@ -153,6 +156,7 @@ pub(super) fn dev(file: &Path, json: bool) -> i32 {
     run(&TestArgs {
         files: vec![file.to_path_buf()],
         faults: false,
+        env: None,
         seed: 1..=1,
         scaffold_mocks: false,
         json,
@@ -178,6 +182,18 @@ pub(super) fn run(args: &TestArgs) -> i32 {
         );
         return 0;
     }
+    let pins = match args
+        .env
+        .as_deref()
+        .map(super::config::simulation_costs)
+        .transpose()
+    {
+        Ok(pins) => pins,
+        Err(error) => return super::fail("test", &args.files[0], args.json, &error, 3),
+    };
+    let costs = pins
+        .as_ref()
+        .map_or(ProviderCosts::LocalMocks, ProviderCosts::Pinned);
     let mut report = Report {
         schema: "afl/sim-test-report@1",
         faults: args.faults,
@@ -198,7 +214,7 @@ pub(super) fn run(args: &TestArgs) -> i32 {
         match load(path) {
             Ok((suite, ir)) => {
                 for seed in args.seed.clone() {
-                    for case in suite.run(&ir, seed, args.faults) {
+                    for case in suite.run_with_costs(&ir, seed, args.faults, costs) {
                         if case.passed {
                             report.passed += 1;
                         } else {

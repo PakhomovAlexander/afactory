@@ -7,6 +7,8 @@ use serde_json::Value;
 mod engine;
 mod values;
 
+pub use engine::cost::{AttemptCost, ProviderCosts};
+
 type Object = BTreeMap<String, Value>;
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -289,10 +291,20 @@ impl Suite {
     }
 
     pub fn run(&self, ir: &afl_ir::Ir, seed: u64, faults: bool) -> Vec<CaseReport> {
+        self.run_with_costs(ir, seed, faults, ProviderCosts::LocalMocks)
+    }
+
+    pub fn run_with_costs(
+        &self,
+        ir: &afl_ir::Ir,
+        seed: u64,
+        faults: bool,
+        costs: ProviderCosts<'_>,
+    ) -> Vec<CaseReport> {
         let plan = engine::Plan::new(ir);
         self.cases
             .iter()
-            .map(|case| plan.run(self, case, seed, faults))
+            .map(|case| plan.run(self, case, seed, faults, costs))
             .collect()
     }
 }

@@ -150,6 +150,7 @@ pub(crate) struct Compiler<'s> {
     pub stack: Vec<&'s str>,
     pub decisions: BTreeMap<String, Decision>,
     pub owners: Option<&'s OwnerGroups>,
+    pub trust: Option<&'s crate::trust::VerifiedTrust>,
     pub file: &'s str,
     pub source: &'s str,
     pub opcodes: Vec<Opcode>,
@@ -165,6 +166,7 @@ pub(crate) fn compile<'s>(
     source_digest: &str,
     owners: Option<&'s OwnerGroups>,
     resolved_imports: &BTreeMap<String, String>,
+    trust: Option<&'s crate::trust::VerifiedTrust>,
 ) -> Result<Compilation> {
     if let Some(feature) = program.deferred.first() {
         return Err(error(
@@ -182,6 +184,7 @@ pub(crate) fn compile<'s>(
         stack: Vec::new(),
         decisions: BTreeMap::new(),
         owners,
+        trust,
         file,
         source,
         opcodes: Vec::new(),

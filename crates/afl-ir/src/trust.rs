@@ -172,14 +172,33 @@ impl VerifiedTrust {
         &self.owners
     }
 
-    /// Check signed ceilings on freshly verified instructions. Runtime repository,
-    /// actor, path, and attestation evidence remain runtime inputs.
-    pub fn check_program(&self, ir: &Ir) -> Result<()> {
+    pub(crate) fn allows_observation(&self, operation: &str) -> bool {
+        self.operation_ceiling(operation)
+            .is_ok_and(|ceiling| ceiling.allowed_attestations.contains("observation"))
+    }
+
+    /// Check signed ceilings on freshly verified instructions.
+    pub fn check_program(&self, ir: &Ir, allowed_repos: Option<&[String]>) -> Result<()> {
         let workflow = self
             .body
             .workflows
             .get(&ir.workflow_id)
             .ok_or("workflow outside signed scope")?;
+        if let Some(allowed_repos) = allowed_repos {
+            for repo in allowed_repos {
+                if !workflow.repositories.contains(repo) {
+                    return Err(format!(
+                        "policy.allowed_repos contains `{repo}` outside signed workflow repository scope"
+                    ));
+                }
+            }
+        }
+        let bindings: BTreeMap<_, _> = ir
+            .opcodes
+            .iter()
+            .filter(|opcode| opcode.op == "let")
+            .map(|opcode| (opcode.path.as_str(), &opcode.operands["expression"]))
+            .collect();
         for opcode in &ir.opcodes {
             let operation = match opcode.op.as_str() {
                 "decide" => "@std/control@1.decide@1",
@@ -193,6 +212,38 @@ impl VerifiedTrust {
                     "{operation} outside signed workflow scope at {}",
                     opcode.path
                 ));
+            }
+            if let Some(repo) = opcode.operands["args"].get("repo") {
+                let mut expression = &repo["expression"];
+                for _ in 0..bindings.len() {
+                    let Some(next) = expression["ref"]
+                        .as_str()
+                        .and_then(|name| bindings.get(name))
+                    else {
+                        break;
+                    };
+                    expression = next;
+                }
+                let contained = if let Some(repo) = expression["literal"].as_str() {
+                    workflow.repositories.contains(repo)
+                } else {
+                    allowed_repos.is_some()
+                        && expression["ref"]
+                            .as_str()
+                            .and_then(|name| name.strip_prefix("in."))
+                            .is_some_and(|name| {
+                                ir.inputs.iter().any(|input| {
+                                    input["name"] == name
+                                        && input["within"] == "policy.allowed_repos"
+                                })
+                            })
+                };
+                if !contained {
+                    return Err(format!(
+                        "{operation} repository at {} is not provably within signed workflow scope",
+                        opcode.path
+                    ));
+                }
             }
             let ceiling = self.operation_ceiling(operation)?;
             let completion = if opcode.op == "decide" {
@@ -213,7 +264,7 @@ impl VerifiedTrust {
                         catalog::operation(package, name, version)
                     })
                     .is_some_and(|signature| !signature.verified_fields.is_empty());
-                if observed {
+                if observed && ceiling.allowed_attestations.contains("observation") {
                     Trust::VerifiedOp.meet(pc)
                 } else {
                     completion.meet(pc)

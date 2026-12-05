@@ -19,6 +19,15 @@ assertion. Exit 3 indicates package, lock, or concrete policy admission
 failed. Use `af lang test WORKFLOW.afl --scaffold-mocks` to print the
 compiler's mock selectors and result-field placeholders.
 
+The default simulation uses local zero-cost mocks. Pass `--env FILE` with an
+`afl-env/1` document to simulate paid attempts with pinned provider cost
+ceilings. Every agent dispatch, including a retry, reserves its provider's
+`max_attempt_cost_usd` against the workflow's `max_cost_usd`. Observed outcomes
+charge the ceiling and unknown outcomes hold the reservation. The simulation
+refuses missing provider pins and uses exact decimal arithmetic with up to
+18 fractional places. The environment is data for the simulation. No provider
+or credential backend is contacted.
+
 - The [suite schema](../../schemas/afl-sim-suite-v1.json) describes the fixture
   shape. When a direct call or reconciliation observes a successful response,
   its fields are checked against the compiled operation's result type. A
@@ -47,8 +56,10 @@ compiler's mock selectors and result-field placeholders.
   and arguments before retrying. A confirmed absence permits a retry and
   preserves `E0702` after timeout retries are exhausted. A known commit
   returns its checked response, and an unresolved effect escalates as
-  `AmbiguousEffect` without dispatching again. Reconciliation spends its configured timeout in virtual
-  active and wall time. A timed-out reconciliation also spends cancel grace.
+  `AmbiguousEffect` without dispatching again. A mutation without a reconciliation
+  operation escalates after timeout regardless of the fault schedule.
+  Reconciliation spends its configured timeout in virtual active and wall time.
+  A timed-out reconciliation also spends cancel grace.
 
 ## RC1 fault run
 

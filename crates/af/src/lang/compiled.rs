@@ -1,14 +1,20 @@
 //! Portable compiler transport. The source map's labels are diagnostic metadata.
 
-use std::{borrow::Cow, collections::BTreeSet, fmt};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
-use afl_ir::{Ir, SourceMap};
+use afl_ir::{Ir, SourceMap, package::Closure};
 use serde::{
     Deserialize, Serialize,
     de::{self, MapAccess, SeqAccess, Visitor},
 };
 
-pub(super) const SCHEMA: &str = "afl/compilation@1";
+pub(super) const MAX_BYTES: usize = 128 * 1024 * 1024;
+
+pub(super) const SCHEMA: &str = "afl/compilation@2";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +23,9 @@ pub(super) struct Input<'a> {
     pub ir: Ir,
     pub source_map: SourceMap,
     pub source: Cow<'a, str>,
+    #[serde(deserialize_with = "closed_closure")]
+    pub closure: Cow<'a, Closure>,
+    pub package_files: Cow<'a, BTreeMap<String, String>>,
     pub closure_digest: Cow<'a, str>,
 }
 
@@ -27,6 +36,19 @@ impl Input<'_> {
         serde_json::from_str::<UniqueMembers>(bytes)?;
         serde_json::from_str(bytes)
     }
+}
+
+fn closed_closure<'a, 'de, D: de::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Cow<'a, Closure>, D::Error> {
+    let document = serde_json::Value::deserialize(deserializer)?;
+    let closure = Closure::deserialize(&document).map_err(de::Error::custom)?;
+    if serde_json::to_value(&closure).expect("closure serializes") != document {
+        return Err(de::Error::custom(
+            "embedded package closure is not in its closed form",
+        ));
+    }
+    Ok(Cow::Owned(closure))
 }
 
 struct UniqueMembers;

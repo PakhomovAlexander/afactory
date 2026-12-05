@@ -3,7 +3,11 @@
   "$id": "urn:af:schema:afl-policy:9",
   "title": "AFL workflow policy",
   "type": "object",
-  "additionalProperties": false,
+  "additionalProperties": {
+    "type": "integer",
+    "minimum": -9223372036854775808,
+    "maximum": 9223372036854775807
+  },
   "required": [
     "schema"
   ],
@@ -49,16 +53,6 @@
     "org_ns": {
       "type": "string",
       "minLength": 1
-    },
-    "max_dev_rounds": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 3
-    },
-    "max_research_experiments": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 6
     }
   }
 }

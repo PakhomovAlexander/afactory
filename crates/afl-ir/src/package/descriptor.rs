@@ -69,6 +69,8 @@ pub(super) fn entry(path: &Path) -> io::Result<(Directory, Relative)> {
     Ok((Directory(dir.into()), Relative::name(name)))
 }
 
+pub(super) const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
+
 impl Directory {
     pub(super) fn file(&self, path: &Relative) -> io::Result<File> {
         let (leaf, parents) = path.0.split_last().expect("non-empty path");
@@ -88,13 +90,12 @@ impl Directory {
     }
 
     pub(super) fn text(&self, path: &Relative) -> io::Result<String> {
-        const MAX_BYTES: u64 = 8 * 1024 * 1024;
         let mut text = String::new();
         let size = self
             .file(path)?
-            .take(MAX_BYTES + 1)
+            .take(MAX_TEXT_BYTES as u64 + 1)
             .read_to_string(&mut text)?;
-        if size as u64 > MAX_BYTES {
+        if size > MAX_TEXT_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "AFL text exceeds 8 MiB",

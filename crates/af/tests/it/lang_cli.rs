@@ -92,7 +92,7 @@ fn check_and_compile_quickstart_are_offline() {
     let fresh = tempfile::tempdir().unwrap();
     std::fs::write(fresh.path().join("quick.ir.json"), &compile.stdout).unwrap();
     let compile: Value = serde_json::from_str(&out(&compile)).unwrap();
-    valid(&validator("afl-compilation-v1.json"), &compile);
+    valid(&validator("afl-compilation-v2.json"), &compile);
     valid(&validator("afl-ir-v1.json"), &compile["ir"]);
     valid(&validator("afl-sourcemap-v1.json"), &compile["source_map"]);
     assert_eq!(compile["ir"]["schema"], "afl/ir@1");
@@ -387,14 +387,66 @@ native_deps_cas = []
     success(lock());
     success(check());
     let compiled = success(lang(root, &["compile", "workflow/quick.afl"]));
-    let portable = root.join("portable");
-    std::fs::create_dir(&portable).unwrap();
-    std::fs::write(portable.join("quick.ir.json"), compiled).unwrap();
-    let verify_portable = || lang(root, &["validate", "portable/quick.ir.json"]);
-    refuses(verify_portable(), 3, "cannot read package");
-    std::fs::rename(&package, portable.join("pkg")).unwrap();
-    success(verify_portable());
-    std::fs::rename(portable.join("pkg"), &package).unwrap();
+    let compiled: Value = serde_json::from_str(&compiled).unwrap();
+    let schema = validator("afl-compilation-v2.json");
+    valid(&schema, &compiled);
+    let portable = tempfile::tempdir().unwrap();
+    let detached = portable.path().join("quick.ir.json");
+    let write_portable =
+        |value: &Value| std::fs::write(&detached, serde_json::to_vec(value).unwrap()).unwrap();
+    write_portable(&compiled);
+    for verb in ["check", "validate"] {
+        success(lang(portable.path(), &[verb, "quick.ir.json"]));
+    }
+    assert_eq!(std::fs::read_dir(portable.path()).unwrap().count(), 1);
+
+    let mut missing = compiled.clone();
+    missing["package_files"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pkg/child/package.toml");
+    let mut descriptor_changed = compiled.clone();
+    descriptor_changed["package_files"]["pkg/child/package.toml"] = "IA==".into();
+    let mut artifact_changed = compiled.clone();
+    artifact_changed["package_files"][format!("pkg/cas/{hex}")] = "IA==".into();
+    let mut extra = compiled.clone();
+    extra["package_files"]["pkg/unreferenced.bin"] = "IA==".into();
+    let mut open_closure = compiled.clone();
+    open_closure["closure"]["packages"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("path");
+    assert!(!schema.is_valid(&open_closure));
+    write_portable(&open_closure);
+    for verb in ["check", "validate"] {
+        refuses(
+            lang(portable.path(), &[verb, "quick.ir.json"]),
+            1,
+            "closed form",
+        );
+    }
+    let mut old = compiled.clone();
+    old["schema"] = "afl/compilation@1".into();
+    assert!(!schema.is_valid(&old));
+    write_portable(&old);
+    for verb in ["check", "validate"] {
+        refuses(
+            lang(portable.path(), &[verb, "quick.ir.json"]),
+            1,
+            "expected afl/compilation@2",
+        );
+    }
+    for (document, message) in [
+        (missing, "missing embedded package file"),
+        (descriptor_changed, "descriptor digest mismatch"),
+        (artifact_changed, "artifact digest mismatch"),
+        (extra, "unexpected file in embedded package closure"),
+    ] {
+        write_portable(&document);
+        for verb in ["check", "validate"] {
+            refuses(lang(portable.path(), &[verb, "quick.ir.json"]), 3, message);
+        }
+    }
 
     let lock_path = workspace.join("afl.lock");
     let original = std::fs::read(&lock_path).unwrap();
@@ -502,6 +554,7 @@ workflow bounds {
   policy {
     max_dev_rounds: Int<1..3>
     max_research_experiments: Int<1..6>
+    max_retries: Int<2..5>
   }
 }
 "#;
@@ -534,23 +587,72 @@ workflow bounds {
         include_str!("../../../afl-lang/tests/fixtures/autoresearch.afl"),
     )
     .unwrap();
-    let dev = || lang(root, &["check", "dev.afl", "--policy", "policy.toml"]);
-    let research = || lang(root, &["check", "research.afl", "--policy", "policy.toml"]);
-    std::fs::write(&policy_file, policy(3, 6)).unwrap();
-    success(dev());
-    refuses(research(), 1, "E0901");
-    std::fs::write(&policy_file, policy(4, 6)).unwrap();
-    refuses(dev(), 3, "max_dev_rounds");
-    std::fs::write(&policy_file, policy(3, 12)).unwrap();
-    refuses(research(), 3, "max_research_experiments");
+    let check_key = |file, key, value| {
+        std::fs::write(
+            &policy_file,
+            format!("schema = \"afl/policy@9\"\n{key} = {value}\n"),
+        )
+        .unwrap();
+        lang(root, &["check", file, "--policy", "policy.toml"])
+    };
+    success(check_key("dev.afl", "max_dev_rounds", 3));
+    refuses(
+        check_key("research.afl", "max_research_experiments", 6),
+        1,
+        "E0901",
+    );
+    refuses(
+        check_key("dev.afl", "max_dev_rounds", 4),
+        3,
+        "max_dev_rounds",
+    );
+    refuses(
+        check_key("research.afl", "max_research_experiments", 12),
+        3,
+        "max_research_experiments",
+    );
 
     std::fs::write(root.join("bounds.afl"), bounded.replace("1..3", "1..10")).unwrap();
     let wide = success(lang(root, &["compile", "bounds.afl"]));
     std::fs::write(root.join("wide.ir.json"), wide).unwrap();
-    std::fs::write(&policy_file, policy(4, 6)).unwrap();
-    for file in ["bounds.afl", "wide.ir.json"] {
-        success(lang(root, &["validate", file, "--policy", "policy.toml"]));
+    let schema = validator("afl-policy-v9.json");
+    let schema_accepts = |document: &str| {
+        let parsed: toml::Value = toml::from_str(document).unwrap();
+        schema.is_valid(&serde_json::to_value(parsed).unwrap())
+    };
+    let wide_policy = |key| policy(4, 6) + key;
+    for key in [
+        "max_retries = 2",
+        "max_retries = 5",
+        "org_ns = 'org:acme'\nallowed_repos = ['example/repo']",
+    ] {
+        let document = wide_policy(key);
+        assert!(schema_accepts(&document));
+        std::fs::write(&policy_file, document).unwrap();
+        for file in ["bounds.afl", "wide.ir.json"] {
+            success(lang(root, &["validate", file, "--policy", "policy.toml"]));
+        }
     }
+    for (key, shape_valid, message) in [
+        ("max_retries = 6", true, "max_retries must be in 2..=5"),
+        ("unknown_key = 3", true, "unknown field `unknown_key`"),
+        ("max_retries = 2.5", false, "invalid configuration"),
+        ("allowed_repos = 2", false, "invalid configuration"),
+    ] {
+        let document = wide_policy(key);
+        assert_eq!(schema_accepts(&document), shape_valid);
+        std::fs::write(&policy_file, document).unwrap();
+        for file in ["bounds.afl", "wide.ir.json"] {
+            refuses(
+                lang(root, &["check", file, "--policy", "policy.toml"]),
+                3,
+                message,
+            );
+        }
+    }
+    let document = policy(4, 6);
+    assert!(schema_accepts(&document));
+    std::fs::write(&policy_file, document).unwrap();
     std::fs::write(root.join("bounds.afl"), bounded).unwrap();
     let narrow = success(lang(root, &["compile", "bounds.afl"]));
     std::fs::write(root.join("narrow.ir.json"), narrow).unwrap();
@@ -571,7 +673,7 @@ workflow bounds {
         policy(3, 6) + "[owners]\nmaintainers = ['self']\n",
     )
     .unwrap();
-    refuses(check(), 3, "unknown field");
+    refuses(check(), 3, "invalid configuration");
 }
 
 #[test]
@@ -730,7 +832,7 @@ fn compiled_review_merges_reserve_reconciliation_in_gate6() {
             &["compile", "review.afl", "--json"],
         )))
         .unwrap();
-        valid(&validator("afl-compilation-v1.json"), &artifact);
+        valid(&validator("afl-compilation-v2.json"), &artifact);
         artifact
     };
     let bound = |artifact: &Value, reconcile_ms| {
@@ -930,7 +1032,7 @@ fn simulation_reconciles_before_retrying_timed_out_mutations() {
 }
 
 #[test]
-fn simulation_timeouts_without_reconciliation_distinguish_cancellation_from_unknown() {
+fn simulation_never_retries_a_timed_out_non_reconcilable_mutation() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("timeout.afl.sim.json");
     let source = r#"afl 1
@@ -940,8 +1042,8 @@ workflow timeout {
   step tag = call CALL
 }"#;
     for (call, faults, seed, status, code, calls, elapsed) in [
-        ("git.tag@1", false, "4..4", "failed", Some("E0702"), 2, 27),
-        ("git.tag@1", true, "1..1", "failed", Some("E0702"), 2, 27),
+        ("git.tag@1", false, "4..4", "escalated", None, 1, 12),
+        ("git.tag@1", true, "1..1", "escalated", None, 1, 12),
         ("git.tag@1", true, "4..4", "escalated", None, 1, 12),
         (
             "git.fetch_pr@1",
@@ -991,8 +1093,25 @@ workflow timeout {
         assert_eq!(case["counts"]["remote_mutations"], 0);
         assert_eq!(case["boot_ms"], elapsed);
         assert_eq!(case["active_ms"], elapsed);
+        let events: Vec<_> = case["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["kind"].as_str().unwrap())
+            .collect();
         if code.is_none() {
-            assert_eq!(case["detail"], "tag: AmbiguousEffect");
+            assert_eq!(events, ["call_started", "call_timed_out"]);
+        } else {
+            assert_eq!(
+                events,
+                [
+                    "call_started",
+                    "call_timed_out",
+                    "retry_backoff",
+                    "call_started",
+                    "call_timed_out"
+                ]
+            );
         }
     }
 }
@@ -1326,6 +1445,7 @@ protected_paths = []
 [packages."@af/git@1"]
 allowed_ops = ["fetch_pr", "merge"]
 allowed_effect_classes = ["read_only", "reconcilable_mutation"]
+allowed_attestations = ["observation"]
 [packages."@std/agent@1"]
 allowed_ops = ["run"]
 allowed_effect_classes = ["sandbox_exec"]
@@ -1360,7 +1480,9 @@ allowed_effect_classes = ["pure"]
         for package in wire["packages"].as_object_mut().unwrap().values_mut() {
             package["max_output_trust"] = Value::Null;
             package["protected_paths"] = serde_json::json!([]);
-            package["allowed_attestations"] = serde_json::json!([]);
+            if package.get("allowed_attestations").is_none() {
+                package["allowed_attestations"] = serde_json::json!([]);
+            }
         }
         let bytes = af_store::canonicalize(&wire).unwrap();
         assert_eq!(
@@ -1387,6 +1509,9 @@ fn offline_compilation_authenticates_trust_and_applies_signed_ceilings() {
     let body = fixture.body();
     let trust = fixture.sign(&body);
     let host = fixture.host("", &fixture.admin);
+    let policy = "schema = \"afl/policy@9\"\nallowed_repos = ['example/test-only']\n";
+    let policy_path = root.join("policy.toml");
+    std::fs::write(&policy_path, policy).unwrap();
     std::fs::write(root.join("quick.afl"), QUICKSTART).unwrap();
     std::fs::write(root.join("trust.toml"), &trust).unwrap();
     refuses(
@@ -1406,6 +1531,8 @@ fn offline_compilation_authenticates_trust_and_applies_signed_ceilings() {
             "anchor.toml",
             "--trust-anchor-digest",
             &digest,
+            "--policy",
+            "policy.toml",
         ];
         if json {
             args.push("--json");
@@ -1484,6 +1611,110 @@ fn offline_compilation_authenticates_trust_and_applies_signed_ceilings() {
                 diagnostics
             );
         }
+    }
+
+    // A signed allowlist constrains both the policy file and concrete call arguments.
+    std::fs::write(root.join("quick.afl"), QUICKSTART).unwrap();
+    std::fs::write(
+        root.join("quick.ir.json"),
+        success(run("compile", "quick.afl", &host, false)),
+    )
+    .unwrap();
+    std::fs::write(
+        &policy_path,
+        policy.replace("example/test-only", "elsewhere/repo"),
+    )
+    .unwrap();
+    for verb in ["check", "compile", "validate"] {
+        refuses(
+            run(verb, "quick.afl", &host, false),
+            3,
+            "outside signed workflow repository scope",
+        );
+    }
+    for verb in ["check", "validate"] {
+        refuses(
+            run(verb, "quick.ir.json", &host, false),
+            3,
+            "outside signed workflow repository scope",
+        );
+    }
+    std::fs::write(&policy_path, policy).unwrap();
+
+    let observer = r#"afl 1
+import "@af/git@1" as git
+workflow quick_pr_check {
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits {
+    max_active_wall: 1m
+    max_wall: 1m
+  }
+  step diff = call git.fetch_pr@1(repo: in.repo, pr_number: 1, head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", timeout: 1s)
+  outputs { diff_ref: diff.diff_ref }
+}
+"#;
+    std::fs::write(root.join("quick.afl"), observer).unwrap();
+    let granted: Value =
+        serde_json::from_str(&success(run("compile", "quick.afl", &host, false))).unwrap();
+    let limited_body = body.replace(
+        r#"allowed_attestations = ["observation"]"#,
+        "allowed_attestations = []",
+    );
+    std::fs::write(root.join("trust.toml"), fixture.sign(&limited_body)).unwrap();
+    let limited_text = success(run("compile", "quick.afl", &host, false));
+    let limited: Value = serde_json::from_str(&limited_text).unwrap();
+    let completion = |doc: &Value| {
+        doc["ir"]["opcodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["path"] == "diff")
+            .unwrap()["operands"]["completion"]
+            .clone()
+    };
+    assert_eq!(completion(&granted), "VerifiedOp");
+    assert_eq!(completion(&limited), "Untrusted");
+    assert_eq!(granted["ir"]["outputs"][0]["value"]["trust"], "VerifiedOp");
+    assert_eq!(limited["ir"]["outputs"][0]["value"]["trust"], "Untrusted");
+    std::fs::write(root.join("limited.ir.json"), limited_text).unwrap();
+    std::fs::write(
+        root.join("granted.ir.json"),
+        serde_json::to_vec(&granted).unwrap(),
+    )
+    .unwrap();
+    for verb in ["check", "validate"] {
+        success(run(verb, "quick.afl", &host, false));
+        success(run(verb, "limited.ir.json", &host, false));
+        refuses(
+            run(verb, "granted.ir.json", &host, false),
+            1,
+            "verified identity lowering",
+        );
+    }
+    std::fs::write(root.join("trust.toml"), &trust).unwrap();
+    let literal = |repo| observer.replace("repo: in.repo", &format!("repo: \"{repo}\""));
+    std::fs::write(root.join("quick.afl"), literal("example/test-only")).unwrap();
+    success(run("compile", "quick.afl", &host, false));
+    let outside = literal("elsewhere/repo");
+    std::fs::write(root.join("quick.afl"), outside).unwrap();
+    for verb in ["check", "compile", "validate"] {
+        refuses(
+            run(verb, "quick.afl", &host, false),
+            3,
+            "signed workflow scope",
+        );
+    }
+    std::fs::write(
+        root.join("granted.ir.json"),
+        success(lang(root, &["compile", "quick.afl"])),
+    )
+    .unwrap();
+    for verb in ["check", "validate"] {
+        refuses(
+            run(verb, "granted.ir.json", &host, false),
+            3,
+            "signed workflow scope",
+        );
     }
 
     // A required slot and the quorum cannot both count the same principal.
@@ -1638,4 +1869,130 @@ fn decision_binding_fix_checks_exact_bytes_and_recompiles_through_cli() {
     source.replace_range(start..end, edit["replacement"].as_str().unwrap());
     std::fs::write(path, source).unwrap();
     success(lang(root, &["compile", "--json", "tag.afl"]));
+}
+
+fn paid_retry_suite(mock: Value, expect: Value) -> Value {
+    serde_json::json!({
+        "schema": "afl/sim-suite@1",
+        "scenario": "single.afl",
+        "mocks_mode": "strict",
+        "policy": {},
+        "trust": {"owners": {}},
+        "cases": [{
+            "name": "single simulated call",
+            "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
+            "inputs": {},
+            "mocks": {"paid_call": mock},
+            "expect": expect
+        }]
+    })
+}
+
+#[test]
+fn simulation_reserves_each_paid_retry_against_the_exact_cost_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("single.afl"),
+        r#"afl 1
+workflow paid_retry {
+  limits {
+    max_active_wall: 1s
+    max_wall: 1s
+    max_cost_usd: 5
+  }
+  agent worker {
+    provider: env.synthetic
+    timeout: 10ms
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    max_tokens: 100
+    on_overflow: fail
+  }
+  step paid_call = agent.run(agent: worker, context: ctx, retries: 2, retry_backoff: 3ms)
+}
+"#,
+    )
+    .unwrap();
+    let environment = r#"schema = "afl-env/1"
+[runtime]
+max_slew_ppm = 1
+
+[providers.synthetic]
+backend = "offline-fixture"
+endpoint = "offline-fixture"
+model = "offline-fixture"
+reasoning_effort = "offline-fixture"
+max_attempt_cost_usd = PRICE
+budget_enforcement = "hard"
+credential_ref = "offline-fixture"
+"#;
+    for (price, cents, with_env, timeout) in [
+        ("2.50", Some(250), true, false),
+        ("2.50", Some(250), true, true),
+        ("2.49e0", Some(249), true, false),
+        ("2.51", Some(251), true, false),
+        ("1.01", Some(101), true, false),
+        ("2.50", None, true, false),
+        ("2.50", Some(0), false, false),
+    ] {
+        // Independent integer-cent model of dispatch, settlement and held timeouts.
+        let (mut available, mut spent, mut outstanding, mut sends) = (500, 0, 0, 0);
+        if let Some(cents) = cents {
+            while sends < 3 && available >= cents {
+                available -= cents;
+                sends += 1;
+                if timeout {
+                    outstanding += cents;
+                } else {
+                    spent += cents;
+                }
+            }
+        }
+        assert_eq!(available + spent + outstanding, 500);
+        let expect = if sends < 3 { "E0701" } else { "retry_fixture" };
+        let mock = if timeout {
+            serde_json::json!({"latency_ms": 20})
+        } else {
+            serde_json::json!({"latency_ms": 1, "error": "retry_fixture"})
+        };
+        let suite = paid_retry_suite(
+            mock,
+            serde_json::json!({"status": "failed", "error_code": expect}),
+        );
+        std::fs::write(root.join("single.afl.sim.json"), suite.to_string()).unwrap();
+        let env = if cents.is_none() {
+            environment
+                .split("[providers.synthetic]")
+                .next()
+                .unwrap()
+                .to_owned()
+        } else {
+            environment.replace("PRICE", price)
+        };
+        std::fs::write(root.join("sim.env.toml"), env).unwrap();
+        let mut args = vec!["test", "single.afl", "--json"];
+        if with_env {
+            args.extend(["--env", "sim.env.toml"]);
+        }
+        let report: Value = serde_json::from_str(&success(lang(root, &args))).unwrap();
+        valid(&validator("afl-sim-test-report-v1.json"), &report);
+        let case = &report["suites"][0]["cases"][0];
+        assert_eq!(case["counts"]["effect_calls"], sends);
+        assert_eq!(case["counts"]["agent_attempts"], sends);
+        assert_eq!(case["counts"]["remote_mutations"], 0);
+        assert_eq!(case["error_code"], expect);
+        if sends < 3 {
+            let detail = case["detail"].as_str().unwrap();
+            if cents.is_some() {
+                assert_eq!(detail, "max_cost_usd exceeded");
+            } else {
+                assert_eq!(
+                    detail,
+                    "missing max_attempt_cost_usd for provider synthetic"
+                );
+            }
+        }
+    }
 }

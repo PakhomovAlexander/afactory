@@ -11,10 +11,12 @@ use crate::{
 
 mod authority;
 mod connector;
+pub(crate) mod cost;
 mod selectors;
 
 use authority::Receipt;
 use connector::Connector;
+use cost::{Ledger, ProviderCosts};
 
 pub(super) struct Plan<'a> {
     ir: &'a Ir,
@@ -34,12 +36,21 @@ impl<'a> Plan<'a> {
         Self { ir, blocks, ops }
     }
 
-    pub fn run(&self, suite: &Suite, case: &Case, seed: u64, faults: bool) -> CaseReport {
+    pub fn run(
+        &self,
+        suite: &Suite,
+        case: &Case,
+        seed: u64,
+        faults: bool,
+        costs: ProviderCosts<'_>,
+    ) -> CaseReport {
         let mut run = Execution {
             plan: self,
             suite,
             case,
             connector: Connector::new(seed, faults),
+            costs,
+            ledger: Ledger::default(),
             clock: Clock::default(),
             iterations: BTreeMap::new(),
             hooks: Vec::new(),
@@ -138,6 +149,8 @@ struct Execution<'a> {
     suite: &'a Suite,
     case: &'a Case,
     connector: Connector,
+    costs: ProviderCosts<'a>,
+    ledger: Ledger,
     clock: Clock,
     iterations: BTreeMap<String, selectors::Occurrence>,
     hooks: Vec<&'a Opcode>,

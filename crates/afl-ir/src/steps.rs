@@ -350,7 +350,9 @@ impl<'s> Compiler<'s> {
             args.values()
                 .fold(Trust::Top, |trust, value| trust.meet(value.trust))
         };
-        let completion_inputs = if op.observation
+        let observation_attested =
+            op.observation && self.trust.is_none_or(|trust| trust.allows_observation(&id));
+        let completion_inputs = if observation_attested
             && args
                 .get("repo")
                 .is_some_and(|repo| repo.within.as_deref() == Some("policy.allowed_repos"))
@@ -367,7 +369,7 @@ impl<'s> Compiler<'s> {
             .iter()
             .map(|&(name, kind)| {
                 let trust = if op.observation {
-                    if op.verified_fields.contains(&name) {
+                    if observation_attested && op.verified_fields.contains(&name) {
                         Trust::VerifiedOp.meet(effective_pc)
                     } else {
                         Trust::Untrusted
@@ -384,7 +386,11 @@ impl<'s> Compiler<'s> {
         let result = Value::record(field_values).reference(path);
         let timing = Timing::new(&timing, span, op.reconcile)?;
         let bound = timing.bound(span, false)?.add(wait, span)?;
-        let completion = op.completion.meet(completion_inputs);
+        let completion = if op.observation && !observation_attested {
+            Trust::Untrusted
+        } else {
+            op.completion.meet(completion_inputs)
+        };
         self.emit(path, "call", json!({
             "operation": id, "args": args, "timing": timing, "endorse_with": receipt.map(|v| v.expression),
             "pc_entry": effective_pc, "completion": completion, "result_type": result.ty,

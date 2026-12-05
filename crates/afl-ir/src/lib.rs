@@ -160,7 +160,7 @@ pub fn compile_with_owners(
     source: &str,
     owners: Option<&OwnerGroups>,
 ) -> std::result::Result<Compilation, Diagnostics> {
-    compile_resolved(file, source, owners, &BTreeMap::new())
+    compile_resolved(file, source, owners, &BTreeMap::new(), None)
 }
 
 fn compile_resolved(
@@ -168,6 +168,7 @@ fn compile_resolved(
     source: &str,
     owners: Option<&OwnerGroups>,
     imports: &BTreeMap<String, String>,
+    trust: Option<&trust::VerifiedTrust>,
 ) -> std::result::Result<Compilation, Diagnostics> {
     let source_digest = source_digest(source);
     let result = afl_lang::parse(source)
@@ -179,7 +180,15 @@ fn compile_resolved(
             error(code, e.span, e.message)
         })
         .and_then(|program| {
-            compiler::compile(&program, file, source, &source_digest, owners, imports)
+            compiler::compile(
+                &program,
+                file,
+                source,
+                &source_digest,
+                owners,
+                imports,
+                trust,
+            )
         });
     result.map_err(|e| {
         let fixes = e

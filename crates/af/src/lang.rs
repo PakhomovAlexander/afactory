@@ -1,6 +1,6 @@
 //! Offline AFL commands. Dispatch before self-management and storage setup.
 
-use std::path::PathBuf;
+use std::{io::Read, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
 use afl_ir::{
     package::{self, LoadError, LoadedSource, LockMode},
@@ -303,7 +303,12 @@ fn verify(args: &SourceArgs, verb: &str) -> i32 {
             1,
         );
     }
-    let loaded = match package::load(&args.file, LockMode::Check) {
+    let mode = if verb == "compile" {
+        LockMode::Compile
+    } else {
+        LockMode::Check
+    };
+    let loaded = match package::load(&args.file, mode) {
         Ok(loaded) => loaded,
         Err(error) => return load_error(verb, &args.file, args.json, error),
     };
@@ -311,7 +316,22 @@ fn verify(args: &SourceArgs, verb: &str) -> i32 {
 }
 
 fn verify_ir(args: &SourceArgs, verb: &str, trust: Option<&VerifiedTrust>) -> i32 {
-    let bytes = match std::fs::read_to_string(&args.file) {
+    let bytes = match (|| -> std::io::Result<String> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+            .open(&args.file)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("expected a regular IR file"));
+        }
+        let mut bytes = String::new();
+        file.take(compiled::MAX_BYTES as u64 + 1)
+            .read_to_string(&mut bytes)?;
+        if bytes.len() > compiled::MAX_BYTES {
+            return Err(std::io::Error::other("IR exceeds 128 MiB"));
+        }
+        Ok(bytes)
+    })() {
         Ok(bytes) => bytes,
         Err(error) => {
             return fail(
@@ -343,9 +363,10 @@ fn verify_ir(args: &SourceArgs, verb: &str, trust: Option<&VerifiedTrust>) -> i3
         return invalid("embedded AFL source does not match the source map digest".into());
     }
     let loaded = match package::load_embedded(
-        &args.file,
         std::mem::take(&mut artifact.source).into_owned(),
         &artifact.closure_digest,
+        &artifact.closure,
+        std::mem::take(&mut artifact.package_files).into_owned(),
     ) {
         Ok(loaded) => loaded,
         Err(error) => return load_error(verb, &args.file, args.json, error),
@@ -369,10 +390,16 @@ fn verify_loaded(
     trust: Option<&VerifiedTrust>,
     expected: Option<(&compiled::Input<'_>, &str)>,
 ) -> i32 {
-    if let Err(error) = check_config(args, |key, value| loaded.check_policy_integer(key, value)) {
-        return fail(verb, &args.file, args.json, &error, 3);
-    }
-    let compiled = match loaded.compile(source_label, trust.map(VerifiedTrust::owners)) {
+    let allowed_repos = match check_config(args, |key, value| {
+        loaded.check_declared_policy_integer(key, value)
+    }) {
+        Ok(repos) => repos,
+        Err(error) => return fail(verb, &args.file, args.json, &error, 3),
+    };
+    let compiled = match match trust {
+        Some(trust) => loaded.compile_with_trust(source_label, trust),
+        None => loaded.compile(source_label, None),
+    } {
         Ok(compiled) => compiled,
         Err(diagnostics) => return emit_diagnostics(&diagnostics, args.json),
     };
@@ -393,7 +420,7 @@ fn verify_loaded(
         }
     }
     if let Some(trust) = trust
-        && let Err(error) = trust.check_program(&compiled.ir)
+        && let Err(error) = trust.check_program(&compiled.ir, allowed_repos.as_deref())
     {
         return fail(verb, &args.file, args.json, &error, 3);
     }
@@ -410,11 +437,14 @@ fn verify_loaded(
         source_map: compiled.source_map,
         source: loaded.source().into(),
         closure_digest: loaded.closure_digest().into(),
+        closure: std::borrow::Cow::Borrowed(loaded.closure()),
+        package_files: std::borrow::Cow::Borrowed(loaded.package_files()),
     };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&artifact).expect("compiled AFL serializes")
-    );
+    let encoded = serde_json::to_string_pretty(&artifact).expect("compiled AFL serializes");
+    if encoded.len() >= compiled::MAX_BYTES {
+        return fail(verb, &args.file, args.json, "IR exceeds 128 MiB", 3);
+    }
+    println!("{encoded}");
     0
 }
 
@@ -427,14 +457,15 @@ fn invalid_ir(args: &SourceArgs, bytes: &str, error: String) -> i32 {
 fn check_config(
     args: &SourceArgs,
     check_integer: impl Fn(&str, i64) -> Result<(), String>,
-) -> Result<(), String> {
-    if let Some(path) = &args.policy {
-        config::policy(path, check_integer)?;
-    }
+) -> Result<Option<Vec<String>>, String> {
     if let Some(path) = &args.env {
         config::environment(path)?;
     }
-    Ok(())
+    args.policy
+        .as_deref()
+        .map(|path| config::policy(path, check_integer))
+        .transpose()
+        .map(Option::flatten)
 }
 
 fn verified(json: bool, source_digest: &str, ir_digest: &str) -> i32 {

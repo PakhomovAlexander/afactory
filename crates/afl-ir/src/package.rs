@@ -2,12 +2,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    fs::File,
-    io,
+    io::{self, Read},
     path::Path,
 };
 
 use afl_lang::ast::{DeclarationKind, HeaderKind};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -18,6 +18,7 @@ mod target;
 use descriptor::{Directory, Relative};
 use target::Target;
 
+const MAX_PACKAGE_BYTES: usize = 32 * 1024 * 1024;
 const LOCK: &str = "afl.lock";
 const LOCK_SCHEMA: &str = "afl-lock/1";
 
@@ -25,10 +26,11 @@ const LOCK_SCHEMA: &str = "afl-lock/1";
 pub enum LockMode<'a> {
     Generate,
     Check,
+    Compile,
     Pinned(&'a str),
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Artifact {
     path: String,
@@ -48,7 +50,7 @@ struct Manifest {
     targets: Vec<Target>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Package {
     selector: String,
@@ -59,9 +61,9 @@ struct Package {
     targets: Vec<Target>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Closure {
+pub struct Closure {
     source_digest: String,
     imports: BTreeMap<String, String>,
     packages: Vec<Package>,
@@ -114,6 +116,7 @@ pub struct LoadedSource {
     source: String,
     resolved_imports: BTreeMap<String, String>,
     lock: Lock,
+    package_files: BTreeMap<String, String>,
 }
 
 impl LoadedSource {
@@ -122,15 +125,48 @@ impl LoadedSource {
         file: &str,
         owners: Option<&OwnerGroups>,
     ) -> std::result::Result<Compilation, Diagnostics> {
-        compile_resolved(file, &self.source, owners, &self.resolved_imports)
+        compile_resolved(file, &self.source, owners, &self.resolved_imports, None)
     }
 
-    /// Check a provided integer against the workflow's declared policy bound.
+    pub fn compile_with_trust(
+        &self,
+        file: &str,
+        trust: &crate::trust::VerifiedTrust,
+    ) -> std::result::Result<Compilation, Diagnostics> {
+        compile_resolved(
+            file,
+            &self.source,
+            Some(trust.owners()),
+            &self.resolved_imports,
+            Some(trust),
+        )
+    }
+
+    /// Check a simulation integer when its workflow declares a bound for the key.
     pub fn check_policy_integer(&self, key: &str, value: i64) -> std::result::Result<(), String> {
+        self.check_integer(key, value, false)
+    }
+
+    /// Check a standalone policy key, which must name a declared bounded integer.
+    pub fn check_declared_policy_integer(
+        &self,
+        key: &str,
+        value: i64,
+    ) -> std::result::Result<(), String> {
+        self.check_integer(key, value, true)
+    }
+
+    fn check_integer(
+        &self,
+        key: &str,
+        value: i64,
+        require_declaration: bool,
+    ) -> std::result::Result<(), String> {
         let Ok(program) = afl_lang::parse(&self.source) else {
             // A malformed source is reported by the compiler.
             return Ok(());
         };
+        let mut bounded = false;
         for declaration in program.declarations {
             let DeclarationKind::Workflow { body, .. } = declaration.kind else {
                 continue;
@@ -140,15 +176,29 @@ impl LoadedSource {
                     continue;
                 };
                 for field in fields.iter().filter(|field| field.kind.name.kind == key) {
-                    if let Ok(Some((min, max))) = crate::compiler::type_range(&field.kind.ty)
-                        && !(min..=max).contains(&value)
-                    {
-                        return Err(format!("policy.{key} must be in {min}..={max}"));
+                    if let Ok(Some((min, max))) = crate::compiler::type_range(&field.kind.ty) {
+                        bounded = true;
+                        if !(min..=max).contains(&value) {
+                            return Err(format!("policy.{key} must be in {min}..={max}"));
+                        }
                     }
                 }
             }
         }
+        if require_declaration && !bounded {
+            return Err(format!(
+                "unknown field `{key}`: policy integers require a bounded workflow declaration"
+            ));
+        }
         Ok(())
+    }
+
+    pub fn closure(&self) -> &Closure {
+        &self.lock.closure
+    }
+
+    pub fn package_files(&self) -> &BTreeMap<String, String> {
+        &self.package_files
     }
 
     pub fn source(&self) -> &str {
@@ -171,7 +221,12 @@ impl LoadedSource {
 pub fn load(file: &Path, mode: LockMode<'_>) -> Result<LoadedSource> {
     let (root, name) = descriptor::entry(file).map_err(LoadError::Source)?;
     let source = root.text(&name).map_err(LoadError::Source)?;
-    let loaded = resolve(Some(&root), source, matches!(mode, LockMode::Generate))?;
+    let files = if matches!(mode, LockMode::Compile) {
+        Files::Capture(&root)
+    } else {
+        Files::Directory(&root)
+    };
+    let loaded = resolve(files, source, matches!(mode, LockMode::Generate))?;
     if !matches!(mode, LockMode::Generate) {
         let lock_path = Relative::name(LOCK);
         let required = !loaded.resolved_imports.is_empty() || matches!(mode, LockMode::Pinned(_));
@@ -198,14 +253,48 @@ pub fn load(file: &Path, mode: LockMode<'_>) -> Result<LoadedSource> {
     Ok(loaded)
 }
 
-/// Resolve an embedded source independently of its original directory or lock.
-/// The IR's directory anchors local package paths. The declared closure binds
-/// the exact source and package bytes resolved at that destination.
-pub fn load_embedded(file: &Path, source: String, expected: &str) -> Result<LoadedSource> {
+/// Verify a portable closure without reading packages or locks from disk.
+pub fn load_embedded(
+    source: String,
+    expected: &str,
+    closure: &Closure,
+    package_files: BTreeMap<String, String>,
+) -> Result<LoadedSource> {
     digest_hex(expected)?;
-    let (root, _) = descriptor::entry(file).map_err(LoadError::Source)?;
-    let loaded = resolve(Some(&root), source, false)?;
-    if loaded.closure_digest() != expected {
+    if source.len() > descriptor::MAX_TEXT_BYTES {
+        return Err(package_error("embedded source exceeds 8 MiB"));
+    }
+    if Lock::new(closure.clone()).closure_digest != expected
+        || closure.source_digest != digest(source.as_bytes())
+    {
+        return Err(package_error(
+            "IR package closure digest or source binding mismatch",
+        ));
+    }
+    let mut descriptors = BTreeMap::new();
+    for package in &closure.packages {
+        if let Some(path) = &package.path {
+            Relative::parse(path)?;
+            digest_hex(&package.source_digest)?;
+            if descriptors
+                .insert(path.clone(), package.source_digest.clone())
+                .is_some()
+            {
+                return Err(package_error(format!(
+                    "duplicate embedded descriptor {path}"
+                )));
+            }
+        }
+    }
+    let loaded = resolve(
+        Files::Embedded {
+            files: package_files,
+            descriptors,
+        },
+        source,
+        false,
+    )?;
+    if loaded.closure() != closure {
         return Err(package_error(
             "IR package closure digest does not match the resolved closure",
         ));
@@ -215,12 +304,24 @@ pub fn load_embedded(file: &Path, source: String, expected: &str) -> Result<Load
 
 /// Resolve the shipped quickstart before scaffold files exist.
 pub fn starter_lock(source: &str) -> Result<Vec<u8>> {
-    Ok(resolve(None, source.into(), true)?.lock_bytes())
+    Ok(resolve(Files::Builtin, source.into(), true)?.lock_bytes())
 }
 
-fn resolve(root: Option<&Directory>, source: String, generating: bool) -> Result<LoadedSource> {
+enum Files<'a> {
+    Builtin,
+    Directory(&'a Directory),
+    Capture(&'a Directory),
+    Embedded {
+        files: BTreeMap<String, String>,
+        descriptors: BTreeMap<String, String>,
+    },
+}
+
+fn resolve(files: Files<'_>, source: String, generating: bool) -> Result<LoadedSource> {
     let mut resolver = Resolver {
-        root,
+        files,
+        captured: BTreeMap::new(),
+        remaining: MAX_PACKAGE_BYTES,
         packages: BTreeMap::new(),
         paths: BTreeMap::new(),
         visiting: BTreeSet::new(),
@@ -260,6 +361,9 @@ fn resolve(root: Option<&Directory>, source: String, generating: bool) -> Result
         Err(error) if generating => return Err(package_error(error.message)),
         Err(_) => {}
     }
+    if matches!(&resolver.files, Files::Embedded { files, .. } if !files.is_empty()) {
+        return Err(package_error("unexpected file in embedded package closure"));
+    }
     let lock = Lock::new(Closure {
         source_digest: digest(source.as_bytes()),
         imports,
@@ -269,11 +373,14 @@ fn resolve(root: Option<&Directory>, source: String, generating: bool) -> Result
         source,
         resolved_imports,
         lock,
+        package_files: resolver.captured,
     })
 }
 
 struct Resolver<'a> {
-    root: Option<&'a Directory>,
+    files: Files<'a>,
+    captured: BTreeMap<String, String>,
+    remaining: usize,
     packages: BTreeMap<String, Package>,
     paths: BTreeMap<Relative, String>,
     visiting: BTreeSet<Relative>,
@@ -323,12 +430,20 @@ impl Resolver<'_> {
             )));
         }
 
-        let root = self
-            .root
-            .ok_or_else(|| package_error("a starter cannot import local packages"))?;
-        let text = root
-            .text(path)
-            .map_err(|error| package_error(format!("cannot read package {path}: {error}")))?;
+        let text = match self.files {
+            Files::Directory(root) => root
+                .text(path)
+                .map_err(|error| package_error(format!("cannot read package {path}: {error}")))?,
+            _ => String::from_utf8(self.portable_bytes(path, descriptor::MAX_TEXT_BYTES)?)
+                .map_err(|error| package_error(format!("invalid package {path}: {error}")))?,
+        };
+        if let Files::Embedded { descriptors, .. } = &self.files
+            && descriptors.get(&path.to_string()) != Some(&digest(text.as_bytes()))
+        {
+            return Err(package_error(format!(
+                "embedded package descriptor digest mismatch at {path}"
+            )));
+        }
         let manifest: Manifest = toml::from_str(&text)
             .map_err(|error| package_error(format!("invalid package {path}: {error}")))?;
         let selector = manifest.package;
@@ -360,7 +475,7 @@ impl Resolver<'_> {
         let mut artifacts = BTreeMap::new();
         for artifact in manifest.artifacts {
             let relative = Relative::parse(&artifact.path)?;
-            verify(root, &path.sibling(&relative), &artifact.digest)?;
+            self.verify(&path.sibling(&relative), &artifact.digest)?;
             if artifacts.insert(artifact.path, artifact.digest).is_some() {
                 return Err(package_error(format!("duplicate artifact in {path}")));
             }
@@ -373,11 +488,7 @@ impl Resolver<'_> {
                 let artifact_path = format!("cas/{hex}");
                 match artifacts.entry(artifact_path) {
                     Entry::Vacant(entry) => {
-                        verify(
-                            root,
-                            &path.sibling(&Relative::parse(entry.key())?),
-                            expected,
-                        )?;
+                        self.verify(&path.sibling(&Relative::parse(entry.key())?), expected)?;
                         entry.insert(expected.into());
                     }
                     Entry::Occupied(entry) if entry.get() != expected => {
@@ -413,21 +524,72 @@ impl Resolver<'_> {
         self.paths.insert(path.clone(), selector.clone());
         Ok(selector)
     }
-}
-
-fn verify(root: &Directory, path: &Relative, expected: &str) -> Result<()> {
-    digest_hex(expected)?;
-    let actual = (|| -> io::Result<String> {
-        let mut bytes: File = root.file(path)?;
-        let mut hash = Sha256::new();
-        io::copy(&mut bytes, &mut hash)?;
-        Ok(format!("sha256:{:x}", hash.finalize()))
-    })()
-    .map_err(|error| package_error(format!("cannot read artifact {path}: {error}")))?;
-    if actual != expected {
-        return Err(package_error(format!("artifact digest mismatch at {path}")));
+    fn portable_bytes(&mut self, path: &Relative, limit: usize) -> Result<Vec<u8>> {
+        let key = path.to_string();
+        let decoding = |encoded: &str, limit: usize| {
+            if encoded.len() > limit.div_ceil(3) * 4 {
+                return Err(package_error(format!(
+                    "package byte limit exceeded at {path}"
+                )));
+            }
+            let bytes = STANDARD.decode(encoded).map_err(|error| {
+                package_error(format!("invalid embedded package file {path}: {error}"))
+            })?;
+            if bytes.len() > limit {
+                return Err(package_error(format!(
+                    "package byte limit exceeded at {path}"
+                )));
+            }
+            Ok(bytes)
+        };
+        if let Some(encoded) = self.captured.get(&key) {
+            return decoding(encoded, limit);
+        }
+        let limit = limit.min(self.remaining);
+        let bytes = match &mut self.files {
+            Files::Capture(root) => {
+                let mut bytes = Vec::new();
+                root.file(path)
+                    .and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut bytes))
+                    .map_err(|error| {
+                        package_error(format!("cannot read package file {path}: {error}"))
+                    })?;
+                bytes
+            }
+            Files::Embedded { files, .. } => {
+                let encoded = files.remove(&key).ok_or_else(|| {
+                    package_error(format!("missing embedded package file {path}"))
+                })?;
+                decoding(&encoded, limit)?
+            }
+            _ => return Err(package_error("a starter cannot import local packages")),
+        };
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes.len())
+            .filter(|_| bytes.len() <= limit)
+            .ok_or_else(|| package_error(format!("package byte limit exceeded at {path}")))?;
+        self.captured.insert(key, STANDARD.encode(&bytes));
+        Ok(bytes)
     }
-    Ok(())
+
+    fn verify(&mut self, path: &Relative, expected: &str) -> Result<()> {
+        digest_hex(expected)?;
+        let actual = match self.files {
+            Files::Directory(root) => (|| -> io::Result<String> {
+                let mut bytes = root.file(path)?;
+                let mut hash = Sha256::new();
+                io::copy(&mut bytes, &mut hash)?;
+                Ok(format!("sha256:{:x}", hash.finalize()))
+            })()
+            .map_err(|error| package_error(format!("cannot read artifact {path}: {error}")))?,
+            _ => digest(&self.portable_bytes(path, MAX_PACKAGE_BYTES)?),
+        };
+        if actual != expected {
+            return Err(package_error(format!("artifact digest mismatch at {path}")));
+        }
+        Ok(())
+    }
 }
 
 fn local_selector(selector: &str) -> Option<(&str, &str)> {

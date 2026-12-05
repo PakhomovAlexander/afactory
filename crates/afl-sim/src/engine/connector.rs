@@ -45,10 +45,10 @@ impl Connector {
             .count() as u64
     }
 
-    fn dispatch(&mut self, frame: &str, mutation: Mutation, timed_out: bool) -> bool {
+    fn dispatch(&mut self, frame: &str, mutation: Mutation, timed_out: bool) {
         if timed_out && !self.allow_late_completion(frame) {
             // This remote schedule confirms cancellation before commit.
-            return false;
+            return;
         }
         // Deliberately do not deduplicate here. A scheduler that dispatches again
         // while the first request can still commit must be visible to the oracle.
@@ -56,7 +56,6 @@ impl Connector {
             .entry(frame.into())
             .or_default()
             .push(mutation);
-        true
     }
 
     fn allow_late_completion(&self, frame: &str) -> bool {
@@ -136,11 +135,23 @@ impl Execution<'_> {
         }
         for attempt in 0..=retries {
             self.check_call_start(agent, wait)?;
+            let cost = if agent {
+                let cost = self
+                    .costs
+                    .ceiling(args.get("provider").and_then(Value::as_str))?;
+                self.ledger.reserve(
+                    self.plan.ops["$limits"].operands["max_cost_usd"].as_u64(),
+                    cost,
+                )?;
+                Some(cost)
+            } else {
+                None
+            };
             self.report.counts.effect_calls += 1;
             self.report.counts.agent_attempts += u64::from(agent);
             self.event(frame, "call_started");
 
-            let scheduled = if mutable && !optional_absent && mock.error.is_none() {
+            if mutable && !optional_absent && mock.error.is_none() {
                 let commit_at = self
                     .clock
                     .boot
@@ -155,12 +166,16 @@ impl Execution<'_> {
                         commit_at,
                     },
                     timed_out,
-                )
-            } else {
-                false
-            };
+                );
+            }
 
             self.call_time(wait)?;
+            if let Some(cost) = cost
+                && !timed_out
+                && !optional_absent
+            {
+                self.ledger.settle(cost);
+            }
             if optional_absent {
                 self.event(frame, "optional_absent");
                 return Ok(Value::Null);
@@ -168,10 +183,14 @@ impl Execution<'_> {
 
             let (error, needs_reconciliation) = if timed_out {
                 self.event(frame, "call_timed_out");
-                self.call_time(cancel_grace)?;
+                let cancellation = self.call_time(cancel_grace);
+                if mutable && !reconcilable {
+                    return Err(ambiguous(frame));
+                }
+                cancellation?;
                 (
                     denied("E0702", format!("{frame}: call timed out")),
-                    reconcilable || scheduled,
+                    reconcilable,
                 )
             } else if let Some(code) = &mock.error {
                 self.event(frame, "call_failed");
@@ -194,9 +213,6 @@ impl Execution<'_> {
             };
 
             if needs_reconciliation {
-                if !reconcilable {
-                    return Err(ambiguous(frame));
-                }
                 self.check_call_start(false, reconcile_timeout)?;
                 self.event(frame, "reconcile_started");
                 self.call_time(reconcile_timeout)?;
