@@ -309,32 +309,43 @@ decision bytes. It carries no separate decision version. A verifier must
 use the original public Pin digest without adding fields or serializing it
 again.
 
-The external public `pin` command's wire evidence comes from
-`review-pipeline-7cc9a0e6ece7.release-start-control.json`, producer source
-`7cc9a0e6ece7e2dc606ca5c59e500f1685c9ad84`. The supplied producer binary
-SHA-256 is `28961bc72ab8de0c35ff7d3232d7fd3c7a5acd8054a9a2f7ae407ef1ddfc88e1`.
-The byte-for-byte observed Pin fixture hashes to
+The independently built, unmodified public writer at commit
+`7cc9a0e6ece7e2dc606ca5c59e500f1685c9ad84` (binary SHA-256
+`28961bc72ab8de0c35ff7d3232d7fd3c7a5acd8054a9a2f7ae407ef1ddfc88e1`)
+produced a successful lifecycle run, `run-8c25d55e77519e6ea30d5e198443bf78`.
+The [frozen writer record](tests/fixtures/decision-archive-public-writer.json)
+preserves the original Pin with digest
+`sha256:1add6edfd49d7e3f7fab8cc42851d1e87bc9d1bd984a20b2218ec2306d0ea0b1`,
+the detached v3 decision preimage, signed trust document, public anchors,
+signer and signature. The integration test
+`archive_verifies_original_public_writer_decision` authenticates the signed
+trust, checks that the root, policy admin, starter and approver keys are
+distinct, and verifies the preserved bytes through the Rust archive API.
+
+The independent reader observation
+`s1-public-original-pin-7cc9a0e6ece7.distinct-roles.json` records reader commit
+`9c27329beeca6e79d0923a31c760ec087c45c2e1`, Git tree
+`9def57b43375e75504ca5f7908021365c5e4383e`, and reader library SHA-256
+`a433727cc6384d0508365f9d7f5c35c19b27d53fd7949af528c44ac9524dcbe5`.
+That reader exited 0 with stdout `verified` and empty stderr.
+
+The earlier observation `review-pipeline-7cc9a0e6ece7.release-start-control.json`
+supplied a separate Pin with digest
 `sha256:3cb55fdc7ca5328e4c2700fd0957f24fd50ec3f5d1bd02bd147afcda0d8c7775`.
-The captured compiler tree provides the detached Rust API; it does not
-contain that public writer or its signed trust document and decision.
-The `archive_verifies_v3_under_frozen_public_writer_pin_bytes` integration test
-calls the Rust API directly. Its positive fixture was rendered independently
-in the public writer's observed field order with compact JSON and no trailing
-newline. It uses the observed non-trust fields and substitutes the canonical
-body digest and exact signed document digest of `TrustFixture`. The test
-authenticates that document with the fixture root and policy-admin keys and
-signs the v3 decision under the frozen Pin digest with the admitted owner key.
-It also checks the observed Pin digest and refuses the observed Pin with the
-test trust document.
+The `archive_checks_v3_public_pin_wire_format_under_test_trust` test exercises
+a hand-rendered Pin with that observation's non-trust fields and the trust
+digests of `TrustFixture`. It signs a v3 decision under the constructed Pin
+digest and checks that the earlier observed Pin is refused under the test
+trust document.
 
 Section 4.2 of the supplied frozen specification
 (`v1-review-r6/subject/LANGUAGE-SPEC.md` at
 `07dd5eae95068fd4689eeb4cbc881b5115b1cef1`) specifies the v2 wire format.
 The typed v2 and v3 archive fixtures exercise version-specific original-byte
-verification. The captured sources contain no issued v2 receipt with its
-original Pin and historical verifier. The v2 fixture demonstrates the format
-under test trust, and the independently frozen 961-byte v3 preimage still
-checks the current encoder.
+verification. The v2 fixture covers the normative historical wire format
+under test trust. A customer-issued historical v2 receipt with its original
+Pin and verifier remains unavailable. The independently frozen 961-byte v3
+preimage still checks the current encoder.
 
 [RC1 simulation](../afl-sim/README.md) runs the identity IR offline with
 fixtures and provides a separate assertion exit code.

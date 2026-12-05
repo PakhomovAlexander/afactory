@@ -1939,7 +1939,66 @@ fn archive_verifies_original_decision_bytes_and_both_pinned_wire_versions() {
 }
 
 #[test]
-fn archive_verifies_v3_under_frozen_public_writer_pin_bytes() {
+fn archive_verifies_original_public_writer_decision() {
+    use afl_ir::{
+        decision_archive::verify_signature,
+        trust::{TrustAnchor, VerifiedTrust},
+    };
+    use std::collections::BTreeSet;
+
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../afl-ir/tests/fixtures/decision-archive-public-writer.json"
+    ))
+    .unwrap();
+    let archive = &fixture["archive"];
+    let pin_digest = "sha256:1add6edfd49d7e3f7fab8cc42851d1e87bc9d1bd984a20b2218ec2306d0ea0b1";
+    let pin = archive["pin"].as_str().unwrap().as_bytes();
+    let preimage = archive["preimage"].as_str().unwrap().as_bytes();
+    let signer = archive["signer"].as_str().unwrap();
+    let trust_document = archive["trust"].as_str().unwrap();
+    let anchor: TrustAnchor = serde_json::from_value(archive["anchor"].clone()).unwrap();
+    let trust = VerifiedTrust::verify(trust_document, &anchor, &Default::default(), 0).unwrap();
+
+    assert_eq!(archive["digest"], pin_digest);
+    assert_eq!(format!("sha256:{}", sha256_hex(pin)), pin_digest);
+    assert_eq!(
+        sha256_hex(preimage),
+        "ad2324f7f2008d9031049f00a242805fa244d2e4c65fc40b7ecad031131c8415"
+    );
+    assert_eq!(archive["decision_outcome"], "succeeded");
+    assert_eq!(archive["run_id"], "run-8c25d55e77519e6ea30d5e198443bf78");
+    let decision: Value = serde_json::from_slice(preimage).unwrap();
+    assert_eq!(decision["run_id"], archive["run_id"]);
+    assert_eq!(decision["schema"], "afl/signed-decision@3");
+    assert_eq!(signer, "principal:fixture-approver");
+
+    let document: toml::Table = toml::from_str(trust_document).unwrap();
+    let principals = &document["principals"];
+    let role_keys = BTreeSet::from([
+        anchor.roots.keys["root"].as_str(),
+        anchor.policy_admins.keys["policy"].as_str(),
+        principals["principal:fixture-starter"]["pubkey"]
+            .as_str()
+            .unwrap(),
+        principals[signer]["pubkey"].as_str().unwrap(),
+    ]);
+    assert_eq!(role_keys.len(), 4);
+
+    assert_eq!(
+        verify_signature(
+            &trust,
+            pin_digest,
+            pin,
+            preimage,
+            signer,
+            archive["signature"].as_str().unwrap(),
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn archive_checks_v3_public_pin_wire_format_under_test_trust() {
     use afl_ir::{
         binding::{DecisionAuthority, SignedDecision},
         decision_archive::verify_signature,
@@ -2012,7 +2071,7 @@ fn archive_verifies_v3_under_frozen_public_writer_pin_bytes() {
     );
 
     // Even an equivalent, independently authenticated TOML document changes
-    // the exact trust document identity in the original public Pin.
+    // the exact trust document identity bound by the constructed Pin.
     let equivalent_trust =
         VerifiedTrust::verify(&(trust_document + "\n"), &anchor, &Default::default(), 0).unwrap();
     assert_eq!(
