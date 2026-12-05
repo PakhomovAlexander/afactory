@@ -59,12 +59,14 @@ followed by spilled and partial frames. A child process opens a live WAL greater
 To exercise bind aliases, expose one empty disposable fixture directory at `/rw` and `/peer`
 with write access and at `/ro` with read-only access inside the test container. Use a non-root
 runner with write access to the fixture through the writable mounts. Run the separate test
-selection in that container with the same pinned toolchain and nextest profile.
+selection in that container with the same pinned toolchain and nextest profile. The
+DevRec catalog records this Linux library test as an ignored functional test with
+the `live-container` reason.
 
 ```sh
 AFL_TEST_STORE_RW=/rw AFL_TEST_STORE_RO=/ro AFL_TEST_STORE_PEER=/peer \
   cargo nextest run --workspace --locked --profile ci --run-ignored ignored-only \
-  -E 'package(afl-engine) & test(=storage::tests::linux_bind_mounts_preserve_store_authority)'
+  -E 'binary_id(=afl-engine) & test(=storage::tests::linux_bind_mounts_preserve_store_authority)'
 ```
 
 ## Stage 0 compatibility fixture

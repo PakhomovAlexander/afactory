@@ -75,8 +75,10 @@ separate worktree. The check receives that worktree as its working directory wit
 a fresh offline environment. The Git setup directory and its environment stay
 with the setup commands. The caller selects a named profile. The host fixes the
 executable and arguments and may provide a pinned, read-only Cargo cache at
-`CARGO_HOME`. Linux uses
-Bubblewrap's isolated filesystem, network and PID namespaces. macOS uses a
+`CARGO_HOME`. Linux uses Bubblewrap's isolated filesystem, network and PID
+namespaces. Only the host-selected Git commands receive an individual device bind
+of `/dev/urandom` for Git's temporary files. Bubblewrap applies `nodev` when
+remounting the device read-only, which prevents Git from opening it. macOS uses a
 no-network Seatbelt profile with the executable, system runtime, writable
 overlay and optional read-only cache. The profile grants metadata lookup on the
 ancestors of those directories and read-write access to the literal `/dev/null`

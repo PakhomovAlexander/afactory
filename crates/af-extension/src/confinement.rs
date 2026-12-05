@@ -152,15 +152,9 @@ fn platform_overlay(
 ) -> Result<Command, Error> {
     let mut command = bubblewrap();
     if git_entropy {
-        // A regular file bind adds nodev, which makes Git's random-byte open
-        // fail. Bind only this device for the host's Git plumbing.
-        command.args([
-            "--dev-bind",
-            "/dev/urandom",
-            "/dev/urandom",
-            "--remount-ro",
-            "/dev/urandom",
-        ]);
+        // Bubblewrap adds nodev on regular binds and on --remount-ro.
+        // Git needs an operable kernel entropy device for temporary files.
+        command.args(["--dev-bind", "/dev/urandom", "/dev/urandom"]);
     }
     command.env_clear().current_dir("/");
     command.args(["--bind"]).arg(tree).arg("/tree");

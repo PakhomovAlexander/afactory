@@ -133,7 +133,8 @@ impl Fixture {
             (
                 "worktree".into(),
                 profile(
-                    r#"IFS= read -r line < other && [ "$line" = keep ] &&
+                    r#"IFS= read -r line < answer && [ "$line" = before ] &&
+                       IFS= read -r line < other && [ "$line" = keep ] &&
                        [ ! -e .git ] && [ "${CARGO_NET_OFFLINE-}" = true ] &&
                        [ -z "${GIT_CONFIG_GLOBAL+x}${GIT_AUTHOR_NAME+x}${CARGO_HOME+x}" ]"#,
                 ),
