@@ -543,11 +543,10 @@ mod tests {
             assert_eq!(reopened.run(run).unwrap().as_ref(), Some(&header));
         }
         drop(reopened);
-        let raw = connect(
-            &moved.join("store.sqlite"),
-            OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
+        // SQLite's no-follow open rejects even the macOS system temp alias.
+        let path = location.database_path().unwrap();
+        assert_eq!(path, moved.canonicalize().unwrap().join("store.sqlite"));
+        let raw = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let integrity: String = raw
             .pragma_query_value(None, "integrity_check", |row| row.get(0))
             .unwrap();
