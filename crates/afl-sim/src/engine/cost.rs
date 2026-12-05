@@ -99,7 +99,10 @@ impl Ledger {
     }
 
     pub(super) fn percent(&self, limit: u64) -> u64 {
-        ((self.settled + self.outstanding) * 100 / (u128::from(limit) * USD)) as u64
+        // The USD scale is divisible by 100, so cancel before dividing.
+        (self.settled + self.outstanding)
+            .checked_div(u128::from(limit) * (USD / 100))
+            .unwrap_or(0) as u64
     }
 
     pub(super) fn report(&self, verify: bool) -> CostReport {
@@ -124,6 +127,25 @@ fn decimal_usd(amount: u128) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budget_percent_covers_full_ceiling_and_unit_boundaries() {
+        let ceiling = u128::from(u64::MAX) * USD;
+        let mut ledger = Ledger::default();
+        assert_eq!(ledger.percent(0), 0);
+        assert_eq!(ledger.percent(u64::MAX), 0);
+        let cost = AttemptCost(ceiling - 1);
+        assert!(ledger.reserve(Some(u64::MAX), cost).is_ok());
+        assert_eq!(ledger.percent(u64::MAX), 99);
+        ledger.settle(cost);
+        assert!(ledger.reserve(Some(u64::MAX), AttemptCost(1)).is_ok());
+        assert_eq!(ledger.percent(u64::MAX), 100);
+        assert!(ledger.reserve(Some(u64::MAX), AttemptCost(1)).is_err());
+        let largest =
+            AttemptCost::from_decimal("340282366920938463463.374607431768211455").unwrap();
+        assert_eq!(largest.0, u128::MAX);
+        assert!(Ledger::default().reserve(Some(u64::MAX), largest).is_err());
+    }
 
     #[test]
     fn compares_retry_admission_and_balances_to_a_cent_ledger() {

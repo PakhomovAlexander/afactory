@@ -135,6 +135,10 @@ impl<'s> Compiler<'s> {
             value.ty = ty.clone();
         }
         expect(&value, ty, expression.span)?;
+        Ok(Self::coerce(value, ty))
+    }
+
+    fn coerce(mut value: Value, ty: &Type) -> Value {
         if &value.ty != ty && ty.contains_union() {
             value.expression = json!({"coerce": {
                 "type": ty, "from": value.ty, "expression": value.expression
@@ -142,7 +146,7 @@ impl<'s> Compiler<'s> {
             value.ty = ty.clone();
             value.fields.clear();
         }
-        Ok(value)
+        value
     }
 
     pub(crate) fn expr(
@@ -290,7 +294,13 @@ impl<'s> Compiler<'s> {
         Ok(value)
     }
 
-    fn binary(&self, lhs: Value, op: BinaryOperator, rhs: Value, span: Span) -> Result<Value> {
+    fn binary(
+        &self,
+        mut lhs: Value,
+        op: BinaryOperator,
+        mut rhs: Value,
+        span: Span,
+    ) -> Result<Value> {
         use BinaryOperator::*;
         let ints = lhs.ty == Type::scalar("Int") && rhs.ty == Type::scalar("Int");
         let boolean = Type::scalar("Bool");
@@ -357,6 +367,13 @@ impl<'s> Compiler<'s> {
                 ));
             }
         };
+        if matches!(name, "eq" | "ne") {
+            if lhs.ty.accepts(&rhs.ty) {
+                rhs = Self::coerce(rhs, &lhs.ty);
+            } else {
+                lhs = Self::coerce(lhs, &rhs.ty);
+            }
+        }
         let mut value = Value::new(
             ty,
             lhs.trust.meet(rhs.trust),

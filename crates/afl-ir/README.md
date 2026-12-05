@@ -181,9 +181,9 @@ protected owner's group as a required signer group alongside the existing
 quorum and required groups. For package-only policy the default group is
 `ci_owners`. An ordinary diff can use the signed ordinary quorum, including
 one eligible owner where policy allows it. A mutation that cannot bind a
-cumulative diff is refused when path policy applies. The simulator refuses
-compiled protected-path obligations because it has no independently
-verified repository diff.
+cumulative diff is refused when path policy applies. Signed offline simulation
+checks the exact repository, base, head and digest against content-addressed
+fixture trees and verifies approvals with the authenticated owner keys.
 Supply the trust, policy and environment arguments again when checking
 compiled IR under those constraints.
 
@@ -281,15 +281,15 @@ encode their disjoint type wrappers into canonical JCS, and authenticate the
 signed decision before consuming its receipt.
 
 Decision consumer arguments use the same type and expression descriptors
-as the corresponding call. Each evaluated argument is encoded as
-`{"type": TYPE, "value": VALUE}` in the canonical argument object. A union
-value uses that same pair to identify its concrete alternative inside the
-argument's declared type. For example, `"principal:alice"` with
-`{"kind":"scalar","value":"Principal"}` is distinct from the same spelling
-with the `Text` type. The same rule distinguishes `Identifier` and `Text`.
-The canonical encoding follows JCS key ordering and escaping. Integers
-outside the interoperable JSON range use decimal strings in the typed
-binding so integer precision is preserved.
+as the corresponding call. The signed-decision version 3 argument encoder
+applies AFL type wrappers before RFC 8785 JSON canonicalization. Every
+`Int` uses `{"$i64":"<decimal>"}`, including zero and both signed extrema.
+`Duration`, `Timestamp`, `Bytes`, `Principal`, `Identifier`, `Digest`, `Uri`,
+`ArtifactRef` and `ManifestRef` have separate wrappers. Structured values
+encode their elements and fields recursively. Union encoding follows the
+selected type, so an `Identifier` and `Text` with the same spelling have
+different signed bytes. Generic JCS keeps JSON numbers numeric. Version 2
+decision receipts retain their original bytes and pins.
 
 [RC1 simulation](../afl-sim/README.md) runs the identity IR offline with
 fixtures and provides a separate assertion exit code.

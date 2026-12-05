@@ -1,16 +1,158 @@
-//! Canonical encoding for evaluated decision consumer arguments.
+//! Typed decision values and their RFC 8785 JSON serialization.
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 
-/// Preserve a concrete type alongside its evaluated value, including the
-/// selected alternative when a value is injected into a union.
+/// Preserve the chosen runtime alternative before encoding the typed wire value.
 pub fn tagged(ty: &Value, value: Value) -> Value {
     json!({"type": ty, "value": value})
 }
 
-/// JCS for AFL values, whose numeric domain consists of integers. Carry
-/// integers outside the interoperable JSON range as decimal strings so
-/// distinct AFL values never collide after IEEE 754 conversion.
+/// Encode one evaluated value with the signed-decision@3 type wrappers.
+pub fn encode_v3(ty: &Value, value: &Value) -> Result<Value, &'static str> {
+    let spec = &ty["value"];
+    match ty["kind"].as_str() {
+        Some("union") => {
+            let arm = &value["type"];
+            if !spec.as_array().is_some_and(|arms| arms.contains(arm)) {
+                return Err("missing or invalid decision union alternative");
+            }
+            encode_v3(arm, value.get("value").ok_or("missing union value")?)
+        }
+        Some("empty") if value.is_null() => Ok(Value::Null),
+        Some("optional") if value.is_null() => Ok(Value::Null),
+        Some("optional") => encode_v3(spec, value),
+        Some("list" | "tuple") => {
+            let items = value.as_array().ok_or("expected decision sequence")?;
+            if ty["kind"] == "tuple"
+                && spec
+                    .as_array()
+                    .is_none_or(|types| types.len() != items.len())
+            {
+                return Err("wrong decision tuple length");
+            }
+            items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    encode_v3(
+                        if ty["kind"] == "tuple" {
+                            &spec[index]
+                        } else {
+                            spec
+                        },
+                        item,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Value::Array)
+        }
+        Some("record" | "schema") => {
+            let fields = if ty["kind"] == "schema" {
+                &spec[1]
+            } else {
+                spec
+            };
+            value
+                .as_object()
+                .ok_or("expected decision record")?
+                .iter()
+                .map(|(key, item)| Ok((key.clone(), encode_v3(&fields[key], item)?)))
+                .collect::<Result<_, _>>()
+                .map(Value::Object)
+        }
+        Some("scalar") => encode_scalar(spec.as_str().ok_or("invalid decision type")?, value),
+        _ => Err("unsupported decision type"),
+    }
+}
+
+fn encode_scalar(ty: &str, value: &Value) -> Result<Value, &'static str> {
+    let wrapper = match ty {
+        "Bool" if value.is_boolean() => return Ok(value.clone()),
+        "Text" | "@af/git@1.RepoSlug" | "@af/git@1.Branch" if value.is_string() => {
+            return Ok(value.clone());
+        }
+        "Int" | "Duration" | "Timestamp" => {
+            let integer = value
+                .as_i64()
+                .ok_or("expected signed 64-bit decision value")?
+                .to_string();
+            let key = match ty {
+                "Int" => "$i64",
+                "Duration" => "$dur_ms",
+                _ => "$ts_ms",
+            };
+            return Ok(json!({key: integer}));
+        }
+        "Bytes" => {
+            let bytes = value.as_str().ok_or("expected decision byte string")?;
+            URL_SAFE_NO_PAD
+                .decode(bytes)
+                .map_err(|_| "invalid base64url decision bytes")?;
+            "$b64u"
+        }
+        "Principal" => "$principal",
+        "Identifier" => "$ident",
+        "Digest" | "@af/git@1.Sha" => "$digest",
+        "Uri" | "@std/types@1.Url" => {
+            return Ok(
+                json!({"$uri": normalize_uri(value.as_str().ok_or("expected decision URI")?)?}),
+            );
+        }
+        "ArtifactRef" => "$artifact_ref",
+        "ManifestRef" => {
+            let fields = value.as_object().ok_or("expected manifest reference")?;
+            if fields.len() != 4 {
+                return Err("invalid manifest reference");
+            }
+            let digest = |key: &str| encode_scalar("Digest", &value[key]);
+            let count = |key: &str| encode_scalar("Int", &value[key]);
+            return Ok(json!({"$manifest_ref": {
+                "digest": digest("digest")?,
+                "shard_count": count("shard_count")?,
+                "rows": count("rows")?,
+                "roaring_bitmap_digest": digest("roaring_bitmap_digest")?,
+            }}));
+        }
+        _ => return Err("unsupported decision scalar"),
+    };
+    let spelling = value.as_str().ok_or("expected decision string")?;
+    Ok(json!({wrapper: spelling}))
+}
+
+fn normalize_uri(uri: &str) -> Result<String, &'static str> {
+    const INVALID: &str = "invalid decision URI";
+    let mut normalized = String::with_capacity(uri.len());
+    let mut cursor = 0;
+    while let Some(byte) = uri.as_bytes().get(cursor).copied() {
+        if byte == b'%' {
+            let hex = uri.get(cursor + 1..cursor + 3).ok_or(INVALID)?;
+            let decoded = u8::from_str_radix(hex, 16).map_err(|_| INVALID)?;
+            if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(INVALID);
+            }
+            if decoded.is_ascii_alphanumeric() || b"-._~".contains(&decoded) {
+                normalized.push(char::from(decoded));
+            } else {
+                normalized.push('%');
+                normalized.extend(hex.chars().map(|digit| digit.to_ascii_uppercase()));
+            }
+            cursor += 3;
+        } else {
+            if !byte.is_ascii_alphanumeric() && !b"-._~:/?#[]@!$&'()*+,;=".contains(&byte) {
+                return Err(INVALID);
+            }
+            normalized.push(char::from(byte));
+            cursor += 1;
+        }
+    }
+    url::Url::parse(&normalized)
+        .map(Into::into)
+        .map_err(|_| INVALID)
+}
+
+/// Serialize JSON with UTF-16 key order and ECMAScript number notation.
+/// Large JSON numbers retain their JSON type and use the JCS binary64 domain.
 pub fn canonical(value: &Value) -> Result<String, &'static str> {
     fn write(value: &Value, output: &mut String) -> Result<(), &'static str> {
         match value {
@@ -39,12 +181,11 @@ pub fn canonical(value: &Value) -> Result<String, &'static str> {
                 output.push(']');
             }
             Value::Number(number) => {
-                let number = number.as_i64().ok_or("expected an AFL integer")?;
-                if number.unsigned_abs() > (1 << 53) - 1 {
-                    output.push_str(&json!(number.to_string()).to_string());
-                } else {
-                    output.push_str(&number.to_string());
-                }
+                let number = number
+                    .as_f64()
+                    .filter(|n| n.is_finite())
+                    .ok_or("invalid JCS number")?;
+                write_number(number, output);
             }
             _ => output.push_str(&value.to_string()),
         }
@@ -56,16 +197,136 @@ pub fn canonical(value: &Value) -> Result<String, &'static str> {
     Ok(result)
 }
 
+fn write_number(number: f64, output: &mut String) {
+    if number == 0.0 {
+        output.push('0');
+        return;
+    }
+    if number.is_sign_negative() {
+        output.push('-');
+    }
+    // serde_json supplies the shortest correctly rounded binary64 digits.
+    // JCS uses ECMAScript's choice of fixed-point or exponential notation.
+    let shortest = serde_json::Number::from_f64(number.abs())
+        .expect("finite JCS number")
+        .to_string();
+    let Some((mantissa, exponent)) = shortest.split_once('e') else {
+        output.push_str(shortest.strip_suffix(".0").unwrap_or(&shortest));
+        return;
+    };
+    let exponent: i32 = exponent.parse().expect("decimal exponent");
+    if !(-6..21).contains(&exponent) {
+        use std::fmt::Write as _;
+        write!(output, "{mantissa}e{exponent:+}").expect("write to String");
+        return;
+    }
+    let digits = mantissa.replace('.', "");
+    let point = exponent + 1;
+    if point <= 0 {
+        output.push_str("0.");
+        output.extend(std::iter::repeat_n('0', (-point) as usize));
+        output.push_str(&digits);
+    } else {
+        let point = point as usize;
+        if point < digits.len() {
+            output.push_str(&digits[..point]);
+            output.push('.');
+            output.push_str(&digits[point..]);
+        } else {
+            output.push_str(&digits);
+            output.extend(std::iter::repeat_n('0', point - digits.len()));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn canonical_arguments_use_utf16_keys_escaping_and_exact_integers() {
-        let args = json!({"\u{e000}": 9_007_199_254_740_993_i64, "\u{10000}": 1, "q": "\n\""});
+    fn canonical_json_preserves_number_type_and_uses_jcs_ordering_and_notation() {
+        let args = json!({"\u{e000}": 9_007_199_254_740_992_i64, "\u{10000}": 1, "q": "\n\"",
+            "numbers": [-0.0, 1e-7, 1e-6, 1e20, 1e21]});
         assert_eq!(
             canonical(&args).unwrap(),
-            "{\"q\":\"\\n\\\"\",\"\u{10000}\":1,\"\u{e000}\":\"9007199254740993\"}"
+            "{\"numbers\":[0,1e-7,0.000001,100000000000000000000,1e+21],\"q\":\"\\n\\\"\",\"\u{10000}\":1,\"\u{e000}\":9007199254740992}"
+        );
+    }
+
+    #[test]
+    fn jcs_uses_even_ties_and_preserves_large_numbers() {
+        assert_eq!(
+            canonical(&json!([
+                f64::from_bits(0xc2e7_03c1_5756_ea84),
+                f64::from_bits(1),
+                f64::MAX,
+                9_007_199_254_740_993_i64,
+            ]))
+            .unwrap(),
+            "[-202439168538452.12,5e-324,1.7976931348623157e+308,9007199254740992]"
+        );
+    }
+
+    #[test]
+    fn version_three_keeps_scalar_wrappers_disjoint() {
+        for (ty, value, expected) in [
+            ("Duration", json!(0), json!({"$dur_ms":"0"})),
+            ("Timestamp", json!(-1), json!({"$ts_ms":"-1"})),
+            ("Bytes", json!("_-4"), json!({"$b64u":"_-4"})),
+            (
+                "Principal",
+                json!("principal:alice"),
+                json!({"$principal":"principal:alice"}),
+            ),
+            (
+                "Identifier",
+                json!("identifier"),
+                json!({"$ident":"identifier"}),
+            ),
+            (
+                "Digest",
+                json!("sha1:0123456789abcdef0123456789abcdef01234567"),
+                json!({"$digest":"sha1:0123456789abcdef0123456789abcdef01234567"}),
+            ),
+            (
+                "ArtifactRef",
+                json!("artifact:sha1:0123456789abcdef0123456789abcdef01234567@text/plain:1"),
+                json!({"$artifact_ref":"artifact:sha1:0123456789abcdef0123456789abcdef01234567@text/plain:1"}),
+            ),
+            (
+                "Uri",
+                json!("https://EXAMPLE.test/a/../%7E?path=%2f"),
+                json!({"$uri":"https://example.test/~?path=%2F"}),
+            ),
+        ] {
+            let ty = json!({"kind":"scalar","value":ty});
+            let text = json!({"kind":"scalar","value":"Text"});
+            let union = json!({"kind":"union","value":[ty,text]});
+            assert_eq!(
+                encode_v3(&union, &tagged(&ty, value.clone())).unwrap(),
+                expected
+            );
+            if value.is_string() {
+                assert_eq!(
+                    encode_v3(&union, &tagged(&text, value.clone())).unwrap(),
+                    value
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn version_three_wraps_every_int_recursively() {
+        let source = "afl 1\nworkflow vector {\n inputs { sample: List<Int> }\n outputs { result: in.sample }\n}\n";
+        let compilation = crate::compile("vector.afl", source).unwrap();
+        let wire = encode_v3(
+            &compilation.ir.inputs[0]["type"],
+            &json!([0, 9_007_199_254_740_992_i64, i64::MIN, i64::MAX]),
+        )
+        .unwrap();
+        assert_eq!(
+            canonical(&wire).unwrap(),
+            r#"[{"$i64":"0"},{"$i64":"9007199254740992"},{"$i64":"-9223372036854775808"},{"$i64":"9223372036854775807"}]"#
         );
     }
 }

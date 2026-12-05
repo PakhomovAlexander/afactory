@@ -5,6 +5,7 @@ pub(super) enum BlockMode {
     Void,
     Statement,
     Pure,
+    PureStatement,
     Subflow,
     Revise,
     ReviseArm,
@@ -17,10 +18,19 @@ impl BlockMode {
         matches!(self, Self::Revise | Self::ReviseArm)
     }
 
+    fn is_pure(self) -> bool {
+        matches!(self, Self::Pure | Self::PureStatement)
+    }
+
     fn accepts_emit(self) -> bool {
         matches!(
             self,
-            Self::Statement | Self::Pure | Self::Subflow | Self::ReviseArm | Self::SequentialLoop
+            Self::Statement
+                | Self::Pure
+                | Self::PureStatement
+                | Self::Subflow
+                | Self::ReviseArm
+                | Self::SequentialLoop
         )
     }
 }
@@ -509,9 +519,16 @@ impl<'s> Parser<'s> {
                     self.after_statement(mode)?;
                     continue;
                 }
+            } else if mode.is_pure() && (self.word("branch") || self.word("match")) {
+                let dispatch = self.dispatch(BlockMode::PureStatement)?;
+                statements.push(self.node(start, StatementKind::Dispatch(dispatch)));
+                self.newlines();
+                continue;
             } else {
-                if mode == BlockMode::Pure && !self.word("let") {
-                    return Err(self.expected("'let' or 'emit' in a pure block"));
+                if mode.is_pure() && !self.word("let") {
+                    return Err(
+                        self.expected("'let', 'branch', 'match', or 'emit' in a pure block")
+                    );
                 }
                 statements.push(self.statement()?);
                 self.after_statement(mode)?;

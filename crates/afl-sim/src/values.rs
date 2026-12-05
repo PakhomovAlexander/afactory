@@ -52,7 +52,8 @@ pub(crate) fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
     match ty["kind"].as_str().unwrap_or("") {
         "scalar" => match spec.as_str().unwrap_or("") {
             "Bool" => value.is_boolean(),
-            "Int" | "Duration" | "Timestamp" | "Bytes" => value.as_i64().is_some(),
+            "Int" | "Duration" | "Timestamp" => value.as_i64().is_some(),
+            "Bytes" => value.as_str().is_some(),
             "Size" => value.as_i64().is_some_and(|bytes| bytes >= 0),
             "Text" | "Identifier" => value.is_string(),
             "Principal" => value.as_str().is_some_and(principal),
@@ -144,7 +145,17 @@ pub(crate) fn normalize(value: Value, ty: &Value, from: &Value) -> Result<Value>
     match ty["kind"].as_str() {
         Some("union") => {
             let variants = spec.as_array().expect("compiled union");
-            let (arm, value) = if let Some(arm) = variants.iter().find(|arm| *arm == from) {
+            let declared = variants.iter().find(|arm| *arm == from).or_else(|| {
+                // The compiler admits the package URL domain wherever a Uri is expected.
+                (from["kind"] == "scalar" && from["value"] == "@std/types@1.Url")
+                    .then(|| {
+                        variants
+                            .iter()
+                            .find(|arm| arm["kind"] == "scalar" && arm["value"] == "Uri")
+                    })
+                    .flatten()
+            });
+            let (arm, value) = if let Some(arm) = declared {
                 (arm, &value)
             } else {
                 union_arm(&value, variants, false)
@@ -335,7 +346,8 @@ pub(crate) fn eval(expr: &Value, scope: &Object, frame: &str) -> Result<Value> {
         }
     }
     if let Some(ops) = expr["dispatch"].as_array() {
-        return pure_block(ops, scope, frame);
+        return pure_block(ops, "", scope, frame)?
+            .ok_or_else(|| fail("E0803", "pure block produced no value"));
     }
     Err(fail("E0803", format!("unsupported IR expression {expr}")))
 }
@@ -378,6 +390,7 @@ fn binary(op: &str, lhs: &Value, rhs: &Value) -> Result<Value> {
 pub(crate) fn arm_matches(
     guard: &Value,
     subject: &Value,
+    subject_type: &Value,
     scope: &Object,
     frame: &str,
 ) -> Result<bool> {
@@ -385,11 +398,16 @@ pub(crate) fn arm_matches(
         return Ok(eval(&when["expression"], scope, frame)? == true);
     }
     if let Some(literal) = guard.get("literal") {
-        return Ok(subject.get("choice").unwrap_or(subject) == literal);
+        let literal = if let Some(ty) = literal.get("type") {
+            normalize(literal["value"].clone(), subject_type, ty)?
+        } else {
+            literal.clone()
+        };
+        return Ok(subject.get("choice").unwrap_or(subject) == &literal);
     }
     if let Some(guards) = guard["alternatives"].as_array() {
         for guard in guards {
-            if arm_matches(guard, subject, scope, frame)? {
+            if arm_matches(guard, subject, subject_type, scope, frame)? {
                 return Ok(true);
             }
         }
@@ -409,43 +427,39 @@ pub(crate) fn arm_scope(guard: &Value, subject: &Value, path: &str, scope: &Obje
     scope
 }
 
-fn pure_block(ops: &[Value], scope: &Object, frame: &str) -> Result<Value> {
+fn pure_block(ops: &[Value], parent: &str, scope: &Object, frame: &str) -> Result<Option<Value>> {
     let mut scope = scope.clone();
     for op in ops {
         let path = op["path"].as_str().expect("compiled path");
+        if path.rsplit_once('/').map_or("", |(parent, _)| parent) != parent {
+            continue;
+        }
         let operands = &op["operands"];
         match op["op"].as_str() {
-            Some("emit" | "yield") => return eval(&operands["expression"], &scope, frame),
+            Some("emit" | "yield") => {
+                return eval(&operands["expression"], &scope, frame).map(Some);
+            }
             Some("let") => {
                 scope.insert(path.into(), eval(&operands["expression"], &scope, frame)?);
             }
             Some("branch" | "match") => {
-                let subject = eval(&operands["subject"]["expression"], &scope, frame)?;
+                let expression = &operands["subject"];
+                let subject = eval(&expression["expression"], &scope, frame)?;
                 for arm in operands["arms"].as_array().expect("compiled arms") {
                     let guard = &arm["guard"];
-                    if arm_matches(guard, &subject, &scope, frame)? {
+                    if arm_matches(guard, &subject, &expression["ty"], &scope, frame)? {
                         let body = arm["body"].as_str().expect("compiled body");
-                        let children: Vec<_> = ops
-                            .iter()
-                            .filter(|op| op["path"].as_str().is_some_and(|p| child_of(p, body)))
-                            .cloned()
-                            .collect();
-                        return pure_block(
-                            &children,
-                            &arm_scope(guard, &subject, body, &scope),
-                            frame,
-                        );
+                        let nested = arm_scope(guard, &subject, body, &scope);
+                        let value = pure_block(ops, body, &nested, frame)?;
+                        if parent.is_empty() || path.ends_with("/$exit") {
+                            return Ok(value);
+                        }
+                        break;
                     }
                 }
-                return Err(fail("E0803", "pure dispatch had no matching arm"));
             }
             _ => return Err(fail("E0803", "unsupported pure block operation")),
         }
     }
-    Err(fail("E0803", "pure block produced no value"))
-}
-
-pub(crate) fn child_of(path: &str, parent: &str) -> bool {
-    path.strip_prefix(parent)
-        .is_some_and(|rest| rest.starts_with('/'))
+    Ok(None)
 }

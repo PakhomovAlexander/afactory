@@ -2,6 +2,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use afl_ir::package::{self, LockMode};
+use afl_ir::trust::VerifiedTrust;
 use afl_sim::{CaseReport, ProviderCosts, Suite};
 use clap::Args;
 use serde::Serialize;
@@ -17,6 +18,11 @@ pub(crate) struct TestArgs {
     /// Check pinned attempt ceilings offline instead of using symbolic zero-cost mocks
     #[arg(long)]
     env: Option<PathBuf>,
+    /// Read an offline policy file
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    #[command(flatten)]
+    trust: super::trust::TrustArgs,
     /// Require --env and a verified simulated paid budget for every case
     #[arg(long)]
     require_verified_budget: bool,
@@ -68,7 +74,11 @@ struct LoadError {
     message: String,
 }
 
-fn load(args: &Path) -> Result<(Suite, afl_ir::Ir), LoadError> {
+fn load(
+    args: &Path,
+    trust: Option<&VerifiedTrust>,
+    policy: Option<&Path>,
+) -> Result<(Suite, afl_ir::Ir), LoadError> {
     let suite_path = if args.extension().is_some_and(|ext| ext == "afl") {
         args.with_extension("afl.sim.json")
     } else {
@@ -115,7 +125,7 @@ fn load(args: &Path) -> Result<(Suite, afl_ir::Ir), LoadError> {
             });
         }
     }
-    let ir = compile(&source, Some(&suite))?;
+    let ir = compile(&source, Some(&suite), trust, policy)?;
     Ok((suite, ir))
 }
 
@@ -131,7 +141,12 @@ fn read_regular(path: &Path, exit: i32) -> Result<String, LoadError> {
     std::fs::read_to_string(path).map_err(|e| error(&e.to_string()))
 }
 
-fn compile(path: &Path, suite: Option<&Suite>) -> Result<afl_ir::Ir, LoadError> {
+fn compile(
+    path: &Path,
+    suite: Option<&Suite>,
+    trust: Option<&VerifiedTrust>,
+    policy: Option<&Path>,
+) -> Result<afl_ir::Ir, LoadError> {
     let loaded = package::load(path, LockMode::Check).map_err(|error| LoadError {
         exit: super::load_exit(&error),
         message: error.to_string(),
@@ -143,18 +158,59 @@ fn compile(path: &Path, suite: Option<&Suite>) -> Result<afl_ir::Ir, LoadError> 
         })?;
     }
     // Suite owners are case-local mocks, never authenticated static authority.
-    loaded
-        .compile(&path.to_string_lossy(), None)
-        .map(|compiled| compiled.ir)
-        .map_err(|diagnostics| LoadError {
-            exit: 1,
-            message: diagnostics
-                .diagnostics
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n"),
+    let label = path.to_string_lossy();
+    let ir = match trust {
+        Some(trust) => loaded.compile_with_trust(&label, trust),
+        None => loaded.compile(&label, None),
+    }
+    .map_err(|diagnostics| LoadError {
+        exit: 1,
+        message: diagnostics
+            .diagnostics
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    })?
+    .ir;
+    let allowed = policy
+        .map(|path| {
+            super::config::policy(path, |key, value| {
+                loaded.check_declared_policy_integer(key, value)
+            })
         })
+        .transpose()
+        .map_err(|message| LoadError { exit: 3, message })?
+        .flatten();
+    let suite_allowed = suite
+        .map(Suite::allowed_repositories)
+        .transpose()
+        .map_err(|error| LoadError {
+            exit: 3,
+            message: error.to_string(),
+        })?
+        .flatten();
+    if let Some(trust) = trust {
+        if let Some(allowed) = &allowed {
+            trust
+                .check_program(&ir, Some(allowed))
+                .map_err(|message| LoadError { exit: 3, message })?;
+        }
+        if let (Some(allowed), Some(simulated)) = (&allowed, &suite_allowed)
+            && !simulated.iter().all(|repo| allowed.contains(repo))
+        {
+            return Err(LoadError {
+                exit: 3,
+                message: "simulated repository outside offline policy allowlist".into(),
+            });
+        }
+        if suite.is_none() && allowed.is_none() {
+            trust
+                .check_program(&ir, None)
+                .map_err(|message| LoadError { exit: 3, message })?;
+        }
+    }
+    Ok(ir)
 }
 
 pub(super) fn dev(file: &Path, json: bool) -> i32 {
@@ -162,6 +218,8 @@ pub(super) fn dev(file: &Path, json: bool) -> i32 {
         files: vec![file.to_path_buf()],
         faults: false,
         env: None,
+        policy: None,
+        trust: Default::default(),
         require_verified_budget: false,
         seed: 1..=1,
         scaffold_mocks: false,
@@ -170,10 +228,14 @@ pub(super) fn dev(file: &Path, json: bool) -> i32 {
 }
 
 pub(super) fn run(args: &TestArgs) -> i32 {
+    let trust = match super::trust::load(&args.trust) {
+        Ok(trust) => trust,
+        Err(error) => return super::fail("test", &args.files[0], args.json, &error, 3),
+    };
     if args.scaffold_mocks {
         let mut scaffolds = Vec::new();
         for path in &args.files {
-            match compile(path, None) {
+            match compile(path, None, trust.as_ref(), args.policy.as_deref()) {
                 Ok(ir) => scaffolds.push(serde_json::json!({
                     "source": path, "ir_digest": ir.ir_digest, "mocks": afl_sim::scaffold(&ir)
                 })),
@@ -232,10 +294,20 @@ pub(super) fn run(args: &TestArgs) -> i32 {
             error: None,
             cases: Vec::new(),
         };
-        match load(path) {
+        match load(path, trust.as_ref(), args.policy.as_deref()) {
             Ok((suite, ir)) => {
                 for seed in args.seed.clone() {
-                    for case in suite.run_with_costs(&ir, seed, args.faults, costs) {
+                    let cases = if let Some(trust) = &trust {
+                        match suite.run_with_trust(&ir, seed, args.faults, costs, trust) {
+                            Ok(cases) => cases,
+                            Err(error) => {
+                                return super::fail("test", path, args.json, &error.to_string(), 3);
+                            }
+                        }
+                    } else {
+                        suite.run_with_costs(&ir, seed, args.faults, costs)
+                    };
+                    for case in cases {
                         if case.passed {
                             report.passed += 1;
                         } else {

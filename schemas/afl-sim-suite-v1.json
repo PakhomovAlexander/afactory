@@ -170,7 +170,13 @@
           "$ref": "#/$defs/Expect"
         },
         "bytestore_fixtures": {
-          "type": "object"
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/CumulativeDiff"
+          }
         }
       }
     },
@@ -221,6 +227,38 @@
         }
       }
     },
+    "CumulativeDiff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "repo", "base_sha", "head_sha", "base", "head"],
+      "properties": {
+        "schema": { "const": "afl/sim-cumulative-diff@1" },
+        "repo": { "type": "string" },
+        "base_sha": { "type": "string" },
+        "head_sha": { "type": "string" },
+        "base": { "$ref": "#/$defs/TreeEntries" },
+        "head": { "$ref": "#/$defs/TreeEntries" }
+      }
+    },
+    "TreeEntries": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^(sha1:[0-9a-f]{40}|sha256:[0-9a-f]{64})$"
+      }
+    },
+    "DecisionProof": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "signatures"],
+      "properties": {
+        "schema": { "const": "afl/sim-decision-proof@1" },
+        "signatures": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
     "Mock": {
       "type": "object",
       "properties": {
@@ -246,6 +284,9 @@
           "items": {
             "type": "string"
           }
+        },
+        "decision_proof": {
+          "$ref": "#/$defs/DecisionProof"
         },
         "bound_payload_digest": {
           "type": "string"

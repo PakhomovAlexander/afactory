@@ -808,14 +808,17 @@ fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
     assert_eq!(report["failed"], 0);
     let bounds: Value =
         serde_json::from_str(include_str!("../fixtures/afl-sim-report-assertions.json")).unwrap();
-    for (suite, name) in report["suites"]
+    for (suite, (name, expected_passes)) in report["suites"]
         .as_array()
         .unwrap()
         .iter()
-        .zip(["af-dev-issue", "review-pipeline"])
+        .zip([("af-dev-issue", 1_000), ("review-pipeline", 700)])
     {
         let mut reconciliations = 0;
-        for case in suite["cases"].as_array().unwrap() {
+        let cases = suite["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), expected_passes, "{name}");
+        assert!(cases.iter().all(|case| case["passed"] == true), "{name}");
+        for case in cases {
             let expected = &bounds[name][case["name"].as_str().unwrap()];
             for count in [
                 "effect_calls",
@@ -2624,21 +2627,22 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
     )
     .unwrap();
     let run = |verb, file| {
-        lang(
-            root,
-            &[
-                verb,
-                file,
-                "--trust",
-                "trust.toml",
-                "--trust-anchor",
-                "anchor.toml",
-                "--trust-anchor-digest",
-                &digest,
-                "--policy",
-                "policy.toml",
-            ],
-        )
+        let mut args = vec![
+            verb,
+            file,
+            "--trust",
+            "trust.toml",
+            "--trust-anchor",
+            "anchor.toml",
+            "--trust-anchor-digest",
+            &digest,
+            "--policy",
+            "policy.toml",
+        ];
+        if verb == "test" {
+            args.push("--json");
+        }
+        lang(root, &args)
     };
     let write = |source: &str, body: &str| {
         std::fs::write(root.join("fixture.afl"), source).unwrap();
@@ -2662,6 +2666,134 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
         );
         (call, vote.operands["authority"].clone())
     };
+    let simulate = |name: &str,
+                    path: &str,
+                    evidence: &str,
+                    keys: &[(&str, &ed25519_dalek::SigningKey)],
+                    status: &str,
+                    error: Option<&str>| {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        use ed25519_dalek::Signer as _;
+
+        let compilation: Value =
+            serde_json::from_slice(&std::fs::read(root.join("fixture.ir.json")).unwrap()).unwrap();
+        let decision = compilation["ir"]["opcodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["op"] == "decide")
+            .unwrap();
+        let frame = decision["path"].as_str().unwrap();
+        let repo = "example/test-only";
+        let base = format!("sha1:{}", "a".repeat(40));
+        let head = format!("sha1:{}", "b".repeat(40));
+        let ordinary = "src/lib.rs";
+        let entry = format!("sha256:{}", "c".repeat(64));
+        let mut diff = json!({
+            "schema": "afl/sim-cumulative-diff@1", "repo": repo, "base_sha": base, "head_sha": head,
+            // Omit a protected path from the head to exercise cumulative deletions.
+            "base": { (path): entry }, "head": {},
+        });
+        if evidence == "wrong repository" {
+            diff["repo"] = json!("other/repository");
+        }
+        // ASCII keys and only JSON strings/objects permit an independent JCS fixture.
+        diff.sort_all_objects();
+        let diff_digest = format!("sha256:{}", sha256_hex(diff.to_string().as_bytes()));
+        if evidence == "tampered evidence" {
+            diff["head"][ordinary] = json!(entry);
+        }
+        let started_by = "principal:test-requester";
+        let start_time = "2026-01-01T00:00:00Z";
+        let mut authority = decision["operands"]["authority"].clone();
+        authority["exclude"] = json!([started_by]);
+        let mut wire = json!({
+            "schema": "afl/sim-decision-proof@1",
+            "ir_digest": compilation["ir"]["ir_digest"],
+            "frame": frame, "started_by": started_by, "start_time": start_time,
+            "requested_at_ms": 0, "choice": "approve", "authority": authority,
+            "operation": "@af/git@1.merge@1", "payload_digest": null,
+            "arguments": {
+                "repo": repo, "base_branch": "main", "pr_number": {"$i64":"1"},
+                "base_sha": {"$digest":base}, "head_sha": {"$digest":head},
+                "diff_digest": {"$digest":diff_digest}, "review_summary": "approved fixture",
+            }
+        });
+        if evidence == "wrong pin" {
+            wire["ir_digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+        }
+        wire.sort_all_objects();
+        let bytes = wire.to_string();
+        let signatures = keys
+            .iter()
+            .map(|(signer, key)| {
+                let preimage = if evidence == "invalid signature" {
+                    "invalid"
+                } else {
+                    &bytes
+                };
+                let signature = format!(
+                    "ed25519:{}",
+                    URL_SAFE_NO_PAD.encode(key.sign(preimage.as_bytes()).to_bytes())
+                );
+                ((*signer).to_owned(), json!(signature))
+            })
+            .collect::<serde_json::Map<_, _>>();
+        let mut mocks = json!({
+            "diff": {
+                "title": "Fixture change", "changed_files_summary": ordinary,
+                "diff_ref": format!("artifact:{diff_digest}@text/x-patch:42"),
+                "base_branch": "main", "base_sha": base, "diff_digest": diff_digest,
+                "contributors": [started_by], "touches_protected_paths": false,
+            },
+            "report": {"blockers": 0, "summary": "approved fixture"},
+            (frame): {"decision": "approve"},
+        });
+        if evidence != "missing signature" {
+            mocks[frame]["decision_proof"] = json!({
+                "schema": "afl/sim-decision-proof@1", "signatures": signatures
+            });
+        }
+        // The mock is loaded before path admission, but dispatch still requires the proof.
+        if status == "succeeded" || error == Some("E0401") {
+            mocks["merged"] = json!({"commit_sha": head});
+        }
+        let mut suite = simulated_call_suite("fixture.afl", mocks, json!({"status":status}));
+        suite["policy"] =
+            json!({"allowed_repos": [repo], "max_dev_rounds": 3, "max_research_experiments": 6});
+        let case = &mut suite["cases"][0];
+        case["name"] = json!(name);
+        case["run_meta"] = json!({"started_by": started_by, "start_time": start_time});
+        case["inputs"] = json!({"repo":repo,"head_sha":head,"pr_number":1});
+        if let Some(error) = error {
+            case["expect"]["error_code"] = json!(error);
+        }
+        if evidence != "missing evidence" {
+            case["bytestore_fixtures"] = json!({ (diff_digest): diff });
+        }
+        valid(&validator("afl-sim-suite-v1.json"), &suite);
+        std::fs::write(root.join("fixture.afl.sim.json"), suite.to_string()).unwrap();
+        let output = run("test", "fixture.afl");
+        assert!(
+            output.status.success(),
+            "{name}: {} {}",
+            err(&output),
+            out(&output)
+        );
+        let report: Value = serde_json::from_str(&out(&output)).unwrap();
+        let case = &report["suites"][0]["cases"][0];
+        assert_eq!(
+            case["counts"]["remote_mutations"],
+            u64::from(status == "succeeded"),
+            "{name}"
+        );
+        assert_eq!(
+            case["counts"]["receipts_consumed"],
+            u64::from(status == "succeeded"),
+            "{name}"
+        );
+    };
+    let owner = ("principal:test-owner", &fixture.owner);
     let ordinary_body = body.replace(
         "minimum_quorum = 1",
         "minimum_quorum = 1\nsole_operator = \"principal:test-owner\"",
@@ -2679,6 +2811,73 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
         );
     }
     assert!(verify(&ordinary, &authority, None).is_err());
+    for (name, path, evidence, status, error) in [
+        (
+            "ordinary owner approval",
+            "src/lib.rs",
+            "",
+            "succeeded",
+            None,
+        ),
+        (
+            "protected deletion",
+            ".github/workflows/check.yml",
+            "",
+            "failed",
+            Some("E0401"),
+        ),
+        (
+            "package protected deletion",
+            "build.rs",
+            "",
+            "failed",
+            Some("E0401"),
+        ),
+        (
+            "missing evidence",
+            "src/lib.rs",
+            "missing evidence",
+            "failed",
+            Some("E0401"),
+        ),
+        (
+            "digest mismatch",
+            "src/lib.rs",
+            "tampered evidence",
+            "failed",
+            Some("E0401"),
+        ),
+        (
+            "repository mismatch",
+            "src/lib.rs",
+            "wrong repository",
+            "failed",
+            Some("E0401"),
+        ),
+        (
+            "missing signature",
+            "src/lib.rs",
+            "missing signature",
+            "failed",
+            Some("E0506"),
+        ),
+        (
+            "different IR pin",
+            "src/lib.rs",
+            "wrong pin",
+            "failed",
+            Some("E0506"),
+        ),
+        (
+            "invalid signature",
+            "src/lib.rs",
+            "invalid signature",
+            "failed",
+            Some("E0506"),
+        ),
+    ] {
+        simulate(name, path, evidence, &[owner], status, error);
+    }
     let mut stripped: Value =
         serde_json::from_str(&std::fs::read_to_string(root.join("fixture.ir.json")).unwrap())
             .unwrap();
@@ -2729,6 +2928,24 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
     assert_eq!(authority["quorum"]["k"], 2);
     assert_eq!(authority["require_groups"], json!(["ci_owners"]));
     verify(&call, &authority, Some(&["build.rs".into()])).unwrap();
+
+    let second = ("principal:test-second-owner", &second_owner);
+    simulate(
+        "protected independent approval",
+        "build.rs",
+        "",
+        &[owner, second, ("principal:test-ci", &ci)],
+        "succeeded",
+        None,
+    );
+    simulate(
+        "protected missing CI approval",
+        "build.rs",
+        "",
+        &[owner, second],
+        "cancelled",
+        None,
+    );
 
     let missing_group = protected.replace("    require: [policy.ci_owners]\n", "");
     write(&missing_group, &protected_body);
@@ -2905,6 +3122,142 @@ workflow budget {
     assert_eq!(case["active_ms"], 1);
 }
 
+#[test]
+fn budget_events_cover_zero_fractional_and_maximum_costs() {
+    use serde_json::json;
+    use std::fmt::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (name, ceiling, price, filter, attempts, fires, settled) in [
+        ("initialization", "10", None, "percent == 0", 0, 0, "0"),
+        ("zero local cost", "10", None, "percent == 0", 2, 1, "0"),
+        (
+            "below one percent",
+            "10",
+            Some("0.01"),
+            "percent == 0",
+            2,
+            1,
+            "0.02",
+        ),
+        ("nonmatching zero", "10", None, "percent > 0", 2, 0, "0"),
+        (
+            "4e18",
+            "4000000000000000000",
+            Some("4e18"),
+            "percent == 100",
+            1,
+            1,
+            "4000000000000000000",
+        ),
+        (
+            "max less one unit",
+            "9223372036854775807",
+            Some("9223372036854775806.999999999999999999"),
+            "percent == 99",
+            1,
+            1,
+            "9223372036854775806.999999999999999999",
+        ),
+        (
+            "max at ceiling",
+            "9223372036854775807",
+            Some("9223372036854775807"),
+            "percent == 100",
+            1,
+            1,
+            "9223372036854775807",
+        ),
+    ] {
+        let mut source = format!(
+            r#"afl 1
+import "@std/notify@1" as notify
+workflow budget {{
+  limits {{ max_active_wall: 23ms, max_wall: 23ms, max_cost_usd: {ceiling} }}
+  hook spend on_budget_threshold({filter}) for budget {{
+    step note = call notify.send@1(recipient: policy.owners, message: "threshold", timeout: 3ms)
+  }}
+  agent worker {{
+    provider: env.synthetic
+    timeout: 10ms
+    result_schema: "@std/agent@1/ReviewReport"
+  }}
+  context ctx {{ max_tokens: 100, on_overflow: fail }}
+"#
+        );
+        let mut mocks = json!({});
+        for attempt in 0..attempts {
+            writeln!(
+                source,
+                "  step attempt_{attempt} = agent.run(agent: worker, context: ctx)"
+            )
+            .unwrap();
+            mocks[format!("attempt_{attempt}")] = json!({"blockers": 0, "summary": "fixture"});
+        }
+        source.push_str(
+            "}
+",
+        );
+        if fires == 1 {
+            mocks["spend/note"] = json!({"latency_ms": 1});
+        }
+        std::fs::write(root.join("budget.afl"), source).unwrap();
+        let compilation: Value =
+            serde_json::from_str(&success(lang(root, &["compile", "budget.afl"]))).unwrap();
+        let limits = compilation["ir"]["opcodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["op"] == "limits")
+            .unwrap();
+        assert_eq!(
+            limits["operands"]["bound"]["active_ms"],
+            10 * attempts + 3,
+            "{name}"
+        );
+        let mut suite = simulated_call_suite("budget.afl", mocks, json!({"status": "succeeded"}));
+        suite["trust"]["owners"]["owners"] = json!(["principal:fixture"]);
+        std::fs::write(root.join("budget.afl.sim.json"), suite.to_string()).unwrap();
+        let mut args = vec!["test", "budget.afl", "--json"];
+        if let Some(price) = price {
+            std::fs::write(
+                root.join("env.toml"),
+                format!("{OFFLINE_ENV}{}", provider_pin("synthetic", price)),
+            )
+            .unwrap();
+            args.extend(["--env", "env.toml", "--require-verified-budget"]);
+        }
+        let report: Value = serde_json::from_str(&success(lang(root, &args))).unwrap();
+        let case = &report["suites"][0]["cases"][0];
+        assert_eq!(case["counts"]["agent_attempts"], attempts, "{name}");
+        assert_eq!(case["counts"]["effect_calls"], attempts + fires, "{name}");
+        assert_eq!(case["cost"]["settled_ceiling_usd"], settled, "{name}");
+        assert_eq!(case["cost"]["outstanding_ceiling_usd"], "0", "{name}");
+        assert_eq!(case["active_ms"], fires, "{name}");
+        let events = case["events"].as_array().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["step"] == "spend/note" && event["kind"] == "call_completed")
+                .count(),
+            fires as usize,
+            "{name}"
+        );
+        if fires == 1 {
+            let first = events
+                .iter()
+                .position(|event| event["step"] == "attempt_0" && event["kind"] == "call_started")
+                .unwrap();
+            let hook = events
+                .iter()
+                .position(|event| event["step"] == "spend/note")
+                .unwrap();
+            assert!(first < hook, "{name}");
+        }
+    }
+}
+
 fn compile_and_simulate_values(source: &str, inputs: Value, expected: Value) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -2968,6 +3321,34 @@ workflow nested {
 "#,
         json!({}),
         json!({"result": 10}),
+    );
+}
+
+#[test]
+fn statement_branch_and_match_continue_to_the_pure_arm_result() {
+    use serde_json::json;
+    compile_and_simulate_values(
+        r#"afl 1
+workflow nested_statement {
+  let result = branch true {
+    true => {
+      branch true {
+        true => { let n = 1 }
+        else => { let n = 2 }
+      }
+      match some(3) {
+        some(n) => { let checked = n + 1 }
+        none => { let checked = 0 }
+      }
+      emit 7
+    }
+    else => { emit 0 }
+  }
+  outputs { result: result }
+}
+"#,
+        json!({}),
+        json!({"result": 7}),
     );
 }
 
@@ -3105,6 +3486,44 @@ workflow unions {
 }
 
 #[test]
+fn union_equality_and_literal_patterns_keep_concrete_arm_identity() {
+    use serde_json::json;
+    let source = r#"afl 1
+workflow compare_union {
+  inputs {
+    x: Identifier | Text
+    ident: Identifier
+    other: Identifier | Text
+  }
+  let literal = match in.x {
+    "same" => { emit true }
+    _ => { emit false }
+  }
+  outputs {
+    text: in.x == "same"
+    ident: in.ident == in.x
+    distinct: in.x != in.other
+    literal: literal
+    record: { item: in.x } == { item: "same" }
+  }
+}
+"#;
+    let tagged = |ty| json!({"type":{"kind":"scalar","value":ty},"value":"same"});
+    for (x, other, is_text, distinct) in [
+        (json!("same"), tagged("Text"), true, false),
+        (json!("same"), tagged("Identifier"), true, true),
+        (tagged("Identifier"), tagged("Text"), false, true),
+        (tagged("Identifier"), tagged("Identifier"), false, false),
+    ] {
+        compile_and_simulate_values(
+            source,
+            json!({"x":x,"ident":"same","other":other}),
+            json!({"text":is_text,"ident":!is_text,"distinct":distinct,"literal":is_text,"record":is_text}),
+        );
+    }
+}
+
+#[test]
 fn parallel_approval_and_nested_arm_share_deadline_without_erasing_commits() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
@@ -3115,13 +3534,16 @@ fn parallel_approval_and_nested_arm_share_deadline_without_erasing_commits() {
 import "@af/git@1" as git
 import "@std/notify@1" as notify
 subflow nested() -> Bool {{
-  limits {{ max_active_wall: 25ms, max_wall: 60ms }}
-  step prior = call git.tag@1(repo: "example/test-only", sha: "{sha}", timeout: 5ms) with approval(policy.owners, quorum: 1, expires: 30ms)
+  limits {{ max_active_wall: 50ms, max_wall: 100ms }}
+  hook catch on_error(target: prior) for parallel_approval {{
+    step alert = call notify.send@1(recipient: policy.owners, message: "prior failed", timeout: 3ms)
+  }}
+  step prior = call git.tag@1(repo: "example/test-only", sha: "{sha}", timeout: 10ms) with approval(policy.owners, quorum: 1, expires: 30ms)
   step after = call notify.send@1(recipient: policy.owners, message: "after", timeout: 20ms)
   emit true
 }}
 workflow parallel_approval {{
-  limits {{ max_active_wall: 100ms, max_wall: 200ms }}
+  limits {{ max_active_wall: 200ms, max_wall: 300ms }}
   step panel = parallel(max_concurrency: 2) {{
     approved: optional(grace: 10ms) call git.tag@1(repo: "example/test-only", sha: "{sha}", timeout: 20ms) with approval(policy.owners, quorum: 1, expires: 30ms)
     child: optional(grace: 10ms) call nested()
@@ -3132,11 +3554,13 @@ workflow parallel_approval {{
     );
     std::fs::write(root.join("parallel.afl"), source).unwrap();
     success(lang(root, &["compile", "parallel.afl"]));
-    for (choice, latency, status, consumes, commits) in [
-        ("approve", 3, "succeeded", 2, 2),
-        ("reject", 3, "cancelled", 1, 1),
-        ("approve", 15, "succeeded", 1, 1),
-        ("approve", 15, "escalated", 1, 1),
+    for (choice, latency, status, consumes, commits, prior_latency, handler) in [
+        ("approve", 3, "succeeded", 2, 2, 4, false),
+        ("reject", 3, "cancelled", 1, 1, 4, false),
+        ("approve", 15, "succeeded", 1, 1, 4, false),
+        ("approve", 15, "escalated", 1, 1, 4, true),
+        ("approve", 15, "escalated", 1, 1, 10, false),
+        ("approve", 15, "recovered", 1, 0, 4, true),
     ] {
         let mut mocks = json!({
             "panel/approved/approval": {"decision": choice, "signers": ["principal:owner"], "latency_ms": latency},
@@ -3148,10 +3572,24 @@ workflow parallel_approval {{
             mocks["panel/approved"] = json!({"commit_sha": format!("sha1:{sha}"), "latency_ms": 1});
         }
         if status == "escalated" {
-            mocks["panel/child/prior"] = json!({"present": false, "latency_ms": 4});
+            mocks["panel/child/prior"] = json!({"present": false, "latency_ms": prior_latency});
+        } else if status == "recovered" {
+            mocks["panel/child/prior"] =
+                json!({"error":"non_retryable", "latency_ms": prior_latency});
+        }
+        if matches!(status, "escalated" | "recovered") {
             mocks.as_object_mut().unwrap().remove("panel/child/after");
         }
-        let mut suite = simulated_call_suite("parallel.afl", mocks, json!({"status": status}));
+        if handler {
+            mocks["panel/child/catch/alert"] = json!({"latency_ms": 1});
+        }
+        let expected_status = if status == "recovered" {
+            "succeeded"
+        } else {
+            status
+        };
+        let mut suite =
+            simulated_call_suite("parallel.afl", mocks, json!({"status": expected_status}));
         suite["trust"]["owners"]["owners"] = json!(["principal:owner"]);
         std::fs::write(root.join("parallel.afl.sim.json"), suite.to_string()).unwrap();
         let report: Value =
@@ -3164,9 +3602,13 @@ workflow parallel_approval {{
         assert_eq!(case["boot_ms"], 10);
         assert_eq!(
             case["active_ms"],
-            if status == "escalated" { 4 } else { 10 }
+            if matches!(status, "escalated" | "recovered") {
+                prior_latency + u64::from(handler)
+            } else {
+                10
+            }
         );
-        if status == "succeeded" {
+        if expected_status == "succeeded" {
             assert_eq!(case["outputs"], json!({"child": null}));
         }
         let events = case["events"].as_array().unwrap();
@@ -3176,8 +3618,20 @@ workflow parallel_approval {{
                     && event["kind"] == "optional_absent"
                     && event["boot_ms"] == 10
             }),
-            status != "escalated"
+            !matches!(status, "escalated" | "recovered")
         );
+        assert_eq!(
+            events
+                .iter()
+                .any(|event| event["step"] == "panel/child/catch/alert"
+                    && event["kind"] == "call_completed"),
+            handler
+        );
+        if status == "recovered" {
+            assert!(events.iter().any(
+                |event| event["step"] == "panel/child/prior" && event["kind"] == "call_failed"
+            ));
+        }
         if status == "escalated" {
             assert_eq!(case["detail"], "panel/child/prior: AmbiguousEffect");
         }

@@ -1,6 +1,7 @@
 //! Offline RC1 simulation over the verified AFL identity IR.
 use std::collections::{BTreeMap, BTreeSet};
 
+use afl_ir::trust::VerifiedTrust;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -128,9 +129,23 @@ struct Mock {
     decision: Option<String>,
     signers: Option<Vec<String>>,
     bound_payload_digest: Option<String>,
+    decision_proof: Option<DecisionProof>,
     error: Option<String>,
     #[serde(flatten)]
     fields: Object,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecisionProof {
+    schema: DecisionProofSchema,
+    signatures: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+enum DecisionProofSchema {
+    #[serde(rename = "afl/sim-decision-proof@1")]
+    V1,
 }
 
 fn unique_mocks<'de, D: serde::Deserializer<'de>>(
@@ -291,6 +306,38 @@ impl Suite {
         Ok(())
     }
 
+    pub fn allowed_repositories(&self) -> Result<Option<Vec<String>>> {
+        self.policy
+            .get("allowed_repos")
+            .map(|repos| {
+                repos
+                    .as_array()
+                    .ok_or_else(|| fail("E0801", "invalid allowed_repos"))?
+                    .iter()
+                    .map(|repo| {
+                        repo.as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| fail("E0801", "invalid allowed_repos entry"))
+                    })
+                    .collect()
+            })
+            .transpose()
+    }
+
+    pub fn run_with_trust(
+        &self,
+        ir: &afl_ir::Ir,
+        seed: u64,
+        faults: bool,
+        costs: ProviderCosts<'_>,
+        trust: &VerifiedTrust,
+    ) -> Result<Vec<CaseReport>> {
+        trust
+            .check_program(ir, self.allowed_repositories()?.as_deref())
+            .map_err(|error| fail("E0401", error))?;
+        Ok(self.run_cases(ir, seed, faults, costs, Some(trust)))
+    }
+
     pub fn run(&self, ir: &afl_ir::Ir, seed: u64, faults: bool) -> Vec<CaseReport> {
         self.run_with_costs(ir, seed, faults, ProviderCosts::LocalMocks)
     }
@@ -302,10 +349,21 @@ impl Suite {
         faults: bool,
         costs: ProviderCosts<'_>,
     ) -> Vec<CaseReport> {
+        self.run_cases(ir, seed, faults, costs, None)
+    }
+
+    fn run_cases(
+        &self,
+        ir: &afl_ir::Ir,
+        seed: u64,
+        faults: bool,
+        costs: ProviderCosts<'_>,
+        trust: Option<&VerifiedTrust>,
+    ) -> Vec<CaseReport> {
         let plan = engine::Plan::new(ir);
         self.cases
             .iter()
-            .map(|case| plan.run(self, case, seed, faults, costs))
+            .map(|case| plan.run(self, case, seed, faults, costs, trust))
             .collect()
     }
 }

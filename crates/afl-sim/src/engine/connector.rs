@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use afl_ir::Opcode;
 use serde_json::{Value, json};
@@ -92,9 +92,6 @@ impl Execution<'_> {
         let grace = self.arm_time_left()?;
         let operands = &op.operands;
         let operation = text(&operands["operation"]);
-        // This backend has no independently verified cumulative diff.
-        afl_ir::trust::check_protected_paths(op, &Value::Null, None)
-            .map_err(|error| denied("E0401", error))?;
         let args = self.values(&operands["args"], scope, &op.path)?;
         let mock = self.mock(frame)?;
         validate_call(mock, frame, &args, grace.is_some())?;
@@ -123,6 +120,20 @@ impl Execution<'_> {
         let response = (!missing).then(|| mock.value.clone().unwrap_or_else(|| json!(mock.fields)));
         self.check_call_start(agent, wait)?;
         let endorsed = &operands["endorse_with"];
+        let verified_paths = if operands["protected_path_policy"].is_null() {
+            None
+        } else {
+            if self.trust.is_none() || endorsed.is_null() {
+                return Err(denied(
+                    "E0401",
+                    "signed path policy requires authenticated approval",
+                ));
+            }
+            Some(super::cumulative_diff::checked_paths(
+                self.case.bytestore_fixtures.as_ref(),
+                &args,
+            )?)
+        };
         if !endorsed.is_null() {
             let receipt = super::eval(endorsed, scope, frame)?;
             let receipt_id = receipt["$receipt"]
@@ -132,6 +143,26 @@ impl Execution<'_> {
                 return Err(denied("E0506", "unknown decision receipt"));
             };
             if !optional_absent {
+                afl_ir::trust::check_protected_paths(
+                    op,
+                    &receipt.authority,
+                    verified_paths.as_deref(),
+                )
+                .map_err(|error| denied("E0401", error))?;
+                if let Some(paths) = &verified_paths
+                    && let Some(claimed) = args.get("changed_paths").and_then(Value::as_array)
+                {
+                    let claimed = claimed
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<BTreeSet<_>>();
+                    if claimed.into_iter().ne(paths.iter().map(String::as_str)) {
+                        return Err(denied(
+                            "E0401",
+                            "consumer paths differ from verified cumulative paths",
+                        ));
+                    }
+                }
                 receipt.consume(
                     operation,
                     &super::authority::consumer_arguments(&operands["args"], "ty", &args)?,
@@ -185,9 +216,7 @@ impl Execution<'_> {
                 && let Some(limit) = self.limits()["max_cost_usd"].as_u64()
             {
                 let percent = self.ledger.percent(limit);
-                if percent > 0 {
-                    self.fire_hooks("on_budget_threshold", "", Some(percent))?;
-                }
+                self.fire_hooks("on_budget_threshold", "", Some(percent))?;
             }
             if optional_absent {
                 return Err(self.optional_absent(frame));
@@ -445,6 +474,7 @@ fn validate_call(mock: &Mock, frame: &str, args: &Object, optional: bool) -> Res
     if mock.decision.is_some()
         || mock.signers.is_some()
         || mock.bound_payload_digest.is_some()
+        || mock.decision_proof.is_some()
         || !optional && (mock.present.is_some() || mock.value.is_some())
         || mock.present == Some(false) && (mock.value.is_some() || !mock.fields.is_empty())
         || mock.value.is_some() && !mock.fields.is_empty()

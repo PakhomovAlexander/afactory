@@ -144,15 +144,8 @@ pub(crate) struct SourceArgs {
     /// Read an offline environment file without resolving credentials
     #[arg(long)]
     env: Option<PathBuf>,
-    /// Authenticate and apply an offline signed trust file
-    #[arg(long)]
-    trust: Option<PathBuf>,
-    /// Owner-provisioned anchor file when the machine has no anchor
-    #[arg(long, requires_all = ["trust", "trust_anchor_digest"])]
-    trust_anchor: Option<PathBuf>,
-    /// Independently obtained SHA-256 digest of the owner anchor file
-    #[arg(long, requires = "trust_anchor")]
-    trust_anchor_digest: Option<String>,
+    #[command(flatten)]
+    trust: trust::TrustArgs,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -282,7 +275,7 @@ fn verify(args: &SourceArgs, verb: &str) -> i32 {
     if !matches!(args.opt, Optimizer::None) {
         return deferred(&args.file, args.json, "optimizing IR", "Stage 6");
     }
-    let trust = match trust::load(args) {
+    let trust = match trust::load(&args.trust) {
         Ok(trust) => trust,
         Err(error) => return fail(verb, &args.file, args.json, &error, 3),
     };

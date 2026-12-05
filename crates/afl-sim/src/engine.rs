@@ -1,7 +1,7 @@
 //! RC1 execution rules over compiled opcodes. The backend owns effect results and time inputs.
 use std::collections::{BTreeMap, BTreeSet};
 
-use afl_ir::{Ir, Opcode};
+use afl_ir::{Ir, Opcode, trust::VerifiedTrust};
 use serde_json::{Value, json};
 
 use crate::values::{self, arm_matches, arm_scope, eval, lookup, typed, within};
@@ -12,6 +12,7 @@ use crate::{
 mod authority;
 mod connector;
 pub(crate) mod cost;
+mod cumulative_diff;
 mod selectors;
 
 use authority::Receipt;
@@ -43,11 +44,13 @@ impl<'a> Plan<'a> {
         seed: u64,
         faults: bool,
         costs: ProviderCosts<'_>,
+        trust: Option<&VerifiedTrust>,
     ) -> CaseReport {
         let mut run = Execution {
             plan: self,
             suite,
             case,
+            trust,
             connector: Connector::new(seed, faults),
             costs,
             ledger: Ledger::default(),
@@ -162,6 +165,7 @@ struct Execution<'a> {
     plan: &'a Plan<'a>,
     suite: &'a Suite,
     case: &'a Case,
+    trust: Option<&'a VerifiedTrust>,
     connector: Connector,
     costs: ProviderCosts<'a>,
     ledger: Ledger,
@@ -232,10 +236,19 @@ impl Flow {
 }
 
 impl<'a> Execution<'a> {
+    fn owners(&self) -> &afl_ir::OwnerGroups {
+        self.trust
+            .map_or(&self.suite.trust.owners, VerifiedTrust::owners)
+    }
+
     fn start(&mut self) -> StepResult<()> {
         selectors::validate(self.plan, self.case)?;
-        if self.case.bytestore_fixtures.is_some() {
-            return Err(fail("E0801", "bytestore fixtures are beyond RC1").into());
+        if self.case.bytestore_fixtures.is_some() && self.trust.is_none() {
+            return Err(fail(
+                "E0801",
+                "cumulative diff fixtures require authenticated trust",
+            )
+            .into());
         }
         let meta = &self.case.run_meta;
         self.clock.epoch = chrono::DateTime::parse_from_rfc3339(&meta.start_time)
@@ -266,7 +279,7 @@ impl<'a> Execution<'a> {
                 "run".into(),
                 json!({"started_by": meta.started_by, "requested_by": meta.requested_by}),
             ),
-            ("$owners".into(), json!(self.suite.trust.owners)),
+            ("$owners".into(), json!(self.owners())),
             ("policy".into(), json!(self.suite.policy)),
         ]);
         if let Some(policy) = self.plan.ops.get("$policy") {
@@ -463,9 +476,12 @@ impl<'a> Execution<'a> {
                     "E0804",
                     format!("{name}: error hook stopped: {}", detail.unwrap_or_default()),
                 )),
-                Ok(()) => {}
-                Err(error @ Stop::OptionalExpired(_)) => return Err(error),
-                Err(error @ Stop::AmbiguousEffect(_)) => return Err(error),
+                Err(error @ (Stop::OptionalExpired(_) | Stop::AmbiguousEffect(_)))
+                    if !matches!(result, Err(Stop::AmbiguousEffect(_))) =>
+                {
+                    return Err(error);
+                }
+                _ => {}
             }
         }
         result
@@ -556,7 +572,7 @@ impl<'a> Execution<'a> {
         for arm in list(&op.operands["arms"]) {
             let guard = &arm["guard"];
             let body = text(&arm["body"]);
-            if arm_matches(guard, &subject, scope, frame)? {
+            if arm_matches(guard, &subject, &op.operands["subject"]["ty"], scope, frame)? {
                 return self.block(body, &mut arm_scope(guard, &subject, body, scope));
             }
         }

@@ -476,7 +476,14 @@ impl<'s> Compiler<'s> {
                     expect(&value, &subject.ty, pattern.span)?;
                 }
                 seen.mark(&value.expression["literal"].to_string(), pattern.span)?;
-                Ok(json!({"literal": value.expression["literal"]}))
+                if subject.ty.contains_union() {
+                    Ok(json!({"literal": crate::binding::tagged(
+                        &json!(value.ty),
+                        value.expression["literal"].clone(),
+                    )}))
+                } else {
+                    Ok(json!({"literal": value.expression["literal"]}))
+                }
             }
             PatternKind::Alternatives(items)
                 if items

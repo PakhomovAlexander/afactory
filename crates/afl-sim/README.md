@@ -42,7 +42,10 @@ the cost mode, the verification result, and each case's settled and outstanding
 ceilings as exact decimal USD strings. A suite can match an expected budget
 refusal while carrying an unverified paid budget. Verification applies to
 the supplied simulation ceilings. Actual provider charges are outside the
-simulation.
+simulation. A budget hook evaluates after an agent attempt updates the ledger.
+Its percentage is the floor of 100 times settled plus reserved cost divided by
+the ceiling. A matching hook fires once, including for a zero-cost attempt or
+an attempt below one percent. Registering the hook does not produce a budget event.
 
 - The [suite schema](../../schemas/afl-sim-suite-v1.json) describes the fixture
   shape. When a direct call or reconciliation observes a successful response,
@@ -58,7 +61,7 @@ simulation.
   UTC starts at the fixture timestamp. Decision waits spend boot time.
   `Size` input values are nonnegative JSON integers in bytes. AFL size
   literals support `B`, `KiB`, `MiB`, `GiB`, and `TiB`.
-- Simulated signers are fixture data. The executor shares the compiler's
+- Unsigned simulation takes signer identities from fixture data. The executor shares the compiler's
   distinct-principal matching and operation catalog. It evaluates the
   decision exclusions and consumer arguments before a fake mutation can
   consume a receipt. Simulation uses the same source and package loader
@@ -68,6 +71,8 @@ simulation.
   using the compiled type descriptor. Historical bare inputs remain usable
   when one arm matches. A bare string also selects `Text` when it spells a
   valid value of a more specific arm. Use an explicit tag for that arm.
+  Comparisons and literal patterns select the arm of the concrete operand.
+  Explicit alternatives remain distinct when their values have the same spelling.
 - Ordinary mock errors spend the attempt latency and declared backoff on each
   retry. AFL diagnostic codes and the explicit mock error `non_retryable`
   stop after one attempt. Exhausted retries preserve the mock error.
@@ -114,3 +119,29 @@ cancel grace. Reconciliation defaults to the call timeout. Gate 6 includes
 two retries. Each recovered acknowledgement adds one 120,000 ms interval
 to the case's original virtual time. The test verifies that interval
 separately and retains the original bounds for the rest of each case.
+
+## Signed offline simulation
+
+Pass the same `--trust`, `--trust-anchor`, `--trust-anchor-digest` and `--policy`
+arguments used for compilation. With authenticated trust, the signed directory
+supplies the simulation's owner groups. The suite's repository allowlist must
+stay within signed scope and any supplied offline policy allowlist.
+
+A decision mock with a choice supplies `decision_proof` with schema
+`afl/sim-decision-proof@1` and a map of principals to detached signatures.
+Each signature covers the JCS object with the schema, `ir_digest`, `frame`,
+`started_by`, `start_time`, `requested_at_ms`, `choice`, `authority`, `operation`,
+`arguments` and `payload_digest`. The authority object comes from the compiled
+decision with `exclude` resolved to the sorted, unique principals. The argument
+object uses the version 3 typed encoding. Operation and payload digest are
+null when absent. The proof is specific to offline simulation.
+
+For a mutation subject to signed path policy, put the complete simulated
+base and head trees in `bytestore_fixtures`. Each entry has schema
+`afl/sim-cumulative-diff@1`, the `repo`, `base_sha`, `head_sha` and two maps
+`base` and `head` from repository-relative path to tree entry digest. The
+entry's key is the SHA-256 digest of its canonical JSON. The receipt binds
+that digest as `diff_digest`. Simulation recomputes the changed paths from
+the two maps, including deletions, and requires the signed protected group
+when a verified path matches its policy. All evidence and effects stay within
+the offline fixture.

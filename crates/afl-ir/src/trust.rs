@@ -172,6 +172,19 @@ impl VerifiedTrust {
         &self.owners
     }
 
+    /// Authenticate a proof from a principal admitted by this directory.
+    pub fn verify_simulated_decision_signature(
+        &self,
+        signer: &str,
+        signature: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        if !self.owners.values().any(|members| members.contains(signer)) {
+            return Err("decision signer is outside the authenticated owner directory".into());
+        }
+        verify_signature(&self.body.principals[signer].pubkey, signature, bytes)
+    }
+
     pub(crate) fn allows_observation(&self, operation: &str) -> bool {
         self.operation_ceiling(operation)
             .is_ok_and(|ceiling| ceiling.allowed_attestations.contains("observation"))

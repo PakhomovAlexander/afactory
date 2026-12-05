@@ -3,7 +3,7 @@ use std::{
     fs::{self, OpenOptions},
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use afl_ir::trust::{TrustAnchor, VerifiedTrust};
@@ -25,7 +25,20 @@ struct Host {
     _require_inputs_signature: bool,
 }
 
-pub(super) fn load(args: &super::SourceArgs) -> Result<Option<VerifiedTrust>, String> {
+#[derive(Debug, clap::Args, Default)]
+pub(super) struct TrustArgs {
+    /// Authenticate and apply an offline signed trust file
+    #[arg(long)]
+    trust: Option<PathBuf>,
+    /// Owner-provisioned anchor file when the machine has no anchor
+    #[arg(long, requires_all = ["trust", "trust_anchor_digest"])]
+    trust_anchor: Option<PathBuf>,
+    /// Independently obtained SHA-256 digest of the owner anchor file
+    #[arg(long, requires = "trust_anchor")]
+    trust_anchor_digest: Option<String>,
+}
+
+pub(super) fn load(args: &TrustArgs) -> Result<Option<VerifiedTrust>, String> {
     let Some(path) = &args.trust else {
         return Ok(None);
     };

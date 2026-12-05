@@ -9,6 +9,7 @@ use super::{Execution, StepResult, Stop, denied, list, number, terminal, text};
 
 pub(super) struct Receipt {
     authorized: bool,
+    pub(super) authority: Value,
     op: Option<String>,
     args: String,
     consumed: bool,
@@ -57,7 +58,10 @@ impl Execution<'_> {
                 excluded.insert(principal.to_owned());
             }
         }
-        let groups = &self.suite.trust.owners;
+        let groups = self.trust.map_or(
+            &self.suite.trust.owners,
+            afl_ir::trust::VerifiedTrust::owners,
+        );
         let eligible = filtered(groups, |p| !excluded.contains(p));
         let quorum_name = text(&authority["quorum"]["group"]);
         let quorum_min = number(&authority["quorum"]["k"]);
@@ -100,13 +104,78 @@ impl Execution<'_> {
                 ));
             }
         }
-        let signers: BTreeSet<_> = mock
-            .signers
-            .as_ref()
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect();
+        let choice = mock.decision.as_deref();
+        if choice.is_some_and(|choice| !list(&args["choice"]).iter().any(|v| v == choice)) {
+            return Err(fail("E0803", format!("{frame}: choice is not offered")).into());
+        }
+        if choice.is_none() && mock.decision_proof.is_some() {
+            return Err(denied("E0506", "decision signatures require a choice"));
+        }
+        let binding = &args["consumer_binding"];
+        let bound_args = if binding.is_null() || choice.is_none() {
+            "{}".to_owned()
+        } else {
+            consumer_arguments(
+                &binding["args"],
+                "type",
+                &self.values(&binding["args"], scope, &op.path)?,
+            )?
+        };
+        let mut resolved_authority = authority.clone();
+        resolved_authority["exclude"] = json!(excluded);
+        let signers: BTreeSet<_> = if let Some(trust) = self.trust {
+            if mock.signers.is_some() {
+                return Err(denied(
+                    "E0506",
+                    "signed simulation requires decision signatures",
+                ));
+            }
+            if let Some(choice) = choice {
+                let proof = mock
+                    .decision_proof
+                    .as_ref()
+                    .ok_or_else(|| denied("E0506", "missing decision signatures"))?;
+                let crate::DecisionProofSchema::V1 = proof.schema;
+                if proof.signatures.is_empty() {
+                    return Err(denied("E0506", "missing decision signatures"));
+                }
+                let wire = json!({
+                    "schema": "afl/sim-decision-proof@1",
+                    "ir_digest": self.plan.ir.ir_digest,
+                    "frame": frame,
+                    "started_by": self.case.run_meta.started_by,
+                    "start_time": self.case.run_meta.start_time,
+                    "requested_at_ms": requested,
+                    "choice": choice,
+                    "authority": resolved_authority,
+                    "operation": binding["op_id"],
+                    "arguments": serde_json::from_str::<Value>(&bound_args).expect("canonical argument JSON"),
+                    "payload_digest": if args["payload_digest"].is_null() {
+                        Value::Null
+                    } else {
+                        self.value(&args["payload_digest"], scope, &op.path)?
+                    },
+                });
+                let bytes =
+                    afl_ir::binding::canonical(&wire).map_err(|detail| denied("E0506", detail))?;
+                for (signer, signature) in &proof.signatures {
+                    trust
+                        .verify_simulated_decision_signature(signer, signature, bytes.as_bytes())
+                        .map_err(|error| denied("E0506", error))?;
+                }
+                proof.signatures.keys().cloned().collect()
+            } else {
+                BTreeSet::new()
+            }
+        } else {
+            if mock.decision_proof.is_some() {
+                return Err(denied(
+                    "E0506",
+                    "decision signatures require authenticated trust",
+                ));
+            }
+            mock.signers.iter().flatten().cloned().collect()
+        };
         if signers.iter().any(|p| !values::principal(p)) {
             return Err(fail("E0803", format!("{frame}: invalid signer identity")).into());
         }
@@ -121,10 +190,6 @@ impl Execution<'_> {
         self.report.valid_quorum_count = count;
         let expires = number(&args["expires_ms"]);
         let latency = mock.latency_ms.unwrap_or(0);
-        let choice = mock.decision.as_deref();
-        if choice.is_some_and(|choice| !list(&args["choice"]).iter().any(|v| v == choice)) {
-            return Err(fail("E0803", format!("{frame}: choice is not offered")).into());
-        }
         let expired = latency >= expires || self.clock.boot - requested >= expires;
         if expired || choice.is_none() || !satisfies(authority, groups, &voting)? {
             self.wait_for_decision(expires.saturating_sub(self.clock.boot - requested))?;
@@ -152,20 +217,11 @@ impl Execution<'_> {
         let authorized = list(&args["authorized_choices"])
             .iter()
             .any(|v| v == choice);
-        let binding = &args["consumer_binding"];
-        let bound_args = if binding.is_null() {
-            String::new()
-        } else {
-            consumer_arguments(
-                &binding["args"],
-                "type",
-                &self.values(&binding["args"], scope, &op.path)?,
-            )?
-        };
         self.receipts.insert(
             frame.into(),
             Receipt {
                 authorized,
+                authority: resolved_authority,
                 op: binding["op_id"].as_str().map(str::to_owned),
                 args: bound_args,
                 consumed: false,
@@ -207,7 +263,11 @@ pub(super) fn consumer_arguments(
             let ty = &arguments[name][type_key];
             Ok((
                 name.clone(),
-                afl_ir::binding::tagged(ty, values::normalize(value.clone(), ty, &Value::Null)?),
+                afl_ir::binding::encode_v3(
+                    ty,
+                    &values::normalize(value.clone(), ty, &Value::Null)?,
+                )
+                .map_err(|detail| fail("E0803", detail))?,
             ))
         })
         .collect::<Result<serde_json::Map<_, _>>>()?;
@@ -276,11 +336,14 @@ mod tests {
             let bound = consumer_arguments(&decision, "type", &arguments(&scalar)).unwrap();
             let actual = consumer_arguments(&call, "ty", &arguments(&scalar)).unwrap();
             let different = consumer_arguments(&call, "ty", &arguments(&text)).unwrap();
+            let wrapper = if scalar["value"] == "Principal" {
+                "$principal"
+            } else {
+                "$ident"
+            };
             assert_eq!(
                 bound,
-                format!(
-                    r#"{{"target":{{"type":{{"kind":"union","value":[{scalar},{text}]}},"value":{{"type":{scalar},"value":"{spelling}"}}}}}}"#
-                )
+                format!(r#"{{"target":{{"{wrapper}":"{spelling}"}}}}"#)
             );
             assert_eq!(
                 consumer_arguments(
@@ -293,6 +356,7 @@ mod tests {
             );
             let mut receipt = Receipt {
                 authorized: true,
+                authority: Value::Null,
                 op: Some("operation".into()),
                 args: bound,
                 consumed: false,
