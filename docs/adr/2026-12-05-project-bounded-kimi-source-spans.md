@@ -27,20 +27,20 @@ metadata out of the search. Complete files up to 16 KiB still support the
 existing replacement, deletion and creation format. For a larger file,
 present an excerpt of at most 4 KiB with its UTF-8 byte offset and full blob
 digest. Give exact quotes from Requirements priority over Worker instructions.
-When a contextual Requirements quote matches, include other files only if the request names
-them or they match another Requirements quote or a Requirements existing-text selector. Replacement instructions
-rank the existing text, including when issue text quotes a current value and the following
-sentence asks to replace it. A replacement value is excluded from quote matching. With a
-complete scan, a replacement selector by itself leaves other small files eligible.
+Replacement instructions rank the existing text, including when issue text quotes a current
+value and the following sentence asks to replace it. A replacement value is excluded from
+quote matching. With a complete scan, contextual quotes and replacement selectors rank
+files within the presentation bounds and leave other small files eligible.
 With an incomplete scan, explicit edit paths constrain the eligible files, and an
 existing-text selector, when supplied, must match uniquely within that scope at source
-token boundaries. Without a selector, an explicit edit path is required.
+token boundaries. Without a selector, an explicit edit path is required. The projection must
+present every explicit edit path and selected preimage or refuse before invoking the CLI.
 
 To edit an excerpt, echo its offset and provide the exact old text in
 `span.before` alongside the file digest in `before`. The old text must fit
-within the presented excerpt and occur once in the file. Use `text` for the replacement of at most
-4 KiB. The host checks the pinned workspace, repository path, file type and
-full preimage digest, then stages the replacement with the original prefix,
+within the presented excerpt and occur once at source token boundaries in the full file.
+Use `text` for the replacement of at most 4 KiB. The host checks the pinned workspace,
+repository path, file type and full preimage digest, then stages the replacement with the original prefix,
 suffix and executable bit. All edits and the typed reply are validated before
 application. The native Task seal still verifies the resulting tree.
 

@@ -18,8 +18,10 @@ use rustix::fs::{
 use rustix::io::Errno;
 use serde::Deserialize;
 
+#[cfg(test)]
+mod adapter_tests;
 mod projection;
-use projection::{MAX_BLOB_BYTES, MAX_FILE_BYTES, MAX_SPAN_BYTES, PresentedFile};
+use projection::{MAX_BLOB_BYTES, MAX_FILE_BYTES, MAX_SPAN_BYTES, PresentedFile, source_matches};
 const MAX_EDITS: usize = 32;
 const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -32,7 +34,7 @@ Use the supplied source paths and text. For an existing file, set before to its 
 Use null before to create a file in an existing directory and null text to delete an existing file.
 For a source entry with offset, edit only within its excerpt. Echo its offset and full file digest:
 {"path":"src/example.rs","before":"sha256:...","span":{"offset":123,"before":"old text"},"text":"new text"}
-The old text must be within the excerpt and unique in its file.
+The old text must be within the excerpt and occur exactly once at token boundaries in its file.
 Include surrounding text in both old and replacement text if needed to identify the edit.
 Use an empty replacement to remove text. For entries without offset, use complete UTF-8 contents.
 Use at most 32 changes, one per path, with at least one effective change.
@@ -332,16 +334,18 @@ fn checked_span(
         return Err("Kimi source edit has an invalid or unpresented span".into());
     }
     let text = std::str::from_utf8(preimage).map_err(|e| e.to_string())?;
-    let Some(start) = text[window.clone()].find(&span.before) else {
+    let mut matches = source_matches(text, &span.before);
+    let Some(start) = matches.next() else {
         return Err("Kimi source edit has a stale or unpresented span preimage".into());
     };
-    let start = window.start + start;
-    // Include overlapping matches. Advance by one UTF-8 character, not the whole match.
-    let next = start + span.before.chars().next().unwrap().len_utf8();
-    if text.find(&span.before) != Some(start) || text[next..].contains(&span.before) {
+    if matches.next().is_some() {
         return Err("Kimi source edit has an ambiguous span preimage".into());
     }
-    Ok(start..start + span.before.len())
+    let end = start + span.before.len();
+    if start < window.start || end > window.end {
+        return Err("Kimi source edit has a stale or unpresented span preimage".into());
+    }
+    Ok(start..end)
 }
 
 impl CheckedEdit {

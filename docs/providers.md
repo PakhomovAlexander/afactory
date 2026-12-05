@@ -168,20 +168,22 @@ edit directive, optionally after a Markdown list dash.
   Use a single-line quote with backticks, straight single or double quotes, or paired curly
   quotes. Apostrophes inside words do not delimit source text.
 - When both kinds of selector are present, the explicit paths limit where the old text can
-  select a file in an incomplete scan.
+  select a file in an incomplete scan. The projection must fit every explicit path and
+  every selected preimage within its bounds or AF refuses before launching the Worker.
 
 Requirements text and top-level `goal`, `description`, `instructions`, `requirements`,
 `acceptance` and `issue_text` specification prose can supply selectors. Generated read-first lists and
 structural metadata supply ranking hints only. A bounded scan with no identified target
 that fits the prompt is refused before the source Worker starts. During such a scan
 the model can edit only the presented files and cannot create a new file. Complete scans
-retain ordinary small-file editing and creation. An existing-text selector can rank its
-target while keeping related small files eligible for editing.
+retain ordinary small-file editing and creation. Existing-text selectors and contextual
+quotations rank files while keeping related small files eligible for editing.
 
-For an excerpt, the Worker supplies the shown offset and exact old text. AF checks the
-full file digest and applies the edit in the Task workspace before the normal native
-seal. AF validates every proposal, skips identical replacements, and requires at least
-one effective change. The CLI has no shell access to the workspace.
+For an excerpt, the Worker supplies the shown offset and exact old text. That text must
+match once at token boundaries in the full file and lie entirely inside the shown excerpt
+of at most 4 KiB. AF checks the full file digest and applies the edit in the Task workspace
+before the normal native seal. AF validates every proposal, skips identical replacements,
+and requires at least one effective change. The CLI has no shell access to the workspace.
 See the [source span decision](adr/2026-12-05-project-bounded-kimi-source-spans.md).
 On macOS and Linux, Kimi rotates tokens through a symlink from the disposable profile to the
 source profile's verified `oauth/` pathname.

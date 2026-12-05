@@ -72,7 +72,7 @@ pub(super) fn project(
     }
 
     let mut remaining = MAX_SCAN_BYTES;
-    let mut best = Vec::<(Score, &Entry, String, Option<_>, Option<usize>)>::new();
+    let mut best = Vec::<(Score, &Entry, String, Option<_>)>::new();
     for (path_score, entry) in files.iter().copied().take(MAX_SCAN_FILES) {
         check_live()?;
         if incomplete && !path_score.0 || entry.size > MAX_BLOB_BYTES.min(remaining) as u64 {
@@ -99,7 +99,7 @@ pub(super) fn project(
         };
         let span = if size <= MAX_FILE_BYTES {
             None
-        } else if let Some((_, start, len)) = selector {
+        } else if let Some((start, len)) = selector {
             Some(window(text, start + len / 2))
         } else if explicit_path || quote_len != 0 || words >= 2 || (named_path && words != 0) {
             Some(window(text, offset))
@@ -109,34 +109,19 @@ pub(super) fn project(
         let index = best.partition_point(|(other, ..)| *other >= score);
         if index < MAX_PRESENTED_FILES {
             let excerpt = span.as_ref().map_or(text, |range| &text[range.clone()]);
-            best.insert(
-                index,
-                (
-                    score,
-                    entry,
-                    excerpt.to_owned(),
-                    span,
-                    selector.map(|(index, ..)| index),
-                ),
-            );
+            best.insert(index, (score, entry, excerpt.to_owned(), span));
             best.truncate(MAX_PRESENTED_FILES);
         }
     }
 
-    let has_requirements_match = best.iter().any(|(score, ..)| score.requirement_quote);
     let mut shown = BTreeMap::new();
-    for (score, entry, text, span, selector) in best {
-        if !incomplete
-            && has_requirements_match
-            && !selector.is_some_and(|index| query.selectors[index].0)
-            && !score.requirement_quote
-            && !score.named_path
-        {
-            continue;
-        }
+    for (_, entry, text, span) in best {
         if present(prompt, limit, entry, &text, span.as_ref()) {
             shown.insert(entry.path.clone(), presented_file(entry, span));
         }
+    }
+    if incomplete {
+        query.require_presented_paths(&shown)?;
     }
     if shown.is_empty() && !manifest.entries.is_empty() {
         return Err(NO_CONTEXT.into());
@@ -217,7 +202,11 @@ fn project_exact(
         }
     }
 
-    let mut targets = BTreeMap::<_, (&Entry, std::ops::Range<usize>)>::new();
+    let mut targets: BTreeMap<_, (&Entry, Option<std::ops::Range<usize>>)> = files
+        .iter()
+        .filter(|((explicit, ..), _)| *explicit)
+        .map(|(_, entry)| (&entry.path, (*entry, None)))
+        .collect();
     for (index, hit) in matches.into_iter().enumerate() {
         let (entry, range) = hit.ok_or_else(|| {
             format!(
@@ -228,26 +217,38 @@ fn project_exact(
         targets
             .entry(&entry.path)
             .and_modify(|(_, extent)| {
+                let extent = extent.get_or_insert_with(|| range.clone());
                 extent.start = extent.start.min(range.start);
                 extent.end = extent.end.max(range.end);
             })
-            .or_insert((entry, range));
+            .or_insert((entry, Some(range)));
     }
     let mut shown = BTreeMap::new();
     for (path, (entry, extent)) in targets {
         check_live()?;
-        let cannot_present =
-            || format!("{NO_CONTEXT}: cannot present all requested preimages in {path}");
+        let cannot_present = || {
+            if extent.is_some() {
+                format!("{NO_CONTEXT}: cannot present all requested preimages in {path}")
+            } else {
+                format!("{NO_CONTEXT}: cannot present requested file {path}")
+            }
+        };
         if entry.size > MAX_BLOB_BYTES as u64 {
             return Err(cannot_present());
         }
         let bytes = verified_blob(cas, entry)?;
         let text = std::str::from_utf8(&bytes).map_err(|_| cannot_present())?;
-        let span =
-            (text.len() > MAX_FILE_BYTES).then(|| window(text, extent.start + extent.len() / 2));
+        let span = (text.len() > MAX_FILE_BYTES).then(|| {
+            let center = extent.as_ref().map_or_else(
+                || query.content_score(text).3,
+                |extent| extent.start + extent.len() / 2,
+            );
+            window(text, center)
+        });
         if span
             .as_ref()
-            .is_some_and(|span| extent.start < span.start || extent.end > span.end)
+            .zip(extent.as_ref())
+            .is_some_and(|(span, extent)| extent.start < span.start || extent.end > span.end)
             || shown.len() >= MAX_PRESENTED_FILES
             || !present(
                 prompt,
@@ -261,6 +262,7 @@ fn project_exact(
         }
         shown.insert(path.clone(), presented_file(entry, span));
     }
+    query.require_presented_paths(&shown)?;
     Ok(Projection {
         files: shown,
         incomplete: true,
@@ -473,18 +475,24 @@ impl Query {
         (explicit, named, words)
     }
 
-    fn existing_text(&self, text: &str) -> Option<(usize, usize, usize)> {
-        self.selectors
-            .iter()
-            .enumerate()
-            .find_map(|(index, (_, selector))| {
-                let mut starts = source_matches(text, selector);
-                let start = starts.next()?;
-                starts
-                    .next()
-                    .is_none()
-                    .then_some((index, start, selector.len()))
-            })
+    fn require_presented_paths(
+        &self,
+        shown: &BTreeMap<String, PresentedFile>,
+    ) -> Result<(), String> {
+        if let Some(path) = self.paths.iter().find(|path| !shown.contains_key(*path)) {
+            return Err(format!(
+                "{NO_CONTEXT}: cannot present requested file {path}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn existing_text(&self, text: &str) -> Option<(usize, usize)> {
+        self.selectors.iter().find_map(|(_, selector)| {
+            let mut starts = source_matches(text, selector);
+            let start = starts.next()?;
+            starts.next().is_none().then_some((start, selector.len()))
+        })
     }
 
     fn content_score(&self, text: &str) -> (bool, usize, u32, usize) {
@@ -653,7 +661,10 @@ fn distinctive(old: &str) -> bool {
             == 2
 }
 
-fn source_matches<'a>(text: &'a str, selector: &'a str) -> impl Iterator<Item = usize> + 'a {
+pub(super) fn source_matches<'a>(
+    text: &'a str,
+    selector: &'a str,
+) -> impl Iterator<Item = usize> + 'a {
     let first = selector.chars().next().unwrap();
     let last = selector.chars().next_back().unwrap();
     let mut offset = 0;
