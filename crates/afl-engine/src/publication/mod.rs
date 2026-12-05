@@ -221,6 +221,7 @@ impl Binding<'_> {
         gate: &GateEvidence,
         issue: i64,
         sponsors: &BTreeSet<String>,
+        artifacts: git::GitArtifacts,
     ) -> Result<Consumer> {
         let git = self.git;
         self.consumer(
@@ -233,14 +234,8 @@ impl Binding<'_> {
                     "evidence_digest".into(),
                     Bindable::Digest(digest(&canonical(gate)?)),
                 ),
-                (
-                    "tree_ref".into(),
-                    Bindable::ArtifactRef(digest(git.tree_sha.as_bytes())),
-                ),
-                (
-                    "diff_ref".into(),
-                    Bindable::ArtifactRef(git.diff_digest.clone()),
-                ),
+                ("tree_ref".into(), Bindable::ArtifactRef(artifacts.tree)),
+                ("diff_ref".into(), Bindable::ArtifactRef(artifacts.patch)),
                 (
                     "changed_paths".into(),
                     Bindable::List(
@@ -315,7 +310,7 @@ impl Publication<'_> {
         if run.repository != subject.repository {
             return Err(Error::Invalid("Pin repository"));
         }
-        let (git, _) = inspect_diff(self.repo, subject)?;
+        let (git, patch) = inspect_diff(self.repo, subject)?;
         let binding = Binding {
             run,
             subject,
@@ -342,7 +337,12 @@ impl Publication<'_> {
                     return Err(Error::Invalid("missing issue actor"));
                 }
                 let sponsors = resolve(admission, issue_logins.clone())?;
-                let consumer = binding.open(&gate, issue, &sponsors)?;
+                let consumer = binding.open(
+                    &gate,
+                    issue,
+                    &sponsors,
+                    git::GitArtifacts::read(self.repo, &git, &patch)?,
+                )?;
                 Ok(Current {
                     consumer,
                     git,

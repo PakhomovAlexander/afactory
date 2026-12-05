@@ -46,6 +46,16 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (strstr(frame, "@af/github@2.fetch_issue@2")) {
+        CHECK(strstr(frame, "\"repo\":\"local/example\""));
+        CHECK(strstr(frame, "\"issue_number\":1"));
+        send_frame("{\"method\":\"result\",\"params\":{"
+                   "\"author\":\"principal:approver\",\"editors\":[\"principal:approver\"],"
+                   "\"title\":\"Read-only connector answered\","
+                   "\"requirements_ref\":\"artifact:sha256:9f4673dd2a46453eaa1b52b53c2ac2b52c9e6b654488a99f2af33b124d1367d4@text/markdown:4200\"}}");
+        return 0;
+    }
+
     CHECK(strstr(frame, "@std/agent@1.run@1"));
     CHECK(strstr(frame, "\"model\":\"fixture-model\""));
     CHECK(strstr(frame, "\"provider\":\"fixture\""));

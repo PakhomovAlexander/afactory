@@ -4,6 +4,11 @@ The approval API admits requester identities, prepares decisions, verifies offli
 and consumes a decision in the same transaction that reserves its effect. It requires the
 `afl/signed-decision@3` signature contract.
 
+Signed consumer arguments encode a Digest as `{"$digest":"sha256:…"}` and an
+ArtifactRef as `{"$artifact_ref":"artifact:sha256:…@text/markdown:4200"}`. The
+reference binds the content digest, media type and size in bytes. Git publication
+derives these values from the candidate tree object and cumulative binary patch.
+
 The public Store format is `afl/store@20`. Opening an exact Stage 0 layout validates its schema
 and integrity before adding the signed lifecycle and attempt ledger in one SQLite transaction.
 Existing run headers, checkpoints, decisions, receipt uses and effects keep their original keys

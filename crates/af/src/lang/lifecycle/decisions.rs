@@ -1,9 +1,9 @@
 use std::io::Write;
 
 use afl_engine::{
-    approval::{self, Admission, RunContext, SignedDecision},
+    approval::{self, Admission, Outcome, RunContext, SignedDecision},
     reducer::execution::DecisionResponse,
-    storage::{DecisionKey, DecisionStatus, Store},
+    storage::{DecisionKey, DecisionStatus, Reservation, Store},
 };
 
 use super::{
@@ -115,8 +115,14 @@ pub(super) fn run(args: &Decide) -> Result<()> {
             },
         ))
     } else {
-        approval::apply_structural_decision(&mut store, &key, choice, receipt, &admission)
-            .map_err(refused)?;
+        match approval::apply_structural_decision(&mut store, &key, choice, receipt, &admission)
+            .map_err(refused)?
+        {
+            Outcome::Approved(Reservation::Replay(_)) => {
+                return Err(refused("decision is already settled"));
+            }
+            Outcome::Approved(Reservation::Send) | Outcome::Denied => {}
+        }
         #[cfg(test)]
         if std::env::var("AF_TEST_AFL_STOP_AFTER_DECISION").as_deref() == Ok("1") {
             std::process::exit(86);

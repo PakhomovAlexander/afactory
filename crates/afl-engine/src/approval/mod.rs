@@ -385,6 +385,12 @@ impl PreparedDecision {
         {
             return Err(Error::Invalid("decision schema or choice"));
         }
+        let args = &self.preimage.consumer_binding.args_jcs;
+        let decoded: Value = serde_json::from_str(args)?;
+        if canonical(&decoded)? != args.as_bytes() {
+            return Err(Error::Binding);
+        }
+        check_encoded(&decoded)?;
         let mut preimage = self.preimage.clone();
         preimage.choice = choice.to_owned();
         canonical(&preimage)
@@ -427,11 +433,9 @@ impl PreparedDecision {
         let decoded: Value = serde_json::from_str(args)?;
         if decoded["repository"].as_str() != Some(&run.repository)
             || decoded["workflow"].as_str() != Some(&run.workflow)
-            || canonical(&decoded)? != args.as_bytes()
         {
             return Err(Error::Binding);
         }
-        check_encoded(&decoded)?;
         requester::check_run(run, admission.trust, admission.revoked, admission.now_ms)?;
         if admission.now_ms < self.issued_at_ms.0
             || require_fresh && admission.now_ms >= self.preimage.expires_at_ms.0
@@ -840,6 +844,7 @@ pub fn inspect(store: &Store, key: &DecisionKey) -> Result<(PreparedDecision, De
     {
         return Err(Error::Binding);
     }
+    prepared.signing_bytes(&pending.consuming_choice)?;
     Ok((prepared, status))
 }
 

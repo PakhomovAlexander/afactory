@@ -157,6 +157,32 @@ pub fn inspect_diff(repo: &Path, subject: &Subject) -> Result<(GitEvidence, Vec<
     ))
 }
 
+pub(super) struct GitArtifacts {
+    pub tree: String,
+    pub patch: String,
+}
+
+impl GitArtifacts {
+    pub fn read(repo: &Path, evidence: &GitEvidence, patch: &[u8]) -> Result<Self> {
+        let tree = git(repo, &["cat-file", "tree", &evidence.tree_sha])?;
+        let tree_digest = digest(&tree);
+        Ok(Self {
+            tree: afl_ir::value::ArtifactRef {
+                digest: &tree_digest,
+                media_type: "application/vnd.af.tree",
+                size: tree.len() as u64,
+            }
+            .to_string(),
+            patch: afl_ir::value::ArtifactRef {
+                digest: &evidence.diff_digest,
+                media_type: "text/x-patch",
+                size: patch.len() as u64,
+            }
+            .to_string(),
+        })
+    }
+}
+
 fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
     command

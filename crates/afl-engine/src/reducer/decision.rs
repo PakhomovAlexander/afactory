@@ -115,13 +115,16 @@ fn settle(
         && approval::inspect(store, &key)?.1 == crate::storage::DecisionStatus::Pending
         && let Some(response) = host.decision(&prepared)?
     {
-        let _outcome = approval::apply_structural_decision(
+        let outcome = approval::apply_structural_decision(
             store,
             &key,
             &response.choice,
             &response.receipt,
             admission,
         )?;
+        if outcome == approval::Outcome::Denied {
+            return Ok(Control::Cancelled(approval::DECLINED.into()));
+        }
     }
     if approval::inspect(store, &key)?.1 == crate::storage::DecisionStatus::Denied {
         return Ok(Control::Cancelled(approval::DECLINED.into()));

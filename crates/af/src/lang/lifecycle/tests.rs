@@ -20,8 +20,9 @@ workflow simple {
 "#;
 const DECISION: &str = r#"afl 1
 workflow gated {
+  inputs { content: ArtifactRef, checksum: Digest }
   limits { max_wall: 2h, max_active_wall: 1h }
-  step allow = decide(choice: ["yes", "no"], authorized_choices: ["yes"], quorum: 1 of policy.reviewers, expires: 1h, bind: [])
+  step allow = decide(choice: ["yes", "no"], authorized_choices: ["yes"], quorum: 1 of policy.reviewers, expires: 1h, bind: [in.content, in.checksum])
   outputs { complete: true }
 }
 "#;
@@ -121,6 +122,10 @@ allowed_effect_classes = ["pure"]
 allowed_ops = ["tag", "open_pr"]
 allowed_effect_classes = ["reconcilable_mutation"]
 
+[packages."@af/github@2"]
+allowed_ops = ["fetch_issue"]
+allowed_effect_classes = ["read_only"]
+
 [packages."@std/notify@1"]
 allowed_ops = ["send"]
 allowed_effect_classes = ["idempotent_notify"]
@@ -139,7 +144,7 @@ allowed_effect_classes = ["sandbox_exec"]
                 "publish" => r#"["@af/git@1.tag@1"]"#,
                 "gated" => r#"["@std/control@1.decide@1", "@af/git@1.open_pr@1"]"#,
                 "unavailable" => {
-                    r#"["@std/notify@1.send@1", "@std/control@1.decide@1", "@std/agent@1.run@1"]"#
+                    r#"["@std/notify@1.send@1", "@std/control@1.decide@1", "@std/agent@1.run@1", "@af/github@2.fetch_issue@2"]"#
                 }
                 _ => r#"["@std/control@1.decide@1"]"#,
             };
@@ -462,7 +467,12 @@ fn published_inspection_example_reconstructs_the_frozen_signing_bytes() {
 #[test]
 fn waiting_decisions_apply_signed_approval_and_retain_signed_denial() {
     let f = Fixture::new();
-    f.write("inputs.json", "{}");
+    let checksum = digest(b"fixture");
+    let content = format!("artifact:{checksum}@text/plain:7");
+    f.write(
+        "inputs.json",
+        &json!({"content": content, "checksum": checksum}).to_string(),
+    );
     let pin = f.pin(DECISION, true);
     for (choice, signed_start) in [("yes", false), ("no", false), ("yes", true), ("no", true)] {
         let start = ["start", &pin, "--inputs", "inputs.json"];
@@ -515,6 +525,12 @@ fn waiting_decisions_apply_signed_approval_and_retain_signed_denial() {
         show_diff.push("--show-diff");
         f.json(&show_diff, 3, None);
 
+        let args: Value =
+            serde_json::from_str(inspected["consumer_args_jcs"].as_str().unwrap()).unwrap();
+        let bindings = args["business_args"]["bindings"].as_array().unwrap();
+        assert_eq!(bindings.len(), 2);
+        assert!(bindings.contains(&json!({"$artifact_ref": content})));
+        assert!(bindings.contains(&json!({"$digest": checksum})));
         let choices = inspected["choice_preimages"].as_object().unwrap();
         assert_eq!(choices.len(), 2);
         for offered in ["yes", "no"] {
@@ -644,6 +660,9 @@ workflow gated {
     let stopped = f.run_until(&submit, Some(&receipt), true);
     assert_eq!(stopped.status.code(), Some(86), "{stopped:?}");
 
+    let duplicate = f.json(&submit, 3, Some(&receipt));
+    assert_eq!(duplicate["error"], "decision is already settled");
+
     let store = Store::open(&path).unwrap();
     let key = approval::waiting_decision(&store, run).unwrap().unwrap();
     let (_, consumed) = store.decision(&key).unwrap().unwrap();
@@ -700,7 +719,11 @@ fn show_diff_prints_only_the_exact_verified_patch_bytes() {
     let host: host::Host =
         toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
     let loaded = LoadedPin::reopen(&state, &pin, &host, false).ok().unwrap();
-    let inputs = Inputs::parse("{}".into()).ok().unwrap();
+    let checksum = digest(b"fixture");
+    let content = format!("artifact:{checksum}@text/plain:7");
+    let inputs = Inputs::parse(json!({"content": content, "checksum": checksum}).to_string())
+        .ok()
+        .unwrap();
     state
         .put("inputs", &inputs.id, inputs.bytes.as_bytes())
         .ok()
@@ -967,21 +990,22 @@ protected_paths = []
         public(&SigningKey::from_bytes(&[12; 32])),
     );
     f.sign_trust(&trust);
-    f.write("policy.toml", &format!(
-        "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\ntrusted_issue_authors = [\"{APPROVER}\"]\nmax_dev_rounds = 3\n"
-    ));
+    let policy = "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\n";
+    let issue_policy = format!("trusted_issue_authors = [\"{APPROVER}\"]\nmax_dev_rounds = 3\n");
     let sources = [
         (
             include_str!("../../../../../docs/design/afl-v1/scenarios/af-dev-issue.afl"),
             json!({"repo": "local/example", "issue_number": 1}),
             "[providers.codex_sol]",
             "gpt-6.2-sol",
+            issue_policy.as_str(),
         ),
         (
             include_str!("../../../../../docs/design/afl-v1/scenarios/review-pipeline.afl"),
             json!({"repo": "local/example", "pr_number": 1, "head_sha": "a".repeat(40)}),
             "[providers.gemini_carbon]",
             "gemini-4-carbon-high",
+            "",
         ),
     ];
     let args = [
@@ -994,13 +1018,25 @@ protected_paths = []
         "--policy",
         "policy.toml",
     ];
-    for (source, mut inputs, table, model) in sources {
+    for (source, mut inputs, table, model, bounds) in sources {
+        f.write("policy.toml", &format!("{policy}{bounds}"));
         f.write("env.toml", ENVIRONMENT);
         let pin = f.pin(source, true);
         f.write("inputs.json", &inputs.to_string());
         let challenge = f.requester_challenge(&pin);
         validate("auth-challenge-v1", &challenge);
         assert_eq!(challenge["pin_digest"], pin);
+        if bounds.is_empty() {
+            f.write("policy.toml", &format!("{policy}max_dev_rounds = 3\n"));
+            let refused = f.json(&args, 3, None);
+            assert!(
+                refused["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("max_dev_rounds")
+            );
+            f.write("policy.toml", policy);
+        }
 
         inputs["repo"] = json!("local/other");
         f.write("inputs.json", &inputs.to_string());
@@ -1046,6 +1082,17 @@ mod effects {
     };
 
     const LOCAL: &str = "@std/notify@1.send@1";
+    const READ: &str = "@af/github@2.fetch_issue@2";
+    const READ_WORKFLOW: &str = r#"afl 1
+import "@af/github@2" as github
+import "@af/git@1" as git
+workflow unavailable {
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_wall: 5m, max_active_wall: 4m }
+  step issue = call github.fetch_issue@2(repo: in.repo, issue_number: 1, timeout: 1m)
+  outputs { title: issue.title }
+}
+"#;
     const PROVIDER: &str = "@std/agent@1.run@1";
     const LOCAL_WORKFLOW: &str = r#"afl 1
 import "@std/notify@1" as notify
@@ -1057,7 +1104,7 @@ workflow unavailable {
 "#;
     const PROVIDER_WORKFLOW: &str = r#"afl 1
 workflow unavailable {
-  limits { max_wall: 5m, max_active_wall: 4m, max_cost_usd: 1 }
+  limits { max_wall: 2h, max_active_wall: 4m, max_cost_usd: 1 }
   agent worker {
     provider: env.fixture
     timeout: 1m
@@ -1146,6 +1193,18 @@ credential_ref = "fixture://afl"
                 "clock": {"max_slew_ppm": 100500, "utc_error_ms": 20},
                 "run_ceiling": {"cost_microusd": 250000, "tokens": 120},
                 "connectors": {
+                    READ: descriptor(f, READ, "read_only", &json!({
+                        "type":"object", "additionalProperties":false,
+                        "required":["repo","issue_number"],
+                        "properties":{"repo":{"const":"local/example"},"issue_number":{"const":1}}
+                    }), json!({
+                        "type":"object", "additionalProperties":false,
+                        "required":["author","editors","title","requirements_ref"],
+                        "properties":{
+                            "author":{"const":APPROVER}, "editors":{"const":[APPROVER]},
+                            "title":{"type":"string"}, "requirements_ref":{"type":"string"}
+                        }
+                    }), json!({"cost_microusd":0, "tokens":0})),
                     LOCAL: descriptor(f, LOCAL, "pure", &json!({
                         "type": "object", "additionalProperties": false,
                         "required": ["recipient", "message"],
@@ -1302,12 +1361,8 @@ credential_ref = "fixture://afl"
         assert_eq!(error.message, "invalid afl/cli-execution@1 declaration");
     }
 
-    #[test]
-    fn signed_cli_dispatches_and_resumes_checked_local_effects() {
-        let f = Fixture::new();
-        let listener = configure(&f, "afl-https-inference");
-        f.write("inputs.json", "{}");
-        let can_confine = Command::new("/usr/bin/bwrap")
+    fn can_confine() -> bool {
+        Command::new("/usr/bin/bwrap")
             .args([
                 "--unshare-all",
                 "--unshare-user",
@@ -1319,7 +1374,60 @@ credential_ref = "fixture://afl"
                 "/usr/bin/true",
             ])
             .output()
-            .is_ok_and(|output| output.status.success());
+            .is_ok_and(|output| output.status.success())
+    }
+
+    #[test]
+    fn signed_cli_persists_one_canonical_read_only_result() {
+        let f = Fixture::new();
+        let _listener = configure(&f, "afl-https-inference");
+        f.write(
+            "policy.toml",
+            "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\n",
+        );
+        f.write("inputs.json", r#"{"repo":"local/example"}"#);
+        let pin = f.pin(READ_WORKFLOW, true);
+        let challenge = f.requester_challenge(&pin);
+        let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+        let preimage: Value = serde_json::from_str(canonical).unwrap();
+        let run = preimage["run"]["run_id"].as_str().unwrap();
+        let proof = sign(&f.starter, canonical.as_bytes());
+        let start = Fixture::signed_args(&pin, &challenge, &proof);
+        if !can_confine() {
+            assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+            let failure = f.json(&start, 3, None);
+            assert!(
+                failure["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no confirmed outcome")
+            );
+            return;
+        }
+
+        let started = f.json(&start, 0, None);
+        assert_eq!(started["run_id"], run);
+        assert_eq!(
+            started["outputs"],
+            json!({"title":"Read-only connector answered"})
+        );
+        let saved = attempt(&f, run);
+        assert_eq!((saved.0, saved.1, saved.2), (1, 0, 0));
+        let result: Value = serde_json::from_slice(saved.4.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            result["requirements_ref"],
+            "artifact:sha256:9f4673dd2a46453eaa1b52b53c2ac2b52c9e6b654488a99f2af33b124d1367d4@text/markdown:4200"
+        );
+        assert_eq!(f.json(&["resume", run], 0, None), started);
+        assert_eq!(attempt(&f, run), saved);
+    }
+
+    #[test]
+    fn signed_cli_dispatches_and_resumes_checked_local_effects() {
+        let f = Fixture::new();
+        let listener = configure(&f, "afl-https-inference");
+        f.write("inputs.json", "{}");
+        let can_confine = can_confine();
         for (source, operation) in [(LOCAL_WORKFLOW, LOCAL), (PROVIDER_WORKFLOW, PROVIDER)] {
             let pin = f.pin(source, true);
             let challenge = f.requester_challenge(&pin);

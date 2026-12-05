@@ -158,7 +158,7 @@ impl RunReport {
             return Err(Error::Report);
         }
         verify_signature(verification.publisher_key, &self.signature, &bytes)?;
-        let actual = inspect_diff(verification.git, &p.subject)?.0;
+        let (actual, patch) = inspect_diff(verification.git, &p.subject)?;
         if actual != p.git {
             return Err(Error::Report);
         }
@@ -167,7 +167,18 @@ impl RunReport {
             revoked: verification.revoked,
             now_ms: p.dispatched_at_ms,
         };
-        p.verify(&admitted)?;
+        let frame = FrameKey::new(&p.consumer_frame)?;
+        let sponsors = resolve(&admitted, p.sponsor_logins.clone())?;
+        let binding = Binding {
+            run: &p.run,
+            subject: &p.subject,
+            git: &actual,
+            frame: &frame,
+            admission: &admitted,
+        };
+        let artifacts = git::GitArtifacts::read(verification.git, &actual, &patch)?;
+        let consumer = binding.open(&p.gate, p.issue, &sponsors, artifacts)?;
+        p.verify(&admitted, &consumer)?;
         Ok(VerifiedReport {
             report: self.clone(),
         })
@@ -183,7 +194,7 @@ impl RunReport {
 }
 
 impl UnsignedReport {
-    fn verify(&self, admission: &Admission<'_>) -> Result<()> {
+    fn verify(&self, admission: &Admission<'_>, consumer: &Consumer) -> Result<()> {
         let frame = FrameKey::new(&self.consumer_frame)?;
         let expected = effect_key(&self.run, &frame);
         self.gate.verify(&self.subject, &self.git)?;
@@ -211,18 +222,8 @@ impl UnsignedReport {
         {
             return Err(Error::Report);
         }
-        let binding = Binding {
-            run: &self.run,
-            subject: &self.subject,
-            git: &self.git,
-            frame: &frame,
-            admission,
-        };
-        self.decision.check_consumer(
-            &binding.open(&self.gate, self.issue, &sponsors)?,
-            &self.run,
-            admission.trust,
-        )?;
+        self.decision
+            .check_consumer(consumer, &self.run, admission.trust)?;
         self.decision
             .check_github_exclusions(&self.run, &sponsors, admission.trust)?;
         Ok(())
@@ -393,7 +394,7 @@ pub(super) fn prepare_report(
         publisher_login: publisher.login.into(),
         dispatched_at_ms: admission.now_ms,
     };
-    payload.verify(admission)?;
+    payload.verify(admission, &current.consumer)?;
     let bytes = payload.signing_bytes()?;
     let signature = (publisher.sign)(&bytes).map_err(|_| Error::Report)?;
     verify_signature(publisher.public_key, &signature, &bytes)?;

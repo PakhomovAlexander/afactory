@@ -57,7 +57,7 @@ impl Bindable {
                 json!({"$ident": value})
             }
             Self::Digest(value) => {
-                digest(value)?;
+                bindable_digest(value)?;
                 json!({"$digest": value})
             }
             Self::Uri(value) => {
@@ -66,7 +66,7 @@ impl Bindable {
                 json!({"$uri": uri.normalize().as_str()})
             }
             Self::ArtifactRef(value) => {
-                digest(value)?;
+                artifact_ref(value)?;
                 json!({"$artifact_ref": value})
             }
             Self::ManifestRef(value) => {
@@ -158,6 +158,20 @@ pub(super) fn digest(value: &str) -> Result<()> {
     }
 }
 
+fn bindable_digest(value: &str) -> Result<()> {
+    if afl_ir::value::is_digest(value) {
+        Ok(())
+    } else {
+        Err(Error::Invalid("Digest"))
+    }
+}
+
+fn artifact_ref(value: &str) -> Result<()> {
+    afl_ir::value::ArtifactRef::parse(value)
+        .map(|_| ())
+        .ok_or(Error::Invalid("ArtifactRef"))
+}
+
 pub(super) fn identifier(value: &str) -> Result<()> {
     if value.is_empty()
         || !value
@@ -219,7 +233,8 @@ pub(super) fn check_encoded(value: &Value) -> Result<()> {
                     }
                     "$principal" => principal(text)?,
                     "$ident" => identifier(text)?,
-                    "$digest" | "$artifact_ref" => digest(text)?,
+                    "$digest" => bindable_digest(text)?,
+                    "$artifact_ref" => artifact_ref(text)?,
                     "$uri" => {
                         let uri =
                             fluent_uri::Uri::parse(text).map_err(|_| Error::Invalid("URI"))?;
@@ -246,7 +261,7 @@ fn check_manifest(value: &Value) -> Result<()> {
         .ok_or(Error::Invalid("manifest reference"))?;
     for field in ["digest", "roaring_bitmap_digest"] {
         let value = fields.get(field).ok_or(Error::Invalid("manifest digest"))?;
-        digest(
+        bindable_digest(
             value["$digest"]
                 .as_str()
                 .ok_or(Error::Invalid("manifest digest"))?,
@@ -261,4 +276,45 @@ fn check_manifest(value: &Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_artifact_reference_and_digest_are_disjoint() {
+        let digest = format!("sha256:{}", "f".repeat(64));
+        let reference = format!("artifact:{digest}@text/markdown:4200");
+        for (binding, encoded) in [
+            (Bindable::Digest(digest.clone()), json!({"$digest": digest})),
+            (
+                Bindable::ArtifactRef(reference.clone()),
+                json!({"$artifact_ref": reference}),
+            ),
+        ] {
+            assert_eq!(
+                binding.signing_bytes().unwrap(),
+                canonical(&encoded).unwrap()
+            );
+            check_encoded(&encoded).unwrap();
+        }
+        for invalid in [
+            digest,
+            reference.replace(":4200", ":04200"),
+            reference.replace(":4200", ":+4200"),
+            reference.replace("text/markdown", "Text/Markdown"),
+            reference.replace("text/markdown", "text"),
+            reference.replace("sha256", "SHA256"),
+        ] {
+            assert!(
+                Bindable::ArtifactRef(invalid.clone())
+                    .signing_bytes()
+                    .is_err()
+            );
+            assert!(check_encoded(&json!({"$artifact_ref": invalid})).is_err());
+        }
+        assert!(Bindable::Digest(reference.clone()).signing_bytes().is_err());
+        assert!(check_encoded(&json!({"$digest": reference})).is_err());
+    }
 }
