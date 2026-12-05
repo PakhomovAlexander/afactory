@@ -29,6 +29,8 @@ pub struct OverlayInvocation<'a> {
     pub program: &'a Path,
     pub tree: &'a Path,
     pub vendor: Option<&'a Path>,
+    /// Host-selected Git plumbing may read the Linux temporary-file entropy device.
+    pub git_entropy: bool,
     pub arguments: &'a [&'a str],
     pub environment: &'a [(&'a str, &'a str)],
     pub input: Option<Vec<u8>>,
@@ -52,7 +54,7 @@ impl OverlayInvocation<'_> {
         let program = executable(self.program)?;
         let tree = directory(self.tree)?;
         let vendor = self.vendor.map(directory).transpose()?;
-        let mut command = platform_overlay(&program, &tree, vendor.as_deref())?;
+        let mut command = platform_overlay(&program, &tree, vendor.as_deref(), self.git_entropy)?;
         if self.environment.iter().any(|(key, _)| {
             !matches!(
                 *key,
@@ -142,8 +144,24 @@ fn platform_command(program: &Path) -> Result<Command, Error> {
 }
 
 #[cfg(target_os = "linux")]
-fn platform_overlay(program: &Path, tree: &Path, vendor: Option<&Path>) -> Result<Command, Error> {
+fn platform_overlay(
+    program: &Path,
+    tree: &Path,
+    vendor: Option<&Path>,
+    git_entropy: bool,
+) -> Result<Command, Error> {
     let mut command = bubblewrap();
+    if git_entropy {
+        // A regular file bind adds nodev, which makes Git's random-byte open
+        // fail. Bind only this device for the host's Git plumbing.
+        command.args([
+            "--dev-bind",
+            "/dev/urandom",
+            "/dev/urandom",
+            "--remount-ro",
+            "/dev/urandom",
+        ]);
+    }
     command.env_clear().current_dir("/");
     command.args(["--bind"]).arg(tree).arg("/tree");
     if let Some(vendor) = vendor {
@@ -193,7 +211,12 @@ fn platform_command(program: &Path) -> Result<Command, Error> {
 }
 
 #[cfg(target_os = "macos")]
-fn platform_overlay(program: &Path, tree: &Path, vendor: Option<&Path>) -> Result<Command, Error> {
+fn platform_overlay(
+    program: &Path,
+    tree: &Path,
+    vendor: Option<&Path>,
+    _git_entropy: bool,
+) -> Result<Command, Error> {
     // Git opens /dev/null read-write and resolves the working directory via its
     // ancestors. Allow lookup of those directories without exposing their data.
     const PROFILE: &str = r#"
@@ -255,6 +278,6 @@ fn platform_command(_: &Path) -> Result<Command, Error> {
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn platform_overlay(_: &Path, _: &Path, _: Option<&Path>) -> Result<Command, Error> {
+fn platform_overlay(_: &Path, _: &Path, _: Option<&Path>, _: bool) -> Result<Command, Error> {
     Err(Error::ConfinementUnavailable)
 }

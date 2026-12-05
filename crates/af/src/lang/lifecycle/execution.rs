@@ -4,7 +4,7 @@ use std::{
     io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::{LazyLock, atomic::AtomicBool},
 };
 
 use af_connector::{
@@ -29,6 +29,14 @@ use sha2::{Digest, Sha256};
 use super::{LoadedPin, Result, State, digest, host, open_regular, provider, refused};
 
 const RUN_PREFIX: &str = "run-exec-";
+const SCHEMA: &str = "afl/cli-execution@1";
+static VALIDATOR: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../../schemas/afl-cli-execution-v1.json"
+    ))
+    .expect("valid embedded AFL execution schema JSON");
+    jsonschema::validator_for(&schema).expect("valid embedded AFL execution schema")
+});
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -184,7 +192,7 @@ impl BoundExecution {
         }
         let max_slew_ppm = pin.environment.max_slew_ppm();
         let binding = Self {
-            schema: "afl/cli-execution@1".into(),
+            schema: SCHEMA.into(),
             pin_digest: run.pin_digest.clone(),
             random_id: run.run_id.clone(),
             policy: ExecutionPolicy {
@@ -196,6 +204,7 @@ impl BoundExecution {
             },
         };
         let bytes = serde_json::to_vec(&binding).map_err(refused)?;
+        Self::validate(&serde_json::from_slice(&bytes).map_err(refused)?)?;
         let id = digest(&bytes);
         state.put("execution", &id, &bytes)?;
         run.run_id = format!("{RUN_PREFIX}{}", super::digest_name(&id)?);
@@ -208,12 +217,20 @@ impl BoundExecution {
         };
         let bytes = state.get("execution", &format!("sha256:{commitment}"))?;
         let binding: Self = serde_json::from_str(&bytes).map_err(refused)?;
-        if binding.schema != "afl/cli-execution@1" || binding.pin_digest != run.pin_digest {
+        Self::validate(&serde_json::from_str(&bytes).map_err(refused)?)?;
+        if binding.pin_digest != run.pin_digest {
             return Err(refused(
                 "AFL execution declaration differs from the signed run",
             ));
         }
         Ok(Some(binding))
+    }
+
+    fn validate(value: &Value) -> Result<()> {
+        if !VALIDATOR.is_valid(value) {
+            return Err(refused("invalid afl/cli-execution@1 declaration"));
+        }
+        Ok(())
     }
 
     pub(super) fn policy(&self) -> &ExecutionPolicy {

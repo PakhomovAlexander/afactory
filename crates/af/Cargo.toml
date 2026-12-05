@@ -45,6 +45,7 @@ rusqlite = { version = "0.40.2", features = ["bundled"] }
 rustix = { version = "1.1.4", features = ["fs", "net", "termios", "time"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.149", features = ["preserve_order", "raw_value"] }
+jsonschema = { version = "0.58.4", default-features = false }
 yaml_serde = "0.10.7"
 semver = "1.0.27"
 sha2 = "0.11.0"
@@ -86,7 +87,6 @@ serde_json = "1.0.149"
 [dev-dependencies]
 ed25519-dalek = "2.2.0"
 devrec = { path = "../../scripts/vendor/devrec" }
-jsonschema = { version = "0.58.4", default-features = false }
 # A real CommonMark and GFM parser: the human report export is judged by what it renders.
 comrak = { version = "0.55.0", default-features = false }
 

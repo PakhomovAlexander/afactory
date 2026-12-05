@@ -141,8 +141,14 @@ impl Fixture {
             (
                 "isolation".into(),
                 profile(&format!(
-                    "[ -z \"${{HOME-}}\" ] && ! IFS= read -r setup < ../.git/config &&
+                    "[ -z \"${{HOME-}}\" ] && {}
+                     ! IFS= read -r setup < ../.git/config &&
                      ! IFS= read -r hidden < '{}'",
+                    if cfg!(target_os = "linux") {
+                        "[ ! -e /dev/urandom ] &&"
+                    } else {
+                        ""
+                    },
                     self.original.join("other").display()
                 )),
             ),

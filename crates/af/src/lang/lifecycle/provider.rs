@@ -59,6 +59,11 @@ impl Configuration {
             .environment
             .provider(id)
             .ok_or_else(|| refused("AFL provider is absent from the pinned environment"))?;
+        if provider.backend != "afl-https-inference" {
+            return Err(refused(
+                "AFL provider transport unavailable: the pinned backend has no signed inference broker route",
+            ));
+        }
         let endpoint = &self.endpoint;
         let port = if endpoint.port == 443 {
             String::new()
@@ -66,11 +71,10 @@ impl Configuration {
             format!(":{}", endpoint.port)
         };
         let route = format!("https://{}{port}{}", endpoint.hostname, endpoint.path);
-        let cost = (provider.max_attempt_cost_usd * 1_000_000.0).ceil();
+        let cost = (provider.max_attempt_cost_usd.get_ref() * 1_000_000.0).ceil();
         if self.harness.operation.name != AGENT
             || self.harness.operation.effect_class != EffectClass::Inference
             || self.harness.authority_instance_id.is_empty()
-            || provider.backend != "afl-https-inference"
             || provider.endpoint != route
             || !matches!(provider.budget_enforcement, BudgetEnforcement::Hard)
             || provider.credential_ref != self.credential_ref

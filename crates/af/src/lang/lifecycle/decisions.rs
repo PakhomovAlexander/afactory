@@ -117,16 +117,12 @@ pub(super) fn run(args: &Decide) -> Result<()> {
     } else {
         approval::apply_structural_decision(&mut store, &key, choice, receipt, &admission)
             .map_err(refused)?;
-<<<<<<< 9be3474640c612d4360adbff5ffb91a86f0d3d1f
-    #[cfg(test)]
-    if std::env::var("AF_TEST_AFL_STOP_AFTER_DECISION").as_deref() == Ok("1") {
-        std::process::exit(86);
-    }
-    advance(&mut store, &context, &pin, &inputs, &host)?.execution_result(args.run.json)
-=======
+        #[cfg(test)]
+        if std::env::var("AF_TEST_AFL_STOP_AFTER_DECISION").as_deref() == Ok("1") {
+            std::process::exit(86);
+        }
         None
     };
     advance(&state, &mut store, &context, &pin, &inputs, &host, response)?
         .execution_result(args.run.json)
->>>>>>> e9cef2789323318c1a7ebda1b389a39cf731a507
 }

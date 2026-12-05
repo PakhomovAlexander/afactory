@@ -1099,7 +1099,7 @@ workflow unavailable {
         })
     }
 
-    fn configure(f: &Fixture) -> UnixListener {
+    fn configure(f: &Fixture, backend: &str) -> UnixListener {
         let source = f.dir.path().join("connector.c");
         fs::write(
             &source,
@@ -1128,7 +1128,7 @@ workflow unavailable {
 [runtime]
 max_slew_ppm = 100500
 [providers.fixture]
-backend = "afl-https-inference"
+backend = "FIXTURE_BACKEND"
 endpoint = "https://fixture.invalid/inference"
 model = "fixture-model"
 reasoning_effort = "low"
@@ -1136,7 +1136,8 @@ max_attempt_cost_usd = 0.25
 budget_enforcement = "hard"
 credential_ref = "fixture://afl"
 "#;
-        f.write("env.toml", env);
+        let env = env.replace("FIXTURE_BACKEND", backend);
+        f.write("env.toml", &env);
         let socket = f.dir.path().join("provider.sock");
         let service = UnixListener::bind(&socket).unwrap();
         service.set_nonblocking(true).unwrap();
@@ -1240,9 +1241,71 @@ credential_ref = "fixture://afl"
     }
 
     #[test]
+    fn provider_backend_without_signed_broker_route_is_refused() {
+        let f = Fixture::new();
+        let listener = configure(&f, "codex-personal");
+        f.write("inputs.json", "{}");
+        let pin = f.pin(PROVIDER_WORKFLOW, true);
+        let refused = f.run(
+            &[
+                "auth-challenge",
+                &pin,
+                "--inputs",
+                "inputs.json",
+                "--on-behalf-of",
+                STARTER,
+            ],
+            None,
+        );
+        assert_eq!(refused.status.code(), Some(3));
+        assert!(
+            String::from_utf8_lossy(&refused.stdout)
+                .contains("the pinned backend has no signed inference broker route")
+        );
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[test]
+    fn execution_reader_refuses_a_schema_invalid_content_addressed_declaration() {
+        let f = Fixture::new();
+        let _listener = configure(&f, "afl-https-inference");
+        f.write("inputs.json", "{}");
+        let pin = f.pin(PROVIDER_WORKFLOW, true);
+        let challenge = f.requester_challenge(&pin);
+        let preimage: Value =
+            serde_json::from_str(challenge["canonical_preimage_jcs"].as_str().unwrap()).unwrap();
+        let mut run: RunContext = serde_json::from_value(preimage["run"].clone()).unwrap();
+        let state = State(f.dir.path().join("state/afl"));
+        assert!(
+            execution::BoundExecution::open(&state, &run)
+                .ok()
+                .flatten()
+                .is_some()
+        );
+        let commitment = run.run_id.strip_prefix("run-exec-").unwrap();
+        let saved = state
+            .get("execution", &format!("sha256:{commitment}"))
+            .ok()
+            .unwrap();
+        let mut invalid: Value = serde_json::from_str(&saved).unwrap();
+        invalid["policy"]["providers"]["fixture"]["kind"] = json!("local");
+        assert!(!validator("cli-execution-v1").is_valid(&invalid));
+        let bytes = serde_json::to_vec(&invalid).unwrap();
+        let id = digest(&bytes);
+        state.put("execution", &id, &bytes).ok().unwrap();
+        run.run_id = format!("run-exec-{}", id.strip_prefix("sha256:").unwrap());
+        let Err(error) = execution::BoundExecution::open(&state, &run) else {
+            panic!("reader accepted a provider declared as a local operation");
+        };
+        assert_eq!(error.message, "invalid afl/cli-execution@1 declaration");
+    }
+
+    #[test]
     fn signed_cli_dispatches_and_resumes_checked_local_effects() {
         let f = Fixture::new();
-        let listener = configure(&f);
+        let listener = configure(&f, "afl-https-inference");
         f.write("inputs.json", "{}");
         let can_confine = Command::new("/usr/bin/bwrap")
             .args([

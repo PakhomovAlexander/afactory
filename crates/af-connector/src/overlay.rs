@@ -375,6 +375,7 @@ impl Repository<'_> {
             program: &self.run.overlay.git,
             tree: self.directory.path(),
             vendor: None,
+            git_entropy: true,
             arguments: &arguments,
             environment: &[
                 ("LC_ALL", "C"),
@@ -550,6 +551,7 @@ impl Repository<'_> {
             program: &profile.program,
             tree: &worktree,
             vendor: profile.vendor_cargo_home.as_deref(),
+            git_entropy: false,
             arguments: &arguments,
             environment: &[("CARGO_NET_OFFLINE", "true")],
             input: None,
