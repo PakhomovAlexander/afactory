@@ -292,15 +292,49 @@ different signed bytes. Generic JCS keeps JSON numbers numeric. Version 2
 decision receipts retain their original bytes and Pins.
 
 The read-only `decision_archive::verify_signature` API takes exact original
-decision and Pin bytes, an independently obtained Pin digest, and the
-authenticated trust snapshot selected by the Pin's canonical trust digest
-and serial. The [offline decision Pin schema](../../schemas/afl-offline-decision-pin-v1.json)
-records the decision wire version alongside the source, IR, compiler,
-optimizer, closure, policy, trust, and environment identities. The
-archive API verifies the detached signature on the original JCS preimage
-under that version. It returns signature verification only. Approval of
-enhanced group or self-approval authority requires fresh version 3 signing
-in the live decision path.
+decision and Pin bytes, an independently obtained Pin digest and authenticated
+trust. The caller obtains the original Pin and selects the applicable verifier
+from authenticated release or archive provenance. The verifier hashes the
+original Pin bytes before decoding it and checks the detached signature over
+the original canonical decision. Pin paths are descriptive and are never
+opened. This API provides signature verification for archive inspection.
+The live path requires fresh version 3 signing for enhanced group or
+self-approval authority.
+
+The [offline decision Pin schema](../../schemas/afl-offline-decision-pin-v1.json)
+binds the declared decision version and authenticates the trust body digest
+and serial. The separate public lifecycle Pin, `afl/pin@1`, binds the signed
+trust document bytes and its canonical body by digest and uses version 3
+decision bytes. It carries no separate decision version. A verifier must
+use the original public Pin digest without adding fields or serializing it
+again.
+
+The external public `pin` command's wire evidence comes from
+`review-pipeline-7cc9a0e6ece7.release-start-control.json`, producer source
+`7cc9a0e6ece7e2dc606ca5c59e500f1685c9ad84`. The supplied producer binary
+SHA-256 is `28961bc72ab8de0c35ff7d3232d7fd3c7a5acd8054a9a2f7ae407ef1ddfc88e1`.
+The byte-for-byte observed Pin fixture hashes to
+`sha256:3cb55fdc7ca5328e4c2700fd0957f24fd50ec3f5d1bd02bd147afcda0d8c7775`.
+The captured compiler tree provides the detached Rust API; it does not
+contain that public writer or its signed trust document and decision.
+The `archive_verifies_v3_under_frozen_public_writer_pin_bytes` integration test
+calls the Rust API directly. Its positive fixture was rendered independently
+in the public writer's observed field order with compact JSON and no trailing
+newline. It uses the observed non-trust fields and substitutes the canonical
+body digest and exact signed document digest of `TrustFixture`. The test
+authenticates that document with the fixture root and policy-admin keys and
+signs the v3 decision under the frozen Pin digest with the admitted owner key.
+It also checks the observed Pin digest and refuses the observed Pin with the
+test trust document.
+
+Section 4.2 of the supplied frozen specification
+(`v1-review-r6/subject/LANGUAGE-SPEC.md` at
+`07dd5eae95068fd4689eeb4cbc881b5115b1cef1`) specifies the v2 wire format.
+The typed v2 and v3 archive fixtures exercise version-specific original-byte
+verification. The captured sources contain no issued v2 receipt with its
+original Pin and historical verifier. The v2 fixture demonstrates the format
+under test trust, and the independently frozen 961-byte v3 preimage still
+checks the current encoder.
 
 [RC1 simulation](../afl-sim/README.md) runs the identity IR offline with
 fixtures and provides a separate assertion exit code.

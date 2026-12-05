@@ -1939,6 +1939,149 @@ fn archive_verifies_original_decision_bytes_and_both_pinned_wire_versions() {
 }
 
 #[test]
+fn archive_verifies_v3_under_frozen_public_writer_pin_bytes() {
+    use afl_ir::{
+        binding::{DecisionAuthority, SignedDecision},
+        decision_archive::verify_signature,
+        trust::{TrustAnchor, VerifiedTrust},
+    };
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ed25519_dalek::Signer as _;
+
+    let fixture = TrustFixture::new();
+    let host: toml::Table = toml::from_str(&fixture.host("", &fixture.admin)).unwrap();
+    let anchor: TrustAnchor = host["anchor"].clone().try_into().unwrap();
+    let trust_document = fixture.sign(&fixture.body());
+    let trust = VerifiedTrust::verify(&trust_document, &anchor, &Default::default(), 0).unwrap();
+
+    let pin =
+        include_bytes!("../../../afl-ir/tests/fixtures/decision-archive-public-pin-fixture.json");
+    let pin_digest = "sha256:bbb06cd2b6181493e1265b116f0106901854a121924f320f90783eb1e3f276f4";
+    assert_eq!(format!("sha256:{}", sha256_hex(pin)), pin_digest);
+    let choices = serde_json::json!(["open_pr"]);
+    let group_set = serde_json::json!(["ci_owners"]);
+    let preimage = SignedDecision {
+        pin_digest,
+        run_id: "run_public_pin_fixture",
+        frame_key: "fk1:approve",
+        decide_step_id: "approve",
+        nonce: "n_fixture",
+        expires_at_ms: 1_796_472_000_000,
+        authority: DecisionAuthority {
+            group: "maintainers",
+            quorum: 1,
+            require_groups: &group_set,
+            all_of_groups: &serde_json::json!([]),
+            exclude: &Default::default(),
+            allow_self_approval: false,
+        },
+        authorized_choices: &choices,
+        choice: "open_pr",
+        prompt_digest: &format!("sha256:{}", sha256_hex(b"Approve?")),
+        op_id: "@af/git@1.open_pr@1",
+        args_jcs: "{}",
+    }
+    .canonical_v3()
+    .unwrap();
+    let sign = |data: &[u8]| {
+        format!(
+            "ed25519:{}",
+            URL_SAFE_NO_PAD.encode(fixture.owner.sign(data).to_bytes())
+        )
+    };
+    let signature = sign(preimage.as_bytes());
+    let archive = |trust: &VerifiedTrust, digest: &str, pin: &[u8]| {
+        verify_signature(
+            trust,
+            digest,
+            pin,
+            preimage.as_bytes(),
+            "principal:test-owner",
+            &signature,
+        )
+    };
+    archive(&trust, pin_digest, pin).unwrap();
+
+    let observed =
+        include_bytes!("../../../afl-ir/tests/fixtures/decision-archive-public-pin-observed.json");
+    let observed_digest = "sha256:3cb55fdc7ca5328e4c2700fd0957f24fd50ec3f5d1bd02bd147afcda0d8c7775";
+    assert_eq!(format!("sha256:{}", sha256_hex(observed)), observed_digest);
+    assert_eq!(
+        archive(&trust, observed_digest, observed).unwrap_err(),
+        "archive trust differs from original Pin"
+    );
+
+    // Even an equivalent, independently authenticated TOML document changes
+    // the exact trust document identity in the original public Pin.
+    let equivalent_trust =
+        VerifiedTrust::verify(&(trust_document + "\n"), &anchor, &Default::default(), 0).unwrap();
+    assert_eq!(
+        archive(&equivalent_trust, pin_digest, pin).unwrap_err(),
+        "archive trust differs from original Pin"
+    );
+
+    let mut reencoded = pin.to_vec();
+    reencoded.push(b' ');
+    assert_eq!(
+        archive(&trust, pin_digest, &reencoded).unwrap_err(),
+        "original decision Pin digest mismatch"
+    );
+    let reencoded_digest = format!("sha256:{}", sha256_hex(&reencoded));
+    assert_eq!(
+        archive(&trust, &reencoded_digest, &reencoded).unwrap_err(),
+        "archived decision refers to a different Pin"
+    );
+
+    let mut edited: Value = serde_json::from_slice(pin).unwrap();
+    let different_body = format!("sha256:{}", "0".repeat(64));
+    let original_body = std::mem::replace(
+        &mut edited["trust_digest"],
+        serde_json::json!(different_body),
+    );
+    let different_pin = serde_json::to_vec(&edited).unwrap();
+    assert_eq!(
+        archive(
+            &trust,
+            &format!("sha256:{}", sha256_hex(&different_pin)),
+            &different_pin,
+        )
+        .unwrap_err(),
+        "archive trust differs from original Pin"
+    );
+    edited["trust_digest"] = original_body;
+    edited["decision_schema"] = serde_json::json!("afl/signed-decision@3");
+    let pin_with_version = serde_json::to_vec(&edited).unwrap();
+    assert!(
+        archive(
+            &trust,
+            &format!("sha256:{}", sha256_hex(&pin_with_version)),
+            &pin_with_version,
+        )
+        .unwrap_err()
+        .starts_with("invalid original decision Pin:")
+    );
+
+    let mut v2: Value = serde_json::from_slice(include_bytes!(
+        "../../../afl-ir/tests/fixtures/decision-archive-v2.jcs.json"
+    ))
+    .unwrap();
+    v2["pin_digest"] = serde_json::json!(pin_digest);
+    let v2 = af_store::canonicalize(&v2).unwrap();
+    assert_eq!(
+        verify_signature(
+            &trust,
+            pin_digest,
+            pin,
+            &v2,
+            "principal:test-owner",
+            &sign(&v2),
+        )
+        .unwrap_err(),
+        "archived decision version differs from original Pin"
+    );
+}
+
+#[test]
 fn offline_compilation_authenticates_trust_and_applies_signed_ceilings() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

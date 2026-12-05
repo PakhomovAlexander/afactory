@@ -6,9 +6,35 @@ use serde_json::Value;
 use crate::{binding::canonical, digest, trust::VerifiedTrust};
 
 #[derive(Deserialize)]
-enum PinSchema {
+#[serde(tag = "schema", deny_unknown_fields)]
+enum OriginalPin {
     #[serde(rename = "afl/offline-decision-pin@1")]
-    V1,
+    Offline {
+        decision_schema: DecisionSchema,
+        source_digest: String,
+        ir_digest: String,
+        compiler: String,
+        optimizer: String,
+        closure_digest: String,
+        policy_digest: String,
+        trust_digest: String,
+        trust_serial: i64,
+        env_digest: String,
+    },
+    #[serde(rename = "afl/pin@1")]
+    Public {
+        source: String,
+        env: String,
+        trust: String,
+        policy: String,
+        source_digest: String,
+        ir_digest: String,
+        closure_digest: String,
+        environment_digest: String,
+        trust_digest: String,
+        trust_document_digest: String,
+        policy_digest: String,
+    },
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -17,22 +43,6 @@ enum DecisionSchema {
     V2,
     #[serde(rename = "afl/signed-decision@3")]
     V3,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OriginalPin {
-    schema: PinSchema,
-    decision_schema: DecisionSchema,
-    source_digest: String,
-    ir_digest: String,
-    compiler: String,
-    optimizer: String,
-    closure_digest: String,
-    policy_digest: String,
-    trust_digest: String,
-    trust_serial: i64,
-    env_digest: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -123,19 +133,78 @@ pub fn verify_signature(
     }
     let pin: OriginalPin = serde_json::from_slice(original_pin)
         .map_err(|error| format!("invalid original decision Pin: {error}"))?;
-    let PinSchema::V1 = pin.schema;
-    if pin.compiler.is_empty()
-        || pin.optimizer.is_empty()
-        || ![
-            &pin.source_digest,
-            &pin.ir_digest,
-            &pin.closure_digest,
-            &pin.policy_digest,
-            &pin.trust_digest,
-            &pin.env_digest,
-        ]
-        .into_iter()
-        .all(|digest| {
+    let decision_schema = match pin {
+        OriginalPin::Offline {
+            decision_schema,
+            source_digest,
+            ir_digest,
+            compiler,
+            optimizer,
+            closure_digest,
+            policy_digest,
+            trust_digest,
+            trust_serial,
+            env_digest,
+        } => {
+            check_pin_identities(
+                &[&compiler, &optimizer],
+                &[
+                    &source_digest,
+                    &ir_digest,
+                    &closure_digest,
+                    &policy_digest,
+                    &trust_digest,
+                    &env_digest,
+                ],
+            )?;
+            trust.check_archive_identity(&trust_digest, trust_serial)?;
+            decision_schema
+        }
+        OriginalPin::Public {
+            source,
+            env,
+            trust: trust_path,
+            policy,
+            source_digest,
+            ir_digest,
+            closure_digest,
+            environment_digest,
+            trust_digest,
+            trust_document_digest,
+            policy_digest,
+        } => {
+            check_pin_identities(
+                &[&source, &env, &trust_path, &policy],
+                &[
+                    &source_digest,
+                    &ir_digest,
+                    &closure_digest,
+                    &environment_digest,
+                    &trust_digest,
+                    &trust_document_digest,
+                    &policy_digest,
+                ],
+            )?;
+            trust.check_public_archive_identity(&trust_digest, &trust_document_digest)?;
+            // The public lifecycle signs v3. Its Pin does not carry a separate
+            // decision version, and untrusted decision bytes cannot select one.
+            DecisionSchema::V3
+        }
+    };
+    match decision_schema {
+        DecisionSchema::V2 => {
+            check_wire::<AuthorityV2>(original_decision, decision_schema, expected_pin_digest)
+        }
+        DecisionSchema::V3 => {
+            check_wire::<AuthorityV3>(original_decision, decision_schema, expected_pin_digest)
+        }
+    }?;
+    trust.verify_decision_signature(signer, signature, original_decision)
+}
+
+fn check_pin_identities(names: &[&str], digests: &[&str]) -> Result<(), String> {
+    if names.iter().any(|name| name.is_empty())
+        || !digests.iter().all(|digest| {
             digest.strip_prefix("sha256:").is_some_and(|hex| {
                 hex.len() == 64
                     && hex
@@ -146,28 +215,19 @@ pub fn verify_signature(
     {
         return Err("invalid original decision Pin identities".into());
     }
-    trust.check_archive_identity(&pin.trust_digest, pin.trust_serial)?;
-    match pin.decision_schema {
-        DecisionSchema::V2 => {
-            check_wire::<AuthorityV2>(original_decision, &pin, expected_pin_digest)
-        }
-        DecisionSchema::V3 => {
-            check_wire::<AuthorityV3>(original_decision, &pin, expected_pin_digest)
-        }
-    }?;
-    trust.verify_decision_signature(signer, signature, original_decision)
+    Ok(())
 }
 
 fn check_wire<A: DeserializeOwned + Serialize>(
     bytes: &[u8],
-    pin: &OriginalPin,
+    decision_schema: DecisionSchema,
     digest: &str,
 ) -> Result<(), String> {
     let wire: Value = serde_json::from_slice(bytes)
         .map_err(|error| format!("invalid archived decision: {error}"))?;
     let schema = serde_json::from_value::<DecisionSchema>(wire["schema"].clone())
         .map_err(|_| "invalid archived decision schema")?;
-    if schema != pin.decision_schema {
+    if schema != decision_schema {
         return Err("archived decision version differs from original Pin".into());
     }
     let wire: Decision<A> = serde_json::from_slice(bytes)

@@ -102,6 +102,7 @@ struct Body {
 
 pub struct VerifiedTrust {
     body: Body,
+    document_digest: String,
     owners: OwnerGroups,
     simulation_repositories: Vec<RepositoryCapture>,
 }
@@ -185,6 +186,7 @@ impl VerifiedTrust {
         let owners = verify_directory(&body, anchor, revoked)?;
         Ok(Self {
             body,
+            document_digest: crate::digest(text.as_bytes()),
             owners,
             simulation_repositories: Vec::new(),
         })
@@ -214,10 +216,21 @@ impl VerifiedTrust {
     }
 
     pub(crate) fn check_archive_identity(&self, digest: &str, serial: i64) -> Result<()> {
-        if self.body.serial != serial || crate::digest(&canonical(&self.body)?) != digest {
+        if self.body.serial != serial || self.archive_body_digest()? != digest {
             return Err("archive trust differs from original Pin".into());
         }
         Ok(())
+    }
+
+    pub(crate) fn check_public_archive_identity(&self, body: &str, document: &str) -> Result<()> {
+        if self.document_digest != document || self.archive_body_digest()? != body {
+            return Err("archive trust differs from original Pin".into());
+        }
+        Ok(())
+    }
+
+    fn archive_body_digest(&self) -> Result<String> {
+        Ok(crate::digest(&canonical(&self.body)?))
     }
 
     pub fn owners(&self) -> &OwnerGroups {
