@@ -24,6 +24,7 @@ mod decisions;
 mod execution;
 mod host;
 mod provider;
+pub(crate) use provider::codex_harness;
 #[cfg(test)]
 mod tests;
 
@@ -760,17 +761,19 @@ fn advance<'a>(
     };
     let result = if let Some(execution) = execution::BoundExecution::open(state, context)? {
         let runtime = execution.runtime(host, pin, context, response)?;
-        pin.program.execute_admitted(
-            store,
-            AdmittedExecution {
-                run: context,
-                inputs: &inputs.values,
-                policy: &pin.policy,
-                env: &pin.env,
-                execution: execution.policy(),
-            },
-            &runtime,
-        )
+        crate::interrupt::forwarding(&runtime.cancellation, || {
+            pin.program.execute_admitted(
+                store,
+                AdmittedExecution {
+                    run: context,
+                    inputs: &inputs.values,
+                    policy: &pin.policy,
+                    env: &pin.env,
+                    execution: execution.policy(),
+                },
+                &runtime,
+            )
+        })
     } else {
         pin.program.replay_admitted(
             store,

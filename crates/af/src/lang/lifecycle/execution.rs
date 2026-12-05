@@ -63,9 +63,9 @@ pub(super) struct ConnectorConfiguration {
     pub(super) executable_digest: String,
     pub(super) authority_instance_id: String,
     pub(super) repositories: BTreeSet<String>,
-    protocol: Protocol,
+    pub(super) protocol: Protocol,
     pub(super) operation: ToolDescriptor,
-    result_schema: Value,
+    pub(super) result_schema: Value,
     pub(super) ceiling: Allowance,
 }
 
@@ -121,6 +121,19 @@ impl ConnectorConfiguration {
         if actual != self.executable_digest {
             return Err(refused(
                 "AFL connector executable digest differs from the host declaration",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn verify_running_af(&self) -> Result<()> {
+        let running = std::env::current_exe()
+            .and_then(fs::canonicalize)
+            .map_err(refused)?;
+        if self.executable != running {
+            return Err(refused(
+                "AFL Codex requires the running af executable as its harness",
             ));
         }
         Ok(())
@@ -307,7 +320,7 @@ pub(super) struct Runtime<'a> {
     host: &'a host::Host,
     trust: &'a VerifiedTrust,
     max_slew_ppm: u32,
-    cancellation: AtomicBool,
+    pub(super) cancellation: AtomicBool,
     connectors: BTreeMap<&'a str, (Connector, OperationPin)>,
     providers: BTreeMap<&'a str, (provider::ProviderAdapter<'a>, OperationPin)>,
     response: Option<(&'a DecisionKey, DecisionResponse)>,

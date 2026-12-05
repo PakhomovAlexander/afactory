@@ -304,14 +304,17 @@ impl HttpsInference {
     }
 }
 
-impl InferenceTransport for HttpsInference {
-    fn infer(
+impl HttpsInference {
+    /// POST a trusted host codec's JSON body using this exact signed endpoint.
+    pub fn post_json(
         &mut self,
         context: InferenceContext<'_>,
-        request: &InferenceRequest,
-    ) -> Result<InferenceResponse, InferenceTransportError> {
+        body: &str,
+    ) -> Result<Vec<u8>, InferenceTransportError> {
         let binding = context.binding;
         if !context.is_active()
+            || body.len() > binding.max_request_bytes
+            || body.contains(['\n', '\r'])
             || self.provider != binding.provider
             || self.endpoint != binding.endpoint
             || self.environment_digest != binding.environment_digest
@@ -329,7 +332,6 @@ impl InferenceTransport for HttpsInference {
             IpAddr::V6(ip) => format!("[{ip}]"),
         };
         let max_bytes = binding.max_response_bytes;
-        let body = serde_json::to_string(request).map_err(|_| InferenceTransportError)?;
         // curl's quoted config syntax needs both escapes. JSON emits no literal line breaks.
         let escaped = body.replace('\\', "\\\\").replace('"', "\\\"");
         let input = format!(
@@ -393,8 +395,19 @@ impl InferenceTransport for HttpsInference {
         if String::from_utf8_lossy(&bytes).contains(&self.bearer) {
             return Err(InferenceTransportError);
         }
+        Ok(bytes)
+    }
+}
+
+impl InferenceTransport for HttpsInference {
+    fn infer(
+        &mut self,
+        context: InferenceContext<'_>,
+        request: &InferenceRequest,
+    ) -> Result<InferenceResponse, InferenceTransportError> {
+        let body = serde_json::to_string(request).map_err(|_| InferenceTransportError)?;
         Ok(InferenceResponse {
-            bytes,
+            bytes: self.post_json(context, &body)?,
             usage: InferenceUsage::Unknown {},
         })
     }

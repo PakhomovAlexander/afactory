@@ -13,6 +13,7 @@ mod config;
 mod github;
 mod guide;
 mod lifecycle;
+pub(crate) use lifecycle::codex_harness;
 mod run_report;
 mod scaffold;
 mod simulation;

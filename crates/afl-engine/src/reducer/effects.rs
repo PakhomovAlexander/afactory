@@ -305,7 +305,7 @@ impl Reducer {
             }
             Ok(store.claim_launch(&effect.key)?)
         })?;
-        let value = if launch {
+        let (value, usage) = if launch {
             exec.with_admission(|admission, remaining| {
                 exec.authorize(&call)?;
                 call.timeout = call.timeout.min(remaining);
@@ -332,7 +332,7 @@ impl Reducer {
                 }
                 Ok(())
             })?;
-            match adapter.dispatch(&call, &effect) {
+            match adapter.dispatch_with_usage(&call, &effect) {
                 Ok(value) => value,
                 Err(source) => {
                     store.note_unknown(&effect.key)?;
@@ -353,7 +353,7 @@ impl Reducer {
                 call.timeout = call.timeout.min(Duration::from_millis(timeout));
             }
             match adapter.reconcile(&call, &effect)? {
-                Observation::Completed(value) => value,
+                Observation::Completed(value) => (value, None),
                 Observation::Unknown => {
                     store.note_unknown(&effect.key)?;
                     if let Some((_, EffectState::Completed(bytes))) = store.effect(&effect.key)? {
@@ -366,7 +366,7 @@ impl Reducer {
         let bytes = canonical(&value)?;
         match result(step, value) {
             Ok(transition) => {
-                store.record_reconciliation(&effect, &EffectState::Completed(bytes))?;
+                store.complete_operation(&effect, bytes, usage)?;
                 Ok(transition)
             }
             Err(err) => {

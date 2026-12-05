@@ -512,8 +512,12 @@ impl Store {
                 i64::try_from(budget.attempt.cost_microusd).map_err(|_| Error::Budget)?,
                 i64::try_from(budget.attempt.tokens).map_err(|_| Error::Budget)?,
             );
-            if recorded.is_some() {
-                if existing != Some(amount) {
+            if let Some(saved) = &recorded {
+                // Completed attempts carry the settled charge when usage was known.
+                if existing.is_none()
+                    || (!matches!(saved.state, EffectState::Completed(_))
+                        && existing != Some(amount))
+                {
                     return Err(Error::Conflict("operation attempt"));
                 }
             } else {
@@ -608,11 +612,32 @@ impl Store {
         effect: &EffectRequest,
         state: &EffectState,
     ) -> Result<()> {
+        self.reconcile(effect, state, None)
+    }
+
+    pub(crate) fn complete_operation(
+        &mut self,
+        effect: &EffectRequest,
+        result: Vec<u8>,
+        usage: Option<Allowance>,
+    ) -> Result<()> {
+        self.reconcile(effect, &EffectState::Completed(result), usage)
+    }
+
+    fn reconcile(
+        &mut self,
+        effect: &EffectRequest,
+        state: &EffectState,
+        usage: Option<Allowance>,
+    ) -> Result<()> {
         let key = &effect.key;
         let tx = self.writer()?;
         let saved = read_effect(&tx, key)?.ok_or(Error::Missing("effect reservation"))?;
         if &saved.request != effect {
             return Err(Error::Conflict("effect reservation"));
+        }
+        if usage.is_some() && matches!(saved.state, EffectState::Completed(_)) {
+            return Err(Error::Conflict("operation attempt already settled"));
         }
         if &saved.state != state {
             let (tag, result) = match (saved.state, state) {
@@ -628,6 +653,21 @@ impl Store {
                 "UPDATE effects SET state = ?3, result = ?4 WHERE authority_id = ?1 AND effect_id = ?2",
                 params![key.authority_instance_id, key.effect_id, tag, result],
             )?;
+        }
+        if let Some(usage) = usage {
+            let amount = (
+                i64::try_from(usage.cost_microusd).map_err(|_| Error::Budget)?,
+                i64::try_from(usage.tokens).map_err(|_| Error::Budget)?,
+            );
+            if tx.execute(
+                "UPDATE operation_attempts SET cost_microusd = ?3, tokens = ?4
+                 WHERE authority_id = ?1 AND effect_id = ?2 AND launched = 1
+                   AND cost_microusd >= ?3 AND tokens >= ?4",
+                params![key.authority_instance_id, key.effect_id, amount.0, amount.1],
+            )? != 1
+            {
+                return Err(Error::Budget);
+            }
         }
         tx.commit()?;
         Ok(())

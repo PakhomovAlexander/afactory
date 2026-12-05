@@ -133,6 +133,16 @@ pub trait Host {
 pub trait Adapter {
     fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> Result<Value>;
 
+    /// A trusted adapter may return actual usage with its confirmed result.
+    /// Without a usage receipt, the Store keeps the full reservation.
+    fn dispatch_with_usage(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+    ) -> Result<(Value, Option<Allowance>)> {
+        self.dispatch(call, effect).map(|value| (value, None))
+    }
+
     fn reconcile(&self, _call: &Call<'_>, _effect: &EffectRequest) -> Result<Observation> {
         Ok(Observation::Unknown)
     }

@@ -173,15 +173,42 @@ operation descriptor. The signed broker uses a pinned HTTPS `endpoint` with
 `hostname`, `address`, `port` and `path`. The entry also binds the
 `environment_digest`, `credential_ref`, `bearer_file`, `minisign_secret_key`,
 `minisign_public_key`, `max_request_bytes`, `max_response_bytes`,
-`max_output_tokens` and `hard_cost_cap_microusd`. The root-controlled files
-supply the route credential and an unencrypted Minisign signing key. Use a route that accepts the broker request format and
-enforces the declared hard per-request cost cap. Its environment entry uses
-`backend = "afl-https-inference"` and `budget_enforcement = "hard"`. The pinned
-environment provides the model, reasoning effort and attempt cost. The host
-supplies the token ceiling and the broker enforces the output token and byte
-limits. The stock reference Provider entries can be pinned and authenticated.
-Their backend-specific execution and local overlay tools require their own
-admitted adapters. Public lifecycle configuration offers no remote mutation adapter.
+`max_output_tokens` and, for a hard route, `hard_cost_cap_microusd`. The
+root-controlled files supply the route credential and the unencrypted Minisign
+signing key. The generic `backend = "afl-https-inference"` route uses the broker
+JSON request and requires `budget_enforcement = "hard"` with an upstream endpoint
+that enforces the configured per-request cost cap.
+
+For `backend = "codex-personal"`, the host registers a `codex` table inside the
+same entry. Its `backend`, `model` and `effort` must match the signed environment.
+Its `pricing` table supplies `input`, `cached_input` and `output` rates in
+microdollars per million tokens for the admitted model and default service tier.
+The HTTPS resource is the environment's base URL plus `/responses`. The harness
+executable is the canonical installed `af` binary with its recorded SHA-256.
+Set the following values in `harness.protocol`.
+
+```toml
+rpc_version = "afl-ext/rpc@1"
+harness_abi_version = "afl-harness@1"
+harness_schemas_digest = "sha256:a8ba4f7efddb2f83e73d13ddcdf8d9d9f973f0308e00562e58e4fdc3dc5310b8"
+wit_world_digest = "sha256:2505805ee4d6abd27c603dcd848c11c5216e5e22dbe7431a048435201eaeb41f"
+```
+
+The Codex harness argument schema admits the same `provider`, `context` and
+`model` fields plus the host-supplied `effort` and `max_output_tokens`. Its result
+schema must support Responses structured output and match the compiled AFL
+result. This route supports read-only calls with text context and empty mount
+and tool lists. The child exchanges one request and one confirmed typed turn over
+the broker. The host handles the HTTPS Responses stream, token usage and
+credential. The child runs in the same network-denied sandbox as other
+connectors. Claude, Pi and Antigravity require their own admitted adapters.
+
+A Codex route accepts `soft_per_attempt` and reserves the pinned maximum before
+launch. A soft route can let an in-flight send settle and the run ceiling still
+applies to subsequent reservations. Codex in `hard` mode also requires a route
+that enforces the configured per-request cost cap upstream. The host checks the
+input and output token limits and prices a confirmed turn from the provider's
+observed usage. Interrupts and deadlines propagate to the broker watchdog.
 
 The requester challenge's run ID commits to the execution declarations and
 initial clock evidence. Start, decide and resume verify the declaration against
@@ -206,9 +233,11 @@ checkpoints completed results after validating the compiled result type. An
 expired receipt can verify an already launched effect for reconciliation while
 live authorization and the run deadline still permit inspection. An
 inconclusive observation leaves the frame unresolved and its ceiling reserved.
-Ceilings are tracked in integer microdollars and tokens. The reducer keeps the
-reserved ceiling even for completed calls and does not automatically retry an
-uncertain dispatch.
+Ceilings are tracked in integer microdollars and tokens. The reducer commits a
+confirmed result and its known usage in one transaction. When there is no
+confirmed usage, the full reservation remains charged against the run ceiling.
+An uncertain dispatch is eligible for reconciliation by its original effect
+identity.
 
 A `Host` checks the live operation and target and supplies the corresponding
 adapter declaration. The host is responsible for enforcing provider and tool

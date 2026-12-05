@@ -1,10 +1,9 @@
 use std::{
     io::Write,
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use clap::Parser;
 use ed25519_dalek::{Signer, SigningKey};
 
 use super::*;
@@ -33,11 +32,7 @@ fn fixture_process() {
         return;
     };
     let args: Vec<String> = serde_json::from_str(args.to_str().unwrap()).unwrap();
-    let parsed = crate::cli::Af::try_parse_from(["af".to_owned()].into_iter().chain(args)).unwrap();
-    let Some(crate::cli::Command::Lang { command }) = parsed.command else {
-        panic!("expected AFL command");
-    };
-    std::process::exit(super::super::run(&command));
+    crate::cli_main(["af".to_owned()].into_iter().chain(args).map(Into::into));
 }
 
 struct Fixture {
@@ -211,12 +206,25 @@ root = "{}"
     }
 
     fn run_until(&self, args: &[&str], stdin: Option<&Value>, stop_after_decision: bool) -> Output {
+        let mut child = self.spawn(args, stdin.is_some(), stop_after_decision);
+        if let Some(stdin) = stdin {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&serde_json::to_vec(stdin).unwrap())
+                .unwrap();
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    fn spawn(&self, args: &[&str], has_stdin: bool, stop_after_decision: bool) -> Child {
         let argv: Vec<_> = ["lang"]
             .into_iter()
             .chain(args.iter().copied())
             .chain(["--json"])
             .collect();
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        Command::new(std::env::current_exe().unwrap())
             .args([
                 "--nocapture",
                 "--format",
@@ -236,7 +244,7 @@ root = "{}"
             .env("XDG_CACHE_HOME", self.dir.path().join("cache"))
             .env("XDG_DATA_HOME", self.dir.path().join("data"))
             .current_dir(self.dir.path())
-            .stdin(if stdin.is_some() {
+            .stdin(if has_stdin {
                 Stdio::piped()
             } else {
                 Stdio::null()
@@ -244,16 +252,7 @@ root = "{}"
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap();
-        if let Some(stdin) = stdin {
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(&serde_json::to_vec(stdin).unwrap())
-                .unwrap();
-        }
-        child.wait_with_output().unwrap()
+            .unwrap()
     }
 
     fn json(&self, args: &[&str], code: i32, stdin: Option<&Value>) -> Value {
@@ -1113,7 +1112,7 @@ workflow unavailable {
 "#;
     const PROVIDER_WORKFLOW: &str = r#"afl 1
 workflow unavailable {
-  limits { max_wall: 2h, max_active_wall: 4m, max_cost_usd: 1 }
+  limits { max_wall: 65m, max_active_wall: 4m, max_cost_usd: 1 }
   agent worker {
     provider: env.fixture
     timeout: 1m
@@ -1192,12 +1191,18 @@ max_attempt_cost_usd = 0.25
 budget_enforcement = "hard"
 credential_ref = "fixture://afl"
 "#;
-        let env = env.replace("FIXTURE_BACKEND", backend);
+        let codex = backend == "codex-personal";
+        let mut env = env.replace("FIXTURE_BACKEND", backend);
+        if codex {
+            env = env
+                .replace("inference", "v1")
+                .replace("hard", "soft_per_attempt");
+        }
         f.write("env.toml", &env);
         let socket = f.dir.path().join("provider.sock");
         let service = UnixListener::bind(&socket).unwrap();
         service.set_nonblocking(true).unwrap();
-        let configuration = json!({
+        let mut configuration = json!({
             "execution": {
                 "clock": {"max_slew_ppm": 100500, "utc_error_ms": 20},
                 "run_ceiling": {"cost_microusd": 250000, "tokens": 120},
@@ -1253,6 +1258,41 @@ credential_ref = "fixture://afl"
                 }
             }
         });
+        if codex {
+            let af = std::env::current_exe()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("af");
+            let entry = &mut configuration["execution"]["providers"]["fixture"];
+            let harness = &mut entry["harness"];
+            harness["executable"] = json!(af.canonicalize().unwrap());
+            harness["executable_digest"] = json!(digest(&fs::read(&af).unwrap()));
+            harness["protocol"] = json!(provider::codex_protocol().unwrap());
+            let args = &mut harness["operation"]["args_schema"];
+            args["required"]
+                .as_array_mut()
+                .unwrap()
+                .extend([json!("effort"), json!("max_output_tokens")]);
+            args["properties"]["effort"] = json!({"const":"low"});
+            args["properties"]["max_output_tokens"] = json!({"const":20});
+            harness["operation"]["args_schema_digest"] =
+                json!(af_connector::schema_digest(args).unwrap());
+            entry["codex"] = json!({
+                "backend": backend, "model": "fixture-model", "effort": "low",
+                "pricing": {"input": 2_000_000, "cached_input": 1_000_000, "output": 5_000_000}
+            });
+            entry["endpoint"]["path"] = json!("/v1/responses");
+            entry["max_request_bytes"] = json!(4096);
+            entry["max_response_bytes"] = json!(4096);
+            entry["max_output_tokens"] = json!(20);
+            entry
+                .as_object_mut()
+                .unwrap()
+                .remove("hard_cost_cap_microusd");
+        }
         let host = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
         f.write(
             "host.toml",
@@ -1261,7 +1301,10 @@ credential_ref = "fixture://afl"
         service
     }
 
-    fn fixture_reply(listener: UnixListener) -> Option<Value> {
+    fn fixture_reply(
+        listener: UnixListener,
+        reply: impl FnOnce() -> Option<String>,
+    ) -> Option<Value> {
         let until = Instant::now() + Duration::from_secs(10);
         loop {
             match listener.accept() {
@@ -1270,9 +1313,11 @@ credential_ref = "fixture://afl"
                         .set_read_timeout(Some(Duration::from_secs(3)))
                         .unwrap();
                     let mut request = Vec::new();
-                    (&socket).take(513).read_to_end(&mut request).unwrap();
+                    (&socket).take(4097).read_to_end(&mut request).unwrap();
                     let request = serde_json::from_slice(&request).unwrap();
-                    socket.write_all(b"7").unwrap();
+                    if let Some(reply) = reply() {
+                        socket.write_all(reply.as_bytes()).unwrap();
+                    }
                     assert!(matches!(listener.accept(), Err(error)
                         if error.kind() == io::ErrorKind::WouldBlock));
                     return Some(request);
@@ -1311,7 +1356,7 @@ credential_ref = "fixture://afl"
     #[test]
     fn provider_backend_without_signed_broker_route_is_refused() {
         let f = Fixture::new();
-        let listener = configure(&f, "codex-personal");
+        let listener = configure(&f, "unsupported-backend");
         f.write("inputs.json", "{}");
         let pin = f.pin(PROVIDER_WORKFLOW, true);
         let refused = f.run(
@@ -1457,7 +1502,7 @@ credential_ref = "fixture://afl"
             let start = Fixture::signed_args(&pin, &challenge, &proof);
             let service = (can_confine && operation == PROVIDER).then(|| {
                 let socket = listener.try_clone().unwrap();
-                std::thread::spawn(move || fixture_reply(socket))
+                std::thread::spawn(move || fixture_reply(socket, || Some("7".into())))
             });
             let result = if can_confine {
                 Some(f.json(&start, 0, None))
@@ -1530,5 +1575,237 @@ credential_ref = "fixture://afl"
                 matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
             );
         }
+    }
+
+    fn codex_completion() -> String {
+        let event = json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "service_tier": "default",
+                "model": "fixture-model",
+                "usage": {
+                    "input_tokens": 36, "input_tokens_details": {"cached_tokens": 4},
+                    "output_tokens": 16, "total_tokens": 52
+                },
+                "output": [
+                    {"type": "reasoning"},
+                    {"type": "message", "role": "assistant", "status": "completed", "content": [
+                        {"type": "output_text", "text": json!({"blockers": 7, "summary": "Codex fixture"}).to_string()}
+                    ]}
+                ]
+            }
+        });
+        format!(
+            "event: response.output_text.delta\ndata: {}\n\nevent: response.completed\ndata: {event}\n\n",
+            json!({"type": "response.output_text.delta", "delta": "{"})
+        )
+    }
+
+    #[test]
+    fn codex_harness_decodes_responses_frames() {
+        use af_connector::protocol::{
+            AgentMessage, Call, Hello, HostMessage, InferenceResponse, InferenceResult,
+            InferenceUsage, read_frame, write_frame,
+        };
+
+        let hello = Hello {
+            protocol: provider::codex_protocol().unwrap(),
+            launch_nonce: "a".repeat(64),
+        };
+        let call = || Call {
+            operation: PROVIDER.into(),
+            arguments: json!({
+                "model": "fixture-model", "effort": "low", "max_output_tokens": 20,
+                "context": {"include": ["fixture prompt"]}
+            }),
+            mounts: vec![],
+            permits: vec!["opaque-permit".into()],
+        };
+        let completion = codex_completion();
+        for reply in [
+            completion.as_str(),
+            "data: {\"type\":\"response.failed\"}\n\n",
+        ] {
+            let mut input = Vec::new();
+            write_frame(&mut input, &HostMessage::Hello(hello.clone())).unwrap();
+            write_frame(&mut input, &HostMessage::Call(call())).unwrap();
+            write_frame(
+                &mut input,
+                &HostMessage::InferenceResult(InferenceResult::Ok {
+                    response: InferenceResponse {
+                        bytes: reply.as_bytes().to_vec(),
+                        usage: InferenceUsage::Observed {
+                            input_tokens: 36,
+                            output_tokens: 16,
+                        },
+                    },
+                }),
+            )
+            .unwrap();
+            let mut frames = Vec::new();
+            let result = crate::lang::codex_harness(&mut input.as_slice(), &mut frames);
+            let mut frames = frames.as_slice();
+            assert!(
+                matches!(read_frame(&mut frames).unwrap(), AgentMessage::Hello(value) if value == hello)
+            );
+            let AgentMessage::Inference(request) = read_frame(&mut frames).unwrap() else {
+                panic!("expected one broker inference request");
+            };
+            assert_eq!(request.permit, "opaque-permit");
+            assert_eq!(request.request.model, "fixture-model");
+            assert_eq!(request.request.effort, "low");
+            if reply == completion {
+                result.unwrap();
+                assert!(
+                    matches!(read_frame(&mut frames).unwrap(), AgentMessage::Result(value)
+                    if value == json!({"blockers": 7, "summary": "Codex fixture"}))
+                );
+            } else {
+                assert!(result.is_err());
+            }
+            assert!(frames.is_empty());
+        }
+    }
+
+    #[test]
+    fn signed_codex_responses_route_settles_once_and_resumes() {
+        let reply = codex_completion();
+        let f = Fixture::new();
+        let listener = configure(&f, "codex-personal");
+        f.write("inputs.json", "{}");
+        let pin = f.pin(PROVIDER_WORKFLOW, true);
+        let challenge = f.requester_challenge(&pin);
+        let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+        let preimage: Value = serde_json::from_str(canonical).unwrap();
+        let run = preimage["run"]["run_id"].as_str().unwrap();
+        let proof = sign(&f.starter, canonical.as_bytes());
+        let start = Fixture::signed_args(&pin, &challenge, &proof);
+
+        if !can_confine() {
+            assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+            let failure = f.json(&start, 3, None);
+            assert!(
+                failure["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no confirmed outcome")
+            );
+            let saved = attempt(&f, run);
+            assert_eq!(
+                (saved.0, saved.1, saved.2, &saved.4),
+                (1, 250000, 120, &None)
+            );
+            f.json(&["resume", run], 3, None);
+            assert_eq!(attempt(&f, run), saved);
+        } else {
+            let socket = listener.try_clone().unwrap();
+            let service = std::thread::spawn(move || fixture_reply(socket, || Some(reply)));
+            let started = f.json(&start, 0, None);
+            let request = service.join().unwrap().unwrap();
+            assert_eq!(
+                request,
+                json!({
+                    "model": "fixture-model",
+                    "reasoning": {"effort": "low"},
+                    "max_output_tokens": 20,
+                    "input": [{"role": "user", "content": "fixture prompt"}],
+                    "tools": [], "tool_choice": "none", "parallel_tool_calls": false,
+                    "store": false, "stream": true, "service_tier": "default",
+                    "text": {"format": {"type": "json_schema", "name": "afl_result", "strict": true,
+                        "schema": {
+                            "type": "object", "additionalProperties": false,
+                            "required": ["blockers", "summary"],
+                            "properties": {"blockers": {"type":"integer"}, "summary": {"type":"string"}}
+                        }
+                    }}
+                })
+            );
+            let saved = attempt(&f, run);
+            assert_eq!((saved.0, saved.1, saved.2), (1, 148, 52));
+            assert_eq!(
+                serde_json::from_slice::<Value>(saved.4.as_deref().unwrap()).unwrap(),
+                json!({"blockers": 7, "summary": "Codex fixture"})
+            );
+            assert_eq!(f.json(&["resume", run], 0, None), started);
+            let decision = &started["pending_decisions"][0];
+            let signed = fixture_jcs(&decision["choice_preimages"]["yes"]["canonical_jcs_object"]);
+            let receipt = json!({
+                "schema":"afl/signed-decision@3", "canonical_preimage_jcs":signed,
+                "signatures":[{"signer":APPROVER,"signature":sign(&f.approver, signed.as_bytes())}],
+            });
+            let succeeded = f.json(
+                &["decide", run, "--step", "allow", "--choice", "yes"],
+                0,
+                Some(&receipt),
+            );
+            assert_eq!(succeeded["outputs"], json!({"value": 7}));
+            assert_eq!(f.json(&["resume", run], 0, None), succeeded);
+            assert_eq!(attempt(&f, run), saved);
+            let db =
+                rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+            let count: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM decisions WHERE run_id = ?1",
+                    [run],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[test]
+    fn signed_codex_interrupt_keeps_the_launched_reservation() {
+        use nix::{
+            sys::signal::{Signal, kill},
+            unistd::Pid,
+        };
+
+        if !can_confine() {
+            assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+            return;
+        }
+
+        let f = Fixture::new();
+        let listener = configure(&f, "codex-personal");
+        f.write("inputs.json", "{}");
+        let pin = f.pin(PROVIDER_WORKFLOW, true);
+        let challenge = f.requester_challenge(&pin);
+        let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+        let preimage: Value = serde_json::from_str(canonical).unwrap();
+        let run = preimage["run"]["run_id"].as_str().unwrap();
+        let proof = sign(&f.starter, canonical.as_bytes());
+        let start = Fixture::signed_args(&pin, &challenge, &proof);
+
+        let child = f.spawn(&start, false, false);
+        let pid = Pid::from_raw(child.id().try_into().unwrap());
+        let socket = listener.try_clone().unwrap();
+        let (release, hold) = std::sync::mpsc::channel();
+        let service = std::thread::spawn(move || {
+            fixture_reply(socket, || {
+                kill(pid, Signal::SIGTERM).unwrap();
+                hold.recv_timeout(Duration::from_secs(5)).unwrap();
+                None
+            })
+        });
+        let output = child.wait_with_output().unwrap();
+        release.send(()).unwrap();
+        assert_eq!(service.join().unwrap().unwrap()["model"], "fixture-model");
+        use std::os::unix::process::ExitStatusExt as _;
+        assert_eq!(output.status.signal(), Some(Signal::SIGTERM as i32));
+        let saved = attempt(&f, run);
+        assert_eq!(
+            (saved.0, saved.1, saved.2, &saved.4),
+            (1, 250000, 120, &None)
+        );
+        f.json(&["resume", run], 3, None);
+        assert_eq!(attempt(&f, run), saved);
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
     }
 }

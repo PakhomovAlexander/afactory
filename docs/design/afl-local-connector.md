@@ -129,8 +129,9 @@ cap reads, suppress credential material and honor cancellation on all paths.
 accepts this request shape. It uses TLS verification for the signed hostname
 and routes to the signed address. It disables ambient curl configuration and
 proxies, follows no redirects and supplies credentials over private subprocess
-stdin. It releases successful response bytes with unknown usage. No provider
-transport diagnostics are sent to the child.
+stdin. The generic transport returns successful response bytes with unknown usage.
+A host protocol adapter can use the same HTTPS POST boundary and decode usage
+from its provider protocol. Provider transport diagnostics stay in the host.
 
 The local fixture uses a native child and a disposable host-owned Unix protocol
 service. It checks the exact authenticated request, the service's one commit,
@@ -143,6 +144,9 @@ and the real Git overlay checks. The inference fixture uses zero live Providers.
 
 The original pure and read-only calls retain their ABI. Unbound
 `@std/agent.run@1` is refused before subprocess launch, including when a custom
-operation table declares that name. The legacy Task adapters use Codex `exec`,
-Claude stream JSON, Pi SDK and Antigravity stream JSON. Connecting their real
-Provider routes to the broker remains separate work.
+operation table declares that name. The AFL host composes a one-turn Codex Responses harness and transport in the
+`af` crate. It sends one structured-output request and extracts the typed result
+from the completed SSE event. The wire format follows the [Responses API reference](https://developers.openai.com/api/reference/python/resources/responses/methods/create).
+The legacy Task adapters keep their own CLI
+protocols. See the [AFL host registry](../afl-approval.md#executing-compiled-workflows)
+for the Codex declaration and limits.

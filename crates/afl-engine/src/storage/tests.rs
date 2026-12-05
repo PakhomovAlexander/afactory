@@ -1106,3 +1106,81 @@ fn live_large_wal_opens_without_a_writable_temp_directory() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
 }
+
+#[test]
+fn provider_usage_settles_once_and_ambiguous_attempt_keeps_its_ceiling() {
+    use super::{Allowance, AttemptBudget};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    store.record_run("run-1", &header()).unwrap();
+    let provider_effect = |id: &str| {
+        let mut request = effect();
+        request.key.effect_id = id.into();
+        request.idempotency_key = id.into();
+        request.frame = FrameKey::new(format!("fk1:{id}")).unwrap();
+        request.consumer.op_id = "@std/agent@1.run@1".into();
+        request
+    };
+    let first = provider_effect("first");
+    let second = provider_effect("second");
+    let third = provider_effect("third");
+    let budget = AttemptBudget {
+        attempt: Allowance {
+            cost_microusd: 10,
+            tokens: 20,
+        },
+        run: Allowance {
+            cost_microusd: 14,
+            tokens: 25,
+        },
+    };
+    assert_eq!(
+        store.reserve_operation(&first, budget).unwrap(),
+        Reservation::Send
+    );
+    assert!(store.claim_launch(&first.key).unwrap());
+    assert!(matches!(
+        store.reserve_operation(&second, budget),
+        Err(Error::Budget)
+    ));
+    let receipt = Allowance {
+        cost_microusd: 4,
+        tokens: 5,
+    };
+    store
+        .complete_operation(&first, b"{}".to_vec(), Some(receipt))
+        .unwrap();
+    assert!(matches!(
+        store.complete_operation(&first, b"{}".to_vec(), Some(receipt)),
+        Err(Error::Conflict(_))
+    ));
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.reserve_operation(&first, budget).unwrap(),
+        Reservation::Replay(EffectState::Completed(b"{}".to_vec())),
+    );
+    assert!(!store.claim_launch(&first.key).unwrap());
+    assert_eq!(
+        store.reserve_operation(&second, budget).unwrap(),
+        Reservation::Send
+    );
+    assert!(store.claim_launch(&second.key).unwrap());
+    store.note_unknown(&second.key).unwrap();
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.reserve_operation(&second, budget).unwrap(),
+        Reservation::Replay(EffectState::Ambiguous)
+    );
+    assert!(!store.claim_launch(&second.key).unwrap());
+    assert!(matches!(
+        store.reserve_operation(&third, budget),
+        Err(Error::Budget)
+    ));
+    assert!(store.effect(&third.key).unwrap().is_none());
+}
