@@ -112,28 +112,37 @@ impl Construct {
                 ]);
             }
             "hook" => {
-                entry["properties"] = json!([property("event", "HookEvent", true)]);
-                entry["enum_variants"] = Value::Array(
-                    [
+                entry["properties"] = json!([
+                    property("event", "HookEvent", true),
+                    property("filter", "HookFilter", false),
+                ]);
+                let mut variants = Vec::new();
+                for (event, stage, filters) in [
+                    (
                         "on_step_start",
-                        "on_step_complete",
-                        "on_error",
-                        "on_budget_threshold",
+                        "rc1",
+                        &["none", "target", "expression"][..],
+                    ),
+                    ("on_step_complete", "rc1", &["none", "target", "expression"]),
+                    ("on_error", "rc1", &["none", "target", "expression"]),
+                    ("on_budget_threshold", "rc1", &["none", "expression"]),
+                    (
                         "on_decision_requested",
-                        "on_exhaust",
-                        "on_drain",
-                        "on_timeout",
-                    ]
-                    .into_iter()
-                    .map(|value| {
-                        let stage = match value {
-                            "on_exhaust" | "on_drain" | "on_timeout" => "stage_5",
-                            _ => "rc1",
-                        };
-                        available(json!({"field": "event", "value": value}), stage)
-                    })
-                    .collect(),
-                );
+                        "rc1",
+                        &["none", "target", "expression"],
+                    ),
+                    ("on_exhaust", "stage_5", &["none", "target", "expression"]),
+                    ("on_drain", "stage_5", &["none", "target", "expression"]),
+                    ("on_timeout", "stage_5", &["none", "target", "expression"]),
+                ] {
+                    variants.push(available(json!({"field": "event", "value": event}), stage));
+                    variants.extend(
+                        filters.iter().map(|filter| {
+                            available(json!({"field": event, "value": filter}), stage)
+                        }),
+                    );
+                }
+                entry["enum_variants"] = json!(variants);
             }
             _ => {}
         }
@@ -211,11 +220,14 @@ pub(super) fn help(construct: Option<&str>, machine: bool) -> i32 {
             }
             if let Some(variants) = detail["enum_variants"].as_array() {
                 for variant in variants {
-                    println!(
-                        "  {}  {}",
-                        variant["value"].as_str().unwrap(),
-                        variant["availability"].as_str().unwrap()
-                    );
+                    let field = variant["field"].as_str().unwrap();
+                    let value = variant["value"].as_str().unwrap();
+                    let stage = variant["availability"].as_str().unwrap();
+                    if field == "event" {
+                        println!("  {value}  {stage}");
+                    } else {
+                        println!("    {field} filter: {value}  {stage}");
+                    }
                 }
             }
             for example in detail["examples"].as_array().expect("examples") {
@@ -285,7 +297,12 @@ fn explanation(code: &str) -> Option<Explanation> {
         "E0305" => (
             "Non-total revision exit",
             "A revise path does not select an exit.",
-            "revise (max_iterations: 2) { let x = 1 }",
+            r#"afl 1
+workflow w {
+  step r = revise(initial: { x: 0 }, max_iterations: 2, on_exhaust: emit_state) state {
+    let x = 1
+  }
+}"#,
             &["Give every path a continue, break or abort exit."],
         ),
         "E0401" => (
@@ -363,7 +380,10 @@ fn explanation(code: &str) -> Option<Explanation> {
         "E0702" => (
             "Missing finite timeout or expiry",
             "A call or decision lacks a required time bound.",
-            "decide(choice: [\"ok\"], authorized_choices: [\"ok\"], quorum: 1 of policy.owners)",
+            r#"afl 1
+workflow w {
+  step vote = decide(choice: ["ok"], authorized_choices: ["ok"], quorum: 1 of policy.owners)
+}"#,
             &["Set expires for decisions and a finite timeout on calls or their defaults."],
         ),
         "E0801" => (

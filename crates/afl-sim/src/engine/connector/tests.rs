@@ -96,7 +96,7 @@ fn fake_remote_exposes_duplicate_dispatch_and_cannot_confirm_a_pending_effect() 
             Mutation {
                 operation: operation.into(),
                 args: args.clone(),
-                response: json!("opened"),
+                response: Some(json!("opened")),
                 commit_at,
             },
             true,

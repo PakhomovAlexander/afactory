@@ -151,45 +151,58 @@ impl<'s> Compiler<'s> {
                     workflow,
                     body,
                 } => {
-                    let target = match (event.kind, filter) {
-                        ("on_decision_requested", Some(HookFilter::Properties(props))) => {
-                            let props = properties(props)?;
-                            only(&props, &["target"])?;
-                            let target = required(&props, "target", stmt.span, "E0301")?;
-                            match &target.kind {
-                                ExpressionKind::Name(name) => name.kind,
-                                _ => {
-                                    return Err(error(
-                                        "E0301",
-                                        target.span,
-                                        "hook target must name a decision",
-                                    ));
-                                }
-                            }
-                        }
-                        _ => {
-                            return Err(error(
-                                "E0301",
-                                event.span,
-                                "unsupported RC1 hook event or filter",
-                            ));
-                        }
-                    };
-                    let path = join(prefix, name.kind);
                     let mut nested = scope.clone();
                     nested.pc = Trust::Untrusted;
                     nested.restrict_decisions = true;
                     nested.loop_depth += 1;
-                    self.emit(
-                        &path,
-                        "hook",
-                        json!({"event": event.kind, "target": target, "workflow": workflow.kind}),
-                        stmt.span,
-                    )?;
+                    let mut target = None;
+                    let mut predicate = Json::Null;
+                    match filter {
+                        Some(HookFilter::Properties(props))
+                            if event.kind != "on_budget_threshold" =>
+                        {
+                            let props = properties(props)?;
+                            only(&props, &["target"])?;
+                            let value = required(&props, "target", stmt.span, "E0301")?;
+                            let ExpressionKind::Name(name) = &value.kind else {
+                                return Err(error(
+                                    "E0301",
+                                    value.span,
+                                    "hook target must be a name",
+                                ));
+                            };
+                            target = Some(name.kind);
+                        }
+                        Some(HookFilter::Properties(_)) => {
+                            return Err(error(
+                                "E0301",
+                                event.span,
+                                "budget hook filter must be a Boolean expression",
+                            ));
+                        }
+                        Some(HookFilter::Expression(expr)) => {
+                            if event.kind == "on_budget_threshold" {
+                                nested.values.insert(
+                                    "percent".into(),
+                                    Value::new(Type::scalar("Int"), Trust::Untrusted, Json::Null)
+                                        .reference("$hook_percent"),
+                                );
+                            }
+                            predicate = self
+                                .expected_expr(&mut nested, expr, &Type::scalar("Bool"))?
+                                .expression;
+                        }
+                        None => {}
+                    }
+                    let path = join(prefix, name.kind);
+                    let mut operands =
+                        json!({"event": event.kind, "target": target, "workflow": workflow.kind});
+                    if !predicate.is_null() {
+                        operands["filter"] = predicate;
+                    }
+                    self.emit(&path, "hook", operands, stmt.span)?;
                     let (_, cost, _) = self.block(&mut nested, &path, body)?;
-                    // An enclosing loop charges this bound on every possible occurrence.
-                    // A target inside a different block may fire more than once.
-                    bound = bound.add(cost, stmt.span)?;
+                    self.hook_bounds.insert(path, cost);
                     continue;
                 }
                 _ => {

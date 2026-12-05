@@ -145,6 +145,20 @@ impl<'s> Compiler<'s> {
         path: &str,
         step: &'s Step<'s>,
     ) -> Result<(Value, Bound)> {
+        let (result, bound) = self.step_inner(scope, path, step)?;
+        let invocation = Bound {
+            steps: 1 + u64::from(self.spans.contains_key(&format!("{path}/approval"))),
+            ..Bound::default()
+        };
+        Ok((result, bound.add(invocation, step.span)?))
+    }
+
+    fn step_inner(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        step: &'s Step<'s>,
+    ) -> Result<(Value, Bound)> {
         match &step.kind {
             StepKind::Call {
                 target,
@@ -746,10 +760,11 @@ impl<'s> Compiler<'s> {
                 _ => unreachable!("parser only accepts a limits block"),
             })
             .transpose()?;
+        let local_bound = self.charge_hooks(bound, path, None)?;
         self.check_limits(
             &format!("{path}/$limits"),
             limits.as_ref().map(|(props, span)| (props, *span)),
-            bound,
+            local_bound,
             body.span,
         )?;
         if nested.dependent_continuation {

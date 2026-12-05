@@ -70,16 +70,12 @@ impl Execution<'_> {
         }
 
         self.event(frame, "decision_requested");
-        let hooks: Vec<_> = self
-            .hooks
-            .iter()
-            .copied()
-            .filter(|hook| hook.operands["target"].as_str() == op.path.rsplit('/').next())
-            .collect();
         let requested = self.clock.boot;
-        for hook in hooks {
-            self.block(&hook.path, &mut scope.clone())?;
-        }
+        self.fire_hooks(
+            "on_decision_requested",
+            op.path.rsplit('/').next().expect("decision has a name"),
+            None,
+        )?;
 
         let mock = self.mock(frame)?;
         if !mock.fields.is_empty()

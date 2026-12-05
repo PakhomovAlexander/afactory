@@ -1219,11 +1219,12 @@ fn optional_deadline_never_discards_a_dispatched_mutation() {
     let root = dir.path();
     let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     // Seed 1 permits a late commit for panel/tag; seed 2 cancels it.
-    for (mutating, timeout, latency, faults, seed, terminal, commits, events) in [
+    for (mutating, timeout, latency, missing, faults, seed, terminal, commits, events) in [
         (
             true,
             10,
             40,
+            false,
             false,
             "1..1",
             "escalated",
@@ -1234,6 +1235,7 @@ fn optional_deadline_never_discards_a_dispatched_mutation() {
             true,
             10,
             40,
+            false,
             true,
             "1..1",
             "escalated",
@@ -1244,6 +1246,7 @@ fn optional_deadline_never_discards_a_dispatched_mutation() {
             true,
             50,
             40,
+            false,
             true,
             "2..2",
             "escalated",
@@ -1254,6 +1257,7 @@ fn optional_deadline_never_discards_a_dispatched_mutation() {
             true,
             50,
             40,
+            false,
             true,
             "1..1",
             "escalated",
@@ -1264,6 +1268,7 @@ fn optional_deadline_never_discards_a_dispatched_mutation() {
             false,
             10,
             40,
+            false,
             true,
             "1..1",
             "succeeded",
@@ -1274,6 +1279,7 @@ fn optional_deadline_never_discards_a_dispatched_mutation() {
             true,
             10,
             5,
+            false,
             true,
             "1..1",
             "succeeded",
@@ -1282,6 +1288,21 @@ fn optional_deadline_never_discards_a_dispatched_mutation() {
                 ("call_started", 0),
                 ("remote_committed", 5),
                 ("call_completed", 5),
+            ],
+        ),
+        (
+            true,
+            10,
+            5,
+            true,
+            false,
+            "1..1",
+            "escalated",
+            1,
+            vec![
+                ("call_started", 0),
+                ("remote_committed", 5),
+                ("completion_lost", 5),
             ],
         ),
     ] {
@@ -1311,6 +1332,9 @@ workflow optional_deadline {{
         )
         .unwrap();
         let mut mocks = json!({"panel/tag": {"latency_ms": latency}});
+        if missing {
+            mocks["panel/tag"]["present"] = json!(false);
+        }
         let completes = terminal == "succeeded";
         let commit_sha = format!("sha1:{sha}");
         if completes {
@@ -1361,7 +1385,14 @@ workflow optional_deadline {{
         );
         if !completes {
             assert_eq!(case["detail"], "panel/tag: AmbiguousEffect");
-            assert_eq!(case["boot_ms"], timeout.min(20) + 35);
+            assert_eq!(
+                case["boot_ms"],
+                if missing {
+                    latency
+                } else {
+                    timeout.min(20) + 35
+                }
+            );
         }
     }
 }
@@ -1723,13 +1754,22 @@ allowed_effect_classes = ["pure"]
             wire[name] = serde_json::json!({});
         }
         for workflow in wire["workflows"].as_object_mut().unwrap().values_mut() {
-            workflow["sole_operator"] = Value::Null;
-            workflow["protected_group"] = Value::Null;
-            workflow["all_of_groups"] = serde_json::json!([]);
+            let workflow = workflow.as_object_mut().unwrap();
+            for (field, default) in [
+                ("sole_operator", Value::Null),
+                ("protected_group", Value::Null),
+                ("all_of_groups", serde_json::json!([])),
+            ] {
+                workflow.entry(field).or_insert(default);
+            }
         }
         for package in wire["packages"].as_object_mut().unwrap().values_mut() {
             package["max_output_trust"] = Value::Null;
-            package["protected_paths"] = serde_json::json!([]);
+            package
+                .as_object_mut()
+                .unwrap()
+                .entry("protected_paths")
+                .or_insert(serde_json::json!([]));
             if package.get("allowed_attestations").is_none() {
                 package["allowed_attestations"] = serde_json::json!([]);
             }
@@ -2379,4 +2419,488 @@ workflow shared_budget {
         3,
         "invalid provider binding `alpha`",
     );
+}
+
+#[test]
+fn pure_workflow_without_limits_compiles_and_simulates() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = "afl 1\nworkflow pure {\n  let forty = 40\n  outputs { result: forty + 2 }\n}\n";
+    std::fs::write(root.join("pure.afl"), source).unwrap();
+    let compiled: Value =
+        serde_json::from_str(&success(lang(root, &["compile", "pure.afl"]))).unwrap();
+    valid(&validator("afl-compilation-v2.json"), &compiled);
+    assert!(
+        compiled["ir"]["opcodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|op| op["op"] != "limits")
+    );
+    let suite = simulated_call_suite(
+        "pure.afl",
+        json!({}),
+        json!({"status": "succeeded", "outputs": {"result": 42}}),
+    );
+    std::fs::write(root.join("pure.afl.sim.json"), suite.to_string()).unwrap();
+    let report: Value =
+        serde_json::from_str(&success(lang(root, &["test", "pure.afl", "--json"]))).unwrap();
+    valid(&validator("afl-sim-test-report-v2.json"), &report);
+    let case = &report["suites"][0]["cases"][0];
+    assert_eq!(case["outputs"], json!({"result": 42}));
+    assert_eq!(case["active_ms"], 0);
+    assert_eq!(case["boot_ms"], 0);
+    assert_eq!(case["counts"]["effect_calls"], 0);
+}
+
+#[test]
+fn public_hook_entries_and_diagnostic_examples_compile_as_advertised() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let compile = |source: &str| {
+        std::fs::write(root.join("guide.afl"), source).unwrap();
+        lang(root, &["compile", "guide.afl", "--json"])
+    };
+    let check_diagnostic = |output: std::process::Output, code| {
+        assert_eq!(output.status.code(), Some(1), "{}", out(&output));
+        let diag: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(diag["diagnostics"][0]["code"], code, "{diag}");
+    };
+    let help: Value =
+        serde_json::from_str(&success(lang(root, &["help", "hook", "--json"]))).unwrap();
+    let variants = help["enum_variants"].as_array().unwrap();
+    let events: Vec<_> = variants.iter().filter(|v| v["field"] == "event").collect();
+    assert_eq!(events.len(), 8);
+    for entry in events {
+        let event = entry["value"].as_str().unwrap();
+        let deferred = matches!(event, "on_exhaust" | "on_drain" | "on_timeout");
+        assert_eq!(
+            entry["availability"],
+            if deferred { "stage_5" } else { "rc1" }
+        );
+        let filters: Vec<_> = variants
+            .iter()
+            .filter(|variant| variant["field"] == event)
+            .collect();
+        assert_eq!(
+            filters.len(),
+            if event == "on_budget_threshold" { 2 } else { 3 }
+        );
+        for filter in filters {
+            assert_eq!(filter["availability"], entry["availability"]);
+            assert_eq!(
+                filter["unsupported_error_code"],
+                entry["unsupported_error_code"]
+            );
+            let expression = match filter["value"].as_str().unwrap() {
+                "none" => "",
+                "target" => "target: vote",
+                "expression" if event == "on_budget_threshold" => "percent >= 90",
+                "expression" => "true",
+                value => panic!("unexpected hook filter {value}"),
+            };
+            let source = format!(
+                r#"afl 1
+workflow guide {{
+  limits {{ max_active_wall: 10ms, max_wall: 20ms, max_cost_usd: 1 }}
+  hook h {event}({expression}) for guide {{ let x = 1 }}
+  step vote = decide(choice: ["ok"], authorized_choices: ["ok"], quorum: 1 of policy.owners, expires: 1ms)
+}}
+"#
+            );
+            let output = compile(&source);
+            if deferred {
+                assert_eq!(entry["unsupported_error_code"], "E0901");
+                check_diagnostic(output, "E0901");
+            } else {
+                success(output);
+            }
+        }
+    }
+    for code in ["E0305", "E0702"] {
+        let explanation: Value =
+            serde_json::from_str(&success(lang(root, &["explain", code, "--json"]))).unwrap();
+        check_diagnostic(
+            compile(explanation["minimal_counterexample"].as_str().unwrap()),
+            code,
+        );
+    }
+}
+
+#[test]
+fn workflow_hooks_run_non_reentrantly_and_charge_repeated_occurrences() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+workflow hooks {
+  limits { max_active_wall: 24ms, max_wall: 24ms }
+  hook before on_step_start(target: observer) for hooks {
+    step note = call notify.send@1(recipient: policy.owners, message: "start", timeout: 2ms)
+  }
+  hook after on_step_complete(target: observer) for hooks {
+    step note = call notify.send@1(recipient: policy.owners, message: "done", timeout: 2ms)
+  }
+  hook error on_error(target: observer) for hooks {
+    step note = call notify.send@1(recipient: policy.owners, message: "error", timeout: 2ms)
+  }
+  step looped = revise(initial: { x: 0 }, max_iterations: 2, on_exhaust: emit_state) state {
+    step observer = call notify.send@1(recipient: policy.owners, message: "work", timeout: 2ms)
+    continue { x: 0 }
+  }
+}
+"#;
+    let source_path = root.join("hooks.afl");
+    std::fs::write(&source_path, source.replace("24ms", "10ms")).unwrap();
+    refuses(lang(root, &["compile", "hooks.afl"]), 1, "E0701");
+    std::fs::write(&source_path, source).unwrap();
+    let compiled: Value =
+        serde_json::from_str(&success(lang(root, &["compile", "hooks.afl"]))).unwrap();
+    let limits = compiled["ir"]["opcodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["path"] == "$limits")
+        .unwrap();
+    assert_eq!(limits["operands"]["bound"]["active_ms"], 22);
+
+    let mut suite = simulated_call_suite(
+        "hooks.afl",
+        json!({
+            "before/note": {"latency_ms": 1},
+            "looped@0/observer": {"latency_ms": 1, "error": "non_retryable"},
+            "error/note": {"latency_ms": 1}
+        }),
+        json!({"status": "failed", "error_code": "non_retryable"}),
+    );
+    suite["trust"]["owners"]["owners"] = json!(["principal:fixture"]);
+    let mut complete = suite["cases"][0].clone();
+    complete["name"] = json!("two successful iterations");
+    complete["mocks"] = json!({
+        "before/note": {"latency_ms": 1},
+        "looped@*/observer": {"latency_ms": 1},
+        "after/note": {"latency_ms": 1}
+    });
+    complete["expect"] = json!({"status": "succeeded"});
+    suite["cases"].as_array_mut().unwrap().push(complete);
+    std::fs::write(root.join("hooks.afl.sim.json"), suite.to_string()).unwrap();
+    let report: Value =
+        serde_json::from_str(&success(lang(root, &["test", "hooks.afl", "--json"]))).unwrap();
+    let case = &report["suites"][0]["cases"][0];
+    assert_eq!(case["counts"]["effect_calls"], 3);
+    assert_eq!(case["active_ms"], 3);
+    let complete = &report["suites"][0]["cases"][1];
+    assert_eq!(complete["counts"]["effect_calls"], 6);
+    assert_eq!(complete["active_ms"], 6);
+}
+
+#[test]
+fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let fixture = TrustFixture::new();
+    let ci = ed25519_dalek::SigningKey::from_bytes(&[44; 32]);
+    let second_owner = ed25519_dalek::SigningKey::from_bytes(&[55; 32]);
+    let body = fixture.body()
+        .replace("[owners]", &format!(
+            "[principals.\"principal:test-ci\"]\npubkey = \"{}\"\n[principals.\"principal:test-second-owner\"]\npubkey = \"{}\"\n[owners]\nci_owners = [\"principal:test-ci\"]",
+            TrustFixture::public(&ci),
+            TrustFixture::public(&second_owner),
+        ))
+        .replace("protected_paths = []", "protected_paths = [\".github/**\"]\nprotected_group = \"ci_owners\"")
+        .replace("allowed_ops = [\"fetch_pr\", \"merge\"]", "allowed_ops = [\"fetch_pr\", \"merge\"]\nprotected_paths = [\"build.rs\"]");
+    let anchor = fixture.host("", &fixture.admin);
+    let digest = format!("sha256:{}", sha256_hex(anchor.as_bytes()));
+    std::fs::write(root.join("anchor.toml"), anchor).unwrap();
+    std::fs::write(
+        root.join("policy.toml"),
+        "schema = \"afl/policy@9\"\nallowed_repos = ['example/test-only']\n",
+    )
+    .unwrap();
+    let run = |verb, file| {
+        lang(
+            root,
+            &[
+                verb,
+                file,
+                "--trust",
+                "trust.toml",
+                "--trust-anchor",
+                "anchor.toml",
+                "--trust-anchor-digest",
+                &digest,
+                "--policy",
+                "policy.toml",
+            ],
+        )
+    };
+    let write = |source: &str, body: &str| {
+        std::fs::write(root.join("fixture.afl"), source).unwrap();
+        std::fs::write(root.join("trust.toml"), fixture.sign(body)).unwrap();
+    };
+    let compiled = || {
+        let encoded = success(run("compile", "fixture.afl"));
+        std::fs::write(root.join("fixture.ir.json"), &encoded).unwrap();
+        success(run("check", "fixture.ir.json"));
+        let document: Value = serde_json::from_str(&encoded).unwrap();
+        valid(&validator("afl-compilation-v2.json"), &document);
+        let ir = afl_ir::Ir::parse_identity(&document["ir"].to_string()).unwrap();
+        let mut ops = ir.opcodes.into_iter();
+        let vote = ops.find(|op| op.op == "decide").unwrap();
+        let call = ops.find(|op| op.path == "merged").unwrap();
+        assert_eq!(
+            call.operands["protected_path_policy"],
+            json!({
+                "patterns": [".github/**", "build.rs"], "require_group": "ci_owners"
+            })
+        );
+        (call, vote.operands["authority"].clone())
+    };
+    let ordinary_body = body.replace(
+        "minimum_quorum = 1",
+        "minimum_quorum = 1\nsole_operator = \"principal:test-owner\"",
+    );
+    write(QUICKSTART, &ordinary_body);
+    let (ordinary, authority) = compiled();
+    assert_eq!(authority["quorum"]["k"], 1);
+    let verify = afl_ir::trust::check_protected_paths;
+    verify(&ordinary, &authority, Some(&["src/lib.rs".into()])).unwrap();
+    for path in [".github/workflows/check.yml", "build.rs"] {
+        assert!(
+            verify(&ordinary, &authority, Some(&[path.into()]))
+                .unwrap_err()
+                .contains("ci_owners")
+        );
+    }
+    assert!(verify(&ordinary, &authority, None).is_err());
+    let mut stripped: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("fixture.ir.json")).unwrap())
+            .unwrap();
+    let call = stripped["ir"]["opcodes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|op| op["path"] == "merged")
+        .unwrap();
+    call["operands"]
+        .as_object_mut()
+        .unwrap()
+        .remove("protected_path_policy");
+    rehash_ir(&mut stripped);
+    std::fs::write(root.join("fixture.ir.json"), stripped.to_string()).unwrap();
+    refuses(
+        run("check", "fixture.ir.json"),
+        1,
+        "verified identity lowering",
+    );
+
+    let protected_body = body
+        .replace(
+            "maintainers = [\"principal:test-owner\"]",
+            "maintainers = [\"principal:test-owner\", \"principal:test-second-owner\"]",
+        )
+        .replace("minimum_quorum = 1", "minimum_quorum = 2")
+        .replace("required_groups = []", "required_groups = [\"ci_owners\"]");
+    let protected = QUICKSTART.replace(
+        "  step merged = call",
+        r#"  step vote = decide(
+    choice: ["approve"]
+    authorized_choices: ["approve"]
+    quorum: 2 of policy.maintainers
+    require: [policy.ci_owners]
+    exclude: [diff.contributors, run.started_by]
+    expires: 24h
+    bind: [in.repo, in.pr_number, diff.base_branch, diff.base_sha, in.head_sha, diff.diff_digest, report.summary]
+  )
+  require vote is "approve" else cancel("declined")
+  step merged = call"#,
+    ).replace(
+        "  ) with approval(policy.maintainers, quorum: 1, exclude: [diff.contributors], expires: 24h)",
+        "    endorse_with: vote\n  )",
+    );
+    write(&protected, &protected_body);
+    let (call, authority) = compiled();
+    assert_eq!(authority["quorum"]["k"], 2);
+    assert_eq!(authority["require_groups"], json!(["ci_owners"]));
+    verify(&call, &authority, Some(&["build.rs".into()])).unwrap();
+
+    let missing_group = protected.replace("    require: [policy.ci_owners]\n", "");
+    write(&missing_group, &protected_body);
+    refuses(
+        run("compile", "fixture.afl"),
+        1,
+        "signed workflow quorum policy",
+    );
+
+    let weak_quorum = protected.replace("quorum: 2", "quorum: 1");
+    write(&weak_quorum, &protected_body);
+    refuses(
+        run("compile", "fixture.afl"),
+        1,
+        "signed workflow quorum policy",
+    );
+
+    let tag = r#"afl 1
+import "@af/git@1" as git
+workflow quick_pr_check {
+  limits { max_active_wall: 1s, max_wall: 1s }
+  step mark = call git.tag@1(repo: "example/test-only", sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", timeout: 10ms)
+}
+"#;
+    let tag_body = fixture
+        .body()
+        .replace("@af/git@1.merge@1", "@af/git@1.tag@1")
+        .replace("\"fetch_pr\", \"merge\"", "\"fetch_pr\", \"tag\"");
+    write(tag, &tag_body);
+    refuses(
+        run("compile", "fixture.afl"),
+        1,
+        "mutation requires a decision",
+    );
+}
+
+#[test]
+fn optional_missing_mutation_response_cannot_erase_dispatch_or_receipt() {
+    use serde_json::json;
+
+    let mut copy = SuiteCopy::review_case(0);
+    let source = REVIEW_SOURCE.replacen(
+        "      step merged = call git.merge@1(",
+        "      step publication = parallel(max_concurrency: 1) {\n        merged: optional(grace: 10ms) call git.merge@1(",
+        1,
+    ).replace(
+        "        endorse_with: approve_merge\n      )\n      emit merged",
+        "        endorse_with: approve_merge\n        )\n      }\n      emit publication.merged",
+    ).replace(
+        "      step merged_protected = call git.merge@1(",
+        "      step publication = parallel(max_concurrency: 1) {\n        merged: optional(grace: 10ms) call git.merge@1(",
+    ).replace(
+        "        endorse_with: approve_protected_merge\n      )\n      emit merged_protected",
+        "        endorse_with: approve_protected_merge\n        )\n      }\n      emit publication.merged",
+    ).replace("merge_pub.commit_sha", "merge_pub");
+    std::fs::write(copy.dir.path().join("review-pipeline.afl"), source).unwrap();
+
+    let frame = "merge_pub/publication/merged";
+    let mocks = copy.suite["cases"][0]["mocks"].as_object_mut().unwrap();
+    assert!(mocks.remove("merge_pub/merged").is_some());
+    for (mock, status, commits, consumes, events) in [
+        (
+            json!({"present": false}),
+            "succeeded",
+            0,
+            0,
+            vec!["optional_absent"],
+        ),
+        (
+            json!({"present": false, "latency_ms": 11}),
+            "succeeded",
+            0,
+            1,
+            vec![
+                "receipt_consumed",
+                "call_started",
+                "call_timed_out",
+                "reconcile_started",
+                "remote_absent",
+                "optional_absent",
+            ],
+        ),
+        (
+            json!({"present": false, "latency_ms": 1}),
+            "escalated",
+            1,
+            1,
+            vec![
+                "receipt_consumed",
+                "call_started",
+                "remote_committed",
+                "completion_lost",
+                "reconcile_started",
+                "remote_ambiguous",
+            ],
+        ),
+    ] {
+        copy.suite["cases"][0]["mocks"][frame] = mock;
+        copy.suite["cases"][0]["expect"] = json!({"status": status});
+        let report = copy.run(0);
+        valid(&validator("afl-sim-test-report-v2.json"), &report);
+        let case = &report["suites"][0]["cases"][0];
+        assert_eq!(case["counts"]["remote_mutations"], commits);
+        assert_eq!(case["counts"]["receipts_consumed"], consumes);
+        let observed: Vec<_> = case["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["step"] == frame)
+            .map(|event| event["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(observed, events);
+    }
+}
+
+#[test]
+fn budget_threshold_hook_fires_once_for_a_matching_paid_budget() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("budget.afl"), r#"afl 1
+import "@std/notify@1" as notify
+workflow budget {
+  limits { max_active_wall: 40ms, max_wall: 40ms, max_cost_usd: 10 }
+  hook spend on_budget_threshold(percent >= 80) for budget {
+    step notify_owner = call notify.send@1(recipient: policy.owners, message: "paid budget threshold", timeout: 3ms)
+  }
+  agent worker {
+    provider: env.synthetic
+    timeout: 10ms
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    max_tokens: 100
+    on_overflow: fail
+  }
+  step first = agent.run(agent: worker, context: ctx)
+  step second = agent.run(agent: worker, context: ctx)
+  step third = agent.run(agent: worker, context: ctx)
+}
+"#).unwrap();
+    std::fs::write(
+        root.join("env.toml"),
+        format!("{OFFLINE_ENV}{}", provider_pin("synthetic", "3")),
+    )
+    .unwrap();
+    let reply = json!({"blockers": 0, "summary": "match"});
+    let mut suite = simulated_call_suite(
+        "budget.afl",
+        json!({
+            "first": reply, "second": reply, "third": reply,
+            "spend/notify_owner": {"latency_ms": 1}
+        }),
+        json!({"status": "succeeded"}),
+    );
+    suite["trust"]["owners"]["owners"] = json!(["principal:fixture"]);
+    std::fs::write(root.join("budget.afl.sim.json"), suite.to_string()).unwrap();
+    let report: Value = serde_json::from_str(&success(lang(
+        root,
+        &[
+            "test",
+            "budget.afl",
+            "--json",
+            "--env",
+            "env.toml",
+            "--require-verified-budget",
+        ],
+    )))
+    .unwrap();
+    let case = &report["suites"][0]["cases"][0];
+    assert_eq!(case["counts"]["effect_calls"], 4);
+    assert_eq!(case["counts"]["agent_attempts"], 3);
+    assert_eq!(case["active_ms"], 1);
 }

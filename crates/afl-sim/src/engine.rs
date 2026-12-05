@@ -54,6 +54,8 @@ impl<'a> Plan<'a> {
             clock: Clock::default(),
             iterations: BTreeMap::new(),
             hooks: Vec::new(),
+            in_hook: false,
+            fired_budget_hooks: BTreeSet::new(),
             cleanups: Vec::new(),
             receipts: BTreeMap::new(),
             used: BTreeSet::new(),
@@ -159,8 +161,10 @@ struct Execution<'a> {
     ledger: Ledger,
     clock: Clock,
     iterations: BTreeMap<String, selectors::Occurrence>,
-    hooks: Vec<&'a Opcode>,
-    cleanups: Vec<(&'a Opcode, Object)>,
+    hooks: Vec<(&'a Opcode, Object)>,
+    in_hook: bool,
+    fired_budget_hooks: BTreeSet<&'a str>,
+    cleanups: Vec<(&'a Opcode, Object, bool)>,
     receipts: BTreeMap<String, Receipt>,
     used: BTreeSet<&'a str>,
     report: CaseReport,
@@ -274,11 +278,13 @@ impl<'a> Execution<'a> {
         scope.insert("in".into(), json!(inputs));
         let result = self.block("", &mut scope);
         let mut cleanup_error = None;
-        while let Some((op, mut captured)) = self.cleanups.pop() {
+        while let Some((op, mut captured, from_hook)) = self.cleanups.pop() {
+            self.in_hook = from_hook;
             if let Err(error) = self.block(&op.path, &mut captured) {
                 cleanup_error.get_or_insert(error);
             }
         }
+        self.in_hook = false;
         if let Some(error) = cleanup_error {
             return Err(error);
         }
@@ -288,17 +294,31 @@ impl<'a> Execution<'a> {
         Ok(())
     }
 
+    // Gate 6 permits no limits opcode only for a zero-bound workflow.
+    fn limits(&self) -> &Value {
+        self.plan
+            .ops
+            .get("$limits")
+            .map_or(&Value::Null, |op| &op.operands)
+    }
+
+    fn agent_attempt_limit(&self) -> u64 {
+        self.limits()["bound"]["agent_attempts"]
+            .as_u64()
+            .unwrap_or(0)
+    }
+
     fn check_limits(&self) -> StepResult<()> {
-        let limits = &self.plan.ops["$limits"].operands;
+        let limits = self.limits();
         for (key, actual) in [
             ("max_wall_ms", self.clock.boot),
             ("max_active_wall_ms", self.clock.active),
         ] {
-            if limits[key].as_u64().is_some_and(|max| actual > max) {
+            if actual > limits[key].as_u64().unwrap_or(0) {
                 return Err(denied("E0701", format!("{key} exceeded")));
             }
         }
-        if self.report.counts.agent_attempts > number(&limits["bound"]["agent_attempts"]) {
+        if self.report.counts.agent_attempts > self.agent_attempt_limit() {
             return Err(denied("E0701", "agent attempt bound exceeded"));
         }
         Ok(())
@@ -343,20 +363,14 @@ impl<'a> Execution<'a> {
     }
 
     fn block(&mut self, path: &str, scope: &mut Object) -> StepResult<Flow> {
+        let registered = self.hooks.len();
+        let result = self.block_inner(path, scope);
+        self.hooks.truncate(registered);
+        result
+    }
+
+    fn block_inner(&mut self, path: &str, scope: &mut Object) -> StepResult<Flow> {
         for op in self.plan.blocks.get(path).into_iter().flatten().copied() {
-            if let Some(approval) = self.plan.ops.get(format!("{}/approval", op.path).as_str())
-                && op.op == "call"
-                && approval.op == "decide"
-            {
-                self.step(approval, scope)?;
-                if let Some(require) = self
-                    .plan
-                    .ops
-                    .get(format!("{}/require", approval.path).as_str())
-                {
-                    self.step(require, scope)?;
-                }
-            }
             match self.step(op, scope)? {
                 Flow::Next => {}
                 exit => return Ok(exit),
@@ -365,18 +379,106 @@ impl<'a> Execution<'a> {
         Ok(Flow::Next)
     }
 
+    fn fire_hooks(&mut self, event: &str, target: &str, percent: Option<u64>) -> StepResult<()> {
+        if self.in_hook {
+            return Ok(());
+        }
+        for index in 0..self.hooks.len() {
+            let (hook, captured) = &self.hooks[index];
+            let args = &hook.operands;
+            if args["event"] != event
+                || args["target"].as_str().is_some_and(|name| target != name)
+                || self.fired_budget_hooks.contains(hook.path.as_str())
+            {
+                continue;
+            }
+            let mut scope = captured.clone();
+            if let Some(percent) = percent {
+                if args["filter"].is_null()
+                    && percent
+                        < self.limits()["budget_notify_percent"]
+                            .as_u64()
+                            .unwrap_or(100)
+                {
+                    continue;
+                }
+                scope.insert("$hook_percent".into(), json!(percent));
+            }
+            if !args["filter"].is_null() && eval(&args["filter"], &scope, &hook.path)? != true {
+                continue;
+            }
+            if percent.is_some() {
+                self.fired_budget_hooks.insert(&hook.path);
+            }
+            self.in_hook = true;
+            let result = self.block(&hook.path, &mut scope);
+            self.in_hook = false;
+            result?;
+        }
+        Ok(())
+    }
+
     fn step(&mut self, op: &'a Opcode, scope: &mut Object) -> StepResult<Flow> {
+        self.step_with_grace(op, scope, None)
+    }
+
+    fn step_with_grace(
+        &mut self,
+        op: &'a Opcode,
+        scope: &mut Object,
+        grace: Option<u64>,
+    ) -> StepResult<Flow> {
+        if op.op == "call"
+            && let Some(approval) = self.plan.ops.get(format!("{}/approval", op.path).as_str())
+            && approval.op == "decide"
+        {
+            self.step(approval, scope)?;
+            if let Some(require) = self
+                .plan
+                .ops
+                .get(format!("{}/require", approval.path).as_str())
+            {
+                self.step(require, scope)?;
+            }
+        }
+        if !op.is_step() || self.hooks.is_empty() || self.in_hook {
+            return self.step_inner(op, scope, grace);
+        }
+        let name = op.path.rsplit('/').next().expect("step has a name");
+        self.fire_hooks("on_step_start", name, None)?;
+        let result = self.step_inner(op, scope, grace);
+        if result.is_ok() {
+            self.fire_hooks("on_step_complete", name, None)?;
+        } else {
+            match self.fire_hooks("on_error", name, None) {
+                Err(Stop::Invalid(failure)) => self.report.failures.push(failure),
+                Err(Stop::Terminal { detail, .. }) => self.report.failures.push(fail(
+                    "E0804",
+                    format!("{name}: error hook stopped: {}", detail.unwrap_or_default()),
+                )),
+                Ok(()) => {}
+            }
+        }
+        result
+    }
+
+    fn step_inner(
+        &mut self,
+        op: &'a Opcode,
+        scope: &mut Object,
+        grace: Option<u64>,
+    ) -> StepResult<Flow> {
         let path = op.path.as_str();
         let args = &op.operands;
         let frame = selectors::path(path, &self.iterations);
         let value = match op.op.as_str() {
             "policy" | "limits" => return Ok(Flow::Next),
             "hook" => {
-                self.hooks.push(op);
+                self.hooks.push((op, scope.clone()));
                 return Ok(Flow::Next);
             }
             "cleanup" => {
-                self.cleanups.push((op, scope.clone()));
+                self.cleanups.push((op, scope.clone(), self.in_hook));
                 return Ok(Flow::Next);
             }
             "outputs" => json!(
@@ -437,7 +539,7 @@ impl<'a> Execution<'a> {
             }
             "parallel" => self.parallel(op, scope)?,
             "decide" => self.decide(op, scope, &frame)?,
-            "call" => self.call(op, scope, &frame, None)?,
+            "call" => self.call(op, scope, &frame, grace)?,
             unknown => return Err(fail("E0803", format!("unsupported opcode {unknown}")).into()),
         };
         scope.insert(path.into(), value);

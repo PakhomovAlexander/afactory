@@ -98,6 +98,10 @@ impl Ledger {
         self.settled += cost.0;
     }
 
+    pub(super) fn percent(&self, limit: u64) -> u64 {
+        ((self.settled + self.outstanding) * 100 / (u128::from(limit) * USD)) as u64
+    }
+
     pub(super) fn report(&self, verify: bool) -> CostReport {
         CostReport {
             paid_budget_verified: verify && self.settled > 0 && self.outstanding == 0,

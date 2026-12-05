@@ -149,6 +149,7 @@ pub(crate) struct Compiler<'s> {
     pub subflows: BTreeMap<&'s str, Subflow<'s>>,
     pub stack: Vec<&'s str>,
     pub decisions: BTreeMap<String, Decision>,
+    pub hook_bounds: BTreeMap<String, Bound>,
     pub owners: Option<&'s OwnerGroups>,
     pub trust: Option<&'s crate::trust::VerifiedTrust>,
     pub file: &'s str,
@@ -183,6 +184,7 @@ pub(crate) fn compile<'s>(
         subflows: BTreeMap::new(),
         stack: Vec::new(),
         decisions: BTreeMap::new(),
+        hook_bounds: BTreeMap::new(),
         owners,
         trust,
         file,
@@ -492,6 +494,7 @@ impl<'s> Compiler<'s> {
             }
         }
         let bound = self.statements(&mut scope, "", &body.statements)?;
+        let bound = self.charge_hooks(bound, "", Some(name))?;
         let outputs = if let Some(outputs) = &body.outputs {
             let values = self.record(&mut scope, &outputs.kind)?;
             if !values.ty.bindable() {
@@ -517,7 +520,6 @@ impl<'s> Compiler<'s> {
             bound,
             body.span,
         )?;
-        self.check_hooks(name)?;
         let mut ir = Ir {
             schema: "afl/ir@1".into(),
             afl_version: 1,
@@ -529,6 +531,11 @@ impl<'s> Compiler<'s> {
             edges: self.edges,
             opt_mode: "none".into(),
         };
+        if let Some(trust) = self.trust {
+            trust
+                .bind_mutation_policies(&mut ir)
+                .map_err(|message| error("E0401", body.span, message))?;
+        }
         // Identity mode preserves all operations and their observable order.
         ir.ir_digest = ir.compute_digest();
         Ok(Compilation {
@@ -550,7 +557,7 @@ impl<'s> Compiler<'s> {
         span: Span,
     ) -> Result<()> {
         let Some((props, limit_span)) = limits else {
-            if bound.active_ms == 0 && bound.wait_ms == 0 {
+            if bound.active_ms == 0 && bound.wait_ms == 0 && bound.agent_attempts == 0 {
                 return Ok(());
             }
             return Err(error(
@@ -640,33 +647,71 @@ impl<'s> Compiler<'s> {
         )
     }
 
-    fn check_hooks(&self, workflow: &str) -> Result<()> {
-        for op in &self.opcodes {
-            if op.op == "hook" {
-                let target = op.operands["target"].as_str().expect("checked hook target");
-                if op.operands["workflow"] != workflow
-                    || self
+    pub(crate) fn charge_hooks(
+        &self,
+        mut bound: Bound,
+        prefix: &str,
+        workflow: Option<&str>,
+    ) -> Result<Bound> {
+        if self.hook_bounds.is_empty() {
+            return Ok(bound);
+        }
+        let step_count = bound.steps;
+        for op in self.opcodes.iter().filter(|op| {
+            op.op == "hook"
+                && (prefix.is_empty()
+                    || op
+                        .path
+                        .strip_prefix(prefix)
+                        .is_some_and(|tail| tail.starts_with('/')))
+        }) {
+            let location = &self.spans[&op.path];
+            let span = Span {
+                start: location.byte_start,
+                end: location.byte_end,
+            };
+            if workflow.is_some_and(|workflow| op.operands["workflow"] != workflow) {
+                return Err(error("E0301", span, "hook must name its workflow"));
+            }
+            let event = op.operands["event"].as_str().expect("verified hook event");
+            let target = op.operands["target"].as_str();
+            let fires = match (event, target) {
+                ("on_decision_requested", Some(target)) => {
+                    let mut decisions = self
                         .decisions
                         .iter()
-                        .filter(|(path, decision)| {
-                            decision.depth == 0 && path.rsplit('/').next() == Some(target)
-                        })
-                        .count()
-                        != 1
-                {
-                    let span = &self.spans[&op.path];
-                    return Err(error(
-                        "E0301",
-                        Span {
-                            start: span.byte_start,
-                            end: span.byte_end,
-                        },
-                        "hook target must identify exactly one decision",
-                    ));
+                        .filter(|(path, _)| path.rsplit('/').next() == Some(target));
+                    let decision = decisions.next();
+                    if workflow.is_some() && (decision.is_none() || decisions.next().is_some()) {
+                        return Err(error(
+                            "E0301",
+                            span,
+                            "hook target must identify exactly one decision",
+                        ));
+                    }
+                    if decision.is_some_and(|(_, decision)| decision.depth == 0) {
+                        1
+                    } else {
+                        step_count
+                    }
                 }
-            }
+                ("on_budget_threshold", _) => 1,
+                (_, target) => {
+                    if workflow.is_some()
+                        && let Some(target) = target
+                        && !self
+                            .opcodes
+                            .iter()
+                            .any(|op| op.is_step() && op.path.rsplit('/').next() == Some(target))
+                    {
+                        return Err(error("E0301", span, "hook target must identify a step"));
+                    }
+                    step_count
+                }
+            };
+            bound = bound.add(self.hook_bounds[&op.path].multiply(fires, span)?, span)?;
         }
-        Ok(())
+        Ok(bound)
     }
 }
 

@@ -76,7 +76,12 @@ simulation.
   operation escalates after timeout regardless of the fault schedule. In an
   optional arm the first deadline can discard a read result. A dispatched
   mutation follows timeout recovery at that deadline, including escalation
-  when its outcome remains unknown.
+  when its outcome remains unknown. For optional mutations, `present: false`
+  without a latency or error models absence before dispatch. With a latency,
+  it models a scheduled remote request whose successful response is missing.
+  Confirmed cancellation can return absence. A committed or pending request
+  without a recoverable response escalates and retains its consumed receipt.
+  The report counts commits from the independent remote schedule.
   Reconciliation spends its configured timeout in virtual active and wall time.
   A timed-out reconciliation also spends cancel grace.
 

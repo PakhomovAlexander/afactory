@@ -18,12 +18,12 @@ pub(super) struct Connector {
 struct Mutation {
     operation: String,
     args: Object,
-    response: Value,
+    response: Option<Value>,
     commit_at: u64,
 }
 
 enum Reconciliation {
-    Committed { response: Value, at: u64 },
+    Committed { response: Option<Value>, at: u64 },
     Absent,
     AmbiguousEffect,
 }
@@ -97,6 +97,9 @@ impl Execution<'_> {
     ) -> StepResult<Value> {
         let operands = &op.operands;
         let operation = text(&operands["operation"]);
+        // This backend has no independently verified cumulative diff.
+        afl_ir::trust::check_protected_paths(op, &Value::Null, None)
+            .map_err(|error| denied("E0401", error))?;
         let args = self.values(&operands["args"], scope, &op.path)?;
         let mock = self.mock(frame)?;
         validate_call(mock, frame, &args, grace.is_some())?;
@@ -106,10 +109,14 @@ impl Execution<'_> {
         let timeout = number(&timing["timeout_ms"]);
         let latency = mock.latency_ms.unwrap_or(0);
         let capped = grace.map_or(timeout, |grace| grace.min(timeout));
-        // Grace can discard a read result. A dispatched mutation must settle
-        // through the timeout path even when the optional deadline comes first.
-        let optional_absent =
-            grace.is_some() && (mock.present == Some(false) || !mutable && latency > capped);
+        // An absent mutation mock with a latency models a dispatched request
+        // whose response was not observed. Without a schedule it never dispatches.
+        let missing = grace.is_some() && mock.present == Some(false);
+        if mutable && missing && mock.latency_ms.is_none() && mock.error.is_none() {
+            self.event(frame, "optional_absent");
+            return Ok(Value::Null);
+        }
+        let optional_absent = !mutable && grace.is_some() && (missing || latency > capped);
         let timed_out = latency > capped;
         let wait = latency.min(capped);
         let reconcile_timeout = number(&timing["reconcile_timeout_ms"]);
@@ -119,7 +126,7 @@ impl Execution<'_> {
         let retries = grace.map_or_else(|| number(&timing["retries"]), |_| 0);
 
         // Keep the raw fixture response until the caller actually observes it.
-        let response = mock.value.clone().unwrap_or_else(|| json!(mock.fields));
+        let response = (!missing).then(|| mock.value.clone().unwrap_or_else(|| json!(mock.fields)));
         self.check_call_start(agent, wait)?;
         let endorsed = &operands["endorse_with"];
         if !endorsed.is_null() {
@@ -142,10 +149,8 @@ impl Execution<'_> {
                 let cost = self
                     .costs
                     .ceiling(args.get("provider").and_then(Value::as_str))?;
-                self.ledger.reserve(
-                    self.plan.ops["$limits"].operands["max_cost_usd"].as_u64(),
-                    cost,
-                )?;
+                self.ledger
+                    .reserve(self.limits()["max_cost_usd"].as_u64(), cost)?;
                 Some(cost)
             } else {
                 None
@@ -179,6 +184,14 @@ impl Execution<'_> {
             {
                 self.ledger.settle(cost);
             }
+            if cost.is_some()
+                && let Some(limit) = self.limits()["max_cost_usd"].as_u64()
+            {
+                let percent = self.ledger.percent(limit);
+                if percent > 0 {
+                    self.fire_hooks("on_budget_threshold", "", Some(percent))?;
+                }
+            }
             if optional_absent {
                 self.event(frame, "optional_absent");
                 return Ok(Value::Null);
@@ -195,6 +208,13 @@ impl Execution<'_> {
                     denied("E0702", format!("{frame}: call timed out")),
                     reconcilable,
                 )
+            } else if mutable && missing && mock.error.is_none() {
+                self.event(frame, "remote_committed");
+                self.event(frame, "completion_lost");
+                if !reconcilable {
+                    return Err(ambiguous(frame));
+                }
+                (ambiguous(frame), true)
             } else if let Some(code) = &mock.error {
                 self.event(frame, "call_failed");
                 let error = denied(code, format!("{frame}: mock returned an error"));
@@ -207,7 +227,12 @@ impl Execution<'_> {
                     self.event(frame, "remote_committed");
                 }
                 if !lose_completion {
-                    let result = output(response, operands, frame, self.suite.mocks_mode)?;
+                    let result = output(
+                        response.expect("observed response"),
+                        operands,
+                        frame,
+                        self.suite.mocks_mode,
+                    )?;
                     self.event(frame, "call_completed");
                     return Ok(result);
                 }
@@ -227,12 +252,22 @@ impl Execution<'_> {
                         if timed_out {
                             self.event_at(frame, "remote_committed", at);
                         }
+                        let Some(response) = response else {
+                            self.event(frame, "remote_ambiguous");
+                            return Err(ambiguous(frame));
+                        };
                         let result = output(response, operands, frame, self.suite.mocks_mode)?;
                         self.report.counts.fault_reconciliations += 1;
                         self.event(frame, "remote_reconciled");
                         return Ok(result);
                     }
-                    Reconciliation::Absent => self.event(frame, "remote_absent"),
+                    Reconciliation::Absent => {
+                        self.event(frame, "remote_absent");
+                        if missing {
+                            self.event(frame, "optional_absent");
+                            return Ok(Value::Null);
+                        }
+                    }
                     Reconciliation::AmbiguousEffect => {
                         self.event(frame, "reconcile_timed_out");
                         self.call_time(cancel_grace)?;
@@ -253,9 +288,7 @@ impl Execution<'_> {
 
     fn check_call_start(&self, agent: bool, elapsed: u64) -> StepResult<()> {
         self.check_limits()?;
-        let limits = &self.plan.ops["$limits"].operands;
-        if agent && self.report.counts.agent_attempts >= number(&limits["bound"]["agent_attempts"])
-        {
+        if agent && self.report.counts.agent_attempts >= self.agent_attempt_limit() {
             return Err(denied("E0701", "agent attempt bound exceeded"));
         }
         if elapsed > 0
@@ -267,13 +300,13 @@ impl Execution<'_> {
     }
 
     fn call_budget(&self) -> Option<(u64, &'static str)> {
-        let limits = &self.plan.ops["$limits"].operands;
+        let limits = self.limits();
         [
             ("max_wall_ms", self.clock.boot),
             ("max_active_wall_ms", self.clock.active),
         ]
         .into_iter()
-        .filter_map(|(key, used)| Some((limits[key].as_u64()?.saturating_sub(used), key)))
+        .map(|(key, used)| (limits[key].as_u64().unwrap_or(0).saturating_sub(used), key))
         .min_by_key(|(remaining, _)| *remaining)
     }
 
@@ -312,13 +345,9 @@ impl Execution<'_> {
             let step = self.plan.ops[path];
             let grace = arm["grace_ms"].as_u64();
             let mut nested = scope.clone();
-            let outcome = if step.op == "call" && grace.is_some() {
-                let frame = super::selectors::path(path, &self.iterations);
-                self.call(step, scope, &frame, grace)
-            } else {
-                self.step(step, &mut nested)
-                    .map(|_| nested.remove(path).unwrap_or(Value::Null))
-            };
+            let outcome = self
+                .step_with_grace(step, &mut nested, grace)
+                .map(|_| nested.remove(path).unwrap_or(Value::Null));
             *lane = self.clock;
             match outcome {
                 Ok(value) => {

@@ -8,9 +8,9 @@ use base64::{
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::{Ir, OwnerGroups, Trust, catalog};
+use crate::{Ir, Opcode, OwnerGroups, Trust, catalog, is_remote_mutation};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -177,6 +177,100 @@ impl VerifiedTrust {
             .is_ok_and(|ceiling| ceiling.allowed_attestations.contains("observation"))
     }
 
+    /// Lower the authenticated path policy into each affected call. The ordinary
+    /// decision remains valid only if the sink proves its exact diff is ordinary.
+    pub(crate) fn bind_mutation_policies(&self, ir: &mut Ir) -> Result<()> {
+        let Some(workflow) = self.body.workflows.get(&ir.workflow_id) else {
+            // Workflow scope is checked by check_program with the rest of admission.
+            return Ok(());
+        };
+        for opcode in ir.opcodes.iter_mut().filter(|op| op.op == "call") {
+            let operation = opcode.operands["operation"]
+                .as_str()
+                .expect("verified operation");
+            let Some(policy) = self.path_policy(workflow, operation)? else {
+                continue;
+            };
+            opcode.operands["protected_path_policy"] = policy;
+        }
+        let decisions = decisions(ir);
+        for call in ir.opcodes.iter().filter(|op| op.op == "call") {
+            let operation = call.operands["operation"]
+                .as_str()
+                .expect("verified operation");
+            if is_remote_mutation(operation) {
+                self.check_mutation(workflow, call, deciding_call(call, &decisions), operation)
+                    .map_err(|error| format!("{}: {error}", call.path))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn path_policy(&self, workflow: &WorkflowPolicy, operation: &str) -> Result<Option<Value>> {
+        if !is_remote_mutation(operation) {
+            return Ok(None);
+        }
+        let package_paths = self
+            .package_policy(operation)
+            .map(|policy| &policy.protected_paths);
+        let paths: BTreeSet<_> = workflow
+            .protected_paths
+            .iter()
+            .chain(package_paths.into_iter().flatten())
+            .collect();
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        if !matches!(operation, "@af/git@1.merge@1" | "@af/git@1.open_pr@1") {
+            return Err(format!(
+                "{operation} cannot prove a cumulative diff for signed path policy"
+            ));
+        }
+        let group = workflow.protected_group.as_deref().unwrap_or("ci_owners");
+        if self.owners.get(group).is_none_or(BTreeSet::is_empty) {
+            return Err(format!(
+                "signed protected group `{group}` has no eligible principals"
+            ));
+        }
+        Ok(Some(json!({"patterns": paths, "require_group": group})))
+    }
+
+    fn check_mutation(
+        &self,
+        workflow: &WorkflowPolicy,
+        call: &Opcode,
+        decision: Option<&Opcode>,
+        operation: &str,
+    ) -> Result<()> {
+        let path_policy = self
+            .path_policy(workflow, operation)?
+            .unwrap_or(Value::Null);
+        if call.operands["protected_path_policy"] != path_policy {
+            return Err("mutation lacks its signed protected path obligation".into());
+        }
+        if let Some(decision) = decision {
+            let binding = &decision.operands["consumer_binding"];
+            let args = call.operands["args"]
+                .as_object()
+                .expect("verified call arguments");
+            if binding["op_id"] != operation
+                || binding["args"]
+                    .as_object()
+                    .is_none_or(|bound| bound.len() != args.len())
+                || args.iter().any(|(name, value)| {
+                    binding["args"][name]["type"] != value["ty"]
+                        || binding["args"][name]["expression"] != value["expression"]
+                })
+            {
+                return Err("mutation lacks its exact signed decision binding".into());
+            }
+            self.check_decision(workflow, &decision.operands["authority"])?;
+        } else {
+            return Err("mutation requires a decision satisfying signed workflow policy".into());
+        }
+        Ok(())
+    }
+
     /// Check signed ceilings on freshly verified instructions.
     pub fn check_program(&self, ir: &Ir, allowed_repos: Option<&[String]>) -> Result<()> {
         let workflow = self
@@ -199,6 +293,7 @@ impl VerifiedTrust {
             .filter(|opcode| opcode.op == "let")
             .map(|opcode| (opcode.path.as_str(), &opcode.operands["expression"]))
             .collect();
+        let decisions = decisions(ir);
         for opcode in &ir.opcodes {
             let operation = match opcode.op.as_str() {
                 "decide" => "@std/control@1.decide@1",
@@ -245,6 +340,15 @@ impl VerifiedTrust {
                     ));
                 }
             }
+            if is_remote_mutation(operation) {
+                self.check_mutation(
+                    workflow,
+                    opcode,
+                    deciding_call(opcode, &decisions),
+                    operation,
+                )
+                .map_err(|error| format!("{}: {error}", opcode.path))?;
+            }
             let ceiling = self.operation_ceiling(operation)?;
             let completion = if opcode.op == "decide" {
                 Trust::HumanSigned
@@ -287,17 +391,22 @@ impl VerifiedTrust {
         Ok(())
     }
 
+    fn package_policy(&self, id: &str) -> Option<&PackagePolicy> {
+        let (package, _) = id.rsplit_once('.')?;
+        let (namespace, _) = package.split_once('/')?;
+        self.body
+            .packages
+            .get(package)
+            .or_else(|| self.body.packages.get(&format!("{namespace}/*")))
+    }
+
     fn operation_ceiling(&self, id: &str) -> Result<&PackagePolicy> {
         let (package, operation) = id.rsplit_once('.').ok_or("operation lacks package")?;
-        let (namespace, _) = package.split_once('/').ok_or("operation lacks namespace")?;
         let (name, version) = operation
             .rsplit_once('@')
             .ok_or("operation lacks version")?;
         let ceiling = self
-            .body
-            .packages
-            .get(package)
-            .or_else(|| self.body.packages.get(&format!("{namespace}/*")))
+            .package_policy(id)
             .ok_or_else(|| format!("{id} has no signed package ceiling"))?;
         let effect = match (package, name) {
             ("@std/control@1", "decide") | (catalog::REVIEW, _) => EffectClass::Pure,
@@ -366,6 +475,54 @@ impl VerifiedTrust {
         }
         Ok(())
     }
+}
+
+fn decisions(ir: &Ir) -> BTreeMap<&str, &Opcode> {
+    ir.opcodes
+        .iter()
+        .filter(|op| op.op == "decide")
+        .map(|op| (op.path.as_str(), op))
+        .collect()
+}
+
+fn deciding_call<'a>(call: &Opcode, decisions: &BTreeMap<&str, &'a Opcode>) -> Option<&'a Opcode> {
+    decisions
+        .get(call.operands["endorse_with"]["ref"].as_str()?)
+        .copied()
+}
+
+/// Enforce the compiled sink obligation before consuming the bound receipt.
+/// The sink must supply independently recomputed cumulative paths for the
+/// exact repository, base, head and diff digest in the consumer binding.
+pub fn check_protected_paths(
+    call: &Opcode,
+    receipt_authority: &Value,
+    verified_paths: Option<&[String]>,
+) -> Result<()> {
+    let policy = &call.operands["protected_path_policy"];
+    if policy.is_null() {
+        return Ok(());
+    }
+    let paths = verified_paths.ok_or("signed path policy requires a verified cumulative diff")?;
+    let patterns = policy["patterns"]
+        .as_array()
+        .ok_or("invalid protected path patterns")?;
+    let group = policy["require_group"]
+        .as_str()
+        .ok_or("invalid protected group")?;
+    for pattern in patterns {
+        let glob = path_glob(pattern.as_str().ok_or("invalid protected path pattern")?)?;
+        if paths.iter().any(|path| glob.is_match(path))
+            && !["require_groups", "all_of_groups"].into_iter().any(|key| {
+                receipt_authority[key]
+                    .as_array()
+                    .is_some_and(|groups| groups.iter().any(|required| required == group))
+            })
+        {
+            return Err(format!("protected paths require signed group `{group}`"));
+        }
+    }
+    Ok(())
 }
 
 fn verify_directory(
@@ -463,13 +620,18 @@ fn verify_directory(
         .collect())
 }
 
+fn path_glob(pattern: &str) -> Result<globset::GlobMatcher> {
+    globset::GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .backslash_escape(false)
+        .build()
+        .map(|glob| glob.compile_matcher())
+        .map_err(|_| format!("invalid protected path glob `{pattern}`"))
+}
+
 fn check_paths(patterns: &BTreeSet<String>) -> Result<()> {
-    for path in patterns {
-        globset::GlobBuilder::new(path)
-            .literal_separator(true)
-            .backslash_escape(false)
-            .build()
-            .map_err(|_| format!("invalid protected path glob `{path}`"))?;
+    for pattern in patterns {
+        path_glob(pattern)?;
     }
     Ok(())
 }

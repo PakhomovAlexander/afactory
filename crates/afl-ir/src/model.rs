@@ -162,6 +162,8 @@ pub(crate) struct Bound {
     pub active_ms: u64,
     pub wait_ms: u64,
     pub agent_attempts: u64,
+    #[serde(skip)]
+    pub steps: u64,
 }
 
 impl Bound {
@@ -170,6 +172,7 @@ impl Bound {
             self.active_ms.checked_add(rhs.active_ms),
             self.wait_ms.checked_add(rhs.wait_ms),
             self.agent_attempts.checked_add(rhs.agent_attempts),
+            self.steps.checked_add(rhs.steps),
             span,
         )
     }
@@ -179,6 +182,7 @@ impl Bound {
             self.active_ms.checked_mul(count),
             self.wait_ms.checked_mul(count),
             self.agent_attempts.checked_mul(count),
+            self.steps.checked_mul(count),
             span,
         )
     }
@@ -188,6 +192,7 @@ impl Bound {
             active_ms: self.active_ms.max(rhs.active_ms),
             wait_ms: self.wait_ms.max(rhs.wait_ms),
             agent_attempts: self.agent_attempts.max(rhs.agent_attempts),
+            steps: self.steps.max(rhs.steps),
         }
     }
 
@@ -195,13 +200,15 @@ impl Bound {
         active: Option<u64>,
         wait: Option<u64>,
         agents: Option<u64>,
+        steps: Option<u64>,
         span: Span,
     ) -> Result<Self> {
-        match (active, wait, agents) {
-            (Some(active_ms), Some(wait_ms), Some(agent_attempts)) => Ok(Self {
+        match (active, wait, agents, steps) {
+            (Some(active_ms), Some(wait_ms), Some(agent_attempts), Some(steps)) => Ok(Self {
                 active_ms,
                 wait_ms,
                 agent_attempts,
+                steps,
             }),
             _ => Err(error("E0701", span, "resource bound overflow")),
         }
@@ -292,6 +299,29 @@ impl SourceMap {
             .values()
             .next()
             .map(|location| location.file.as_str())
+    }
+}
+
+impl Opcode {
+    /// A named AFL step, including lowered inline approval and parallel arms.
+    pub fn is_step(&self) -> bool {
+        !self
+            .path
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with('$'))
+            && matches!(
+                self.op.as_str(),
+                "call"
+                    | "decide"
+                    | "parallel"
+                    | "branch"
+                    | "match"
+                    | "revise"
+                    | "for"
+                    | "for_each"
+                    | "subflow"
+            )
     }
 }
 

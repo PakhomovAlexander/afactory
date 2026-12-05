@@ -17,7 +17,7 @@ These commands work in an empty directory with no AF Store or Provider.
 
 Run `af help lang --json` for the generated command reference and file effects.
 Run `af lang help` for the seven offline verifier gates and feature availability.
-`af lang help hook --json` lists hook events and their stages in the
+`af lang help hook --json` lists hook events and filters with their availability in the
 [help contract](../../schemas/afl-help-v1.json).
 `af lang explain E0506 --json` describes an authority diagnostic using the
 [explanation contract](../../schemas/afl-explain-v1.json).
@@ -44,6 +44,27 @@ You can initialize an existing directory. If any of the six output paths
 already exists, initialization refuses before writing. Each staged file is
 published without overwriting a concurrent destination. A concurrent conflict
 or I/O failure during publication can leave earlier files in place.
+
+## Workflow hooks and time bounds
+
+Workflow hooks support `on_step_start`, `on_step_complete`, `on_error`,
+`on_decision_requested`, and `on_budget_threshold`. A declaration registers
+when execution reaches it and stays active within the containing block. A
+hook uses the values in scope at registration.
+The first four events accept an empty filter, a Boolean expression, or
+`target: NAME`. A decision target identifies a unique decision.
+A budget hook accepts a Boolean expression over the reserved and settled
+percentage, such as `percent >= 90`. With an empty filter it uses the
+configured budget threshold or the cost ceiling by default. Each budget hook
+fires at most once. Hooks do not trigger other hooks.
+
+Gate 6 accounts for hook calls and agent attempts. It conservatively charges
+step hooks for every possible step, including steps in bounded loops and
+parallel arms. A hook targeting a decision outside loops contributes at most
+one invocation.
+Hook bodies cannot wait for a decision. Workflows with zero verified time
+and agent attempts may omit `limits`. Stage 5 defers `on_exhaust`, `on_drain`,
+and `on_timeout` with diagnostic `E0901` in RC1.
 
 ## Locks and local packages
 
@@ -152,6 +173,17 @@ operation and effect ceilings. A signed package must grant `observation` in
 Literal repository arguments must be in the signed workflow's repository set.
 A repository input can use a runtime refinement against `policy.allowed_repos`
 when the supplied policy allowlist is wholly contained in the signed set.
+For PR creation and merge, the compiler embeds the union of signed workflow
+and package protected-path patterns in each applicable call's operands. The
+sink must independently recompute cumulative paths for the receipt's bound
+repository, base, head and diff digest before dispatch. A match requires the
+protected owner's group as a required signer group alongside the existing
+quorum and required groups. For package-only policy the default group is
+`ci_owners`. An ordinary diff can use the signed ordinary quorum, including
+one eligible owner where policy allows it. A mutation that cannot bind a
+cumulative diff is refused when path policy applies. The simulator refuses
+compiled protected-path obligations because it has no independently
+verified repository diff.
 Supply the trust, policy and environment arguments again when checking
 compiled IR under those constraints.
 
