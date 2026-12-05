@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "af-connector"
-version = "0.15.3-rc.9"
+version = "0.15.3"
 dependencies = [
  "af-extension",
  "af-process",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "af-extension"
-version = "0.15.3-rc.9"
+version = "0.15.3"
 dependencies = [
  "af-process",
  "af-redact",
@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "afl-engine"
-version = "0.15.3-rc.9"
+version = "0.15.3"
 dependencies = [
  "af-connector",
  "af-contracts",
@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "afl-ir"
-version = "0.15.3-rc.9"
+version = "0.15.3"
 dependencies = [
  "afl-lang",
  "rustix",
@@ -486,11 +486,11 @@ dependencies = [
 
 [[package]]
 name = "afl-lang"
-version = "0.15.3-rc.9"
+version = "0.15.3"
 
 [[package]]
 name = "afl-sim"
-version = "0.15.3-rc.9"
+version = "0.15.3"
 dependencies = [
  "afl-ir",
  "chrono",
