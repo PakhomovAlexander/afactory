@@ -7,6 +7,11 @@ use serde_json::Value;
 mod engine;
 mod values;
 
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+pub use engine::cost::{AttemptCost, ProviderCosts};
+
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 type Object = BTreeMap<String, Value>;
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -220,6 +225,10 @@ pub struct CaseReport {
     detail: Option<String>,
     outputs: Object,
     counts: Counts,
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+    cost: engine::cost::CostReport,
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     boot_ms: u64,
     utc_ms: i64,
     active_ms: u64,
@@ -289,10 +298,27 @@ impl Suite {
     }
 
     pub fn run(&self, ir: &afl_ir::Ir, seed: u64, faults: bool) -> Vec<CaseReport> {
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
         let plan = engine::Plan::new(ir);
         self.cases
             .iter()
             .map(|case| plan.run(self, case, seed, faults))
+=======
+        self.run_with_costs(ir, seed, faults, ProviderCosts::LocalMocks)
+    }
+
+    pub fn run_with_costs(
+        &self,
+        ir: &afl_ir::Ir,
+        seed: u64,
+        faults: bool,
+        costs: ProviderCosts<'_>,
+    ) -> Vec<CaseReport> {
+        let plan = engine::Plan::new(ir);
+        self.cases
+            .iter()
+            .map(|case| plan.run(self, case, seed, faults, costs))
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
             .collect()
     }
 }
@@ -357,6 +383,17 @@ impl CaseReport {
 }
 
 impl CaseReport {
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+    pub fn paid_budget_verified(&self) -> bool {
+        self.cost.paid_budget_verified
+    }
+
+    pub fn detail(&self) -> Option<&str> {
+        self.detail.as_deref()
+    }
+
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     pub fn failure_summary(&self) -> String {
         format!(
             "{} (seed {}): {}",

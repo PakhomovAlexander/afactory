@@ -2,7 +2,11 @@
 use std::collections::BTreeMap;
 
 use afl_lang::Span;
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
 use serde::Serialize;
+=======
+use serde::{Deserialize, Serialize};
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 use sha2::{Digest, Sha256};
 
 mod authority;
@@ -13,13 +17,24 @@ mod expression;
 mod model;
 pub mod package;
 mod steps;
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+pub mod trust;
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 
 pub use authority::{OwnerGroups, distinct_signers};
 pub use model::{Compilation, Ir, Opcode, SourceMap, Trust, Type, Value};
 
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
 #[derive(Debug, Serialize)]
 pub struct Location {
     file: String,
+=======
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Location {
+    pub(crate) file: String,
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     line: usize,
     col: usize,
     byte_start: usize,
@@ -158,7 +173,11 @@ pub fn compile_with_owners(
     source: &str,
     owners: Option<&OwnerGroups>,
 ) -> std::result::Result<Compilation, Diagnostics> {
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
     compile_resolved(file, source, owners, &BTreeMap::new())
+=======
+    compile_resolved(file, source, owners, &BTreeMap::new(), None)
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 }
 
 fn compile_resolved(
@@ -166,6 +185,10 @@ fn compile_resolved(
     source: &str,
     owners: Option<&OwnerGroups>,
     imports: &BTreeMap<String, String>,
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+    trust: Option<&trust::VerifiedTrust>,
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 ) -> std::result::Result<Compilation, Diagnostics> {
     let source_digest = source_digest(source);
     let result = afl_lang::parse(source)
@@ -177,7 +200,19 @@ fn compile_resolved(
             error(code, e.span, e.message)
         })
         .and_then(|program| {
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
             compiler::compile(&program, file, source, &source_digest, owners, imports)
+=======
+            compiler::compile(
+                &program,
+                file,
+                source,
+                &source_digest,
+                owners,
+                imports,
+                trust,
+            )
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
         });
     result.map_err(|e| {
         let fixes = e

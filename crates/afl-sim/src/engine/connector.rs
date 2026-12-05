@@ -4,6 +4,7 @@ use afl_ir::Opcode;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
 use crate::{Mock, Mode, Object, Result, fail, values};
 
 use super::{Clock, Execution, StepResult, Stop, denied, list, number, object, text};
@@ -13,12 +14,34 @@ pub(super) struct Connector {
     seed: u64,
     faults: bool,
     mutations: BTreeMap<String, Mutation>,
+=======
+use crate::{Mock, Mode, Object, Result, Status, fail, values};
+
+use super::{Clock, Execution, StepResult, Stop, denied, list, number, object, terminal, text};
+
+/// The remote schedules effects at dispatch, independently of the caller's receipt.
+pub(super) struct Connector {
+    seed: u64,
+    faults: bool,
+    mutations: BTreeMap<String, Vec<Mutation>>,
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 }
 
 struct Mutation {
     operation: String,
     args: Object,
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
     result: Value,
+=======
+    response: Value,
+    commit_at: u64,
+}
+
+enum Reconciliation {
+    Committed { response: Value, at: u64 },
+    Absent,
+    AmbiguousEffect,
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 }
 
 impl Connector {
@@ -30,6 +53,7 @@ impl Connector {
         }
     }
 
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
     pub(super) fn commits(&self) -> u64 {
         self.mutations.len() as u64
     }
@@ -55,6 +79,30 @@ impl Connector {
     }
 
     fn drops_completion(&self, frame: &str) -> bool {
+=======
+    pub(super) fn commits(&self, now: u64) -> u64 {
+        self.mutations
+            .values()
+            .flatten()
+            .filter(|mutation| mutation.commit_at <= now)
+            .count() as u64
+    }
+
+    fn dispatch(&mut self, frame: &str, mutation: Mutation, timed_out: bool) {
+        if timed_out && !self.allow_late_completion(frame) {
+            // This remote schedule confirms cancellation before commit.
+            return;
+        }
+        // Deliberately do not deduplicate here. A scheduler that dispatches again
+        // while the first request can still commit must be visible to the oracle.
+        self.mutations
+            .entry(frame.into())
+            .or_default()
+            .push(mutation);
+    }
+
+    fn allow_late_completion(&self, frame: &str) -> bool {
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
         if !self.faults {
             return false;
         }
@@ -65,6 +113,7 @@ impl Connector {
         hash.finalize()[0] < 128
     }
 
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
     fn recover(&self, frame: &str, operation: &str, args: &Object) -> Result<Value> {
         let mutation = self
             .mutations
@@ -77,6 +126,23 @@ impl Connector {
                 )
             })?;
         Ok(mutation.result.clone())
+=======
+    fn reconcile(&self, frame: &str, operation: &str, args: &Object, now: u64) -> Reconciliation {
+        match self.mutations.get(frame).map(Vec::as_slice) {
+            None => Reconciliation::Absent,
+            Some([mutation])
+                if mutation.operation == operation
+                    && mutation.args == *args
+                    && mutation.commit_at <= now =>
+            {
+                Reconciliation::Committed {
+                    response: mutation.response.clone(),
+                    at: mutation.commit_at,
+                }
+            }
+            Some(_) => Reconciliation::AmbiguousEffect,
+        }
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     }
 }
 
@@ -99,6 +165,7 @@ impl Execution<'_> {
         let timeout = number(&timing["timeout_ms"]);
         let latency = mock.latency_ms.unwrap_or(0);
         let capped = grace.map_or(timeout, |grace| grace.min(timeout));
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
         let optional_absent = grace.is_some() && (mock.present == Some(false) || latency > capped);
 
         // Refuse bad output before recording a simulated external commit.
@@ -108,6 +175,23 @@ impl Execution<'_> {
             output(mock, operands, frame, self.suite.mocks_mode)?
         };
         self.check_limits()?;
+=======
+        // Grace can discard a read result. A dispatched mutation must settle
+        // through the timeout path even when the optional deadline comes first.
+        let optional_absent =
+            grace.is_some() && (mock.present == Some(false) || !mutable && latency > capped);
+        let timed_out = latency > capped;
+        let wait = latency.min(capped);
+        let reconcile_timeout = number(&timing["reconcile_timeout_ms"]);
+        let reconcilable = mutable && reconcile_timeout > 0;
+        let cancel_grace = number(&timing["cancel_grace_ms"]);
+        let lose_completion = reconcilable && self.connector.allow_late_completion(frame);
+        let retries = grace.map_or_else(|| number(&timing["retries"]), |_| 0);
+
+        // Keep the raw fixture response until the caller actually observes it.
+        let response = mock.value.clone().unwrap_or_else(|| json!(mock.fields));
+        self.check_call_start(agent, wait)?;
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
         let endorsed = &operands["endorse_with"];
         if !endorsed.is_null() {
             let receipt = super::eval(endorsed, scope, frame)?;
@@ -123,6 +207,7 @@ impl Execution<'_> {
                 self.event(frame, "receipt_consumed");
             }
         }
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
         let timed_out = latency > timeout;
         let retries = if timed_out && grace.is_none() {
             number(&timing["retries"])
@@ -170,6 +255,159 @@ impl Execution<'_> {
         }
         self.event(frame, "call_completed");
         Ok(result)
+=======
+        for attempt in 0..=retries {
+            self.check_call_start(agent, wait)?;
+            let cost = if agent {
+                let cost = self
+                    .costs
+                    .ceiling(args.get("provider").and_then(Value::as_str))?;
+                self.ledger.reserve(
+                    self.plan.ops["$limits"].operands["max_cost_usd"].as_u64(),
+                    cost,
+                )?;
+                Some(cost)
+            } else {
+                None
+            };
+            self.report.counts.effect_calls += 1;
+            self.report.counts.agent_attempts += u64::from(agent);
+            self.event(frame, "call_started");
+
+            if mutable && !optional_absent && mock.error.is_none() {
+                let commit_at = self
+                    .clock
+                    .boot
+                    .checked_add(latency)
+                    .ok_or_else(|| fail("E0803", "remote commit time overflow"))?;
+                self.connector.dispatch(
+                    frame,
+                    Mutation {
+                        operation: operation.into(),
+                        args: args.clone(),
+                        response: response.clone(),
+                        commit_at,
+                    },
+                    timed_out,
+                );
+            }
+
+            self.call_time(wait)?;
+            if let Some(cost) = cost
+                && !timed_out
+                && !optional_absent
+            {
+                self.ledger.settle(cost);
+            }
+            if optional_absent {
+                self.event(frame, "optional_absent");
+                return Ok(Value::Null);
+            }
+
+            let (error, needs_reconciliation) = if timed_out {
+                self.event(frame, "call_timed_out");
+                let cancellation = self.call_time(cancel_grace);
+                if mutable && !reconcilable {
+                    return Err(ambiguous(frame));
+                }
+                cancellation?;
+                (
+                    denied("E0702", format!("{frame}: call timed out")),
+                    reconcilable,
+                )
+            } else if let Some(code) = &mock.error {
+                self.event(frame, "call_failed");
+                let error = denied(code, format!("{frame}: mock returned an error"));
+                if !retryable_error(code) {
+                    return Err(error);
+                }
+                (error, reconcilable && attempt < retries)
+            } else {
+                if mutable {
+                    self.event(frame, "remote_committed");
+                }
+                if !lose_completion {
+                    let result = output(response, operands, frame, self.suite.mocks_mode)?;
+                    self.event(frame, "call_completed");
+                    return Ok(result);
+                }
+                self.event(frame, "completion_lost");
+                (ambiguous(frame), true)
+            };
+
+            if needs_reconciliation {
+                self.check_call_start(false, reconcile_timeout)?;
+                self.event(frame, "reconcile_started");
+                self.call_time(reconcile_timeout)?;
+                match self
+                    .connector
+                    .reconcile(frame, operation, &args, self.clock.boot)
+                {
+                    Reconciliation::Committed { response, at } => {
+                        if timed_out {
+                            self.event_at(frame, "remote_committed", at);
+                        }
+                        let result = output(response, operands, frame, self.suite.mocks_mode)?;
+                        self.report.counts.fault_reconciliations += 1;
+                        self.event(frame, "remote_reconciled");
+                        return Ok(result);
+                    }
+                    Reconciliation::Absent => self.event(frame, "remote_absent"),
+                    Reconciliation::AmbiguousEffect => {
+                        self.event(frame, "reconcile_timed_out");
+                        self.call_time(cancel_grace)?;
+                        self.event(frame, "remote_ambiguous");
+                        return Err(ambiguous(frame));
+                    }
+                }
+            }
+            if attempt == retries {
+                return Err(error);
+            }
+            self.check_call_start(agent, wait)?;
+            self.event(frame, "retry_backoff");
+            self.call_time(number(&timing["retry_backoff_ms"]))?;
+        }
+        unreachable!("at least one call attempt")
+    }
+
+    fn check_call_start(&self, agent: bool, elapsed: u64) -> StepResult<()> {
+        self.check_limits()?;
+        let limits = &self.plan.ops["$limits"].operands;
+        if agent && self.report.counts.agent_attempts >= number(&limits["bound"]["agent_attempts"])
+        {
+            return Err(denied("E0701", "agent attempt bound exceeded"));
+        }
+        if elapsed > 0
+            && let Some((0, key)) = self.call_budget()
+        {
+            return Err(denied("E0701", format!("{key} exceeded")));
+        }
+        Ok(())
+    }
+
+    fn call_budget(&self) -> Option<(u64, &'static str)> {
+        let limits = &self.plan.ops["$limits"].operands;
+        [
+            ("max_wall_ms", self.clock.boot),
+            ("max_active_wall_ms", self.clock.active),
+        ]
+        .into_iter()
+        .filter_map(|(key, used)| Some((limits[key].as_u64()?.saturating_sub(used), key)))
+        .min_by_key(|(remaining, _)| *remaining)
+    }
+
+    fn call_time(&mut self, elapsed: u64) -> StepResult<()> {
+        self.check_limits()?;
+        if let Some((remaining, key)) = self.call_budget()
+            && elapsed > remaining
+        {
+            self.clock.advance(remaining, true)?;
+            return Err(denied("E0701", format!("{key} exceeded")));
+        }
+        self.clock.advance(elapsed, true)?;
+        Ok(())
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     }
 
     pub(super) fn parallel(&mut self, op: &Opcode, scope: &Object) -> StepResult<Value> {
@@ -207,9 +445,27 @@ impl Execution<'_> {
                 Ok(value) => {
                     result.insert(name, value);
                 }
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
                 Err(Stop::Terminal { .. }) if operands["fail_fast"] == false && grace.is_some() => {
                     result.insert(name, Value::Null);
                 }
+=======
+                Err(Stop::Terminal {
+                    status: Status::Failed,
+                    ref code,
+                    ..
+                }) if operands["fail_fast"] == false
+                    && grace.is_some()
+                    && code.as_deref() != Some("E0701") =>
+                {
+                    result.insert(name, Value::Null);
+                }
+                Err(error) if matches!(&error, Stop::Terminal { code, .. } if code.as_deref() == Some("E0701")) =>
+                {
+                    first_error = Some(error);
+                    break;
+                }
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
                 Err(error) => {
                     first_error.get_or_insert(error);
                     if operands["fail_fast"] == true {
@@ -231,6 +487,26 @@ impl Execution<'_> {
     }
 }
 
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+fn ambiguous(frame: &str) -> Stop {
+    terminal(
+        Status::Escalated,
+        None,
+        Some(format!("{frame}: AmbiguousEffect")),
+    )
+}
+
+fn retryable_error(code: &str) -> bool {
+    // AFL diagnostics are terminal refusals. Other connector errors are
+    // retryable unless the mock marks the error as non-retryable.
+    code != "non_retryable"
+        && !code.strip_prefix("E0").is_some_and(|digits| {
+            digits.len() == 3 && digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 fn validate_call(mock: &Mock, frame: &str, args: &Object, optional: bool) -> Result<()> {
     if mock.decision.is_some()
         || mock.signers.is_some()
@@ -273,6 +549,7 @@ fn validate_call(mock: &Mock, frame: &str, args: &Object, optional: bool) -> Res
     Ok(())
 }
 
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
 fn output(mock: &Mock, operands: &Value, frame: &str, mode: Mode) -> Result<Value> {
     let ty = &operands["result_type"];
     let operation = text(&operands["operation"]);
@@ -286,6 +563,18 @@ fn output(mock: &Mock, operands: &Value, frame: &str, mode: Mode) -> Result<Valu
         }
         None => mock.fields.clone(),
     };
+=======
+fn output(response: Value, operands: &Value, frame: &str, mode: Mode) -> Result<Value> {
+    let ty = &operands["result_type"];
+    let operation = text(&operands["operation"]);
+    if !response.is_object() {
+        return Err(fail(
+            "E0803",
+            format!("{frame}: optional value must be a record"),
+        ));
+    }
+    let mut fields = object(response);
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     // Wire observations in the normative fixtures include these connector
     // acknowledgments. Their projections are intentionally absent from the IR result.
     let extra = match operation {
@@ -337,3 +626,9 @@ fn output(mock: &Mock, operands: &Value, frame: &str, mode: Mode) -> Result<Valu
     }
     Ok(output)
 }
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+
+#[cfg(test)]
+mod tests;
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea

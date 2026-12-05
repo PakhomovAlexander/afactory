@@ -23,7 +23,10 @@ any af command ([design](design/tui.md)).
 ## Do a job
 
 - [Scaffold and lock an offline AFL workflow](../crates/afl-ir/README.md).
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
 - [Publish AFL Git changes and verify signed PR reports offline](afl-publication.md).
+=======
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 - [Run a Task](tasks.md), then use the [agent loop](agents.md) to plan, inspect findings,
   verify and deliver it.
 - [Connect a Provider](providers.md) before work that spends tokens.

@@ -22,7 +22,11 @@ pub(super) enum WasmTarget {
     Wasm32Wasip2,
 }
 
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+=======
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum Target {
     Python {

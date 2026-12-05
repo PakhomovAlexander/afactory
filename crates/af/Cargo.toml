@@ -12,7 +12,10 @@ name = "af"
 path = "src/main.rs"
 
 [dependencies]
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
 afl-engine = { path = "../afl-engine" }
+=======
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 afl-ir = { path = "../afl-ir" }
 afl-sim = { path = "../afl-sim" }
 af-check = { path = "../af-check" }
@@ -82,6 +85,7 @@ devrec = { path = "../../scripts/vendor/devrec" }
 serde_json = "1.0.149"
 
 [dev-dependencies]
+ed25519-dalek = "2.2.0"
 devrec = { path = "../../scripts/vendor/devrec" }
 jsonschema = { version = "0.58.4", default-features = false }
 # A real CommonMark and GFM parser: the human report export is judged by what it renders.

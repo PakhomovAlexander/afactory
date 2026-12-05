@@ -2,7 +2,11 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use afl_ir::package::{self, LockMode};
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
 use afl_sim::{CaseReport, Suite};
+=======
+use afl_sim::{CaseReport, ProviderCosts, Suite};
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 use clap::Args;
 use serde::Serialize;
 
@@ -14,11 +18,24 @@ pub(crate) struct TestArgs {
     /// Inject deterministic loss of simulated remote completion receipts
     #[arg(long)]
     faults: bool,
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+    /// Check pinned attempt ceilings offline instead of using symbolic zero-cost mocks
+    #[arg(long)]
+    env: Option<PathBuf>,
+    /// Require --env and a verified simulated paid budget for every case
+    #[arg(long)]
+    require_verified_budget: bool,
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     /// Inclusive seed range, in N..M form
     #[arg(long, default_value = "1..1", value_parser = seed_range)]
     seed: RangeInclusive<u64>,
     /// Print step selectors and result fields for authoring mocks
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
     #[arg(long, conflicts_with_all = ["faults", "seed"])]
+=======
+    #[arg(long, conflicts_with_all = ["faults", "seed", "env", "require_verified_budget"])]
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     scaffold_mocks: bool,
     /// Print a machine-readable report
     #[arg(long)]
@@ -39,6 +56,11 @@ fn seed_range(text: &str) -> Result<RangeInclusive<u64>, String> {
 #[derive(Serialize)]
 struct Report {
     schema: &'static str,
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+    cost_mode: &'static str,
+    paid_budget_verified: bool,
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     faults: bool,
     seed_start: u64,
     seed_end: u64,
@@ -153,6 +175,11 @@ pub(super) fn dev(file: &Path, json: bool) -> i32 {
     run(&TestArgs {
         files: vec![file.to_path_buf()],
         faults: false,
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+        env: None,
+        require_verified_budget: false,
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
         seed: 1..=1,
         scaffold_mocks: false,
         json,
@@ -178,8 +205,40 @@ pub(super) fn run(args: &TestArgs) -> i32 {
         );
         return 0;
     }
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
     let mut report = Report {
         schema: "afl/sim-test-report@1",
+=======
+    if args.require_verified_budget && args.env.is_none() {
+        return super::fail(
+            "test",
+            &args.files[0],
+            args.json,
+            "--require-verified-budget requires --env with explicit provider ceilings",
+            3,
+        );
+    }
+    let pins = match args
+        .env
+        .as_deref()
+        .map(super::config::simulation_costs)
+        .transpose()
+    {
+        Ok(pins) => pins,
+        Err(error) => return super::fail("test", &args.files[0], args.json, &error, 3),
+    };
+    let costs = pins
+        .as_ref()
+        .map_or(ProviderCosts::LocalMocks, ProviderCosts::Pinned);
+    let mut report = Report {
+        schema: "afl/sim-test-report@2",
+        cost_mode: if pins.is_some() {
+            "pinned_ceilings"
+        } else {
+            "symbolic_local_mocks"
+        },
+        paid_budget_verified: false,
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
         faults: args.faults,
         seed_start: *args.seed.start(),
         seed_end: *args.seed.end(),
@@ -198,7 +257,11 @@ pub(super) fn run(args: &TestArgs) -> i32 {
         match load(path) {
             Ok((suite, ir)) => {
                 for seed in args.seed.clone() {
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
                     for case in suite.run(&ir, seed, args.faults) {
+=======
+                    for case in suite.run_with_costs(&ir, seed, args.faults, costs) {
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
                         if case.passed {
                             report.passed += 1;
                         } else {
@@ -219,6 +282,16 @@ pub(super) fn run(args: &TestArgs) -> i32 {
         }
         report.suites.push(entry);
     }
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+    report.paid_budget_verified = load_exit == 0
+        && report.passed > 0
+        && report
+            .suites
+            .iter()
+            .flat_map(|suite| &suite.cases)
+            .all(CaseReport::paid_budget_verified);
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     if args.json {
         println!(
             "{}",
@@ -232,6 +305,26 @@ pub(super) fn run(args: &TestArgs) -> i32 {
             for case in suite.cases.iter().filter(|case| !case.passed) {
                 eprintln!("{}", crate::terminal_text(&case.failure_summary()));
             }
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+            if pins.is_some() {
+                for detail in suite
+                    .cases
+                    .iter()
+                    .filter(|case| case.passed && !case.paid_budget_verified())
+                    .filter_map(CaseReport::detail)
+                {
+                    eprintln!("{}", crate::terminal_text(detail));
+                }
+            }
+        }
+        if pins.is_none() {
+            println!("Symbolic simulation with zero-cost local mocks. Paid budget unverified.");
+        } else if report.paid_budget_verified {
+            println!("Simulated paid budget verified against pinned provider ceilings.");
+        } else {
+            println!("Simulated paid budget unverified. See the case evidence in --json.");
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
         }
         println!("{} passed, {} failed", report.passed, report.failed);
     }
@@ -239,6 +332,11 @@ pub(super) fn run(args: &TestArgs) -> i32 {
         load_exit
     } else if report.failed > 0 {
         2
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+    } else if args.require_verified_budget && !report.paid_budget_verified {
+        3
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     } else {
         0
     }

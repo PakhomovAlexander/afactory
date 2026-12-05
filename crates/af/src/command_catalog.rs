@@ -545,6 +545,7 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ("af doctor", READS),
     ("af help", READS),
     ("af schema show", READS),
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
     (
         "af lang merge",
         Effects {
@@ -556,6 +557,8 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ("af lang run-report attach", READS),
     ("af lang run-report preimage", READS),
     ("af lang run-report verify", READS),
+=======
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     // The offline AFL commands dispatch before AF's self-management and Store setup.
     ("af lang init", writes(&[(Files, None)])),
     ("af lang pkg lock", writes(&[(Files, None)])),
@@ -570,6 +573,7 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ("af lang pkg export", READS),
     ("af lang pkg mirror", READS),
     ("af lang pkg import", READS),
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
     ("af lang trust-dev-init", writes(&[(Files, None)])),
     ("af lang auth-challenge", writes(&[(Store, None)])),
     ("af lang pin", writes(&[(Store, None)])),
@@ -578,6 +582,8 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ("af lang wait", READS),
     ("af lang decide", writes(&[(Store, Some("--choice"))])),
     ("af lang resume", writes(&[(Store, None)])),
+=======
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     ("af lang restart", READS),
     ("af project show", READS),
     ("af report record", writes(&[(Machine, None)])),

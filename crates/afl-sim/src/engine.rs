@@ -11,10 +11,18 @@ use crate::{
 
 mod authority;
 mod connector;
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+pub(crate) mod cost;
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 mod selectors;
 
 use authority::Receipt;
 use connector::Connector;
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+use cost::{Ledger, ProviderCosts};
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 
 pub(super) struct Plan<'a> {
     ir: &'a Ir,
@@ -34,12 +42,28 @@ impl<'a> Plan<'a> {
         Self { ir, blocks, ops }
     }
 
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
     pub fn run(&self, suite: &Suite, case: &Case, seed: u64, faults: bool) -> CaseReport {
+=======
+    pub fn run(
+        &self,
+        suite: &Suite,
+        case: &Case,
+        seed: u64,
+        faults: bool,
+        costs: ProviderCosts<'_>,
+    ) -> CaseReport {
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
         let mut run = Execution {
             plan: self,
             suite,
             case,
             connector: Connector::new(seed, faults),
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+            costs,
+            ledger: Ledger::default(),
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
             clock: Clock::default(),
             iterations: BTreeMap::new(),
             hooks: Vec::new(),
@@ -56,6 +80,10 @@ impl<'a> Plan<'a> {
                 detail: None,
                 outputs: Object::new(),
                 counts: Counts::default(),
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+                cost: cost::CostReport::default(),
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
                 boot_ms: 0,
                 utc_ms: 0,
                 active_ms: 0,
@@ -94,7 +122,11 @@ impl<'a> Plan<'a> {
                 .failures
                 .push(fail("E0802", format!("unused mock {selector}")));
         }
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
         run.report.counts.remote_mutations = run.connector.commits();
+=======
+        run.report.counts.remote_mutations = run.connector.commits(run.clock.boot);
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
         run.report.boot_ms = run.clock.boot;
         run.report.active_ms = run.clock.active;
         run.report.utc_ms = run.clock.utc();
@@ -105,6 +137,14 @@ impl<'a> Plan<'a> {
             event.sequence = sequence;
         }
         run.report.assert(&case.expect);
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+        run.report.cost = run.ledger.report(
+            matches!(costs, ProviderCosts::Pinned(_))
+                && run.report.passed
+                && run.report.status == Status::Succeeded,
+        );
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
         run.report
     }
 }
@@ -138,6 +178,11 @@ struct Execution<'a> {
     suite: &'a Suite,
     case: &'a Case,
     connector: Connector,
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+    costs: ProviderCosts<'a>,
+    ledger: Ledger,
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     clock: Clock,
     iterations: BTreeMap<String, selectors::Occurrence>,
     hooks: Vec<&'a Opcode>,
@@ -286,9 +331,19 @@ impl<'a> Execution<'a> {
     }
 
     fn event(&mut self, step: &str, kind: &'static str) {
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
         self.report.events.push(Event {
             sequence: self.report.events.len(),
             boot_ms: self.clock.boot,
+=======
+        self.event_at(step, kind, self.clock.boot);
+    }
+
+    fn event_at(&mut self, step: &str, kind: &'static str, boot_ms: u64) {
+        self.report.events.push(Event {
+            sequence: self.report.events.len(),
+            boot_ms,
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
             step: step.into(),
             kind,
         });

@@ -187,7 +187,11 @@ pub(crate) fn operation(package: &str, name: &str, version: &str) -> Option<Oper
                 ],
                 &[("commit_sha", SHA)],
             )
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
             .mutation(true, false);
+=======
+            .mutation(true, true);
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
             op.optional = &["review_summary"];
             op
         }

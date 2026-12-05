@@ -19,6 +19,14 @@ workflow quick_pr_check {
     head_sha: git.Sha
   }
 
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
+=======
+  policy {
+    max_dev_rounds: Int<1..3>
+    max_research_experiments: Int<1..6>
+  }
+
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
   limits {
     max_active_wall: 1h
     max_wall: 26h

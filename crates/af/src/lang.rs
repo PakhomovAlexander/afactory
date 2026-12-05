@@ -1,3 +1,4 @@
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
 //! AFL commands. Dispatch before legacy self-management and storage setup.
 
 use std::path::PathBuf;
@@ -12,6 +13,24 @@ mod lifecycle;
 mod run_report;
 mod scaffold;
 mod simulation;
+=======
+//! Offline AFL commands. Dispatch before self-management and storage setup.
+
+use std::{io::Read, os::unix::fs::OpenOptionsExt, path::PathBuf};
+
+use afl_ir::{
+    package::{self, LoadError, LoadedSource, LockMode},
+    trust::VerifiedTrust,
+};
+use clap::{Args, Subcommand, ValueEnum};
+
+mod compiled;
+mod config;
+mod guide;
+mod scaffold;
+mod simulation;
+mod trust;
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
@@ -22,9 +41,15 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: PackageCommand,
     },
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
     /// Verify an AFL source file offline, like check
     Validate(ValidateArgs),
     /// Verify an AFL source file offline
+=======
+    /// Verify AFL source or compiled identity IR offline, like check
+    Validate(ValidateArgs),
+    /// Verify AFL source or compiled identity IR offline
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     Check(SourceArgs),
     /// Verify offline and print identity IR with its source map as JSON
     Compile(SourceArgs),
@@ -54,6 +79,7 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
     /// Create a disposable development trust document
     TrustDevInit(lifecycle::TrustDevInit),
     /// Issue a single-use requester challenge for exact inputs
@@ -70,6 +96,8 @@ pub(crate) enum Command {
     Decide(lifecycle::Decide),
     /// Revalidate the pin and replay the run
     Resume(lifecycle::Resume),
+=======
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     /// Report availability of restarting a live run
     Restart {
         /// ID of the run requested for restart
@@ -84,6 +112,7 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
     /// Apply or reconcile a prepared and signed GitHub merge on the publication host
     Merge(Box<run_report::Merge>),
     /// Create and verify portable signed AFL publication evidence
@@ -91,6 +120,8 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: run_report::Command,
     },
+=======
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 }
 
 #[derive(Debug, Args)]
@@ -165,9 +196,21 @@ pub(crate) struct SourceArgs {
     /// Read an offline environment file without resolving credentials
     #[arg(long)]
     env: Option<PathBuf>,
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
     /// Trust file input refused pending authenticated machine admission
     #[arg(long)]
     trust: Option<PathBuf>,
+=======
+    /// Authenticate and apply an offline signed trust file
+    #[arg(long)]
+    trust: Option<PathBuf>,
+    /// Owner-provisioned anchor file when the machine has no anchor
+    #[arg(long, requires_all = ["trust", "trust_anchor_digest"])]
+    trust_anchor: Option<PathBuf>,
+    /// Independently obtained SHA-256 digest of the owner anchor file
+    #[arg(long, requires = "trust_anchor")]
+    trust_anchor_digest: Option<String>,
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -180,6 +223,7 @@ enum Optimizer {
 
 pub(crate) fn run(command: &Command) -> i32 {
     match command {
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
         Command::TrustDevInit(args) => lifecycle::trust_dev_init(args),
         Command::AuthChallenge(args) => lifecycle::auth_challenge(args),
         Command::Pin(args) => lifecycle::pin(args),
@@ -188,6 +232,8 @@ pub(crate) fn run(command: &Command) -> i32 {
         Command::Wait(args) => lifecycle::observe(args, "wait"),
         Command::Decide(args) => lifecycle::decide(args),
         Command::Resume(args) => lifecycle::resume(args),
+=======
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
         Command::Init(args) => init(args),
         Command::Test(args) => simulation::run(args),
         Command::Pkg {
@@ -224,8 +270,11 @@ pub(crate) fn run(command: &Command) -> i32 {
             deferred(&args.arg, args.json, feature, "Stage 5")
         }
         Command::Compile(args) => verify(args, "compile"),
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
         Command::Merge(args) => run_report::merge(args),
         Command::RunReport { command } => run_report::run(command),
+=======
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     }
 }
 
@@ -307,6 +356,7 @@ fn verify(args: &SourceArgs, verb: &str) -> i32 {
     if !matches!(args.opt, Optimizer::None) {
         return deferred(&args.file, args.json, "optimizing IR", "Stage 6");
     }
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
     if args.trust.is_some() {
         return fail(
             verb,
@@ -319,6 +369,15 @@ fn verify(args: &SourceArgs, verb: &str) -> i32 {
     let file = args.file.to_string_lossy();
     if verb != "compile" && file.ends_with(".ir.json") {
         return verify_ir(args, verb);
+=======
+    let trust = match trust::load(args) {
+        Ok(trust) => trust,
+        Err(error) => return fail(verb, &args.file, args.json, &error, 3),
+    };
+    let file = args.file.to_string_lossy();
+    if verb != "compile" && file.ends_with(".ir.json") {
+        return verify_ir(args, verb, trust.as_ref());
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
     }
     if args
         .file
@@ -333,6 +392,7 @@ fn verify(args: &SourceArgs, verb: &str) -> i32 {
             1,
         );
     }
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
     let loaded = match package::load(&args.file, LockMode::Check) {
         Ok(loaded) => loaded,
         Err(error) => return load_error(verb, &args.file, args.json, error),
@@ -374,11 +434,163 @@ fn verify_ir(args: &SourceArgs, verb: &str) -> i32 {
         return fail(verb, &args.file, args.json, &error, 3);
     }
     verified(args.json, &afl_ir::source_digest(&source), &ir.ir_digest)
+=======
+    let mode = if verb == "compile" {
+        LockMode::Compile
+    } else {
+        LockMode::Check
+    };
+    let loaded = match package::load(&args.file, mode) {
+        Ok(loaded) => loaded,
+        Err(error) => return load_error(verb, &args.file, args.json, error),
+    };
+    verify_loaded(args, verb, &loaded, &file, trust.as_ref(), None)
+}
+
+fn verify_ir(args: &SourceArgs, verb: &str, trust: Option<&VerifiedTrust>) -> i32 {
+    let bytes = match (|| -> std::io::Result<String> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+            .open(&args.file)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("expected a regular IR file"));
+        }
+        let mut bytes = String::new();
+        file.take(compiled::MAX_BYTES as u64 + 1)
+            .read_to_string(&mut bytes)?;
+        if bytes.len() > compiled::MAX_BYTES {
+            return Err(std::io::Error::other("IR exceeds 128 MiB"));
+        }
+        Ok(bytes)
+    })() {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return fail(
+                verb,
+                &args.file,
+                args.json,
+                &format!("cannot read IR: {error}"),
+                1,
+            );
+        }
+    };
+    let invalid = |message| invalid_ir(args, &bytes, message);
+    let mut artifact = match compiled::Input::parse(&bytes) {
+        Ok(artifact) => artifact,
+        Err(error) => return invalid(format!("invalid compiled input: {error}")),
+    };
+    if artifact.schema != compiled::SCHEMA {
+        return invalid(format!("expected {}", compiled::SCHEMA));
+    }
+    if let Err(error) = artifact.ir.check_identity() {
+        return invalid(error);
+    }
+    if artifact.source_map.schema != "afl/sourcemap@1"
+        || artifact.source_map.ir_digest != artifact.ir.ir_digest
+    {
+        return invalid("IR source map does not identify this IR".into());
+    }
+    if artifact.source_map.source_digest != afl_ir::source_digest(&artifact.source) {
+        return invalid("embedded AFL source does not match the source map digest".into());
+    }
+    let loaded = match package::load_embedded(
+        std::mem::take(&mut artifact.source).into_owned(),
+        &artifact.closure_digest,
+        &artifact.closure,
+        std::mem::take(&mut artifact.package_files).into_owned(),
+    ) {
+        Ok(loaded) => loaded,
+        Err(error) => return load_error(verb, &args.file, args.json, error),
+    };
+    let file = args.file.to_string_lossy();
+    verify_loaded(
+        args,
+        verb,
+        &loaded,
+        artifact.source_map.file().unwrap_or(&file),
+        trust,
+        Some((&artifact, &bytes)),
+    )
+}
+
+fn verify_loaded(
+    args: &SourceArgs,
+    verb: &str,
+    loaded: &LoadedSource,
+    source_label: &str,
+    trust: Option<&VerifiedTrust>,
+    expected: Option<(&compiled::Input<'_>, &str)>,
+) -> i32 {
+    let allowed_repos = match check_config(args, |key, value| {
+        loaded.check_declared_policy_integer(key, value)
+    }) {
+        Ok(repos) => repos,
+        Err(error) => return fail(verb, &args.file, args.json, &error, 3),
+    };
+    let compiled = match match trust {
+        Some(trust) => loaded.compile_with_trust(source_label, trust),
+        None => loaded.compile(source_label, None),
+    } {
+        Ok(compiled) => compiled,
+        Err(diagnostics) => return emit_diagnostics(&diagnostics, args.json),
+    };
+    if let Some((artifact, bytes)) = expected {
+        if artifact.ir != compiled.ir {
+            return invalid_ir(
+                args,
+                bytes,
+                "IR does not match verified identity lowering of the embedded source".into(),
+            );
+        }
+        if artifact.source_map != compiled.source_map {
+            return invalid_ir(
+                args,
+                bytes,
+                "IR source map does not match the verified source spans".into(),
+            );
+        }
+    }
+    if let Some(trust) = trust
+        && let Err(error) = trust.check_program(&compiled.ir, allowed_repos.as_deref())
+    {
+        return fail(verb, &args.file, args.json, &error, 3);
+    }
+    if verb != "compile" {
+        return verified(
+            args.json,
+            &compiled.source_map.source_digest,
+            &compiled.ir.ir_digest,
+        );
+    }
+    let artifact = compiled::Input {
+        schema: compiled::SCHEMA.into(),
+        ir: compiled.ir,
+        source_map: compiled.source_map,
+        source: loaded.source().into(),
+        closure_digest: loaded.closure_digest().into(),
+        closure: std::borrow::Cow::Borrowed(loaded.closure()),
+        package_files: std::borrow::Cow::Borrowed(loaded.package_files()),
+    };
+    let encoded = serde_json::to_string_pretty(&artifact).expect("compiled AFL serializes");
+    if encoded.len() >= compiled::MAX_BYTES {
+        return fail(verb, &args.file, args.json, "IR exceeds 128 MiB", 3);
+    }
+    println!("{encoded}");
+    0
+}
+
+fn invalid_ir(args: &SourceArgs, bytes: &str, error: String) -> i32 {
+    let diagnostics =
+        afl_ir::Diagnostics::single(&args.file.to_string_lossy(), bytes, "E0101", error);
+    emit_diagnostics(&diagnostics, args.json)
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 }
 
 fn check_config(
     args: &SourceArgs,
     check_integer: impl Fn(&str, i64) -> Result<(), String>,
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
 ) -> Result<(), String> {
     if let Some(path) = &args.policy {
         config::policy(path, check_integer)?;
@@ -387,6 +599,17 @@ fn check_config(
         config::environment(path)?;
     }
     Ok(())
+=======
+) -> Result<Option<Vec<String>>, String> {
+    if let Some(path) = &args.env {
+        config::environment(path)?;
+    }
+    args.policy
+        .as_deref()
+        .map(|path| config::policy(path, check_integer))
+        .transpose()
+        .map(Option::flatten)
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
 }
 
 fn verified(json: bool, source_digest: &str, ir_digest: &str) -> i32 {

@@ -3,7 +3,13 @@
   "scenario": "quick_pr_check.afl",
   "mocks_mode": "strict",
   "policy": {
+<<<<<<< 42eba87a757a3432db738570edf95348c96c29c7
     "allowed_repos": ["afactory/af"]
+=======
+    "allowed_repos": ["afactory/af"],
+    "max_dev_rounds": 3,
+    "max_research_experiments": 6
+>>>>>>> 2c589da62c3f088e12130c9b4b8176bce9e315ea
   },
   "trust": {
     "owners": {
