@@ -115,7 +115,11 @@ impl RunReport {
         self.payload.issue
     }
 
-    pub(super) fn check_publisher(&self, publisher: &Publisher<'_>) -> Result<()> {
+    pub(super) fn check_publisher(
+        &self,
+        publisher: &Publisher<'_>,
+        trust: &VerifiedTrust,
+    ) -> Result<()> {
         let bytes = self.payload.signing_bytes()?;
         if self.digest != digest(&bytes)
             || self.payload.publisher_login != publisher.login
@@ -123,11 +127,9 @@ impl RunReport {
         {
             return Err(Error::Report);
         }
-        Ok(verify_signature(
-            publisher.public_key,
-            &self.signature,
-            &bytes,
-        )?)
+        verify_signature(publisher.public_key, &self.signature, &bytes)?;
+        self.payload
+            .check_distinct_publisher(publisher.public_key, trust)
     }
 
     pub fn from_body(body: &str) -> Result<Self> {
@@ -158,6 +160,7 @@ impl RunReport {
             return Err(Error::Report);
         }
         verify_signature(verification.publisher_key, &self.signature, &bytes)?;
+        p.check_distinct_publisher(verification.publisher_key, verification.trust)?;
         let (actual, patch) = inspect_diff(verification.git, &p.subject)?;
         if actual != p.git {
             return Err(Error::Report);
@@ -194,6 +197,15 @@ impl RunReport {
 }
 
 impl UnsignedReport {
+    fn check_distinct_publisher(&self, public_key: &str, trust: &VerifiedTrust) -> Result<()> {
+        for proof in &self.approval.signatures {
+            if trust.principal_key_matches(&proof.signer, public_key)? {
+                return Err(Error::Invalid("publisher key also signed the approval"));
+            }
+        }
+        Ok(())
+    }
+
     fn verify(&self, admission: &Admission<'_>, consumer: &Consumer) -> Result<()> {
         let frame = FrameKey::new(&self.consumer_frame)?;
         let expected = effect_key(&self.run, &frame);
@@ -395,6 +407,7 @@ pub(super) fn prepare_report(
         dispatched_at_ms: admission.now_ms,
     };
     payload.verify(admission, &current.consumer)?;
+    payload.check_distinct_publisher(publisher.public_key, admission.trust)?;
     let bytes = payload.signing_bytes()?;
     let signature = (publisher.sign)(&bytes).map_err(|_| Error::Report)?;
     verify_signature(publisher.public_key, &signature, &bytes)?;

@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+real = Path(sys.argv[0]).with_name("real-git").read_text().strip()
+if "push" in args:
+    state = Path(os.environ["GH_CONFIG_DIR"])
+    assert args[-2] == "https://github.com/fixture/afl.git"
+    oid, ref = args[-1].split(":")
+    assert ref.startswith("refs/heads/af-publication/")
+    assert f"--force-with-lease={ref}:" in args
+    assert len(oid) == 40
+    with (state / "pushes").open("a") as log:
+        print(ref, file=log)
+    args[-2] = str(state / "remote")
+    if (state / "occupied-head").exists():
+        # Make the exact approved object available at the target ref before the
+        # actual push. Git reports up-to-date even with the empty lease.
+        import subprocess
+        subprocess.run(
+            [real, "--git-dir", args[-2], "fetch", "--quiet", str(Path.cwd()), f"{oid}:{ref}"],
+            check=True,
+            env={**os.environ, "GIT_ALLOW_PROTOCOL": "file"},
+        )
+    os.environ["GIT_ALLOW_PROTOCOL"] = "file"
+os.execv(real, [real, *args])

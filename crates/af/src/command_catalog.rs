@@ -546,6 +546,14 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ("af help", READS),
     ("af schema show", READS),
     (
+        "af lang open-pr",
+        Effects {
+            tokens: Tokens::Free,
+            writes: &[(Store, None), (Remote, None)],
+            human: &[(Approval, None)],
+        },
+    ),
+    (
         "af lang merge",
         Effects {
             tokens: Tokens::Free,

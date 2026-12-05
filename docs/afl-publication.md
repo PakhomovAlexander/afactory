@@ -29,6 +29,56 @@ The GitHub REST adapter opens a PR using a host-injected HTTPS transport and an
 exclusive Git head ref created with a zero-OID lease. It checks the base before
 and after ref creation and requires exact PR identity and body on reconciliation.
 
+## GitHub opening on the publication host
+
+Use `af lang open-pr` with the private Store holding the admitted run,
+the gate checkpoint and the open decision prepared by `Publication::prepare`.
+Sign the preparation's `open_pr` choice with the authorized human key. The
+publisher signs the report with its own unencrypted Minisign key on the
+operator host. Map the repository publication account in the signed identity
+directory to a principal separate from the human approvers. Provision that
+account with an installed `gh auth login` for github.com. Git uses it via the GitHub CLI
+credential helper. The checkout supplies Git objects, and the approved
+repository determines the HTTPS push destination.
+
+```sh
+af lang open-pr --repo . --source workflow.afl --ir workflow.ir.json \
+  --repository owner/repo --base-branch main --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" \
+  --pin /operator/pin.json --pin-digest "$PIN_DIGEST" --trust /operator/afl-trust.toml \
+  --trust-anchor /operator/trust-anchor.json --revoked /operator/revoked.json \
+  --publisher-key /operator/publisher.pub --publisher-login publication-bot \
+  --publisher-secret /operator/keys/publisher.key --store /operator/afl.sqlite \
+  --consumer-frame fk1:open --gate-frame fk1:gate --issue 19 \
+  --prepared /operator/prepared.json --signed /operator/signed.json
+```
+
+The Pin JSON holds `source_digest`, `ir_digest`, `env_digest`, `lock_digest`,
+`trust_digest` and `trust_serial`. The host queries the exact GitHub issue and
+its edit history. Missing, deleted or unmapped actors and edit histories that
+exceed the 100-entry observation limit cause refusal. Git must report a new
+ref created under the empty lease before the adapter posts the PR.
+[GitHub issue fields](https://docs.github.com/en/graphql/reference/issues#issue)
+
+A settled opening returns JSON such as `{"operation":"open","number":42}`.
+The review workflow takes `repo`, `pr_number` and `head_sha`. Use the approved
+repository and head along with the returned number to construct those inputs.
+The report is embedded in the PR and recorded with sponsor linkage in the
+Store. The compiled issue workflow still requires a native `open_pr`
+connector to reach its publication step through `af lang start` and
+`resume`. The standalone receipt provides the data for a review handoff.
+
+After a lost reply, rerun the same command. The Store reconciles using the
+saved signed body, an exact PR lookup and current base and head refs. If
+only the branch was created, or the PR cannot be attributed to the approved
+effect, publication remains unresolved and the command does not send again.
+
+Live qualification requires the GitHub account, protected publication
+namespace, and public verification files described below. The native
+`af task report` requirement still applies. For merge, the dedicated
+non-bypass identity must report `WRITE` and the branch rules must support
+the atomic operation. An `ADMIN` login or a pull-request-only ruleset
+currently refuses the merge.
+
 ## GitHub merge on the publication host
 
 Use `af lang merge` on the separate publication account with its installed

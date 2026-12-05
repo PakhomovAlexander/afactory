@@ -1,8 +1,9 @@
+use super::lifecycle::digest;
 use afl_engine::{
     approval::{Admission, PreparedDecision, SignedDecision, TrustAnchor, VerifiedTrust},
     publication::{
-        Approval, GitHub, Publication, RunReport, Subject, Target, UnsignedReport, Verification,
-        VerifiedReport,
+        Approval, GitHub, Pin, Publication, Publisher, RunReport, Subject, Target, UnsignedReport,
+        Verification, VerifiedReport,
     },
     storage::{FrameKey, Store},
 };
@@ -39,6 +40,15 @@ pub(crate) enum Command {
 pub(crate) struct Verify {
     /// File containing the pull request body and signed report
     body: PathBuf,
+    #[command(flatten)]
+    inputs: Inputs,
+    /// Bind verification to the exact refs/heads/... identity reported by the host
+    #[arg(long)]
+    head_ref: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct Inputs {
     /// Local Git repository containing the base and head objects
     #[arg(long)]
     repo: PathBuf,
@@ -63,9 +73,6 @@ pub(crate) struct Verify {
     /// Expected head commit SHA
     #[arg(long)]
     head_sha: String,
-    /// Bind verification to the exact refs/heads/... identity reported by the host
-    #[arg(long)]
-    head_ref: Option<String>,
     /// Signed AFL trust document
     #[arg(long)]
     trust: PathBuf,
@@ -107,6 +114,36 @@ pub(crate) struct Merge {
     merge_login: String,
 }
 
+#[derive(Debug, Args)]
+pub(crate) struct OpenPr {
+    #[command(flatten)]
+    inputs: Inputs,
+    /// Pin JSON with exact source, IR, environment, lock and trust identities
+    #[arg(long)]
+    pin: PathBuf,
+    /// Unencrypted Minisign key held by the dedicated publication account
+    #[arg(long)]
+    publisher_secret: PathBuf,
+    /// Host-private Store containing the verified gate and prepared decision
+    #[arg(long)]
+    store: PathBuf,
+    /// Exact consumer frame of the approved opening
+    #[arg(long)]
+    consumer_frame: String,
+    /// Gate evidence checkpoint in the approved run
+    #[arg(long)]
+    gate_frame: String,
+    /// Verified issue number
+    #[arg(long)]
+    issue: i64,
+    /// Prepared opening decision JSON file
+    #[arg(long)]
+    prepared: PathBuf,
+    /// Detached signed opening decision JSON file
+    #[arg(long)]
+    signed: PathBuf,
+}
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub(super) fn run(command: &Command) -> i32 {
@@ -137,7 +174,7 @@ fn execute(command: &Command) -> Result<Vec<u8>> {
                 .into_bytes())
         }
         Command::Verify(args) => {
-            Evidence::load(args)?.verify(args)?;
+            Evidence::load(&args.inputs)?.verify(args)?;
             Ok(b"Verified afl/run-report@1\n".to_vec())
         }
     }
@@ -151,7 +188,7 @@ struct Evidence {
 }
 
 impl Evidence {
-    fn load(args: &Verify) -> Result<Self> {
+    fn load(args: &Inputs) -> Result<Self> {
         let now_ms = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         let anchor: TrustAnchor = serde_json::from_slice(&read(&args.trust_anchor)?)?;
         let trust =
@@ -171,16 +208,17 @@ impl Evidence {
 
     fn verify(&self, args: &Verify) -> Result<VerifiedReport> {
         let report = RunReport::from_body(&String::from_utf8(read(&args.body)?)?)?;
+        let inputs = &args.inputs;
         let verified = report.verify(&Verification {
-            git: &args.repo,
-            source: &read(&args.source)?,
-            ir: &read(&args.ir)?,
-            pin_digest: &args.pin_digest,
+            git: &inputs.repo,
+            source: &read(&inputs.source)?,
+            ir: &read(&inputs.ir)?,
+            pin_digest: &inputs.pin_digest,
             subject: &self.subject,
             trust: &self.trust,
             revoked: &self.revoked,
-            publisher_key: String::from_utf8(read(&args.publisher_key)?)?.trim(),
-            publisher_login: &args.publisher_login,
+            publisher_key: String::from_utf8(read(&inputs.publisher_key)?)?.trim(),
+            publisher_login: &inputs.publisher_login,
             now_ms: self.now_ms,
         })?;
         if let Some(head_ref) = &args.head_ref {
@@ -191,7 +229,15 @@ impl Evidence {
 }
 
 pub(super) fn merge(args: &Merge) -> i32 {
-    match execute_merge(args) {
+    publication_result("merge", execute_merge(args))
+}
+
+pub(super) fn open_pr(args: &OpenPr) -> i32 {
+    publication_result("open", execute_open(args))
+}
+
+fn publication_result(operation: &str, result: Result<String>) -> i32 {
+    match result {
         Ok(receipt) => {
             println!("{receipt}");
             0
@@ -204,24 +250,28 @@ pub(super) fn merge(args: &Merge) -> i32 {
                     "invalid host publication inputs".into(),
                     ToString::to_string,
                 );
-            eprintln!("AFL GitHub merge refused: {}", crate::terminal_text(&cause));
+            eprintln!(
+                "AFL GitHub {operation} refused: {}",
+                crate::terminal_text(&cause)
+            );
             3
         }
     }
 }
 
 fn execute_merge(args: &Merge) -> Result<String> {
-    let evidence = Evidence::load(&args.evidence)?;
+    let evidence = Evidence::load(&args.evidence.inputs)?;
     let report = evidence.verify(&args.evidence)?;
     let prepared: PreparedDecision = serde_json::from_slice(&read(&args.prepared)?)?;
     let signed: SignedDecision = serde_json::from_slice(&read(&args.signed)?)?;
     let mut store = Store::open(&args.store)?;
     let mut io = super::github::HostGitHub {
         login: &args.merge_login,
+        push_repo: None,
     };
     let mut remote = GitHub::new(&evidence.subject.repository, &mut io);
     let receipt = Publication {
-        repo: &args.evidence.repo,
+        repo: &args.evidence.inputs.repo,
         subject: &evidence.subject,
         frame: &FrameKey::new(&args.consumer_frame)?,
         target: Target::Merge {
@@ -242,6 +292,77 @@ fn execute_merge(args: &Merge) -> Result<String> {
             now_ms: evidence.now_ms,
         },
         None,
+        &mut remote,
+    )?;
+    Ok(serde_json::to_string(&receipt)?)
+}
+
+fn execute_open(args: &OpenPr) -> Result<String> {
+    use afl_engine::publication::Error;
+
+    let inputs = &args.inputs;
+    let evidence = Evidence::load(inputs)?;
+    let pin: Pin = serde_json::from_slice(&read(&args.pin)?)?;
+    if pin.digest()? != inputs.pin_digest
+        || pin.source_digest != digest(&read(&inputs.source)?)
+        || pin.ir_digest != digest(&read(&inputs.ir)?)
+    {
+        return Err(Error::Report.into());
+    }
+    let key = String::from_utf8(read(&inputs.publisher_key)?)?;
+    let prepared: PreparedDecision = serde_json::from_slice(&read(&args.prepared)?)?;
+    let signed: SignedDecision = serde_json::from_slice(&read(&args.signed)?)?;
+    let publisher_principal = evidence.trust.resolve_github(&inputs.publisher_login)?;
+    if signed
+        .signatures
+        .iter()
+        .any(|proof| proof.signer == publisher_principal)
+    {
+        return Err(Error::Invalid("GitHub publisher also signed the approval").into());
+    }
+    let sign = |bytes: &[u8]| {
+        // Recovery uses the already signed body in the Store and never calls this.
+        let encoded = String::from_utf8(read(&args.publisher_secret).map_err(|_| Error::Report)?)
+            .map_err(|_| Error::Report)?;
+        let boxed = minisign::SecretKeyBox::from_string(&encoded).map_err(|_| Error::Report)?;
+        let secret = minisign::SecretKey::from_unencrypted_box(boxed).map_err(|_| Error::Report)?;
+        Ok(minisign::sign(None, &secret, bytes, None, None)
+            .map_err(|_| Error::Report)?
+            .into_string())
+    };
+    let mut store = Store::open(&args.store)?;
+    let mut io = super::github::HostGitHub {
+        login: &inputs.publisher_login,
+        push_repo: Some(&inputs.repo),
+    };
+    let mut remote = GitHub::new(&evidence.subject.repository, &mut io);
+    let receipt = Publication {
+        repo: &inputs.repo,
+        subject: &evidence.subject,
+        frame: &FrameKey::new(&args.consumer_frame)?,
+        target: Target::Open {
+            issue: args.issue,
+            gate_frame: &FrameKey::new(&args.gate_frame)?,
+        },
+    }
+    .publish(
+        &mut store,
+        Approval {
+            key: &prepared.key()?,
+            choice: "open_pr",
+            signed: &signed,
+        },
+        &Admission {
+            trust: &evidence.trust,
+            revoked: &evidence.revoked,
+            now_ms: evidence.now_ms,
+        },
+        Some(&Publisher {
+            pin: &pin,
+            login: &inputs.publisher_login,
+            public_key: key.trim(),
+            sign: &sign,
+        }),
         &mut remote,
     )?;
     Ok(serde_json::to_string(&receipt)?)

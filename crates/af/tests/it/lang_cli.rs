@@ -70,6 +70,10 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
         ),
         ("af lang restart", Some(json!([]))),
         (
+            "af lang open-pr",
+            Some(json!([{"state": "store", "when": null}, {"state": "remote", "when": null}])),
+        ),
+        (
             "af lang merge",
             Some(json!([{"state": "store", "when": null}, {"state": "remote", "when": null}])),
         ),
@@ -83,7 +87,7 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
     for (command, (name, writes)) in commands.iter().zip(expected) {
         assert_eq!(command["command"], name);
         assert_eq!(command["runnable"], writes.is_some());
-        let human = if name == "af lang merge" {
+        let human = if matches!(name, "af lang open-pr" | "af lang merge") {
             json!([{"need": "approval", "when": null}])
         } else {
             json!([])
@@ -2549,3 +2553,7 @@ workflow shared_budget {
         "invalid provider binding `alpha`",
     );
 }
+
+#[cfg(unix)]
+#[path = "lang_publication.rs"]
+mod publication;

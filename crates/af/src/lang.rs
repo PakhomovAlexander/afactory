@@ -89,6 +89,8 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Open or reconcile a prepared and signed GitHub pull request
+    OpenPr(Box<run_report::OpenPr>),
     /// Apply or reconcile a prepared and signed GitHub merge on the publication host
     #[command(
         override_usage = "af lang merge [OPTIONS] --repo <REPO> --source <SOURCE> --ir <IR>\n       --pin-digest <PIN_DIGEST> --repository <REPOSITORY> --base-branch <BASE_BRANCH>\n       --base-sha <BASE_SHA> --head-sha <HEAD_SHA> --trust <TRUST> --trust-anchor <TRUST_ANCHOR>\n       --revoked <REVOKED> --publisher-key <PUBLISHER_KEY> --publisher-login <PUBLISHER_LOGIN>\n       --store <STORE> --consumer-frame <CONSUMER_FRAME> --pull-request <PULL_REQUEST>\n       --prepared <PREPARED> --signed <SIGNED> --merge-login <MERGE_LOGIN> <BODY>"
@@ -238,6 +240,7 @@ pub(crate) fn run(command: &Command) -> i32 {
             deferred(&args.arg, args.json, feature, "Stage 5")
         }
         Command::Compile(args) => verify(args, "compile"),
+        Command::OpenPr(args) => run_report::open_pr(args),
         Command::Merge(args) => run_report::merge(args),
         Command::RunReport { command } => run_report::run(command),
     }

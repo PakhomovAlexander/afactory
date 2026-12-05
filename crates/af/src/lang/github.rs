@@ -1,12 +1,13 @@
-//! Host-only transport for the signed AFL merge sink.
+//! Host-only transport for signed AFL GitHub publication.
 
 use af_process::{ExitPolicy, run_supervised_captured_bounded, sanitized_path};
 use afl_engine::publication::{Error, GitHubIo, Subject};
-use serde_json::Value;
-use std::{collections::BTreeSet, process::Command, time::Duration};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, fs, path::Path, process::Command, time::Duration};
 
 pub(super) struct HostGitHub<'a> {
     pub(super) login: &'a str,
+    pub(super) push_repo: Option<&'a Path>,
 }
 
 impl HostGitHub<'_> {
@@ -63,6 +64,14 @@ fn api_command(method: &str, endpoint: &str, has_body: bool) -> Command {
             method,
             endpoint,
         ]);
+    credential_environment(&mut command);
+    if has_body {
+        command.args(["--input", "-"]);
+    }
+    command
+}
+
+fn credential_environment(command: &mut Command) {
     for name in [
         "HOME",
         "XDG_CONFIG_HOME",
@@ -74,10 +83,6 @@ fn api_command(method: &str, endpoint: &str, has_body: bool) -> Command {
             command.env(name, value);
         }
     }
-    if has_body {
-        command.args(["--input", "-"]);
-    }
-    command
 }
 
 impl GitHubIo for HostGitHub<'_> {
@@ -103,13 +108,170 @@ impl GitHubIo for HostGitHub<'_> {
         Ok(self.login.to_owned())
     }
 
-    fn issue_actors(&mut self, _repository: &str, _issue: i64) -> Result<BTreeSet<String>, Error> {
-        Err(Error::Invalid("GitHub host transport supports merge only"))
+    fn issue_actors(&mut self, repository: &str, issue: i64) -> Result<BTreeSet<String>, Error> {
+        let (owner, name) = repository
+            .split_once('/')
+            .ok_or(Error::Invalid("GitHub issue admission"))?;
+        let number = i32::try_from(issue).map_err(|_| Error::Invalid("GitHub issue admission"))?;
+        let response = self.post(
+            "graphql",
+            &json!({
+                "query": "query AfIssueActors($owner:String!, $name:String!, $number:Int!) {
+                repository(owner:$owner, name:$name) {
+                    nameWithOwner
+                    issue(number:$number) {
+                        number author { login } lastEditedAt
+                        userContentEdits(first:100) {
+                            totalCount pageInfo { hasNextPage }
+                            nodes { editor { login } deletedAt }
+                        }
+                    }
+                }
+            }",
+                "variables": {"owner": owner, "name": name, "number": number},
+            }),
+        )?;
+        issue_actors(&response, repository, issue)
     }
 
-    fn push_create(&mut self, _subject: &Subject, _full_ref: &str) -> Result<(), Error> {
-        Err(Error::Invalid("GitHub host transport supports merge only"))
+    fn push_create(&mut self, subject: &Subject, full_ref: &str) -> Result<(), Error> {
+        let repo = self
+            .push_repo
+            .ok_or(Error::Invalid("GitHub push admission"))?;
+        if subject.head_sha.len() != 40 {
+            return Err(Error::Invalid("GitHub commit identity"));
+        }
+        // Resolve only the object directory in the source checkout. Networked Git
+        // must never read the checkout's config, remotes, hooks or credential helpers.
+        let repo = fs::canonicalize(repo).map_err(|_| Error::Git)?;
+        let objects = git_output(git_command().arg("-C").arg(repo).args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ]))?;
+        let objects = objects.strip_suffix('\n').ok_or(Error::Git)?;
+        if !Path::new(objects).is_absolute() || objects.contains(['\n', '\r']) {
+            return Err(Error::Git);
+        }
+        let scratch = tempfile::tempdir().map_err(|_| Error::Git)?;
+        git_output(
+            git_command()
+                .args(["init", "--bare", "--template="])
+                .arg(scratch.path()),
+        )?;
+        fs::write(
+            scratch.path().join("objects/info/alternates"),
+            format!("{objects}\n"),
+        )
+        .map_err(|_| Error::Git)?;
+        let url = format!("https://github.com/{}.git", subject.repository);
+        let mut command = git_command();
+        credential_environment(&mut command);
+        let output = git_output(
+            command
+                .current_dir(scratch.path())
+                .env("GIT_ALLOW_PROTOCOL", "https")
+                .env("GH_PROMPT_DISABLED", "1")
+                .env("GH_NO_UPDATE_NOTIFIER", "1")
+                .args([
+                    "-c",
+                    "credential.helper=!gh auth git-credential",
+                    "-c",
+                    "http.followRedirects=false",
+                    "-c",
+                    "push.followTags=false",
+                    "push",
+                    "--porcelain",
+                    "--no-verify",
+                    &format!("--force-with-lease={full_ref}:"),
+                    &url,
+                    &format!("{}:{full_ref}", subject.head_sha),
+                ]),
+        )
+        .map_err(|_| Error::AmbiguousEffect)?;
+        // Git can report success when the existing ref already has this OID.
+        // Only the porcelain status for an actual new ref authorizes a POST.
+        let expected = format!("*\t{}:{full_ref}\t[new branch]", subject.head_sha);
+        if !output.lines().any(|line| line == expected) {
+            return Err(Error::AmbiguousEffect);
+        }
+        Ok(())
     }
+}
+
+fn issue_actors(response: &Value, repository: &str, issue: i64) -> Result<BTreeSet<String>, Error> {
+    let repo = &response["data"]["repository"];
+    let observed = &repo["issue"];
+    if response.get("errors").is_some()
+        || repo["nameWithOwner"] != repository
+        || observed["number"].as_i64() != Some(issue)
+    {
+        return Err(Error::Invalid("GitHub issue evidence"));
+    }
+    let edits = &observed["userContentEdits"];
+    let nodes = edits["nodes"]
+        .as_array()
+        .ok_or(Error::Invalid("missing GitHub issue edit history"))?;
+    if edits.pointer("/pageInfo/hasNextPage") != Some(&Value::Bool(false))
+        || edits["totalCount"].as_u64() != Some(nodes.len() as u64)
+        || !matches!(
+            observed.get("lastEditedAt"),
+            Some(Value::Null | Value::String(_))
+        )
+        || (nodes.is_empty() && !observed["lastEditedAt"].is_null())
+    {
+        return Err(Error::Invalid("incomplete GitHub issue edit history"));
+    }
+    let login = |actor: &Value| {
+        actor["login"]
+            .as_str()
+            .filter(|login| !login.is_empty())
+            .map(str::to_owned)
+            .ok_or(Error::Invalid("unresolved GitHub issue actor"))
+    };
+    let mut actors = BTreeSet::from([login(&observed["author"])?]);
+    for edit in nodes {
+        if edit.get("deletedAt") != Some(&Value::Null) {
+            return Err(Error::Invalid("deleted GitHub issue edit"));
+        }
+        actors.insert(login(&edit["editor"])?);
+    }
+    Ok(actors)
+}
+
+fn git_command() -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir("/")
+        .env_clear()
+        .env("PATH", sanitized_path())
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "");
+    command
+}
+
+fn git_output(command: &mut Command) -> Result<String, Error> {
+    let output = run_supervised_captured_bounded(
+        command,
+        None,
+        Duration::from_secs(30),
+        ExitPolicy::KillProcessGroup,
+        None,
+        4 * 1024 * 1024,
+    );
+    if output.stderr_held
+        || output.truncation.is_truncated()
+        || !output.status.is_ok_and(|status| status.success())
+    {
+        return Err(Error::Git);
+    }
+    String::from_utf8(output.stdout).map_err(|_| Error::Git)
 }
 
 #[cfg(test)]

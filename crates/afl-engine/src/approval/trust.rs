@@ -283,6 +283,15 @@ impl VerifiedTrust {
         self.body.principals.contains_key(name)
     }
 
+    pub(crate) fn principal_key_matches(&self, name: &str, key: &str) -> Result<bool> {
+        let principal = self
+            .body
+            .principals
+            .get(name)
+            .ok_or(Error::Trust("unresolved signing principal"))?;
+        Ok(key_material(&principal.pubkey)? == key_material(key)?)
+    }
+
     pub fn verify_principal(&self, proof: &Proof, bytes: &[u8]) -> Result<()> {
         let key = &self
             .body
@@ -389,7 +398,8 @@ impl VerifiedTrust {
             .collect())
     }
 
-    pub(crate) fn resolve_github(&self, login: &str) -> Result<&str> {
+    /// Resolve a platform login through the signed identity directory.
+    pub fn resolve_github(&self, login: &str) -> Result<&str> {
         self.body
             .identity_directory
             .get(&format!("github:{}", login.to_ascii_lowercase()))
