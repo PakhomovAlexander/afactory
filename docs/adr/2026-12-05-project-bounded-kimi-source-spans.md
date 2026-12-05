@@ -27,8 +27,14 @@ metadata out of the search. Complete files up to 16 KiB still support the
 existing replacement, deletion and creation format. For a larger file,
 present an excerpt of at most 4 KiB with its UTF-8 byte offset and full blob
 digest. Give exact quotes from Requirements priority over Worker instructions.
-When a Requirements quote matches, include other files only if the request
-names them or they also match a Requirements quote.
+When a contextual Requirements quote matches, include other files only if the request names
+them or they match another Requirements quote or a Requirements existing-text selector. Replacement instructions
+rank the existing text, including when issue text quotes a current value and the following
+sentence asks to replace it. A replacement value is excluded from quote matching. With a
+complete scan, a replacement selector by itself leaves other small files eligible.
+With an incomplete scan, explicit edit paths constrain the eligible files, and an
+existing-text selector, when supplied, must match uniquely within that scope at source
+token boundaries. Without a selector, an explicit edit path is required.
 
 To edit an excerpt, echo its offset and provide the exact old text in
 `span.before` alongside the file digest in `before`. The old text must fit

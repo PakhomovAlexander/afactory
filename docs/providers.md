@@ -152,8 +152,8 @@ A source-only Worker receives a bounded text projection of its admitted Snapshot
 propose changes to regular UTF-8 files. AF presents complete small files or excerpts of larger
 files. Word overlap, path mentions and contextual quotations help rank files during projection.
 If a scan limit leaves blobs unsearched, each presented file needs an explicit edit target
-in the Worker instructions or the Task requirements. Put one of these selectors at the start
-of a line, optionally after a Markdown list dash.
+in the Worker instructions or the Task requirements. Start a sentence or line with an
+edit directive, optionally after a Markdown list dash.
 
 - Use `Edit handbook.md` or `File: "notes/reading room.md"` to name an exact repository-relative
   path. The edit verbs are Edit, Update, Change, Revise, Modify and Fix, with an optional
@@ -161,17 +161,22 @@ of a line, optionally after a Markdown list dash.
   or extension.
 - Use `Replace "The reading room opens on Tuesday." with "The reading room opens on Thursday."`,
   `Change "old text…" to "new text…"`, or `Current text:` (also `Old text:`) and `Replacement:`
-  with quoted values on the same or adjacent lines. The old text must contain at least two
-  whitespace-separated words and match exact bytes at word boundaries once in the scanned
-  source. Use a single-line quote with backticks, straight single or double quotes, or
-  paired curly quotes. Apostrophes inside words do not delimit source text.
+  with quoted values on the same or adjacent lines. Issue text can also describe a current
+  value and immediately ask to replace it, as in `The current inscription reads ‘Door closed’.
+  Replace it with ‘Door open’.` The old text must contain at least two whitespace-separated
+  words and match exact bytes at word boundaries once in the eligible scanned source.
+  Use a single-line quote with backticks, straight single or double quotes, or paired curly
+  quotes. Apostrophes inside words do not delimit source text.
+- When both kinds of selector are present, the explicit paths limit where the old text can
+  select a file in an incomplete scan.
 
-Requirements text and top-level `goal`, `description`, `instructions`, `requirements`, and
-`acceptance` specification prose can supply selectors. Generated read-first lists and
+Requirements text and top-level `goal`, `description`, `instructions`, `requirements`,
+`acceptance` and `issue_text` specification prose can supply selectors. Generated read-first lists and
 structural metadata supply ranking hints only. A bounded scan with no identified target
 that fits the prompt is refused before the source Worker starts. During such a scan
 the model can edit only the presented files and cannot create a new file. Complete scans
-retain ordinary small-file editing and creation.
+retain ordinary small-file editing and creation. An existing-text selector can rank its
+target while keeping related small files eligible for editing.
 
 For an excerpt, the Worker supplies the shown offset and exact old text. AF checks the
 full file digest and applies the edit in the Task workspace before the normal native

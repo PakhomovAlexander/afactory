@@ -72,9 +72,9 @@ pub(super) fn project(
             continue;
         };
 
-        let selector = query.existing_text(text, &mut selector_matches);
-        let (requirement_quote, quote_len, words, offset) = query.content_score(text);
         let (explicit_path, named_path, name_words) = path_score;
+        let selector = query.existing_text(text, &mut selector_matches, explicit_path);
+        let (requirement_quote, quote_len, words, offset) = query.content_score(text);
         let score = Score {
             explicit_path,
             existing_text: selector.is_some(),
@@ -111,20 +111,21 @@ pub(super) fn project(
     }
 
     let limit = (prompt.len() + MAX_CONTEXT_BYTES).min(crate::MAX_REQUEST_BYTES);
-    let has_requirements_match = best
-        .iter()
-        .any(|(score, ..)| score.requirement_quote || score.existing_text);
+    let has_requirements_match = best.iter().any(|(score, ..)| score.requirement_quote);
     let mut shown = BTreeMap::new();
     for (score, entry, text, span, selector) in best {
-        let identified =
-            score.explicit_path || selector.is_some_and(|index| selector_matches[index] == 1);
         if incomplete {
-            if !identified {
+            let in_scope = query.paths.is_empty() || score.explicit_path;
+            let anchored = if query.selectors.is_empty() {
+                score.explicit_path
+            } else {
+                selector.is_some_and(|index| selector_matches[index] == 1)
+            };
+            if !in_scope || !anchored {
                 continue;
             }
         } else if has_requirements_match
-            && !identified
-            && !score.existing_text
+            && !selector.is_some_and(|index| query.selectors[index].0)
             && !score.requirement_quote
             && !score.named_path
         {
@@ -174,7 +175,7 @@ struct Query {
     paths: BTreeSet<String>,
     names: BTreeSet<String>,
     quotes: Vec<(bool, String)>,
-    selectors: Vec<String>,
+    selectors: Vec<(bool, String)>,
     words: BTreeMap<String, usize>,
 }
 
@@ -197,7 +198,12 @@ impl Query {
                 for (key, value) in requirements.specification.into_iter().flatten() {
                     if matches!(
                         key.as_str(),
-                        "goal" | "description" | "instructions" | "requirements" | "acceptance"
+                        "goal"
+                            | "description"
+                            | "instructions"
+                            | "requirements"
+                            | "acceptance"
+                            | "issue_text"
                     ) {
                         match value {
                             Value::String(text) => prose.push(text),
@@ -225,27 +231,44 @@ impl Query {
             .unwrap_or_default();
         let directives = prose
             .iter()
-            .map(String::as_str)
-            .chain(std::iter::once(instructions));
+            .map(|text| (true, text.as_str()))
+            .chain(std::iter::once((false, instructions)));
         let mut paths = BTreeSet::new();
         let mut selectors = Vec::new();
-        for text in directives {
-            let mut lines = text.lines().map(directive_line).peekable();
-            while let Some(line) = lines.next() {
-                if let Some(path) = edit_path(line) {
+        let mut replacements = BTreeSet::new();
+        for (requirement, text) in directives {
+            let mut sentences = text
+                .lines()
+                .flat_map(|line| {
+                    let mut line = directive_line(line);
+                    std::iter::from_fn(move || {
+                        if line.is_empty() {
+                            return None;
+                        }
+                        let (sentence, rest) = split_sentence(line);
+                        line = rest;
+                        Some(sentence)
+                    })
+                })
+                .peekable();
+            while let Some(sentence) = sentences.next() {
+                if let Some(path) = edit_path(sentence) {
                     paths.insert(path.to_owned());
                 }
-                if selectors.len() < MAX_LITERALS {
-                    let next = lines.peek().copied().unwrap_or_default();
-                    if let Some(old) = existing_selector(line, next) {
-                        if !selectors.iter().any(|selector| selector == old) {
-                            selectors.push(old.to_owned());
-                        }
+                if let Some((old, replacement)) =
+                    replacement_pair(sentence, sentences.peek().copied().unwrap_or_default())
+                {
+                    replacements.insert(replacement);
+                    if selectors.len() < MAX_LITERALS
+                        && distinctive(old)
+                        && !selectors.iter().any(|(_, selector)| selector == old)
+                    {
+                        selectors.push((requirement, old.to_owned()));
                     }
                 }
             }
         }
-        selectors.sort_by_key(|literal| Reverse(literal.len()));
+        selectors.sort_by_key(|(requirement, literal)| Reverse((*requirement, literal.len())));
 
         let search = prose
             .iter()
@@ -269,7 +292,8 @@ impl Query {
                     };
                     line = rest;
                     if (8..=MAX_SPAN_BYTES / 2).contains(&quoted.len())
-                        && !selectors.iter().any(|literal| literal == quoted)
+                        && !replacements.contains(quoted)
+                        && !selectors.iter().any(|(_, literal)| literal == quoted)
                         && !quotes.iter().any(|(_, literal)| literal == quoted)
                     {
                         quotes.push((requirement, quoted.to_owned()));
@@ -313,21 +337,20 @@ impl Query {
         &self,
         text: &str,
         matches: &mut [u8; MAX_LITERALS],
+        explicit_path: bool,
     ) -> Option<(usize, usize, usize)> {
         let mut best = None;
-        for (index, selector) in self.selectors.iter().enumerate() {
-            let Some(start) = text.find(selector) else {
+        let in_scope = self.paths.is_empty() || explicit_path;
+        for (index, (_, selector)) in self.selectors.iter().enumerate() {
+            let mut starts = source_matches(text, selector);
+            let Some(start) = starts.next() else {
                 continue;
             };
-            matches[index] = matches[index].saturating_add(1);
-            let end = start + selector.len();
-            let next = start + selector.chars().next().unwrap().len_utf8();
-            // The same exact preimage must be usable by the span validator.
-            if best.is_none()
-                && !text[next..].contains(selector)
-                && source_boundary(text[..start].chars().next_back(), selector.chars().next())
-                && source_boundary(text[end..].chars().next(), selector.chars().next_back())
-            {
+            let multiple = starts.next().is_some();
+            if in_scope {
+                matches[index] = matches[index].saturating_add(if multiple { 2 } else { 1 });
+            }
+            if best.is_none() && !multiple {
                 best = Some((index, start, selector.len()));
             }
         }
@@ -413,22 +436,47 @@ fn edit_path(line: &str) -> Option<&str> {
     .then_some(path)
 }
 
-fn existing_selector<'a>(line: &'a str, next: &str) -> Option<&'a str> {
-    let old = if let Some(rest) =
+fn split_sentence(line: &str) -> (&str, &str) {
+    let mut rest = line;
+    let mut previous = None;
+    'scan: loop {
+        for (index, c) in rest.char_indices() {
+            if c == '.' && rest[index + 1..].starts_with(char::is_whitespace) {
+                let end = line.len() - rest.len() + index + 1;
+                return (&line[..end], line[end..].trim_start());
+            }
+            if opens_quote(c, previous) {
+                if let Some((_, tail)) = leading_quote(&rest[index..]) {
+                    rest = tail;
+                    previous = None;
+                    continue 'scan;
+                }
+                break;
+            }
+            previous = Some(c);
+        }
+        return (line, "");
+    }
+}
+
+fn replacement_pair<'a>(line: &'a str, next: &'a str) -> Option<(&'a str, &'a str)> {
+    if let Some(rest) =
         strip_prefix_ci(line, "current text: ").or_else(|| strip_prefix_ci(line, "old text: "))
     {
         let (old, tail) = leading_quote(rest.trim_start())?;
-        let replacement = if tail.trim().is_empty() {
+        let replacement = if tail.trim().trim_end_matches('.').is_empty() {
             next
         } else {
             tail.trim_start()
         };
-        leading_quote(strip_prefix_ci(replacement, "replacement: ")?.trim_start())?;
-        old
-    } else {
-        let (rest, connector) = strip_prefix_ci(line, "replace ")
-            .map(|rest| (rest, "with "))
-            .or_else(|| strip_prefix_ci(line, "change ").map(|rest| (rest, "to ")))?;
+        let (new, _) = leading_quote(strip_prefix_ci(replacement, "replacement: ")?.trim_start())?;
+        return Some((old, new));
+    }
+
+    if let Some((rest, connector)) = strip_prefix_ci(line, "replace ")
+        .map(|rest| (rest, "with "))
+        .or_else(|| strip_prefix_ci(line, "change ").map(|rest| (rest, "to ")))
+    {
         let rest = [
             "the line ",
             "the text ",
@@ -441,17 +489,58 @@ fn existing_selector<'a>(line: &'a str, next: &str) -> Option<&'a str> {
         .find_map(|prefix| strip_prefix_ci(rest, prefix))
         .unwrap_or(rest);
         let (old, tail) = leading_quote(rest.trim_start())?;
-        leading_quote(strip_prefix_ci(tail.trim_start(), connector)?.trim_start())?;
-        old
-    };
-    ((8..=MAX_SPAN_BYTES / 2).contains(&old.len())
+        let (new, _) = leading_quote(strip_prefix_ci(tail.trim_start(), connector)?.trim_start())?;
+        return Some((old, new));
+    }
+
+    // A current-state observation supplies the old text only when the next
+    // sentence expressly refers back to it as the object of a replacement.
+    let (subject, old, tail) = quote_with_prefix(line)?;
+    let state = strip_prefix_ci(subject, "the ").unwrap_or(subject);
+    let predicate = state.split_whitespace().last()?;
+    if !(strip_prefix_ci(state, "current ").is_some()
+        || strip_prefix_ci(state, "existing ").is_some())
+        || !["is", "reads", "says"]
+            .iter()
+            .any(|verb| predicate.eq_ignore_ascii_case(verb))
+        || tail.trim() != "."
+    {
+        return None;
+    }
+    let new = strip_prefix_ci(next, "replace it with ")
+        .or_else(|| strip_prefix_ci(next, "change it to "))?;
+    let (new, _) = leading_quote(new.trim_start())?;
+    Some((old, new))
+}
+
+fn distinctive(old: &str) -> bool {
+    (8..=MAX_SPAN_BYTES / 2).contains(&old.len())
         && old
             .split_whitespace()
             .filter(|part| part.chars().any(char::is_alphanumeric))
             .take(2)
             .count()
-            == 2)
-        .then_some(old)
+            == 2
+}
+
+fn source_matches<'a>(text: &'a str, selector: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let first = selector.chars().next().unwrap();
+    let last = selector.chars().next_back().unwrap();
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        while let Some(found) = text[offset..].find(selector) {
+            let start = offset + found;
+            let end = start + selector.len();
+            // Advance one character to include overlapping matches.
+            offset = start + first.len_utf8();
+            if source_boundary(text[..start].chars().next_back(), Some(first))
+                && source_boundary(text[end..].chars().next(), Some(last))
+            {
+                return Some(start);
+            }
+        }
+        None
+    })
 }
 
 fn word_char(c: char) -> bool {
@@ -483,18 +572,26 @@ fn leading_quote(text: &str) -> Option<(&str, &str)> {
 }
 
 fn next_quote(text: &str) -> Option<(&str, &str)> {
+    quote_with_prefix(text).map(|(_, quoted, rest)| (quoted, rest))
+}
+
+fn quote_with_prefix(text: &str) -> Option<(&str, &str, &str)> {
     let mut previous = None;
     for (index, c) in text.char_indices() {
-        if matches!(c, '\'' | '‘' | '"' | '`' | '“')
-            && !previous.is_some_and(|ch| {
-                word_char(ch) || matches!(ch, '\\' | '\'' | '‘' | '’' | '"' | '`' | '“' | '”')
-            })
-        {
-            return leading_quote(&text[index..]);
+        if opens_quote(c, previous) {
+            return leading_quote(&text[index..])
+                .map(|(quoted, tail)| (&text[..index], quoted, tail));
         }
         previous = Some(c);
     }
     None
+}
+
+fn opens_quote(c: char, previous: Option<char>) -> bool {
+    matches!(c, '\'' | '‘' | '"' | '`' | '“')
+        && !previous.is_some_and(|ch| {
+            word_char(ch) || matches!(ch, '\\' | '\'' | '‘' | '’' | '"' | '`' | '“' | '”')
+        })
 }
 
 fn collect_prose(value: Value, prose: &mut Vec<String>) {
@@ -535,25 +632,26 @@ mod tests {
     #[test]
     fn quoted_selectors_follow_replacement_syntax_and_quote_boundaries() {
         assert_eq!(
-            existing_selector(
+            replacement_pair(
                 "Current text: ‘The team's cabinet is locked’",
                 "Replacement: \"The cabinet is open\"",
             ),
-            Some("The team's cabinet is locked")
+            Some(("The team's cabinet is locked", "The cabinet is open"))
         );
         assert_eq!(
-            existing_selector(
+            replacement_pair(
                 "Replace 'Don't close the hatch' with 'Keep the hatch open'",
                 ""
             ),
-            Some("Don't close the hatch")
+            Some(("Don't close the hatch", "Keep the hatch open"))
         );
         assert_eq!(next_quote("User's profile and team's settings"), None);
         assert_eq!(next_quote("User’s profile and teams’ settings"), None);
         assert_eq!(
-            existing_selector("Change \"requested\" to \"ready\"", ""),
-            None
+            replacement_pair("Change \"requested\" to \"ready\"", ""),
+            Some(("requested", "ready"))
         );
+        assert!(!distinctive("requested"));
         assert_eq!(edit_path("Change \"draft.md\" to \"ready.md\""), None);
     }
 
@@ -594,7 +692,14 @@ mod tests {
         let cas = Cas::open(root.path().join("cas")).unwrap();
         let snapshot_id = digest_bytes(b"snapshot");
         let text = b"Requested supplies are ready. See the orientation chapter.\n";
+        let other = b"The orientation chapter covers regional storage.\n";
         let manifest = Manifest::new(vec![
+            Entry {
+                path: "inventory.md".into(),
+                kind: EntryKind::File,
+                content: cas.put(other).unwrap(),
+                size: other.len() as u64,
+            },
             Entry {
                 path: "handbook.md".into(),
                 kind: EntryKind::File,
@@ -631,11 +736,19 @@ mod tests {
         };
         assert!(project_request(&unrelated, &mut String::new()).is_err());
         for goal in [
-            "Revise handbook.md.",
             "Replace \"orientation chapter\" with \"opening chapter\".",
+            "Revise handbook.md. Replace \"regional storage\" with \"local shelves\".",
+        ] {
+            assert!(project_request(&request(goal), &mut String::new()).is_err());
+        }
+        for goal in [
+            "Revise handbook.md.",
+            "Replace \"Requested supplies\" with \"Expected inventory\".",
+            "Revise handbook.md. Replace \"orientation chapter\" with \"opening chapter\".",
         ] {
             let request = request(goal);
             let shown = project_request(&request, &mut String::new()).unwrap();
+            assert_eq!(shown.files.len(), 1);
             assert!(shown.files["handbook.md"].span.is_none());
             let mut full_prompt = " ".repeat(crate::MAX_REQUEST_BYTES - 1);
             assert!(project_request(&request, &mut full_prompt).is_err());

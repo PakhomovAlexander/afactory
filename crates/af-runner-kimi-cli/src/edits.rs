@@ -373,6 +373,206 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, symlink};
 
     #[test]
+    fn normalized_issue_text_selects_the_frozen_help_excerpt() {
+        exercise_issue_replacement(
+            "crates/af/src/cli.rs",
+            "Report exact native Task accounting and Review history",
+            "Show recorded Task usage and review history",
+            json!({
+                "text": "Clarify the description of af review report in its CLI help.",
+                "specification": {
+                    "acceptance": [
+                        "The new first line appears exactly in af review report --help and in the generated command description.",
+                        "Command path, arguments, options, usage lines, exit status, report schema and execution behavior are preserved. Run the normal public help path and applicable catalog/documentation checks."
+                    ],
+                    "execution_scope": "Work in the supplied private check sandbox. Use the existing product gates and provide a comparable native acceptance verdict. Publication is outside this calibration run.",
+                    "issue_text": "This private wording calibration changes exactly one description. The current first line of af review report --help is “Report exact native Task accounting and Review history”. Replace it with “Show recorded Task usage and review history”.",
+                    "paired_input_sha256": "7444df8c60590905a8d63beb91644b93f5fa91a0a74f21f880f1d3e8cb557536"
+                }
+            }),
+        );
+    }
+
+    #[test]
+    fn normalized_issue_text_ignores_embedded_matches_in_other_files() {
+        exercise_issue_replacement(
+            "placards/entrance.txt",
+            "Café team’s lantern glows",
+            "Porch lamps stay lit",
+            json!({
+                "text": "Refresh the welcome placard.",
+                "specification": {
+                    "issue_text": "The existing inscription reads ‘Café team’s lantern glows’. Change it to ‘Porch lamps stay lit’."
+                }
+            }),
+        );
+    }
+
+    fn exercise_issue_replacement(path: &str, old: &str, new: &str, mut requirements: Value) {
+        use af_contracts::task::findings::TaskReadFirstV2;
+        use af_contracts::task::source::NormalizedRequirementsV1;
+
+        let directory = tempfile::tempdir().unwrap();
+        let cas = Cas::open(directory.path().join("cas")).unwrap();
+        let workdir = directory.path().join("tree");
+        fs::create_dir(&workdir).unwrap();
+        let padding = "Unrelated matériel 🧭\n".repeat(1300);
+        let source = format!("{padding}{old}\n{padding}");
+        assert!(source.len() > MAX_FILE_BYTES);
+        let entry = |path: &str, text: &str| Entry {
+            path: path.into(),
+            content: cas.put(text.as_bytes()).unwrap(),
+            kind: EntryKind::File,
+            size: text.len() as u64,
+        };
+        let target = entry(path, &source);
+        let decoy = format!("é{old}word\n{new}\n");
+        let unrelated = entry("background.txt", &decoy);
+        let filler = entry(
+            "plain.txt",
+            "Current issue description and welcome placard.\n",
+        );
+        let mut entries = vec![target.clone(), unrelated.clone()];
+        entries.extend((0..8200).map(|index| Entry {
+            path: format!("zz-archive/{index:04}.txt"),
+            ..filler.clone()
+        }));
+        let manifest = Manifest::new(entries).unwrap();
+        let origin = write_origin(
+            &cas,
+            &TaskSourceOrigin::Captured {
+                schema: TASK_SOURCE_ORIGIN_SCHEMA.into(),
+                repository_id: "fixture".into(),
+                content_digest: manifest.content_digest(),
+                source_revision: None,
+            },
+        )
+        .unwrap();
+        let snapshot = capture_snapshot(&cas, &manifest, &origin, None).unwrap();
+        requirements["text"] = json!(format!(
+            "{}\n\n{}\n- background.txt ({}) — supporting context",
+            requirements["text"].as_str().unwrap(),
+            TaskReadFirstV2::heading(&snapshot),
+            unrelated.content
+        ));
+        let normalized: NormalizedRequirementsV1 = serde_json::from_value(requirements).unwrap();
+        normalized.validate().unwrap();
+        let instructions =
+            include_str!("../../../.af/task-packages/issue-internal/kimi/instructions.md");
+        let request = WorkerRequest::new(
+            instructions,
+            BTreeMap::from([
+                (
+                    "requirements".into(),
+                    vec![WorkerValue {
+                        artifact_id: digest_bytes(b"requirements"),
+                        artifact_type: "af/Requirements@1".into(),
+                        snapshot_id: None,
+                        payload: serde_json::to_value(normalized).unwrap(),
+                    }],
+                ),
+                (
+                    "source".into(),
+                    vec![WorkerValue {
+                        artifact_id: snapshot.clone(),
+                        artifact_type: SOURCE_TREE_V1.into(),
+                        snapshot_id: Some(snapshot.clone()),
+                        payload: json!({"snapshot_id": snapshot}),
+                    }],
+                ),
+            ]),
+            vec![],
+            BTreeMap::from([(
+                "report".into(),
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["summary"],
+                    "properties": {"summary": {"type": "string", "minLength": 1}}
+                }),
+            )]),
+        );
+        let input = String::from_utf8(request.rendered().unwrap()).unwrap();
+        let prepare = || SourceEdits::prepare(&cas, &workdir, &input, || Ok(())).unwrap();
+
+        // Preparation reads the admitted Snapshot even when the workspace is empty.
+        let (prepared, prompt) = prepare();
+        let marker = "\n\nSource files (JSON lines):\n";
+        let (rendered, excerpts) = prompt.rsplit_once(marker).unwrap();
+        assert!(rendered.ends_with(&input));
+        let mut lines = excerpts.lines();
+        let shown: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert!(lines.next().is_none());
+        assert_eq!(shown["path"], path);
+        assert_eq!(shown["before"], target.content);
+        let offset = shown["offset"].as_u64().unwrap() as usize;
+        let excerpt = shown["text"].as_str().unwrap();
+        assert_eq!(excerpt, &source[offset..offset + excerpt.len()]);
+        assert!(excerpt.len() <= MAX_SPAN_BYTES);
+        assert!(offset > MAX_FILE_BYTES);
+        assert!(excerpt.lines().any(|line| line == old));
+        assert!(!excerpt.contains(new));
+
+        let file = workdir.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, &source).unwrap();
+        fs::write(workdir.join(&unrelated.path), &decoy).unwrap();
+        let edit = |text: &str| {
+            json!({
+                "path": path, "before": target.content,
+                "span": {"offset": offset, "before": old}, "text": text
+            })
+        };
+        let typed_reply = json!({
+            "schema": "af.worker-reply/1",
+            "outputs": {"report": [{"summary": "Updated the wording"}]}
+        });
+        let reply = |changes| {
+            serde_json::to_vec(&json!({
+                "changes": changes, "reply": typed_reply
+            }))
+            .unwrap()
+        };
+        let identical = prepared
+            .apply(&reply(vec![edit(old)]), || Ok(()))
+            .unwrap_err();
+        assert!(
+            identical.contains("requires an effective source change"),
+            "{identical}"
+        );
+
+        let outside_projection = json!({
+            "path": unrelated.path, "before": unrelated.content, "text": "Unexpected edit"
+        });
+        let refused = prepare()
+            .0
+            .apply(&reply(vec![edit(new), outside_projection]), || Ok(()))
+            .unwrap_err();
+        assert!(
+            refused.contains("must name a presented source file"),
+            "{refused}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), source.as_bytes());
+
+        let applied = prepare()
+            .0
+            .apply(&reply(vec![edit(new)]), || Ok(()))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&applied).unwrap(),
+            typed_reply
+        );
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            source.replacen(old, new, 1).as_bytes()
+        );
+        assert_eq!(
+            fs::read(workdir.join(&unrelated.path)).unwrap(),
+            decoy.as_bytes()
+        );
+    }
+
+    #[test]
     fn source_edits_refuse_stale_paths_symlinks_and_invalid_replies_before_writing() {
         let dir = tempfile::tempdir().unwrap();
         let cas = Cas::open(dir.path().join("cas")).unwrap();

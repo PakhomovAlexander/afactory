@@ -649,6 +649,7 @@ fn run_kimi_source_fixture(fixture: KimiSourceFixture) {
         else:
             original, = [f for f in files if f['path'] == 'pagination.py']
             assert 'offset' not in original
+            assert 'Change "return items" to ' in request['instructions']
             edit = {'path': original['path'], 'before': original['before'],
                     'text': original['text'].replace('return items', 'return items[offset:offset+limit]')}
             if mode == 'identical':
@@ -660,6 +661,10 @@ fn run_kimi_source_fixture(fixture: KimiSourceFixture) {
                 if mode == 'stale-identical':
                     keep['before'] = original['before']
                 changes.append(keep)
+                test, = [f for f in files if f['path'] == 'test_pagination.py']
+                assert files.index(original) < files.index(test)
+                changes.append({'path': test['path'], 'before': test['before'],
+                                'text': test['text'].replace('== items', '== [2, 3, 4]')})
                 note = {'path': 'NOTES.md', 'before': None, 'text': 'Offset and limit select one page.\n'}
                 if mode == 'malformed':
                     note['path'] = '../NOTES.md'
@@ -688,6 +693,12 @@ fn run_kimi_source_fixture(fixture: KimiSourceFixture) {
         fs::write(
             worker_path.with_file_name("instructions.md"),
             "Edit handbook.md. Change the reading room's opening day to Thursday.\n",
+        )
+        .unwrap();
+    } else if !large {
+        fs::write(
+            worker_path.with_file_name("instructions.md"),
+            r#"Change "return items" to "return items[offset:offset+limit]"."#,
         )
         .unwrap();
     }
@@ -764,7 +775,18 @@ fn run_kimi_source_fixture(fixture: KimiSourceFixture) {
         );
         fs::write(policy, text).unwrap();
     } else {
-        task["goal"] = json!("Implement offset and limit pagination.");
+        task["goal"] = json!("Implement offset and limit pagination and update its test.");
+        fs::write(
+            repo.join("test_pagination.py"),
+            "from pagination import paginate\nitems = list(range(10))\nassert paginate(items, 2, 3) == items\n",
+        )
+        .unwrap();
+        let policy = repo.join(".af/code-policy.toml");
+        let text = fs::read_to_string(&policy).unwrap().replace(
+            "== [2,3,4]",
+            "== [2,3,4]; exec(open('test_pagination.py').read())",
+        );
+        fs::write(policy, text).unwrap();
     }
     let original = fs::read(&source).unwrap();
     // The task prose must not be searchable as a file in its own source Snapshot.
@@ -791,6 +813,14 @@ fn run_kimi_source_fixture(fixture: KimiSourceFixture) {
             fs::write(task_files.join(format!("{mode}.json")), case.to_string()).unwrap();
             rejected.push((mode, NO_CONTEXT));
         }
+    }
+    if instructed {
+        task["task_id"] = json!("outside-target");
+        task["requirements"]["issue_text"] = json!(
+            "The current inventory notice is ‘Requested supplies are ready’. Replace it with ‘Inventory opens tomorrow’."
+        );
+        fs::write(task_files.join("outside-target.json"), task.to_string()).unwrap();
+        rejected.push(("outside-target", NO_CONTEXT));
     }
     fs::write(machine.bin.join("edit-mode"), "good").unwrap();
     let pipeline = repo.join(".af/task-packages/fixture/implementation/pipeline.toml");
@@ -887,6 +917,10 @@ fn run_kimi_source_fixture(fixture: KimiSourceFixture) {
         );
         assert!(!repo.join("NOTES.md").exists());
         assert_eq!(manifest.get("supplies.txt"), base.get("supplies.txt"));
+        assert_eq!(
+            cas.get(&manifest.get("test_pagination.py").unwrap().content).unwrap(),
+            b"from pagination import paginate\nitems = list(range(10))\nassert paginate(items, 2, 3) == [2, 3, 4]\n"
+        );
         String::from_utf8(original.clone()).unwrap().replacen(
             "return items",
             "return items[offset:offset+limit]",
@@ -906,7 +940,11 @@ fn run_kimi_source_fixture(fixture: KimiSourceFixture) {
             .filter(|before| Some(*before) != manifest.get(&before.path))
             .map(|before| before.path.as_str())
             .collect::<Vec<_>>(),
-        [source_path]
+        if large || instructed {
+            vec![source_path]
+        } else {
+            vec![source_path, "test_pagination.py"]
+        }
     );
     assert_eq!(
         manifest.entries.len(),
