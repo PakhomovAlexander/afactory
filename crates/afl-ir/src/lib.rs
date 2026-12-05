@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod authority;
+pub mod binding;
 mod catalog;
 mod compiler;
 mod control;
@@ -18,7 +19,7 @@ pub mod trust;
 pub use authority::{OwnerGroups, distinct_signers};
 pub use model::{Compilation, Ir, Opcode, SourceMap, Trust, Type, Value};
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Location {
     pub(crate) file: String,

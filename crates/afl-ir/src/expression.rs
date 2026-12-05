@@ -135,6 +135,13 @@ impl<'s> Compiler<'s> {
             value.ty = ty.clone();
         }
         expect(&value, ty, expression.span)?;
+        if &value.ty != ty && ty.contains_union() {
+            value.expression = json!({"coerce": {
+                "type": ty, "from": value.ty, "expression": value.expression
+            }});
+            value.ty = ty.clone();
+            value.fields.clear();
+        }
         Ok(value)
     }
 
@@ -415,7 +422,13 @@ pub(crate) fn literal_value(literal: Literal<'_>, span: Span) -> Result<Value> {
             json!(
                 magnitude(
                     s,
-                    &[("KiB", 1024), ("MiB", 1 << 20), ("GiB", 1 << 30), ("B", 1)]
+                    &[
+                        ("TiB", 1 << 40),
+                        ("GiB", 1 << 30),
+                        ("MiB", 1 << 20),
+                        ("KiB", 1 << 10),
+                        ("B", 1)
+                    ]
                 )
                 .ok_or_else(invalid)?
             ),

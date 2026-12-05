@@ -5,21 +5,21 @@ use serde_json::{Value, json};
 
 use crate::{Object, Reason, Result, Status, fail, values};
 
-use super::{Execution, StepResult, denied, list, number, terminal, text};
+use super::{Execution, StepResult, Stop, denied, list, number, terminal, text};
 
 pub(super) struct Receipt {
     authorized: bool,
     op: Option<String>,
-    args: Object,
+    args: String,
     consumed: bool,
 }
 
 impl Receipt {
-    pub(super) fn consume(&mut self, operation: &str, args: &Object) -> StepResult<()> {
+    pub(super) fn consume(&mut self, operation: &str, args: &str) -> StepResult<()> {
         if self.consumed
             || !self.authorized
             || self.op.as_deref() != Some(operation)
-            || self.args != *args
+            || self.args != args
         {
             return Err(denied(
                 "E0506",
@@ -33,6 +33,7 @@ impl Receipt {
 
 impl Execution<'_> {
     pub(super) fn decide(&mut self, op: &Opcode, scope: &Object, frame: &str) -> StepResult<Value> {
+        self.arm_time_left()?;
         let args = &op.operands;
         let authority = &args["authority"];
         let mut excluded = BTreeSet::new();
@@ -126,8 +127,7 @@ impl Execution<'_> {
         }
         let expired = latency >= expires || self.clock.boot - requested >= expires;
         if expired || choice.is_none() || !satisfies(authority, groups, &voting)? {
-            self.clock
-                .advance(expires.saturating_sub(self.clock.boot - requested), false)?;
+            self.wait_for_decision(expires.saturating_sub(self.clock.boot - requested))?;
             let reason = if !dropped.is_empty() && count == 0 {
                 Reason::DecideExcludedAndExpired
             } else if !signers.is_empty()
@@ -147,17 +147,20 @@ impl Execution<'_> {
             );
             return Err(terminal(Status::Cancelled, Some(reason), None));
         }
-        self.clock
-            .advance(latency.saturating_sub(self.clock.boot - requested), false)?;
+        self.wait_for_decision(latency.saturating_sub(self.clock.boot - requested))?;
         let choice = choice.expect("choice checked before admission");
         let authorized = list(&args["authorized_choices"])
             .iter()
             .any(|v| v == choice);
         let binding = &args["consumer_binding"];
         let bound_args = if binding.is_null() {
-            Object::new()
+            String::new()
         } else {
-            self.values(&binding["args"], scope, &op.path)?
+            consumer_arguments(
+                &binding["args"],
+                "type",
+                &self.values(&binding["args"], scope, &op.path)?,
+            )?
         };
         self.receipts.insert(
             frame.into(),
@@ -178,6 +181,37 @@ impl Execution<'_> {
         );
         Ok(json!({"choice": choice, "$receipt": frame}))
     }
+
+    fn wait_for_decision(&mut self, elapsed: u64) -> StepResult<()> {
+        if let Some(remaining) = self.arm_time_left()?
+            && elapsed >= remaining
+        {
+            self.clock.advance(remaining, false)?;
+            return Err(Stop::OptionalExpired(
+                self.arm_deadline.expect("optional arm"),
+            ));
+        }
+        self.clock.advance(elapsed, false)?;
+        Ok(())
+    }
+}
+
+pub(super) fn consumer_arguments(
+    arguments: &Value,
+    type_key: &str,
+    values: &Object,
+) -> Result<String> {
+    let typed = values
+        .iter()
+        .map(|(name, value)| {
+            let ty = &arguments[name][type_key];
+            Ok((
+                name.clone(),
+                afl_ir::binding::tagged(ty, values::normalize(value.clone(), ty, &Value::Null)?),
+            ))
+        })
+        .collect::<Result<serde_json::Map<_, _>>>()?;
+    afl_ir::binding::canonical(&Value::Object(typed)).map_err(|detail| fail("E0803", detail))
 }
 
 fn filtered(groups: &OwnerGroups, test: impl Fn(&str) -> bool) -> OwnerGroups {
@@ -219,4 +253,53 @@ fn satisfies(authority: &Value, owners: &OwnerGroups, eligible: &OwnerGroups) ->
         }
     }
     Ok(distinct_signers(&slots, &reserved))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receipts_consume_canonical_typed_arguments_once() {
+        for (scalar, spelling) in [("Principal", "principal:alice"), ("Identifier", "same")] {
+            let scalar = json!({"kind": "scalar", "value": scalar});
+            let text = json!({"kind": "scalar", "value": "Text"});
+            let union = json!({"kind": "union", "value": [scalar, text]});
+            let decision = json!({"target": {"type": union}});
+            let call = json!({"target": {"ty": union}});
+            let arguments = |ty| {
+                Object::from([(
+                    "target".into(),
+                    afl_ir::binding::tagged(ty, json!(spelling)),
+                )])
+            };
+            let bound = consumer_arguments(&decision, "type", &arguments(&scalar)).unwrap();
+            let actual = consumer_arguments(&call, "ty", &arguments(&scalar)).unwrap();
+            let different = consumer_arguments(&call, "ty", &arguments(&text)).unwrap();
+            assert_eq!(
+                bound,
+                format!(
+                    r#"{{"target":{{"type":{{"kind":"union","value":[{scalar},{text}]}},"value":{{"type":{scalar},"value":"{spelling}"}}}}}}"#
+                )
+            );
+            assert_eq!(
+                consumer_arguments(
+                    &call,
+                    "ty",
+                    &Object::from([("target".into(), json!(spelling))])
+                )
+                .unwrap(),
+                different
+            );
+            let mut receipt = Receipt {
+                authorized: true,
+                op: Some("operation".into()),
+                args: bound,
+                consumed: false,
+            };
+            assert!(receipt.consume("operation", &different).is_err());
+            assert!(receipt.consume("operation", &actual).is_ok());
+            assert!(receipt.consume("operation", &actual).is_err());
+        }
+    }
 }

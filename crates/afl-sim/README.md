@@ -56,12 +56,18 @@ simulation.
   matched and mismatched assertions, terminal state, outputs, effect counts,
   and ordered events for each case and seed. Boot time starts at zero and
   UTC starts at the fixture timestamp. Decision waits spend boot time.
+  `Size` input values are nonnegative JSON integers in bytes. AFL size
+  literals support `B`, `KiB`, `MiB`, `GiB`, and `TiB`.
 - Simulated signers are fixture data. The executor shares the compiler's
   distinct-principal matching and operation catalog. It evaluates the
   decision exclusions and consumer arguments before a fake mutation can
   consume a receipt. Simulation uses the same source and package loader
   as `af lang check`, including its lock validation. Every connector response
   comes from the fixture or the in-memory fake remote ledger.
+  A union input can supply its concrete arm as `{"type": TYPE, "value": VALUE}`
+  using the compiled type descriptor. Historical bare inputs remain usable
+  when one arm matches. A bare string also selects `Text` when it spells a
+  valid value of a more specific arm. Use an explicit tag for that arm.
 - Ordinary mock errors spend the attempt latency and declared backoff on each
   retry. AFL diagnostic codes and the explicit mock error `non_retryable`
   stop after one attempt. Exhausted retries preserve the mock error.
@@ -74,7 +80,9 @@ simulation.
   returns its checked response, and an unresolved effect escalates as
   `AmbiguousEffect` without dispatching again. A mutation without a reconciliation
   operation escalates after timeout regardless of the fault schedule. In an
-  optional arm the first deadline can discard a read result. A dispatched
+  optional arm the deadline covers approval and all nested work. Each call
+  uses the remaining grace up to its own timeout. Expiry before dispatch
+  can leave the arm absent, as can a timed-out read. A dispatched
   mutation follows timeout recovery at that deadline, including escalation
   when its outcome remains unknown. For optional mutations, `present: false`
   without a latency or error models absence before dispatch. With a latency,

@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{Mock, Mode, Object, Result, Status, fail, values};
 
-use super::{Clock, Execution, StepResult, Stop, denied, list, number, object, terminal, text};
+use super::{Clock, Execution, StepResult, Stop, denied, list, number, object, text};
 
 /// The remote schedules effects at dispatch, independently of the caller's receipt.
 pub(super) struct Connector {
@@ -88,13 +88,8 @@ impl Connector {
 }
 
 impl Execution<'_> {
-    pub(super) fn call(
-        &mut self,
-        op: &Opcode,
-        scope: &Object,
-        frame: &str,
-        grace: Option<u64>,
-    ) -> StepResult<Value> {
+    pub(super) fn call(&mut self, op: &Opcode, scope: &Object, frame: &str) -> StepResult<Value> {
+        let grace = self.arm_time_left()?;
         let operands = &op.operands;
         let operation = text(&operands["operation"]);
         // This backend has no independently verified cumulative diff.
@@ -113,8 +108,7 @@ impl Execution<'_> {
         // whose response was not observed. Without a schedule it never dispatches.
         let missing = grace.is_some() && mock.present == Some(false);
         if mutable && missing && mock.latency_ms.is_none() && mock.error.is_none() {
-            self.event(frame, "optional_absent");
-            return Ok(Value::Null);
+            return Err(self.optional_absent(frame));
         }
         let optional_absent = !mutable && grace.is_some() && (missing || latency > capped);
         let timed_out = latency > capped;
@@ -138,7 +132,10 @@ impl Execution<'_> {
                 return Err(denied("E0506", "unknown decision receipt"));
             };
             if !optional_absent {
-                receipt.consume(operation, &args)?;
+                receipt.consume(
+                    operation,
+                    &super::authority::consumer_arguments(&operands["args"], "ty", &args)?,
+                )?;
                 self.report.counts.receipts_consumed += 1;
                 self.event(frame, "receipt_consumed");
             }
@@ -193,8 +190,7 @@ impl Execution<'_> {
                 }
             }
             if optional_absent {
-                self.event(frame, "optional_absent");
-                return Ok(Value::Null);
+                return Err(self.optional_absent(frame));
             }
 
             let (error, needs_reconciliation) = if timed_out {
@@ -264,8 +260,7 @@ impl Execution<'_> {
                     Reconciliation::Absent => {
                         self.event(frame, "remote_absent");
                         if missing {
-                            self.event(frame, "optional_absent");
-                            return Ok(Value::Null);
+                            return Err(self.optional_absent(frame));
                         }
                     }
                     Reconciliation::AmbiguousEffect => {
@@ -322,6 +317,22 @@ impl Execution<'_> {
         Ok(())
     }
 
+    pub(super) fn arm_time_left(&self) -> StepResult<Option<u64>> {
+        self.arm_deadline
+            .map(|deadline| {
+                deadline
+                    .checked_sub(self.clock.boot)
+                    .filter(|remaining| *remaining > 0)
+                    .ok_or(Stop::OptionalExpired(deadline))
+            })
+            .transpose()
+    }
+
+    fn optional_absent(&mut self, frame: &str) -> Stop {
+        self.event(frame, "optional_absent");
+        Stop::OptionalExpired(self.arm_deadline.expect("optional arm"))
+    }
+
     pub(super) fn parallel(&mut self, op: &Opcode, scope: &Object) -> StepResult<Value> {
         let operands = &op.operands;
         let arms = list(&operands["arms"]);
@@ -344,14 +355,40 @@ impl Execution<'_> {
             let name = path.rsplit('/').next().expect("compiled arm").to_owned();
             let step = self.plan.ops[path];
             let grace = arm["grace_ms"].as_u64();
+            let inherited = self.arm_deadline;
+            let own_deadline = grace
+                .map(|grace| {
+                    self.clock
+                        .boot
+                        .checked_add(grace)
+                        .ok_or_else(|| fail("E0803", "optional arm deadline overflow"))
+                })
+                .transpose()?
+                .filter(|deadline| inherited.is_none_or(|outer| *deadline < outer));
+            self.arm_deadline = own_deadline.or(inherited);
             let mut nested = scope.clone();
             let outcome = self
-                .step_with_grace(step, &mut nested, grace)
+                .step(step, &mut nested)
                 .map(|_| nested.remove(path).unwrap_or(Value::Null));
+            self.arm_deadline = inherited;
             *lane = self.clock;
             match outcome {
                 Ok(value) => {
                     result.insert(name, value);
+                }
+                Err(Stop::OptionalExpired(deadline)) if own_deadline == Some(deadline) => {
+                    result.insert(name, Value::Null);
+                }
+                Err(error @ Stop::OptionalExpired(_)) => {
+                    first_error.get_or_insert(error);
+                }
+                Err(error @ Stop::AmbiguousEffect(_)) => {
+                    if !matches!(first_error, Some(Stop::AmbiguousEffect(_))) {
+                        first_error = Some(error);
+                    }
+                    if operands["fail_fast"] == true {
+                        break;
+                    }
                 }
                 Err(Stop::Terminal {
                     status: Status::Failed,
@@ -365,7 +402,9 @@ impl Execution<'_> {
                 }
                 Err(error) if matches!(&error, Stop::Terminal { code, .. } if code.as_deref() == Some("E0701")) =>
                 {
-                    first_error = Some(error);
+                    if !matches!(first_error, Some(Stop::AmbiguousEffect(_))) {
+                        first_error = Some(error);
+                    }
                     break;
                 }
                 Err(error) => {
@@ -390,11 +429,7 @@ impl Execution<'_> {
 }
 
 fn ambiguous(frame: &str) -> Stop {
-    terminal(
-        Status::Escalated,
-        None,
-        Some(format!("{frame}: AmbiguousEffect")),
-    )
+    Stop::AmbiguousEffect(frame.into())
 }
 
 fn retryable_error(code: &str) -> bool {

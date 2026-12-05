@@ -92,6 +92,18 @@ impl Type {
             _ => None,
         }
     }
+
+    pub(crate) fn contains_union(&self) -> bool {
+        match self {
+            Self::Union(_) => true,
+            Self::List(item) | Self::Optional(item) => item.contains_union(),
+            Self::Tuple(items) => items.iter().any(Self::contains_union),
+            Self::Record(fields) | Self::Schema(_, fields) => {
+                fields.values().any(Self::contains_union)
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -223,6 +235,7 @@ pub(crate) struct Scope {
     pub spent: BTreeSet<String>,
     pub choices: BTreeMap<String, String>,
     pub loop_depth: usize,
+    pub back_edge: Option<(Trust, Trust)>,
     pub restrict_decisions: bool,
     pub pure: bool,
 }
@@ -231,6 +244,15 @@ impl Scope {
     pub fn depend_on(&mut self, trust: Trust) {
         self.pc = self.pc.meet(trust);
         self.dependent_continuation = true;
+    }
+
+    pub fn join_back_edge(&mut self, pc: Trust, state: Trust) {
+        self.back_edge = Some(
+            self.back_edge
+                .map_or((pc, state), |(prior_pc, prior_state)| {
+                    (prior_pc.meet(pc), prior_state.meet(state))
+                }),
+        );
     }
 }
 
@@ -243,6 +265,7 @@ impl Default for Scope {
             spent: BTreeSet::new(),
             choices: BTreeMap::new(),
             loop_depth: 0,
+            back_edge: None,
             restrict_decisions: false,
             pure: false,
         }

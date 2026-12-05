@@ -53,6 +53,7 @@ pub(crate) fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
         "scalar" => match spec.as_str().unwrap_or("") {
             "Bool" => value.is_boolean(),
             "Int" | "Duration" | "Timestamp" | "Bytes" => value.as_i64().is_some(),
+            "Size" => value.as_i64().is_some_and(|bytes| bytes >= 0),
             "Text" | "Identifier" => value.is_string(),
             "Principal" => value.as_str().is_some_and(principal),
             "Digest" | "@af/git@1.Sha" => value.as_str().is_some_and(digest),
@@ -99,11 +100,102 @@ pub(crate) fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
                             .all(|(k, v)| fields.get(k).is_some_and(|t| typed(v, t, strict)))
                 })
         }
-        "union" => spec
-            .as_array()
-            .is_some_and(|variants| variants.iter().any(|t| typed(value, t, strict))),
+        "union" => union_arm(value, spec.as_array().expect("compiled union"), strict).is_some(),
         "empty" => value.is_null(),
         _ => false,
+    }
+}
+
+fn union_arm<'a>(
+    value: &'a Value,
+    variants: &'a [Value],
+    strict: bool,
+) -> Option<(&'a Value, &'a Value)> {
+    if let Some(tag) = value.get("type")
+        && let Some(inner) = value.get("value")
+        && value.as_object()?.len() == 2
+    {
+        if let Some(ty) = variants.iter().find(|ty| *ty == tag) {
+            return typed(inner, ty, strict).then_some((ty, inner));
+        }
+        if tag.get("kind").is_some() {
+            return None;
+        }
+    }
+    // Historical fixtures could use bare values. Text is the default
+    // for a bare string that also spells a more specific scalar.
+    let mut matching = variants.iter().filter(|ty| typed(value, ty, strict));
+    let first = matching.next()?;
+    if first["kind"] == "scalar" && first["value"] == "Text" {
+        return Some((first, value));
+    }
+    let Some(second) = matching.next() else {
+        return Some((first, value));
+    };
+    std::iter::once(second)
+        .chain(matching)
+        .find(|ty| ty["kind"] == "scalar" && ty["value"] == "Text")
+        .map(|ty| (ty, value))
+}
+
+pub(crate) fn normalize(value: Value, ty: &Value, from: &Value) -> Result<Value> {
+    let spec = &ty["value"];
+    let source = &from["value"];
+    match ty["kind"].as_str() {
+        Some("union") => {
+            let variants = spec.as_array().expect("compiled union");
+            let (arm, value) = if let Some(arm) = variants.iter().find(|arm| *arm == from) {
+                (arm, &value)
+            } else {
+                union_arm(&value, variants, false)
+                    .ok_or_else(|| fail("E0803", "missing or invalid union alternative"))?
+            };
+            Ok(afl_ir::binding::tagged(
+                arm,
+                normalize(value.clone(), arm, from)?,
+            ))
+        }
+        Some("optional") if !value.is_null() => normalize(value, spec, source),
+        Some("list" | "tuple") => {
+            let Value::Array(items) = value else {
+                return Ok(value);
+            };
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(i, value)| {
+                    if ty["kind"] == "tuple" {
+                        normalize(value, &spec[i], &source[i])
+                    } else {
+                        normalize(value, spec, source)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()
+                .map(Value::Array)
+        }
+        Some("record" | "schema") => {
+            let Value::Object(fields) = value else {
+                return Ok(value);
+            };
+            let spec = if ty["kind"] == "schema" {
+                &spec[1]
+            } else {
+                spec
+            };
+            let source = if from["kind"] == "schema" {
+                &source[1]
+            } else {
+                source
+            };
+            fields
+                .into_iter()
+                .map(|(key, value)| {
+                    Ok((key.clone(), normalize(value, &spec[&key], &source[&key])?))
+                })
+                .collect::<Result<serde_json::Map<_, _>>>()
+                .map(Value::Object)
+        }
+        _ => Ok(value),
     }
 }
 
@@ -169,6 +261,13 @@ pub(crate) fn lookup(scope: &Object, path: &str) -> Result<Value> {
 }
 
 pub(crate) fn eval(expr: &Value, scope: &Object, frame: &str) -> Result<Value> {
+    if let Some(coercion) = expr.get("coerce") {
+        return normalize(
+            eval(&coercion["expression"], scope, frame)?,
+            &coercion["type"],
+            &coercion["from"],
+        );
+    }
     if let Some(value) = expr.get("literal") {
         return Ok(value.clone());
     }
@@ -312,12 +411,8 @@ pub(crate) fn arm_scope(guard: &Value, subject: &Value, path: &str, scope: &Obje
 
 fn pure_block(ops: &[Value], scope: &Object, frame: &str) -> Result<Value> {
     let mut scope = scope.clone();
-    let mut skip = String::new();
     for op in ops {
         let path = op["path"].as_str().expect("compiled path");
-        if !skip.is_empty() && path.starts_with(&skip) {
-            continue;
-        }
         let operands = &op["operands"];
         match op["op"].as_str() {
             Some("emit" | "yield") => return eval(&operands["expression"], &scope, frame),
@@ -335,16 +430,14 @@ fn pure_block(ops: &[Value], scope: &Object, frame: &str) -> Result<Value> {
                             .filter(|op| op["path"].as_str().is_some_and(|p| child_of(p, body)))
                             .cloned()
                             .collect();
-                        let result = pure_block(
+                        return pure_block(
                             &children,
                             &arm_scope(guard, &subject, body, &scope),
                             frame,
-                        )?;
-                        scope.insert(path.into(), result);
-                        break;
+                        );
                     }
                 }
-                skip = format!("{path}/");
+                return Err(fail("E0803", "pure dispatch had no matching arm"));
             }
             _ => return Err(fail("E0803", "unsupported pure block operation")),
         }

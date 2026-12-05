@@ -213,9 +213,13 @@ digest field set to the empty string. Source paths and offsets are absent from
 that hash. The [source map](../../schemas/afl-sourcemap-v1.json) records both
 digests and the half-open UTF-8 byte range for each lowered opcode.
 
-The verifier uses conservative serial bounds for parallel lanes and the
-lowest trust for repeatable loop back edges. Recognized post-RC1 forms report
-`E0901`. Unresolved names and forms without lowering semantics fail closed.
+The verifier uses conservative serial bounds for parallel lanes. For a
+repeatable loop it meets the entry control label with the continuation
+labels on reachable back edges until the label stabilizes. A carried state
+or accumulator also meets the trust of the initial value and each value
+carried along a back edge. At zero or one iteration there is no feedback
+into the body. Recognized post-RC1 forms report `E0901`. Unresolved names
+and forms without lowering semantics fail closed.
 
 ## Apply an E0506 fix
 
@@ -276,11 +280,16 @@ and exclusions before requesting signatures. It must evaluate bound values,
 encode their disjoint type wrappers into canonical JCS, and authenticate the
 signed decision before consuming its receipt.
 
-The verifier uses conservative serial bounds for parallel lanes and the
-lowest trust for repeatable loop back edges. The compiler currently supports
-the bundled operations and source forms exercised by the RC1 design
-blueprints. Recognized post-RC1 forms report `E0901`. Unresolved names and
-forms without lowering semantics fail closed.
+Decision consumer arguments use the same type and expression descriptors
+as the corresponding call. Each evaluated argument is encoded as
+`{"type": TYPE, "value": VALUE}` in the canonical argument object. A union
+value uses that same pair to identify its concrete alternative inside the
+argument's declared type. For example, `"principal:alice"` with
+`{"kind":"scalar","value":"Principal"}` is distinct from the same spelling
+with the `Text` type. The same rule distinguishes `Identifier` and `Text`.
+The canonical encoding follows JCS key ordering and escaping. Integers
+outside the interoperable JSON range use decimal strings in the typed
+binding so integer precision is preserved.
 
 [RC1 simulation](../afl-sim/README.md) runs the identity IR offline with
 fixtures and provides a separate assertion exit code.

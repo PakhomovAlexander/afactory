@@ -2904,3 +2904,449 @@ workflow budget {
     assert_eq!(case["counts"]["agent_attempts"], 3);
     assert_eq!(case["active_ms"], 1);
 }
+
+fn compile_and_simulate_values(source: &str, inputs: Value, expected: Value) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("values.afl"), source).unwrap();
+    let compilation: Value =
+        serde_json::from_str(&success(lang(root, &["compile", "values.afl"]))).unwrap();
+    valid(&validator("afl-compilation-v2.json"), &compilation);
+
+    let mut suite = simulated_call_suite(
+        "values.afl",
+        serde_json::json!({}),
+        serde_json::json!({"status": "succeeded", "outputs": expected}),
+    );
+    suite["cases"][0]["inputs"] = inputs;
+    std::fs::write(root.join("values.afl.sim.json"), suite.to_string()).unwrap();
+    let report: Value =
+        serde_json::from_str(&success(lang(root, &["test", "values.afl", "--json"]))).unwrap();
+    valid(&validator("afl-sim-test-report-v2.json"), &report);
+    let case = &report["suites"][0]["cases"][0];
+    assert_eq!(case["outputs"], expected);
+    assert_eq!(case["counts"]["effect_calls"], 0);
+    assert_eq!(case["boot_ms"], 0);
+}
+
+#[test]
+fn pure_branch_returns_selected_value() {
+    use serde_json::json;
+    compile_and_simulate_values(
+        r#"afl 1
+workflow example {
+  let v = branch true {
+    true => { emit 2 }
+    else => { emit 3 }
+  }
+  outputs { result: v }
+}
+"#,
+        json!({}),
+        json!({"result": 2}),
+    );
+}
+
+#[test]
+fn nested_pure_match_and_branch_preserve_let_and_pattern_bindings() {
+    use serde_json::json;
+    compile_and_simulate_values(
+        r#"afl 1
+workflow nested {
+  let result = match some(2) {
+    some(item) => {
+      let inner = branch false {
+        true => { emit 0 }
+        else => { emit item + 3 }
+      }
+      emit inner * 2
+    }
+    none => { emit 0 }
+  }
+  outputs { result: result }
+}
+"#,
+        json!({}),
+        json!({"result": 10}),
+    );
+}
+
+#[test]
+fn subflow_argument_returns_explicit_typed_value() {
+    use serde_json::json;
+    compile_and_simulate_values(
+        r#"afl 1
+subflow identity(x: Text) -> Text {
+  emit x
+}
+workflow example {
+  step value = call identity(x: "typed")
+  outputs { result: value }
+}
+"#,
+        json!({}),
+        json!({"result": "typed"}),
+    );
+}
+
+#[test]
+fn nested_subflow_binds_default_at_compiled_reference() {
+    use serde_json::json;
+    compile_and_simulate_values(
+        r#"afl 1
+subflow identity(x: Text = "default") -> Text {
+  emit x
+}
+subflow wrapper(y: Text = "outer") -> Text {
+  step implicit = call identity()
+  step explicit = call identity(x: y)
+  emit implicit + explicit
+}
+workflow nested {
+  step value = call wrapper()
+  outputs { result: value }
+}
+"#,
+        json!({}),
+        json!({"result": "defaultouter"}),
+    );
+}
+
+#[test]
+fn one_tib_literal_compiles_to_bytes() {
+    use serde_json::json;
+    compile_and_simulate_values(
+        r#"afl 1
+workflow example {
+  outputs { result: 1TiB }
+}
+"#,
+        json!({}),
+        json!({"result": 1_099_511_627_776_i64}),
+    );
+}
+
+#[test]
+fn size_input_accepts_integer_bytes_and_checks_size_literals() {
+    use serde_json::json;
+    let source = r#"afl 1
+workflow example {
+  inputs { amount: Size }
+  outputs { result: in.amount }
+}
+"#;
+    compile_and_simulate_values(source, json!({"amount": 1024}), json!({"result": 1024}));
+    compile_and_simulate_values(
+        r#"afl 1
+workflow sizes {
+  outputs { result: [1B, 1KiB, 1MiB, 1GiB, 1TiB] }
+}
+"#,
+        json!({}),
+        json!({"result": [1, 1_i64 << 10, 1_i64 << 20, 1_i64 << 30, 1_i64 << 40]}),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("bytes.afl"), source).unwrap();
+    for amount in [json!(-1), json!(1.5), json!("1024")] {
+        let mut suite = simulated_call_suite("bytes.afl", json!({}), json!({"status": "failed"}));
+        suite["cases"][0]["inputs"]["amount"] = amount;
+        std::fs::write(root.join("bytes.afl.sim.json"), suite.to_string()).unwrap();
+        let output = lang(root, &["test", "bytes.afl", "--json"]);
+        assert_eq!(output.status.code(), Some(2));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            report["suites"][0]["cases"][0]["failures"][0]["message"],
+            "invalid value for amount"
+        );
+    }
+    std::fs::write(
+        root.join("overflow.afl"),
+        "afl 1\nworkflow overflow { outputs { result: 8388608TiB } }\n",
+    )
+    .unwrap();
+    refuses(lang(root, &["compile", "overflow.afl"]), 1, "E0201");
+}
+
+#[test]
+fn union_arguments_preserve_same_spelling_across_cli_and_subflows() {
+    use serde_json::json;
+    let tag = |ty, value| json!({"type": {"kind": "scalar", "value": ty}, "value": value});
+    compile_and_simulate_values(
+        r#"afl 1
+subflow principal_or_text(x: Principal | Text) -> Principal | Text {
+  emit x
+}
+subflow identifier_or_text(x: Identifier | Text) -> Identifier | Text {
+  emit x
+}
+workflow unions {
+  inputs { identifier: Identifier | Text }
+  step principal = call principal_or_text(x: run.started_by)
+  step as_text = call principal_or_text(x: "principal:tester")
+  step tagged_id = call identifier_or_text(x: in.identifier)
+  step id_text = call identifier_or_text(x: "same")
+  outputs { principal: principal, as_text: as_text, id: tagged_id, id_text: id_text }
+}
+"#,
+        json!({"identifier": tag("Identifier", "same")}),
+        json!({
+            "principal": tag("Principal", "principal:tester"),
+            "as_text": tag("Text", "principal:tester"),
+            "id": tag("Identifier", "same"),
+            "id_text": tag("Text", "same")
+        }),
+    );
+    compile_and_simulate_values(
+        "afl 1\nworkflow legacy { inputs { x: Identifier | Text }\n outputs { result: in.x } }\n",
+        json!({"x": "same"}),
+        json!({"result": tag("Text", "same")}),
+    );
+}
+
+#[test]
+fn parallel_approval_and_nested_arm_share_deadline_without_erasing_commits() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let source = format!(
+        r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+subflow nested() -> Bool {{
+  limits {{ max_active_wall: 25ms, max_wall: 60ms }}
+  step prior = call git.tag@1(repo: "example/test-only", sha: "{sha}", timeout: 5ms) with approval(policy.owners, quorum: 1, expires: 30ms)
+  step after = call notify.send@1(recipient: policy.owners, message: "after", timeout: 20ms)
+  emit true
+}}
+workflow parallel_approval {{
+  limits {{ max_active_wall: 100ms, max_wall: 200ms }}
+  step panel = parallel(max_concurrency: 2) {{
+    approved: optional(grace: 10ms) call git.tag@1(repo: "example/test-only", sha: "{sha}", timeout: 20ms) with approval(policy.owners, quorum: 1, expires: 30ms)
+    child: optional(grace: 10ms) call nested()
+  }}
+  outputs {{ child: panel.child }}
+}}
+"#,
+    );
+    std::fs::write(root.join("parallel.afl"), source).unwrap();
+    success(lang(root, &["compile", "parallel.afl"]));
+    for (choice, latency, status, consumes, commits) in [
+        ("approve", 3, "succeeded", 2, 2),
+        ("reject", 3, "cancelled", 1, 1),
+        ("approve", 15, "succeeded", 1, 1),
+        ("approve", 15, "escalated", 1, 1),
+    ] {
+        let mut mocks = json!({
+            "panel/approved/approval": {"decision": choice, "signers": ["principal:owner"], "latency_ms": latency},
+            "panel/child/prior/approval": {"decision": "approve", "signers": ["principal:owner"]},
+            "panel/child/prior": {"commit_sha": format!("sha1:{sha}"), "latency_ms": 4},
+            "panel/child/after": {"latency_ms": 7}
+        });
+        if consumes == 2 {
+            mocks["panel/approved"] = json!({"commit_sha": format!("sha1:{sha}"), "latency_ms": 1});
+        }
+        if status == "escalated" {
+            mocks["panel/child/prior"] = json!({"present": false, "latency_ms": 4});
+            mocks.as_object_mut().unwrap().remove("panel/child/after");
+        }
+        let mut suite = simulated_call_suite("parallel.afl", mocks, json!({"status": status}));
+        suite["trust"]["owners"]["owners"] = json!(["principal:owner"]);
+        std::fs::write(root.join("parallel.afl.sim.json"), suite.to_string()).unwrap();
+        let report: Value =
+            serde_json::from_str(&success(lang(root, &["test", "parallel.afl", "--json"])))
+                .unwrap();
+        valid(&validator("afl-sim-test-report-v2.json"), &report);
+        let case = &report["suites"][0]["cases"][0];
+        assert_eq!(case["counts"]["receipts_consumed"], consumes);
+        assert_eq!(case["counts"]["remote_mutations"], commits);
+        assert_eq!(case["boot_ms"], 10);
+        assert_eq!(
+            case["active_ms"],
+            if status == "escalated" { 4 } else { 10 }
+        );
+        if status == "succeeded" {
+            assert_eq!(case["outputs"], json!({"child": null}));
+        }
+        let events = case["events"].as_array().unwrap();
+        assert_eq!(
+            events.iter().any(|event| {
+                event["step"] == "panel/child/after"
+                    && event["kind"] == "optional_absent"
+                    && event["boot_ms"] == 10
+            }),
+            status != "escalated"
+        );
+        if status == "escalated" {
+            assert_eq!(case["detail"], "panel/child/prior: AmbiguousEffect");
+        }
+        assert_eq!(
+            events.iter().any(|event| {
+                event["step"] == "panel/approved" && event["kind"] == "call_started"
+            }),
+            consumes == 2
+        );
+    }
+}
+
+#[test]
+fn bounded_loop_rechecks_control_at_every_reachable_back_edge() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for (iterations, selector, expected) in [
+        (2, "state.keep", Some(2)),
+        (2, "in.keep", None),
+        (1, "in.keep", Some(1)),
+        (0, "in.keep", Some(0)),
+    ] {
+        let source = format!(
+            r#"afl 1
+import "@af/git@1" as git
+workflow loop_trust {{
+  inputs {{ keep: Bool }}
+  limits {{ max_active_wall: 100ms, max_wall: 100ms }}
+  step looped = revise(initial: {{ keep: true }}, max_iterations: {iterations}, on_exhaust: emit_state) state {{
+    step tag = call git.tag@1(repo: "example/test-only", sha: "{sha}", timeout: 1ms)
+    branch {selector} {{
+      true => {{ continue {{ keep: true }} }}
+      else => {{ break {{ keep: false }} }}
+    }}
+  }}
+  outputs {{ result: looped.keep }}
+}}
+"#,
+        );
+        std::fs::write(root.join("loop.afl"), source).unwrap();
+        let compile = lang(root, &["compile", "loop.afl"]);
+        let Some(commits) = expected else {
+            refuses(compile, 1, "E0401");
+            continue;
+        };
+        let compilation: Value = serde_json::from_str(&success(compile)).unwrap();
+        let ops = compilation["ir"]["opcodes"].as_array().unwrap();
+        assert_eq!(
+            ops.iter().filter(|op| op["path"] == "looped/tag").count(),
+            1
+        );
+        let mocks = if commits > 0 {
+            json!({"looped@*/tag": {"commit_sha": format!("sha1:{sha}"), "latency_ms": 1}})
+        } else {
+            json!({})
+        };
+        let mut suite = simulated_call_suite(
+            "loop.afl",
+            mocks,
+            json!({"status": "succeeded", "outputs": {"result": true}}),
+        );
+        suite["cases"][0]["inputs"]["keep"] = json!(true);
+        std::fs::write(root.join("loop.afl.sim.json"), suite.to_string()).unwrap();
+        let report: Value =
+            serde_json::from_str(&success(lang(root, &["test", "loop.afl", "--json"]))).unwrap();
+        let case = &report["suites"][0]["cases"][0];
+        assert_eq!(case["counts"]["remote_mutations"], commits);
+    }
+}
+
+#[test]
+fn decision_requested_hook_spends_its_bound_each_iteration() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+workflow decision_hooks {
+  limits { max_active_wall: 10ms, max_wall: 20ms }
+  hook requested on_decision_requested(target: vote) for decision_hooks {
+    step ping = call notify.send@1(recipient: policy.owners, message: "requested", timeout: 2ms)
+  }
+  step looped = revise(initial: { x: 0 }, max_iterations: 2, on_exhaust: emit_state) state {
+    step vote = decide(choice: ["approve"], authorized_choices: ["approve"], quorum: 1 of policy.owners, expires: 3ms)
+    continue { x: 0 }
+  }
+}
+"#;
+    let path = root.join("decisions.afl");
+    std::fs::write(&path, source.replace("10ms", "2ms")).unwrap();
+    refuses(lang(root, &["compile", "decisions.afl"]), 1, "E0701");
+    std::fs::write(&path, source).unwrap();
+    let compilation: Value =
+        serde_json::from_str(&success(lang(root, &["compile", "decisions.afl"]))).unwrap();
+    let limits = compilation["ir"]["opcodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["path"] == "$limits")
+        .unwrap();
+    assert!(limits["operands"]["bound"]["active_ms"].as_u64().unwrap() >= 4);
+    let mut suite = simulated_call_suite(
+        "decisions.afl",
+        json!({
+            "requested/ping": {"latency_ms": 2},
+            "looped@*/vote": {"decision": "approve", "signers": ["principal:owner"]}
+        }),
+        json!({"status": "succeeded"}),
+    );
+    suite["trust"]["owners"]["owners"] = json!(["principal:owner"]);
+    std::fs::write(root.join("decisions.afl.sim.json"), suite.to_string()).unwrap();
+    let report: Value =
+        serde_json::from_str(&success(lang(root, &["test", "decisions.afl", "--json"]))).unwrap();
+    let case = &report["suites"][0]["cases"][0];
+    assert_eq!(case["counts"]["effect_calls"], 2);
+    assert_eq!(case["active_ms"], 4);
+}
+
+#[test]
+fn item_loop_continuation_and_accumulator_have_separate_trust() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let source = format!(
+        r#"afl 1
+import "@af/git@1" as git
+workflow item_loops {{
+  inputs {{ other: Int, keep: Bool }}
+  limits {{ max_active_wall: 100ms, max_wall: 100ms }}
+  let items = [1, 2]
+  step mapped = for_each item in items with (max_items: 2) {{
+    step tag = call git.tag@1(repo: "example/test-only", sha: "{sha}", timeout: 1ms)
+    yield item
+  }}
+  step summed = for item in items acc sum: Int = 0 with (max_items: 2) {{
+    require sum >= 0 else cancel("negative")
+    step tag = call git.tag@1(repo: "example/test-only", sha: "{sha}", timeout: 1ms)
+    emit sum + item
+  }}
+  outputs {{ mapped: mapped, summed: summed }}
+}}
+"#,
+    );
+    let path = root.join("items.afl");
+    for invalid in [
+        source.replace(
+            "yield item",
+            "require in.keep else cancel(\"stop\")\n    yield item",
+        ),
+        source.replace("emit sum + item", "emit in.other"),
+    ] {
+        std::fs::write(&path, invalid).unwrap();
+        refuses(lang(root, &["compile", "items.afl"]), 1, "E0401");
+    }
+    std::fs::write(&path, source).unwrap();
+    success(lang(root, &["compile", "items.afl"]));
+    let response = json!({"commit_sha": format!("sha1:{sha}"), "latency_ms": 1});
+    let mut suite = simulated_call_suite(
+        "items.afl",
+        json!({"mapped@*/tag": response, "summed@*/tag": response}),
+        json!({"status": "succeeded", "outputs": {"mapped": [1, 2], "summed": 3}}),
+    );
+    suite["cases"][0]["inputs"] = json!({"other": 9, "keep": true});
+    std::fs::write(root.join("items.afl.sim.json"), suite.to_string()).unwrap();
+    let report: Value =
+        serde_json::from_str(&success(lang(root, &["test", "items.afl", "--json"]))).unwrap();
+    let case = &report["suites"][0]["cases"][0];
+    assert_eq!(case["counts"]["remote_mutations"], 4);
+}

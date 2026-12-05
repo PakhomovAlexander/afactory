@@ -52,6 +52,7 @@ impl<'a> Plan<'a> {
             costs,
             ledger: Ledger::default(),
             clock: Clock::default(),
+            arm_deadline: None,
             iterations: BTreeMap::new(),
             hooks: Vec::new(),
             in_hook: false,
@@ -98,6 +99,11 @@ impl<'a> Plan<'a> {
                 run.report.error_code = Some(failure.code.into());
                 run.report.failures.push(failure);
             }
+            Err(Stop::AmbiguousEffect(frame)) => {
+                run.report.status = Status::Escalated;
+                run.report.detail = Some(format!("{frame}: AmbiguousEffect"));
+            }
+            Err(Stop::OptionalExpired(_)) => unreachable!("parallel arm owns its deadline"),
         }
         for selector in case
             .mocks
@@ -160,6 +166,7 @@ struct Execution<'a> {
     costs: ProviderCosts<'a>,
     ledger: Ledger,
     clock: Clock,
+    arm_deadline: Option<u64>,
     iterations: BTreeMap<String, selectors::Occurrence>,
     hooks: Vec<(&'a Opcode, Object)>,
     in_hook: bool,
@@ -178,6 +185,8 @@ enum Stop {
         code: Option<String>,
     },
     Invalid(Failure),
+    AmbiguousEffect(String),
+    OptionalExpired(u64),
 }
 
 type StepResult<T> = std::result::Result<T, Stop>;
@@ -281,10 +290,17 @@ impl<'a> Execution<'a> {
         while let Some((op, mut captured, from_hook)) = self.cleanups.pop() {
             self.in_hook = from_hook;
             if let Err(error) = self.block(&op.path, &mut captured) {
-                cleanup_error.get_or_insert(error);
+                if matches!(error, Stop::AmbiguousEffect(_)) {
+                    cleanup_error = Some(error);
+                } else {
+                    cleanup_error.get_or_insert(error);
+                }
             }
         }
         self.in_hook = false;
+        if matches!(result, Err(Stop::AmbiguousEffect(_))) {
+            return result.map(|_| ());
+        }
         if let Some(error) = cleanup_error {
             return Err(error);
         }
@@ -419,15 +435,6 @@ impl<'a> Execution<'a> {
     }
 
     fn step(&mut self, op: &'a Opcode, scope: &mut Object) -> StepResult<Flow> {
-        self.step_with_grace(op, scope, None)
-    }
-
-    fn step_with_grace(
-        &mut self,
-        op: &'a Opcode,
-        scope: &mut Object,
-        grace: Option<u64>,
-    ) -> StepResult<Flow> {
         if op.op == "call"
             && let Some(approval) = self.plan.ops.get(format!("{}/approval", op.path).as_str())
             && approval.op == "decide"
@@ -442,14 +449,14 @@ impl<'a> Execution<'a> {
             }
         }
         if !op.is_step() || self.hooks.is_empty() || self.in_hook {
-            return self.step_inner(op, scope, grace);
+            return self.step_inner(op, scope);
         }
         let name = op.path.rsplit('/').next().expect("step has a name");
         self.fire_hooks("on_step_start", name, None)?;
-        let result = self.step_inner(op, scope, grace);
+        let result = self.step_inner(op, scope);
         if result.is_ok() {
             self.fire_hooks("on_step_complete", name, None)?;
-        } else {
+        } else if !matches!(result, Err(Stop::OptionalExpired(_))) {
             match self.fire_hooks("on_error", name, None) {
                 Err(Stop::Invalid(failure)) => self.report.failures.push(failure),
                 Err(Stop::Terminal { detail, .. }) => self.report.failures.push(fail(
@@ -457,17 +464,14 @@ impl<'a> Execution<'a> {
                     format!("{name}: error hook stopped: {}", detail.unwrap_or_default()),
                 )),
                 Ok(()) => {}
+                Err(error @ Stop::OptionalExpired(_)) => return Err(error),
+                Err(error @ Stop::AmbiguousEffect(_)) => return Err(error),
             }
         }
         result
     }
 
-    fn step_inner(
-        &mut self,
-        op: &'a Opcode,
-        scope: &mut Object,
-        grace: Option<u64>,
-    ) -> StepResult<Flow> {
+    fn step_inner(&mut self, op: &'a Opcode, scope: &mut Object) -> StepResult<Flow> {
         let path = op.path.as_str();
         let args = &op.operands;
         let frame = selectors::path(path, &self.iterations);
@@ -531,15 +535,16 @@ impl<'a> Execution<'a> {
             },
             "revise" | "for" | "for_each" => self.iterate(op, scope)?,
             "subflow" => {
-                let mut nested = self.values(&args["args"], scope, path)?;
-                for key in ["policy", "$owners"] {
+                let arguments = self.values(&args["args"], scope, path)?;
+                let mut nested = Object::from([(format!("{path}/$args"), json!(arguments))]);
+                for key in ["run", "policy", "$owners"] {
                     nested.insert(key.into(), scope[key].clone());
                 }
                 self.block(path, &mut nested)?.emitted()?
             }
             "parallel" => self.parallel(op, scope)?,
             "decide" => self.decide(op, scope, &frame)?,
-            "call" => self.call(op, scope, &frame, grace)?,
+            "call" => self.call(op, scope, &frame)?,
             unknown => return Err(fail("E0803", format!("unsupported opcode {unknown}")).into()),
         };
         scope.insert(path.into(), value);
@@ -698,6 +703,12 @@ fn fields(decls: &[Value], mut values: Object, scope: &Object, policy: bool) -> 
                 ));
             }
         }
+        let normalized = values::normalize(
+            values.remove(name).expect("checked input"),
+            &decl["type"],
+            &Value::Null,
+        )?;
+        values.insert(name.into(), normalized);
     }
     Ok(values)
 }

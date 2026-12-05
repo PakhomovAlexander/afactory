@@ -11,6 +11,7 @@ use crate::{Result, SourceFix, Trust, Type, Value, error};
 /// Repeated identities in a group never increase its voting capacity.
 pub type OwnerGroups = BTreeMap<String, BTreeSet<String>>;
 
+#[derive(Clone)]
 pub(crate) struct Decision {
     authorized: BTreeSet<String>,
     bind: Vec<Json>,
@@ -276,10 +277,11 @@ impl<'s> Compiler<'s> {
                 "every path to this consumer must prove an authorized receipt choice",
             ));
         }
-        let mut actual = args
-            .values()
-            .map(|value| binding(value, span))
-            .collect::<Result<Vec<_>>>()?;
+        let named = args
+            .iter()
+            .map(|(name, value)| Ok((name, binding(value, span)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let mut actual = named.values().cloned().collect::<Vec<_>>();
         actual.sort_by_cached_key(Json::to_string);
         if decision.bind != actual {
             // Offer a byte edit only for a single missing reference. Compare the
@@ -379,9 +381,7 @@ impl<'s> Compiler<'s> {
                 ));
             }
         }
-        let consumer = json!({"op_id": op_id, "args": args.iter().map(|(name, value)| {
-            (name, json!({"type": value.ty, "expression": value.expression}))
-        }).collect::<BTreeMap<_, _>>()});
+        let consumer = json!({"op_id": op_id, "args": named});
         if decision
             .consumer
             .as_ref()

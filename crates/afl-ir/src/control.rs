@@ -294,6 +294,7 @@ impl<'s> Compiler<'s> {
                     ));
                 }
                 let op = if matches!(exit.kind, Exit::Continue(_)) {
+                    scope.join_back_edge(scope.pc, value.trust);
                     "continue"
                 } else {
                     "break"
@@ -356,6 +357,7 @@ impl<'s> Compiler<'s> {
             }
             let arm_path = join(path, &format!("$arm{index}"));
             let mut nested = scope.clone();
+            nested.back_edge = None;
             nested.pc = fallthrough;
             nested.dependent_continuation = false;
             let guard = match guard {
@@ -376,6 +378,9 @@ impl<'s> Compiler<'s> {
                 }
             };
             let (value, cost, terminal) = self.block(&mut nested, &arm_path, body)?;
+            if let Some((pc, state)) = nested.back_edge {
+                scope.join_back_edge(pc, state);
+            }
             if mode == ExitMode::Value && value.is_none() || mode == ExitMode::Revise && !terminal {
                 return Err(error(
                     if mode == ExitMode::Revise {
@@ -409,7 +414,7 @@ impl<'s> Compiler<'s> {
                 "dispatch is not total",
             ));
         }
-        if dependent {
+        if dependent || mode == ExitMode::Revise {
             scope.depend_on(continuation);
         }
         scope.spent = spent;
@@ -678,22 +683,20 @@ impl<'s> Compiler<'s> {
                 ));
             }
         };
-        let mut nested = loop_scope(scope, count.trust, max);
-        let state = if max > 1 {
-            under_pc(initial.clone(), Trust::Untrusted)
-        } else {
-            initial.clone()
-        };
-        nested
-            .values
-            .insert("state".into(), state.reference(&join(path, "$state")));
         self.emit(path, "revise", json!({"initial": initial, "max_iterations": count, "upper_bound": max, "on_exhaust": action}), span)?;
-        let (value, bound, terminal) = self.block(&mut nested, path, body)?;
+        let (nested, (value, bound, terminal)) = self.loop_body(
+            loop_scope(scope, count.trust),
+            max,
+            Some(("state", initial.clone().reference(&join(path, "$state")))),
+            |compiler, nested| compiler.block(nested, path, body),
+        )?;
         if !terminal {
             return Err(error("E0305", body.span, "revise requires a total exit"));
         }
-        scope.depend_on(nested.pc.meet(count.trust));
-        let result = if let Some(value) = value {
+        if max > 0 {
+            scope.depend_on(nested.pc);
+        }
+        let result = if let Some(value) = value.filter(|_| max > 0) {
             merge_values(Some(initial), value, span)?
         } else {
             initial
@@ -773,29 +776,27 @@ impl<'s> Compiler<'s> {
                 })
             })
             .transpose()?;
-        let mut nested = loop_scope(scope, source.trust.meet(count.trust), max);
+        let initial = if let Some(acc) = accumulator {
+            let ty = self.resolve_type(&acc.kind.ty)?;
+            let initial = self.expected_expr(scope, &acc.kind.initial, &ty)?;
+            Some((acc.kind.name.kind, ty, initial))
+        } else {
+            None
+        };
+        let selector = source.trust.meet(count.trust);
+        let mut nested = loop_scope(scope, selector);
         bind(
             &mut nested,
             item,
             Value::new(*item_ty.clone(), source.trust, Json::Null).reference(&join(path, "$item")),
         )?;
-        let initial = if let Some(acc) = accumulator {
-            let ty = self.resolve_type(&acc.kind.ty)?;
-            let initial = self.expected_expr(scope, &acc.kind.initial, &ty)?;
-            let value = if max > 1 {
-                under_pc(initial.clone(), Trust::Untrusted)
-            } else {
-                initial.clone()
-            };
+        if let (Some(acc), Some((_, _, initial))) = (accumulator, &initial) {
             bind(
                 &mut nested,
                 &acc.kind.name,
-                value.reference(&join(path, "$acc")),
+                initial.clone().reference(&join(path, "$acc")),
             )?;
-            Some((acc.kind.name.kind, ty, initial))
-        } else {
-            None
-        };
+        }
         let op = if accumulator.is_some() {
             "for"
         } else {
@@ -808,20 +809,94 @@ impl<'s> Compiler<'s> {
             "parallel": parallel, "accumulator": initial}),
             span,
         )?;
-        let (value, bound, _) = self.block(&mut nested, path, body)?;
+        let state = initial
+            .as_ref()
+            .map(|(name, _, value)| (*name, value.clone().reference(&join(path, "$acc"))));
+        let (nested, (value, bound, _)) =
+            self.loop_body(nested, max, state, |compiler, nested| {
+                let result = compiler.block(nested, path, body)?;
+                if let Some(value) = &result.0 {
+                    nested.join_back_edge(nested.pc, value.trust);
+                }
+                Ok(result)
+            })?;
         let mut value =
             value.ok_or_else(|| error("E0301", body.span, "loop must yield or emit a value"))?;
         if let Some((_, ty, initial)) = initial {
             expect(&value, &ty, body.span)?;
-            value = merge_values(Some(initial), value, body.span)?;
+            value = if max == 0 {
+                initial
+            } else {
+                merge_values(Some(initial), value, body.span)?
+            };
         } else {
             value = Value::new(Type::list(value.ty), value.trust, Json::Null);
         }
-        scope.depend_on(nested.pc);
+        scope.depend_on(if max == 0 { selector } else { nested.pc });
         Ok((
             under_pc(value, scope.pc).reference(path),
             bound.multiply(max, span)?,
         ))
+    }
+
+    fn loop_body<T>(
+        &mut self,
+        mut entry: Scope,
+        max: u64,
+        state: Option<(&str, Value)>,
+        compile: impl Fn(&mut Self, &mut Scope) -> Result<T>,
+    ) -> Result<(Scope, T)> {
+        // A speculative pass may assign consumers only to decisions made at
+        // this loop depth. Those decisions and their opcodes belong to the body.
+        let checkpoint = (max > 1).then(|| {
+            (
+                self.opcodes.len(),
+                self.edges.len(),
+                self.inline_expressions,
+                self.spans.clone(),
+                self.agents.clone(),
+                self.hook_bounds.clone(),
+                self.decisions.clone(),
+            )
+        });
+        let mut state_trust = state.as_ref().map_or(Trust::Top, |(_, value)| value.trust);
+        loop {
+            let mut nested = entry.clone();
+            if let Some((name, initial)) = &state {
+                let value = if max > 1 {
+                    Value::new(initial.ty.clone(), state_trust, initial.expression.clone())
+                } else {
+                    initial.clone()
+                };
+                nested.values.insert((*name).into(), value);
+            }
+            let result = compile(self, &mut nested)?;
+            let Some((opcodes, edges, expressions, spans, agents, hooks, decisions)) = &checkpoint
+            else {
+                return Ok((nested, result));
+            };
+            let Some((back_pc, back_state)) = nested.back_edge else {
+                return Ok((nested, result));
+            };
+            let pc = entry.pc.meet(back_pc);
+            let trust = if state.is_some() {
+                state_trust.meet(back_state).meet(back_pc)
+            } else {
+                state_trust
+            };
+            if pc == entry.pc && trust == state_trust {
+                return Ok((nested, result));
+            }
+            entry.pc = pc;
+            state_trust = trust;
+            self.opcodes.truncate(*opcodes);
+            self.edges.truncate(*edges);
+            self.inline_expressions = *expressions;
+            self.spans.clone_from(spans);
+            self.agents.clone_from(agents);
+            self.hook_bounds.clone_from(hooks);
+            self.decisions.clone_from(decisions);
+        }
     }
 }
 
@@ -836,16 +911,11 @@ enum Loop<'s> {
     },
 }
 
-fn loop_scope(scope: &Scope, selector: Trust, max: u64) -> Scope {
+fn loop_scope(scope: &Scope, selector: Trust) -> Scope {
     let mut nested = scope.clone();
     nested.loop_depth += 1;
-    // When the back edge is reachable, use the least trust for the fixpoint.
-    // This rules out privileged effects relying on first-iteration control.
-    nested.pc = if max > 1 {
-        Trust::Untrusted
-    } else {
-        scope.pc.meet(selector)
-    };
+    nested.pc = scope.pc.meet(selector);
+    nested.back_edge = None;
     nested
 }
 
