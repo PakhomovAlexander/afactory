@@ -277,7 +277,7 @@ record with its state and exit code; `--after N` prints only the events after se
 follower that reconnects gets the rest, and the command takes no `--json`
 ([ADR-0250](adr/0250-follow-a-task-as-a-stream-of-its-store-events.md)).
 [docs/agents.md](agents.md) walks the whole loop as an agent runs it.
-The stream uses `af/task-event@6` for v2 Provider events and `af/task-event@5` for other records.
+Every event and the terminal record use `af/task-event@6`. The terminal record carries the Task state.
 
 ## Task states
 

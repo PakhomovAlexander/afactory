@@ -266,57 +266,38 @@ fn a_model_at_capacity_is_waited_out_in_its_attempt_and_show_names_the_wait() {
         line.starts_with(&format!("{}:", record["node"].as_str().unwrap())),
         "{line}"
     );
-    let event_line = |event_type: &str| {
-        let output = fixture
-            .af(1)
-            .args(["task", "events", "review-cli", "--state"])
-            .arg(&fixture.state)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .find(|line| line["event_type"] == event_type)
-            .unwrap_or_else(|| panic!("missing {event_type}"))
-    };
-    let current = event_line("TaskProviderEvent@2");
-    assert_eq!(current["schema"], "af/task-event@6");
-    crate::schemas::valid(&crate::schemas::validator("task-event-v6.json"), &current);
-
-    // Express the same recorded wait with the historically published event and envelope.
-    let db = fixture.state.join("events.sqlite");
-    {
-        let connection = rusqlite::Connection::open(&db).unwrap();
-        assert_eq!(connection.execute(
-            "UPDATE events SET envelope='review.kernel/RunEvent@6', type='TaskProviderEvent@1',
-                    payload=json_set(payload, '$.schema', 'af/TaskProviderEvent@1')
-             WHERE type='TaskProviderEvent@2' AND event_id=?1",
-            [current["event_id"].as_str().unwrap()],
-        ).unwrap(), 1);
+    // A fresh CLI process reopens the settled Task and follows the whole journal.
+    let output = fixture
+        .af(1)
+        .args(["task", "events", "review-cli", "--state"])
+        .arg(&fixture.state)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let schema = crate::schemas::validator("task-event-v6.json");
+    let mut saw_provider = false;
+    let mut records = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .peekable();
+    while let Some(line) = records.next() {
+        let entry: Value = serde_json::from_str(line).unwrap();
+        crate::schemas::valid(&schema, &entry);
+        assert_eq!(entry["schema"], "af/task-event@6");
+        if records.peek().is_none() {
+            assert_eq!(entry["record"], "terminal");
+            assert_eq!(entry["state"], shown["state"]);
+        } else {
+            assert_eq!(entry["record"], "event");
+            assert!(entry.get("state").is_none());
+            if entry["event_type"] == "TaskProviderEvent@2" {
+                assert_eq!(entry["sequence"], events[0]["sequence"]);
+                assert_eq!(entry["detail"], "retry_wait");
+                saw_provider = true;
+            }
+        }
     }
-    let historical = event_line("TaskProviderEvent@1");
-    assert_eq!(historical["schema"], "af/task-event@5");
-    crate::schemas::valid(
-        &crate::schemas::validator("task-event-v5.json"),
-        &historical,
-    );
-    assert_eq!(historical["event_id"], current["event_id"]);
-    let mut historical_show: Value = serde_json::from_slice(&fixture.show(true).stdout).unwrap();
-    crate::schemas::valid(
-        &crate::schemas::validator(TASK_INSPECTION_FILE),
-        &historical_show,
-    );
-    assert_eq!(
-        historical_show["provider_events"][0]["record"]["schema"],
-        "af/TaskProviderEvent@1"
-    );
-    historical_show["schema"] = serde_json::json!("af/task-inspection@24");
-    crate::schemas::valid(
-        &crate::schemas::validator("task-inspection-v24.json"),
-        &historical_show,
-    );
+    assert!(saw_provider);
 
     // Once the Attempt settled, nothing waits.
     let after = fixture.show(false);

@@ -81,7 +81,7 @@ pub(crate) fn events(
             let state = view.state;
             let exit_code = TaskEventTerminalV1::exit_code_of(&state);
             write_line(&TaskEventV1::Terminal(TaskEventTerminalV1 {
-                schema: TASK_EVENT_V5.into(),
+                schema: TASK_EVENT_V6.into(),
                 task_id: id.into(),
                 last_sequence: through.saturating_sub(1),
                 state,
@@ -156,7 +156,7 @@ fn entry(
             .map_err(|e| format!("event {} of the Task's log: {e}", event.sequence))
     }
     let mut line = TaskEventEntryV1 {
-        schema: TASK_EVENT_V5.into(),
+        schema: TASK_EVENT_V6.into(),
         task_id: task_id.into(),
         sequence: event.sequence,
         event_id: event.event_id.clone(),
@@ -199,12 +199,9 @@ fn entry(
             line.at_unix_ms = retry.now_unix_ms;
             line.change = TaskEventChangeV1::GateRetried;
         }
-        EventType::TaskProviderEventV1 | EventType::TaskProviderEventV2 => {
+        EventType::TaskProviderEventV2 => {
             let provider = af_store::store::task::read_provider_event(event)
                 .map_err(|error| error.to_string())?;
-            if event.event_type == EventType::TaskProviderEventV2 {
-                line.schema = TASK_EVENT_V6.into();
-            }
             line.at_unix_ms = provider.now_unix_ms;
             line.change = TaskEventChangeV1::ProviderEvent;
             line.detail = Some(kind_of(&provider.event)?);

@@ -582,15 +582,22 @@ fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
 
 fn may_continue_file_list(line: &str) -> bool {
     let line = line.strip_suffix('.').unwrap_or(line);
-    line.starts_with(',')
-        || ["and ", "or "]
+    let (first, tail) = leading_quote(line).unwrap_or_else(|| {
+        let end = line
+            .find(|c: char| c.is_whitespace() || c == ',')
+            .unwrap_or(line.len());
+        line.split_at(end)
+    });
+    let tail = tail.trim_start();
+    let joins_list = |text| {
+        ["and ", "or "]
             .iter()
-            .any(|join| strip_prefix_ci(line, join).is_some())
-        || (line.contains(['.', '/', '%'])
-            && (line
-                .chars()
-                .all(|c| path_char(c) || matches!(c, '%' | '+' | '@'))
-                || leading_quote(line).is_some_and(|(_, tail)| tail.trim().is_empty())))
+            .any(|join| strip_prefix_ci(text, join).is_some())
+    };
+    line.starts_with(',')
+        || joins_list(line)
+        || (first.contains(['.', '/', '%'])
+            && (tail.is_empty() || tail.starts_with(',') || joins_list(tail)))
 }
 
 // Treat a file directive as a whole sentence. An unsupported separator or suffix invalidates

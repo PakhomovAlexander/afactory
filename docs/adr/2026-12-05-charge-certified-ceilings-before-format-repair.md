@@ -45,13 +45,10 @@ Kimi Code CLI does not certify a ceiling. A format failure with unknown usage gi
 additional calls. The admitted path is covered with a counted adapter using configured
 ceilings and the same Task Store and scheduler code used by production Workers.
 
-`RunEvent@7` encloses v2 Provider records. The other event kinds and historical v1 Provider
-records use `RunEvent@6`. On a writable open, the Store installs the new SQLite layout in one
-transaction and preserves the old rows' bytes and envelope identities. A read-only open can
-read the exact prior layout. This cutover covers the immediately preceding layout so Tasks
-that already wrote v1 Provider records remain inspectable and replayable.
+`RunEvent@7` encloses every current journal event, including `TaskProviderEvent@2`. A fresh Store
+writes the current SQLite layout. Open refuses earlier layouts before setting journal mode or
+writing schema. Use the executable pinned to the earlier release to read an earlier Store.
 
-The Task event stream uses `af/task-event@6` for v2 Provider events and keeps `af/task-event@5`
-for its other records. `af/task-inspection@25` displays the Provider records in log order under
-their original identities. Cluster direct bundles containing v7 envelopes use
-`af/cluster-direct-bundle@5`. Bundles of v6 envelopes can still use version 4.
+The Task event stream uses `af/task-event@6` for all events and its terminal record. The terminal
+record carries the Task state. `af/task-inspection@25` displays current Provider records in log
+order. Direct Task bundles use `af/cluster-direct-bundle@5` with current journal envelopes.

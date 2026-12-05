@@ -143,9 +143,7 @@ resumable with
 `af task run TASK_ID`.
 
 To follow the run instead of only waiting for it, `af task events TASK_ID` prints JSON lines on
-stdout, one document per event of the Task's log. Version `af/task-event@6` carries
-`TaskProviderEvent@2`. Other events and the terminal record use `af/task-event@5`.
-Each event includes its `sequence`, the Store's
+stdout as `af/task-event@6` documents. Each event includes its `sequence`, the Store's
 own, gap-free from 0, what changed (`change`, and `detail` for an execution record, a wait, a
 Gate Decision or a Provider event), the node and Attempt it concerns, and a settled Attempt's
 `result` and exact `charged_tokens`. Once the Task settles it prints exactly one terminal

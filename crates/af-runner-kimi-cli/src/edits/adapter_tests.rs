@@ -296,6 +296,14 @@ fn incomplete_scan_admits_full_operand_lists_and_canonical_paths() {
             "Edit docs/a.md, \"docs/missing file.md\" and docs/b.md.",
             "docs/missing file.md",
         ),
+        (
+            "Edit docs/a.md\n\"docs/100% ready.md\", docs/b.md.",
+            "unsupported edit directive",
+        ),
+        (
+            "Edit docs/a.md\ndocs/b.md and \"docs/100% ready.md\".",
+            "unsupported edit directive",
+        ),
         ("Edit docs/a.md or docs/b.md.", "unsupported edit directive"),
         (
             "Edit docs/a.md\nand docs/b.md.",
@@ -407,11 +415,24 @@ fn report_help_calibration_on_5050_files_changes_one_line_with_an_offline_reply(
     while !SOURCE.is_char_boundary(offset) {
         offset += 1;
     }
-    let mut edit = replace_file(PATH, SOURCE, NEW);
-    edit["span"] = json!({"offset": offset, "before": OLD});
+    let span = |text| {
+        let mut edit = replace_file(PATH, SOURCE, text);
+        edit["span"] = json!({"offset": offset, "before": OLD});
+        edit
+    };
+    assert!(fixture.worker.certified_invocation_ceiling().is_none());
     assert!(!fixture.root.path().join("prompt").exists());
+    let unchanged = fixture
+        .invoke_requirements(requirements.clone(), vec![span(OLD)])
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        unchanged.contains("requires an effective source change"),
+        "{unchanged}"
+    );
+    fixture.assert_contents(PATH, SOURCE);
     fixture
-        .invoke_requirements(requirements, vec![edit])
+        .invoke_requirements(requirements, vec![span(NEW)])
         .unwrap()
         .unwrap();
     // The only executable invoked is the fixture shell that reads the canned response.

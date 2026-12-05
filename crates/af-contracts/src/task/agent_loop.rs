@@ -22,7 +22,6 @@ pub const TASK_DETACHED_V4: &str = "af/task-detached@4";
 pub const TASK_CANCELLED_V3: &str = "af/task-cancelled@3";
 pub const TASK_RUN_PROCESS_V1: &str = "af/task-run-process@1";
 pub const TASK_CANCEL_REQUEST_V1: &str = "af/task-cancel-request@1";
-pub const TASK_EVENT_V5: &str = "af/task-event@5";
 pub const TASK_EVENT_V6: &str = "af/task-event@6";
 
 /// The longest text a document carries in one field: a reviewer's evidence, an evaluator's
@@ -684,15 +683,7 @@ pub struct TaskEventEntryV1 {
 
 impl TaskEventEntryV1 {
     pub fn validate(&self) -> Result<(), String> {
-        let provider_v2 = self.event_type == "TaskProviderEvent@2";
-        schema_is(
-            &self.schema,
-            if provider_v2 {
-                TASK_EVENT_V6
-            } else {
-                TASK_EVENT_V5
-            },
-        )?;
+        schema_is(&self.schema, TASK_EVENT_V6)?;
         require(
             is_name(&self.task_id)
                 && self.sequence <= crate::json::SAFE_INTEGER_MAX as u64
@@ -706,12 +697,7 @@ impl TaskEventEntryV1 {
             "A Task event names its Task, its sequence, the Store's event ID and its time",
         )?;
         require(
-            self.event_type
-                == if self.change == TaskEventChangeV1::ProviderEvent && !provider_v2 {
-                    "TaskProviderEvent@1"
-                } else {
-                    self.change.event_type()
-                },
+            self.event_type == self.change.event_type(),
             "A Task event's change is one its Store event type records",
         )?;
         require(
@@ -773,7 +759,7 @@ impl TaskEventTerminalV1 {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        schema_is(&self.schema, TASK_EVENT_V5)?;
+        schema_is(&self.schema, TASK_EVENT_V6)?;
         require(
             is_name(&self.task_id) && self.last_sequence <= crate::json::SAFE_INTEGER_MAX as u64,
             "A terminal record names its Task and the last sequence it covers",

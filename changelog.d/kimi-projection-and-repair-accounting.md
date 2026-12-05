@@ -10,5 +10,8 @@
 - Parse complete Kimi edit target lists, including quoted paths with spaces or literal percent
   signs. Refuse ambiguous targets from incomplete projections before starting the Worker.
 - Enforce single-envelope Kimi replies through the signed Provider wrapper. Certified repair
-  records use versioned Task event, inspection and journal contracts while preserving historical
-  Provider records.
+  records use the current Task event, inspection and journal contracts.
+- Start fresh Stores for the current journal format. Earlier layouts are refused without
+  migration. Read retained history with the release that wrote it.
+- Use one JSON Lines schema for Task events and their terminal record, and identify the terminal
+  record as the one that carries Task state in `af help json`.

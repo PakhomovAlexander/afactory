@@ -18,10 +18,7 @@
       "type": "array",
       "minItems": 1,
       "items": {
-        "oneOf": [
-          {"$ref": "urn:review-kernel:schema:run-event:6"},
-          {"$ref": "urn:review-kernel:schema:run-event:7"}
-        ]
+        "$ref": "urn:review-kernel:schema:run-event:7"
       }
     },
     "objects": {

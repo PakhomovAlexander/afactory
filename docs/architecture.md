@@ -173,7 +173,7 @@ provenance and experiment isolation; the existing live container probes own cont
 | `finding-set-v1.json` | one Subject-bound canonical Finding view at a ledger barrier |
 | `source-snapshot-v1.json` | content identity, never a branch; committed, synthetic-worktree or derived |
 | `patch-proposal-v1.json` | an atomic change set naming the exact claims it covers |
-| `run-event-v6.json` | the append-only stream envelope; `sequence` orders, never `occurred_at` |
+| `run-event-v7.json` | the append-only stream envelope; `sequence` orders, never `occurred_at` |
 | `check-result-v1.json` | one execution of one check, per attempt — `not_run` is its own status; a remote result names its evidence instead of a command |
 | `remote-check-evidence-v1.json` | every remote fact one Remote Check's decision used: refused, published or observed (ADR-0140) |
 | `reviewer-result-v2.json` | what one reviewer attempt returned: reports, demands, and one disposition per assigned prior Finding |
@@ -186,9 +186,9 @@ Three things are deliberately unrepresentable rather than merely discouraged: a 
 status field, a best-effort copy is not a `Capture` variant, and a patch proposal cannot name
 zero claims.
 
-[`RunEvent@6`](../schemas/run-event-v6.json) enumerates its closed type vocabulary,
-including native Project backlog events. [`RunEvent@7`](../schemas/run-event-v7.json) carries v2
-Task Provider events. The Store validates event types, envelope versions and payloads
+[`RunEvent@7`](../schemas/run-event-v7.json) enumerates the closed type vocabulary, including
+native Project backlog events and `TaskProviderEvent@2`. The Store refuses earlier SQLite
+layouts before initialization. It validates event types, envelope versions and payloads
 when writing and replaying its decomposed rows. Native Review authority is admitted
 through checked Task publication; a generic Store append cannot manufacture a canonical Review
 Round. Domain Finding and Demand records retain their shared canonical identities.
@@ -504,8 +504,9 @@ No Review-specific allowance, scheduler or Campaign-to-Task host remains. Native
 conclusions bind exact cumulative accounting and a checked Task log prefix.
 
 `TaskTransition@7` is the current closed transition family; `af/TaskRunReport@3` reports the
-whole graph and carries no Campaign phase selector. The Task event stream emits
-`af/task-event@6` for v2 Provider events and `af/task-event@5` for other records. Canonical Ledger, Report, Finding and `review.kernel/*` identities remain shared.
+whole graph and carries no Campaign phase selector. The Task event stream uses
+`af/task-event@6` for every event and its final state-bearing terminal record.
+Canonical Ledger, Report, Finding and `review.kernel/*` identities remain shared.
 Read `af review inspect ID` for per-Attempt details and `af review report ID` for exact native
 Task accounting. Generic storage registration, accounting, retention, leases and removal safety
 are preserved; directory/category names containing Campaign do not authorize an old executor.

@@ -388,9 +388,9 @@ fn prepared_task_opening_uses_current_output_contracts() {
         ),
         (
             Some(af_contracts::schema_versions::TASK_INSPECTION),
-            Some("af/task-event@5"),
-            Some("review.kernel/RunEvent@6"),
-            "review.kernel/RunEvent@6",
+            Some("af/task-event@6"),
+            Some("review.kernel/RunEvent@7"),
+            "review.kernel/RunEvent@7",
             7,
         )
     );
@@ -427,21 +427,21 @@ fn prepared_task_opening_uses_current_output_contracts() {
 
     for (file, mut document, old) in [
         (TASK_INSPECTION_FILE, shown, "af/task-inspection@21"),
-        ("task-event-v5.json", line, "af/task-event@4"),
-        ("run-event-v6.json", envelope, "review.kernel/RunEvent@5"),
+        ("task-event-v6.json", line, "af/task-event@5"),
+        ("run-event-v7.json", envelope, "review.kernel/RunEvent@6"),
     ] {
         let schema = crate::schemas::validator(file);
         crate::schemas::valid(&schema, &document);
         document["schema"] = json!(old);
         assert!(!schema.is_valid(&document), "{old}");
         match file {
-            "task-event-v5.json" => assert!(
+            "task-event-v6.json" => assert!(
                 serde_json::from_value::<TaskEventV1>(document)
                     .unwrap()
                     .validate()
                     .is_err()
             ),
-            "run-event-v6.json" => assert!(serde_json::from_value::<RunEvent>(document).is_err()),
+            "run-event-v7.json" => assert!(serde_json::from_value::<RunEvent>(document).is_err()),
             _ => {
                 let result = crate::common::af()
                     .args(["schema", "show", old])
