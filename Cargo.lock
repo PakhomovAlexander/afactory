@@ -121,10 +121,13 @@ dependencies = [
  "af-redact",
  "getrandom 0.4.3",
  "jsonschema",
+ "minisign",
+ "minisign-verify",
  "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "tempfile",
 ]
 
 [[package]]

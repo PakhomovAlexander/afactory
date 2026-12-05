@@ -2,7 +2,11 @@
 //! declares operations, and supplies resource and egress authority.
 
 pub use af_extension::protocol;
-pub use af_extension::{ArtifactMount, Error, Invocation, Operation, ReadPermit, schema_digest};
+pub use af_extension::{
+    ArtifactMount, Error, HttpsInference, InferenceBinding, InferenceChallenge, InferenceContext,
+    InferenceEndpoint, InferenceGrant, InferencePermit, InferenceTransport,
+    InferenceTransportError, Invocation, Operation, ReadPermit, schema_digest,
+};
 #[cfg(unix)]
 pub use af_extension::{UnixMount, receive_descriptors};
 #[cfg(unix)]
@@ -59,6 +63,19 @@ impl Connector {
         }
     }
 
+    /// Compose a signed inference permit with a trusted host transport over private RPC.
+    #[cfg(unix)]
+    pub fn invoke_inference(
+        &self,
+        invocation: Invocation<'_>,
+        mounts: Vec<UnixMount>,
+        permit: InferencePermit,
+        transport: &mut dyn InferenceTransport,
+    ) -> Result<Value, Error> {
+        self.0
+            .invoke_inference(invocation, mounts, permit, transport)
+    }
+
     #[cfg(unix)]
     pub fn invoke_with_descriptors(
         &self,
@@ -76,6 +93,7 @@ impl Connector {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use protocol::{EffectClass, ToolDescriptor};
     use serde_json::json;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
@@ -97,5 +115,70 @@ mod tests {
             }),
             Err(Error::OperationUnavailable)
         );
+    }
+
+    #[test]
+    fn inference_requires_an_independently_authorized_permit() {
+        let schema = json!({"type": "object"});
+        let digest = schema_digest(&schema).unwrap();
+        let protocol = Protocol::rc1(digest.clone(), digest.clone()).unwrap();
+        let operation = "fixture.infer@1";
+        let declaration = Operation::new(
+            ToolDescriptor {
+                name: operation.into(),
+                args_schema_digest: digest,
+                args_schema: schema.as_object().unwrap().clone(),
+                effect_class: EffectClass::Inference,
+                max_result_bytes: 100,
+            },
+            &schema,
+        )
+        .unwrap();
+        let connector = Connector::new("/missing-worker".into(), protocol, [declaration]).unwrap();
+        assert_eq!(
+            connector.invoke(Invocation {
+                operation,
+                arguments: json!({}),
+                mounts: vec![],
+                resource: Some("fixture"),
+                permit: None,
+                timeout: Duration::from_secs(2),
+                cancellation: &AtomicBool::new(false),
+            }),
+            Err(Error::PermitDenied)
+        );
+    }
+
+    #[test]
+    fn public_connector_cannot_route_agent_run_through_a_custom_worker() {
+        let schema = json!({"type": "object"});
+        let digest = schema_digest(&schema).unwrap();
+        let protocol = Protocol::rc1(digest.clone(), digest.clone()).unwrap();
+        let operation = "@std/agent.run@1";
+        let declaration = Operation::new(
+            ToolDescriptor {
+                name: operation.into(),
+                args_schema_digest: digest,
+                args_schema: schema.as_object().unwrap().clone(),
+                effect_class: EffectClass::ReadOnly,
+                max_result_bytes: 100,
+            },
+            &schema,
+        )
+        .unwrap();
+        let connector = Connector::new("/missing-worker".into(), protocol, [declaration]).unwrap();
+        let error = connector
+            .invoke(Invocation {
+                operation,
+                arguments: json!({}),
+                mounts: vec![],
+                resource: None,
+                permit: None,
+                timeout: Duration::from_secs(2),
+                cancellation: &AtomicBool::new(false),
+            })
+            .unwrap_err();
+        assert_eq!(error, Error::ProviderTransportUnavailable);
+        assert!(error.to_string().contains("signed inference broker"));
     }
 }

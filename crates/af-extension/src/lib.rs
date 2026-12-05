@@ -2,8 +2,12 @@
 
 mod broker;
 mod confinement;
+<<<<<<< 55f7873b41fbca29eef22571da1a503232df52e6
 #[cfg(unix)]
 pub use confinement::{OverlayInvocation, OverlayOutput};
+=======
+mod inference;
+>>>>>>> 6f991cda42e95092f5ac517dfa3086c420821903
 pub mod protocol;
 #[cfg(unix)]
 mod rpc_fd;
@@ -12,9 +16,13 @@ pub use rpc_fd::{UnixMount, receive_descriptors};
 
 use af_process::{ExitPolicy, SupervisedError, run_supervised_duplex_signals};
 pub use broker::ReadPermit;
+pub use inference::{
+    HttpsInference, InferenceBinding, InferenceChallenge, InferenceContext, InferenceEndpoint,
+    InferenceGrant, InferencePermit, InferenceTransport, InferenceTransportError,
+};
 use protocol::{
-    AgentMessage, ArtifactResult, Call, EffectClass, Hello, HostMessage, MAX_FRAME_BYTES,
-    MountHandle, MountTransport,
+    AgentMessage, ArtifactResult, Call, EffectClass, Hello, HostMessage, InferenceResult,
+    MAX_FRAME_BYTES, MountHandle, MountTransport,
 };
 use protocol::{PermitResult, Protocol, ToolDescriptor, read_frame, write_frame};
 use serde_json::Value;
@@ -36,6 +44,7 @@ pub enum Error {
     ProtocolMismatch,
     Frame,
     OperationUnavailable,
+    ProviderTransportUnavailable,
     MountUnavailable,
     ConfinementUnavailable,
     PermitDenied,
@@ -51,6 +60,10 @@ impl std::fmt::Display for Error {
         match self {
             Self::Remote(message) => write!(output, "extension error: {message}"),
             Self::AgentDiagnostic(message) => write!(output, "extension process failed: {message}"),
+            Self::ProviderTransportUnavailable => write!(
+                output,
+                "@std/agent.run@1 requires a pinned provider harness and a signed inference broker and an explicit provider adapter"
+            ),
             error => write!(output, "{error:?}"),
         }
     }
@@ -217,7 +230,29 @@ impl Connector {
         invocation: Invocation<'_>,
         mounts: Vec<UnixMount>,
     ) -> Result<Value, Error> {
-        self.invoke_inner(invocation, Transport::RpcFd(mounts), confinement::command)
+        self.invoke_inner(
+            invocation,
+            Transport::RpcFd(mounts),
+            None,
+            confinement::command,
+        )
+    }
+
+    /// Run an admitted inference operation over the private descriptor RPC.
+    #[cfg(unix)]
+    pub fn invoke_inference(
+        &self,
+        invocation: Invocation<'_>,
+        mounts: Vec<UnixMount>,
+        permit: InferencePermit,
+        transport: &mut dyn InferenceTransport,
+    ) -> Result<Value, Error> {
+        self.invoke_inner(
+            invocation,
+            Transport::RpcFd(mounts),
+            Some((permit, transport)),
+            confinement::command,
+        )
     }
 
     fn invoke_using(
@@ -225,22 +260,31 @@ impl Connector {
         invocation: Invocation<'_>,
         launch: impl FnOnce(&Path) -> Result<Command, Error>,
     ) -> Result<Value, Error> {
-        self.invoke_inner(invocation, Transport::Pipes, launch)
+        self.invoke_inner(invocation, Transport::Pipes, None, launch)
     }
 
     fn invoke_inner(
         &self,
         invocation: Invocation<'_>,
         transport: Transport,
+        inference: Option<(InferencePermit, &mut dyn InferenceTransport)>,
         launch: impl FnOnce(&Path) -> Result<Command, Error>,
     ) -> Result<Value, Error> {
+        // A custom subprocess declaration cannot stand in for a built-in provider route.
+        if invocation.operation == "@std/agent.run@1" {
+            return Err(Error::ProviderTransportUnavailable);
+        }
         let operation = self
             .operations
             .get(invocation.operation)
             .ok_or(Error::OperationUnavailable)?;
         let effect = operation.descriptor.effect_class;
-        if !matches!(effect, EffectClass::Pure | EffectClass::ReadOnly) {
-            return Err(Error::OperationUnavailable);
+        match effect {
+            EffectClass::Inference if inference.is_none() => return Err(Error::PermitDenied),
+            EffectClass::Inference => {}
+            EffectClass::Pure | EffectClass::ReadOnly if inference.is_none() => {}
+            EffectClass::Pure | EffectClass::ReadOnly => return Err(Error::PermitDenied),
+            _ => return Err(Error::OperationUnavailable),
         }
         operation.validate_arguments(&invocation.arguments)?;
         if invocation.permit.as_ref().is_some_and(|permit| {
@@ -249,9 +293,12 @@ impl Connector {
         }) {
             return Err(Error::PermitDenied);
         }
-        let deadline = Instant::now()
+        let mut deadline = Instant::now()
             .checked_add(invocation.timeout)
             .ok_or(Error::InvalidDeclaration)?;
+        if let Some((permit, _)) = &inference {
+            deadline = deadline.min(permit.admit(&invocation)?);
+        }
         let check_active = || {
             if invocation.cancellation.load(Ordering::Acquire) {
                 Err(Error::Cancelled)
@@ -262,12 +309,26 @@ impl Connector {
             }
         };
         check_active()?;
-        let mut command = launch(&self.program)?;
+        let (mut command, launch_nonce) = if let Some((permit, _)) = &inference {
+            let program = self
+                .program
+                .canonicalize()
+                .map_err(|_| Error::ConfinementUnavailable)?;
+            if !program.is_file() {
+                return Err(Error::ConfinementUnavailable);
+            }
+            permit.verify_program(&program, check_active)?;
+            (launch(&program)?, permit.invocation_id().to_owned())
+        } else {
+            (launch(&self.program)?, nonce()?)
+        };
         let hello = Hello {
             protocol: self.protocol.clone(),
-            launch_nonce: nonce()?,
+            launch_nonce,
         };
+        let has_inference = inference.is_some();
         let permit_token = invocation.permit.as_ref().map(|_| nonce()).transpose()?;
+        let inference_token = has_inference.then(nonce).transpose()?;
         let mut names = BTreeSet::new();
         let mut artifacts = BTreeMap::new();
         let mut handles = Vec::new();
@@ -300,7 +361,11 @@ impl Connector {
             operation: invocation.operation.into(),
             arguments: invocation.arguments,
             mounts: handles,
-            permits: permit_token.iter().cloned().collect(),
+            permits: permit_token
+                .iter()
+                .chain(&inference_token)
+                .cloned()
+                .collect(),
         };
         // Serialize before launch: invalid or oversized input never reaches an agent.
         let mut call_frame = Vec::new();
@@ -327,12 +392,17 @@ impl Connector {
                 send.send(call_frame).map_err(|_| Error::Frame)?;
 
                 let mut permit = invocation.permit;
+                let mut inference = inference;
+                let mut inference_delivered = false;
                 let mut artifacts = artifacts;
-                for _ in 0..(4 + artifacts.len()) {
+                for _ in 0..(4 + artifacts.len() + 3 * usize::from(has_inference)) {
                     let message = read_frame(stdout)?;
                     check_active()?;
                     match message {
                         AgentMessage::Result(value) => {
+                            if has_inference && !inference_delivered {
+                                return Err(Error::InvalidResult);
+                            }
                             drop(send); // EOF on stdin before asking the agent to exit.
                             operation.validate_result(&value)?;
                             if stdout.read(&mut [0]).map_err(|_| Error::Frame)? != 0 {
@@ -340,6 +410,7 @@ impl Connector {
                             }
                             return Ok(value);
                         }
+                        AgentMessage::Error(_) if has_inference => return Err(Error::AgentFailed),
                         AgentMessage::Error(message) => {
                             return Err(Error::Remote(sanitize(&message)));
                         }
@@ -354,6 +425,28 @@ impl Connector {
                             check_active()?;
                             let mut frame = Vec::new();
                             write_frame(&mut frame, &HostMessage::PermitResult(reply))?;
+                            send.send(frame).map_err(|_| Error::Frame)?;
+                        }
+                        AgentMessage::Inference(call) => {
+                            let reply = if inference_token.as_ref() == Some(&call.permit)
+                                && inference
+                                    .as_ref()
+                                    .is_some_and(|(permit, _)| permit.allows(&call.request))
+                            {
+                                let (permit, transport) = inference.take().expect("matched permit");
+                                permit.consume(
+                                    &call.request,
+                                    transport,
+                                    deadline,
+                                    invocation.cancellation,
+                                )
+                            } else {
+                                InferenceResult::Denied {}
+                            };
+                            inference_delivered |= matches!(reply, InferenceResult::Ok { .. });
+                            check_active()?;
+                            let mut frame = Vec::new();
+                            write_frame(&mut frame, &HostMessage::InferenceResult(reply))?;
                             send.send(frame).map_err(|_| Error::Frame)?;
                         }
                         AgentMessage::ReadArtifact(reference) => {
@@ -432,7 +525,8 @@ impl Connector {
                 return Err(Error::ConfinementUnavailable);
             }
             // Only a complete small capture is eligible for diagnostic redaction.
-            if !output.stderr_held
+            if !has_inference
+                && !output.stderr_held
                 && output.truncation.stderr.is_none()
                 && (1..=4096).contains(&output.stderr.len())
             {
@@ -490,3 +584,6 @@ fn sanitize(message: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod inference_tests;
