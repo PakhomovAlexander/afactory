@@ -8,8 +8,11 @@ use std::{
 
 use afl_engine::{
     approval::{self, Proof, RunContext, VerifiedTrust},
-    reducer::{self, Program},
-    storage::{FrameKey, Store},
+    reducer::{
+        self, Program,
+        execution::{AdmittedExecution, DecisionResponse},
+    },
+    storage::{DecisionKey, FrameKey, Store},
 };
 use afl_ir::package::{self, LockMode};
 use clap::{ArgGroup, Args};
@@ -18,7 +21,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 mod decisions;
+mod execution;
 mod host;
+mod provider;
 #[cfg(test)]
 mod tests;
 
@@ -325,6 +330,7 @@ struct LoadedPin {
     program: Program,
     trust: VerifiedTrust,
     policy: Value,
+    environment: super::config::Environment,
     env: Value,
     unsafe_local: bool,
 }
@@ -354,7 +360,8 @@ impl LoadedPin {
         let trust_bytes = read_text(&trust)?;
         let policy_bytes = policy.as_deref().map(read_text).transpose()?;
         let (verified, unsafe_local) = host.verify(&trust_bytes, allow_unsafe, now()?)?;
-        let environment = super::config::environment_bytes(&env_bytes).map_err(refused)?;
+        let environment = super::config::parse_environment(&env_bytes).map_err(refused)?;
+        let bindings = environment.bindings();
         let policy_values = policy_bytes
             .as_deref()
             .map(|bytes| {
@@ -369,8 +376,24 @@ impl LoadedPin {
             Program::compile_pinned(&loaded, &source.to_string_lossy(), verified.owners())
                 .map_err(invalid)?;
         program
-            .validate_config(&policy_values, &environment, policy.is_some())
+            .validate_config(&policy_values, &bindings, policy.is_some())
             .map_err(refused)?;
+        for op in &program.ir().opcodes {
+            if op.operands["harness"] != "afl-harness@1" {
+                continue;
+            }
+            let args = &op.operands["args"];
+            let provider = provider::alias(&args["provider"])
+                .and_then(|id| environment.provider(id))
+                .ok_or_else(|| refused("AFL agent provider must reference a declared env alias"))?;
+            if let Some(model) = args.get("model")
+                && model["expression"]["literal"].as_str() != Some(provider.model.as_str())
+            {
+                return Err(refused(
+                    "AFL agent model differs from its pinned provider model",
+                ));
+            }
+        }
         verified
             .check_workflow(&program.ir().workflow_id)
             .map_err(refused)?;
@@ -393,7 +416,8 @@ impl LoadedPin {
             program,
             trust: verified,
             policy: policy_values,
-            env: environment,
+            environment,
+            env: bindings,
             unsafe_local,
         })
     }
@@ -508,7 +532,8 @@ pub(super) fn auth_challenge(args: &Challenge) -> i32 {
         let state = State::locate(false)?;
         let pin = LoadedPin::reopen(&state, &args.pin, &host, false)?;
         let inputs = Inputs::parse(read_text(&args.inputs)?)?;
-        let context = pin.context(&args.pin, &inputs, &host, Some(&args.on_behalf_of))?;
+        let mut context = pin.context(&args.pin, &inputs, &host, Some(&args.on_behalf_of))?;
+        execution::BoundExecution::bind(&state, &mut context, &pin, &host)?;
         let mut store = state.store(true)?;
         let challenge = approval::issue_auth_challenge(
             &mut store,
@@ -592,6 +617,7 @@ fn start_run(args: &Start, host: &host::Host, state: &State) -> Result<()> {
         )
         .map_err(refused)?;
     } else {
+        execution::BoundExecution::bind(state, &mut context, &pin, host)?;
         state.put("inputs", &inputs.id, inputs.bytes.as_bytes())?;
         approval::admit_local_actor(
             &mut store,
@@ -602,7 +628,7 @@ fn start_run(args: &Start, host: &host::Host, state: &State) -> Result<()> {
         )
         .map_err(refused)?;
     }
-    advance(&mut store, &context, &pin, &inputs, host)?.execution_result(args.json)
+    advance(state, &mut store, &context, &pin, &inputs, host, None)?.execution_result(args.json)
 }
 
 pub(super) fn start(args: &Start) -> i32 {
@@ -715,11 +741,13 @@ fn terminal<'a>(store: &Store, context: &'a RunContext) -> Result<Option<Status<
 }
 
 fn advance<'a>(
+    state: &State,
     store: &mut Store,
     context: &'a RunContext,
     pin: &LoadedPin,
     inputs: &Inputs,
     host: &host::Host,
+    response: Option<(&DecisionKey, DecisionResponse)>,
 ) -> Result<Status<'a>> {
     let run = &context.run_id;
     if let Some(status) = terminal(store, context)? {
@@ -730,24 +758,50 @@ fn advance<'a>(
         revoked: &host.revoked_principals,
         now_ms: now()?,
     };
-    let outcome = match pin.program.replay_admitted(
-        store,
-        run,
-        &inputs.values,
-        &pin.policy,
-        &pin.env,
-        &admission,
-    ) {
+    let result = if let Some(execution) = execution::BoundExecution::open(state, context)? {
+        let runtime = execution.runtime(host, pin, context, response)?;
+        pin.program.execute_admitted(
+            store,
+            AdmittedExecution {
+                run: context,
+                inputs: &inputs.values,
+                policy: &pin.policy,
+                env: &pin.env,
+                execution: execution.policy(),
+            },
+            &runtime,
+        )
+    } else {
+        pin.program.replay_admitted(
+            store,
+            run,
+            &inputs.values,
+            &pin.policy,
+            &pin.env,
+            &admission,
+        )
+    };
+    let outcome = match result {
         Ok(reducer::Outcome::Succeeded(outputs)) => TerminalOutcome::Succeeded { outputs },
         Ok(reducer::Outcome::Cancelled(reason)) => TerminalOutcome::Cancelled { reason },
         Ok(reducer::Outcome::Escalated(reason)) => TerminalOutcome::Escalated { reason },
         Ok(reducer::Outcome::Waiting(key)) => {
             return decisions::status(store, &key, context, host);
         }
+        Err(reducer::Error::DecisionRequired(path)) => {
+            let key = approval::waiting_decision(store, run)
+                .map_err(refused)?
+                .ok_or_else(|| refused(reducer::Error::DecisionRequired(path)))?;
+            return decisions::status(store, &key, context, host);
+        }
         Err(
             error @ (reducer::Error::Store(_)
             | reducer::Error::Json(_)
-            | reducer::Error::Approval(_)),
+            | reducer::Error::Approval(_)
+            | reducer::Error::UnknownOutcome(_)
+            | reducer::Error::UncertainDispatch { .. }
+            | reducer::Error::Deadline
+            | reducer::Error::PinMismatch),
         ) => return Err(refused(error)),
         Err(error) => TerminalOutcome::Failed {
             reason: error.to_string(),
@@ -803,7 +857,8 @@ pub(super) fn resume(args: &Resume) -> i32 {
             &host,
             args.allow_unsafe_local_trust,
         )?;
-        advance(&mut store, &context, &pin, &inputs, &host)?.execution_result(args.run.json)
+        advance(&state, &mut store, &context, &pin, &inputs, &host, None)?
+            .execution_result(args.run.json)
     };
     finish("resume", &args.run.run_id, args.run.json, run())
 }

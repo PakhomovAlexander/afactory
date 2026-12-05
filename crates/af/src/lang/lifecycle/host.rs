@@ -30,6 +30,7 @@ pub(super) struct Host {
     pub(super) revoked_principals: BTreeSet<String>,
     #[serde(default)]
     pub(super) require_inputs_signature: bool,
+    pub(super) execution: Option<super::execution::Configuration>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -54,14 +55,7 @@ impl Host {
             }
             Err(error) => return Err(refused(error)),
         };
-        for directory in path.ancestors().skip(1) {
-            let metadata = fs::symlink_metadata(directory).map_err(refused)?;
-            if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-                return Err(refused(
-                    "host admission requires root-controlled directories",
-                ));
-            }
-        }
+        check_root_directories(&path)?;
         let file = OpenOptions::new()
             .read(true)
             .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
@@ -114,6 +108,16 @@ impl Host {
             false,
         ))
     }
+}
+
+pub(super) fn check_root_directories(path: &Path) -> Result<()> {
+    for directory in path.ancestors().skip(1) {
+        let metadata = fs::symlink_metadata(directory).map_err(refused)?;
+        if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+            return Err(refused("AFL requires root-controlled directories"));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn init(args: &TrustDevInit) -> Result<()> {

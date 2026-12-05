@@ -14,6 +14,7 @@ version = "0.15.3"
 dependencies = [
  "af-attempt",
  "af-check",
+ "af-connector",
  "af-contracts",
  "af-graph",
  "af-pipeline-config",
