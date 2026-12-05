@@ -5,13 +5,21 @@ pub use af_extension::protocol;
 pub use af_extension::{ArtifactMount, Error, Invocation, Operation, ReadPermit, schema_digest};
 #[cfg(unix)]
 pub use af_extension::{UnixMount, receive_descriptors};
+#[cfg(unix)]
+mod overlay;
+#[cfg(unix)]
+pub use overlay::{CheckProfile, Overlay, OverlayScope};
 
 use protocol::Protocol;
 use serde_json::Value;
 use std::path::PathBuf;
 
 /// An executable and its admitted operation table, using the private `--rpc-fd` socket.
-pub struct Connector(af_extension::Connector);
+pub struct Connector {
+    subprocess: af_extension::Connector,
+    #[cfg(unix)]
+    overlay: Option<Overlay>,
+}
 
 impl Connector {
     pub fn new(
@@ -19,9 +27,24 @@ impl Connector {
         protocol: Protocol,
         operations: impl IntoIterator<Item = Operation>,
     ) -> Result<Self, Error> {
-        Ok(Self(af_extension::Connector::new(
-            program, protocol, operations,
-        )?))
+        Ok(Self {
+            subprocess: af_extension::Connector::new(program, protocol, operations)?,
+            #[cfg(unix)]
+            overlay: None,
+        })
+    }
+
+    /// Install an independently admitted local tool table and its resource scope.
+    #[cfg(unix)]
+    pub fn with_overlay(mut self, overlay: Overlay) -> Self {
+        self.overlay = Some(overlay);
+        self
+    }
+
+    /// Retrieve bytes named by a local overlay result for export to a host artifact store.
+    #[cfg(unix)]
+    pub fn overlay_artifact(&self, reference: &str) -> Option<Vec<u8>> {
+        self.overlay.as_ref()?.artifact(reference)
     }
 
     pub fn invoke(&self, invocation: Invocation<'_>) -> Result<Value, Error> {
@@ -31,7 +54,7 @@ impl Connector {
         }
         #[cfg(not(unix))]
         {
-            let _ = (&self.0, invocation);
+            let _ = (&self.subprocess, invocation);
             Err(Error::ConfinementUnavailable)
         }
     }
@@ -42,7 +65,11 @@ impl Connector {
         invocation: Invocation<'_>,
         mounts: Vec<UnixMount>,
     ) -> Result<Value, Error> {
-        self.0.invoke_rpc_fd(invocation, mounts)
+        if overlay::is_local_operation(invocation.operation) {
+            let overlay = self.overlay.as_ref().ok_or(Error::OperationUnavailable)?;
+            return overlay.invoke(invocation, mounts);
+        }
+        self.subprocess.invoke_rpc_fd(invocation, mounts)
     }
 }
 

@@ -38,7 +38,44 @@ When a call declares any native mounts, a one-byte `M` marker carrying the order
 buffering past it, then receives the descriptors in `ancillary_index` order with
 `receive_descriptors`. The child receives no host pathname for these mounts.
 
-The connector currently accepts pure and read-only subprocess operations.
-Overlay execution, patch sealing, legacy Provider composition and reconcilable
-mutations remain unavailable. Each platform requires independent execution of
-the confinement probes before qualification.
+## Local checks and sealing
+
+The trusted host can install an `Overlay` on the connector with admitted descriptors
+for the following operations. These calls use `Connector::invoke_with_descriptors`.
+The host pins the SHA-256 of a self-contained Git pack containing the base commit
+and the full SHA-1 of that commit. Every call names that base pack as its admitted
+resource and supplies it in the read-only `base_tree` descriptor. The descriptor's
+`artifact_ref` and digest both name the exact bytes. The host selects the Git
+executable, approved repository-relative file paths, and available check profiles.
+The local tools refuse all network permits and broker mounts.
+
+| Operation | Arguments | Result |
+| --- | --- | --- |
+| `@std/exec.run@1` | `tree_ref`, `profile` | `passed`, `exit_code` |
+| `@af/git.apply_patch@1` | `base_tree_ref`, `base_sha`, `patch_ref` | `patch_ref`, `tree_ref` |
+| `@af/git.seal_snapshot@1` | `base_tree_ref`, `base_sha`, `patch_ref` | `base_sha`, `commit_sha`, `tree_ref`, `diff_ref`, `diff_digest`, `changed_paths` |
+
+Apply takes a second read-only descriptor named `patch`, with the digest and
+artifact reference of the supplied patch. It can start from the original base or
+a tree previously produced within the same overlay scope. Git stages the patch
+in a temporary repository. The connector checks exact path membership against
+the actual index and creates a deterministic commit with the pinned base as
+its parent. Apply returns the cumulative binary diff as its patch artifact.
+Seal accepts the original base and a retained patch reference, replays it in a
+fresh repository and returns the cumulative change and its approval inputs.
+Both return SHA-256 references to immutable artifacts scoped to the connector.
+`Connector::overlay_artifact` retrieves their bytes for host storage. The tree
+artifact binds the base pack, base commit, result tree and commit, cumulative
+diff and changed paths. These outputs carry candidate evidence for a later
+decision. The local tools have no publication operation.
+
+Exec rebuilds the selected tree in its own disposable overlay and verifies the
+replayed Git tree ID before checking. It materializes the staged file bytes and
+removes the temporary Git metadata before launching the check. The caller
+selects a named profile. The host fixes the executable and arguments and may
+provide a pinned, read-only Cargo cache for offline checks. Linux uses
+Bubblewrap's isolated filesystem, network and PID namespaces. macOS uses a
+no-network Seatbelt profile with only the executable, system runtime, writable
+overlay and optional read-only cache accessible. macOS profiles run a single
+process. All commands share the call's deadline and cancellation, and each
+call disposes of its overlay after settlement.

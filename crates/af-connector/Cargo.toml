@@ -14,5 +14,10 @@ doctest = false
 af-extension = { path = "../af-extension" }
 serde_json = { version = "1.0.149", features = ["preserve_order"] }
 
+[target.'cfg(unix)'.dependencies]
+af-process = { path = "../af-process" }
+serde = { version = "1.0.228", features = ["derive"] }
+tempfile = "3"
+
 [lints]
 workspace = true

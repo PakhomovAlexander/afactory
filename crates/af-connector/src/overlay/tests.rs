@@ -1,0 +1,460 @@
+use super::*;
+use crate::{
+    Connector,
+    protocol::{EffectClass, Protocol, ToolDescriptor},
+    schema_digest,
+};
+use std::fs::{self, File};
+use std::io::Write;
+use std::process::Stdio;
+use std::time::Duration;
+
+struct Fixture {
+    root: TempDir,
+    original: PathBuf,
+    git: PathBuf,
+    base: String,
+    pack: Vec<u8>,
+    patch: Vec<u8>,
+    followup: Vec<u8>,
+    disallowed: Vec<u8>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        let git: PathBuf = [
+            "/Library/Developer/CommandLineTools/usr/bin/git",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+        .expect("native Git");
+        #[cfg(not(target_os = "macos"))]
+        let git = PathBuf::from("/usr/bin/git");
+
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("original");
+        fs::create_dir(&original).unwrap();
+        let mut fixture = Self {
+            root,
+            original,
+            git,
+            base: String::new(),
+            pack: vec![],
+            patch: vec![],
+            followup: vec![],
+            disallowed: vec![],
+        };
+        fixture.git(&["init", "--quiet", "--template="], None);
+        fs::write(fixture.original.join("answer"), b"before\n").unwrap();
+        fs::write(fixture.original.join("other"), b"keep\n").unwrap();
+        fixture.git(&["add", "answer", "other"], None);
+        fixture.git(&["commit", "--quiet", "-m", "base"], None);
+        fixture.base = oid(&fixture.git(&["rev-parse", "HEAD"], None)).unwrap();
+        fixture.pack = fixture.git(
+            &["pack-objects", "--stdout", "--revs"],
+            Some(format!("{}\n", fixture.base).as_bytes()),
+        );
+        fs::write(fixture.original.join("answer"), b"after\n").unwrap();
+        fixture.patch = fixture.git(&["diff", "--binary", "--", "answer"], None);
+        fixture.git(&["add", "answer"], None);
+        fs::write(fixture.original.join("answer"), b"after again\n").unwrap();
+        fixture.followup = fixture.git(&["diff", "--binary", "--", "answer"], None);
+        fs::write(fixture.original.join("other"), b"out of scope\n").unwrap();
+        fixture.disallowed = fixture.git(&["diff", "--binary", "--", "other"], None);
+        fixture.git(&["reset", "--hard", "HEAD"], None);
+        fixture
+    }
+
+    fn git(&self, args: &[&str], input: Option<&[u8]>) -> Vec<u8> {
+        let mut command = Command::new(&self.git);
+        command
+            .current_dir(&self.original)
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        if let Some(input) = input {
+            child.stdin.take().unwrap().write_all(input).unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    fn connector(&self, confined: bool) -> Connector {
+        let profiles = BTreeMap::from([
+            (
+                "answer".into(),
+                profile("IFS= read -r line < answer && [ \"$line\" = after ]"),
+            ),
+            (
+                "followup".into(),
+                profile("IFS= read -r line < answer && [ \"$line\" = 'after again' ]"),
+            ),
+            ("cancel".into(), profile(": > started; while :; do :; done")),
+            (
+                "isolation".into(),
+                profile(&format!(
+                    "[ ! -e .git ] && [ -z \"${{HOME-}}\" ] && ! IFS= read -r hidden < '{}'",
+                    self.original.join("other").display()
+                )),
+            ),
+        ]);
+        let mut overlay = Overlay::new(
+            OverlayScope {
+                base_sha: self.base.clone(),
+                base_tree_ref: digest(&self.pack),
+                changed_paths: BTreeSet::from(["answer".into()]),
+            },
+            self.git.clone(),
+            self.root.path().into(),
+            profiles,
+            [
+                descriptor(
+                    EXEC,
+                    EffectClass::SandboxExec,
+                    &["tree_ref", "profile"],
+                    &["passed", "exit_code"],
+                ),
+                descriptor(
+                    APPLY,
+                    EffectClass::CasMutation,
+                    &["base_tree_ref", "base_sha", "patch_ref"],
+                    &["patch_ref", "tree_ref"],
+                ),
+                descriptor(
+                    SEAL,
+                    EffectClass::CasMutation,
+                    &["base_tree_ref", "base_sha", "patch_ref"],
+                    &[
+                        "base_sha",
+                        "commit_sha",
+                        "tree_ref",
+                        "diff_ref",
+                        "diff_digest",
+                        "changed_paths",
+                    ],
+                ),
+            ],
+        )
+        .unwrap();
+        if !confined {
+            // Separate fixture for Git plumbing on Workers where nesting is forbidden.
+            // Production dispatch has no such constructor or execution path.
+            overlay.launcher = |program, tree, _| {
+                let mut command = Command::new(program);
+                command.env_clear().current_dir(tree);
+                Ok(command)
+            };
+        }
+        let protocol_digest = schema_digest(&json!({})).unwrap();
+        let protocol = Protocol::rc1(protocol_digest.clone(), protocol_digest).unwrap();
+        Connector::new("/missing-agent".into(), protocol, [])
+            .unwrap()
+            .with_overlay(overlay)
+    }
+
+    fn exec(
+        &self,
+        connector: &Connector,
+        reference: &str,
+        profile: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Value, Error> {
+        self.call(
+            connector,
+            EXEC,
+            json!({"tree_ref": reference, "profile": profile}),
+            None,
+            cancel,
+        )
+    }
+
+    fn patch_args(&self, tree: &str, patch: &str) -> Value {
+        json!({"base_tree_ref": tree, "base_sha": self.base, "patch_ref": patch})
+    }
+
+    fn apply(&self, connector: &Connector, tree: &str, patch: &[u8]) -> Result<Value, Error> {
+        self.call(
+            connector,
+            APPLY,
+            self.patch_args(tree, &digest(patch)),
+            Some(patch),
+            &AtomicBool::new(false),
+        )
+    }
+
+    fn call(
+        &self,
+        connector: &Connector,
+        name: &str,
+        arguments: Value,
+        patch: Option<&[u8]>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, Error> {
+        let reference = digest(&self.pack);
+        let mut mounts = vec![mount("base_tree", &self.pack)];
+        if let Some(patch) = patch {
+            mounts.push(mount("patch", patch));
+        }
+        connector.invoke_with_descriptors(
+            Invocation {
+                operation: name,
+                arguments,
+                mounts: vec![],
+                resource: Some(&reference),
+                permit: None,
+                timeout: Duration::from_secs(10),
+                cancellation: cancel,
+            },
+            mounts,
+        )
+    }
+
+    fn clean(&self) {
+        assert!(fs::read_dir(self.root.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("afl-overlay-")
+        }));
+        assert_eq!(fs::read(self.original.join("answer")).unwrap(), b"before\n");
+        assert_eq!(fs::read(self.original.join("other")).unwrap(), b"keep\n");
+        assert!(self.git(&["status", "--porcelain"], None).is_empty());
+        assert_eq!(
+            oid(&self.git(&["rev-parse", "HEAD"], None)).unwrap(),
+            self.base
+        );
+    }
+}
+
+fn mount(name: &str, bytes: &[u8]) -> UnixMount {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(bytes).unwrap();
+    let reference = digest(bytes);
+    UnixMount::bind(
+        name.into(),
+        reference.clone(),
+        bytes.len() as u64,
+        Some(reference),
+        File::open(file.path()).unwrap(),
+    )
+    .unwrap()
+}
+
+fn profile(script: &str) -> CheckProfile {
+    CheckProfile {
+        program: "/bin/sh".into(),
+        arguments: vec!["-c".into(), script.into()],
+        vendor_cargo_home: None,
+    }
+}
+
+fn descriptor(name: &str, effect_class: EffectClass, args: &[&str], result: &[&str]) -> Operation {
+    let args = json!({
+        "type": "object", "required": args, "additionalProperties": false,
+        "properties": args.iter().map(|field| ((*field).to_owned(), json!({"type": "string"}))).collect::<serde_json::Map<_, _>>(),
+    });
+    Operation::new(
+        ToolDescriptor {
+            name: name.into(),
+            args_schema_digest: schema_digest(&args).unwrap(),
+            args_schema: args.as_object().unwrap().clone(),
+            effect_class,
+            max_result_bytes: 8192,
+        },
+        &json!({"type":"object", "required": result, "maxProperties": result.len()}),
+    )
+    .unwrap()
+}
+
+fn exercise(fixture: &Fixture, connector: &Connector) {
+    let base = digest(&fixture.pack);
+    let cancel = AtomicBool::new(false);
+    assert_eq!(
+        fixture.exec(connector, &base, "answer", &cancel),
+        Ok(json!({"passed": false, "exit_code": 1}))
+    );
+    let result = std::thread::scope(|scope| {
+        let other = scope.spawn(|| fixture.apply(connector, &base, &fixture.patch).unwrap());
+        let result = fixture.apply(connector, &base, &fixture.patch).unwrap();
+        assert_eq!(other.join().unwrap(), result);
+        result
+    });
+    assert_eq!(
+        fixture.apply(connector, &base, &fixture.patch).unwrap(),
+        result
+    );
+
+    let tree = result["tree_ref"].as_str().unwrap();
+    assert_eq!(
+        fixture.exec(connector, tree, "answer", &cancel),
+        Ok(json!({"passed": true, "exit_code": 0}))
+    );
+
+    let next = fixture.apply(connector, tree, &fixture.followup).unwrap();
+    let patch = next["patch_ref"].as_str().unwrap();
+    let sealed = fixture
+        .call(
+            connector,
+            SEAL,
+            fixture.patch_args(&base, patch),
+            None,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(sealed["base_sha"], fixture.base);
+    assert_eq!(sealed["changed_paths"], json!(["answer"]));
+    assert_eq!(sealed["tree_ref"], next["tree_ref"]);
+    assert_eq!(sealed["diff_ref"], sealed["diff_digest"]);
+    let diff = connector.overlay_artifact(patch).unwrap();
+    assert_eq!(digest(&diff), patch);
+    let diff = std::str::from_utf8(&diff).unwrap();
+    assert!(diff.contains("-before\n+after again\n"), "{diff}");
+    let next_tree = next["tree_ref"].as_str().unwrap();
+    assert_eq!(
+        digest(&connector.overlay_artifact(next_tree).unwrap()),
+        next_tree
+    );
+    assert_eq!(
+        fixture.exec(connector, next_tree, "followup", &cancel),
+        Ok(json!({"passed": true, "exit_code": 0}))
+    );
+    fixture.clean();
+}
+
+#[test]
+fn stage_seal_and_check_real_bytes_through_public_dispatch() {
+    let fixture = Fixture::new();
+    exercise(&fixture, &fixture.connector(false));
+}
+
+#[test]
+fn real_launcher_checks_tree_or_refuses_before_dispatch() {
+    let fixture = Fixture::new();
+    let connector = fixture.connector(true);
+    let base = digest(&fixture.pack);
+    let run = fixture.exec(&connector, &base, "isolation", &AtomicBool::new(false));
+    if run == Err(Error::ConfinementUnavailable)
+        && std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none()
+    {
+        fixture.clean();
+        return;
+    }
+    assert_eq!(run, Ok(json!({"passed": true, "exit_code": 0})));
+    exercise(&fixture, &connector);
+}
+
+#[test]
+fn refuses_wrong_base_scope_mounts_and_publication() {
+    let fixture = Fixture::new();
+    let connector = fixture.connector(false);
+    let base = digest(&fixture.pack);
+    let cancel = AtomicBool::new(false);
+    let mut args = fixture.patch_args(&base, &digest(&fixture.patch));
+    args["base_sha"] = json!("0".repeat(40));
+    assert_eq!(
+        fixture.call(&connector, APPLY, args, None, &cancel),
+        Err(Error::PermitDenied)
+    );
+
+    let request = Invocation {
+        operation: APPLY,
+        arguments: fixture.patch_args(&base, &digest(&fixture.patch)),
+        mounts: vec![],
+        resource: Some("different resource"),
+        permit: None,
+        timeout: Duration::from_secs(10),
+        cancellation: &cancel,
+    };
+    assert_eq!(
+        connector.invoke_with_descriptors(request, vec![]),
+        Err(Error::PermitDenied)
+    );
+    let read_permit = crate::ReadPermit::https_get(
+        APPLY.into(),
+        base.clone(),
+        "fixture.invalid".into(),
+        "127.0.0.1".parse().unwrap(),
+        "/fixture".into(),
+    )
+    .unwrap();
+    let request = Invocation {
+        operation: APPLY,
+        arguments: fixture.patch_args(&base, &digest(&fixture.patch)),
+        mounts: vec![],
+        resource: Some(&base),
+        permit: Some(read_permit),
+        timeout: Duration::from_secs(10),
+        cancellation: &cancel,
+    };
+    assert_eq!(
+        connector.invoke_with_descriptors(request, vec![]),
+        Err(Error::PermitDenied)
+    );
+    assert_eq!(
+        fixture.exec(&connector, &base, "/bin/sh", &cancel),
+        Err(Error::PermitDenied)
+    );
+    assert_eq!(
+        fixture.apply(&connector, &base, &fixture.disallowed),
+        Err(Error::PermitDenied)
+    );
+    assert_eq!(
+        fixture.apply(&connector, &base, b"not a patch"),
+        Err(Error::AgentFailed)
+    );
+    assert_eq!(
+        fixture.call(
+            &connector,
+            APPLY,
+            fixture.patch_args(&base, &digest(&fixture.patch)),
+            Some(&fixture.disallowed),
+            &cancel
+        ),
+        Err(Error::MountUnavailable)
+    );
+    assert_eq!(
+        fixture.call(&connector, "@af/git.open_pr@1", json!({}), None, &cancel),
+        Err(Error::OperationUnavailable)
+    );
+    fixture.clean();
+}
+
+#[test]
+fn cancellation_kills_the_running_check_and_removes_its_tree() {
+    let fixture = Fixture::new();
+    let connector = fixture.connector(false);
+    let base = digest(&fixture.pack);
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| fixture.exec(&connector, &base, "cancel", &cancel));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fs::read_dir(fixture.root.path())
+            .unwrap()
+            .any(|entry| entry.unwrap().path().join("started").exists())
+        {
+            assert!(Instant::now() < deadline, "check never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cancel.store(true, Ordering::Release);
+        assert_eq!(running.join().unwrap(), Err(Error::Cancelled));
+    });
+    fixture.clean();
+}
