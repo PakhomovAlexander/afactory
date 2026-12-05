@@ -21,10 +21,9 @@ struct Policy {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Environment {
+pub(super) struct Environment {
     schema: String,
-    #[serde(rename = "runtime")]
-    _runtime: Runtime,
+    runtime: Runtime,
     #[serde(default)]
     providers: BTreeMap<String, Provider>,
     #[serde(default, rename = "pools")]
@@ -36,19 +35,19 @@ struct Environment {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Runtime {
-    #[serde(rename = "max_slew_ppm")]
-    _max_slew_ppm: u32,
+    max_slew_ppm: u32,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum BudgetEnforcement {
+pub(super) enum BudgetEnforcement {
     Hard,
     SoftPerAttempt,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+<<<<<<< 9be3474640c612d4360adbff5ffb91a86f0d3d1f
 struct Provider {
     backend: String,
     endpoint: String,
@@ -58,6 +57,16 @@ struct Provider {
     #[serde(rename = "budget_enforcement")]
     _budget_enforcement: BudgetEnforcement,
     credential_ref: String,
+=======
+pub(super) struct Provider {
+    pub(super) backend: String,
+    pub(super) endpoint: String,
+    pub(super) model: String,
+    pub(super) reasoning_effort: String,
+    pub(super) max_attempt_cost_usd: f64,
+    pub(super) budget_enforcement: BudgetEnforcement,
+    pub(super) credential_ref: String,
+>>>>>>> e9cef2789323318c1a7ebda1b389a39cf731a507
 }
 
 #[derive(Deserialize)]
@@ -136,6 +145,7 @@ fn parse_policy(
 }
 
 pub(super) fn environment(path: &Path) -> Result<(), String> {
+<<<<<<< 9be3474640c612d4360adbff5ffb91a86f0d3d1f
     check_environment(&read_text(path)?, false).map(drop)
 }
 
@@ -162,15 +172,28 @@ fn check_environment(
     for (id, provider) in environment.providers {
         if !provider.max_attempt_cost_usd.get_ref().is_finite()
             || *provider.max_attempt_cost_usd.get_ref() <= 0.0
+=======
+    parse_environment(&read(path)?).map(drop)
+}
+
+pub(super) fn parse_environment(bytes: &str) -> Result<Environment, String> {
+    let environment: Environment = parse(bytes)?;
+    if environment.schema != "afl-env/1" {
+        return Err("expected environment schema afl-env/1".into());
+    }
+    for (id, provider) in &environment.providers {
+        if !provider.max_attempt_cost_usd.is_finite()
+            || provider.max_attempt_cost_usd <= 0.0
+>>>>>>> e9cef2789323318c1a7ebda1b389a39cf731a507
             || [
-                provider.backend,
-                provider.endpoint,
-                provider.model,
-                provider.reasoning_effort,
-                provider.credential_ref,
+                &provider.backend,
+                &provider.endpoint,
+                &provider.model,
+                &provider.reasoning_effort,
+                &provider.credential_ref,
             ]
             .iter()
-            .any(String::is_empty)
+            .any(|value| value.is_empty())
         {
             return Err(format!("invalid provider binding `{id}`"));
         }
@@ -184,7 +207,7 @@ fn check_environment(
             costs.insert(id, cost);
         }
     }
-    for (id, extension) in environment.extensions {
+    for (id, extension) in &environment.extensions {
         if extension
             .cas_root_rel
             .split('/')
@@ -194,7 +217,30 @@ fn check_environment(
             return Err(format!("invalid relative CAS root for `{id}`"));
         }
     }
+<<<<<<< 9be3474640c612d4360adbff5ffb91a86f0d3d1f
     Ok(costs)
+=======
+    Ok(environment)
+}
+
+impl Environment {
+    pub(super) fn bindings(&self) -> serde_json::Value {
+        serde_json::Value::Object(
+            self.providers
+                .keys()
+                .map(|id| (id.clone(), serde_json::Value::String(id.clone())))
+                .collect(),
+        )
+    }
+
+    pub(super) fn provider(&self, id: &str) -> Option<&Provider> {
+        self.providers.get(id)
+    }
+
+    pub(super) fn max_slew_ppm(&self) -> u32 {
+        self.runtime.max_slew_ppm
+    }
+>>>>>>> e9cef2789323318c1a7ebda1b389a39cf731a507
 }
 
 fn config_values(text: &str) -> Result<serde_json::Value, String> {

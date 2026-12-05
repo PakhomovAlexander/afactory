@@ -88,7 +88,10 @@ Use `af lang pkg lock workflow.afl`, then
 Supply `--policy policy.toml` for workflows that use policy bindings. Pin records bind
 source, identity IR, package closure, environment, trust and policy. Keep those files
 available at their pinned paths. Reopening a pin checks their digests and the current
-host policy. The AFL state directory is `$XDG_STATE_HOME/afl`, defaulting to
+host policy. An `env.NAME` reference selects the corresponding `[providers.NAME]`
+table. When an agent names a model, it must match that table's model. Owner groups
+resolve through the verified trust document. The AFL state directory is
+`$XDG_STATE_HOME/afl`, defaulting to
 `$HOME/.local/state/afl`.
 
 Host admission reads a root-controlled `/etc/af/host-admission.toml`. Its `anchor`
@@ -126,8 +129,9 @@ UTF-8 bytes and submit an `afl/signed-decision@3` document on stdin to
 `authorized_choices` cancels the structural run and retains the signed denial
 in the Store. The displayed exclusions include current host revocations. The
 signed exclusion digest binds the exclusions from decision preparation.
-The CLI admits structural execution. Calls and decisions requiring
-an external adapter fail before reserving or sending an effect.
+An effectful decision advances through the same execution engine as start and
+resume. The engine applies the signed response to the matching prepared frame
+and uses its normal decision and reservation transaction.
 
 With `--show-diff`, inspection verifies the saved patch bytes against the signed
 Git subject before emitting the decision. It writes the exact patch to stderr
@@ -140,6 +144,40 @@ trust for the structural `local_dev` workflow. The host must enable
 the requested trust file.
 
 ## Executing compiled workflows
+
+On Linux, the CLI can use an optional `execution` table in the root-controlled
+host admission file. `execution.clock` attests a calibrated `utc_error_ms` upper
+bound and a `max_slew_ppm` no greater than the pinned environment's allowance.
+`execution.run_ceiling` supplies the run's `cost_microusd` and `tokens` ceilings.
+Each `execution.connectors` entry is keyed by a compiled operation ID and
+declares `repositories`, `authority_instance_id`, `executable`,
+`executable_digest`, `protocol`, `operation`, `result_schema` and `ceiling`.
+The executable must be canonical and root-controlled. The operation and
+protocol use the [local connector contract](design/afl-local-connector.md).
+The CLI supports pure and read-only one-shot connector declarations. A
+structural workflow needs only the ordinary host admission configuration.
+
+An `execution.providers.NAME` entry configures a read-only, tool-free inference
+harness with the same connector fields under `harness` and an inference
+operation descriptor. The signed broker uses a pinned HTTPS `endpoint` with
+`hostname`, `address`, `port` and `path`. The entry also binds the
+`environment_digest`, `credential_ref`, `bearer_file`, `minisign_secret_key`,
+`minisign_public_key`, `max_request_bytes`, `max_response_bytes`,
+`max_output_tokens` and `hard_cost_cap_microusd`. The root-controlled files
+supply the route credential and an unencrypted Minisign signing key. Use a route that accepts the broker request format and
+enforces the declared hard per-request cost cap. Its environment entry uses
+`backend = "afl-https-inference"` and `budget_enforcement = "hard"`. The pinned
+environment provides the model, reasoning effort and attempt cost. The host
+supplies the token ceiling and the broker enforces the output token and byte
+limits. The stock reference Provider entries can be pinned and authenticated.
+Their backend-specific execution and local overlay tools require their own
+admitted adapters. Public lifecycle configuration offers no remote mutation adapter.
+
+The requester challenge's run ID commits to the execution declarations and
+initial clock evidence. Start, decide and resume verify the declaration against
+the current host configuration before dispatch. The engine checks the live
+signed workflow and package scope and records its reservation and checked result
+in the existing Store. A missing adapter refuses the call before reservation.
 
 An embedding host compiles the locked source with `reducer::Program`, then calls
 `execution_context` to bind the compiler IR, package closure, inputs, policy,

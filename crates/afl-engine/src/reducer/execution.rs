@@ -62,6 +62,17 @@ pub struct ExecutionPolicy {
     pub providers: BTreeMap<String, OperationPin>,
 }
 
+/// Bindings already authenticated by a host with its own public Pin format.
+/// The host must authenticate the inputs, environment and execution policy
+/// against the requester-signed context before passing them here.
+pub struct AdmittedExecution<'a> {
+    pub run: &'a RunContext,
+    pub inputs: &'a Value,
+    pub policy: &'a Value,
+    pub env: &'a Value,
+    pub execution: &'a ExecutionPolicy,
+}
+
 pub(super) struct Execution<'a> {
     pub(super) pin: &'a ExecutionPolicy,
     pub(super) host: &'a dyn Host,
@@ -188,6 +199,41 @@ impl Program {
         if run != self.execution_context(run.clone(), inputs, policy, pin)? {
             return Err(Error::PinMismatch);
         }
+        let env = serde_json::to_value(
+            pin.providers
+                .keys()
+                .map(|provider| (provider, provider))
+                .collect::<BTreeMap<_, _>>(),
+        )?;
+        let mut state = self.bind(inputs, policy)?;
+        state.values.insert("env".into(), env);
+        self.execute_bound(store, run, state, pin, host)
+    }
+
+    /// Execute with an embedding host's verified Pin while retaining the exact
+    /// signed requester context in the effect and decision journals.
+    pub fn execute_admitted(
+        &self,
+        store: &mut Store,
+        binding: AdmittedExecution<'_>,
+        host: &dyn Host,
+    ) -> Result<super::Outcome> {
+        let run = read_run(store, &binding.run.run_id, host.trust())?;
+        if &run != binding.run || run.workflow != self.ir.workflow_id {
+            return Err(Error::PinMismatch);
+        }
+        let state = self.bind_with_env(binding.inputs, binding.policy, binding.env)?;
+        self.execute_bound(store, run, state, binding.execution, host)
+    }
+
+    fn execute_bound(
+        &self,
+        store: &mut Store,
+        run: RunContext,
+        mut state: super::State,
+        pin: &ExecutionPolicy,
+        host: &dyn Host,
+    ) -> Result<super::Outcome> {
         let limits = self
             .ir
             .opcodes
@@ -203,6 +249,7 @@ impl Program {
             run_ceiling.cost_microusd =
                 run_ceiling.cost_microusd.min(usd.saturating_mul(1_000_000));
         }
+        let run_id = run.run_id.clone();
         let execution = Execution {
             pin,
             host,
@@ -211,7 +258,6 @@ impl Program {
             run_ceiling,
         };
         execution.check_live()?;
-        let mut state = self.bind(inputs, policy)?;
         state.values.insert(
             "run".into(),
             json!({
@@ -223,16 +269,7 @@ impl Program {
             "$owners".into(),
             serde_json::to_value(host.trust().groups())?,
         );
-        state.values.insert(
-            "env".into(),
-            serde_json::to_value(
-                pin.providers
-                    .keys()
-                    .map(|provider| (provider, provider))
-                    .collect::<BTreeMap<_, _>>(),
-            )?,
-        );
-        self.reduce(store, run_id, state, None, Some(execution))
+        self.reduce(store, &run_id, state, None, Some(execution))
     }
 }
 

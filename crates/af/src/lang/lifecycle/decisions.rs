@@ -2,12 +2,13 @@ use std::io::Write;
 
 use afl_engine::{
     approval::{self, Admission, RunContext, SignedDecision},
+    reducer::execution::DecisionResponse,
     storage::{DecisionKey, DecisionStatus, Store},
 };
 
 use super::{
-    Decide, Result, State, Status, advance, emit, host, invalid, io, now, refused, run_pin,
-    terminal, text,
+    Decide, Result, State, Status, advance, emit, execution, host, invalid, io, now, refused,
+    run_pin, terminal, text,
 };
 
 pub(super) fn status<'a>(
@@ -101,12 +102,31 @@ pub(super) fn run(args: &Decide) -> Result<()> {
         revoked: &host.revoked_principals,
         now_ms: now()?,
     };
-    let _outcome =
+    let response = if execution::BoundExecution::open(&state, &context)?.is_some() {
+        let (prepared, _) = approval::inspect(&store, &key).map_err(refused)?;
+        prepared
+            .verify(choice, receipt, &context, &admission)
+            .map_err(refused)?;
+        Some((
+            &key,
+            DecisionResponse {
+                choice: choice.into(),
+                receipt: receipt.clone(),
+            },
+        ))
+    } else {
         approval::apply_structural_decision(&mut store, &key, choice, receipt, &admission)
             .map_err(refused)?;
+<<<<<<< 9be3474640c612d4360adbff5ffb91a86f0d3d1f
     #[cfg(test)]
     if std::env::var("AF_TEST_AFL_STOP_AFTER_DECISION").as_deref() == Ok("1") {
         std::process::exit(86);
     }
     advance(&mut store, &context, &pin, &inputs, &host)?.execution_result(args.run.json)
+=======
+        None
+    };
+    advance(&state, &mut store, &context, &pin, &inputs, &host, response)?
+        .execution_result(args.run.json)
+>>>>>>> e9cef2789323318c1a7ebda1b389a39cf731a507
 }
