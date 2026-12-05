@@ -82,13 +82,19 @@ def base_input(repo, base, name, *, optional=False):
     return data
 
 
+def repository_of(side):
+    return (side.get('repo') or {}).get('full_name')
+
+
 def check(args):
     pull = json.loads(args.event.read_bytes())['pull_request']
+    event_claim = MARKER in (pull['body'] or '')
     if args.live:
         live = json.loads(args.live.read_bytes())
         if live['number'] != pull['number'] or any(
-            live[side][key] != pull[side][key]
-            for side in ('base', 'head') for key in ('sha', 'ref')
+            (live[side]['sha'], live[side]['ref'], repository_of(live[side]))
+            != (pull[side]['sha'], pull[side]['ref'], repository_of(pull[side]))
+            for side in ('base', 'head')
         ):
             raise Refused('the pull request commits or refs changed since this event')
         pull = live
@@ -103,7 +109,7 @@ def check(args):
     if checkout != (base['sha'] + '\n').encode():
         raise Refused('the checkout must be the event base commit')
 
-    same_repo = (head.get('repo') or {}).get('full_name') == repository
+    same_repo = repository_of(head) == repository
     publication_branch = same_repo and head['ref'].startswith(PUBLICATION)
     publisher = base_input(args.repo, base['sha'], 'publisher-login', optional=True)
     publisher = publisher.decode('ascii').strip() if publisher is not None else None
@@ -112,7 +118,7 @@ def check(args):
     author = (pull.get('user') or {}).get('login') or ''
     body = pull['body'] or ''
     if not (publication_branch or (publisher and author.casefold() == publisher.casefold())
-            or MARKER in body):
+            or event_claim or MARKER in body):
         print('AFL run report: not required for this pull request')
         return False
 
@@ -160,12 +166,20 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--classify', type=Path, metavar='GITHUB_OUTPUT')
     mode.add_argument('--af', type=Path)
+    parser.add_argument('--verdict', type=Path, metavar='GITHUB_OUTPUT',
+                        help='record the live verification verdict after a successful check')
     args = parser.parse_args()
+    if args.verdict and not (args.af and args.live):
+        parser.error('--verdict requires --af and --live')
     try:
         required = check(args)
         if args.classify:
             with args.classify.open('a', encoding='utf-8') as output:
                 output.write(f'required={str(required).lower()}\n')
+        if args.verdict:
+            with args.verdict.open('a', encoding='utf-8') as output:
+                verdict = 'verified' if required else 'not-required'
+                output.write(f'verdict={verdict}\n')
     except Refused as error:
         print(f'AFL run report: {error}', file=sys.stderr)
         return 1

@@ -225,16 +225,6 @@ impl<'a, T: GitHubIo> GitHub<'a, T> {
         if repo["viewerPermission"] != "WRITE" {
             return Err(Error::UnsupportedAtomicBaseCas);
         }
-        if view["state"] != "OPEN"
-            || view["isDraft"] != false
-            || view["mergeStateStatus"] != "CLEAN"
-        {
-            return Err(Error::RequiredChecksUnmet);
-        }
-        if contributors(view, &pr.subject.head_sha)? != pr.contributor_logins {
-            return Err(Error::WrongPullRequest);
-        }
-
         let rules = self.io.get(&format!(
             "repos/{}/rules/branches/{}",
             self.repository,
@@ -248,6 +238,16 @@ impl<'a, T: GitHubIo> GitHub<'a, T> {
                 _ => {}
             }
         }
+        if view["state"] != "OPEN"
+            || view["isDraft"] != false
+            || view["mergeStateStatus"] != "CLEAN"
+        {
+            return Err(Error::RequiredChecksUnmet);
+        }
+        if contributors(view, &pr.subject.head_sha)? != pr.contributor_logins {
+            return Err(Error::WrongPullRequest);
+        }
+
         if self.matching_pushes(&pr.subject, &actor)? != 0 {
             return Err(Error::AmbiguousEffect);
         }

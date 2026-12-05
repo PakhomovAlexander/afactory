@@ -34,7 +34,10 @@ head as Git objects. The approved AFL body and its detached envelope occupy
 the start of the description. Native report blocks may follow and remain
 subject to the existing native job and its exemptions. The AFL job reads the
 current description through the read-only API so an earlier run's bytes
-cannot substitute for a stripped envelope.
+cannot substitute for a stripped envelope. The existing required report job
+runs the native checks and also requires a completed AFL verdict in the same
+workflow run. Ordinary PRs return an explicit not-required verdict. Failed or
+skipped verification blocks the existing required check.
 
 ## Consequences
 

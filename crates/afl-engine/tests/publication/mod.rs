@@ -43,7 +43,7 @@ struct Service {
     checks: bool,
     move_base: bool,
     move_head: bool,
-    supports_cas: bool,
+    blocking_rule: Option<&'static str>,
     kill: bool,
 }
 
@@ -82,10 +82,10 @@ impl GitHubIo for Service {
             });
         }
         if endpoint.contains("/rules/branches/") {
-            return Ok(if self.supports_cas {
-                json!([])
-            } else {
-                json!([{"type": "merge_queue"}])
+            assert_eq!(endpoint, format!("repos/{REPO}/rules/branches/main"));
+            return Ok(match self.blocking_rule {
+                Some(rule) => json!([{"type": rule}]),
+                None => json!([]),
             });
         }
         if endpoint.contains("/compare/") {
@@ -204,6 +204,14 @@ impl Service {
     }
 
     fn update_refs(&mut self, input: &Value) -> Result<Value, PublicationError> {
+        let mut log = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(self.directory.join("merge-dispatches.jsonl"))
+            .unwrap();
+        writeln!(log, "{input}").unwrap();
+        log.sync_all().unwrap();
+
         let mut pr = self.pr();
         let reference = format!("refs/heads/{}", pr["head"]["ref"].as_str().unwrap());
         let subject = &self.subject;
@@ -288,7 +296,7 @@ impl Setup {
             checks: true,
             move_base: false,
             move_head: false,
-            supports_cas: true,
+            blocking_rule: None,
             kill: false,
         }
     }
@@ -629,18 +637,26 @@ fn publish_and_observe(lose_reply: bool) {
         Err(PublicationError::HeadMoved)
     ));
     fs::write(service.pr_path(), serde_json::to_vec(&pr).unwrap()).unwrap();
-    service.supports_cas = false;
-    assert!(matches!(
-        publication.publish(
-            &mut store,
-            approval(),
-            &setup.admission(),
-            None,
-            &mut GitHub::new(REPO, &mut service)
-        ),
-        Err(PublicationError::UnsupportedAtomicBaseCas)
-    ));
-    service.supports_cas = true;
+    for rule in ["pull_request", "merge_queue"] {
+        service.blocking_rule = Some(rule);
+        assert!(matches!(
+            publication.publish(
+                &mut store,
+                approval(),
+                &setup.admission(),
+                None,
+                &mut GitHub::new(REPO, &mut service)
+            ),
+            Err(PublicationError::UnsupportedAtomicBaseCas)
+        ));
+        assert!(!directory.path().join("merge-dispatches.jsonl").exists());
+        assert_eq!(
+            git(directory.path(), &["rev-parse", "main"]),
+            setup.subject.base_sha
+        );
+        assert_eq!(service.pr(), pr);
+    }
+    service.blocking_rule = None;
     service.checks = false;
     assert!(matches!(
         publication.publish(
@@ -684,7 +700,10 @@ fn publish_and_observe(lose_reply: bool) {
             .0
             .tree_sha
     );
-    assert_eq!(service.pr()["merged"], true);
+    let merged = service.pr();
+    assert_eq!(merged["number"], 42);
+    assert_eq!(merged["merged"], true);
+    assert_eq!(merged["merge_commit_sha"], setup.subject.head_sha);
     let mut store = Store::open(&path).unwrap();
     if lose_reply {
         let activity = directory.path().join("activity.json");
@@ -720,6 +739,17 @@ fn publish_and_observe(lose_reply: bool) {
             }
         );
     }
+    let dispatches = fs::read_to_string(directory.path().join("merge-dispatches.jsonl")).unwrap();
+    assert_eq!(dispatches.lines().count(), 1);
+    let dispatch: Value = serde_json::from_str(dispatches.trim()).unwrap();
+    assert_eq!(
+        dispatch["refUpdates"][1]["beforeOid"],
+        setup.subject.base_sha
+    );
+    assert_eq!(
+        dispatch["refUpdates"][1]["afterOid"],
+        setup.subject.head_sha
+    );
     let log = git(
         directory.path(),
         &["reflog", "show", "--format=%gs", "main"],
@@ -733,7 +763,7 @@ fn publish_and_observe(lose_reply: bool) {
 }
 
 fn report_schema_parity(report: &RunReport) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+    let root = workspace().join("schemas");
     let read =
         |name| -> Value { serde_json::from_slice(&fs::read(root.join(name)).unwrap()).unwrap() };
     let names = [

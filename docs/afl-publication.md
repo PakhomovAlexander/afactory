@@ -48,6 +48,7 @@ verified run. The Store must also contain the settled opening receipt.
 ```sh
 af lang merge pr-body.md --repo . --source workflow.afl --ir workflow.ir.json \
   --repository owner/repo --base-branch main --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" \
+  --head-ref "$HEAD_REF" \
   --pin-digest "$PIN_DIGEST" --trust /operator/afl-trust.toml \
   --trust-anchor /operator/trust-anchor.json --revoked /operator/revoked.json \
   --publisher-key /operator/publisher.pub --publisher-login publication-bot \
@@ -60,8 +61,15 @@ passed PR requirements and that the approved head is a fast-forward of the
 approved base. GitHub's [atomic `updateRefs` mutation][update-refs] guards both
 refs with `beforeOid` and advances only the base, with `force: false`. The
 repository's ref-update protections remain in force. Queue and pull-request-only
-rulesets, unsupported GraphQL fields and definitive permission refusals return
-`UnsupportedAtomicBaseCas`.
+rulesets cause `UnsupportedAtomicBaseCas` before dispatch. Unsupported
+GraphQL fields and definitive permission refusals also fail with that result.
+
+The [GitHub pull request GraphQL inputs][pull-inputs] for merge, queue and
+auto-merge expose an expected head OID and offer no corresponding base OID
+condition. The [active Afactory ruleset][main-protect] requires pull requests
+on `main`, so the current adapter refuses the merge. The refusal and a supported ref transaction
+are exercised against a local instrumented service. A successful live merge
+on Afactory's protected branch is a separate release criterion.
 
 A receipt requires the exact merged PR and current base commit, backed by an
 authenticated [repository activity][activity] entry recording the approved
@@ -71,6 +79,8 @@ uncertain result stays ambiguous until the required observations are available.
 
 [update-refs]: https://docs.github.com/en/graphql/reference/git#updaterefs
 [activity]: https://docs.github.com/en/rest/repos/repos#list-repository-activities
+[pull-inputs]: https://docs.github.com/en/graphql/reference/pulls
+[main-protect]: https://github.com/PakhomovAlexander/afactory/rules/23766499
 
 ## Offline report tooling
 
@@ -93,11 +103,13 @@ af lang run-report attach payload.json payload.jcs.minisig > pr-body.md
 
 Verify with the expected subject and Pin from CI, the precise source and IR bytes,
 the signed trust TOML, its independently configured root and policy-admin
-thresholds, and the current revocation list.
+thresholds, and the current revocation list. Set `HEAD_REF` to the full `refs/heads/...` ref
+reported by the host.
 
 ```sh
 af lang run-report verify pr-body.md --repo . --source workflow.afl --ir workflow.ir.json \
   --repository owner/repo --base-branch main --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" \
+  --head-ref "$HEAD_REF" \
   --pin-digest "$PIN_DIGEST" --trust /operator/afl-trust.toml \
   --trust-anchor /operator/trust-anchor.json --revoked /operator/revoked.json \
   --publisher-key /operator/publisher.pub --publisher-login publication-bot
@@ -147,12 +159,13 @@ target repository.
    This directory admits one publication Pin at a time. Rotate the public
    verification inputs in a reviewed base change before qualifying a run under
    a new Pin. An AFL publication with missing base setup fails.
-3. Require the trusted workflow's `AFL run report` check alongside the existing
-   `af task report` and project CI requirements. Use a required workflow rule
-   tied to the trusted workflow where available. If using named status checks,
-   also require independent review of workflow changes, and confirm the check
-   comes from this `pull_request_target` workflow during qualification. Require
-   the PR to be current with its base. [GitHub rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
+3. Keep the existing required `af task report` check and project CI
+   requirements. The trusted workflow now also requires a successful
+   read-only AFL verdict before the existing report check can pass.
+   Independently review workflow changes and confirm the checks come from
+   this `pull_request_target` workflow during qualification. Require the PR
+   to be current with its base.
+   [GitHub rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
 4. Open the test PR with the configured publisher. Once the open has settled,
    leave the original signed report and its envelope comment at the start of
    the description, byte for byte. Append the genuine `af task report` block
@@ -160,10 +173,11 @@ target repository.
    markers without extra headings after the signed comment. The native job
    can fill or refresh Lines added. Take the author Store offline before
    qualifying the hosted jobs. Check that both report jobs pass on the exact
-   PR and that removing the envelope makes the AFL job fail.
+   PR. Removing the envelope must fail the AFL job and the required
+   `af task report` check.
 
 The verifier builds `af` from the exact reviewed base commit using the base's
-Rust toolchain and Cargo lock. It checks the current GitHub PR identity and
+Rust toolchain and Cargo lock. It checks the current GitHub PR number, repository identities, refs, OIDs and
 description, reads the trusted inputs as Git blobs on that base, and inspects
 the event's exact candidate commit as Git objects. It does not check out or
 execute candidate code. The published envelope is tied to the branch derived

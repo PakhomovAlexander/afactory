@@ -13,7 +13,6 @@ doctest = false
 [dependencies]
 af-contracts = { path = "../af-contracts" }
 af-process = { path = "../af-process" }
-af-store = { path = "../af-store" }
 base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 ed25519-dalek = { version = "2.2.0", default-features = false, features = ["std"] }

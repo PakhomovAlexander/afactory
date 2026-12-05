@@ -1216,7 +1216,31 @@ def workflow_contract():
     jobs = workflow.jobs(text)
     native, afl = jobs['report'], jobs['afl-report']
     assert workflow.key(native, 'name') == 'af task report'
+    assert workflow.key(native, 'needs') == 'afl-report'
+    assert workflow.key(native, 'if') == '${{ !cancelled() }}'
     assert '      pull-requests: write' in native
+    native_steps = workflow.steps(native)
+    assert 'scripts/check-pr-report.py' in workflow.block(native_steps[-2], 'run')
+    assert '          ref: ${{ github.event.pull_request.base.sha }}' in native_steps[0]
+    gate = native_steps[-1]
+    assert '        if: ${{ !cancelled() }}' in gate
+    assert workflow.env(gate) == {
+        'AFL_RESULT': '${{ needs.afl-report.result }}',
+        'AFL_VERDICT': '${{ needs.afl-report.outputs.verdict }}',
+    }
+    for result, verdict, code in (
+        ('success', 'verified', 0),
+        ('success', 'not-required', 0),
+        ('success', '', 1),
+        ('failure', '', 1),
+        ('skipped', '', 1),
+        ('cancelled', '', 1),
+    ):
+        tested = subprocess.run(
+            ['bash', '-e', '-c', workflow.block(gate, 'run')],
+            env={'AFL_RESULT': result, 'AFL_VERDICT': verdict},
+            capture_output=True, text=True)
+        assert tested.returncode == code, (result, verdict, tested.stderr)
     assert '      pull-requests: write' not in afl
     permissions = afl[afl.index('    permissions:') + 1:afl.index('    env:')]
     assert permissions == ['      contents: read', '      pull-requests: read']
@@ -1237,6 +1261,9 @@ def workflow_contract():
     assert 'gh api "repos/$REPO/pulls/$NUMBER"' in '\n'.join(live)
     assert '--live "$RUNNER_TEMP/afl-pr.json"' in workflow.block(verify, 'run')
     assert '--af target/debug/af' in workflow.block(verify, 'run')
+    assert '--verdict "$GITHUB_OUTPUT"' in workflow.block(verify, 'run')
+    assert '        id: verify' in verify
+    assert '      verdict: ${{ steps.verify.outputs.verdict }}' in afl
     assert 'GH_TOKEN' not in workflow.env(verify)
     assert workflow.key(afl, 'if') is None and not any('        if:' in line for line in verify)
 
@@ -1270,7 +1297,7 @@ def hosted_afl_verification(af):
             sig.write_text(signature, encoding='utf-8')
             return run([af, 'lang', 'run-report', 'attach', path, sig]).decode()
 
-        def check_hosted(pr, *, code=0, live=None, diagnostic=None, required=None):
+        def check_hosted(pr, *, code=0, live=None, diagnostic=None, required=None, verdict=None):
             event_file = root / 'event.json'
             event_file.write_text(json.dumps({'pull_request': pr}), encoding='utf-8')
             command = [sys.executable, '-I', ROOT / 'scripts/check-afl-pr-report.py',
@@ -1285,8 +1312,16 @@ def hosted_afl_verification(af):
                 live_file = root / 'live.json'
                 live_file.write_text(json.dumps(live), encoding='utf-8')
                 command.extend(['--live', live_file])
+            verdict_file = root / 'verdict'
+            verdict_file.unlink(missing_ok=True)
+            if live is not None and required is None:
+                command.extend(['--verdict', verdict_file])
             result = subprocess.run(command, cwd=repo, env=env, capture_output=True, text=True)
             assert result.returncode == code, (result.stdout, result.stderr)
+            if verdict is None:
+                assert not verdict_file.exists()
+            else:
+                assert verdict_file.read_text() == f'verdict={verdict}\n'
             if diagnostic:
                 assert diagnostic in result.stdout + result.stderr, (result.stdout, result.stderr)
             if required is not None:
@@ -1305,10 +1340,13 @@ def hosted_afl_verification(af):
             assert git('rev-parse', 'refs/heads/candidate') == pr['head']['sha']
             pr['body'] = attach(sample['payload'], sample['signature'])
             if label == 'wrong_anchor':
-                check_hosted(pr, code=1, diagnostic='signed AFL envelope did not verify')
+                check_hosted(pr, live=pr, code=1, diagnostic='signed AFL envelope did not verify')
                 continue
             check_hosted(pr, required=True)
-            check_hosted(pr, diagnostic='Verified afl/run-report@1')
+            # The verifier reads immutable base blobs even with misleading working tree files.
+            (repo / '.af/afl-pr-report/publisher-login').write_text('different-publisher\n')
+            check_hosted(pr, live=pr, diagnostic='Verified afl/run-report@1', verdict='verified')
+            git('restore', '--', '.af/afl-pr-report/publisher-login')
 
             # CI's native checker must still ask for its real Task report. Once added, it
             # can refresh the Lines added block without modifying the signed prefix.
@@ -1322,7 +1360,7 @@ def hosted_afl_verification(af):
             run([*native, '--refresh-into', refreshed])
             live = dict(pr, body=refreshed.read_text(encoding='utf-8'))
             assert live['body'].startswith(signed + '\n' + BLOCK)
-            check_hosted(pr, live=live, diagnostic='Verified afl/run-report@1')
+            check_hosted(pr, live=live, diagnostic='Verified afl/run-report@1', verdict='verified')
             event_file.write_text(json.dumps({'pull_request': live}), encoding='utf-8')
             assert b'figures match' in run(native)
 
@@ -1352,9 +1390,13 @@ def hosted_afl_verification(af):
                          code=1, diagnostic='unexpected text after the signed AFL report')
             check_hosted(dict(pr, head=dict(pr['head'], repo={'full_name': 'fork/afactory'})),
                          code=1, diagnostic='requires the configured publisher')
-            check_hosted(dict(pr, body=BLOCK, user={'login': 'other'},
-                              head=dict(pr['head'], repo={'full_name': 'fork/afactory'})),
-                         diagnostic='not required for this pull request')
+            wrong_repository = dict(pr, head=dict(pr['head'], repo={'full_name': 'fork/afactory'}))
+            check_hosted(pr, live=wrong_repository, code=1, diagnostic='pull request commits or refs changed')
+            check_hosted(pr, live=dict(pr, number=pr['number'] + 1), code=1,
+                         diagnostic='pull request commits or refs changed')
+            ordinary = dict(wrong_repository, body=BLOCK, user={'login': 'other'})
+            check_hosted(ordinary, live=ordinary,
+                         diagnostic='not required for this pull request', verdict='not-required')
 
             # Use a fresh checkout of an unconfigured base. Its publication namespace
             # still requires evidence; an ordinary fork does not need that configuration.

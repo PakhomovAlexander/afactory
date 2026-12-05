@@ -435,7 +435,6 @@ version = "0.15.3-rc.9"
 dependencies = [
  "af-contracts",
  "af-process",
- "af-store",
  "base64",
  "chrono",
  "ed25519-dalek",

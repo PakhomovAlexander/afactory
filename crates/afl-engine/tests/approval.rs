@@ -723,8 +723,14 @@ fn trust_requires_both_host_anchored_thresholds_and_current_serial() {
     ));
 }
 
+fn workspace() -> std::path::PathBuf {
+    std::env::var_os("AF_WORKSPACE_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+}
+
 fn schema_is_valid(name: &str, value: &Value) -> bool {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+    let root = workspace().join("schemas");
     let bytes = std::fs::read(root.join(format!("afl-{name}.json"))).unwrap();
     let schema: Value = serde_json::from_slice(&bytes).unwrap();
     jsonschema::validator_for(&schema).unwrap().is_valid(value)

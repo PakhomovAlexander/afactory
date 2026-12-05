@@ -1,11 +1,11 @@
-use crate::common::{af_binary, err, out};
+use crate::common::{af_binary, err, out, workspace};
 use crate::schemas::{valid, validator};
 use serde_json::{Value, json};
-use std::{path::Path, process::Command};
+use std::process::Command;
 
 #[test]
 fn hosted_verification_uses_the_signed_report_with_no_store() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = workspace();
     let fixture: Value = serde_json::from_slice(
         &std::fs::read(root.join("fixtures/afl-approval/hosted-publication.json")).unwrap(),
     )

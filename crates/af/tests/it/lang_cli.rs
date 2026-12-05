@@ -91,6 +91,13 @@ fn publication_report_tooling_runs_offline_and_redacts_parse_errors() {
     for command in ["preimage", "attach", "verify"] {
         assert!(help.contains(command), "{help}");
     }
+    let verify_help = success(lang(root, &["run-report", "verify", "--help"]));
+    let merge_help = success(lang(root, &["merge", "--help"]));
+    for help in [&verify_help, &merge_help] {
+        assert!(help.contains("--head-ref"), "{help}");
+        assert!(help.contains("--trust-anchor"), "{help}");
+    }
+    assert!(merge_help.contains("--merge-login"), "{merge_help}");
     let token = "sensitive-untrusted-input";
     std::fs::write(root.join("payload.json"), token).unwrap();
     let output = lang(root, &["run-report", "preimage", "payload.json"]);
