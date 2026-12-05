@@ -13,7 +13,7 @@ const FRAME_HEADER_BYTES: usize = 24;
 const WAL_MAGIC: u32 = 0x377f0682;
 const WAL_VERSION: u32 = 3_007_000;
 
-pub(super) fn validate(wal: File, len: i64, page_size: u32, deadline: Instant) -> Result<()> {
+pub(super) fn validate(wal: &File, len: i64, page_size: u32, deadline: Instant) -> Result<()> {
     if len == 0 {
         return Ok(());
     }

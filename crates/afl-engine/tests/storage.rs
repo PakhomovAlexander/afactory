@@ -439,6 +439,63 @@ fn schema_changed_in_uncheckpointed_wal_is_refused_without_changes() {
     );
 }
 
+#[test]
+fn refused_cold_wal_does_not_create_shared_memory() {
+    let source = tempdir().unwrap();
+    let path = source.path().join("store.sqlite");
+    drop(Store::create(&path).unwrap());
+    let writer = Connection::open(&path).unwrap();
+    writer
+        .execute("CREATE TABLE unexpected (value TEXT)", [])
+        .unwrap();
+
+    let cold = tempdir().unwrap();
+    let reopened_path = cold.path().join("store.sqlite");
+    let source_files = fingerprint(source.path());
+    for name in ["store.sqlite", "store.sqlite-wal"] {
+        write_private(
+            &cold.path().join(name),
+            &source_files[std::ffi::OsStr::new(name)].bytes,
+        );
+    }
+    let before = fingerprint(cold.path());
+    assert!(matches!(
+        Store::open(&reopened_path),
+        Err(Error::Unrecognized)
+    ));
+    assert_eq!(fingerprint(cold.path()), before);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn live_store_commits_across_an_ordinary_directory_rename() {
+    let dir = tempdir().unwrap();
+    let original = dir.path().join("original");
+    let moved = dir.path().join("moved");
+    fs::create_dir(&original).unwrap();
+    let mut store = Store::create(original.join("store.sqlite")).unwrap();
+    store.record_run("before", &header()).unwrap();
+
+    fs::rename(&original, &moved).unwrap();
+    store.record_run("after", &header()).unwrap();
+    drop(store);
+
+    let path = moved.join("store.sqlite");
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(reopened.run("before").unwrap(), Some(header()));
+    assert_eq!(reopened.run("after").unwrap(), Some(header()));
+    drop(reopened);
+    assert!(!original.exists());
+
+    let sqlite = Connection::open(&path).unwrap();
+    for (pragma, expected) in [("journal_mode", "wal"), ("integrity_check", "ok")] {
+        let value: String = sqlite
+            .pragma_query_value(None, pragma, |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, expected);
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn live_store_follows_its_directory_after_rename() {

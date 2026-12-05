@@ -8,6 +8,7 @@ mod path;
 mod schema;
 mod wal;
 
+use nix::sys::stat::FileStat;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{io, path::Path};
 
@@ -156,9 +157,18 @@ struct StoredEffect {
 }
 
 pub struct Store {
-    // SQLite must close before its directory descriptor is released.
-    conn: Connection,
-    _location: path::Location,
+    conn: Option<Connection>,
+    location: path::Location,
+    identity: FileStat,
+    lease: schema::LiveLease,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            self.lease.close(conn, &self.location, &self.identity);
+        }
+    }
 }
 
 impl Store {
@@ -199,7 +209,7 @@ impl Store {
     }
 
     pub fn run(&self, run_id: &str) -> Result<Option<RunHeader>> {
-        read_run(&self.conn, run_id)
+        read_run(self.connection(), run_id)
     }
 
     pub fn record_checkpoint(
@@ -220,7 +230,7 @@ impl Store {
     }
 
     pub fn checkpoint(&self, run_id: &str, frame: &FrameKey) -> Result<Option<Vec<u8>>> {
-        read_checkpoint(&self.conn, run_id, frame)
+        read_checkpoint(self.connection(), run_id, frame)
     }
 
     pub fn record_pending_decision(&mut self, decision: &PendingDecision) -> Result<()> {
@@ -252,7 +262,7 @@ impl Store {
     }
 
     pub fn decision(&self, key: &DecisionKey) -> Result<Option<(PendingDecision, DecisionStatus)>> {
-        read_decision(&self.conn, key)
+        read_decision(self.connection(), key)
     }
 
     /// Retires an unused decision and retains its nonce as a tombstone.
@@ -335,7 +345,7 @@ impl Store {
     }
 
     pub fn effect(&self, key: &EffectKey) -> Result<Option<(EffectRequest, EffectState)>> {
-        Ok(read_effect(&self.conn, key)?.map(|saved| (saved.request, saved.state)))
+        Ok(read_effect(self.connection(), key)?.map(|saved| (saved.request, saved.state)))
     }
 
     /// Records a remote observation without granting permission to send. Competing
@@ -371,9 +381,15 @@ impl Store {
         Ok(())
     }
 
+    fn connection(&self) -> &Connection {
+        self.conn.as_ref().expect("Store connection")
+    }
+
     fn writer(&mut self) -> Result<rusqlite::Transaction<'_>> {
         Ok(self
             .conn
+            .as_mut()
+            .expect("Store connection")
             .transaction_with_behavior(TransactionBehavior::Immediate)?)
     }
 }
