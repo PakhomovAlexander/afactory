@@ -14,7 +14,11 @@ path = "src/main.rs"
 [dependencies]
 afl-engine = { path = "../afl-engine" }
 afl-ir = { path = "../afl-ir" }
+<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
 afl-sim = { path = "../afl-sim" }
+=======
+afl-engine = { path = "../afl-engine" }
+>>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
 af-check = { path = "../af-check" }
 af-project = { path = "../af-project" }
 af-scenario = { path = "../af-scenario" }

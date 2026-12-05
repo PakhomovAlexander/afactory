@@ -1,0 +1,191 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-git-dispatch:1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "decision_digest",
+    "mutation"
+  ],
+  "properties": {
+    "schema": {
+      "const": "afl/git-dispatch@1"
+    },
+    "decision_digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "mutation": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operation",
+            "target"
+          ],
+          "properties": {
+            "operation": {
+              "const": "open"
+            },
+            "target": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "publisher_login",
+                "subject",
+                "head_ref",
+                "body",
+                "idempotency_key"
+              ],
+              "properties": {
+                "publisher_login": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "subject": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "repository",
+                    "base_branch",
+                    "base_sha",
+                    "head_sha"
+                  ],
+                  "properties": {
+                    "repository": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "base_branch": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "base_sha": {
+                      "type": "string",
+                      "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+                    },
+                    "head_sha": {
+                      "type": "string",
+                      "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+                    }
+                  }
+                },
+                "head_ref": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "body": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "idempotency_key": {
+                  "type": "string",
+                  "pattern": "^sha256:[a-f0-9]{64}$"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operation",
+            "target"
+          ],
+          "properties": {
+            "operation": {
+              "const": "merge"
+            },
+            "target": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "pr",
+                "idempotency_key"
+              ],
+              "properties": {
+                "pr": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "number",
+                    "subject",
+                    "author_login",
+                    "contributor_logins",
+                    "head_ref",
+                    "body",
+                    "open"
+                  ],
+                  "properties": {
+                    "number": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "subject": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "repository",
+                        "base_branch",
+                        "base_sha",
+                        "head_sha"
+                      ],
+                      "properties": {
+                        "repository": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "base_branch": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "base_sha": {
+                          "type": "string",
+                          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+                        },
+                        "head_sha": {
+                          "type": "string",
+                          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+                        }
+                      }
+                    },
+                    "author_login": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "contributor_logins": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "uniqueItems": true
+                    },
+                    "head_ref": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "body": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "open": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                "idempotency_key": {
+                  "type": "string",
+                  "pattern": "^sha256:[a-f0-9]{64}$"
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

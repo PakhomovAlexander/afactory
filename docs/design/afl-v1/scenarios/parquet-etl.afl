@@ -1,0 +1,100 @@
+afl 1
+
+import "@std/types@1" as std
+import "@std/bytestore@1" as bs
+import "@std/etl_wasm@1" as wasm_etl
+import "@ext/geo_enricher@1" as py_enrich
+import "@af/warehouse@1" as wh
+
+defaults @std/bytestore@1 {
+  timeout: 5m
+  retries: 1
+}
+
+defaults @af/warehouse@1 {
+  timeout: 10m
+  retries: 1
+}
+
+// Control/Data Split: O(1) ManifestRef in Etcd, explicit `within policy.etl_sources` locator check,
+// `max_shm_bytes` + `max_batch_shm_bytes` pre-reserved atomic working set, buffer_batches: 256 (<= 1024).
+workflow high_throughput_parquet_etl {
+  inputs {
+    source_uri: Uri within policy.etl_sources
+    destination_table: Identifier
+    partition_date: std.DateIso
+  }
+
+  limits {
+    max_active_wall: 8h
+    max_wall: 22h
+    max_shm_bytes: 16GiB
+    max_cost_usd: 30
+    on_budget_threshold: { percent: 90, action: pause_for_decide, quorum: 1 of policy.data_owners, expires: 6h }
+  }
+
+  step raw_manifest = call bs.scan_parquet@1(
+    uri: in.source_uri
+    partition: in.partition_date
+    shard_target_bytes: 64MiB
+  )
+
+  step transformed = for_batch shard in raw_manifest.manifest with (
+    batch_size: 1
+    max_items: 4000
+    parallel: 16
+    buffer_batches: 256
+    max_batch_shm_bytes: 768MiB
+    max_uncompressed_shard_bytes: 192MiB
+    batch_timeout: 1m
+    max_quarantine: 100
+    checkpoint: cursor_bitmap
+    on_item_error: quarantine
+  ) {
+    let clean_batch = wasm_etl.filter_valid@1(
+      stream_handle: shard.arrow_stream
+      min_amount_cents: 1
+    )
+
+    let projected_batch = wasm_etl.project_columns@1(
+      stream_handle: clean_batch.arrow_stream
+      columns: ["event_id", "tenant_id", "ip_hash", "amount_cents", "ts_utc"]
+    )
+
+    step enriched_batch = call py_enrich.lookup_region@1(
+      arrow_batch: projected_batch.arrow_stream
+      timeout: 20s
+      retries: 1
+    )
+
+    yield enriched_batch.output_shard
+  }
+
+  // WYSIWYS binds & displays verified source_uri + table + partition + full ManifestRef!
+  step gate_ok = decide(
+    choice: ["commit", "abort"]
+    authorized_choices: ["commit"]
+    quorum: 1 of policy.data_owners
+    exclude: [run.started_by]
+    prompt: "Commit ETL partition " + in.partition_date + " from " + raw_manifest.verified_source_uri + " (DLQ: " + transformed.dlq_count + ")"
+    expires: 6h
+    bind: [in.destination_table, in.partition_date, raw_manifest.verified_source_uri, transformed.output_manifest]
+  )
+
+  require gate_ok is "commit" else cancel("Warehouse partition load aborted by data owner")
+
+  step loaded = call wh.atomic_swap_partition@1(
+    table: in.destination_table
+    partition: in.partition_date
+    source_uri: raw_manifest.verified_source_uri
+    manifest: transformed.output_manifest
+    endorse_with: gate_ok
+  )
+
+  outputs {
+    output_manifest_digest: transformed.output_manifest.digest
+    dlq_manifest_digest: transformed.dlq_manifest.digest
+    rows_loaded: loaded.rows_committed
+    dlq_shards: transformed.dlq_count
+  }
+}

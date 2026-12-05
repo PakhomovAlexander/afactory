@@ -3,7 +3,11 @@
 
 pub(crate) mod encoding;
 pub(crate) mod requester;
+<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
 mod trust;
+=======
+pub(crate) mod trust;
+>>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
 
 pub use encoding::{Bindable, ManifestRef};
 pub use requester::{
@@ -504,7 +508,7 @@ impl PreparedDecision {
         distinct_votes(&slots)
     }
 
-    fn check_consumer(
+    pub(crate) fn check_consumer(
         &self,
         consumer: &Consumer,
         run: &RunContext,
@@ -525,6 +529,22 @@ impl PreparedDecision {
                     "protected paths require the signed workflow group",
                 ));
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_github_exclusions(
+        &self,
+        run: &RunContext,
+        sponsors: &BTreeSet<String>,
+        trust: &VerifiedTrust,
+    ) -> Result<()> {
+        let policy = trust.workflow(&run.workflow, &run.repository)?;
+        if sponsors.iter().any(|principal| {
+            !self.exclude_principals.contains(principal)
+                && policy.sole_operator.as_ref() != Some(principal)
+        }) {
+            return Err(Error::Trust("missing GitHub contributor exclusions"));
         }
         Ok(())
     }

@@ -1,0 +1,274 @@
+afl 1
+
+import "@std/types@1" as std
+import "@std/notify@1" as notify
+import "@std/agent@1" as std_agent
+import "@af/calendar@1" as cal
+import "@af/media@1" as media
+import "@af/ledger@1" as ledger
+import "@af/podcast@1" as podcast
+
+defaults @std/agent@1 {
+  timeout: 30m
+  retries: 1
+}
+
+defaults @af/calendar@1 {
+  timeout: 2m
+  retries: 2
+}
+
+workflow produce_podcast_episode {
+  inputs {
+    episode_slug: std.Slug
+    topic: Text<1..500>
+    guest_name: Text<1..120>
+    guest_email: std.Email
+    host_owner: Principal within policy.podcast_producers
+    target_release_at: Timestamp
+    sponsor_fee_cents: Int<0..500000> = 0
+  }
+
+  // Active compute timeouts sum to ~25h (< 5d); total wall includes human decides + monitor spans (< 75d).
+  limits {
+    max_active_wall: 5d
+    max_wall: 75d
+    max_cost_usd: 25
+    on_budget_threshold: { percent: 85, action: notify }
+  }
+
+  agent producer {
+    provider: env.claude_sec
+    model: "claude-opus-5-5-high"
+    role: "Podcast showrunner and narrative editor"
+    tools: [podcast.script_outline]
+  }
+
+  agent cover_artist {
+    provider: env.gemini_neon
+    model: "gemini-4-neon-high"
+    role: "Podcast cover art director"
+    result_schema: "@af/media@1/ArtworkOutput"
+    tools: [media.generate_art]
+  }
+
+  // Producer approves & endorses all caller inputs before triage, invites, recording, or fee branching.
+  step outreach_ok = decide(
+    choice: ["approve", "reject"]
+    authorized_choices: ["approve"]
+    quorum: 1 of policy.podcast_producers
+    exclude: [run.started_by]
+    prompt: "Approve guest outreach and brief parameters for " + in.guest_name
+    expires: 5d
+    bind: [in.episode_slug, in.host_owner, in.guest_email, in.topic, in.guest_name, in.sponsor_fee_cents, in.target_release_at]
+  )
+
+  require outreach_ok is "approve" else cancel("Guest outreach rejected")
+
+  // Sandboxed triage promotes endorsed parameters to VerifiedOp (including episode_slug, verified_host & fee).
+  step sanitized_brief = call std_agent.triage_untrusted@1(
+    episode_slug: in.episode_slug
+    host_owner: in.host_owner
+    guest_email: in.guest_email
+    topic: in.topic
+    guest_name: in.guest_name
+    sponsor_fee_cents: in.sponsor_fee_cents
+    target_release_at: in.target_release_at
+    endorse_with: outreach_ok
+    timeout: 10m
+  )
+
+  memory show_notes : EventLog<Text> {
+    scope: entity((policy.org_ns, "podcast", sanitized_brief.episode_slug))
+    min_trust: TaskOutput
+    retention: 365d
+  }
+
+  step outreach_cal_ok = decide(
+    choice: ["approve", "reject"]
+    authorized_choices: ["approve"]
+    quorum: 1 of policy.podcast_producers
+    exclude: [sanitized_brief.verified_host, run.started_by]
+    prompt: "Dispatch calendar invitation to " + sanitized_brief.guest_email
+    expires: 2d
+    bind: [sanitized_brief.verified_host, sanitized_brief.guest_email, 90m, 21]
+  )
+
+  require outreach_cal_ok is "approve" else cancel("Calendar booking rejected")
+
+  step booking = call cal.propose_slots@1(
+    host: sanitized_brief.verified_host
+    guest_email: sanitized_brief.guest_email
+    duration: 90m
+    window_days: 21
+    endorse_with: outreach_cal_ok
+  )
+
+  // Mode `on_tick` with 0-based MonitorEpoch FrameKeys; `until` checked after Phase 2 completion.
+  monitor cal_watch {
+    watch: cal.event_status@1(event_id: booking.event_id)
+    mode: on_tick
+    every: 12h
+    until: ev.state == "confirmed"
+    max_events: 4
+    on_exhaust: escalate("Booking stalled after 4 confirmation checks")
+    grant reminder_grant {
+      authority: policy.podcast_producers
+      scope: { event_id: booking.event_id }
+      targets: [cal.remind_guest@1]
+      max_sends: 8
+      expires: 21d
+    }
+    on_event(ev) {
+      branch ev.state {
+        "pending" => {
+          step nudge = call cal.remind_guest@1(
+            event_id: booking.event_id
+            grant: reminder_grant
+          )
+        }
+        "confirmed" => { }
+        else => { escalate("Booking stalled for " + sanitized_brief.guest_name) }
+      }
+    }
+  }
+
+  hook notify_overdue on_exhaust(target: cal_watch) for produce_podcast_episode {
+    step alert = call notify.send@1(
+      recipient: policy.podcast_producers
+      message: "Guest confirmation exhausted retries for episode " + sanitized_brief.episode_slug
+      timeout: 30s
+    )
+  }
+
+  step capture_phase = call media.record@1(
+    event_id: booking.event_id
+    episode_slug: sanitized_brief.episode_slug
+    max_duration: 180m
+    timeout: 4h
+    suspend_timeout: 22d
+    retries: 1
+  )
+
+  step prior_notes = call show_notes.recent(limit: 10, timeout: 1m)
+
+  context brief_ctx {
+    include: [sanitized_brief.topic, sanitized_brief.guest_name, prior_notes.summary]
+    max_tokens: 16000
+    on_overflow: truncate_tail
+  }
+
+  step outline = agent.run(
+    agent: producer
+    result_schema: "@af/podcast@1/EpisodeOutline"
+    context: brief_ctx
+    input: { event: booking, capture_summary: capture_phase.summary }
+    timeout: 30m
+    retries: 1
+  )
+
+  step record_note = call show_notes.append_entry(
+    idempotency_key: frame_key()
+    entry: outline.running_gag
+    timeout: 1m
+  )
+
+  step post_prod = parallel(max_concurrency: 2, fail_fast: true) {
+    master: call media.mix_and_master@1(
+      raw_capture: capture_phase.raw_capture
+      notes: outline.cue_sheet
+      target_lufs: -16
+      timeout: 6h
+      retries: 1
+    )
+    artwork: agent.run(
+      agent: cover_artist
+      input: { title: outline.title, episode_slug: sanitized_brief.episode_slug }
+      timeout: 2h
+      retries: 1
+    )
+  }
+
+  context review_ctx {
+    include: [outline.title, outline.show_notes_markdown, post_prod.master.qc_report]
+    mounts: {
+      master_audio: post_prod.master.audio_ref
+      cover_art: post_prod.artwork.image_ref
+    }
+    max_tokens: 12000
+    on_overflow: truncate_tail
+  }
+
+  step qc_summary = agent.run(
+    agent: producer
+    result_schema: "@af/podcast@1/QcSummary"
+    context: review_ctx
+    input: { slug: sanitized_brief.episode_slug, note_seq: record_note.seq }
+    timeout: 30m
+    retries: 1
+  )
+
+  // Branch guard uses VerifiedOp `sanitized_brief.sponsor_fee_cents`, keeping the guard value VerifiedOp (while payout_ok/payout endorse execution to HumanSigned).
+  // Payee email resolves through signed `[payee_directory]` in `afl-trust.toml` -> automatic self-pay exclusion!
+  branch (sanitized_brief.sponsor_fee_cents > 0) {
+    true => {
+      step payout_ok = decide(
+        choice: ["approve", "reject"]
+        authorized_choices: ["approve"]
+        quorum: 1 of policy.podcast_producers
+        exclude: [sanitized_brief.verified_host, sanitized_brief.guest_email, run.started_by]
+        prompt: "Approve guest honorarium of " + sanitized_brief.sponsor_fee_cents + " cents"
+        expires: 7d
+        bind: [sanitized_brief.guest_email, sanitized_brief.sponsor_fee_cents, "Episode " + sanitized_brief.episode_slug]
+      )
+      require payout_ok is "approve" else cancel("Guest honorarium payout rejected")
+
+      step payout = call ledger.disburse@1(
+        recipient: sanitized_brief.guest_email
+        amount_cents: sanitized_brief.sponsor_fee_cents
+        memo: "Episode " + sanitized_brief.episode_slug
+        endorse_with: payout_ok
+        timeout: 15m
+        retries: 1
+      )
+    }
+    false => { }
+  }
+
+  step publish_ok = decide(
+    choice: ["approve", "rework", "reject"]
+    authorized_choices: ["approve"]
+    quorum: 1 of policy.podcast_producers
+    exclude: [run.started_by]
+    prompt: "Publish episode " + sanitized_brief.episode_slug + " (" + qc_summary.headline + ")"
+    expires: 14d
+    bind: [
+      sanitized_brief.episode_slug,
+      outline.title,
+      outline.show_notes_markdown,
+      post_prod.master.audio_ref,
+      post_prod.artwork.image_ref,
+      sanitized_brief.target_release_at
+    ]
+  )
+
+  require publish_ok is "approve" else cancel("Episode publication rejected")
+
+  step published = call podcast.publish@1(
+    episode_slug: sanitized_brief.episode_slug
+    title: outline.title
+    show_notes: outline.show_notes_markdown
+    audio_ref: post_prod.master.audio_ref
+    cover_ref: post_prod.artwork.image_ref
+    release_at: sanitized_brief.target_release_at
+    endorse_with: publish_ok
+    timeout: 1h
+    retries: 1
+  )
+
+  outputs {
+    rss_url: published.episode_url
+    audio_digest: post_prod.master.audio_digest
+    artwork_digest: post_prod.artwork.image_digest
+  }
+}

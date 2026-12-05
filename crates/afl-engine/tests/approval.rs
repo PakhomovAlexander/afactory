@@ -21,6 +21,10 @@ const REQUESTER: &str = "principal:requester@example.test";
 const ROOT: &str = "root";
 const ADMIN: &str = "admin";
 const OPEN: &str = "@af/git@1.open_pr@1";
+const MERGE: &str = "@af/git@1.merge@1";
+
+#[path = "publication/mod.rs"]
+mod publication;
 
 struct Fixture {
     root: SigningKey,
@@ -80,12 +84,16 @@ owner = ["{OWNER}"]
 maintainers = ["{MAINTAINER}", "{CI}", "{REQUESTER}"]
 ci_owners = ["{CI}"]
 
+[identity_directory]
+"github:issue-owner" = "{OWNER}"
+"github:publication-bot" = "{OWNER}"
+
 [requester_delegates]
 "{REQUESTER}" = ["{OWNER}"]
 
 [workflows.owner]
 repositories = ["{REPO}"]
-allowed_ops = ["{OPEN}"]
+allowed_ops = ["{OPEN}", "{MERGE}"]
 allow_self_approval = true
 sole_operator = "{OWNER}"
 quorum_group = "owner"
@@ -96,7 +104,7 @@ protected_paths = []
 
 [workflows.reference]
 repositories = ["{REPO}"]
-allowed_ops = ["{OPEN}"]
+allowed_ops = ["{OPEN}", "{MERGE}"]
 allow_self_approval = false
 quorum_group = "maintainers"
 minimum_quorum = 1
@@ -140,7 +148,11 @@ allowed_ops = ["send"]
 allowed_effect_classes = ["idempotent_notify"]
 
 [packages."@af/git@1"]
+<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
 allowed_ops = ["open_pr", "tag"]
+=======
+allowed_ops = ["open_pr", "merge"]
+>>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
 allowed_effect_classes = ["reconcilable_mutation"]
 protected_paths = [".github/**", "build.rs", ".cargo/**"]
 "#,
@@ -751,11 +763,21 @@ fn trust_requires_both_host_anchored_thresholds_and_current_serial() {
     ));
 }
 
+fn workspace() -> std::path::PathBuf {
+    std::env::var_os("AF_WORKSPACE_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+}
+
 fn schema_is_valid(name: &str, value: &Value) -> bool {
+<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
     let root = std::env::var_os("AF_WORKSPACE_ROOT")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
         .join("schemas");
+=======
+    let root = workspace().join("schemas");
+>>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
     let bytes = std::fs::read(root.join(format!("afl-{name}.json"))).unwrap();
     let schema: Value = serde_json::from_slice(&bytes).unwrap();
     jsonschema::validator_for(&schema).unwrap().is_valid(value)

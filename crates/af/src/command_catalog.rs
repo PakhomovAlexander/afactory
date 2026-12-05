@@ -544,6 +544,22 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ),
     ("af doctor", READS),
     ("af help", READS),
+    ("af lang check", READS),
+    ("af lang compile", READS),
+    ("af lang init", writes(&[(Files, None)])),
+    (
+        "af lang merge",
+        Effects {
+            tokens: Tokens::Free,
+            writes: &[(Store, None), (Remote, None)],
+            human: &[(Approval, None)],
+        },
+    ),
+    ("af lang pkg lock", writes(&[(Files, None)])),
+    ("af lang run-report attach", READS),
+    ("af lang run-report preimage", READS),
+    ("af lang run-report verify", READS),
+    ("af lang validate", READS),
     ("af schema show", READS),
     // The offline AFL commands dispatch before AF's self-management and Store setup.
     ("af lang init", writes(&[(Files, None)])),

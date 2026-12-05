@@ -3,7 +3,7 @@
 # job keeps up to date (ADR-0270). Dependabot and `release/` pull requests are exempt.
 #
 # Only trusted code judges a pull request. `pull_request_target` runs this workflow as the base
-# branch holds it, not as the pull request changed it, and the job checks out the base branch,
+# branch holds it, not as the pull request changed it, and the job checks out the exact event base commit,
 # never the pull request's head or merge ref, so it runs the base's checker. The check reads the
 # description from the event payload GitHub hands the job, and no code from the pull request
 # runs. The lines block is compared with the pull request's own commits: the job fetches them as
@@ -25,10 +25,7 @@ on:
   pull_request_target:
     types: [opened, edited, synchronize, reopened, ready_for_review]
 
-permissions:
-  contents: read
-  # To write the lines block into this pull request's own description, and nothing else.
-  pull-requests: write
+permissions: {}
 
 # Under `pull_request_target`, `github.ref` is the base branch every pull request shares.
 concurrency:
@@ -38,11 +35,19 @@ concurrency:
 jobs:
   report:
     name: af task report
+    needs: afl-report
+    # A skipped job can satisfy a required check. Run the native check and
+    # explicitly require the read-only job's verdict for this same PR run.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # To refresh the lines block in this pull request's description.
+      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.ref }}
+          ref: ${{ github.event.pull_request.base.sha }}
           # The base's history, for the fork point the lines block is counted from.
           fetch-depth: 0
           persist-credentials: false
@@ -82,3 +87,70 @@ jobs:
           echo "lines added: the description was not refreshed; the block to paste follows" >&2
           python3 scripts/check-pr-report.py --event "$GITHUB_EVENT_PATH"
           exit 1
+
+      - name: Require a completed AFL report verdict
+        if: ${{ !cancelled() }}
+        env:
+          AFL_RESULT: ${{ needs.afl-report.result }}
+          AFL_VERDICT: ${{ needs.afl-report.outputs.verdict }}
+        run: |
+          if [ "$AFL_RESULT" != success ]; then
+            echo "AFL run report: the read-only check ended with $AFL_RESULT" >&2
+            exit 1
+          fi
+          case "$AFL_VERDICT" in
+            verified|not-required) ;;
+            *)
+              echo "AFL run report: no successful verification verdict recorded" >&2
+              exit 1
+              ;;
+          esac
+
+  afl-report:
+    name: AFL run report
+    outputs:
+      verdict: ${{ steps.verify.outputs.verdict }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      REPO: ${{ github.repository }}
+      NUMBER: ${{ github.event.pull_request.number }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Determine whether signed AFL evidence is required
+        id: afl
+        run: |
+          python3 -I scripts/check-afl-pr-report.py --event "$GITHUB_EVENT_PATH" \
+            --repository "$REPO" --classify "$GITHUB_OUTPUT"
+      - name: Build the verifier from the exact base
+        if: steps.afl.outputs.required == 'true'
+        run: |
+          rustup show
+          cargo build --locked --bin af
+      - name: Fetch the candidate commit as Git objects
+        if: steps.afl.outputs.required == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git_read() {
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"
+          }
+          git_read fetch --no-tags origin "refs/pull/$NUMBER/head"
+          git cat-file -e "$HEAD_SHA^{commit}" || git_read fetch --no-tags origin "$HEAD_SHA"
+      - name: Read the current pull request description and identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$REPO/pulls/$NUMBER" > "$RUNNER_TEMP/afl-pr.json"
+      - name: Verify the current signed AFL run report when required
+        id: verify
+        run: |
+          python3 -I scripts/check-afl-pr-report.py --event "$GITHUB_EVENT_PATH" \
+            --live "$RUNNER_TEMP/afl-pr.json" --repository "$REPO" --af target/debug/af \
+            --verdict "$GITHUB_OUTPUT"

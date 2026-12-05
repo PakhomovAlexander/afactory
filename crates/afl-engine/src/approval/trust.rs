@@ -10,7 +10,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Root of admission provisioned by the host independently of the Pin and repository.
+<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
 #[derive(Serialize, Deserialize)]
+=======
+#[derive(Deserialize)]
+>>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
 #[serde(deny_unknown_fields)]
 pub struct TrustAnchor {
     pub minimum_serial: i64,
@@ -18,7 +22,11 @@ pub struct TrustAnchor {
     pub policy_admins: KeyQuorum,
 }
 
+<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
 #[derive(Serialize, Deserialize)]
+=======
+#[derive(Deserialize)]
+>>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
 #[serde(deny_unknown_fields)]
 pub struct KeyQuorum {
     pub threshold: usize,
@@ -337,6 +345,7 @@ impl VerifiedTrust {
         Ok(())
     }
 
+<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
     pub(crate) fn check_execution_operation(&self, op_id: &str) -> Result<()> {
         let (_, ceiling, _) = self.package(op_id)?;
         self.check_operation(op_id)?;
@@ -365,11 +374,43 @@ impl VerifiedTrust {
     }
 
     pub(super) fn protected(&self, workflow: &str, op_id: &str, paths: &[String]) -> Result<bool> {
+=======
+    pub(crate) fn protected_paths(
+        &self,
+        workflow: &str,
+        op_id: &str,
+        paths: &[String],
+    ) -> Result<BTreeSet<String>> {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+>>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
         let (package, _, _) = self.package(op_id)?;
-        Ok(self.protected[workflow]
+        let workflow_globs = self
+            .protected
+            .get(workflow)
+            .ok_or(Error::Trust("unknown workflow for protected paths"))?;
+        Ok(paths
             .iter()
-            .chain(&self.package_protected[package])
-            .any(|glob| paths.iter().any(|path| glob.is_match(path))))
+            .filter(|path| {
+                let decoded = af_contracts::decode_path(path);
+                workflow_globs
+                    .iter()
+                    .chain(&self.package_protected[package])
+                    .any(|glob| glob.is_match(OsStr::from_bytes(&decoded)))
+            })
+            .cloned()
+            .collect())
+    }
+
+    pub(crate) fn resolve_github(&self, login: &str) -> Result<&str> {
+        self.body
+            .identity_directory
+            .get(&format!("github:{}", login.to_ascii_lowercase()))
+            .map(String::as_str)
+            .ok_or(Error::Trust("unmapped GitHub identity"))
+    }
+
+    pub(super) fn protected(&self, workflow: &str, op_id: &str, paths: &[String]) -> Result<bool> {
+        Ok(!self.protected_paths(workflow, op_id, paths)?.is_empty())
     }
 }
 
@@ -461,7 +502,7 @@ fn key_material(encoded: &str) -> Result<[u8; 32]> {
     Ok(material)
 }
 
-fn verify_signature(key: &str, signature: &str, bytes: &[u8]) -> Result<()> {
+pub(crate) fn verify_signature(key: &str, signature: &str, bytes: &[u8]) -> Result<()> {
     if signature.len() > 4096 {
         return Err(Error::Signature);
     }

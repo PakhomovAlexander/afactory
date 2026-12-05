@@ -1,4 +1,8 @@
+<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
 //! AFL commands. Dispatch before legacy self-management and storage setup.
+=======
+//! AFL source and host publication commands. Dispatch before self-management and storage setup.
+>>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
 
 use std::path::PathBuf;
 
@@ -6,8 +10,13 @@ use afl_ir::package::{self, LoadError, LockMode};
 use clap::{Args, Subcommand, ValueEnum};
 
 mod config;
+<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
 mod guide;
 mod lifecycle;
+=======
+mod github;
+mod run_report;
+>>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
 mod scaffold;
 mod simulation;
 
@@ -26,6 +35,7 @@ pub(crate) enum Command {
     Check(SourceArgs),
     /// Verify offline and print identity IR with its source map as JSON
     Compile(SourceArgs),
+<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
     /// Run AFL simulation suites offline
     Test(simulation::TestArgs),
     /// Verify source and run its neighboring simulation suite
@@ -81,6 +91,14 @@ pub(crate) enum Command {
         /// Print the availability diagnostic as JSON
         #[arg(long)]
         json: bool,
+=======
+    /// Apply or reconcile a prepared and signed GitHub merge on the publication host
+    Merge(Box<run_report::Merge>),
+    /// Create and verify portable signed AFL publication evidence
+    RunReport {
+        #[command(subcommand)]
+        command: run_report::Command,
+>>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
     },
 }
 
@@ -215,6 +233,8 @@ pub(crate) fn run(command: &Command) -> i32 {
             deferred(&args.arg, args.json, feature, "Stage 5")
         }
         Command::Compile(args) => verify(args, "compile"),
+        Command::Merge(args) => run_report::merge(args),
+        Command::RunReport { command } => run_report::run(command),
     }
 }
 

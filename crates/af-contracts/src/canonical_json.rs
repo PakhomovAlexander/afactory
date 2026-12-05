@@ -1,7 +1,14 @@
+<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
 //! Canonical JSON encoding for the admitted numeric domain.
 //!
 //! Fractional values outside the decimal notation range are refused. Callers
 //! using a narrower numeric domain must validate their inputs before encoding.
+=======
+//! Canonical JSON encoding shared by signed documents and Store identities.
+//!
+//! Integers must be admitted by the caller. The encoder refuses nonzero floating-point
+//! numbers outside the range where it can format them without exponential notation.
+>>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
 
 use serde_json::Value;
 use std::fmt::Write as _;
@@ -28,7 +35,11 @@ impl std::fmt::Display for CanonicalError {
 
 impl std::error::Error for CanonicalError {}
 
+<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
 /// Serialize a value to RFC 8785 canonical JSON bytes.
+=======
+/// Serialize a value to canonical JSON bytes.
+>>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
 pub fn canonicalize(value: &Value) -> Result<Vec<u8>, CanonicalError> {
     let mut out = Vec::new();
     write_value(value, &mut out)?;
@@ -58,6 +69,10 @@ impl<S: Sink> std::fmt::Write for FormatSink<'_, S> {
     }
 }
 
+<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
+=======
+/// Write a canonical value to an infallible sink.
+>>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
 pub fn write_value(value: &Value, out: &mut impl Sink) -> Result<(), CanonicalError> {
     match value {
         Value::Null => out.extend_from_slice(b"null"),
@@ -151,6 +166,10 @@ fn write_number(n: &serde_json::Number, out: &mut impl Sink) -> Result<(), Canon
     Ok(())
 }
 
+<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
+=======
+/// Write a canonical string to an infallible sink.
+>>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
 pub fn write_string(s: &str, out: &mut impl Sink) {
     out.push(b'"');
     // JSON escapes only these ASCII bytes. Preserve whole intervening UTF-8 spans instead

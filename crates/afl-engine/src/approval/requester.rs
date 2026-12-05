@@ -135,6 +135,7 @@ pub fn admit_requester(
     Ok(())
 }
 
+<<<<<<< b4de0d3e8a65868ea2805e3c5c34796a010e007f
 /// Admit the local actor already authenticated by the embedding host.
 pub fn admit_local_actor(
     store: &mut Store,
@@ -162,6 +163,9 @@ pub fn admit_local_actor(
 }
 
 fn admitted_header(store: &Store, run_id: &str) -> Result<(AuthChallenge, Vec<u8>)> {
+=======
+pub(crate) fn read_run(store: &Store, run_id: &str, trust: &VerifiedTrust) -> Result<RunContext> {
+>>>>>>> fc8831672de10bf4613e32bcae9bc51c768720dd
     let header = store.run(run_id)?.ok_or(Error::Challenge)?;
     let challenge: AuthChallenge = serde_json::from_slice(&header.bytes)?;
     if challenge.schema != CHALLENGE
