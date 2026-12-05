@@ -229,11 +229,19 @@ impl UnsignedReport {
 }
 
 impl VerifiedReport {
+    /// Check the branch allocated to the signed publication effect.
+    pub fn verify_head_ref(&self, actual: &str) -> Result<()> {
+        if actual != head_ref(&self.report.payload.idempotency_key) {
+            return Err(Error::WrongPullRequest);
+        }
+        Ok(())
+    }
+
     pub(super) fn check_pr(&self, pr: &PullRequest, git: &GitEvidence) -> Result<()> {
         let p = &self.report.payload;
+        self.verify_head_ref(&pr.head_ref)?;
         if pr.subject != p.subject
             || pr.author_login != p.publisher_login
-            || pr.head_ref != head_ref(&p.idempotency_key)
             || pr.body != self.report.body()?
             || git != &p.git
         {

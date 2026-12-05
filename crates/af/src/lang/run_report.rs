@@ -42,6 +42,9 @@ pub(crate) struct Verify {
     base_sha: String,
     #[arg(long)]
     head_sha: String,
+    /// Exact refs/heads/... identity reported by the hosting service
+    #[arg(long)]
+    head_ref: Option<String>,
     #[arg(long)]
     trust: PathBuf,
     #[arg(long)]
@@ -95,7 +98,7 @@ fn execute(command: &Command) -> Result<Vec<u8>> {
                 base_sha: args.base_sha.clone(),
                 head_sha: args.head_sha.clone(),
             };
-            RunReport::from_body(&body)?.verify(&Verification {
+            let report = RunReport::from_body(&body)?.verify(&Verification {
                 git: &args.repo,
                 source: &read(&args.source)?,
                 ir: &read(&args.ir)?,
@@ -107,6 +110,9 @@ fn execute(command: &Command) -> Result<Vec<u8>> {
                 publisher_login: &args.publisher_login,
                 now_ms,
             })?;
+            if let Some(head_ref) = &args.head_ref {
+                report.verify_head_ref(head_ref)?;
+            }
             Ok(b"Verified afl/run-report@1\n".to_vec())
         }
     }

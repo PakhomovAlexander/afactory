@@ -25,10 +25,7 @@ on:
   pull_request_target:
     types: [opened, edited, synchronize, reopened, ready_for_review]
 
-permissions:
-  contents: read
-  # To write the lines block into this pull request's own description, and nothing else.
-  pull-requests: write
+permissions: {}
 
 # Under `pull_request_target`, `github.ref` is the base branch every pull request shares.
 concurrency:
@@ -39,6 +36,10 @@ jobs:
   report:
     name: af task report
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # To refresh the lines block in this pull request's description.
+      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,3 +83,48 @@ jobs:
           echo "lines added: the description was not refreshed; the block to paste follows" >&2
           python3 scripts/check-pr-report.py --event "$GITHUB_EVENT_PATH"
           exit 1
+
+  afl-report:
+    name: AFL run report
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      REPO: ${{ github.repository }}
+      NUMBER: ${{ github.event.pull_request.number }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Determine whether signed AFL evidence is required
+        id: afl
+        run: |
+          python3 -I scripts/check-afl-pr-report.py --event "$GITHUB_EVENT_PATH" \
+            --repository "$REPO" --classify "$GITHUB_OUTPUT"
+      - name: Build the verifier from the exact base
+        if: steps.afl.outputs.required == 'true'
+        run: |
+          rustup show
+          cargo build --locked --bin af
+      - name: Fetch the candidate commit as Git objects
+        if: steps.afl.outputs.required == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git_read() {
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"
+          }
+          git_read fetch --no-tags origin "refs/pull/$NUMBER/head"
+          git cat-file -e "$HEAD_SHA^{commit}" || git_read fetch --no-tags origin "$HEAD_SHA"
+      - name: Read the current pull request description and identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$REPO/pulls/$NUMBER" > "$RUNNER_TEMP/afl-pr.json"
+      - name: Verify the current signed AFL run report when required
+        run: |
+          python3 -I scripts/check-afl-pr-report.py --event "$GITHUB_EVENT_PATH" \
+            --live "$RUNNER_TEMP/afl-pr.json" --repository "$REPO" --af target/debug/af
