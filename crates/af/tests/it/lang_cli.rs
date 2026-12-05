@@ -609,7 +609,6 @@ fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
     valid(&validator("afl-sim-test-report-v1.json"), &report);
     assert_eq!(report["passed"], 1700);
     assert_eq!(report["failed"], 0);
-    let mut reconciliations = 0;
     let bounds: Value =
         serde_json::from_str(include_str!("../fixtures/afl-sim-report-assertions.json")).unwrap();
     for (suite, name) in report["suites"]
@@ -618,6 +617,7 @@ fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
         .iter()
         .zip(["af-dev-issue", "review-pipeline"])
     {
+        let mut reconciliations = 0;
         for case in suite["cases"].as_array().unwrap() {
             let expected = &bounds[name][case["name"].as_str().unwrap()];
             for count in [
@@ -633,7 +633,7 @@ fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
                 );
             }
             // The original bounds cover the workflow outside fault recovery.
-            // open_pr inherits timeout=2m; its reconciliation timeout defaults to 2m.
+            // Both publication operations inherit a 2m call and reconciliation timeout.
             let recoveries = case["counts"]["fault_reconciliations"].as_u64().unwrap();
             let reconciliation_ms = recoveries * 120_000;
             for clock in ["boot_ms", "active_ms"] {
@@ -665,7 +665,6 @@ fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
                 count("remote_reconciled")
             );
             if recoveries > 0 {
-                assert_eq!(name, "af-dev-issue");
                 assert_eq!(recoveries, 1);
                 let find = |kind: &str| events.iter().find(|event| event["kind"] == kind).unwrap();
                 let committed = find("remote_committed");
@@ -683,8 +682,13 @@ fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
             }
             reconciliations += count("remote_reconciled");
         }
+        // The published review suite has one successful case on each merge arm.
+        // Seeds 1..100 lose 52 ordinary and 47 protected merge acknowledgments.
+        assert_eq!(
+            reconciliations,
+            if name == "af-dev-issue" { 193 } else { 99 }
+        );
     }
-    assert_eq!(reconciliations, 193);
 }
 
 struct SuiteCopy {
@@ -717,120 +721,280 @@ impl SuiteCopy {
 }
 
 #[test]
-fn simulation_reconciles_before_retrying_timed_out_mutations() {
+fn compiled_review_merges_reserve_reconciliation_in_gate6() {
     let dir = tempfile::tempdir().unwrap();
-    let source = include_str!("../../../afl-lang/tests/fixtures/af-dev-issue.afl").replace(
-        "        endorse_with: approve_pr",
-        "        timeout: 10ms\n        reconcile_timeout: 5ms\n        cancel_grace: 2ms\n        retry_backoff: 3ms\n        endorse_with: approve_pr",
-    );
-    std::fs::write(dir.path().join("af-dev-issue.afl"), source).unwrap();
-    let file = dir.path().join("af-dev-issue.afl.sim.json");
-    let mut suite: Value = serde_json::from_str(ISSUE_SUITE).unwrap();
-    suite["cases"] = serde_json::json!([suite["cases"][0]]);
-    let expected = suite["cases"][0]["expect"].clone();
-    let run = |suite: &Value, seed: &str, exit| {
-        std::fs::write(&file, serde_json::to_vec(suite).unwrap()).unwrap();
-        let output = simulate(&["--faults", "--seed", seed, file.to_str().unwrap()]);
-        assert_eq!(
-            output.status.code(),
-            Some(exit),
-            "{}\n{}",
-            err(&output),
-            out(&output)
-        );
-        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        report["suites"][0]["cases"][0].clone()
+    let compile = |source: &str| {
+        std::fs::write(dir.path().join("review.afl"), source).unwrap();
+        let artifact: Value = serde_json::from_str(&success(lang(
+            dir.path(),
+            &["compile", "review.afl", "--json"],
+        )))
+        .unwrap();
+        valid(&validator("afl-compilation-v1.json"), &artifact);
+        artifact
     };
-    let events = |case: &Value| {
-        case["events"]
-            .as_array()
+    let bound = |artifact: &Value, reconcile_ms| {
+        let opcodes = artifact["ir"]["opcodes"].as_array().unwrap();
+        let find = |path: &str| opcodes.iter().find(|op| op["path"] == path).unwrap();
+        for path in ["merge_pub/$arm0/merged_protected", "merge_pub/$arm1/merged"] {
+            let op = find(path);
+            assert_eq!(op["operands"]["operation"], "@af/git@1.merge@1");
+            assert_eq!(
+                op["operands"]["timing"],
+                serde_json::json!({
+                    "timeout_ms": 120_000, "retries": 2, "reconcile_timeout_ms": reconcile_ms,
+                    "cancel_grace_ms": 0, "retry_backoff_ms": 0,
+                })
+            );
+        }
+        find("$limits")["operands"]["bound"]["active_ms"]
+            .as_u64()
             .unwrap()
-            .iter()
-            .filter(|event| event["step"] == "pr_pub/opened_pr")
-            .map(|event| {
-                (
-                    event["kind"].as_str().unwrap().to_owned(),
-                    event["boot_ms"].as_u64().unwrap(),
-                )
-            })
-            .collect::<Vec<_>>()
     };
-    let oracle = |case: &Value, commits, elapsed, expected_events: &[(&str, u64)]| {
-        assert_eq!(case["boot_ms"], elapsed);
-        assert_eq!(case["active_ms"], elapsed);
-        assert_eq!(case["counts"]["remote_mutations"], commits);
-        assert_eq!(case["counts"]["receipts_consumed"], 1);
-        assert_eq!(
-            events(case),
-            expected_events
-                .iter()
-                .map(|(kind, at)| (kind.to_string(), *at))
-                .collect::<Vec<_>>()
-        );
-    };
-
-    suite["cases"][0]["mocks"]["pr_pub/opened_pr"]["latency_ms"] = 14.into();
-    // Seed 1 confirms cancellation. Absence is observed before each retry.
-    suite["cases"][0]["expect"] = serde_json::json!({"status": "failed", "error_code": "E0702"});
-    let absent = run(&suite, "1..1", 0);
-    oracle(
-        &absent,
-        0,
-        37,
-        &[
-            ("receipt_consumed", 0),
-            ("call_started", 0),
-            ("call_timed_out", 10),
-            ("reconcile_started", 12),
-            ("remote_absent", 17),
-            ("retry_backoff", 17),
-            ("call_started", 20),
-            ("call_timed_out", 30),
-            ("reconcile_started", 32),
-            ("remote_absent", 37),
-        ],
+    let default = bound(&compile(REVIEW_SOURCE), 120_000);
+    let explicit = REVIEW_SOURCE.replace(
+        "        endorse_with:",
+        "        reconcile_timeout: 5s\n        endorse_with:",
     );
+    let explicit_bound = bound(&compile(&explicit), 5_000);
+    assert_eq!(default - explicit_bound, (2 + 1) * (120_000 - 5_000));
+}
 
-    // Seed 8 allows an independent commit after the local timeout.
-    suite["cases"][0]["expect"] = expected;
-    let recovered = run(&suite, "8..8", 0);
-    oracle(
-        &recovered,
-        1,
-        17,
-        &[
+#[test]
+fn simulation_reconciles_before_retrying_timed_out_mutations() {
+    let issue_source = include_str!("../../../afl-lang/tests/fixtures/af-dev-issue.afl");
+    for (name, source, fixture, index, frame, base, retries, absent_seed, late_seed) in [
+        (
+            "af-dev-issue",
+            issue_source,
+            ISSUE_SUITE,
+            0,
+            "pr_pub/opened_pr",
+            0,
+            1,
+            "1..1",
+            "8..8",
+        ),
+        (
+            "review-pipeline",
+            REVIEW_SOURCE,
+            REVIEW_SUITE,
+            0,
+            "merge_pub/merged",
+            1200,
+            2,
+            "1..1",
+            "5..5",
+        ),
+        (
+            "review-pipeline",
+            REVIEW_SOURCE,
+            REVIEW_SUITE,
+            5,
+            "merge_pub/merged_protected",
+            900,
+            2,
+            "2..2",
+            "1..1",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = source.replace(
+            "        endorse_with:",
+            "        timeout: 10ms\n        reconcile_timeout: 5ms\n        cancel_grace: 2ms\n        retry_backoff: 3ms\n        endorse_with:",
+        );
+        std::fs::write(dir.path().join(format!("{name}.afl")), source).unwrap();
+        let file = dir.path().join(format!("{name}.afl.sim.json"));
+        let mut suite: Value = serde_json::from_str(fixture).unwrap();
+        suite["cases"] = serde_json::json!([suite["cases"][index]]);
+        let case = &suite["cases"][0];
+        let success = case["expect"].clone();
+        let response = case["mocks"][frame].clone();
+
+        let run = |mock: Value, expect: Value, faults, seed, exit| {
+            let mut suite = suite.clone();
+            suite["cases"][0]["mocks"][frame] = mock;
+            suite["cases"][0]["expect"] = expect;
+            std::fs::write(&file, serde_json::to_vec(&suite).unwrap()).unwrap();
+            let mut args = vec!["--seed", seed, file.to_str().unwrap()];
+            if faults {
+                args.push("--faults");
+            }
+            let output = simulate(&args);
+            assert_eq!(
+                output.status.code(),
+                Some(exit),
+                "{}\n{}",
+                err(&output),
+                out(&output)
+            );
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            report["suites"][0]["cases"][0].clone()
+        };
+        let oracle = |case: &Value, commits, elapsed, expected_events: &[(&str, u64)]| {
+            assert_eq!(case["boot_ms"], base + elapsed, "{frame}");
+            assert_eq!(case["active_ms"], base + elapsed, "{frame}");
+            assert_eq!(case["counts"]["remote_mutations"], commits, "{frame}");
+            assert_eq!(case["counts"]["receipts_consumed"], 1, "{frame}");
+            let events: Vec<_> = case["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|event| event["step"] == frame)
+                .map(|event| {
+                    (
+                        event["kind"].as_str().unwrap(),
+                        event["boot_ms"].as_u64().unwrap() - base,
+                    )
+                })
+                .collect();
+            assert_eq!(events, expected_events, "{frame}");
+        };
+
+        let mut absent_events = vec![("receipt_consumed", 0)];
+        for attempt in 0..=retries {
+            let at = attempt * 20;
+            absent_events.extend([
+                ("call_started", at),
+                ("call_timed_out", at + 10),
+                ("reconcile_started", at + 12),
+                ("remote_absent", at + 17),
+            ]);
+            if attempt < retries {
+                absent_events.push(("retry_backoff", at + 17));
+            }
+        }
+        let timeout = serde_json::json!({"status": "failed", "error_code": "E0702"});
+        for (faults, seed) in [(false, late_seed), (true, absent_seed)] {
+            let absent = run(
+                serde_json::json!({"latency_ms": 14}),
+                timeout.clone(),
+                faults,
+                seed,
+                0,
+            );
+            oracle(&absent, 0, retries * 20 + 17, &absent_events);
+        }
+
+        let mut delayed = response;
+        delayed["latency_ms"] = 14.into();
+        let recovered = run(delayed, success.clone(), true, late_seed, 0);
+        let committed = [
             ("receipt_consumed", 0),
             ("call_started", 0),
             ("call_timed_out", 10),
             ("reconcile_started", 12),
             ("remote_committed", 14),
             ("remote_reconciled", 17),
-        ],
-    );
+        ];
+        oracle(&recovered, 1, 17, &committed);
+        let malformed = run(
+            serde_json::json!({"latency_ms": 14}),
+            serde_json::json!({"status": "failed", "error_code": "E0803"}),
+            true,
+            late_seed,
+            2,
+        );
+        assert_eq!(malformed["error_code"], "E0803");
+        assert_eq!(malformed["counts"]["remote_mutations"], 1);
+        assert_eq!(malformed["boot_ms"], base + 17);
 
-    // The commit could still occur beyond both watchdog windows. Expecting its
-    // result as if the call had succeeded must fail the fixture assertion.
-    suite["cases"][0]["mocks"]["pr_pub/opened_pr"]["latency_ms"] = 40.into();
-    let wrong = run(&suite, "8..8", 2);
-    assert!(wrong["failures"].as_array().unwrap().iter().any(|failure| {
-        failure["code"] == "E0804" && failure["message"] == "expect.outputs did not match"
-    }));
-    suite["cases"][0]["expect"] = serde_json::json!({"status": "escalated"});
-    let ambiguous = run(&suite, "8..8", 0);
-    assert_eq!(ambiguous["detail"], "pr_pub/opened_pr: AmbiguousEffect");
-    oracle(
-        &ambiguous,
-        0,
-        19,
-        &[
-            ("receipt_consumed", 0),
-            ("call_started", 0),
-            ("call_timed_out", 10),
-            ("reconcile_started", 12),
-            ("reconcile_timed_out", 17),
-            ("remote_ambiguous", 19),
-        ],
-    );
+        // The commit could occur beyond both watchdogs. No response or retry is available.
+        let pending = serde_json::json!({"latency_ms": 40});
+        let wrong = run(pending.clone(), success, true, late_seed, 2);
+        assert!(wrong["failures"].as_array().unwrap().iter().any(|failure| {
+            failure["code"] == "E0804" && failure["message"] == "expect.outputs did not match"
+        }));
+        let ambiguous = run(
+            pending,
+            serde_json::json!({"status": "escalated"}),
+            true,
+            late_seed,
+            0,
+        );
+        assert_eq!(ambiguous["detail"], format!("{frame}: AmbiguousEffect"));
+        oracle(
+            &ambiguous,
+            0,
+            19,
+            &[
+                ("receipt_consumed", 0),
+                ("call_started", 0),
+                ("call_timed_out", 10),
+                ("reconcile_started", 12),
+                ("reconcile_timed_out", 17),
+                ("remote_ambiguous", 19),
+            ],
+        );
+    }
+}
+
+#[test]
+fn simulation_timeouts_without_reconciliation_distinguish_cancellation_from_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("timeout.afl.sim.json");
+    let source = r#"afl 1
+import "@af/git@1" as git
+workflow timeout {
+  limits { max_active_wall: 50ms, max_wall: 50ms }
+  step tag = call CALL
+}"#;
+    for (call, faults, seed, status, code, calls, elapsed) in [
+        ("git.tag@1", false, "4..4", "failed", Some("E0702"), 2, 27),
+        ("git.tag@1", true, "1..1", "failed", Some("E0702"), 2, 27),
+        ("git.tag@1", true, "4..4", "escalated", None, 1, 12),
+        (
+            "git.fetch_pr@1",
+            true,
+            "4..4",
+            "failed",
+            Some("E0702"),
+            2,
+            27,
+        ),
+    ] {
+        let sha = r#""aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa""#;
+        let args = if call == "git.tag@1" {
+            format!("sha: {sha}")
+        } else {
+            format!("pr_number: 1, head_sha: {sha}")
+        };
+        let source = source.replace(
+            "CALL",
+            &format!(r#"{call}(repo: "trusted/repo", {args}, timeout: 10ms, retries: 1, cancel_grace: 2ms, retry_backoff: 3ms)"#),
+        );
+        std::fs::write(dir.path().join("timeout.afl"), source).unwrap();
+        let mut suite = serde_json::json!({
+            "schema": "afl/sim-suite@1", "scenario": "timeout.afl", "mocks_mode": "strict",
+            "policy": {}, "trust": {"owners": {}},
+            "cases": [{
+                "name": "late connector", "inputs": {},
+                "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
+                "mocks": {"tag": {"latency_ms": 40}},
+                "expect": {"status": status}
+            }]
+        });
+        if let Some(code) = code {
+            suite["cases"][0]["expect"]["error_code"] = code.into();
+        }
+        std::fs::write(&file, serde_json::to_vec(&suite).unwrap()).unwrap();
+        let mut args = vec!["--seed", seed, file.to_str().unwrap()];
+        if faults {
+            args.push("--faults");
+        }
+        let report: Value = serde_json::from_str(&success(simulate(&args))).unwrap();
+        let case = &report["suites"][0]["cases"][0];
+        if status == "escalated" {
+            assert_eq!(case["detail"], "tag: AmbiguousEffect");
+        }
+        assert_eq!(case["counts"]["effect_calls"], calls);
+        assert_eq!(case["counts"]["remote_mutations"], 0);
+        assert_eq!(case["boot_ms"], elapsed);
+        assert_eq!(case["active_ms"], elapsed);
+        if code.is_none() {
+            assert_eq!(case["detail"], "tag: AmbiguousEffect");
+        }
+    }
 }
 
 #[test]

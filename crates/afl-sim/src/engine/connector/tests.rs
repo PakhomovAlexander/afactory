@@ -89,14 +89,14 @@ fn fake_remote_exposes_duplicate_dispatch_and_cannot_confirm_a_pending_effect() 
     let mut remote = Connector::new(8, true);
     let frame = "pr_pub/opened_pr";
     let operation = "@af/git@1.open_pr@1";
-    let args = Object::new();
+    let args = object(json!({"repo": "fixture/repo"}));
     for commit_at in [14, 34] {
         remote.dispatch(
             frame,
             Mutation {
                 operation: operation.into(),
                 args: args.clone(),
-                result: json!("opened"),
+                response: json!("opened"),
                 commit_at,
             },
             true,
@@ -109,6 +109,18 @@ fn fake_remote_exposes_duplicate_dispatch_and_cannot_confirm_a_pending_effect() 
             assert!(matches!(
                 remote.reconcile(frame, operation, &args, 17),
                 Reconciliation::Committed { at: 14, .. }
+            ));
+            assert!(matches!(
+                remote.reconcile("other_frame", operation, &args, 17),
+                Reconciliation::Absent
+            ));
+            assert!(matches!(
+                remote.reconcile(frame, "@af/git@1.merge@1", &args, 17),
+                Reconciliation::AmbiguousEffect
+            ));
+            assert!(matches!(
+                remote.reconcile(frame, operation, &Object::new(), 17),
+                Reconciliation::AmbiguousEffect
             ));
         }
     }

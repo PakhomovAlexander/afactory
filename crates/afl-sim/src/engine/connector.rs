@@ -18,12 +18,12 @@ pub(super) struct Connector {
 struct Mutation {
     operation: String,
     args: Object,
-    result: Value,
+    response: Value,
     commit_at: u64,
 }
 
 enum Reconciliation {
-    Committed { result: Value, at: u64 },
+    Committed { response: Value, at: u64 },
     Absent,
     AmbiguousEffect,
 }
@@ -45,10 +45,10 @@ impl Connector {
             .count() as u64
     }
 
-    fn dispatch(&mut self, frame: &str, mutation: Mutation, timed_out: bool) {
+    fn dispatch(&mut self, frame: &str, mutation: Mutation, timed_out: bool) -> bool {
         if timed_out && !self.allow_late_completion(frame) {
             // This remote schedule confirms cancellation before commit.
-            return;
+            return false;
         }
         // Deliberately do not deduplicate here. A scheduler that dispatches again
         // while the first request can still commit must be visible to the oracle.
@@ -56,6 +56,7 @@ impl Connector {
             .entry(frame.into())
             .or_default()
             .push(mutation);
+        true
     }
 
     fn allow_late_completion(&self, frame: &str) -> bool {
@@ -78,7 +79,7 @@ impl Connector {
                     && mutation.commit_at <= now =>
             {
                 Reconciliation::Committed {
-                    result: mutation.result.clone(),
+                    response: mutation.response.clone(),
                     at: mutation.commit_at,
                 }
             }
@@ -115,11 +116,8 @@ impl Execution<'_> {
         let lose_completion = reconcilable && self.connector.allow_late_completion(frame);
         let retries = grace.map_or_else(|| number(&timing["retries"]), |_| 0);
 
-        let result = if optional_absent || mock.error.is_some() || timed_out && !mutable {
-            Value::Null
-        } else {
-            output(mock, operands, frame, self.suite.mocks_mode)?
-        };
+        // Keep the raw fixture response until the caller actually observes it.
+        let response = mock.value.clone().unwrap_or_else(|| json!(mock.fields));
         self.check_call_start(agent, wait)?;
         let endorsed = &operands["endorse_with"];
         if !endorsed.is_null() {
@@ -142,7 +140,7 @@ impl Execution<'_> {
             self.report.counts.agent_attempts += u64::from(agent);
             self.event(frame, "call_started");
 
-            if mutable && !optional_absent && mock.error.is_none() {
+            let scheduled = if mutable && !optional_absent && mock.error.is_none() {
                 let commit_at = self
                     .clock
                     .boot
@@ -153,12 +151,14 @@ impl Execution<'_> {
                     Mutation {
                         operation: operation.into(),
                         args: args.clone(),
-                        result: result.clone(),
+                        response: response.clone(),
                         commit_at,
                     },
                     timed_out,
-                );
-            }
+                )
+            } else {
+                false
+            };
 
             self.call_time(wait)?;
             if optional_absent {
@@ -169,7 +169,10 @@ impl Execution<'_> {
             let (error, needs_reconciliation) = if timed_out {
                 self.event(frame, "call_timed_out");
                 self.call_time(cancel_grace)?;
-                (denied("E0702", format!("{frame}: call timed out")), mutable)
+                (
+                    denied("E0702", format!("{frame}: call timed out")),
+                    reconcilable || scheduled,
+                )
             } else if let Some(code) = &mock.error {
                 self.event(frame, "call_failed");
                 let error = denied(code, format!("{frame}: mock returned an error"));
@@ -182,6 +185,7 @@ impl Execution<'_> {
                     self.event(frame, "remote_committed");
                 }
                 if !lose_completion {
+                    let result = output(response, operands, frame, self.suite.mocks_mode)?;
                     self.event(frame, "call_completed");
                     return Ok(result);
                 }
@@ -200,10 +204,11 @@ impl Execution<'_> {
                     .connector
                     .reconcile(frame, operation, &args, self.clock.boot)
                 {
-                    Reconciliation::Committed { result, at } => {
+                    Reconciliation::Committed { response, at } => {
                         if timed_out {
                             self.event_at(frame, "remote_committed", at);
                         }
+                        let result = output(response, operands, frame, self.suite.mocks_mode)?;
                         self.report.counts.fault_reconciliations += 1;
                         self.event(frame, "remote_reconciled");
                         return Ok(result);
@@ -395,19 +400,16 @@ fn validate_call(mock: &Mock, frame: &str, args: &Object, optional: bool) -> Res
     Ok(())
 }
 
-fn output(mock: &Mock, operands: &Value, frame: &str, mode: Mode) -> Result<Value> {
+fn output(response: Value, operands: &Value, frame: &str, mode: Mode) -> Result<Value> {
     let ty = &operands["result_type"];
     let operation = text(&operands["operation"]);
-    let mut fields = match &mock.value {
-        Some(value) if value.is_object() => object(value.clone()),
-        Some(_) => {
-            return Err(fail(
-                "E0803",
-                format!("{frame}: optional value must be a record"),
-            ));
-        }
-        None => mock.fields.clone(),
-    };
+    if !response.is_object() {
+        return Err(fail(
+            "E0803",
+            format!("{frame}: optional value must be a record"),
+        ));
+    }
+    let mut fields = object(response);
     // Wire observations in the normative fixtures include these connector
     // acknowledgments. Their projections are intentionally absent from the IR result.
     let extra = match operation {

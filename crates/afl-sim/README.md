@@ -20,8 +20,10 @@ failed. Use `af lang test WORKFLOW.afl --scaffold-mocks` to print the
 compiler's mock selectors and result-field placeholders.
 
 - The [suite schema](../../schemas/afl-sim-suite-v1.json) describes the fixture
-  shape. Mock result fields are checked against the compiled operation's
-  result type. Exact selectors take precedence over loop wildcards.
+  shape. When a direct call or reconciliation observes a successful response,
+  its fields are checked against the compiled operation's result type. A
+  latency-only mock can exercise a timeout with no observed response. Exact
+  selectors take precedence over loop wildcards.
   The closed suite expectation supports terminal state, outputs and other
   behavioral assertions. Regression tests check effect counts, attempts,
   and simulated time on the report.
@@ -42,9 +44,10 @@ compiler's mock selectors and result-field placeholders.
   after the remote commits. It also lets selected timed-out requests commit
   at their fixture latency. The seed and step path determine the schedule.
   The scheduler checks the independent ledger using the same frame, operation
-  and arguments before retrying. A confirmed absence permits a retry, a known
-  commit returns its result, and an unresolved effect escalates as
-  `AmbiguousEffect`. Reconciliation spends its configured timeout in virtual
+  and arguments before retrying. A confirmed absence permits a retry and
+  preserves `E0702` after timeout retries are exhausted. A known commit
+  returns its checked response, and an unresolved effect escalates as
+  `AmbiguousEffect` without dispatching again. Reconciliation spends its configured timeout in virtual
   active and wall time. A timed-out reconciliation also spends cancel grace.
 
 ## RC1 fault run
@@ -55,19 +58,16 @@ failures. The simulated workflows had these terminal outcomes and effect counts.
 | Suite | Cases × seeds | Succeeded | Cancelled | Escalated | Effect calls | Remote commits | Receipts consumed | Lost completions reconciled |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | af-dev-issue | 10 × 100 | 400 | 400 | 200 | 12,700 | 400 | 400 | 193 |
-| review-pipeline | 7 × 100 | 200 | 300 | 200 | 6,200 | 200 | 200 | 0 |
+| review-pipeline | 7 × 100 | 200 | 300 | 200 | 6,200 | 200 | 200 | 99 |
 
-All 193 lost acknowledgements for `git.open_pr` reconciled. The catalog
-classifies `git.merge` as a mutation without reconciliation, so the
-acknowledgement-loss fault is scoped to `git.open_pr`. Each successful
-publication used one receipt and recorded one simulated remote commit.
+All 193 lost acknowledgements for `git.open_pr` and 99 for `git.merge`
+reconciled. The review suite recovered 52 ordinary merges and 47 protected
+merges. Each successful publication used one receipt and recorded one
+simulated remote commit.
 
-The development oracle previously allowed zero active and boot milliseconds
-for those successful cases. With fault recovery enabled, an affected case
-spends the original 0 ms plus one 120,000 ms reconciliation. The workflow
-declares a 2-minute call timeout and one retry, with zero backoff and cancel
-grace. Reconciliation defaults to the call timeout. The signed active bound
-allocates `(1 + 1) × (120,000 + 0) = 240,000 ms` for reconciliation and
-`(1 + 1) × 120,000 + 0 + 240,000 = 480,000 ms` for the call as a whole.
-The test asserts the measured virtual reconciliation interval separately
-and retains the original bounds for the rest of each case.
+Both workflows declare a 2-minute publication timeout with zero backoff and
+cancel grace. Reconciliation defaults to the call timeout. Gate 6 includes
+480,000 ms for opening a PR with one retry and 720,000 ms for merging with
+two retries. Each recovered acknowledgement adds one 120,000 ms interval
+to the case's original virtual time. The test verifies that interval
+separately and retains the original bounds for the rest of each case.
