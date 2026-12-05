@@ -67,6 +67,7 @@ impl<'a> Plan<'a> {
                 detail: None,
                 outputs: Object::new(),
                 counts: Counts::default(),
+                cost: cost::CostReport::default(),
                 boot_ms: 0,
                 utc_ms: 0,
                 active_ms: 0,
@@ -116,6 +117,11 @@ impl<'a> Plan<'a> {
             event.sequence = sequence;
         }
         run.report.assert(&case.expect);
+        run.report.cost = run.ledger.report(
+            matches!(costs, ProviderCosts::Pinned(_))
+                && run.report.passed
+                && run.report.status == Status::Succeeded,
+        );
         run.report
     }
 }

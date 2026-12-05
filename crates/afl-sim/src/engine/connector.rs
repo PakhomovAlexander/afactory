@@ -106,8 +106,11 @@ impl Execution<'_> {
         let timeout = number(&timing["timeout_ms"]);
         let latency = mock.latency_ms.unwrap_or(0);
         let capped = grace.map_or(timeout, |grace| grace.min(timeout));
-        let optional_absent = grace.is_some() && (mock.present == Some(false) || latency > capped);
-        let timed_out = latency > timeout;
+        // Grace can discard a read result. A dispatched mutation must settle
+        // through the timeout path even when the optional deadline comes first.
+        let optional_absent =
+            grace.is_some() && (mock.present == Some(false) || !mutable && latency > capped);
+        let timed_out = latency > capped;
         let wait = latency.min(capped);
         let reconcile_timeout = number(&timing["reconcile_timeout_ms"]);
         let reconcilable = mutable && reconcile_timeout > 0;

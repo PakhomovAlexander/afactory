@@ -15,18 +15,34 @@ target/debug/af lang test \
 Seed ranges are inclusive and default to `1..1`.
 Exit 0 means every case matched its assertions. Exit 1 indicates a source
 read or compiler error. Exit 2 indicates invalid invocation, fixture, mock or
-assertion. Exit 3 indicates package, lock, or concrete policy admission
-failed. Use `af lang test WORKFLOW.afl --scaffold-mocks` to print the
+assertion. Exit 3 indicates package, lock, policy, or environment admission
+failed, or that required budget verification was unavailable. Use
+`af lang test WORKFLOW.afl --scaffold-mocks` to print the
 compiler's mock selectors and result-field placeholders.
 
-The default simulation uses local zero-cost mocks. Pass `--env FILE` with an
-`afl-env/1` document to simulate paid attempts with pinned provider cost
-ceilings. Every agent dispatch, including a retry, reserves its provider's
-`max_attempt_cost_usd` against the workflow's `max_cost_usd`. Observed outcomes
-charge the ceiling and unknown outcomes hold the reservation. The simulation
-refuses missing provider pins and uses exact decimal arithmetic with up to
-18 fractional places. The environment is data for the simulation. No provider
-or credential backend is contacted.
+The zero-configuration quickstart uses symbolic local mocks. Only these mocks
+have zero-cost authority, and their report always leaves the paid budget
+unverified. Pass `--env FILE` with an `afl-env/1` document to simulate paid
+attempts against pinned provider ceilings. Every agent dispatch, including a
+retry, reserves its provider's explicit positive `max_attempt_cost_usd` against
+the shared workflow `max_cost_usd`. An attempt with a missing pin or insufficient
+budget is refused before dispatch. Observed outcomes settle the simulated
+ceiling. Unknown outcomes keep their reservations. Accounting is exact to
+18 fractional places. The simulation uses only fixture responses and treats
+the environment as data. No provider or credential backend is contacted.
+
+```sh
+af lang test WORKFLOW.afl --env FILE --require-verified-budget --json
+```
+
+Use `--require-verified-budget` when matching assertions alone is insufficient.
+A case verifies the simulated paid budget when a successful, matched run
+settles priced attempts and leaves no outstanding ceilings. The report records
+the cost mode, the verification result, and each case's settled and outstanding
+ceilings as exact decimal USD strings. A suite can match an expected budget
+refusal while carrying an unverified paid budget. Verification applies to
+the supplied simulation ceilings. Actual provider charges are outside the
+simulation.
 
 - The [suite schema](../../schemas/afl-sim-suite-v1.json) describes the fixture
   shape. When a direct call or reconciliation observes a successful response,
@@ -36,7 +52,7 @@ or credential backend is contacted.
   The closed suite expectation supports terminal state, outputs and other
   behavioral assertions. Regression tests check effect counts, attempts,
   and simulated time on the report.
-- The [report schema](../../schemas/afl-sim-test-report-v1.json) covers the
+- The [report schema](../../schemas/afl-sim-test-report-v2.json) covers the
   matched and mismatched assertions, terminal state, outputs, effect counts,
   and ordered events for each case and seed. Boot time starts at zero and
   UTC starts at the fixture timestamp. Decision waits spend boot time.
@@ -57,7 +73,10 @@ or credential backend is contacted.
   preserves `E0702` after timeout retries are exhausted. A known commit
   returns its checked response, and an unresolved effect escalates as
   `AmbiguousEffect` without dispatching again. A mutation without a reconciliation
-  operation escalates after timeout regardless of the fault schedule.
+  operation escalates after timeout regardless of the fault schedule. In an
+  optional arm the first deadline can discard a read result. A dispatched
+  mutation follows timeout recovery at that deadline, including escalation
+  when its outcome remains unknown.
   Reconciliation spends its configured timeout in virtual active and wall time.
   A timed-out reconciliation also spends cancel grace.
 

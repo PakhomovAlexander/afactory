@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::Serialize;
+
 use super::{StepResult, denied};
 
 const DECIMAL_PLACES: u32 = 18;
@@ -68,6 +70,13 @@ pub(super) struct Ledger {
     outstanding: u128,
 }
 
+#[derive(Default, Serialize)]
+pub(crate) struct CostReport {
+    pub(crate) paid_budget_verified: bool,
+    settled_ceiling_usd: String,
+    outstanding_ceiling_usd: String,
+}
+
 impl Ledger {
     pub(super) fn reserve(&mut self, limit: Option<u64>, cost: AttemptCost) -> StepResult<()> {
         if cost.0 == 0 {
@@ -88,6 +97,24 @@ impl Ledger {
         self.outstanding -= cost.0;
         self.settled += cost.0;
     }
+
+    pub(super) fn report(&self, verify: bool) -> CostReport {
+        CostReport {
+            paid_budget_verified: verify && self.settled > 0 && self.outstanding == 0,
+            settled_ceiling_usd: decimal_usd(self.settled),
+            outstanding_ceiling_usd: decimal_usd(self.outstanding),
+        }
+    }
+}
+
+fn decimal_usd(amount: u128) -> String {
+    let whole = amount / USD;
+    let fraction = amount % USD;
+    if fraction == 0 {
+        return whole.to_string();
+    }
+    let digits = format!("{fraction:018}");
+    format!("{whole}.{}", digits.trim_end_matches('0'))
 }
 
 #[cfg(test)]

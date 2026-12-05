@@ -14,14 +14,17 @@ pub(crate) struct TestArgs {
     /// Inject deterministic loss of simulated remote completion receipts
     #[arg(long)]
     faults: bool,
-    /// Read offline provider cost ceilings for simulated paid attempts
+    /// Check pinned attempt ceilings offline instead of using symbolic zero-cost mocks
     #[arg(long)]
     env: Option<PathBuf>,
+    /// Require --env and a verified simulated paid budget for every case
+    #[arg(long)]
+    require_verified_budget: bool,
     /// Inclusive seed range, in N..M form
     #[arg(long, default_value = "1..1", value_parser = seed_range)]
     seed: RangeInclusive<u64>,
     /// Print step selectors and result fields for authoring mocks
-    #[arg(long, conflicts_with_all = ["faults", "seed", "env"])]
+    #[arg(long, conflicts_with_all = ["faults", "seed", "env", "require_verified_budget"])]
     scaffold_mocks: bool,
     /// Print a machine-readable report
     #[arg(long)]
@@ -42,6 +45,8 @@ fn seed_range(text: &str) -> Result<RangeInclusive<u64>, String> {
 #[derive(Serialize)]
 struct Report {
     schema: &'static str,
+    cost_mode: &'static str,
+    paid_budget_verified: bool,
     faults: bool,
     seed_start: u64,
     seed_end: u64,
@@ -157,6 +162,7 @@ pub(super) fn dev(file: &Path, json: bool) -> i32 {
         files: vec![file.to_path_buf()],
         faults: false,
         env: None,
+        require_verified_budget: false,
         seed: 1..=1,
         scaffold_mocks: false,
         json,
@@ -182,6 +188,15 @@ pub(super) fn run(args: &TestArgs) -> i32 {
         );
         return 0;
     }
+    if args.require_verified_budget && args.env.is_none() {
+        return super::fail(
+            "test",
+            &args.files[0],
+            args.json,
+            "--require-verified-budget requires --env with explicit provider ceilings",
+            3,
+        );
+    }
     let pins = match args
         .env
         .as_deref()
@@ -195,7 +210,13 @@ pub(super) fn run(args: &TestArgs) -> i32 {
         .as_ref()
         .map_or(ProviderCosts::LocalMocks, ProviderCosts::Pinned);
     let mut report = Report {
-        schema: "afl/sim-test-report@1",
+        schema: "afl/sim-test-report@2",
+        cost_mode: if pins.is_some() {
+            "pinned_ceilings"
+        } else {
+            "symbolic_local_mocks"
+        },
+        paid_budget_verified: false,
         faults: args.faults,
         seed_start: *args.seed.start(),
         seed_end: *args.seed.end(),
@@ -235,6 +256,13 @@ pub(super) fn run(args: &TestArgs) -> i32 {
         }
         report.suites.push(entry);
     }
+    report.paid_budget_verified = load_exit == 0
+        && report.passed > 0
+        && report
+            .suites
+            .iter()
+            .flat_map(|suite| &suite.cases)
+            .all(CaseReport::paid_budget_verified);
     if args.json {
         println!(
             "{}",
@@ -248,6 +276,23 @@ pub(super) fn run(args: &TestArgs) -> i32 {
             for case in suite.cases.iter().filter(|case| !case.passed) {
                 eprintln!("{}", crate::terminal_text(&case.failure_summary()));
             }
+            if pins.is_some() {
+                for detail in suite
+                    .cases
+                    .iter()
+                    .filter(|case| case.passed && !case.paid_budget_verified())
+                    .filter_map(CaseReport::detail)
+                {
+                    eprintln!("{}", crate::terminal_text(detail));
+                }
+            }
+        }
+        if pins.is_none() {
+            println!("Symbolic simulation with zero-cost local mocks. Paid budget unverified.");
+        } else if report.paid_budget_verified {
+            println!("Simulated paid budget verified against pinned provider ceilings.");
+        } else {
+            println!("Simulated paid budget unverified. See the case evidence in --json.");
         }
         println!("{} passed, {} failed", report.passed, report.failed);
     }
@@ -255,6 +300,8 @@ pub(super) fn run(args: &TestArgs) -> i32 {
         load_exit
     } else if report.failed > 0 {
         2
+    } else if args.require_verified_budget && !report.paid_budget_verified {
+        3
     } else {
         0
     }

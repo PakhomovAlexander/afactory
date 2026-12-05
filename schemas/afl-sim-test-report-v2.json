@@ -1,10 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:afl-sim-test-report:1",
+  "$id": "urn:af:schema:afl-sim-test-report:2",
   "type": "object",
   "additionalProperties": false,
   "required": [
     "schema",
+    "cost_mode",
+    "paid_budget_verified",
     "faults",
     "seed_start",
     "seed_end",
@@ -12,9 +14,25 @@
     "failed",
     "suites"
   ],
+  "if": {
+    "properties": {
+      "paid_budget_verified": {"const": true}
+    }
+  },
+  "then": {
+    "properties": {
+      "cost_mode": {"const": "pinned_ceilings"}
+    }
+  },
   "properties": {
     "schema": {
-      "const": "afl/sim-test-report@1"
+      "const": "afl/sim-test-report@2"
+    },
+    "cost_mode": {
+      "enum": ["symbolic_local_mocks", "pinned_ceilings"]
+    },
+    "paid_budget_verified": {
+      "type": "boolean"
     },
     "faults": {
       "type": "boolean"
@@ -98,6 +116,7 @@
         "detail",
         "outputs",
         "counts",
+        "cost",
         "boot_ms",
         "utc_ms",
         "active_ms",
@@ -168,6 +187,9 @@
         "counts": {
           "$ref": "#/$defs/Counts"
         },
+        "cost": {
+          "$ref": "#/$defs/CostReport"
+        },
         "boot_ms": {
           "type": "integer",
           "minimum": 0
@@ -205,6 +227,26 @@
           }
         }
       }
+    },
+    "CostReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["paid_budget_verified", "settled_ceiling_usd", "outstanding_ceiling_usd"],
+      "properties": {
+        "paid_budget_verified": {
+          "type": "boolean"
+        },
+        "settled_ceiling_usd": {
+          "$ref": "#/$defs/DecimalUsd"
+        },
+        "outstanding_ceiling_usd": {
+          "$ref": "#/$defs/DecimalUsd"
+        }
+      }
+    },
+    "DecimalUsd": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{0,17}[1-9])?$"
     },
     "Counts": {
       "type": "object",

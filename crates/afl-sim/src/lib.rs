@@ -222,6 +222,7 @@ pub struct CaseReport {
     detail: Option<String>,
     outputs: Object,
     counts: Counts,
+    cost: engine::cost::CostReport,
     boot_ms: u64,
     utc_ms: i64,
     active_ms: u64,
@@ -369,6 +370,14 @@ impl CaseReport {
 }
 
 impl CaseReport {
+    pub fn paid_budget_verified(&self) -> bool {
+        self.cost.paid_budget_verified
+    }
+
+    pub fn detail(&self) -> Option<&str> {
+        self.detail.as_deref()
+    }
+
     pub fn failure_summary(&self) -> String {
         format!(
             "{} (seed {}): {}",

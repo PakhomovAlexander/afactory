@@ -226,8 +226,19 @@ fn init_preserves_occupied_directory_and_lock_reproduces_offline() {
     assert_eq!(suite["scenario"], "quick.afl");
     let dev: Value =
         serde_json::from_str(&success(lang(root, &["dev", "--json", "quick.afl"]))).unwrap();
-    valid(&validator("afl-sim-test-report-v1.json"), &dev);
+    valid(&validator("afl-sim-test-report-v2.json"), &dev);
     assert_eq!(dev["passed"], 1);
+    assert_eq!(dev["cost_mode"], "symbolic_local_mocks");
+    assert_eq!(dev["paid_budget_verified"], false);
+    let mut false_verification = dev;
+    false_verification["paid_budget_verified"] = true.into();
+    assert!(!validator("afl-sim-test-report-v2.json").is_valid(&false_verification));
+    assert!(success(lang(root, &["test", "quick.afl"])).contains("zero-cost local mocks"));
+    refuses(
+        lang(root, &["test", "quick.afl", "--require-verified-budget"]),
+        3,
+        "requires --env with explicit provider ceilings",
+    );
 
     let lock = root.join("afl.lock");
     let original = std::fs::read(&lock).unwrap();
@@ -577,41 +588,6 @@ workflow bounds {
         std::fs::write(&policy_file, policy(dev, research)).unwrap();
         refuses(check(), 3, key);
     }
-    std::fs::write(
-        root.join("dev.afl"),
-        include_str!("../../../afl-lang/tests/fixtures/af-dev-issue.afl"),
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("research.afl"),
-        include_str!("../../../afl-lang/tests/fixtures/autoresearch.afl"),
-    )
-    .unwrap();
-    let check_key = |file, key, value| {
-        std::fs::write(
-            &policy_file,
-            format!("schema = \"afl/policy@9\"\n{key} = {value}\n"),
-        )
-        .unwrap();
-        lang(root, &["check", file, "--policy", "policy.toml"])
-    };
-    success(check_key("dev.afl", "max_dev_rounds", 3));
-    refuses(
-        check_key("research.afl", "max_research_experiments", 6),
-        1,
-        "E0901",
-    );
-    refuses(
-        check_key("dev.afl", "max_dev_rounds", 4),
-        3,
-        "max_dev_rounds",
-    );
-    refuses(
-        check_key("research.afl", "max_research_experiments", 12),
-        3,
-        "max_research_experiments",
-    );
-
     std::fs::write(root.join("bounds.afl"), bounded.replace("1..3", "1..10")).unwrap();
     let wide = success(lang(root, &["compile", "bounds.afl"]));
     std::fs::write(root.join("wide.ir.json"), wide).unwrap();
@@ -677,6 +653,125 @@ workflow bounds {
 }
 
 #[test]
+fn policy_v9_starter_and_reference_workflows_use_declared_integers() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let starter = include_str!("../../src/lang/quickstart/afl-policy.example.toml");
+    let policy = |text: &str| {
+        let parsed: toml::Value = toml::from_str(text).unwrap();
+        serde_json::to_value(parsed).unwrap()
+    };
+    let schema = validator("afl-policy-v9.json");
+    let starter_wire = policy(starter);
+    valid(&schema, &starter_wire);
+    assert_eq!(
+        starter_wire,
+        json!({
+            "schema": "afl/policy@9",
+            "allowed_repos": ["afactory/af", "afactory/docs", "acme/af-engine"],
+            "allowed_metrics": ["p99_dispatch_us", "p99_latency_ms", "throughput_rps"],
+            "etl_sources": ["s3://lake/raw/events/", "s3://acme-datalake/raw/"],
+            "trusted_issue_authors": ["principal:owner@afactory.example"],
+            "org_ns": "org:acme",
+            "max_dev_rounds": 3,
+            "max_research_experiments": 6
+        })
+    );
+    let dev = include_str!("../../../afl-lang/tests/fixtures/af-dev-issue.afl");
+    let research = include_str!("../../../afl-lang/tests/fixtures/autoresearch.afl");
+    let research_policy = research.split_once("  policy {\n").unwrap().1;
+    let research_policy = research_policy.split_once("  }").unwrap().0;
+    assert_eq!(
+        research_policy.trim(),
+        "max_research_experiments: Int<1..6>"
+    );
+    for (file, source) in [
+        ("dev.afl", dev),
+        ("research.afl", research),
+        // The full research blueprint uses post-RC1 constructs. Compile its
+        // exact declaration separately to exercise portable policy admission.
+        (
+            "research-policy.afl",
+            &format!("afl 1\nworkflow research_policy {{\n  policy {{\n{research_policy}  }}\n}}"),
+        ),
+        ("quick.afl", QUICKSTART),
+    ] {
+        std::fs::write(root.join(file), source).unwrap();
+    }
+    for (source, ir) in [
+        ("dev.afl", "dev.ir.json"),
+        ("research-policy.afl", "research-policy.ir.json"),
+        ("quick.afl", "quick.ir.json"),
+    ] {
+        std::fs::write(root.join(ir), success(lang(root, &["compile", source]))).unwrap();
+    }
+    let check = |file, document: &str| {
+        std::fs::write(root.join("policy.toml"), document).unwrap();
+        lang(root, &["validate", file, "--policy", "policy.toml"])
+    };
+    for file in ["quick.afl", "quick.ir.json"] {
+        success(check(file, starter));
+        let retired = starter.replace("afl/policy@9", "afl/policy@8");
+        assert!(!schema.is_valid(&policy(&retired)));
+        refuses(
+            check(file, &retired),
+            3,
+            "expected policy schema afl/policy@9",
+        );
+    }
+
+    let per_workflow = |remove: &str| {
+        starter
+            .lines()
+            .filter(|line| !line.starts_with(remove))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let dev_policy = per_workflow("max_research_experiments");
+    let research_policy = per_workflow("max_dev_rounds");
+    for file in ["dev.afl", "dev.ir.json"] {
+        success(check(file, &dev_policy));
+        refuses(
+            check(file, starter),
+            3,
+            "unknown field `max_research_experiments`",
+        );
+        let over_limit = dev_policy.replace("max_dev_rounds = 3", "max_dev_rounds = 4");
+        valid(&schema, &policy(&over_limit));
+        refuses(
+            check(file, &over_limit),
+            3,
+            "policy.max_dev_rounds must be in 1..=3",
+        );
+    }
+    for file in [
+        "research.afl",
+        "research-policy.afl",
+        "research-policy.ir.json",
+    ] {
+        let supported = check(file, &research_policy);
+        if file == "research.afl" {
+            refuses(supported, 1, "E0901");
+        } else {
+            success(supported);
+        }
+        refuses(check(file, starter), 3, "unknown field `max_dev_rounds`");
+        let over_limit = research_policy.replace(
+            "max_research_experiments = 6",
+            "max_research_experiments = 12",
+        );
+        valid(&schema, &policy(&over_limit));
+        refuses(
+            check(file, &over_limit),
+            3,
+            "policy.max_research_experiments must be in 1..=6",
+        );
+    }
+}
+
+#[test]
 fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
     let schema = validator("afl-sim-suite-v1.json");
     for fixture in [ISSUE_SUITE, REVIEW_SUITE] {
@@ -708,7 +803,7 @@ fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
     assert_eq!(repeated_seed.stdout, second.stdout);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     let report: Value = serde_json::from_slice(&first.stdout).unwrap();
-    valid(&validator("afl-sim-test-report-v1.json"), &report);
+    valid(&validator("afl-sim-test-report-v2.json"), &report);
     assert_eq!(report["passed"], 1700);
     assert_eq!(report["failed"], 0);
     let bounds: Value =
@@ -1112,6 +1207,161 @@ workflow timeout {
                     "call_timed_out"
                 ]
             );
+        }
+    }
+}
+
+#[test]
+fn optional_deadline_never_discards_a_dispatched_mutation() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    // Seed 1 permits a late commit for panel/tag; seed 2 cancels it.
+    for (mutating, timeout, latency, faults, seed, terminal, commits, events) in [
+        (
+            true,
+            10,
+            40,
+            false,
+            "1..1",
+            "escalated",
+            0,
+            vec![("call_started", 0), ("call_timed_out", 10)],
+        ),
+        (
+            true,
+            10,
+            40,
+            true,
+            "1..1",
+            "escalated",
+            1,
+            vec![("call_started", 0), ("call_timed_out", 10)],
+        ),
+        (
+            true,
+            50,
+            40,
+            true,
+            "2..2",
+            "escalated",
+            0,
+            vec![("call_started", 0), ("call_timed_out", 20)],
+        ),
+        (
+            true,
+            50,
+            40,
+            true,
+            "1..1",
+            "escalated",
+            1,
+            vec![("call_started", 0), ("call_timed_out", 20)],
+        ),
+        (
+            false,
+            10,
+            40,
+            true,
+            "1..1",
+            "succeeded",
+            1,
+            vec![("call_started", 0), ("optional_absent", 10)],
+        ),
+        (
+            true,
+            10,
+            5,
+            true,
+            "1..1",
+            "succeeded",
+            2,
+            vec![
+                ("call_started", 0),
+                ("remote_committed", 5),
+                ("call_completed", 5),
+            ],
+        ),
+    ] {
+        let operation = if mutating {
+            format!(
+                r#"git.tag@1(repo: "test/local", sha: "{sha}", timeout: {timeout}ms, cancel_grace: 35ms)"#
+            )
+        } else {
+            format!(
+                r#"git.fetch_pr@1(repo: "test/local", pr_number: 1, head_sha: "{sha}", timeout: {timeout}ms)"#
+            )
+        };
+        std::fs::write(
+            root.join("optional.afl"),
+            format!(
+                r#"afl 1
+import "@af/git@1" as git
+workflow optional_deadline {{
+  limits {{ max_active_wall: 150ms, max_wall: 150ms }}
+  step panel = parallel(max_concurrency: 1, fail_fast: false) {{
+    tag: optional(grace: 20ms) call {operation}
+  }}
+  step downstream = call git.tag@1(repo: "test/local", sha: "{sha}", timeout: 10ms)
+}}
+"#
+            ),
+        )
+        .unwrap();
+        let mut mocks = json!({"panel/tag": {"latency_ms": latency}});
+        let completes = terminal == "succeeded";
+        let commit_sha = format!("sha1:{sha}");
+        if completes {
+            mocks["downstream"] = json!({"commit_sha": commit_sha});
+        }
+        if mutating && completes {
+            mocks["panel/tag"]["commit_sha"] = json!(commit_sha);
+        }
+        let suite = json!({
+            "schema": "afl/sim-suite@1", "scenario": "optional.afl", "mocks_mode": "strict",
+            "policy": {}, "trust": {"owners": {}},
+            "cases": [{
+                "name": "optional deadline", "inputs": {},
+                "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
+                "mocks": mocks, "expect": {"status": terminal}
+            }]
+        });
+        std::fs::write(root.join("optional.afl.sim.json"), suite.to_string()).unwrap();
+        let mut args = vec!["test", "optional.afl", "--json", "--seed", seed];
+        if faults {
+            args.push("--faults");
+        }
+        let report: Value = serde_json::from_str(&success(lang(root, &args))).unwrap();
+        let case = &report["suites"][0]["cases"][0];
+        assert_eq!(case["counts"]["remote_mutations"], commits);
+        assert_eq!(
+            case["counts"]["effect_calls"],
+            if completes { 2 } else { 1 }
+        );
+        assert_eq!(case["counts"]["fault_reconciliations"], 0);
+        let events_in_case = case["events"].as_array().unwrap();
+        let arm_events: Vec<_> = events_in_case
+            .iter()
+            .filter(|event| event["step"] == "panel/tag")
+            .map(|event| {
+                (
+                    event["kind"].as_str().unwrap(),
+                    event["boot_ms"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(arm_events, events);
+        assert_eq!(
+            events_in_case
+                .iter()
+                .any(|event| event["step"] == "downstream"),
+            completes
+        );
+        if !completes {
+            assert_eq!(case["detail"], "panel/tag: AmbiguousEffect");
+            assert_eq!(case["boot_ms"], timeout.min(20) + 35);
         }
     }
 }
@@ -1871,10 +2121,10 @@ fn decision_binding_fix_checks_exact_bytes_and_recompiles_through_cli() {
     success(lang(root, &["compile", "--json", "tag.afl"]));
 }
 
-fn paid_retry_suite(mock: Value, expect: Value) -> Value {
+fn simulated_call_suite(scenario: &str, mocks: Value, expect: Value) -> Value {
     serde_json::json!({
         "schema": "afl/sim-suite@1",
-        "scenario": "single.afl",
+        "scenario": scenario,
         "mocks_mode": "strict",
         "policy": {},
         "trust": {"owners": {}},
@@ -1882,10 +2132,30 @@ fn paid_retry_suite(mock: Value, expect: Value) -> Value {
             "name": "single simulated call",
             "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
             "inputs": {},
-            "mocks": {"paid_call": mock},
+            "mocks": mocks,
             "expect": expect
         }]
     })
+}
+
+const OFFLINE_ENV: &str = r#"schema = "afl-env/1"
+[runtime]
+max_slew_ppm = 1
+"#;
+
+fn provider_pin(id: &str, price: &str) -> String {
+    format!(
+        r#"
+[providers.{id}]
+backend = "offline-fixture"
+endpoint = "offline-fixture"
+model = "offline-fixture"
+reasoning_effort = "offline-fixture"
+max_attempt_cost_usd = {price}
+budget_enforcement = "hard"
+credential_ref = "offline-fixture"
+"#
+    )
 }
 
 #[test]
@@ -1915,19 +2185,6 @@ workflow paid_retry {
 "#,
     )
     .unwrap();
-    let environment = r#"schema = "afl-env/1"
-[runtime]
-max_slew_ppm = 1
-
-[providers.synthetic]
-backend = "offline-fixture"
-endpoint = "offline-fixture"
-model = "offline-fixture"
-reasoning_effort = "offline-fixture"
-max_attempt_cost_usd = PRICE
-budget_enforcement = "hard"
-credential_ref = "offline-fixture"
-"#;
     for (price, cents, with_env, timeout) in [
         ("2.50", Some(250), true, false),
         ("2.50", Some(250), true, true),
@@ -1957,32 +2214,41 @@ credential_ref = "offline-fixture"
         } else {
             serde_json::json!({"latency_ms": 1, "error": "retry_fixture"})
         };
-        let suite = paid_retry_suite(
-            mock,
+        let suite = simulated_call_suite(
+            "single.afl",
+            serde_json::json!({"paid_call": mock}),
             serde_json::json!({"status": "failed", "error_code": expect}),
         );
         std::fs::write(root.join("single.afl.sim.json"), suite.to_string()).unwrap();
-        let env = if cents.is_none() {
-            environment
-                .split("[providers.synthetic]")
-                .next()
-                .unwrap()
-                .to_owned()
-        } else {
-            environment.replace("PRICE", price)
-        };
+        let mut env = OFFLINE_ENV.to_owned();
+        if cents.is_some() {
+            env.push_str(&provider_pin("synthetic", price));
+        }
         std::fs::write(root.join("sim.env.toml"), env).unwrap();
         let mut args = vec!["test", "single.afl", "--json"];
         if with_env {
             args.extend(["--env", "sim.env.toml"]);
         }
         let report: Value = serde_json::from_str(&success(lang(root, &args))).unwrap();
-        valid(&validator("afl-sim-test-report-v1.json"), &report);
+        valid(&validator("afl-sim-test-report-v2.json"), &report);
         let case = &report["suites"][0]["cases"][0];
         assert_eq!(case["counts"]["effect_calls"], sends);
         assert_eq!(case["counts"]["agent_attempts"], sends);
         assert_eq!(case["counts"]["remote_mutations"], 0);
         assert_eq!(case["error_code"], expect);
+        let decimal = |cents| {
+            format!("{}.{:02}", cents / 100, cents % 100)
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_owned()
+        };
+        assert_eq!(case["cost"]["settled_ceiling_usd"], decimal(spent));
+        assert_eq!(
+            case["cost"]["outstanding_ceiling_usd"],
+            decimal(outstanding)
+        );
+        assert_eq!(case["cost"]["paid_budget_verified"], false);
+        assert_eq!(report["paid_budget_verified"], false);
         if sends < 3 {
             let detail = case["detail"].as_str().unwrap();
             if cents.is_some() {
@@ -1995,4 +2261,122 @@ credential_ref = "offline-fixture"
             }
         }
     }
+}
+
+#[test]
+fn simulation_verifies_a_shared_priced_budget_only_with_explicit_pins() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("shared.afl"),
+        r#"afl 1
+workflow shared_budget {
+  limits { max_active_wall: 1s, max_wall: 1s, max_cost_usd: 5 }
+  agent alpha {
+    provider: env.alpha
+    timeout: 10ms
+    read_only: true
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  agent beta {
+    provider: env.beta
+    timeout: 10ms
+    read_only: true
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    max_tokens: 100
+    on_overflow: fail
+  }
+  step read_one = agent.run(agent: alpha, context: ctx)
+  step read_two = agent.run(agent: beta, context: ctx)
+}
+"#,
+    )
+    .unwrap();
+    for (beta, settled, expected_refusal) in [
+        (Some("2.74"), "4.99", None),
+        (Some("2.75"), "5", None),
+        (Some("2.76"), "2.25", Some("max_cost_usd exceeded")),
+        (
+            Some("2.750000000000000001"),
+            "2.25",
+            Some("max_cost_usd exceeded"),
+        ),
+        (
+            None,
+            "2.25",
+            Some("missing max_attempt_cost_usd for provider beta"),
+        ),
+    ] {
+        let mut environment = OFFLINE_ENV.to_owned();
+        environment.push_str(&provider_pin("alpha", "2.25"));
+        if let Some(beta) = beta {
+            environment.push_str(&provider_pin("beta", beta));
+        }
+        std::fs::write(root.join("shared.env.toml"), environment).unwrap();
+        let response = json!({"blockers": 0, "summary": "local fixture"});
+        let verified = expected_refusal.is_none();
+        let (mocks, expect, starts) = if verified {
+            (
+                json!({"read_one": response, "read_two": response}),
+                json!({"status": "succeeded"}),
+                vec!["read_one", "read_two"],
+            )
+        } else {
+            (
+                json!({"read_one": response, "read_two": {}}),
+                json!({"status": "failed", "error_code": "E0701"}),
+                vec!["read_one"],
+            )
+        };
+        let suite = simulated_call_suite("shared.afl", mocks, expect);
+        std::fs::write(root.join("shared.afl.sim.json"), suite.to_string()).unwrap();
+        let args = ["test", "shared.afl", "--env", "shared.env.toml", "--json"];
+        let report: Value = serde_json::from_str(&success(lang(root, &args))).unwrap();
+        valid(&validator("afl-sim-test-report-v2.json"), &report);
+        assert_eq!(report["schema"], "afl/sim-test-report@2");
+        assert_eq!(report["cost_mode"], "pinned_ceilings");
+        assert_eq!(report["paid_budget_verified"], verified);
+        let case = &report["suites"][0]["cases"][0];
+        assert_eq!(case["counts"]["agent_attempts"], starts.len());
+        assert_eq!(case["counts"]["remote_mutations"], 0);
+        let started: Vec<_> = case["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["kind"] == "call_started")
+            .map(|event| event["step"].as_str().unwrap())
+            .collect();
+        assert_eq!(started, starts);
+        assert_eq!(
+            case["cost"],
+            json!({
+                "paid_budget_verified": verified,
+                "settled_ceiling_usd": settled,
+                "outstanding_ceiling_usd": "0"
+            })
+        );
+        assert_eq!(case["detail"].as_str(), expected_refusal);
+        let strict = lang(
+            root,
+            &[args.as_slice(), &["--require-verified-budget"]].concat(),
+        );
+        assert_eq!(strict.status.code(), Some(if verified { 0 } else { 3 }));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&strict.stdout).unwrap(),
+            report
+        );
+    }
+
+    let mut zero = OFFLINE_ENV.to_owned();
+    zero.push_str(&provider_pin("alpha", "0.0"));
+    std::fs::write(root.join("shared.env.toml"), zero).unwrap();
+    refuses(
+        lang(root, &["test", "shared.afl", "--env", "shared.env.toml"]),
+        3,
+        "invalid provider binding `alpha`",
+    );
 }

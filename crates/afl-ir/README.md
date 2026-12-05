@@ -104,13 +104,39 @@ af lang check quick_pr_check.afl \
   --env afl.env.example.toml
 ```
 
-The starter [policy](../../schemas/afl-policy-v9.json) declares allowlists
-and bounds. It sets `max_dev_rounds = 3` and `max_research_experiments = 6`.
+The frozen language design at `1c524b83f` assigns the first policy wire identity
+`afl/policy@9`. The AF v0.15.3 release commit
+`b8e1b92a56ffb6e3a066fb3934c55b58c0d5647a` predates the
+[policy schema](../../schemas/afl-policy-v9.json). The version-9 shape in
+the RC1 worktree is the initial policy contract. The schema checks the
+document shape and integer representation. The verifier requires each integer
+key to name a bounded integer declared by the workflow, with a value inside its
+declared range.
+
+The generated quickstart accepts the full `afl-policy.example.toml`. For
+the reference workflows, make two copies of that file and keep the shared
+allowlists. In `issue-policy.toml`, keep `max_dev_rounds = 3` and delete
+`max_research_experiments`. In `research-policy.toml`, keep
+`max_research_experiments = 6` and delete `max_dev_rounds`.
+
+```sh
+af lang validate af-dev-issue.afl --policy issue-policy.toml
+af lang compile af-dev-issue.afl --policy issue-policy.toml > af-dev-issue.ir.json
+af lang validate af-dev-issue.ir.json --policy issue-policy.toml
+af lang validate autoresearch.afl --policy research-policy.toml
+```
+
+Each reference workflow refuses the other workflow's integer. The issue
+workflow also refuses `max_dev_rounds = 4`, and the research workflow
+refuses `max_research_experiments = 12`. With the scoped value of 6, the full
+research blueprint passes policy admission and reaches `E0901` for deferred
+language features. The same declaration can be checked in portable IR when
+used in an RC1 workflow.
+
 The [environment](../../schemas/afl-env-v1.json) describes operational
-bindings without resolving credentials. The policy schema checks the document
-shape and integer representation. Each additional integer key must name a
-bounded integer declared by the workflow, and its value must fit that range. Owners and package constraints remain
-symbolic until supplied through an authenticated `afl-trust/1` document.
+bindings without resolving credentials. Owners and package constraints
+remain symbolic until supplied through an authenticated `afl-trust/1`
+document.
 
 Pass `--trust FILE` to any of the three commands to apply concrete trust. A
 root-controlled `/etc/af/host-admission.toml` can supply the `[anchor]` with
