@@ -194,11 +194,15 @@ fn platform_command(program: &Path) -> Result<Command, Error> {
 
 #[cfg(target_os = "macos")]
 fn platform_overlay(program: &Path, tree: &Path, vendor: Option<&Path>) -> Result<Command, Error> {
+    // Git opens /dev/null read-write and resolves the working directory via its
+    // ancestors. Allow lookup of those directories without exposing their data.
     const PROFILE: &str = r#"
 (version 1)
 (deny default)
 (allow file-read* file-test-existence (literal (param "WORKER") "/dev/null")
                   (subpath "/usr/lib" "/System/Library" (param "TREE") (param "VENDOR")))
+(allow file-read-metadata file-test-existence (path-ancestors (param "TREE")))
+(allow file-write-data (literal "/dev/null"))
 (allow file-write* (subpath (param "TREE")))
 (allow process-exec (literal (param "WORKER")))
 (deny network*)

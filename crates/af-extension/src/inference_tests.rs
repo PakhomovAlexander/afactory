@@ -317,16 +317,19 @@ fn private_socket_delivers_service_bytes_and_stops_on_cancellation() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn native_confined_harness_receives_inference() {
     let (_dir, binary) = native_harness();
+    let required = std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_some();
     let probe = confinement::command(&binary)
         .unwrap()
         .arg("--probe")
         .output();
     match probe {
-        Err(error) if cfg!(target_os = "linux") && error.kind() == ErrorKind::NotFound => {
+        Err(error)
+            if !required && cfg!(target_os = "linux") && error.kind() == ErrorKind::NotFound =>
+        {
             eprintln!("native inference fixture unavailable: Bubblewrap is absent");
             return;
         }
-        Ok(ref output) if !output.status.success() => {
+        Ok(ref output) if !required && !output.status.success() => {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if stderr.contains("sandbox_apply: Operation not permitted")
                 || (stderr.contains("bwrap:")
@@ -339,17 +342,23 @@ fn native_confined_harness_receives_inference() {
         }
         _ => {}
     }
+    let probe = probe.expect("start native launcher probe");
     assert!(
-        probe.unwrap().status.success(),
-        "native launcher probe failed"
+        probe.status.success(),
+        "native launcher probe failed: {} {}",
+        probe.status,
+        String::from_utf8_lossy(&probe.stderr)
     );
-    exchange(
-        &binary,
-        |connector, invocation, permit, transport| {
-            connector.invoke_inference(invocation, vec![], permit, transport)
-        },
-        false,
-    );
+    for cancel in [false, true] {
+        exchange(
+            &binary,
+            |connector, invocation, permit, transport| {
+                connector.invoke_inference(invocation, vec![], permit, transport)
+            },
+            cancel,
+        );
+    }
+    eprintln!("native inference exchanged service bytes and cancelled a pending response");
 }
 
 #[test]

@@ -72,7 +72,7 @@ impl Connector {
         permit: InferencePermit,
         transport: &mut dyn InferenceTransport,
     ) -> Result<Value, Error> {
-        self.0
+        self.subprocess
             .invoke_inference(invocation, mounts, permit, transport)
     }
 

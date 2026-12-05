@@ -2,12 +2,9 @@
 
 mod broker;
 mod confinement;
-<<<<<<< 55f7873b41fbca29eef22571da1a503232df52e6
+mod inference;
 #[cfg(unix)]
 pub use confinement::{OverlayInvocation, OverlayOutput};
-=======
-mod inference;
->>>>>>> 6f991cda42e95092f5ac517dfa3086c420821903
 pub mod protocol;
 #[cfg(unix)]
 mod rpc_fd;

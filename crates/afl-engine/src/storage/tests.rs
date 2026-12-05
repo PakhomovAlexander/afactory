@@ -482,15 +482,18 @@ fn live_store_follows_its_directory_after_rename() {
 #[cfg(target_os = "linux")]
 #[test]
 fn read_only_main_is_refused_while_sqlite_has_a_writable_handle() {
-    if nix::unistd::geteuid().is_root() {
-        return; // A privileged opener can write despite the file mode.
-    }
     let fixture = tempdir().unwrap();
     let path = fixture.path().join("store.sqlite");
     let mut store = Store::create(&path).unwrap();
     store.record_run("first", &header()).unwrap();
+    let metadata = fs::symlink_metadata(&path).unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
     // SQLite can retain the closed peer's writable descriptor to preserve locks.
     drop(Store::open(&path).unwrap());
+    if nix::unistd::geteuid().is_root() {
+        return; // A privileged opener can write despite the file mode.
+    }
     fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
     let before = fingerprint(fixture.path());
     assert!(matches!(

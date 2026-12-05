@@ -38,7 +38,6 @@ When a call declares any native mounts, a one-byte `M` marker carrying the order
 buffering past it, then receives the descriptors in `ancillary_index` order with
 `receive_descriptors`. The child receives no host pathname for these mounts.
 
-<<<<<<< 55f7873b41fbca29eef22571da1a503232df52e6
 ## Local checks and sealing
 
 The trusted host can install an `Overlay` on the connector with admitted descriptors
@@ -76,11 +75,13 @@ removes the temporary Git metadata before launching the check. The caller
 selects a named profile. The host fixes the executable and arguments and may
 provide a pinned, read-only Cargo cache for offline checks. Linux uses
 Bubblewrap's isolated filesystem, network and PID namespaces. macOS uses a
-no-network Seatbelt profile with only the executable, system runtime, writable
-overlay and optional read-only cache accessible. macOS profiles run a single
-process. All commands share the call's deadline and cancellation, and each
-call disposes of its overlay after settlement.
-=======
+no-network Seatbelt profile with the executable, system runtime, writable
+overlay and optional read-only cache. Git needs metadata lookup on the overlay's
+ancestors to resolve its working directory and read-write access to the literal
+`/dev/null` device. macOS profiles run a single process. All commands share the
+call's deadline and cancellation, and each call disposes of its overlay after
+settlement.
+
 ## Authenticated inference
 
 `af_connector::Connector::invoke_inference` runs one admitted
@@ -128,14 +129,14 @@ transport diagnostics are sent to the child.
 The local fixture uses a native child and a disposable host-owned Unix protocol
 service. It checks the exact authenticated request, the service's one commit,
 actual response bytes, stale and consumed permit denial, and cancellation while
-the response is pending. The real launcher case requires native confinement.
-When a surrounding sandbox blocks nested confinement, the independent socket
-fixture still exercises the broker and the native launcher probe reports its
-refusal. This fixture establishes no live Provider or HTTPS service result.
+the response is pending. When a surrounding sandbox blocks nested confinement,
+the independent socket fixture still exercises the broker and the native
+launcher probe reports its refusal. On a host with native confinement, set
+`AF_REQUIRE_OVERLAY_CONFINEMENT=1` to require both the real inference exchange
+and the real Git overlay checks. The inference fixture uses zero live Providers.
 
 The original pure and read-only calls retain their ABI. Unbound
 `@std/agent.run@1` is refused before subprocess launch, including when a custom
 operation table declares that name. The legacy Task adapters use Codex `exec`,
 Claude stream JSON, Pi SDK and Antigravity stream JSON. Connecting their real
 Provider routes to the broker remains separate work.
->>>>>>> 6f991cda42e95092f5ac517dfa3086c420821903

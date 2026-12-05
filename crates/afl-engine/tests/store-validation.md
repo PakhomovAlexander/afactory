@@ -4,8 +4,10 @@ AFL retains the admitted parent directory while SQLite holds the Store open. Its
 VFS keeps the directory anchor in SQLite's path and verifies the main file's open descriptor.
 The bundled Unix VFS supplies POSIX locking, live shared memory and no-follow leaf opens.
 
-On Linux, admission checks the held directory for a read-only mount and verifies write access to
-the main file before opening a writable connection. Linux `/proc/self/fdinfo` supplies the
+On Linux, admission checks the held directory for a read-only mount and checks the main file
+relative to that directory with effective credentials and final-component no-follow semantics.
+The Linux raw backend uses `faccessat2` for those flags and refuses admission if the kernel
+does not support them together. Linux `/proc/self/fdinfo` supplies the
 mount ID of the held descriptor. A shared directory handle is scoped to its mount, device and
 inode. Handles for the same directory on different writable mounts have separate descriptors that
 stay live while the directory is in use, because SQLite can retain the first opener's SHM path.
@@ -42,9 +44,9 @@ tree and was entered through its physical path.
 mkdir -p target/afl-store-mac-tmp
 export AF_CHECK_SCRATCH="$PWD/target/afl-store-mac-tmp"
 TMPDIR="$AF_CHECK_SCRATCH" cargo nextest run --workspace --locked --profile ci \
-  -E 'binary_id(afl-engine::storage) | (package(afl-engine) & test(/^storage::/))'
+  -E 'package(afl-engine) & test(/^storage::/)'
 TMPDIR="${AF_CHECK_SCRATCH#/private}" cargo nextest run --workspace --locked --profile ci \
-  -E 'binary_id(afl-engine::storage) | (package(afl-engine) & test(/^storage::/))'
+  -E 'package(afl-engine) & test(/^storage::/)'
 ```
 
 On Linux use the same filter with the writable temporary directory supplied by the runner.
@@ -62,7 +64,7 @@ selection in that container with the same pinned toolchain and nextest profile.
 ```sh
 AFL_TEST_STORE_RW=/rw AFL_TEST_STORE_RO=/ro AFL_TEST_STORE_PEER=/peer \
   cargo nextest run --workspace --locked --profile ci --run-ignored ignored-only \
-  -E 'binary_id(afl-engine::storage) & test(=linux_bind_mounts_preserve_store_authority)'
+  -E 'package(afl-engine) & test(=storage::tests::linux_bind_mounts_preserve_store_authority)'
 ```
 
 ## Stage 0 compatibility fixture
