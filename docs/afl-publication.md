@@ -28,10 +28,49 @@ the mutation again.
 The GitHub REST adapter opens a PR using a host-injected HTTPS transport and an
 exclusive Git head ref created with a zero-OID lease. It checks the base before
 and after ref creation and requires exact PR identity and body on reconciliation.
-It refuses merges with `UnsupportedAtomicBaseCas`. A host merge adapter must
-atomically compare both the original base and PR head, enforce branch protection
-and return operation-specific completion evidence. A REST merge guarded only by
-the head SHA does not satisfy that contract.
+
+## GitHub merge on the publication host
+
+Use `af lang merge` on the separate publication account with its installed
+`gh auth login` for github.com. The command uses the host login and clears
+inherited token variables. The host provisions a dedicated repository-scoped
+GitHub identity with write access and no branch protection or ruleset bypass.
+Use this identity exclusively for this repository's AFL merge dispatches and use
+the same private Store for all of them. The Store binds the settled opening
+receipt to one merge effect and the authenticated identity.
+
+The command takes the evidence inputs from `af lang run-report verify`, plus
+the private Store, the selected merge consumer frame and PR number, the
+Store's prepared decision, the detached signed decision JSON, and the admitted
+merge login. Prepare the decision through the publication API using the
+verified run. The Store must also contain the settled opening receipt.
+
+```sh
+af lang merge pr-body.md --repo . --source workflow.afl --ir workflow.ir.json \
+  --repository owner/repo --base-branch main --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" \
+  --pin-digest "$PIN_DIGEST" --trust /operator/afl-trust.toml \
+  --trust-anchor /operator/trust-anchor.json --revoked /operator/revoked.json \
+  --publisher-key /operator/publisher.pub --publisher-login publication-bot \
+  --store /operator/afl.sqlite --consumer-frame fk1:merge --pull-request 42 \
+  --prepared /operator/prepared.json --signed /operator/signed.json --merge-login merge-bot
+```
+
+The adapter verifies the exact same-repository PR, full contributor identities,
+passed PR requirements and that the approved head is a fast-forward of the
+approved base. GitHub's [atomic `updateRefs` mutation][update-refs] guards both
+refs with `beforeOid` and advances only the base, with `force: false`. The
+repository's ref-update protections remain in force. Queue and pull-request-only
+rulesets, unsupported GraphQL fields and definitive permission refusals return
+`UnsupportedAtomicBaseCas`.
+
+A receipt requires the exact merged PR and current base commit, backed by an
+authenticated [repository activity][activity] entry recording the approved
+old and new OIDs on that branch under the dedicated login. If the response is
+lost or the activity is delayed, repeat the same command to reconcile. An
+uncertain result stays ambiguous until the required observations are available.
+
+[update-refs]: https://docs.github.com/en/graphql/reference/git#updaterefs
+[activity]: https://docs.github.com/en/rest/repos/repos#list-repository-activities
 
 ## Offline report tooling
 

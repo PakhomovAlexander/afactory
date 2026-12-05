@@ -130,6 +130,12 @@ pub trait Remote {
         Err(Error::UnsupportedAtomicBaseCas)
     }
 
+    /// Stable identity of the dedicated host actor, when the service
+    /// attributes recovery evidence to that actor.
+    fn merge_identity(&mut self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Atomically compare base and PR head, enforce branch requirements and
     /// advance the base to the approved head. REST merge alone cannot do this.
     fn merge_cas(&mut self, _mutation: &MergeMutation) -> Result<()> {
@@ -540,6 +546,9 @@ impl Publication<'_> {
                 return serde_json::from_slice(&bytes)
                     .map_err(|_| Error::Invalid("effect receipt"));
             }
+            if let Target::Merge { report, .. } = self.target {
+                report.check_merge_claim(store, &idem, remote.merge_identity()?.as_deref())?;
+            }
             return settle(store, &request, dispatch.mutation.lookup(remote)?);
         }
 
@@ -612,6 +621,14 @@ impl Publication<'_> {
             .effect(&key)?
             .ok_or(Error::Invalid("missing reservation"))?
             .0;
+        if let Target::Merge { report, .. } = self.target {
+            let actor = remote.merge_identity()?;
+            if reservation == Reservation::Send {
+                report.claim_merge(store, &request.idempotency_key, actor.as_deref())?;
+            } else {
+                report.check_merge_claim(store, &request.idempotency_key, actor.as_deref())?;
+            }
+        }
         if reservation == Reservation::Send {
             dispatch.mutation.send(remote).or_else(uncertain)?;
         }

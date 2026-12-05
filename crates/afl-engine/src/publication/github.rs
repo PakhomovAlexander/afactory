@@ -1,4 +1,4 @@
-//! GitHub REST open adapter. A host supplies scoped credentials and transport.
+//! GitHub publication adapter. A host supplies scoped credentials and transport.
 
 use super::*;
 use serde_json::{Value, json};
@@ -9,6 +9,11 @@ pub trait GitHubIo {
     fn get(&mut self, endpoint: &str) -> Result<Value>;
     fn post(&mut self, endpoint: &str, body: &Value) -> Result<Value>;
     fn publisher_login(&mut self) -> Result<String>;
+
+    /// The independently admitted, dedicated actor for this repository's merge effects.
+    fn merge_actor(&mut self) -> Result<String> {
+        Err(Error::UnsupportedAtomicBaseCas)
+    }
 
     /// The authenticated issue author and complete edit history, as observed
     /// by the host issue reader. An unavailable history must fail closed.
@@ -62,8 +67,6 @@ impl<'a, T: GitHubIo> GitHub<'a, T> {
                 head_sha: field("/head/sha")?.into(),
             },
             author_login: field("/user/login")?.into(),
-            // This REST adapter supports opening and exact open lookup. It
-            // refuses merge before using a PR contributor set.
             contributor_logins: BTreeSet::new(),
             head_ref: format!("refs/heads/{}", field("/head/ref")?),
             body: field("/body")?.into(),
@@ -85,6 +88,191 @@ impl<'a, T: GitHubIo> GitHub<'a, T> {
         }
         oid.map(str::to_owned).ok_or(Error::AmbiguousEffect)
     }
+
+    fn read_pr(&mut self, number: i64) -> Result<Value> {
+        if number <= 0 {
+            return Err(Error::WrongPullRequest);
+        }
+        let value = self
+            .io
+            .get(&format!("repos/{}/pulls/{number}", self.repository))?;
+        if value["number"].as_i64() != Some(number) {
+            return Err(Error::WrongPullRequest);
+        }
+        Ok(value)
+    }
+
+    fn graph(&mut self, query: &str, variables: Value) -> Result<Value> {
+        let response = self
+            .io
+            .post("graphql", &json!({"query": query, "variables": variables}))?;
+        match response.get("errors") {
+            None => {}
+            Some(Value::Array(errors)) if errors.is_empty() => {}
+            Some(Value::Array(errors))
+                if (response["data"].is_null()
+                    || response.pointer("/data/updateRefs") == Some(&Value::Null))
+                    && !errors.is_empty()
+                    && errors.iter().all(|error| {
+                        matches!(error["type"].as_str(), Some("FORBIDDEN"))
+                            || error.pointer("/extensions/code").and_then(Value::as_str)
+                                == Some("undefinedField")
+                    }) =>
+            {
+                return Err(Error::UnsupportedAtomicBaseCas);
+            }
+            _ => return Err(Error::AmbiguousEffect),
+        }
+        response
+            .get("data")
+            .filter(|value| value.is_object())
+            .cloned()
+            .ok_or(Error::AmbiguousEffect)
+    }
+
+    fn merge_view(&mut self, pr: &PullRequest) -> Result<Value> {
+        let (owner, name) = self
+            .repository
+            .split_once('/')
+            .ok_or(Error::WrongPullRequest)?;
+        let data = self.graph(
+            "query AfMergeView($owner:String!, $name:String!, $number:Int!) {
+                repository(owner:$owner, name:$name) {
+                    id nameWithOwner viewerPermission
+                    pullRequest(number:$number) {
+                        number baseRefName baseRefOid headRefName headRefOid
+                        state isDraft mergeStateStatus
+                        commits(first:100) {
+                            totalCount pageInfo { hasNextPage }
+                            nodes { commit {
+                                oid committer { user { login } }
+                                authors(first:100) {
+                                    totalCount pageInfo { hasNextPage }
+                                    nodes { user { login } }
+                                }
+                            } }
+                        }
+                    }
+                }
+            }",
+            json!({"owner": owner, "name": name, "number": pr.number}),
+        )?;
+        let repo = &data["repository"];
+        let observed = &repo["pullRequest"];
+        if repo["nameWithOwner"] != self.repository
+            || observed["number"].as_i64() != Some(pr.number)
+            || observed["baseRefName"] != pr.subject.base_branch
+            || observed["headRefName"].as_str() != pr.head_ref.strip_prefix("refs/heads/")
+        {
+            return Err(Error::WrongPullRequest);
+        }
+        if observed["baseRefOid"] != pr.subject.base_sha {
+            return Err(Error::BaseMoved);
+        }
+        if observed["headRefOid"] != pr.subject.head_sha {
+            return Err(Error::HeadMoved);
+        }
+        Ok(repo.clone())
+    }
+
+    fn matching_pushes(&mut self, subject: &Subject, actor: &str) -> Result<usize> {
+        let reference = format!("refs/heads/{}", subject.base_branch);
+        let activity = self.io.get(&format!(
+            "repos/{}/activity?ref={}&actor={}&activity_type=push&per_page=100",
+            self.repository,
+            encode(&reference),
+            encode(actor),
+        ))?;
+        let entries = activity.as_array().ok_or(Error::AmbiguousEffect)?;
+        Ok(entries
+            .iter()
+            .filter(|entry| {
+                entry["ref"] == reference
+                    && entry["before"] == subject.base_sha
+                    && entry["after"] == subject.head_sha
+                    && entry["push_type"] == "normal"
+                    && entry.pointer("/pusher/login").and_then(Value::as_str) == Some(actor)
+                    && entry["id"].as_u64().is_some_and(|id| id > 0)
+            })
+            .count())
+    }
+
+    fn merge_preflight(&mut self, pr: &PullRequest) -> Result<String> {
+        self.scope(&pr.subject)?;
+        let source = pr
+            .head_ref
+            .strip_prefix("refs/heads/")
+            .ok_or(Error::WrongPullRequest)?;
+        if !pr.open || source == pr.subject.base_branch || pr.subject.head_sha.len() != 40 {
+            return Err(Error::UnsupportedAtomicBaseCas);
+        }
+        let actor = self.io.merge_actor()?;
+        if self.base(&pr.subject)? != pr.subject.base_sha {
+            return Err(Error::BaseMoved);
+        }
+        if self.ref_oid(source)? != pr.subject.head_sha {
+            return Err(Error::HeadMoved);
+        }
+        let response = self.read_pr(pr.number)?;
+        let live = self.parse(&response)?;
+        let mut expected = pr.clone();
+        expected.contributor_logins.clear();
+        if live != expected {
+            return Err(Error::WrongPullRequest);
+        }
+        let repo = self.merge_view(pr)?;
+        let view = &repo["pullRequest"];
+        if repo["viewerPermission"] != "WRITE" {
+            return Err(Error::UnsupportedAtomicBaseCas);
+        }
+        if view["state"] != "OPEN"
+            || view["isDraft"] != false
+            || view["mergeStateStatus"] != "CLEAN"
+        {
+            return Err(Error::RequiredChecksUnmet);
+        }
+        if contributors(view, &pr.subject.head_sha)? != pr.contributor_logins {
+            return Err(Error::WrongPullRequest);
+        }
+
+        let rules = self.io.get(&format!(
+            "repos/{}/rules/branches/{}",
+            self.repository,
+            encode(&pr.subject.base_branch),
+        ))?;
+        for rule in rules.as_array().ok_or(Error::UnsupportedAtomicBaseCas)? {
+            match rule["type"].as_str() {
+                None | Some("merge_queue" | "pull_request") => {
+                    return Err(Error::UnsupportedAtomicBaseCas);
+                }
+                _ => {}
+            }
+        }
+        if self.matching_pushes(&pr.subject, &actor)? != 0 {
+            return Err(Error::AmbiguousEffect);
+        }
+        let comparison = self.io.get(&format!(
+            "repos/{}/compare/{}...{}",
+            self.repository, pr.subject.base_sha, pr.subject.head_sha,
+        ))?;
+        if comparison["status"] != "ahead"
+            || comparison
+                .pointer("/base_commit/sha")
+                .and_then(Value::as_str)
+                != Some(&pr.subject.base_sha)
+            || comparison
+                .pointer("/merge_base_commit/sha")
+                .and_then(Value::as_str)
+                != Some(&pr.subject.base_sha)
+        {
+            return Err(Error::Invalid("GitHub fast-forward evidence"));
+        }
+        repo["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .ok_or(Error::AmbiguousEffect)
+    }
 }
 
 impl<T: GitHubIo> Remote for GitHub<'_, T> {
@@ -104,8 +292,11 @@ impl<T: GitHubIo> Remote for GitHub<'_, T> {
         if repository != self.repository || number <= 0 {
             return Err(Error::WrongPullRequest);
         }
-        let value = self.io.get(&format!("repos/{repository}/pulls/{number}"))?;
-        self.parse(&value)
+        let value = self.read_pr(number)?;
+        let mut pr = self.parse(&value)?;
+        let view = self.merge_view(&pr)?;
+        pr.contributor_logins = contributors(&view["pullRequest"], &pr.subject.head_sha)?;
+        Ok(pr)
     }
 
     fn find_open(&mut self, target: &OpenMutation) -> Result<Option<PullRequest>> {
@@ -155,6 +346,115 @@ impl<T: GitHubIo> Remote for GitHub<'_, T> {
         self.io.post(&endpoint, &body)?;
         Ok(())
     }
+
+    fn check_merge(&mut self, pr: &PullRequest) -> Result<()> {
+        self.merge_preflight(pr).map(|_| ())
+    }
+
+    fn merge_identity(&mut self) -> Result<Option<String>> {
+        self.io.merge_actor().map(Some)
+    }
+
+    fn merge_cas(&mut self, target: &MergeMutation) -> Result<()> {
+        if !af_contracts::is_digest(&target.idempotency_key) {
+            return Err(Error::Invalid("GitHub effect identity"));
+        }
+        let pr = &target.pr;
+        let repository_id = self.merge_preflight(pr)?;
+        let subject = &pr.subject;
+        let data = self.graph(
+            "mutation AfMerge($input:UpdateRefsInput!) {
+                updateRefs(input:$input) { clientMutationId }
+            }",
+            json!({"input": {
+                "repositoryId": repository_id,
+                "clientMutationId": target.idempotency_key,
+                "refUpdates": [
+                    {"name": pr.head_ref, "beforeOid": subject.head_sha, "afterOid": subject.head_sha, "force": false},
+                    {"name": format!("refs/heads/{}", subject.base_branch),
+                     "beforeOid": subject.base_sha, "afterOid": subject.head_sha, "force": false}
+                ]
+            }}),
+        )?;
+        if data
+            .pointer("/updateRefs/clientMutationId")
+            .and_then(Value::as_str)
+            != Some(&target.idempotency_key)
+        {
+            return Err(Error::AmbiguousEffect);
+        }
+        Ok(())
+    }
+
+    fn find_merge(&mut self, target: &MergeMutation) -> Result<Option<MergeMutation>> {
+        let pr = &target.pr;
+        let subject = &pr.subject;
+        self.scope(subject)?;
+        let actor = self.io.merge_actor()?;
+        let response = self
+            .read_pr(pr.number)
+            .map_err(|_| Error::AmbiguousEffect)?;
+        let observed = self.parse(&response).map_err(|_| Error::AmbiguousEffect)?;
+        if response["state"] != "closed"
+            || observed.number != pr.number
+            || observed.subject.repository != subject.repository
+            || observed.subject.base_branch != subject.base_branch
+            || observed.subject.head_sha != subject.head_sha
+            || observed.author_login != pr.author_login
+            || observed.head_ref != pr.head_ref
+            || observed.body != pr.body
+            || response["merged"] != true
+            || response["merge_commit_sha"] != subject.head_sha
+            || self.base(subject)? != subject.head_sha
+        {
+            return Ok(None);
+        }
+
+        // The exact authenticated branch transition must be attributable to the
+        // dedicated publisher. A merged PR or reachability alone is insufficient.
+        let matches = self.matching_pushes(subject, &actor)?;
+        Ok((matches == 1).then(|| target.clone()))
+    }
+}
+
+fn complete_nodes(connection: &Value) -> Result<&[Value]> {
+    let nodes = connection["nodes"]
+        .as_array()
+        .ok_or(Error::AmbiguousEffect)?;
+    if connection.pointer("/pageInfo/hasNextPage") != Some(&Value::Bool(false))
+        || connection["totalCount"].as_u64() != Some(nodes.len() as u64)
+        || nodes.is_empty()
+    {
+        return Err(Error::Invalid("incomplete GitHub contributors"));
+    }
+    Ok(nodes)
+}
+
+fn contributors(view: &Value, head: &str) -> Result<BTreeSet<String>> {
+    let mut logins = BTreeSet::new();
+    let mut includes_head = false;
+    for node in complete_nodes(&view["commits"])? {
+        let commit = &node["commit"];
+        let oid = commit["oid"]
+            .as_str()
+            .filter(|oid| git::oid(oid))
+            .ok_or(Error::AmbiguousEffect)?;
+        includes_head |= oid == head;
+        for person in
+            std::iter::once(&commit["committer"]).chain(complete_nodes(&commit["authors"])?)
+        {
+            let login = person
+                .pointer("/user/login")
+                .and_then(Value::as_str)
+                .filter(|login| !login.is_empty())
+                .ok_or(Error::Invalid("unresolved GitHub contributor"))?;
+            logins.insert(login.to_owned());
+        }
+    }
+    if !includes_head {
+        return Err(Error::HeadMoved);
+    }
+    Ok(logins)
 }
 
 fn open_branch(target: &OpenMutation) -> Result<&str> {

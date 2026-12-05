@@ -269,6 +269,44 @@ impl VerifiedReport {
         Ok(())
     }
 
+    fn merge_claim(&self, effect: &str, actor: Option<&str>) -> Result<(FrameKey, String)> {
+        let frame = FrameKey::new(format!(
+            "fk1:git-merge-claim/v1/{}",
+            self.report.payload.effect_id
+        ))?;
+        let binding = digest(&canonical(&(effect, actor))?);
+        Ok((frame, binding))
+    }
+
+    /// Only one merge effect can own the branch transition for this opening
+    /// receipt. The dedicated actor is part of that private, immutable claim.
+    pub(super) fn claim_merge(
+        &self,
+        store: &mut Store,
+        effect: &str,
+        actor: Option<&str>,
+    ) -> Result<()> {
+        let (frame, binding) = self.merge_claim(effect, actor)?;
+        Ok(store.record_checkpoint(&self.report.payload.run.run_id, &frame, binding.as_bytes())?)
+    }
+
+    pub(super) fn check_merge_claim(
+        &self,
+        store: &Store,
+        effect: &str,
+        actor: Option<&str>,
+    ) -> Result<()> {
+        let (frame, binding) = self.merge_claim(effect, actor)?;
+        if store
+            .checkpoint(&self.report.payload.run.run_id, &frame)?
+            .as_deref()
+            != Some(binding.as_bytes())
+        {
+            return Err(Error::AmbiguousEffect);
+        }
+        Ok(())
+    }
+
     pub(super) fn body(&self) -> Result<String> {
         self.report.body()
     }

@@ -547,6 +547,14 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ("af lang check", READS),
     ("af lang compile", READS),
     ("af lang init", writes(&[(Files, None)])),
+    (
+        "af lang merge",
+        Effects {
+            tokens: Tokens::Free,
+            writes: &[(Store, None), (Remote, None)],
+            human: &[(Approval, None)],
+        },
+    ),
     ("af lang pkg lock", writes(&[(Files, None)])),
     ("af lang run-report attach", READS),
     ("af lang run-report preimage", READS),

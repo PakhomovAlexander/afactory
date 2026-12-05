@@ -1,4 +1,4 @@
-//! Source-only AFL commands. Dispatch before self-management and storage setup.
+//! AFL source and host publication commands. Dispatch before self-management and storage setup.
 
 use std::path::PathBuf;
 
@@ -6,6 +6,7 @@ use afl_ir::package::{self, LoadError, LockMode};
 use clap::{Args, Subcommand, ValueEnum};
 
 mod config;
+mod github;
 mod run_report;
 mod scaffold;
 
@@ -24,6 +25,8 @@ pub(crate) enum Command {
     Check(SourceArgs),
     /// Verify and emit identity IR with its source map
     Compile(SourceArgs),
+    /// Apply or reconcile a prepared and signed GitHub merge on the publication host
+    Merge(Box<run_report::Merge>),
     /// Create and verify portable signed AFL publication evidence
     RunReport {
         #[command(subcommand)]
@@ -82,6 +85,7 @@ pub(crate) fn run(command: &Command) -> i32 {
         Command::Check(args) => verify(args, "check"),
         Command::Validate(args) => verify(args, "validate"),
         Command::Compile(args) => verify(args, "compile"),
+        Command::Merge(args) => run_report::merge(args),
         Command::RunReport { command } => run_report::run(command),
     }
 }

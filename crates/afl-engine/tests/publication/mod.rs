@@ -1,8 +1,7 @@
 use super::*;
 use afl_engine::publication::{
-    Approval, Check, Error as PublicationError, GateEvidence, GitHub, GitHubIo, MergeMutation,
-    OpenMutation, Pin, Publication, Publisher, PullRequest, Receipt, Remote, RunReport, Subject,
-    Target, Verification, inspect_diff,
+    Approval, Check, Error as PublicationError, GateEvidence, GitHub, GitHubIo, Pin, Publication,
+    Publisher, Receipt, RunReport, Subject, Target, Verification, inspect_diff,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -15,6 +14,7 @@ use std::{
 const SOURCE: &[u8] = b"fixture workflow source";
 const IR: &[u8] = b"fixture verified IR";
 const BOT: &str = "publication-bot";
+const MERGE_BOT: &str = "merge-bot";
 
 fn hash(bytes: &[u8]) -> String {
     format!(
@@ -42,6 +42,8 @@ struct Service {
     subject: Subject,
     checks: bool,
     move_base: bool,
+    move_head: bool,
+    supports_cas: bool,
     kill: bool,
 }
 
@@ -79,6 +81,35 @@ impl GitHubIo for Service {
                 json!([])
             });
         }
+        if endpoint.contains("/rules/branches/") {
+            return Ok(if self.supports_cas {
+                json!([])
+            } else {
+                json!([{"type": "merge_queue"}])
+            });
+        }
+        if endpoint.contains("/compare/") {
+            assert!(endpoint.ends_with(&format!(
+                "{}...{}",
+                self.subject.base_sha, self.subject.head_sha
+            )));
+            return Ok(json!({
+                "status": "ahead",
+                "base_commit": {"sha": self.subject.base_sha},
+                "merge_base_commit": {"sha": self.subject.base_sha},
+            }));
+        }
+        if endpoint.contains("/activity?") {
+            assert!(
+                endpoint.contains("ref=refs%2Fheads%2Fmain&actor=merge-bot&activity_type=push")
+            );
+            let activity = self.directory.join("activity.json");
+            return Ok(if activity.exists() {
+                serde_json::from_slice(&fs::read(activity).unwrap()).unwrap()
+            } else {
+                json!([])
+            });
+        }
         assert!(
             endpoint.ends_with("/pulls/42") || endpoint.ends_with("/pulls/43"),
             "{endpoint}"
@@ -87,6 +118,14 @@ impl GitHubIo for Service {
     }
 
     fn post(&mut self, endpoint: &str, body: &Value) -> Result<Value, PublicationError> {
+        if endpoint == "graphql" {
+            let query = body["query"].as_str().unwrap();
+            if query.contains("query AfMergeView") {
+                return Ok(self.merge_view(&body["variables"]));
+            }
+            assert!(query.contains("updateRefs(input:$input)"));
+            return self.update_refs(&body["variables"]["input"]);
+        }
         assert!(endpoint.ends_with("/pulls"));
         let branch = body["head"].as_str().unwrap();
         let sha = git(
@@ -113,6 +152,10 @@ impl GitHubIo for Service {
         Ok(BOT.into())
     }
 
+    fn merge_actor(&mut self) -> Result<String, PublicationError> {
+        Ok(MERGE_BOT.into())
+    }
+
     fn issue_actors(
         &mut self,
         repo: &str,
@@ -131,62 +174,68 @@ impl GitHubIo for Service {
     }
 }
 
-impl Remote for Service {
-    fn base(&mut self, subject: &Subject) -> Result<String, PublicationError> {
-        GitHub::new(REPO, self).base(subject)
+impl Service {
+    fn merge_view(&self, variables: &Value) -> Value {
+        assert_eq!(variables["number"], 42);
+        assert_eq!(
+            format!(
+                "{}/{}",
+                variables["owner"].as_str().unwrap(),
+                variables["name"].as_str().unwrap()
+            ),
+            REPO
+        );
+        let pr = self.pr();
+        let actor = json!({"user": {"login": BOT}});
+        json!({"data": {"repository": {
+            "id": "fixture-repo", "nameWithOwner": REPO, "viewerPermission": "WRITE",
+            "pullRequest": {
+                "number": 42,
+                "baseRefName": pr["base"]["ref"], "baseRefOid": pr["base"]["sha"],
+                "headRefName": pr["head"]["ref"], "headRefOid": pr["head"]["sha"],
+                "state": "OPEN", "isDraft": false,
+                "mergeStateStatus": if self.checks { "CLEAN" } else { "BLOCKED" },
+                "commits": {"totalCount": 1, "pageInfo": {"hasNextPage": false},
+                    "nodes": [{"commit": {"oid": pr["head"]["sha"], "committer": actor,
+                        "authors": {"totalCount": 1, "pageInfo": {"hasNextPage": false},
+                                    "nodes": [actor]}}}]}
+            }
+        }}})
     }
-    fn issue_actors(
-        &mut self,
-        repository: &str,
-        issue: i64,
-    ) -> Result<BTreeSet<String>, PublicationError> {
-        GitHubIo::issue_actors(self, repository, issue)
-    }
-    fn pull_request(
-        &mut self,
-        repository: &str,
-        number: i64,
-    ) -> Result<PullRequest, PublicationError> {
-        GitHub::new(REPO, self).pull_request(repository, number)
-    }
-    fn find_open(
-        &mut self,
-        target: &OpenMutation,
-    ) -> Result<Option<PullRequest>, PublicationError> {
-        GitHub::new(REPO, self).find_open(target)
-    }
-    fn open(&mut self, target: &OpenMutation) -> Result<(), PublicationError> {
-        GitHub::new(REPO, self).open(target)
-    }
-    fn check_merge(&mut self, _pr: &PullRequest) -> Result<(), PublicationError> {
-        if self.checks {
-            Ok(())
-        } else {
-            Err(PublicationError::RequiredChecksUnmet)
-        }
-    }
-    fn merge_cas(&mut self, mutation: &MergeMutation) -> Result<(), PublicationError> {
-        self.check_merge(&mutation.pr)?;
-        let subject = &mutation.pr.subject;
+
+    fn update_refs(&mut self, input: &Value) -> Result<Value, PublicationError> {
+        let mut pr = self.pr();
+        let reference = format!("refs/heads/{}", pr["head"]["ref"].as_str().unwrap());
+        let subject = &self.subject;
+        let idem = input["clientMutationId"].as_str().unwrap();
+        assert!(af_contracts::is_digest(idem));
+        assert_eq!(
+            input,
+            &json!({
+                "repositoryId": "fixture-repo",
+                "clientMutationId": idem,
+                "refUpdates": [
+                    {"name": reference, "beforeOid": subject.head_sha, "afterOid": subject.head_sha, "force": false},
+                    {"name": "refs/heads/main", "beforeOid": subject.base_sha, "afterOid": subject.head_sha, "force": false}
+                ]
+            })
+        );
+        let middle = git(&self.directory, &["rev-parse", "candidate^"]);
         if self.move_base {
-            let middle = git(
-                &self.directory,
-                &["rev-parse", &format!("{}^", subject.head_sha)],
-            );
             git(
                 &self.directory,
                 &["update-ref", "refs/heads/main", &middle, &subject.base_sha],
             );
         }
+        if self.move_head {
+            git(
+                &self.directory,
+                &["update-ref", &reference, &middle, &subject.head_sha],
+            );
+        }
         let mut child = Command::new("git")
             .current_dir(&self.directory)
-            .args([
-                "update-ref",
-                "--create-reflog",
-                "-m",
-                &mutation.idempotency_key,
-                "--stdin",
-            ])
+            .args(["update-ref", "--create-reflog", "-m", idem, "--stdin"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -195,38 +244,32 @@ impl Remote for Service {
         write!(
             child.stdin.take().unwrap(),
             "start\nverify {} {}\nupdate refs/heads/main {} {}\nprepare\ncommit\n",
-            mutation.pr.head_ref,
+            reference,
             subject.head_sha,
             subject.head_sha,
             subject.base_sha,
         )
         .unwrap();
         if !child.wait().unwrap().success() {
-            return if self.base(subject)? == subject.base_sha {
-                Err(PublicationError::HeadMoved)
-            } else {
-                Err(PublicationError::BaseMoved)
-            };
+            // A generic remote failure leaves the reserved effect uncertain.
+            return Ok(json!({"errors": [{"message": "GitHub could not apply the update"}]}));
         }
+        pr["state"] = json!("closed");
+        pr["merged"] = json!(true);
+        pr["merge_commit_sha"] = json!(subject.head_sha);
+        pr["base"]["sha"] = json!(subject.head_sha);
+        fs::write(self.pr_path(), serde_json::to_vec(&pr).unwrap()).unwrap();
+        fs::write(
+            self.directory.join("activity.json"),
+            serde_json::to_vec(&json!([{
+                "ref": "refs/heads/main", "before": subject.base_sha, "after": subject.head_sha,
+                "id": 1234, "push_type": "normal", "pusher": {"login": MERGE_BOT},
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
         self.lose_process();
-        Ok(())
-    }
-    fn find_merge(
-        &mut self,
-        mutation: &MergeMutation,
-    ) -> Result<Option<MergeMutation>, PublicationError> {
-        let log = git(
-            &self.directory,
-            &["reflog", "show", "--format=%H %gs", "refs/heads/main"],
-        );
-        let expected = format!(
-            "{} {}",
-            mutation.pr.subject.head_sha, mutation.idempotency_key
-        );
-        Ok(log
-            .lines()
-            .any(|entry| entry == expected)
-            .then(|| mutation.clone()))
+        Ok(json!({"data":{"updateRefs":{"clientMutationId":idem}}}))
     }
 }
 
@@ -244,6 +287,8 @@ impl Setup {
             subject: self.subject.clone(),
             checks: true,
             move_base: false,
+            move_head: false,
+            supports_cas: true,
             kill: false,
         }
     }
@@ -380,7 +425,7 @@ fn approve_publication(
         .unwrap();
     }
     let prepared = publication
-        .prepare(store, spec, &admission, service)
+        .prepare(store, spec, &admission, &mut GitHub::new(REPO, service))
         .unwrap();
     let signed = signed(&prepared, choice, |bytes| {
         vec![proof(OWNER, &setup.fixture.owner, bytes)]
@@ -412,7 +457,7 @@ fn publish_open(
         },
         &setup.admission(),
         Some(&publisher),
-        service,
+        &mut GitHub::new(REPO, service),
     )
 }
 
@@ -450,7 +495,7 @@ fn publication_child() {
                 },
                 &setup.admission(),
                 None,
-                &mut service,
+                &mut GitHub::new(REPO, &mut service),
             )
             .unwrap();
     } else {
@@ -486,6 +531,15 @@ fn kill_after_commit(
 
 #[test]
 fn publication_kill_and_restart() {
+    publish_and_observe(true);
+}
+
+#[test]
+fn publication_reads_the_accepted_graphql_response_and_observes_the_pr() {
+    publish_and_observe(false);
+}
+
+fn publish_and_observe(lose_reply: bool) {
     let directory = tempdir().unwrap();
     let setup = setup(directory.path());
     let path = directory.path().join("store");
@@ -557,7 +611,7 @@ fn publication_kill_and_restart() {
             approval(),
             &setup.admission(),
             None,
-            &mut service
+            &mut GitHub::new(REPO, &mut service)
         ),
         Err(PublicationError::WrongPullRequest)
     ));
@@ -570,11 +624,12 @@ fn publication_kill_and_restart() {
             approval(),
             &setup.admission(),
             None,
-            &mut service
+            &mut GitHub::new(REPO, &mut service)
         ),
         Err(PublicationError::HeadMoved)
     ));
     fs::write(service.pr_path(), serde_json::to_vec(&pr).unwrap()).unwrap();
+    service.supports_cas = false;
     assert!(matches!(
         publication.publish(
             &mut store,
@@ -585,6 +640,7 @@ fn publication_kill_and_restart() {
         ),
         Err(PublicationError::UnsupportedAtomicBaseCas)
     ));
+    service.supports_cas = true;
     service.checks = false;
     assert!(matches!(
         publication.publish(
@@ -592,18 +648,62 @@ fn publication_kill_and_restart() {
             approval(),
             &setup.admission(),
             None,
-            &mut service
+            &mut GitHub::new(REPO, &mut service)
         ),
         Err(PublicationError::RequiredChecksUnmet)
     ));
     service.checks = true;
-    drop(store);
-    kill_after_commit(directory.path(), &prepared, &signed, true);
+    if lose_reply {
+        drop(store);
+        kill_after_commit(directory.path(), &prepared, &signed, true);
+    } else {
+        assert_eq!(
+            publication
+                .publish(
+                    &mut store,
+                    approval(),
+                    &setup.admission(),
+                    None,
+                    &mut GitHub::new(REPO, &mut service)
+                )
+                .unwrap(),
+            Receipt::Merge {
+                commit_sha: setup.subject.head_sha.clone()
+            }
+        );
+        drop(store);
+    }
     assert_eq!(
         git(directory.path(), &["rev-parse", "main"]),
         setup.subject.head_sha
     );
+    assert_eq!(
+        git(directory.path(), &["rev-parse", "main^{tree}"]),
+        inspect_diff(directory.path(), &setup.subject)
+            .unwrap()
+            .0
+            .tree_sha
+    );
+    assert_eq!(service.pr()["merged"], true);
     let mut store = Store::open(&path).unwrap();
+    if lose_reply {
+        let activity = directory.path().join("activity.json");
+        let saved = fs::read(&activity).unwrap();
+        let mut decoy: Value = serde_json::from_slice(&saved).unwrap();
+        decoy[0]["pusher"]["login"] = json!("different-actor");
+        fs::write(&activity, serde_json::to_vec(&decoy).unwrap()).unwrap();
+        assert!(matches!(
+            publication.publish(
+                &mut store,
+                approval(),
+                &setup.admission(),
+                None,
+                &mut GitHub::new(REPO, &mut service)
+            ),
+            Err(PublicationError::AmbiguousEffect)
+        ));
+        fs::write(activity, saved).unwrap();
+    }
     for _ in 0..2 {
         assert_eq!(
             publication
@@ -612,7 +712,7 @@ fn publication_kill_and_restart() {
                     approval(),
                     &setup.admission(),
                     None,
-                    &mut service
+                    &mut GitHub::new(REPO, &mut service)
                 )
                 .unwrap(),
             Receipt::Merge {
@@ -667,6 +767,15 @@ fn report_schema_parity(report: &RunReport) {
 
 #[test]
 fn publication_cas_rejects_an_ancestor_base_move() {
+    assert_racing_ref_is_rejected(true);
+}
+
+#[test]
+fn publication_cas_rejects_a_racing_head_move() {
+    assert_racing_ref_is_rejected(false);
+}
+
+fn assert_racing_ref_is_rejected(move_base: bool) {
     let directory = tempdir().unwrap();
     let setup = setup(directory.path());
     let mut store = Store::create(directory.path().join("store")).unwrap();
@@ -696,7 +805,8 @@ fn publication_cas_rejects_an_ancestor_base_move() {
     };
     let (prepared, signed) =
         approve_publication(&setup, &mut store, &publication, &mut service, true);
-    service.move_base = true;
+    service.move_base = move_base;
+    service.move_head = !move_base;
     let key = prepared.key().unwrap();
     let approval = || Approval {
         key: &key,
@@ -709,20 +819,25 @@ fn publication_cas_rejects_an_ancestor_base_move() {
             approval(),
             &setup.admission(),
             None,
-            &mut service
+            &mut GitHub::new(REPO, &mut service)
         ),
-        Err(PublicationError::BaseMoved)
+        Err(PublicationError::AmbiguousEffect)
     ));
-    let moved = git(directory.path(), &["rev-parse", "candidate^"]);
+    let moved = if move_base {
+        git(directory.path(), &["rev-parse", "candidate^"])
+    } else {
+        setup.subject.base_sha.clone()
+    };
     assert_eq!(git(directory.path(), &["rev-parse", "main"]), moved);
     service.move_base = false;
+    service.move_head = false;
     assert!(matches!(
         publication.publish(
             &mut store,
             approval(),
             &setup.admission(),
             None,
-            &mut service
+            &mut GitHub::new(REPO, &mut service)
         ),
         Err(PublicationError::AmbiguousEffect)
     ));
