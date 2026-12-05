@@ -1,0 +1,358 @@
+use serde_json::{Value, json};
+
+use crate::{Object, Result, fail};
+
+pub(crate) fn subset(expected: &Object, actual: &Object) -> bool {
+    expected
+        .iter()
+        .all(|(key, value)| actual.get(key) == Some(value))
+}
+
+pub(crate) fn principal(value: &str) -> bool {
+    value.strip_prefix("principal:").is_some_and(|id| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"@._+-".contains(&b))
+    })
+}
+
+pub(crate) fn digest(value: &str) -> bool {
+    let Some((algorithm, hex)) = value.split_once(':') else {
+        return false;
+    };
+    let size = match algorithm {
+        "sha1" => 40,
+        "sha256" => 64,
+        _ => return false,
+    };
+    hex.len() == size
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn artifact(value: &str) -> bool {
+    let Some((hash, descriptor)) = value
+        .strip_prefix("artifact:")
+        .and_then(|s| s.split_once('@'))
+    else {
+        return false;
+    };
+    digest(hash)
+        && descriptor.rsplit_once(':').is_some_and(|(mime, size)| {
+            mime.contains('/')
+                && !mime.bytes().any(|b| b.is_ascii_whitespace())
+                && size.parse::<u64>().is_ok()
+        })
+}
+
+pub(crate) fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
+    let spec = &ty["value"];
+    match ty["kind"].as_str().unwrap_or("") {
+        "scalar" => match spec.as_str().unwrap_or("") {
+            "Bool" => value.is_boolean(),
+            "Int" | "Duration" | "Timestamp" | "Bytes" => value.as_i64().is_some(),
+            "Text" | "Identifier" => value.is_string(),
+            "Principal" => value.as_str().is_some_and(principal),
+            "Digest" | "@af/git@1.Sha" => value.as_str().is_some_and(digest),
+            "ArtifactRef" => value.as_str().is_some_and(artifact),
+            "Uri" | "@std/types@1.Url" => {
+                value.as_str().is_some_and(|s| url::Url::parse(s).is_ok())
+            }
+            "@af/git@1.RepoSlug" => value.as_str().is_some_and(|s| {
+                s.split_once('/')
+                    .is_some_and(|(owner, repo)| ident_component(owner) && ident_component(repo))
+            }),
+            "@af/git@1.Branch" => value.as_str().is_some_and(|s| {
+                !s.is_empty() && !s.contains("..") && s.split('/').all(ident_component)
+            }),
+            "Provider" | "@std/types@1.Email" | "@std/types@1.Slug" | "@std/types@1.DateIso" => {
+                value.is_string()
+            }
+            _ => false,
+        },
+        "list" => value
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| typed(item, spec, strict))),
+        "optional" => value.is_null() || typed(value, spec, strict),
+        "tuple" => spec
+            .as_array()
+            .zip(value.as_array())
+            .is_some_and(|(types, values)| {
+                types.len() == values.len()
+                    && types.iter().zip(values).all(|(t, v)| typed(v, t, strict))
+            }),
+        "record" | "schema" => {
+            let fields = if ty["kind"] == "schema" {
+                &spec[1]
+            } else {
+                spec
+            };
+            fields
+                .as_object()
+                .zip(value.as_object())
+                .is_some_and(|(fields, values)| {
+                    (!strict || fields.keys().all(|key| values.contains_key(key)))
+                        && values
+                            .iter()
+                            .all(|(k, v)| fields.get(k).is_some_and(|t| typed(v, t, strict)))
+                })
+        }
+        "union" => spec
+            .as_array()
+            .is_some_and(|variants| variants.iter().any(|t| typed(value, t, strict))),
+        "empty" => value.is_null(),
+        _ => false,
+    }
+}
+
+fn ident_component(s: &str) -> bool {
+    !matches!(s, "" | "." | "..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+pub(crate) fn uri_within(value: &str, prefix: &str) -> bool {
+    fn clean(s: &str) -> bool {
+        let s = s.to_ascii_lowercase();
+        !["%2e", "%2f", "%5c", "\\"]
+            .iter()
+            .any(|bad| s.contains(bad))
+            && !s
+                .split(['/', '?', '#'])
+                .any(|segment| matches!(segment, "." | ".."))
+    }
+    if !clean(value) || !clean(prefix) {
+        return false;
+    }
+    let Ok(value) = url::Url::parse(value) else {
+        return false;
+    };
+    let Ok(prefix) = url::Url::parse(prefix) else {
+        return false;
+    };
+    value.scheme() == prefix.scheme()
+        && value.host().is_some()
+        && value.host() == prefix.host()
+        && value.port_or_known_default() == prefix.port_or_known_default()
+        && prefix.query().is_none()
+        && prefix.fragment().is_none()
+        && prefix.path().ends_with('/')
+        && value.path().starts_with(prefix.path())
+}
+
+pub(crate) fn within(value: &Value, allowed: &Value, kind: &str) -> bool {
+    allowed.as_array().is_some_and(|list| match kind {
+        "within_subset" => value
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| list.contains(item))),
+        "within_uri_prefix" => value.as_str().is_some_and(|s| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .any(|p| uri_within(s, p))
+        }),
+        _ => list.contains(value),
+    })
+}
+
+pub(crate) fn lookup(scope: &Object, path: &str) -> Result<Value> {
+    if let Some(provider) = path.strip_prefix("env.") {
+        return Ok(json!(provider));
+    }
+    let mut parts = path.split('.');
+    let value = parts.next().and_then(|name| scope.get(name));
+    parts
+        .fold(value, |value, key| value.and_then(|v| v.get(key)))
+        .cloned()
+        .ok_or_else(|| fail("E0803", format!("missing value {path}")))
+}
+
+pub(crate) fn eval(expr: &Value, scope: &Object, frame: &str) -> Result<Value> {
+    if let Some(value) = expr.get("literal") {
+        return Ok(value.clone());
+    }
+    if let Some(path) = expr["ref"].as_str() {
+        return lookup(scope, path);
+    }
+    if let Some(group) = expr["owner_group"].as_str() {
+        return lookup(scope, &format!("$owners.{group}"));
+    }
+    if let Some(value) = expr.get("some") {
+        return eval(value, scope, frame);
+    }
+    if expr["frame_key"] == true {
+        return Ok(json!(format!("fk1:{frame}")));
+    }
+    if let Some(fields) = expr["record"].as_object() {
+        return fields
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), eval(v, scope, frame)?)))
+            .collect::<Result<Object>>()
+            .map(|fields| json!(fields));
+    }
+    if let Some(items) = expr["list"].as_array().or_else(|| expr["tuple"].as_array()) {
+        return items
+            .iter()
+            .map(|v| eval(v, scope, frame))
+            .collect::<Result<Vec<_>>>()
+            .map(Value::Array);
+    }
+    if let Some(op) = expr["binary"].as_str() {
+        let left = eval(&expr["lhs"], scope, frame)?;
+        if (op == "and" && left == false) || (op == "or" && left == true) {
+            return Ok(left);
+        }
+        return binary(op, &left, &eval(&expr["rhs"], scope, frame)?);
+    }
+    if let Some(op) = expr["unary"].as_str() {
+        let arg = eval(&expr["arg"], scope, frame)?;
+        return match op {
+            "not" => arg.as_bool().map(|b| json!(!b)),
+            "negate" => arg.as_i64().and_then(i64::checked_neg).map(|n| json!(n)),
+            _ => None,
+        }
+        .ok_or_else(|| fail("E0803", "invalid unary expression"));
+    }
+    for key in ["member", "index", "tuple_index"] {
+        if let Some(parts) = expr[key].as_array() {
+            let base = eval(&parts[0], scope, frame)?;
+            let index = if key == "index" {
+                eval(&parts[1], scope, frame)?
+            } else {
+                parts[1].clone()
+            };
+            return index
+                .as_str()
+                .and_then(|k| base.get(k))
+                .or_else(|| {
+                    index
+                        .as_u64()
+                        .and_then(|i| usize::try_from(i).ok())
+                        .and_then(|i| base.get(i))
+                })
+                .cloned()
+                .ok_or_else(|| fail("E0803", "member or index missing"));
+        }
+    }
+    if let Some(ops) = expr["dispatch"].as_array() {
+        return pure_block(ops, scope, frame);
+    }
+    Err(fail("E0803", format!("unsupported IR expression {expr}")))
+}
+
+fn binary(op: &str, lhs: &Value, rhs: &Value) -> Result<Value> {
+    match op {
+        "and" | "or" => return Ok(rhs.clone()),
+        "eq" => return Ok(json!(lhs == rhs)),
+        "ne" => return Ok(json!(lhs != rhs)),
+        "receipt_is" => return Ok(json!(lhs.get("choice") == Some(rhs))),
+        "concat" => {
+            let text = |value: &Value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string())
+            };
+            return Ok(json!(text(lhs) + &text(rhs)));
+        }
+        "within_subset" | "within_member" | "within_uri_prefix" => {
+            return Ok(json!(within(lhs, rhs, op)));
+        }
+        _ => {}
+    }
+    let result = lhs.as_i64().zip(rhs.as_i64()).and_then(|(a, b)| match op {
+        "add" => a.checked_add(b).map(|n| json!(n)),
+        "sub" => a.checked_sub(b).map(|n| json!(n)),
+        "mul" => a.checked_mul(b).map(|n| json!(n)),
+        "div" => a.checked_div(b).map(|n| json!(n)),
+        "rem" => a.checked_rem(b).map(|n| json!(n)),
+        "lt" => Some(json!(a < b)),
+        "le" => Some(json!(a <= b)),
+        "gt" => Some(json!(a > b)),
+        "ge" => Some(json!(a >= b)),
+        _ => None,
+    });
+    result.ok_or_else(|| fail("E0803", format!("invalid binary expression {op}")))
+}
+
+pub(crate) fn arm_matches(
+    guard: &Value,
+    subject: &Value,
+    scope: &Object,
+    frame: &str,
+) -> Result<bool> {
+    if let Some(when) = guard.get("when") {
+        return Ok(eval(&when["expression"], scope, frame)? == true);
+    }
+    if let Some(literal) = guard.get("literal") {
+        return Ok(subject.get("choice").unwrap_or(subject) == literal);
+    }
+    if let Some(guards) = guard["alternatives"].as_array() {
+        for guard in guards {
+            if arm_matches(guard, subject, scope, frame)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    Ok(guard["fallback"] == true
+        || guard["wildcard"] == true
+        || guard["bind"].is_string()
+        || (guard["some"].is_string() && !subject.is_null()))
+}
+
+pub(crate) fn arm_scope(guard: &Value, subject: &Value, path: &str, scope: &Object) -> Object {
+    let mut scope = scope.clone();
+    if let Some(name) = guard["bind"].as_str().or_else(|| guard["some"].as_str()) {
+        scope.insert(format!("{path}/{name}"), subject.clone());
+    }
+    scope
+}
+
+fn pure_block(ops: &[Value], scope: &Object, frame: &str) -> Result<Value> {
+    let mut scope = scope.clone();
+    let mut skip = String::new();
+    for op in ops {
+        let path = op["path"].as_str().expect("compiled path");
+        if !skip.is_empty() && path.starts_with(&skip) {
+            continue;
+        }
+        let operands = &op["operands"];
+        match op["op"].as_str() {
+            Some("emit" | "yield") => return eval(&operands["expression"], &scope, frame),
+            Some("let") => {
+                scope.insert(path.into(), eval(&operands["expression"], &scope, frame)?);
+            }
+            Some("branch" | "match") => {
+                let subject = eval(&operands["subject"]["expression"], &scope, frame)?;
+                for arm in operands["arms"].as_array().expect("compiled arms") {
+                    let guard = &arm["guard"];
+                    if arm_matches(guard, &subject, &scope, frame)? {
+                        let body = arm["body"].as_str().expect("compiled body");
+                        let children: Vec<_> = ops
+                            .iter()
+                            .filter(|op| op["path"].as_str().is_some_and(|p| child_of(p, body)))
+                            .cloned()
+                            .collect();
+                        let result = pure_block(
+                            &children,
+                            &arm_scope(guard, &subject, body, &scope),
+                            frame,
+                        )?;
+                        scope.insert(path.into(), result);
+                        break;
+                    }
+                }
+                skip = format!("{path}/");
+            }
+            _ => return Err(fail("E0803", "unsupported pure block operation")),
+        }
+    }
+    Err(fail("E0803", "pure block produced no value"))
+}
+
+pub(crate) fn child_of(path: &str, parent: &str) -> bool {
+    path.strip_prefix(parent)
+        .is_some_and(|rest| rest.starts_with('/'))
+}

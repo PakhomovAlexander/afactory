@@ -1444,6 +1444,7 @@ fn root_help_has_one_command_list_and_every_named_topic_resolves() {
         ],
         "{help}"
     );
+    assert!(commands[7..].contains(&"lang"), "{help}");
     let mut unique = commands.clone();
     unique.sort_unstable();
     unique.dedup();

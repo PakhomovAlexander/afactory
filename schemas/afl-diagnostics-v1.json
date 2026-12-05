@@ -1,0 +1,197 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-diagnostics:1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "source_digest",
+    "error_count",
+    "warning_count",
+    "diagnostics"
+  ],
+  "properties": {
+    "schema": {
+      "const": "afl/diagnostics@1"
+    },
+    "source_digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "error_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "warning_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Diagnostic"
+      }
+    }
+  },
+  "$defs": {
+    "Span": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "file",
+        "line",
+        "col",
+        "byte_start",
+        "byte_end"
+      ],
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "col": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "byte_start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "byte_end": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "Diagnostic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "severity",
+        "message",
+        "primary_span",
+        "fixes"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "pattern": "^E[0-9]{4}$"
+        },
+        "severity": {
+          "enum": [
+            "error",
+            "warning"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "primary_span": {
+          "$ref": "#/$defs/Span"
+        },
+        "fixes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Fix"
+          }
+        },
+        "related_spans": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Span"
+          }
+        },
+        "next_actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NextAction"
+          }
+        }
+      }
+    },
+    "Fix": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "description",
+        "applicability",
+        "requires_source_digest",
+        "edits"
+      ],
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "applicability": {
+          "enum": [
+            "machine_applicable",
+            "maybe_incorrect",
+            "has_placeholders"
+          ]
+        },
+        "requires_source_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "edits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Edit"
+          }
+        }
+      }
+    },
+    "Edit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "file",
+        "byte_start",
+        "byte_end",
+        "replacement"
+      ],
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "byte_start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "byte_end": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "replacement": {
+          "type": "string"
+        }
+      }
+    },
+    "NextAction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cmd",
+        "actor"
+      ],
+      "properties": {
+        "cmd": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "actor": {
+          "enum": [
+            "human",
+            "agent"
+          ]
+        }
+      }
+    }
+  }
+}

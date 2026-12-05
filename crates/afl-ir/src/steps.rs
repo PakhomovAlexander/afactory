@@ -1,0 +1,772 @@
+use std::collections::BTreeMap;
+
+use afl_lang::{Span, ast::*};
+use serde_json::{Value as Json, json};
+
+use crate::authority::{DecisionRequest, list};
+use crate::catalog::{self, AGENT};
+use crate::compiler::{
+    Compiler, Props, check_range, duration, expect, insert, integer, only, properties, required,
+    string, type_range,
+};
+use crate::model::{Bound, Scope};
+use crate::{Result, Trust, Type, Value, error};
+
+const TIMING: &[&str] = &[
+    "timeout",
+    "retries",
+    "retry_backoff",
+    "cancel_grace",
+    "reconcile_timeout",
+];
+const AGENT_PROPS: &[&str] = &[
+    "provider",
+    "model",
+    "role",
+    "read_only",
+    "tools",
+    "memory",
+    "result_schema",
+    "timeout",
+    "retries",
+    "retry_backoff",
+    "cancel_grace",
+    "reconcile_timeout",
+    "agent",
+    "context",
+    "input",
+];
+
+pub(crate) fn validate_timing(props: &Props<'_>) -> Result<()> {
+    for key in TIMING {
+        if let Some(expr) = props.get(key) {
+            if *key == "retries" {
+                integer(expr).ok_or_else(|| {
+                    error("E0702", expr.span, "expected finite nonnegative retries")
+                })?;
+            } else {
+                duration(expr)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn named<'s>(args: &'s [Argument<'s>]) -> Result<Props<'s>> {
+    let mut props = Props::new();
+    for arg in args {
+        let ArgumentKind::Named(prop) = &arg.kind else {
+            return Err(error("E0201", arg.span, "expected a named argument"));
+        };
+        insert(&mut props, &prop.name, &prop.value)?;
+    }
+    Ok(props)
+}
+
+fn name_value<'a>(expr: &Expression<'a>) -> Result<&'a str> {
+    match &expr.kind {
+        ExpressionKind::Name(name) => Ok(name.kind),
+        _ => Err(error("E0201", expr.span, "expected a name")),
+    }
+}
+
+#[derive(serde::Serialize)]
+struct Timing {
+    timeout_ms: u64,
+    retries: u64,
+    retry_backoff_ms: u64,
+    cancel_grace_ms: u64,
+    reconcile_timeout_ms: u64,
+}
+
+impl Timing {
+    fn new(props: &Props<'_>, span: Span, reconcile: bool) -> Result<Self> {
+        validate_timing(props)?;
+        let timeout_ms = duration(required(props, "timeout", span, "E0702")?)?;
+        let time = |name| props.get(name).map(|expr| duration(expr)).transpose();
+        if !reconcile && props.contains_key("reconcile_timeout") {
+            return Err(error(
+                "E0702",
+                span,
+                "reconcile_timeout requires a reconcilable operation",
+            ));
+        }
+        Ok(Self {
+            timeout_ms,
+            retries: props
+                .get("retries")
+                .and_then(|expr| integer(expr))
+                .unwrap_or(0),
+            retry_backoff_ms: time("retry_backoff")?.unwrap_or(0),
+            cancel_grace_ms: time("cancel_grace")?.unwrap_or(0),
+            reconcile_timeout_ms: if reconcile {
+                time("reconcile_timeout")?.unwrap_or(timeout_ms)
+            } else {
+                0
+            },
+        })
+    }
+
+    fn bound(&self, span: Span, agent: bool) -> Result<Bound> {
+        let overflow = || error("E0701", span, "attempt time bound overflow");
+        let attempts = self.retries.checked_add(1).ok_or_else(overflow)?;
+        let per_attempt = self
+            .timeout_ms
+            .checked_add(self.cancel_grace_ms)
+            .and_then(|time| time.checked_add(self.reconcile_timeout_ms))
+            .and_then(|time| {
+                time.checked_add(if self.reconcile_timeout_ms > 0 {
+                    self.cancel_grace_ms
+                } else {
+                    0
+                })
+            })
+            .ok_or_else(overflow)?;
+        let active_ms = attempts
+            .checked_mul(per_attempt)
+            .and_then(|all| {
+                self.retries
+                    .checked_mul(self.retry_backoff_ms)
+                    .and_then(|retry| all.checked_add(retry))
+            })
+            .ok_or_else(overflow)?;
+        Ok(Bound {
+            active_ms,
+            agent_attempts: if agent { attempts } else { 0 },
+            ..Bound::default()
+        })
+    }
+}
+
+impl<'s> Compiler<'s> {
+    pub(crate) fn step(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        step: &'s Step<'s>,
+    ) -> Result<(Value, Bound)> {
+        match &step.kind {
+            StepKind::Call {
+                target,
+                args,
+                approval,
+            } => {
+                let props = named(args)?;
+                if target.kind.path.kind.len() == 1 && target.kind.version.is_none() {
+                    if approval.is_some() {
+                        return Err(error(
+                            "E0506",
+                            step.span,
+                            "subflow calls cannot consume approvals",
+                        ));
+                    }
+                    return self.subflow(
+                        scope,
+                        path,
+                        target.kind.path.kind[0].kind,
+                        &props,
+                        step.span,
+                    );
+                }
+                self.call(scope, path, target, props, approval.as_ref(), step.span)
+            }
+            StepKind::Run(args) => self.run(scope, path, named(args)?, step.span),
+            StepKind::Decide(props) => self.decide(
+                scope,
+                path,
+                DecisionRequest {
+                    props: properties(props)?,
+                    approval: None,
+                    span: step.span,
+                },
+                None,
+            ),
+            _ => self.control_step(scope, path, step),
+        }
+    }
+
+    fn operation_ref(&self, target: &OperationRef<'_>) -> Result<(&str, String, String)> {
+        let [alias, op] = target.path.kind.as_slice() else {
+            return Err(error(
+                "E0201",
+                target.path.span,
+                "expected imported_alias.operation",
+            ));
+        };
+        let package = self
+            .imports
+            .get(alias.kind)
+            .ok_or_else(|| error("E0201", alias.span, "unknown operation import"))?;
+        if catalog::deferred(&format!("{package}.{}", op.kind)) {
+            return Err(error(
+                "E0901",
+                target.path.span,
+                "operation is deferred beyond RC1",
+            ));
+        }
+        let version = target.version.as_ref().ok_or_else(|| {
+            error(
+                "E0201",
+                target.path.span,
+                "operation requires an exact version",
+            )
+        })?;
+        Ok((package, op.kind.into(), version.kind.into()))
+    }
+
+    fn call(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        target: &Node<OperationRef<'_>>,
+        mut props: Props<'s>,
+        approval: Option<&'s Node<Vec<Argument<'s>>>>,
+        span: Span,
+    ) -> Result<(Value, Bound)> {
+        if path.split('/').count() > 128 {
+            return Err(error("E0301", span, "structural path is too deep"));
+        }
+        let (package, name, version) = self.operation_ref(&target.kind)?;
+        let package = package.to_owned();
+        if package == AGENT && name == "run" && version == "1" && approval.is_none() {
+            return self.run(scope, path, props, span);
+        }
+        let op = catalog::operation(&package, &name, &version)
+            .ok_or_else(|| error("E0201", target.span, "unknown RC1 operation or version"))?;
+        let id = format!("{package}.{name}@{version}");
+        let mut timing = self.defaults.get(&package).cloned().unwrap_or_default();
+        for key in TIMING {
+            if let Some(value) = props.remove(key) {
+                timing.insert(key, value);
+            }
+        }
+        let endorsement = props.remove("endorse_with");
+        let allowed = op.args.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+        only(&props, &allowed)?;
+        let mut args = BTreeMap::new();
+        // BTreeMap order is deterministic. Accumulate all potentially trapping argument
+        // labels before deriving the trust of the call or its completion.
+        for &(key, kind) in op.args {
+            let value = match props.get(key) {
+                None if op.optional.contains(&key) => continue,
+                None => {
+                    return Err(error(
+                        "E0201",
+                        span,
+                        format!("missing business argument `{key}` for {id}"),
+                    ));
+                }
+                Some(expr) if package == catalog::NOTIFY && key == "recipient" => {
+                    self.notify_recipient(scope, expr)?
+                }
+                Some(expr) => self.expected_expr(scope, expr, &catalog::ty(kind))?,
+            };
+            if !value.ty.bindable() && value.ty != Type::Group {
+                return Err(error("E0506", span, "unsupported business argument type"));
+            }
+            args.insert(key.into(), value);
+        }
+        if let (true, Some(repo)) = (op.observation, args.get("repo"))
+            && !repo.trust.meet(scope.pc).satisfies(Trust::VerifiedOp)
+            && repo.within.as_deref() != Some("policy.allowed_repos")
+        {
+            return Err(error(
+                "E0401",
+                span,
+                "credentialed repo requires VerifiedOp or within policy.allowed_repos",
+            ));
+        }
+        let (receipt, wait) = match (approval, endorsement) {
+            (Some(approval), None) => {
+                let Some((first, rest)) = approval.kind.split_first() else {
+                    return Err(error("E0406", span, "approval requires an owner group"));
+                };
+                let ArgumentKind::Positional(group) = &first.kind else {
+                    return Err(error(
+                        "E0406",
+                        first.span,
+                        "first approval argument must name the owner group",
+                    ));
+                };
+                let approval_path = format!("{path}/approval");
+                let approval_span = approval.span;
+                let (receipt, wait) = self.decide(
+                    scope,
+                    &approval_path,
+                    DecisionRequest {
+                        props: Props::new(),
+                        approval: Some((group, named(rest)?)),
+                        span: approval_span,
+                    },
+                    Some(&args),
+                )?;
+                self.emit(&format!("{approval_path}/require"), "require", json!({
+                    "condition": {"binary": "receipt_is", "lhs": receipt.expression, "rhs": {"literal": "approve"}},
+                    "failure": {"action": "cancel", "reason": {"literal": "approval declined"}}
+                }), approval_span)?;
+                self.edge(&approval_path, &format!("{approval_path}/require"));
+                self.edge(&format!("{approval_path}/require"), path);
+                scope.choices.insert(approval_path, "approve".into());
+                (Some(receipt), wait)
+            }
+            (None, Some(expr)) => (Some(self.expr(scope, expr)?), Bound::default()),
+            (None, None) => (None, Bound::default()),
+            _ => {
+                return Err(error(
+                    "E0506",
+                    span,
+                    "call cannot specify both with approval and endorse_with",
+                ));
+            }
+        };
+        let effective_pc = if let Some(receipt) = &receipt {
+            self.consume(scope, receipt, &id, &args, op.exclusion, span)?;
+            Trust::HumanSigned
+        } else {
+            scope.pc
+        };
+        if !effective_pc.satisfies(op.min_pc) || op.exclusion && receipt.is_none() {
+            return Err(error(
+                "E0401",
+                span,
+                format!("{id} requires verified control or an exact decision endorsement"),
+            ));
+        }
+        if receipt.is_none()
+            && op.min_pc == Trust::VerifiedOp
+            && args
+                .values()
+                .any(|value| !value.trust.meet(scope.pc).satisfies(Trust::VerifiedOp))
+        {
+            return Err(error(
+                "E0401",
+                span,
+                format!("{id} requires verified business arguments"),
+            ));
+        }
+        let args_trust = if receipt.is_some() {
+            Trust::HumanSigned
+        } else {
+            args.values()
+                .fold(Trust::Top, |trust, value| trust.meet(value.trust))
+        };
+        let observation_attested =
+            op.observation && self.trust.is_none_or(|trust| trust.allows_observation(&id));
+        let completion_inputs = if observation_attested
+            && args
+                .get("repo")
+                .is_some_and(|repo| repo.within.as_deref() == Some("policy.allowed_repos"))
+            && receipt.is_none()
+        {
+            args.iter()
+                .filter(|(key, _)| key.as_str() != "repo")
+                .fold(scope.pc, |trust, (_, value)| trust.meet(value.trust))
+        } else {
+            args_trust
+        };
+        let field_values = op
+            .fields
+            .iter()
+            .map(|&(name, kind)| {
+                let trust = if op.observation {
+                    if observation_attested && op.verified_fields.contains(&name) {
+                        Trust::VerifiedOp.meet(effective_pc)
+                    } else {
+                        Trust::Untrusted
+                    }
+                } else {
+                    op.completion.meet(effective_pc).meet(args_trust)
+                };
+                (
+                    name.into(),
+                    Value::new(catalog::ty(kind), trust, Json::Null),
+                )
+            })
+            .collect();
+        let result = Value::record(field_values).reference(path);
+        let timing = Timing::new(&timing, span, op.reconcile)?;
+        let bound = timing.bound(span, false)?.add(wait, span)?;
+        let completion = if op.observation && !observation_attested {
+            Trust::Untrusted
+        } else {
+            op.completion.meet(completion_inputs)
+        };
+        self.emit(path, "call", json!({
+            "operation": id, "args": args, "timing": timing, "endorse_with": receipt.map(|v| v.expression),
+            "pc_entry": effective_pc, "completion": completion, "result_type": result.ty,
+        }), span)?;
+        scope.depend_on(completion);
+        Ok((result, bound))
+    }
+
+    fn notify_recipient(&mut self, scope: &mut Scope, expr: &'s Expression<'s>) -> Result<Value> {
+        if let Ok(group) = self.owner_group(scope, expr) {
+            if self
+                .owners
+                .is_some_and(|owners| !owners.contains_key(&group))
+            {
+                return Err(error(
+                    "E0406",
+                    expr.span,
+                    "unknown pinned notification group",
+                ));
+            }
+            return Ok(Value::new(
+                Type::Group,
+                Trust::PolicyLiteral,
+                json!({"owner_group": group}),
+            ));
+        }
+        let value = self.expected_expr(scope, expr, &Type::scalar("Principal"))?;
+        if value.within.as_deref() != Some("policy.allowed_recipients") {
+            return Err(error(
+                "E0401",
+                expr.span,
+                "notification recipient must be within policy.allowed_recipients",
+            ));
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn agent_properties(&self, agent: &'s Agent<'s>) -> Result<Props<'s>> {
+        let mut props = if let Some(from) = &agent.from {
+            let template = self
+                .templates
+                .get(from.kind)
+                .ok_or_else(|| error("E0201", from.span, "unknown agent template"))?;
+            properties(&template.properties)?
+        } else {
+            Props::new()
+        };
+        let specific = properties(&agent.properties)?;
+        only(&specific, AGENT_PROPS)?;
+        for key in ["agent", "context", "input"] {
+            if let Some(expr) = specific.get(key) {
+                return Err(error(
+                    "E0201",
+                    expr.span,
+                    "run argument is not an agent declaration property",
+                ));
+            }
+        }
+        props.extend(specific);
+        validate_timing(&props)?;
+        if let Some(schema) = props.get("result_schema") {
+            result_schema(schema)?;
+        }
+        Ok(props)
+    }
+
+    fn run(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        run: Props<'s>,
+        span: Span,
+    ) -> Result<(Value, Bound)> {
+        only(&run, AGENT_PROPS)?;
+        let agent_name = required(&run, "agent", span, "E0201")?;
+        let name = name_value(agent_name)?;
+        let mut prefix = path.rsplit_once('/').map_or("", |(prefix, _)| prefix);
+        let agent = loop {
+            if let Some(agent) = self.agents.get(&(name, prefix.into())) {
+                break *agent;
+            }
+            if prefix.is_empty() {
+                return Err(error("E0201", agent_name.span, "unknown agent"));
+            }
+            prefix = prefix.rsplit_once('/').map_or("", |(prefix, _)| prefix);
+        };
+        let mut props = self.defaults.get(AGENT).cloned().unwrap_or_default();
+        props.extend(self.agent_properties(agent)?);
+        props.extend(run);
+        let schema = result_schema(required(&props, "result_schema", span, "E0201")?)?;
+        if let Some(memory) = props.get("memory") {
+            return Err(error(
+                if props.contains_key("tools") {
+                    "E0407"
+                } else {
+                    "E0901"
+                },
+                memory.span,
+                if props.contains_key("tools") {
+                    "agent tools and memory are mutually exclusive"
+                } else {
+                    "agent memory is deferred beyond RC1"
+                },
+            ));
+        }
+        let read_only = props
+            .get("read_only")
+            .map(|expr| match expr.kind {
+                ExpressionKind::Literal(Literal::Bool(value)) => Ok(value),
+                _ => Err(error(
+                    "E0201",
+                    expr.span,
+                    "read_only must be a Boolean literal",
+                )),
+            })
+            .transpose()?
+            .unwrap_or(false);
+        let mut tools = Vec::new();
+        for tool in list(props.get("tools").copied(), span, "E0407")? {
+            let (package, operation, version) = match &tool.kind {
+                ExpressionKind::Operation(operation) => self.operation_ref(operation)?,
+                ExpressionKind::Postfix { base, suffixes } => {
+                    let (ExpressionKind::Name(alias), [member]) = (&base.kind, suffixes.as_slice())
+                    else {
+                        return Err(error(
+                            "E0407",
+                            tool.span,
+                            "expected a bundled tool reference",
+                        ));
+                    };
+                    let Postfix::Member(op) = &member.kind else {
+                        return Err(error(
+                            "E0407",
+                            tool.span,
+                            "expected a bundled tool reference",
+                        ));
+                    };
+                    let package = self
+                        .imports
+                        .get(alias.kind)
+                        .ok_or_else(|| error("E0407", tool.span, "unknown tool package"))?;
+                    (package.as_str(), op.kind.into(), "1".into())
+                }
+                _ => return Err(error("E0407", tool.span, "unknown tool reference")),
+            };
+            if version != "1"
+                || !matches!(
+                    (package, operation.as_str()),
+                    (catalog::EXEC, "run") | (catalog::GIT, "apply_patch")
+                )
+                || read_only && package == catalog::GIT
+            {
+                return Err(error(
+                    "E0407",
+                    tool.span,
+                    "tool is not available to this agent",
+                ));
+            }
+            let id = format!("{package}.{operation}@{version}");
+            if tools.contains(&id) {
+                return Err(error("E0407", tool.span, "duplicate agent tool"));
+            }
+            tools.push(id);
+        }
+        let mut args = BTreeMap::new();
+        for (key, ty) in [
+            ("provider", Type::scalar("Provider")),
+            ("context", Type::Context),
+        ] {
+            let expr = required(&props, key, span, "E0201")?;
+            args.insert(key, self.expected_expr(scope, expr, &ty)?);
+        }
+        for key in ["model", "role"] {
+            if let Some(expr) = props.get(key) {
+                args.insert(key, self.expected_expr(scope, expr, &Type::scalar("Text"))?);
+            }
+        }
+        if let Some(expr) = props.get("input") {
+            let value = self.expr(scope, expr)?;
+            if !value.ty.bindable() {
+                return Err(error(
+                    "E0407",
+                    expr.span,
+                    "agent input cannot carry authority handles",
+                ));
+            }
+            args.insert("input", value);
+        }
+        let timing = Timing::new(&props, span, false)?;
+        let bound = timing.bound(span, true)?;
+        let completion = args
+            .values()
+            .fold(Trust::TaskOutput, |trust, arg| trust.meet(arg.trust));
+        self.emit(path, "call", json!({
+            "operation": "@std/agent@1.run@1", "harness": "afl-harness@1", "args": args,
+            "timing": timing, "pc_entry": scope.pc, "completion": completion, "result_type": schema,
+            "read_only": read_only, "tools": tools,
+        }), span)?;
+        let result = Value::new(schema, completion.meet(scope.pc), Json::Null).reference(path);
+        scope.depend_on(completion);
+        Ok((result, bound))
+    }
+
+    pub(crate) fn context(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        props: &'s [Property<'s>],
+        span: Span,
+    ) -> Result<Value> {
+        let props = properties(props)?;
+        only(&props, &["include", "mounts", "max_tokens", "on_overflow"])?;
+        let mut include = Vec::new();
+        for expr in list(props.get("include").copied(), span, "E0201")? {
+            let value = self.expr(scope, expr)?;
+            if !value.ty.bindable() {
+                return Err(error(
+                    "E0407",
+                    expr.span,
+                    "context cannot include authority handles",
+                ));
+            }
+            include.push(value);
+        }
+        let mounts = if let Some(expr) = props.get("mounts") {
+            let ExpressionKind::Record(items) = &expr.kind else {
+                return Err(error("E0201", expr.span, "mounts must be a record"));
+            };
+            let mounts = self.record(scope, items)?;
+            for value in mounts.fields.values() {
+                expect(value, &Type::scalar("ArtifactRef"), expr.span)?;
+            }
+            mounts
+        } else {
+            Value::record(BTreeMap::new())
+        };
+        let max_tokens = required(&props, "max_tokens", span, "E0701")?;
+        let max_tokens = integer(max_tokens).filter(|n| *n > 0).ok_or_else(|| {
+            error(
+                "E0701",
+                max_tokens.span,
+                "context requires finite max_tokens",
+            )
+        })?;
+        let overflow = required(&props, "on_overflow", span, "E0201")?;
+        if name_value(overflow)? != "fail" {
+            return Err(error(
+                "E0201",
+                overflow.span,
+                "unsupported context overflow policy",
+            ));
+        }
+        let trust = include
+            .iter()
+            .fold(mounts.trust, |trust, value| trust.meet(value.trust));
+        self.emit(path, "context", json!({"include": include, "mounts": mounts, "max_tokens": max_tokens, "on_overflow": "fail"}), span)?;
+        Ok(Value::new(Type::Context, trust.meet(scope.pc), Json::Null).reference(path))
+    }
+
+    fn subflow(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        name: &'s str,
+        props: &Props<'s>,
+        span: Span,
+    ) -> Result<(Value, Bound)> {
+        let sub = self
+            .subflows
+            .get(name)
+            .ok_or_else(|| error("E0201", span, format!("unknown subflow `{name}`")))?;
+        if self.stack.contains(&name) || self.stack.len() >= 32 {
+            return Err(error(
+                "E0701",
+                span,
+                "recursive or excessively nested subflow",
+            ));
+        }
+        let (params, result, limits, body) = (sub.params, sub.result, sub.limits, sub.body);
+        let names = params
+            .iter()
+            .map(|field| field.kind.name.kind)
+            .collect::<Vec<_>>();
+        only(props, &names)?;
+        let mut bindings = BTreeMap::new();
+        let mut args = BTreeMap::new();
+        for param in params {
+            let field = &param.kind;
+            let ty = self.resolve_type(&field.ty)?;
+            if !ty.bindable() || field.within.is_some() {
+                return Err(error(
+                    "E0201",
+                    param.span,
+                    "unsupported subflow parameter type or refinement",
+                ));
+            }
+            let expr = props
+                .get(field.name.kind)
+                .copied()
+                .or(field.default.as_ref())
+                .ok_or_else(|| {
+                    error(
+                        "E0201",
+                        span,
+                        format!("missing subflow argument `{}`", field.name.kind),
+                    )
+                })?;
+            let value = self.expected_expr(scope, expr, &ty)?;
+            check_range(&value, type_range(&field.ty)?, expr.span)?;
+            if bindings
+                .insert(
+                    field.name.kind.into(),
+                    value
+                        .clone()
+                        .reference(&format!("{path}/$args.{}", field.name.kind)),
+                )
+                .is_some()
+            {
+                return Err(error("E0102", param.span, "duplicate subflow parameter"));
+            }
+            args.insert(field.name.kind, value);
+        }
+        let mut nested = Scope {
+            pc: scope.pc,
+            loop_depth: scope.loop_depth,
+            restrict_decisions: scope.restrict_decisions,
+            ..Scope::default()
+        };
+        nested.values = bindings;
+        if let Some(policy) = scope.values.get("policy") {
+            nested.values.insert("policy".into(), policy.clone());
+        }
+        self.stack.push(name);
+        self.emit(path, "subflow", json!({"name": name, "args": args}), span)?;
+        let compiled = self.block(&mut nested, path, body);
+        self.stack.pop();
+        let (result_value, bound, _) = compiled?;
+        let value =
+            result_value.ok_or_else(|| error("E0301", body.span, "subflow must emit a result"))?;
+        let expected = self.resolve_type(result)?;
+        expect(&value, &expected, body.span)?;
+        check_range(&value, type_range(result)?, body.span)?;
+        if !expected.bindable() {
+            return Err(error(
+                "E0502",
+                body.span,
+                "subflow cannot export a decision receipt",
+            ));
+        }
+        let limits = limits
+            .map(|header| match &header.kind {
+                HeaderKind::Limits(props) => properties(props).map(|props| (props, header.span)),
+                _ => unreachable!("parser only accepts a limits block"),
+            })
+            .transpose()?;
+        self.check_limits(
+            &format!("{path}/$limits"),
+            limits.as_ref().map(|(props, span)| (props, *span)),
+            bound,
+            body.span,
+        )?;
+        if nested.dependent_continuation {
+            scope.depend_on(nested.pc);
+        }
+        Ok((value.reference(path), bound))
+    }
+}
+
+fn result_schema(expr: &Expression<'_>) -> Result<Type> {
+    string(expr)
+        .and_then(|id| catalog::schema(&id))
+        .ok_or_else(|| {
+            error(
+                "E0201",
+                expr.span,
+                "result_schema must identify a bundled versioned record",
+            )
+        })
+}

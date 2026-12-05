@@ -1,0 +1,318 @@
+afl 1
+
+import "@std/exec@1" as exec
+import "@std/notify@1" as notify
+import "@af/git@1" as git
+import "@af/github@2" as gh
+import "@af/review@1" as rev
+
+defaults @af/git@1 {
+  timeout: 2m
+  retries: 1
+}
+
+defaults @af/github@2 {
+  timeout: 2m
+  retries: 1
+}
+
+defaults @af/review@1 {
+  timeout: 5m
+  retries: 0
+}
+
+defaults @std/exec@1 {
+  timeout: 20m
+  retries: 0
+}
+
+agent template af_worker {
+  timeout: 25m
+}
+
+// RC1 Self-Hosting Scenario: develops an AFactory/AFL issue end-to-end using strictly the RC1 subset
+// (no `memory`, no `monitor`, no `for_batch`, no `grant`, no `spawn_subrun`).
+// Gate 6 critical path (3 rounds): 4m (issue) + 4m (worktree) + 3*(25m + 4m + 20m + 25m + 5m) + 20m + 5m + 4m + 4m = 278m (< 6h).
+workflow develop_af_issue_rc1 {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    issue_number: Int<1..999999>
+    base_branch: git.Branch = "main"
+  }
+
+  policy {
+    max_dev_rounds: Int<1..3>
+  }
+
+  limits {
+    max_active_wall: 6h
+    max_wall: 32h
+    max_cost_usd: 25
+    on_budget_threshold: { percent: 85, action: notify }
+  }
+
+  agent implementer from af_worker {
+    provider: env.codex_sol
+    model: "gpt-6.2-sol"
+    role: "AF Rust implementer scoped to isolated issue worktree"
+    result_schema: "@af/git@1/PatchCandidate"
+    tools: [exec.run, git.apply_patch]
+  }
+
+  agent bugs_reviewer from af_worker {
+    read_only: true
+    provider: env.pi_kimi
+    model: "kimi-for-coding"
+    role: "Bug and failure-mode reviewer"
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+
+  agent correctness_reviewer from af_worker {
+    read_only: true
+    provider: env.codex_astra
+    model: "gpt-6.2-astra"
+    role: "Contract, invariant, and security reviewer"
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+
+  agent evaluator from af_worker {
+    read_only: true
+    provider: env.codex_terra
+    model: "gpt-6.1-terra"
+    role: "Independent acceptance evaluator against issue requirements"
+    result_schema: "@std/agent@1/EvalVerdict"
+  }
+
+  step issue = call gh.fetch_issue@2(
+    repo: in.repo
+    issue_number: in.issue_number
+  )
+
+  // RC1 verifies author + pinned-body editors before running any agent; note issue prose stays Untrusted (decide is final barrier).
+  require issue.author within policy.trusted_issue_authors && issue.editors within policy.trusted_issue_authors else cancel("Untrusted issue author or editor requires Stage 4 triage_untrusted")
+
+  step worktree = call git.checkout_worktree@1(
+    repo: in.repo
+    branch: in.base_branch
+    issue_number: in.issue_number
+  )
+
+  cleanup(on: always) {
+    step rm_wt = call git.release_worktree@1(worktree_ref: worktree.worktree_ref, timeout: 2m)
+  }
+
+  step dev_loop = revise(
+    initial: {
+      round: 0
+      gate_passed: false
+      best_sha: worktree.base_sha
+      best_tree_ref: worktree.tree_ref
+      best_diff_ref: worktree.empty_diff_ref
+      diff_digest: worktree.empty_diff_digest
+      changed_paths: []
+      checks_digest: worktree.empty_diff_digest
+      last_feedback: "initial implementation"
+    }
+    max_iterations: policy.max_dev_rounds
+    on_exhaust: emit_state
+  ) state {
+    context impl_ctx {
+      include: [issue.title, state.last_feedback, state.best_sha]
+      mounts: {
+        requirements: issue.requirements_ref
+        source_tree: state.best_tree_ref
+        prior_diff: state.best_diff_ref
+      }
+      max_tokens: 64000
+      on_overflow: fail
+    }
+
+    step candidate = agent.run(
+      agent: implementer
+      context: impl_ctx
+      input: { round: state.round, base_sha: worktree.base_sha, base_tree_ref: state.best_tree_ref, prior_sha: state.best_sha }
+      timeout: 25m
+    )
+
+    step snap = call git.seal_snapshot@1(
+      base_tree_ref: state.best_tree_ref
+      patch_ref: candidate.patch_ref
+      base_sha: worktree.base_sha
+    )
+
+    step checks = call exec.run@1(
+      tree_ref: snap.tree_ref
+      profile: "task"
+    )
+
+    context rev_ctx {
+      include: [issue.title, checks.summary]
+      mounts: {
+        requirements: issue.requirements_ref
+        diff_patch: snap.diff_ref
+      }
+      max_tokens: 48000
+      on_overflow: fail
+    }
+
+    step reviews = parallel(max_concurrency: 2, fail_fast: false) {
+      bugs: agent.run(agent: bugs_reviewer, context: rev_ctx, input: { focus: "bugs" })
+      correctness: agent.run(agent: correctness_reviewer, context: rev_ctx, input: { focus: "correctness" })
+    }
+
+    step gate = call rev.evaluate_gate@1(
+      checks_passed: checks.passed
+      checks_summary: checks.summary
+      bugs_report: reviews.bugs
+      correctness_report: reviews.correctness
+      diff_digest: snap.diff_digest
+    )
+
+    branch gate.passed {
+      true => {
+        break {
+          round: state.round + 1
+          gate_passed: true
+          best_sha: snap.commit_sha
+          best_tree_ref: snap.tree_ref
+          best_diff_ref: snap.diff_ref
+          diff_digest: snap.diff_digest
+          changed_paths: snap.changed_paths
+          checks_digest: checks.checks_digest
+          last_feedback: gate.feedback
+        }
+      }
+      else => {
+        continue {
+          round: state.round + 1
+          gate_passed: false
+          best_sha: snap.commit_sha
+          best_tree_ref: snap.tree_ref
+          best_diff_ref: snap.diff_ref
+          diff_digest: snap.diff_digest
+          changed_paths: snap.changed_paths
+          checks_digest: checks.checks_digest
+          last_feedback: gate.feedback
+        }
+      }
+    }
+  }
+
+  require dev_loop.gate_passed else cancel("Development loop exhausted without green gate: " + dev_loop.last_feedback)
+
+  context eval_ctx {
+    include: [issue.title, dev_loop.last_feedback, dev_loop.best_sha]
+    mounts: {
+      requirements: issue.requirements_ref
+      candidate_tree: dev_loop.best_tree_ref
+      candidate_diff: dev_loop.best_diff_ref
+    }
+    max_tokens: 48000
+    on_overflow: fail
+  }
+
+  step evaluation = agent.run(
+    agent: evaluator
+    context: eval_ctx
+    input: { commit_sha: dev_loop.best_sha, diff_digest: dev_loop.diff_digest }
+    timeout: 20m
+  )
+
+  // Builds canonical PR body including verified commit, checks receipt & af PR report block,
+  // and returns attested touches_protected_paths classification over cumulative changed_paths.
+  step eval_gate = call rev.verify_goal@1(
+    evaluation: evaluation
+    commit_sha: dev_loop.best_sha
+    diff_digest: dev_loop.diff_digest
+    checks_digest: dev_loop.checks_digest
+    changed_paths: dev_loop.changed_paths
+    rounds_used: dev_loop.round
+  )
+
+  require eval_gate.accepted else cancel("Independent evaluator rejected candidate: " + eval_gate.reason)
+
+  hook notify_owner on_decision_requested(target: approve_pr) for develop_af_issue_rc1 {
+    step alert = call notify.send@1(
+      recipient: policy.maintainers
+      message: "Issue #" + in.issue_number + " verified and ready for PR decision"
+      timeout: 30s
+    )
+  }
+
+  hook notify_ci_owner on_decision_requested(target: approve_protected_pr) for develop_af_issue_rc1 {
+    step alert = call notify.send@1(
+      recipient: policy.ci_owners
+      message: "Protected-path issue #" + in.issue_number + " requires maintainer + CI owner sign-off"
+      timeout: 30s
+    )
+  }
+
+  step pr_pub = branch eval_gate.touches_protected_paths {
+    true => {
+      step approve_protected_pr = decide(
+        choice: ["open_pr", "discard"]
+        authorized_choices: ["open_pr"]
+        quorum: 1 of policy.maintainers
+        require: [policy.ci_owners]
+        exclude: [issue.author, issue.editors, run.requested_by, run.started_by]
+        prompt: "Open protected-path PR for issue #" + in.issue_number + " against " + in.base_branch + "@" + worktree.base_sha + " (" + dev_loop.diff_digest + ")"
+        expires: 24h
+        payload_digest: dev_loop.diff_digest
+        bind: [in.repo, in.base_branch, worktree.base_sha, in.issue_number, dev_loop.best_sha, dev_loop.best_tree_ref, dev_loop.best_diff_ref, dev_loop.diff_digest, dev_loop.changed_paths, eval_gate.pr_body, eval_gate.evidence_digest]
+      )
+      require approve_protected_pr is "open_pr" else cancel("Maintainer or CI owner declined protected-path candidate PR")
+
+      step opened_protected_pr = call git.open_pr@1(
+        repo: in.repo
+        base_branch: in.base_branch
+        base_sha: worktree.base_sha
+        head_sha: dev_loop.best_sha
+        tree_ref: dev_loop.best_tree_ref
+        diff_ref: dev_loop.best_diff_ref
+        diff_digest: dev_loop.diff_digest
+        changed_paths: dev_loop.changed_paths
+        evidence_digest: eval_gate.evidence_digest
+        issue_number: in.issue_number
+        summary: eval_gate.pr_body
+        endorse_with: approve_protected_pr
+      )
+      emit opened_protected_pr
+    }
+    else => {
+      step approve_pr = decide(
+        choice: ["open_pr", "discard"]
+        authorized_choices: ["open_pr"]
+        quorum: 1 of policy.maintainers
+        exclude: [issue.author, issue.editors, run.requested_by, run.started_by]
+        prompt: "Open PR for issue #" + in.issue_number + " against " + in.base_branch + "@" + worktree.base_sha + " (" + dev_loop.diff_digest + ")"
+        expires: 24h
+        payload_digest: dev_loop.diff_digest
+        bind: [in.repo, in.base_branch, worktree.base_sha, in.issue_number, dev_loop.best_sha, dev_loop.best_tree_ref, dev_loop.best_diff_ref, dev_loop.diff_digest, dev_loop.changed_paths, eval_gate.pr_body, eval_gate.evidence_digest]
+      )
+      require approve_pr is "open_pr" else cancel("Maintainer declined candidate PR")
+
+      step opened_pr = call git.open_pr@1(
+        repo: in.repo
+        base_branch: in.base_branch
+        base_sha: worktree.base_sha
+        head_sha: dev_loop.best_sha
+        tree_ref: dev_loop.best_tree_ref
+        diff_ref: dev_loop.best_diff_ref
+        diff_digest: dev_loop.diff_digest
+        changed_paths: dev_loop.changed_paths
+        evidence_digest: eval_gate.evidence_digest
+        issue_number: in.issue_number
+        summary: eval_gate.pr_body
+        endorse_with: approve_pr
+      )
+      emit opened_pr
+    }
+  }
+
+  outputs {
+    commit_sha: dev_loop.best_sha
+    diff_digest: dev_loop.diff_digest
+    rounds_used: dev_loop.round
+    pr_url: pr_pub.pr_url
+  }
+}
