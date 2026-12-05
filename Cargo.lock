@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "afl-ir"
-version = "0.15.3-rc.9"
+version = "0.15.3"
 dependencies = [
  "afl-lang",
  "base64",
@@ -436,11 +436,11 @@ dependencies = [
 
 [[package]]
 name = "afl-lang"
-version = "0.15.3-rc.9"
+version = "0.15.3"
 
 [[package]]
 name = "afl-sim"
-version = "0.15.3-rc.9"
+version = "0.15.3"
 dependencies = [
  "afl-ir",
  "chrono",
