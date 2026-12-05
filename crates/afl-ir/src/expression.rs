@@ -1,0 +1,503 @@
+use std::collections::BTreeMap;
+
+use afl_lang::{Span, ast::*};
+use serde_json::{Value as Json, json};
+
+use crate::catalog;
+use crate::compiler::{Compiler, decode, expect, magnitude, properties};
+use crate::model::Scope;
+use crate::{Result, Trust, Type, Value, error};
+
+impl<'s> Compiler<'s> {
+    pub(crate) fn lookup_path(&self, scope: &Scope, path: &Path<'_>) -> Result<Value> {
+        let mut parts = path.kind.iter();
+        let first = parts.next().expect("nonempty AST path");
+        let mut value = self.name(scope, first)?;
+        for member in parts {
+            value = self.member(value, member)?;
+        }
+        Ok(value)
+    }
+
+    fn name(&self, scope: &Scope, name: &Name<'_>) -> Result<Value> {
+        if let Some(value) = scope.values.get(name.kind) {
+            return Ok(value.clone());
+        }
+        let mut fields = BTreeMap::new();
+        match name.kind {
+            "policy" | "env" => {}
+            "run" => {
+                for name in ["started_by", "requested_by"] {
+                    fields.insert(
+                        name.into(),
+                        Value::new(Type::scalar("Principal"), Trust::VerifiedOp, Json::Null),
+                    );
+                }
+            }
+            _ => {
+                return Err(error(
+                    "E0201",
+                    name.span,
+                    format!("unknown reference `{}`", name.kind),
+                ));
+            }
+        }
+        Ok(Value::record(fields).reference(name.kind))
+    }
+
+    fn member(&self, base: Value, member: &Name<'_>) -> Result<Value> {
+        if let Some(value) = base.fields.get(member.kind) {
+            return Ok(value.clone());
+        }
+        let root = base.expression["ref"].as_str();
+        let symbolic = match (root, member.kind) {
+            (Some("policy"), "allowed_repos") => {
+                Some((Type::list(catalog::ty(catalog::REPO)), Trust::PolicyLiteral))
+            }
+            (Some("policy"), "trusted_issue_authors" | "allowed_recipients") => {
+                Some((catalog::ty("[]Principal"), Trust::PolicyLiteral))
+            }
+            (Some("policy"), "etl_sources") => Some((catalog::ty("[]Uri"), Trust::PolicyLiteral)),
+            (Some("policy"), "allowed_metrics") => {
+                Some((catalog::ty("[]Text"), Trust::PolicyLiteral))
+            }
+            (Some("policy"), "org_ns") => Some((catalog::ty("Text"), Trust::PolicyLiteral)),
+            (Some("env"), _) => Some((Type::scalar("Provider"), Trust::PolicyLiteral)),
+            _ => None,
+        };
+        if let Some((ty, trust)) = symbolic {
+            return Ok(Value::new(
+                ty,
+                trust,
+                json!({"ref": format!("{}.{}", root.unwrap(), member.kind)}),
+            ));
+        }
+        if base.receipt.is_some() && member.kind == "choice" {
+            let mut value = Value::new(
+                Type::scalar("Text"),
+                base.trust,
+                json!({"member": [&base.expression, &json!("choice")]}),
+            );
+            value.receipt = base.receipt;
+            return Ok(value);
+        }
+        let ty = base
+            .ty
+            .fields()
+            .and_then(|fields| fields.get(member.kind))
+            .cloned()
+            .ok_or_else(|| {
+                error(
+                    "E0201",
+                    member.span,
+                    format!("unknown field `{}`", member.kind),
+                )
+            })?;
+        let mut value = Value::new(
+            ty,
+            base.trust,
+            json!({"member": [base.expression, json!(member.kind)]}),
+        );
+        value.traps = base.traps;
+        Ok(value)
+    }
+
+    pub(crate) fn record(&mut self, scope: &mut Scope, props: &'s [Property<'s>]) -> Result<Value> {
+        properties(props)?;
+        // Check evaluation order even though the result is a canonical record.
+        let mut fields = BTreeMap::new();
+        for prop in props {
+            let value = self.expr(scope, &prop.kind.value)?;
+            fields.insert(prop.kind.name.kind.into(), value);
+        }
+        Ok(Value::record(fields))
+    }
+
+    pub(crate) fn expected_expr(
+        &mut self,
+        scope: &mut Scope,
+        expression: &'s Expression<'s>,
+        ty: &Type,
+    ) -> Result<Value> {
+        let mut value = self.expr(scope, expression)?;
+        // Domain literals compile with a typed decoder; validation happens before use.
+        if let (Type::Scalar(domain), Some(text)) = (ty, value.expression["literal"].as_str())
+            && string_domain(domain)
+            && value.ty == Type::scalar("Text")
+        {
+            if !domain_literal(domain, text) {
+                return Err(error(
+                    "E0201",
+                    expression.span,
+                    format!("invalid {domain} literal"),
+                ));
+            }
+            value.ty = ty.clone();
+        }
+        expect(&value, ty, expression.span)?;
+        Ok(value)
+    }
+
+    pub(crate) fn expr(
+        &mut self,
+        scope: &mut Scope,
+        expression: &'s Expression<'s>,
+    ) -> Result<Value> {
+        let span = expression.span;
+        let value = match &expression.kind {
+            ExpressionKind::Literal(literal) => literal_value(*literal, span)?,
+            ExpressionKind::Name(name) => self.name(scope, name)?,
+            ExpressionKind::Group(inner) => self.expr(scope, inner)?,
+            ExpressionKind::Tuple(items) | ExpressionKind::List(items) => {
+                let values = items
+                    .iter()
+                    .map(|item| self.expr(scope, item))
+                    .collect::<Result<Vec<_>>>()?;
+                let tuple = matches!(expression.kind, ExpressionKind::Tuple(_));
+                let ty = if tuple {
+                    Type::Tuple(values.iter().map(|v| v.ty.clone()).collect())
+                } else {
+                    let mut ty = Type::Empty;
+                    for value in &values {
+                        ty = unify(&ty, &value.ty).ok_or_else(|| {
+                            error("E0201", span, "list elements must have a common type")
+                        })?;
+                    }
+                    Type::list(ty)
+                };
+                let mut result = aggregate(&values, ty);
+                result.expression = json!({(if tuple {"tuple"} else {"list"}): values.iter().map(|v| &v.expression).collect::<Vec<_>>()});
+                result
+            }
+            ExpressionKind::Record(props) => self.record(scope, props)?,
+            ExpressionKind::Intrinsic { name, argument } => match (name.kind, argument) {
+                ("frame_key", None) => Value::new(
+                    Type::scalar("Identifier"),
+                    Trust::VerifiedOp,
+                    json!({"frame_key": true}),
+                ),
+                ("some", Some(inner)) => {
+                    let inner = self.expr(scope, inner)?;
+                    let mut result = Value::new(
+                        Type::Optional(Box::new(inner.ty)),
+                        inner.trust,
+                        json!({"some": inner.expression}),
+                    );
+                    result.traps = inner.traps;
+                    result
+                }
+                _ => return Err(error("E0901", span, "intrinsic is deferred beyond RC1")),
+            },
+            ExpressionKind::Unary { operators, operand } => {
+                let mut value = self.expr(scope, operand)?;
+                for op in operators.iter().rev() {
+                    let (ty, name) = match op.kind {
+                        UnaryOperator::Not => ("Bool", "not"),
+                        UnaryOperator::Negate => ("Int", "negate"),
+                    };
+                    expect(&value, &Type::scalar(ty), op.span)?;
+                    let arg = value.expression;
+                    value.expression = json!({"unary": name, "arg": arg});
+                    value.traps |= op.kind == UnaryOperator::Negate;
+                }
+                value
+            }
+            ExpressionKind::Binary { first, rest } => {
+                let mut value = self.expr(scope, first)?;
+                for item in rest {
+                    let rhs = self.expr(scope, &item.operand)?;
+                    let operator = item.operator.kind;
+                    if matches!(operator, BinaryOperator::And | BinaryOperator::Or) && rhs.traps {
+                        scope.depend_on(value.trust);
+                    }
+                    value = self.binary(value, operator, rhs, item.operator.span)?;
+                    if value.traps {
+                        scope.depend_on(value.trust);
+                    }
+                }
+                value
+            }
+            ExpressionKind::Postfix { base, suffixes } => {
+                let mut value = self.expr(scope, base)?;
+                for suffix in suffixes {
+                    value = match &suffix.kind {
+                        Postfix::Member(name) => self.member(value, name)?,
+                        Postfix::TupleIndex(index) => {
+                            let n = index.kind.parse::<usize>().ok();
+                            let ty = match (&value.ty, n) {
+                                (Type::Tuple(items), Some(n)) => items.get(n),
+                                _ => None,
+                            }
+                            .ok_or_else(|| {
+                                error("E0201", suffix.span, "tuple index is out of bounds")
+                            })?
+                            .clone();
+                            let mut item = Value::new(
+                                ty,
+                                value.trust,
+                                json!({"tuple_index": [value.expression, json!(n)]}),
+                            );
+                            item.traps = value.traps;
+                            item
+                        }
+                        Postfix::Index(index) => {
+                            let index = self.expected_expr(scope, index, &Type::scalar("Int"))?;
+                            let Type::List(item) = value.ty else {
+                                return Err(error(
+                                    "E0201",
+                                    suffix.span,
+                                    "indexing requires a list",
+                                ));
+                            };
+                            let mut item = Value::new(
+                                *item,
+                                value.trust.meet(index.trust),
+                                json!({"index": [value.expression, index.expression]}),
+                            );
+                            item.traps = true;
+                            item
+                        }
+                        Postfix::Call(_) => {
+                            return Err(error(
+                                "E0201",
+                                suffix.span,
+                                "unknown pure function or method",
+                            ));
+                        }
+                    };
+                }
+                value
+            }
+            ExpressionKind::Dispatch(dispatch) => self.pure_dispatch(scope, dispatch, span)?,
+            _ => {
+                return Err(error(
+                    "E0201",
+                    span,
+                    "expression is only supported in a dedicated property",
+                ));
+            }
+        };
+        if value.traps {
+            scope.depend_on(value.trust);
+        }
+        Ok(value)
+    }
+
+    fn binary(&self, lhs: Value, op: BinaryOperator, rhs: Value, span: Span) -> Result<Value> {
+        use BinaryOperator::*;
+        let ints = lhs.ty == Type::scalar("Int") && rhs.ty == Type::scalar("Int");
+        let boolean = Type::scalar("Bool");
+        let text = Type::scalar("Text");
+        let (name, ty, traps) = match op {
+            Within => (self.check_within(&lhs, &rhs, span)?, boolean, false),
+            Is if lhs.ty == Type::Receipt && rhs.ty == text => ("receipt_is", boolean, false),
+            Eq | Ne | Is
+                if (lhs.ty.accepts(&rhs.ty) || rhs.ty.accepts(&lhs.ty))
+                    && lhs.ty.bindable()
+                    && rhs.ty.bindable() =>
+            {
+                (if op == Ne { "ne" } else { "eq" }, boolean, false)
+            }
+            Lt | Le | Gt | Ge if ints => (
+                match op {
+                    Lt => "lt",
+                    Le => "le",
+                    Gt => "gt",
+                    _ => "ge",
+                },
+                boolean,
+                false,
+            ),
+            And | Or if lhs.ty == boolean && rhs.ty == boolean => {
+                (if op == And { "and" } else { "or" }, boolean, false)
+            }
+            Add if (lhs.ty == text && stringify(&rhs.ty))
+                || (rhs.ty == text && stringify(&lhs.ty)) =>
+            {
+                ("concat", text, false)
+            }
+            Add | Sub | Mul | Div | Rem if ints => {
+                let name = match op {
+                    Add => "add",
+                    Sub => "sub",
+                    Mul => "mul",
+                    Div => "div",
+                    _ => "rem",
+                };
+                let constant = lhs.expression["literal"]
+                    .as_i64()
+                    .zip(rhs.expression["literal"].as_i64());
+                let checked = constant.and_then(|(a, b)| match op {
+                    Add => a.checked_add(b),
+                    Sub => a.checked_sub(b),
+                    Mul => a.checked_mul(b),
+                    Div => a.checked_div(b),
+                    _ => a.checked_rem(b),
+                });
+                if constant.is_some() && checked.is_none() {
+                    return Err(error("E0201", span, "constant arithmetic traps"));
+                }
+                (name, Type::scalar("Int"), checked.is_none())
+            }
+            _ => {
+                return Err(error(
+                    "E0201",
+                    span,
+                    format!(
+                        "operator {op:?} does not accept {:?} and {:?}",
+                        lhs.ty, rhs.ty
+                    ),
+                ));
+            }
+        };
+        let mut value = Value::new(
+            ty,
+            lhs.trust.meet(rhs.trust),
+            json!({"binary": name, "lhs": lhs.expression, "rhs": rhs.expression}),
+        );
+        value.traps = traps || lhs.traps || rhs.traps;
+        Ok(value)
+    }
+
+    pub(crate) fn check_within(
+        &self,
+        lhs: &Value,
+        rhs: &Value,
+        span: Span,
+    ) -> Result<&'static str> {
+        let Type::List(items) = &rhs.ty else {
+            return Err(error("E0201", span, "`within` needs a typed allowlist"));
+        };
+        if let Type::List(item) = &lhs.ty
+            && items.accepts(item)
+        {
+            return Ok("within_subset");
+        }
+        if items.accepts(&lhs.ty) {
+            return Ok(if items.as_ref() == &Type::scalar("Uri") {
+                "within_uri_prefix"
+            } else {
+                "within_member"
+            });
+        }
+        Err(error(
+            "E0201",
+            span,
+            "`within` operand and allowlist element types differ",
+        ))
+    }
+}
+
+pub(crate) fn literal_value(literal: Literal<'_>, span: Span) -> Result<Value> {
+    let invalid = || error("E0201", span, "literal is outside its supported range");
+    let (ty, literal) = match literal {
+        Literal::String(s) => ("Text", json!(decode(s, span)?)),
+        Literal::Bool(b) => ("Bool", json!(b)),
+        Literal::Int(s) => ("Int", json!(s.parse::<i64>().map_err(|_| invalid())?)),
+        Literal::Duration(s) => (
+            "Duration",
+            json!(
+                magnitude(
+                    s,
+                    &[
+                        ("ms", 1),
+                        ("s", 1000),
+                        ("m", 60_000),
+                        ("h", 3_600_000),
+                        ("d", 86_400_000)
+                    ]
+                )
+                .ok_or_else(invalid)?
+            ),
+        ),
+        Literal::Size(s) => (
+            "Size",
+            json!(
+                magnitude(
+                    s,
+                    &[("KiB", 1024), ("MiB", 1 << 20), ("GiB", 1 << 30), ("B", 1)]
+                )
+                .ok_or_else(invalid)?
+            ),
+        ),
+        Literal::None => {
+            return Ok(Value::new(
+                Type::Optional(Box::new(Type::Empty)),
+                Trust::Top,
+                json!({"literal": null}),
+            ));
+        }
+    };
+    let range = (ty == "Int")
+        .then(|| literal.as_i64())
+        .flatten()
+        .map(|n| (n, n));
+    let mut value = Value::new(Type::scalar(ty), Trust::Top, json!({"literal": literal}));
+    value.range = range;
+    Ok(value)
+}
+
+pub(crate) fn unify(lhs: &Type, rhs: &Type) -> Option<Type> {
+    if lhs == &Type::Empty {
+        return Some(rhs.clone());
+    }
+    if rhs == &Type::Empty {
+        return Some(lhs.clone());
+    }
+    match (lhs, rhs) {
+        (Type::List(lhs), Type::List(rhs)) => unify(lhs, rhs).map(Type::list),
+        (Type::Optional(lhs), Type::Optional(rhs)) => {
+            unify(lhs, rhs).map(|ty| Type::Optional(Box::new(ty)))
+        }
+        (Type::Record(lhs), Type::Record(rhs)) if lhs.len() == rhs.len() => Some(Type::Record(
+            lhs.iter()
+                .map(|(name, ty)| Some((name.clone(), unify(ty, rhs.get(name)?)?)))
+                .collect::<Option<_>>()?,
+        )),
+        _ if lhs == rhs => Some(lhs.clone()),
+        _ => None,
+    }
+}
+
+fn aggregate(items: &[Value], ty: Type) -> Value {
+    let mut value = Value::new(
+        ty,
+        items
+            .iter()
+            .fold(Trust::Top, |trust, v| trust.meet(v.trust)),
+        Json::Null,
+    );
+    value.traps = items.iter().any(|item| item.traps);
+    value
+}
+
+fn string_domain(domain: &str) -> bool {
+    matches!(domain, catalog::REPO | catalog::SHA | catalog::BRANCH)
+}
+
+fn domain_literal(domain: &str, value: &str) -> bool {
+    let segment = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    };
+    match domain {
+        catalog::REPO => value
+            .split_once('/')
+            .is_some_and(|(owner, repo)| segment(owner) && segment(repo)),
+        catalog::SHA => {
+            matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+        }
+        catalog::BRANCH => {
+            value.split('/').all(segment) && !value.contains("..") && !value.ends_with(".lock")
+        }
+        _ => false,
+    }
+}
+
+fn stringify(ty: &Type) -> bool {
+    matches!(ty, Type::Scalar(s) if matches!(s.as_str(), "Text" | "Int" | "Bool" | "Duration" |
+        "Principal" | "Digest" | "Uri" | "Identifier") || s.starts_with("@std/types@1.") || string_domain(s))
+}

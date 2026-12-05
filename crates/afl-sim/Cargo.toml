@@ -1,0 +1,18 @@
+[package]
+name = "afl-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+afl-ir = { path = "../afl-ir" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+url = "2"
+
+[lints]
+workspace = true

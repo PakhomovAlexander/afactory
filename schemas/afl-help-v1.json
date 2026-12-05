@@ -1,0 +1,256 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-help:1",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "kind",
+        "default_opt_mode",
+        "constructs",
+        "commands"
+      ],
+      "properties": {
+        "schema": {
+          "const": "afl/help@1"
+        },
+        "kind": {
+          "const": "catalog"
+        },
+        "default_opt_mode": {
+          "enum": [
+            "none",
+            "default"
+          ]
+        },
+        "constructs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Construct"
+          }
+        },
+        "commands": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Command"
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "kind",
+        "construct",
+        "ebnf_rule",
+        "availability",
+        "properties",
+        "examples"
+      ],
+      "properties": {
+        "schema": {
+          "const": "afl/help@1"
+        },
+        "kind": {
+          "const": "construct"
+        },
+        "construct": {
+          "type": "string"
+        },
+        "ebnf_rule": {
+          "type": "string"
+        },
+        "aliases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Alias"
+          }
+        },
+        "availability": {
+          "enum": [
+            "rc1",
+            "stage_4",
+            "stage_5",
+            "stage_6",
+            "stage_7"
+          ]
+        },
+        "unsupported_error_code": {
+          "const": "E0901"
+        },
+        "properties": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Property"
+          }
+        },
+        "enum_variants": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EnumVariant"
+          }
+        },
+        "examples": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "Construct": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "ebnf_rule",
+        "availability"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "ebnf_rule": {
+          "type": "string"
+        },
+        "availability": {
+          "enum": [
+            "rc1",
+            "stage_4",
+            "stage_5",
+            "stage_6",
+            "stage_7"
+          ]
+        },
+        "unsupported_error_code": {
+          "const": "E0901"
+        },
+        "aliases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Alias"
+          }
+        }
+      }
+    },
+    "Alias": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "availability"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "availability": {
+          "enum": [
+            "rc1",
+            "stage_4",
+            "stage_5",
+            "stage_6",
+            "stage_7"
+          ]
+        },
+        "unsupported_error_code": {
+          "const": "E0901"
+        }
+      }
+    },
+    "Command": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "command",
+        "availability"
+      ],
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "availability": {
+          "enum": [
+            "rc1",
+            "stage_4",
+            "stage_5",
+            "stage_6",
+            "stage_7"
+          ]
+        },
+        "unsupported_error_code": {
+          "const": "E0901"
+        }
+      }
+    },
+    "Property": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type",
+        "required",
+        "availability"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "availability": {
+          "enum": [
+            "rc1",
+            "stage_4",
+            "stage_5",
+            "stage_6",
+            "stage_7"
+          ]
+        },
+        "unsupported_error_code": {
+          "const": "E0901"
+        },
+        "default": {}
+      }
+    },
+    "EnumVariant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "field",
+        "value",
+        "availability"
+      ],
+      "properties": {
+        "field": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        },
+        "availability": {
+          "enum": [
+            "rc1",
+            "stage_4",
+            "stage_5",
+            "stage_6",
+            "stage_7"
+          ]
+        },
+        "unsupported_error_code": {
+          "const": "E0901"
+        }
+      }
+    }
+  }
+}
