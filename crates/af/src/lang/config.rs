@@ -1,22 +1,34 @@
 use std::{collections::BTreeMap, path::Path};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Deserialize)]
-struct Policy {
+#[derive(Deserialize, Serialize)]
+pub(super) struct Policy {
+    #[serde(skip_serializing)]
     schema: String,
-    allowed_repos: Option<Vec<String>>,
-    #[serde(default)]
-    allowed_metrics: Vec<String>,
-    #[serde(default)]
-    etl_sources: Vec<String>,
-    #[serde(default)]
-    trusted_issue_authors: Vec<String>,
-    #[serde(default)]
-    allowed_recipients: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) allowed_repos: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowed_metrics: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    etl_sources: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trusted_issue_authors: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowed_recipients: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     org_ns: Option<String>,
     #[serde(flatten)]
     integers: BTreeMap<String, i64>,
+}
+
+impl Policy {
+    pub(super) fn into_values(self) -> BTreeMap<String, serde_json::Value> {
+        let serde_json::Value::Object(values) = serde_json::json!(self) else {
+            unreachable!("policy serializes as an object");
+        };
+        values.into_iter().collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -27,8 +39,8 @@ struct Environment {
     _runtime: Runtime,
     #[serde(default)]
     providers: BTreeMap<String, Provider>,
-    #[serde(default, rename = "pools")]
-    _pools: BTreeMap<String, Pool>,
+    #[serde(default)]
+    pools: BTreeMap<String, Pool>,
     #[serde(default)]
     extensions: BTreeMap<String, Extension>,
 }
@@ -73,28 +85,25 @@ enum Os {
 struct Pool {
     #[serde(rename = "os_targets")]
     _os_targets: Vec<Os>,
-    #[serde(rename = "worker_fingerprint")]
-    _worker_fingerprint: String,
+    worker_fingerprint: String,
     #[serde(rename = "max_lanes")]
     _max_lanes: u32,
     #[serde(rename = "max_shm_bytes")]
     _max_shm_bytes: u64,
-    #[serde(rename = "placement_labels")]
-    _placement_labels: Vec<String>,
+    placement_labels: Vec<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Extension {
     cas_root_rel: String,
-    #[serde(rename = "target_override")]
-    _target_override: Option<String>,
+    target_override: Option<String>,
 }
 
 pub(super) fn policy(
     path: &Path,
     check_integer: impl Fn(&str, i64) -> Result<(), String>,
-) -> Result<Option<Vec<String>>, String> {
+) -> Result<Policy, String> {
     let policy: Policy = read(path)?;
     if policy.schema != "afl/policy@9" {
         return Err("expected policy schema afl/policy@9".into());
@@ -103,19 +112,19 @@ pub(super) fn policy(
         .allowed_repos
         .iter()
         .flatten()
-        .chain(&policy.allowed_metrics)
-        .chain(&policy.etl_sources)
-        .chain(&policy.trusted_issue_authors)
-        .chain(&policy.allowed_recipients)
+        .chain(policy.allowed_metrics.iter().flatten())
+        .chain(policy.etl_sources.iter().flatten())
+        .chain(policy.trusted_issue_authors.iter().flatten())
+        .chain(policy.allowed_recipients.iter().flatten())
         .chain(policy.org_ns.iter())
         .any(String::is_empty)
     {
         return Err("policy strings must be nonempty".into());
     }
-    for (key, value) in policy.integers {
-        check_integer(&key, value)?;
+    for (key, value) in &policy.integers {
+        check_integer(key, *value)?;
     }
-    Ok(policy.allowed_repos)
+    Ok(policy)
 }
 
 pub(super) fn environment(path: &Path) -> Result<(), String> {
@@ -163,6 +172,12 @@ fn load_environment(
             costs.insert(id, cost);
         }
     }
+    for (id, pool) in environment.pools {
+        if pool.worker_fingerprint.is_empty() || pool.placement_labels.iter().any(String::is_empty)
+        {
+            return Err(format!("invalid pool binding `{id}`"));
+        }
+    }
     for (id, extension) in environment.extensions {
         if extension
             .cas_root_rel
@@ -171,6 +186,13 @@ fn load_environment(
             || extension.cas_root_rel.contains(['\\', ':', '\0'])
         {
             return Err(format!("invalid relative CAS root for `{id}`"));
+        }
+        if extension
+            .target_override
+            .as_ref()
+            .is_some_and(String::is_empty)
+        {
+            return Err(format!("invalid target override for `{id}`"));
         }
     }
     Ok(costs)

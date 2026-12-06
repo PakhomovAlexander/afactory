@@ -461,7 +461,7 @@ fn check_config(
         .as_deref()
         .map(|path| config::policy(path, check_integer))
         .transpose()
-        .map(Option::flatten)
+        .map(|policy| policy.and_then(|policy| policy.allowed_repos))
 }
 
 fn verified(json: bool, source_digest: &str, ir_digest: &str) -> i32 {

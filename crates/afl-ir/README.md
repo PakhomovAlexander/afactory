@@ -155,7 +155,12 @@ language features. The same declaration can be checked in portable IR when
 used in an RC1 workflow.
 
 The [environment](../../schemas/afl-env-v1.json) describes operational
-bindings without resolving credentials. Owners and package constraints
+bindings without resolving credentials. Clock slew and pool lane limits are
+unsigned 32-bit integers, and the pool shared-memory limit is an unsigned
+64-bit integer. Pool fingerprints, individual placement labels, and supplied
+target overrides must be nonempty. CAS roots use slash-separated relative
+paths with nonempty components and disallow `.`, `..`, backslashes, colons,
+and NUL characters. Owners and package constraints
 remain symbolic until supplied through an authenticated `afl-trust/1`
 document.
 

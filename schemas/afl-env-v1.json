@@ -21,7 +21,8 @@
       "properties": {
         "max_slew_ppm": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 4294967295
         }
       }
     },
@@ -102,11 +103,13 @@
           },
           "max_lanes": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "max_shm_bytes": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "maximum": 18446744073709551615
           },
           "placement_labels": {
             "type": "array",
@@ -129,7 +132,11 @@
         "properties": {
           "cas_root_rel": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "^[^/\\\\:\\u0000]+(?:/[^/\\\\:\\u0000]+)*$",
+            "not": {
+              "pattern": "(?:^|/)\\.{1,2}(?:/|$)"
+            }
           },
           "target_override": {
             "type": "string",

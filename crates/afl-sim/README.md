@@ -20,6 +20,13 @@ failed, or that required budget verification was unavailable. Use
 `af lang test WORKFLOW.afl --scaffold-mocks` to print the
 compiler's mock selectors and result-field placeholders.
 
+Pass `--policy FILE` with an `afl/policy@9` document to supply values to each
+suite. File values fill missing suite keys. A key supplied in both places must
+have the same JSON value, including list order. A suite's `allowed_repos`
+may instead select a subset of the file's repository allowlist. Conflicting
+values cause an exit 3 policy error before the affected suite runs any cases.
+Suite-only values and workflow defaults still apply where present.
+
 The zero-configuration quickstart uses symbolic local mocks. Only these mocks
 have zero-cost authority, and their report always leaves the paid budget
 unverified. Pass `--env FILE` with an `afl-env/1` document to simulate paid

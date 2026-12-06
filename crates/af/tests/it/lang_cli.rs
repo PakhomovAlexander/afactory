@@ -2572,6 +2572,193 @@ const OFFLINE_ENV: &str = r#"schema = "afl-env/1"
 max_slew_ppm = 1
 "#;
 
+#[test]
+fn simulation_admits_offline_policy_values_and_refuses_conflicts() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("policy.afl"),
+        r#"afl 1
+import "@std/types@1" as std
+workflow policy_values {
+  policy { max_retries: Int<1..4> }
+  inputs { source: std.Url within policy.etl_sources }
+  outputs { retries: policy.max_retries, allowed: in.source within policy.etl_sources }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("policy.toml"),
+        r#"schema = "afl/policy@9"
+max_retries = 3
+etl_sources = ["https://data.example/etl/"]
+allowed_repos = ["example/test-only", "example/other"]
+"#,
+    )
+    .unwrap();
+    let mut suite = simulated_call_suite(
+        "policy.afl",
+        json!({}),
+        json!({"status": "succeeded", "outputs": {"retries": 3, "allowed": true}}),
+    );
+    suite["cases"][0]["inputs"]["source"] = json!("https://data.example/etl/results");
+    let run = |suite: &Value| {
+        std::fs::write(root.join("policy.afl.sim.json"), suite.to_string()).unwrap();
+        lang(
+            root,
+            &["test", "policy.afl", "--policy", "policy.toml", "--json"],
+        )
+    };
+    let report_schema = validator("afl-sim-test-report-v2.json");
+    for policy in [
+        json!({}),
+        json!({
+            "max_retries": 3,
+            "etl_sources": ["https://data.example/etl/"],
+            "allowed_repos": ["example/test-only"],
+            "allowed_recipients": ["principal:tester"]
+        }),
+    ] {
+        suite["policy"] = policy;
+        let report: Value = serde_json::from_str(&success(run(&suite))).unwrap();
+        valid(&report_schema, &report);
+        assert_eq!(report["passed"], 1);
+        assert_eq!(
+            report["suites"][0]["cases"][0]["outputs"],
+            json!({"retries": 3, "allowed": true})
+        );
+    }
+    for (policy, message) in [
+        (
+            json!({"max_retries": 2}),
+            "E0801: suite policy.max_retries conflicts with --policy",
+        ),
+        (
+            json!({"etl_sources": []}),
+            "E0801: suite policy.etl_sources conflicts with --policy",
+        ),
+        (
+            json!({"allowed_repos": ["example/outside"]}),
+            "simulated repository outside offline policy allowlist",
+        ),
+    ] {
+        suite["policy"] = policy;
+        let output = run(&suite);
+        assert_eq!(output.status.code(), Some(3), "{}", out(&output));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        valid(&report_schema, &report);
+        assert_eq!(report["suites"][0]["error"], message);
+        assert_eq!(report["suites"][0]["cases"], json!([]));
+    }
+}
+
+#[test]
+fn environment_reader_and_schema_agree_on_pool_and_extension_constraints() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("env.afl"), "afl 1\nworkflow environment {}\n").unwrap();
+    let suite = simulated_call_suite(
+        "env.afl",
+        serde_json::json!({}),
+        serde_json::json!({"status": "succeeded"}),
+    );
+    std::fs::write(root.join("env.afl.sim.json"), suite.to_string()).unwrap();
+    let environment = r#"schema = "afl-env/1"
+[runtime]
+max_slew_ppm = 4294967295
+[pools.fixture]
+os_targets = ["linux", "macos", "windows"]
+worker_fingerprint = "fixture"
+max_lanes = 4294967295
+max_shm_bytes = 18446744073709551615
+placement_labels = ["local"]
+[extensions.fixture]
+cas_root_rel = "store/.cache/.../content"
+target_override = "fixture"
+"#;
+    let schema = validator("afl-env-v1.json");
+    let check = |document: &str, error: Option<&str>| {
+        let projected: Value = toml::from_str(document).unwrap();
+        assert_eq!(schema.is_valid(&projected), error.is_none(), "{document}");
+        std::fs::write(root.join("env.toml"), document).unwrap();
+        for verb in ["check", "test"] {
+            let output = lang(root, &[verb, "env.afl", "--env", "env.toml"]);
+            if let Some(error) = error {
+                refuses(output, 3, error);
+            } else {
+                success(output);
+            }
+        }
+    };
+    check(environment, None);
+    check(OFFLINE_ENV, None);
+    for key in ["max_slew_ppm", "max_lanes"] {
+        for value in ["-1", "4294967296"] {
+            let document =
+                environment.replace(&format!("{key} = 4294967295"), &format!("{key} = {value}"));
+            check(&document, Some("invalid configuration"));
+        }
+    }
+    for (from, to, error) in [
+        (
+            "max_shm_bytes = 18446744073709551615",
+            "max_shm_bytes = -1",
+            "invalid configuration",
+        ),
+        (
+            "worker_fingerprint = \"fixture\"",
+            "worker_fingerprint = \"\"",
+            "invalid pool binding",
+        ),
+        (
+            "placement_labels = [\"local\"]",
+            "placement_labels = [\"\"]",
+            "invalid pool binding",
+        ),
+        (
+            "target_override = \"fixture\"",
+            "target_override = \"\"",
+            "invalid target override",
+        ),
+    ] {
+        check(&environment.replace(from, to), Some(error));
+    }
+    for root in [
+        "",
+        "/store",
+        "store/",
+        "store//data",
+        ".",
+        "store/../data",
+        "store/.",
+        "C:store",
+        r"store\\data",
+        r"store\u0000data",
+    ] {
+        let document = environment.replace("store/.cache/.../content", root);
+        check(&document, Some("invalid relative CAS root"));
+    }
+    let overflow = "18446744073709551616";
+    let mut projected: Value = toml::from_str(environment).unwrap();
+    projected["pools"]["fixture"]["max_shm_bytes"] = serde_json::from_str(overflow).unwrap();
+    assert!(!schema.is_valid(&projected));
+    std::fs::write(
+        root.join("env.toml"),
+        environment.replace("18446744073709551615", overflow),
+    )
+    .unwrap();
+    for verb in ["check", "test"] {
+        refuses(
+            lang(root, &[verb, "env.afl", "--env", "env.toml"]),
+            3,
+            "invalid configuration",
+        );
+    }
+}
+
 fn provider_pin(id: &str, price: &str) -> String {
     format!(
         r#"

@@ -354,6 +354,28 @@ impl Suite {
             .transpose()
     }
 
+    /// Supply values from an admitted offline policy. The caller checks repository
+    /// scope separately, since a suite may narrow the file's repository allowlist.
+    pub fn apply_offline_policy(&mut self, policy: BTreeMap<String, Value>) -> Result<()> {
+        for (key, value) in &policy {
+            if key != "allowed_repos"
+                && self
+                    .policy
+                    .get(key)
+                    .is_some_and(|simulated| simulated != value)
+            {
+                return Err(fail(
+                    "E0801",
+                    format!("suite policy.{key} conflicts with --policy"),
+                ));
+            }
+        }
+        for (key, value) in policy {
+            self.policy.entry(key).or_insert(value);
+        }
+        Ok(())
+    }
+
     pub fn run_with_trust(
         &self,
         ir: &afl_ir::Ir,
