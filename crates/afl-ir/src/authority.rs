@@ -131,20 +131,7 @@ impl<'s> Compiler<'s> {
                 ));
             }
             let q = required(&props, "quorum", span, "E0503")?;
-            let ExpressionKind::Quorum { count, group } = &q.kind else {
-                return Err(error(
-                    "E0406",
-                    q.span,
-                    "quorum must identify a pinned owner group",
-                ));
-            };
-            let quorum = count
-                .kind
-                .parse::<u64>()
-                .ok()
-                .filter(|n| *n > 0)
-                .ok_or_else(|| error("E0503", count.span, "quorum must be positive and finite"))?;
-            let group = self.named_owner_group(scope, &path_text(group), group.span)?;
+            let (quorum, group) = self.quorum(scope, q)?;
             let expires = duration(required(&props, "expires", span, "E0702")?)?;
             let (exclusions, covered) =
                 self.exclusions(scope, props.get("exclude").copied(), span)?;
@@ -482,6 +469,24 @@ impl<'s> Compiler<'s> {
         ))
     }
 
+    pub(crate) fn quorum(&self, scope: &Scope, quorum: &Expression<'_>) -> Result<(u64, String)> {
+        let ExpressionKind::Quorum { count, group } = &quorum.kind else {
+            return Err(error(
+                "E0406",
+                quorum.span,
+                "quorum must identify a pinned owner group",
+            ));
+        };
+        let quorum = count
+            .kind
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| error("E0503", count.span, "quorum must be positive and finite"))?;
+        let group = self.named_owner_group(scope, &path_text(group), group.span)?;
+        Ok((quorum, group))
+    }
+
     fn named_owner_group(&self, scope: &Scope, name: &str, span: Span) -> Result<String> {
         let group = name
             .strip_prefix("policy.")
@@ -564,7 +569,7 @@ fn binding(value: &Value, span: Span) -> Result<Json> {
     Ok(json!({"type": value.ty, "expression": value.expression}))
 }
 
-fn verify_quorum(
+pub(crate) fn verify_quorum(
     owners: &OwnerGroups,
     group: &str,
     quorum: u64,

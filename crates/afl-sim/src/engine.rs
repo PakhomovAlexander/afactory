@@ -1,7 +1,7 @@
 //! RC1 execution rules over compiled opcodes. The backend owns effect results and time inputs.
 use std::collections::{BTreeMap, BTreeSet};
 
-use afl_ir::{Ir, Opcode, trust::VerifiedTrust};
+use afl_ir::{Ir, Opcode, Type, trust::VerifiedTrust};
 use serde_json::{Value, json};
 
 use crate::values::{self, arm_matches, arm_scope, eval, lookup, typed, within};
@@ -12,7 +12,7 @@ use crate::{
 mod authority;
 mod connector;
 pub(crate) mod cost;
-mod cumulative_diff;
+pub(super) mod cumulative_diff;
 mod selectors;
 
 use authority::Receipt;
@@ -60,6 +60,7 @@ impl<'a> Plan<'a> {
             hooks: Vec::new(),
             in_hook: false,
             fired_budget_hooks: BTreeSet::new(),
+            budget_pauses: BTreeMap::new(),
             cleanups: Vec::new(),
             receipts: BTreeMap::new(),
             used: BTreeSet::new(),
@@ -175,6 +176,7 @@ struct Execution<'a> {
     hooks: Vec<(&'a Opcode, Object)>,
     in_hook: bool,
     fired_budget_hooks: BTreeSet<&'a str>,
+    budget_pauses: BTreeMap<String, u64>,
     cleanups: Vec<(&'a Opcode, Object, bool)>,
     receipts: BTreeMap<String, Receipt>,
     used: BTreeSet<&'a str>,
@@ -282,12 +284,18 @@ impl<'a> Execution<'a> {
             ("$owners".into(), json!(self.owners())),
             ("policy".into(), json!(self.suite.policy)),
         ]);
-        if let Some(policy) = self.plan.ops.get("$policy") {
+        let policy_decls = self
+            .plan
+            .ops
+            .get("$policy")
+            .map_or(&[][..], |op| list(&op.operands));
+        if !policy_decls.is_empty() {
             let fields = fields(
-                list(&policy.operands),
+                policy_decls,
                 self.suite.policy.clone(),
                 &scope,
                 true,
+                policy_decls,
             )?;
             scope.insert("policy".into(), json!(fields));
         }
@@ -296,6 +304,7 @@ impl<'a> Execution<'a> {
             self.case.inputs.clone(),
             &scope,
             false,
+            policy_decls,
         )?;
         scope.insert("in".into(), json!(inputs));
         let result = self.block("", &mut scope);
@@ -559,6 +568,7 @@ impl<'a> Execution<'a> {
                 self.block(path, &mut nested)?.emitted()?
             }
             "parallel" => self.parallel(op, scope)?,
+            "decide" if path.rsplit('/').next() == Some("$budget_pause") => return Ok(Flow::Next),
             "decide" => self.decide(op, scope, &frame)?,
             "call" => self.call(op, scope, &frame)?,
             unknown => return Err(fail("E0803", format!("unsupported opcode {unknown}")).into()),
@@ -674,7 +684,13 @@ fn object(value: Value) -> Object {
         .collect()
 }
 
-fn fields(decls: &[Value], mut values: Object, scope: &Object, policy: bool) -> StepResult<Object> {
+fn fields(
+    decls: &[Value],
+    mut values: Object,
+    scope: &Object,
+    policy: bool,
+    policy_decls: &[Value],
+) -> StepResult<Object> {
     if !policy {
         for key in values.keys() {
             if !decls.iter().any(|decl| decl["name"] == key.as_str()) {
@@ -704,26 +720,35 @@ fn fields(decls: &[Value], mut values: Object, scope: &Object, policy: bool) -> 
         {
             return Err(denied("E0701", format!("{name}: range exceeded")));
         }
+        let normalized = values::normalize(
+            values.remove(name).expect("checked input"),
+            &decl["type"],
+            &Value::Null,
+        )?;
         if let Some(allowlist) = decl["within"].as_str() {
-            let kind = if decl["type"]["kind"] == "list" {
-                "within_subset"
-            } else if decl["type"]["value"] == "Uri" {
-                "within_uri_prefix"
-            } else {
-                "within_member"
+            let invalid = || fail("E0803", format!("{name}: invalid compiled allowlist"));
+            let ty: Type = serde_json::from_value(decl["type"].clone()).map_err(|_| invalid())?;
+            let policy_key = allowlist.strip_prefix("policy.").ok_or_else(invalid)?;
+            let allowed_type = match policy_decls.iter().find(|decl| decl["name"] == policy_key) {
+                Some(decl) => {
+                    serde_json::from_value(decl["type"].clone()).map_err(|_| invalid())?
+                }
+                None => afl_ir::policy_value_type(policy_key).ok_or_else(invalid)?,
             };
-            if !within(value, &lookup(scope, allowlist)?, kind) {
+            let (kind, target) = ty.within_operation(&allowed_type).ok_or_else(invalid)?;
+            let comparable = values::normalize(normalized.clone(), &json!(target), &decl["type"])?;
+            let allowed = values::normalize(
+                lookup(scope, allowlist)?,
+                &json!(allowed_type),
+                &Value::Null,
+            )?;
+            if !within(&comparable, &allowed, kind) {
                 return Err(denied(
                     "E0401",
                     format!("{name}: policy allowlist denied input"),
                 ));
             }
         }
-        let normalized = values::normalize(
-            values.remove(name).expect("checked input"),
-            &decl["type"],
-            &Value::Null,
-        )?;
         values.insert(name.into(), normalized);
     }
     Ok(values)

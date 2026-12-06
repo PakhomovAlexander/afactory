@@ -37,6 +37,49 @@ impl Receipt {
 }
 
 impl Execution<'_> {
+    pub(super) fn pause_for_budget(&mut self, path: &str, scope: &Object) -> StepResult<()> {
+        let mut parent = path;
+        loop {
+            let prefix = parent.rsplit_once('/').map_or("", |(prefix, _)| prefix);
+            let pause = if prefix.is_empty() {
+                self.plan.ops.get("$budget_pause")
+            } else {
+                self.plan
+                    .ops
+                    .get(format!("{prefix}/$budget_pause").as_str())
+            };
+            if let Some(&pause) = pause {
+                let operands = &pause.operands;
+                let percent = self.ledger.percent(number(&operands["max_cost_usd"]));
+                if percent >= number(&operands["percent"]) {
+                    let selector = super::selectors::path(&pause.path, &self.iterations);
+                    let used = self.budget_pauses.entry(selector.clone()).or_default();
+                    if *used < number(&operands["max_pauses"]) {
+                        let frame = format!("{selector}@{used}");
+                        *used += 1;
+                        match self.decide(pause, scope, &frame) {
+                            Ok(_) => {
+                                self.receipts.remove(&frame);
+                            }
+                            Err(Stop::OptionalExpired(_)) => {
+                                return Err(terminal(
+                                    Status::Cancelled,
+                                    Some(Reason::DecideExpired),
+                                    None,
+                                ));
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+            }
+            if prefix.is_empty() {
+                return Ok(());
+            }
+            parent = prefix;
+        }
+    }
+
     pub(super) fn decide(&mut self, op: &Opcode, scope: &Object, frame: &str) -> StepResult<Value> {
         self.arm_time_left()?;
         let args = &op.operands;

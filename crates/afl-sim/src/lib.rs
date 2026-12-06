@@ -47,6 +47,8 @@ pub struct Suite {
 enum SuiteSchema {
     #[serde(rename = "afl/sim-suite@1")]
     V1,
+    #[serde(rename = "afl/sim-suite@2")]
+    V2,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
@@ -90,9 +92,20 @@ struct Case {
     #[serde(deserialize_with = "unique_mocks")]
     mocks: BTreeMap<String, Mock>,
     expect: Expect,
-    #[serde(rename = "bytestore_fixtures")]
+    #[serde(
+        default,
+        rename = "bytestore_fixtures",
+        deserialize_with = "present_fixture_map"
+    )]
     _bytestore_fixtures: Option<Object>,
+    #[serde(default, deserialize_with = "present_fixture_map")]
     cumulative_diff_proofs: Option<Object>,
+}
+
+fn present_fixture_map<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Object>, D::Error> {
+    Object::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -252,7 +265,22 @@ pub struct CaseReport {
 impl Suite {
     pub fn parse(source: &str) -> Result<Self> {
         let suite: Self = serde_json::from_str(source).map_err(|e| fail("E0801", e.to_string()))?;
-        let SuiteSchema::V1 = suite.schema;
+        if matches!(suite.schema, SuiteSchema::V1)
+            && suite
+                .cases
+                .iter()
+                .any(|case| case.cumulative_diff_proofs.is_some())
+        {
+            return Err(fail(
+                "E0801",
+                "cumulative_diff_proofs requires afl/sim-suite@2",
+            ));
+        }
+        for case in &suite.cases {
+            if let Some(fixtures) = &case.cumulative_diff_proofs {
+                engine::cumulative_diff::validate_fixtures(fixtures)?;
+            }
+        }
         for (key, value) in &suite.policy {
             let is_path_or_allowlist = value.is_string()
                 || value

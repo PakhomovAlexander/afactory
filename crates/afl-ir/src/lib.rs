@@ -150,6 +150,34 @@ fn digest(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
+/// Canonical Git object IDs in source literals and simulator values.
+pub fn valid_git_sha(value: &str) -> bool {
+    let Some((algorithm, hex)) = value.split_once(':') else {
+        return false;
+    };
+    let size = match algorithm {
+        "sha1" => 40,
+        "sha256" => 64,
+        _ => return false,
+    };
+    hex.len() == size
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Compiler-known types for policy values without a source declaration.
+pub fn policy_value_type(name: &str) -> Option<Type> {
+    Some(match name {
+        "allowed_repos" => Type::list(catalog::ty(catalog::REPO)),
+        "trusted_issue_authors" | "allowed_recipients" => catalog::ty("[]Principal"),
+        "etl_sources" => catalog::ty("[]Uri"),
+        "allowed_metrics" => catalog::ty("[]Text"),
+        "org_ns" => catalog::ty("Text"),
+        _ => return None,
+    })
+}
+
 /// Verify source against the embedded RC1 signatures. Group names remain symbolic.
 pub fn compile(file: &str, source: &str) -> std::result::Result<Compilation, Diagnostics> {
     compile_with_owners(file, source, None)

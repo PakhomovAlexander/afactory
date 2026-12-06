@@ -51,17 +51,9 @@ impl<'s> Compiler<'s> {
         }
         let root = base.expression["ref"].as_str();
         let symbolic = match (root, member.kind) {
-            (Some("policy"), "allowed_repos") => {
-                Some((Type::list(catalog::ty(catalog::REPO)), Trust::PolicyLiteral))
+            (Some("policy"), name) => {
+                crate::policy_value_type(name).map(|ty| (ty, Trust::PolicyLiteral))
             }
-            (Some("policy"), "trusted_issue_authors" | "allowed_recipients") => {
-                Some((catalog::ty("[]Principal"), Trust::PolicyLiteral))
-            }
-            (Some("policy"), "etl_sources") => Some((catalog::ty("[]Uri"), Trust::PolicyLiteral)),
-            (Some("policy"), "allowed_metrics") => {
-                Some((catalog::ty("[]Text"), Trust::PolicyLiteral))
-            }
-            (Some("policy"), "org_ns") => Some((catalog::ty("Text"), Trust::PolicyLiteral)),
             (Some("env"), _) => Some((Type::scalar("Provider"), Trust::PolicyLiteral)),
             _ => None,
         };
@@ -125,7 +117,27 @@ impl<'s> Compiler<'s> {
             && string_domain(domain)
             && value.ty == Type::scalar("Text")
         {
-            if !domain_literal(domain, text) {
+            if domain == catalog::SHA {
+                let canonical = if crate::valid_git_sha(text) {
+                    Some(text.to_owned())
+                } else if text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    match text.len() {
+                        40 => Some(format!("sha1:{}", text.to_ascii_lowercase())),
+                        64 => Some(format!("sha256:{}", text.to_ascii_lowercase())),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let canonical = canonical.ok_or_else(|| {
+                    error(
+                        "E0201",
+                        expression.span,
+                        format!("invalid {domain} literal"),
+                    )
+                })?;
+                value.expression = json!({"literal": canonical});
+            } else if !domain_literal(domain, text) {
                 return Err(error(
                     "E0201",
                     expression.span,
@@ -200,13 +212,36 @@ impl<'s> Compiler<'s> {
                 _ => return Err(error("E0901", span, "intrinsic is deferred beyond RC1")),
             },
             ExpressionKind::Unary { operators, operand } => {
-                let mut value = self.expr(scope, operand)?;
-                for op in operators.iter().rev() {
+                let mut operators = operators.iter().rev().peekable();
+                let mut value = match &operand.kind {
+                    ExpressionKind::Literal(Literal::Int(digits))
+                        if digits.parse::<u64>() == Ok(i64::MIN.unsigned_abs())
+                            && operators
+                                .peek()
+                                .is_some_and(|op| op.kind == UnaryOperator::Negate) =>
+                    {
+                        operators.next();
+                        let mut value = Value::new(
+                            Type::scalar("Int"),
+                            Trust::Top,
+                            json!({"literal": i64::MIN}),
+                        );
+                        value.range = Some((i64::MIN, i64::MIN));
+                        value
+                    }
+                    _ => self.expr(scope, operand)?,
+                };
+                for op in operators {
                     let (ty, name) = match op.kind {
                         UnaryOperator::Not => ("Bool", "not"),
                         UnaryOperator::Negate => ("Int", "negate"),
                     };
                     expect(&value, &Type::scalar(ty), op.span)?;
+                    if op.kind == UnaryOperator::Negate
+                        && value.expression["literal"].as_i64() == Some(i64::MIN)
+                    {
+                        return Err(error("E0201", op.span, "constant negation overflows Int"));
+                    }
                     let arg = value.expression;
                     value.expression = json!({"unary": name, "arg": arg});
                     value.traps |= op.kind == UnaryOperator::Negate;
@@ -306,7 +341,11 @@ impl<'s> Compiler<'s> {
         let boolean = Type::scalar("Bool");
         let text = Type::scalar("Text");
         let (name, ty, traps) = match op {
-            Within => (self.check_within(&lhs, &rhs, span)?, boolean, false),
+            Within => {
+                let (operation, target) = self.check_within(&lhs, &rhs, span)?;
+                lhs = Self::coerce(lhs, &target);
+                (operation, boolean, false)
+            }
             Is if lhs.ty == Type::Receipt && rhs.ty == text => ("receipt_is", boolean, false),
             Eq | Ne | Is
                 if (lhs.ty.accepts(&rhs.ty) || rhs.ty.accepts(&lhs.ty))
@@ -388,27 +427,10 @@ impl<'s> Compiler<'s> {
         lhs: &Value,
         rhs: &Value,
         span: Span,
-    ) -> Result<&'static str> {
-        let Type::List(items) = &rhs.ty else {
-            return Err(error("E0201", span, "`within` needs a typed allowlist"));
-        };
-        if let Type::List(item) = &lhs.ty
-            && items.accepts(item)
-        {
-            return Ok("within_subset");
-        }
-        if items.accepts(&lhs.ty) {
-            return Ok(if items.as_ref() == &Type::scalar("Uri") {
-                "within_uri_prefix"
-            } else {
-                "within_member"
-            });
-        }
-        Err(error(
-            "E0201",
-            span,
-            "`within` operand and allowlist element types differ",
-        ))
+    ) -> Result<(&'static str, Type)> {
+        lhs.ty
+            .within_operation(&rhs.ty)
+            .ok_or_else(|| error("E0201", span, "`within` needs a compatible typed allowlist"))
     }
 }
 
@@ -443,8 +465,7 @@ pub(crate) fn literal_value(literal: Literal<'_>, span: Span) -> Result<Value> {
                         ("TiB", 1 << 40),
                         ("GiB", 1 << 30),
                         ("MiB", 1 << 20),
-                        ("KiB", 1 << 10),
-                        ("B", 1)
+                        ("KiB", 1 << 10)
                     ]
                 )
                 .ok_or_else(invalid)?
@@ -517,9 +538,6 @@ fn domain_literal(domain: &str, value: &str) -> bool {
         catalog::REPO => value
             .split_once('/')
             .is_some_and(|(owner, repo)| segment(owner) && segment(repo)),
-        catalog::SHA => {
-            matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
-        }
         catalog::BRANCH => {
             value.split('/').all(segment) && !value.contains("..") && !value.ends_with(".lock")
         }

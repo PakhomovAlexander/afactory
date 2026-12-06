@@ -3,7 +3,8 @@
 Use `afl_lang::parse` to parse one complete source file and `afl_lang::lex` to inspect
 individual tokens. Both return the first diagnostic with a half-open byte span.
 The syntax tree borrows source spellings, including literal spellings, complete
-argument values, and nested statement bodies. The conformance tests exercise both
+argument values, and nested statement bodies. A Size literal ends in `KiB`, `MiB`,
+`GiB` or `TiB`. The conformance tests exercise both
 entry points with standalone copies of the quickstart and five design blueprints.
 
 The parser uses Appendix A's newline and comma separators. Word tokens are

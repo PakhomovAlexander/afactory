@@ -20,18 +20,7 @@ pub(crate) fn principal(value: &str) -> bool {
 }
 
 pub(crate) fn digest(value: &str) -> bool {
-    let Some((algorithm, hex)) = value.split_once(':') else {
-        return false;
-    };
-    let size = match algorithm {
-        "sha1" => 40,
-        "sha256" => 64,
-        _ => return false,
-    };
-    hex.len() == size
-        && hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    afl_ir::valid_git_sha(value)
 }
 
 fn artifact(value: &str) -> bool {

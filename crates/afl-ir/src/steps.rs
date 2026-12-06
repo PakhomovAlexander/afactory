@@ -761,8 +761,9 @@ impl<'s> Compiler<'s> {
             })
             .transpose()?;
         let local_bound = self.charge_hooks(bound, path, None)?;
-        self.check_limits(
+        let pause_bound = self.check_limits(
             &format!("{path}/$limits"),
+            &nested,
             limits.as_ref().map(|(props, span)| (props, *span)),
             local_bound,
             body.span,
@@ -770,7 +771,7 @@ impl<'s> Compiler<'s> {
         if nested.dependent_continuation {
             scope.depend_on(nested.pc);
         }
-        Ok((value.reference(path), bound))
+        Ok((value.reference(path), bound.add(pause_bound, span)?))
     }
 }
 
