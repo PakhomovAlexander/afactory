@@ -236,7 +236,7 @@ root = "{}"
         let argv: Vec<_> = ["lang"]
             .into_iter()
             .chain(args.iter().copied())
-            .chain(["--json"])
+            .chain((args.first() != Some(&"run-report")).then_some("--json"))
             .collect();
         Command::new(std::env::current_exe().unwrap())
             .args([
@@ -2255,7 +2255,10 @@ workflow review_fixture {
         let mut trust: toml::Table = toml::from_str(&trust).unwrap();
         trust.remove("root_signatures");
         trust.remove("policy_admin_signatures");
-        trust["owners"]["ci"] = toml::Value::try_from([APPROVER, STARTER]).unwrap();
+        trust["owners"].as_table_mut().unwrap().insert(
+            "ci".into(),
+            toml::Value::try_from([APPROVER, STARTER]).unwrap(),
+        );
         f.sign_trust(&toml::to_string(&trust).unwrap());
         let pin = f.pin(
             r#"afl 1

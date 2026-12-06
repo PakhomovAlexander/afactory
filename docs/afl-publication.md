@@ -91,6 +91,13 @@ sink and returns its confirmed commit SHA. The frozen review panel also needs
 admitted routes for its required Gemini and Claude reviewers. PR-only branch
 rules still refuse an atomic-base merge.
 
+The Linux lifecycle fixture verifies the issue report with `af lang run-report
+verify` against the local Git objects. Its confined native `fetch_pr` reader
+hands the opened PR and full cumulative diff to the unchanged review workflow.
+The workflow reaches the review panel and reports an unavailable required
+adapter when the Gemini and Claude routes are absent. Resuming either run
+leaves the fixture with one push and one PR creation.
+
 ## Standalone GitHub opening on the publication host
 
 Use `af lang open-pr` with the private Store holding the admitted run,

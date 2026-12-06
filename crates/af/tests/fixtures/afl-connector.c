@@ -39,6 +39,18 @@ int main(int argc, char **argv) {
     CHECK(strstr(frame, "\"method\":\"hello\""));
     send_frame(frame);
     receive(frame, sizeof frame);
+#ifdef FIXTURE_PR_RESULT
+    CHECK(strstr(frame, "\"method\":\"call\""));
+    CHECK(strstr(frame, "\"operation\":\"@af/git@1.fetch_pr@1\""));
+    CHECK(strstr(frame, "\"repo\":\"local/example\""));
+    const char *number = strstr(frame, FIXTURE_PR_NUMBER);
+    CHECK(number);
+    char after_number = number[strlen(FIXTURE_PR_NUMBER)];
+    CHECK(after_number == ',' || after_number == '}');
+    CHECK(strstr(frame, FIXTURE_PR_HEAD));
+    send_frame(FIXTURE_PR_RESULT);
+    return 0;
+#else
     if (strstr(frame, "@std/notify@1.send@1")) {
         CHECK(strstr(frame, "\"message\":\"fixture\""));
         CHECK(strstr(frame, "\"recipient\":[\"principal:approver\"]"));
@@ -87,4 +99,5 @@ int main(int argc, char **argv) {
     CHECK(strstr(frame, "\"status\":\"ok\"") && strstr(frame, "\"bytes\":[55]"));
     send_frame("{\"method\":\"result\",\"params\":{\"blockers\":7,\"summary\":\"fixture\"}}");
     return 0;
+#endif
 }

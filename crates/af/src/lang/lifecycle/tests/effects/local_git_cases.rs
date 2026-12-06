@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::lang::lifecycle::local_git::{APPLY, CHECK, CHECKOUT, RELEASE, SEAL};
+use afl_engine::publication::{Pin, Subject, inspect_diff};
 
 const REFERENCE: &str =
     include_str!("../../../../../../../docs/design/afl-v1/scenarios/af-dev-issue.afl");
@@ -686,8 +687,10 @@ fn signed_codex_issue(review: bool, protected: bool, publication: Option<&str>) 
         let mut trust: toml::Table = toml::from_str(&trust).unwrap();
         trust.remove("root_signatures");
         trust.remove("policy_admin_signatures");
-        trust["owners"]["ci_owners"] =
-            toml::Value::try_from([STARTER, "principal:maintainer"]).unwrap();
+        trust["owners"].as_table_mut().unwrap().insert(
+            "ci_owners".into(),
+            toml::Value::try_from([STARTER, "principal:maintainer"]).unwrap(),
+        );
         let policy = trust["workflows"]["develop_af_issue_rc1"]
             .as_table_mut()
             .unwrap();
@@ -969,17 +972,24 @@ fn signed_codex_issue(review: bool, protected: bool, publication: Option<&str>) 
             [&run], |row| row.get(0),
         ).unwrap();
         assert_eq!(notifications, i64::from(!protected && !rejected));
-        if protected || rejected {
-            assert!(!gh_state.join("pr.json").exists());
-            assert!(!gh_state.join("pushes").exists());
-        } else {
+        if !protected && !rejected {
             let step = status["pending_decisions"][0]["step_path"]
                 .as_str()
                 .unwrap();
             let choice = publication.unwrap();
             decide_publication(&f, &run, &pin, step, &result, &gh_state, choice);
             if choice == "open_pr" {
-                review_handoff(&f, &mut host, &gh_state, &result);
+                review_handoff(&f, &mut host, &gh_state, &pin, &result);
+            }
+        }
+        let opened = !protected && publication == Some("open_pr");
+        assert_eq!(gh_state.join("pr.json").exists(), opened);
+        for file in ["pushes", "post-attempts"] {
+            if opened {
+                let log = fs::read_to_string(gh_state.join(file)).unwrap();
+                assert_eq!(log.lines().count(), 1);
+            } else {
+                assert!(!gh_state.join(file).exists());
             }
         }
     }
@@ -1158,87 +1168,86 @@ fn decide_publication(
             settled["outputs"]["pr_url"],
             "https://github.com/local/example/pull/42"
         );
-        let pr: Value =
-            serde_json::from_slice(&fs::read(gh_state.join("pr.json")).unwrap()).unwrap();
-        assert_eq!(pr["head"]["sha"], candidate["best_sha"]);
-        assert!(
-            afl_engine::publication::RunReport::from_body(pr["body"].as_str().unwrap()).is_ok()
-        );
     } else {
         assert_eq!(settled["status"], "cancelled");
         assert!(!gh_state.join("pr.json").exists());
     }
     assert_eq!(f.json(&["status", run], 0, None), settled);
     assert_eq!(f.json(&["resume", run], 0, None), settled);
-    for file in ["pushes", "post-attempts"] {
-        let log = fs::read_to_string(gh_state.join(file)).unwrap_or_default();
-        assert_eq!(log.lines().count(), usize::from(choice == "open_pr"));
-    }
 }
 
-fn review_handoff(f: &Fixture, host: &mut Value, service: &Path, candidate: &Value) {
+fn review_handoff(
+    f: &Fixture,
+    host: &mut Value,
+    service: &Path,
+    issue_pin: &str,
+    candidate: &Value,
+) {
     let pr: Value = serde_json::from_slice(&fs::read(service.join("pr.json")).unwrap()).unwrap();
-    let report =
-        afl_engine::publication::RunReport::from_body(pr["body"].as_str().unwrap()).unwrap();
-    let state = State(f.dir.path().join("state/afl"));
-    let patch = state
-        .verified_object("patch", candidate["diff_digest"].as_str().unwrap())
-        .unwrap_or_else(|error| panic!("{}", error.message));
-    let reference = format!("artifact:{}@text/x-patch:{}", digest(&patch), patch.len());
-
-    let base = pr["base"]["sha"].as_str().unwrap();
     let head = pr["head"]["sha"].as_str().unwrap();
+    let number = pr["number"].as_i64().unwrap();
+    let subject = Subject {
+        repository: "local/example".into(),
+        base_branch: pr["base"]["ref"].as_str().unwrap().into(),
+        base_sha: pr["base"]["sha"].as_str().unwrap().into(),
+        head_sha: head.into(),
+    };
+    assert_eq!(pr["head"]["repo"]["full_name"], subject.repository);
+    assert_eq!(pr["base"]["repo"]["full_name"], subject.repository);
+    assert_eq!(head, candidate["best_sha"]);
+    verify_issue_report(f, host, service, issue_pin, &pr, &subject);
+    let (git, patch) = inspect_diff(&service.join("remote"), &subject).unwrap();
+    assert_eq!(git.diff_digest, candidate["diff_digest"]);
+    assert_eq!(json!(git.changed_paths), candidate["changed_paths"]);
+    let reference = format!("artifact:{}@text/x-patch:{}", git.diff_digest, patch.len());
     let observed = json!({
         "title":"Implement issue #1",
-        "changed_files_summary":"answer",
+        "changed_files_summary":git.changed_paths.join(", "),
         "diff_ref":reference,
-        "base_branch":"main",
-        "base_sha":base,
-        "diff_digest":candidate["diff_digest"],
+        "base_branch":subject.base_branch,
+        "base_sha":subject.base_sha,
+        "diff_digest":git.diff_digest,
         "contributors":["principal:publisher"],
         "touches_protected_paths":false,
     });
-    // Serve the actual fixture PR as a scoped read operation, with no write methods.
+    // The confined connector has only the native executable and the RPC descriptor.
     let reader = f.dir.path().join("fetch-pr");
-    let body = serde_json::to_string(&json!({"method":"result", "params":observed})).unwrap();
-    let command = format!(
-        r#"#!/usr/bin/python3
-import os
-import struct
-import sys
-def read_exact(size):
-    data = b""
-    while len(data) < size:
-        chunk = os.read(0, size - len(data))
-        if not chunk:
-            raise EOFError()
-        data += chunk
-    return data
-def read_frame():
-    return read_exact(struct.unpack(">I", read_exact(4))[0])
-def send_frame(data):
-    os.write(0, struct.pack(">I", len(data)) + data)
-assert sys.argv[1:] == ["--rpc-fd", "0"]
-send_frame(read_frame())
-assert b'@af/git@1.fetch_pr@1' in read_frame()
-send_frame({body:?}.encode())
-"#
+    let source = f.dir.path().join("fetch-pr.c");
+    let c_literal = |value: &str| serde_json::to_string(value).unwrap();
+    let body = json!({"method":"result", "params":observed}).to_string();
+    fs::write(
+        &source,
+        format!(
+            "#define FIXTURE_PR_RESULT {}\n#define FIXTURE_PR_NUMBER {}\n#define FIXTURE_PR_HEAD {}\n{}",
+            c_literal(&body),
+            c_literal(&format!("\"pr_number\":{number}")),
+            c_literal(&format!("\"head_sha\":\"{head}\"")),
+            include_str!("../../../../../tests/fixtures/afl-connector.c"),
+        ),
+    )
+    .unwrap();
+    assert!(
+        Command::new("cc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&reader)
+            .status()
+            .unwrap()
+            .success()
     );
-    fs::write(&reader, command.as_bytes()).unwrap();
-    fs::set_permissions(&reader, fs::Permissions::from_mode(0o700)).unwrap();
     let mut connector = descriptor(
         f,
         FETCH_PR,
         "read_only",
         &json!({
             "type":"object","required":["repo", "pr_number", "head_sha"],"additionalProperties":false,
-            "properties":{"repo":{"const":"local/example"},"pr_number":{"const":42},"head_sha":{"const":head}},
+            "properties":{"repo":{"const":subject.repository},"pr_number":{"const":number},"head_sha":{"const":head}},
         }),
         json!({"const":observed}),
         json!({"cost_microusd":0,"tokens":0}),
     );
-    connector["executable"] = json!(reader);
-    connector["executable_digest"] = json!(digest(command.as_bytes()));
+    connector["executable"] = json!(reader.canonicalize().unwrap());
+    connector["executable_digest"] = json!(digest(&fs::read(reader).unwrap()));
     host["execution"]["connectors"][FETCH_PR] = connector;
     host["execution"]["github_publication"]["local/example"]["merge"] = json!({
         "gh_config_dir":service,
@@ -1249,7 +1258,10 @@ send_frame({body:?}.encode())
     sol.as_object_mut().unwrap().remove("codex_implementer");
     sol["codex_artifact_directory"] = json!(f.dir.path().join("requirements"));
     fs::write(
-        f.dir.path().join("requirements").join(&digest(&patch)[7..]),
+        f.dir
+            .path()
+            .join("requirements")
+            .join(&git.diff_digest[7..]),
         &patch,
     )
     .unwrap();
@@ -1277,10 +1289,10 @@ send_frame({body:?}.encode())
         None,
     );
     let review_pin = pin["pin_digest"].as_str().unwrap();
-    assert_ne!(review_pin, report.pin_digest());
+    assert_ne!(review_pin, issue_pin);
     f.write(
         "inputs.json",
-        &json!({"repo":"local/example", "pr_number":pr["number"], "head_sha":head}).to_string(),
+        &json!({"repo":subject.repository, "pr_number":number, "head_sha":head}).to_string(),
     );
     let (run, status) = signed_start(f, review_pin, 1);
     let status = status.unwrap();
@@ -1293,6 +1305,73 @@ send_frame({body:?}.encode())
     assert_eq!(recorded_result(f, &run, "fk1:snap"), observed);
     assert_eq!(f.json(&["status", &run], 0, None), status);
     assert_eq!(f.json(&["resume", &run], 1, None), status);
+}
+
+fn verify_issue_report(
+    f: &Fixture,
+    host: &Value,
+    service: &Path,
+    issue_pin: &str,
+    pr: &Value,
+    subject: &Subject,
+) {
+    let state = State(f.dir.path().join("state/afl"));
+    let pin: Pin = serde_json::from_slice(
+        &state
+            .verified_object("pin", issue_pin)
+            .unwrap_or_else(|error| panic!("{}", error.message)),
+    )
+    .unwrap();
+    let ir = state
+        .object("publication-ir", &pin.ir_digest)
+        .unwrap_or_else(|error| panic!("{}", error.message));
+    f.write("pr.md", pr["body"].as_str().unwrap());
+    f.write("anchor.json", &host["anchor"].to_string());
+    f.write("revoked.json", &host["revoked_principals"].to_string());
+    let publisher = &host["execution"]["github_publication"][&subject.repository];
+    f.write(
+        "publisher.pub",
+        publisher["publisher_key"].as_str().unwrap(),
+    );
+    let head_ref = format!("refs/heads/{}", pr["head"]["ref"].as_str().unwrap());
+    let output = f.run(
+        &[
+            "run-report",
+            "verify",
+            "pr.md",
+            "--repo",
+            service.join("remote").to_str().unwrap(),
+            "--source",
+            "pipeline.afl",
+            "--ir",
+            ir.to_str().unwrap(),
+            "--pin-digest",
+            issue_pin,
+            "--repository",
+            &subject.repository,
+            "--base-branch",
+            &subject.base_branch,
+            "--base-sha",
+            &subject.base_sha,
+            "--head-sha",
+            &subject.head_sha,
+            "--head-ref",
+            &head_ref,
+            "--trust",
+            "trust.toml",
+            "--trust-anchor",
+            "anchor.json",
+            "--revoked",
+            "revoked.json",
+            "--publisher-key",
+            "publisher.pub",
+            "--publisher-login",
+            publisher["publisher_login"].as_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Verified afl/run-report@1"));
 }
 
 fn recorded_result(f: &Fixture, run: &str, frame: &str) -> Value {
