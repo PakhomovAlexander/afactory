@@ -279,7 +279,7 @@ impl ProviderTaskDomain<'_> {
         });
         let mut notes = first.notes;
         notes.events.push(
-            af_contracts::task::provider_event::ProviderEventV1::AdmissionReprobed {
+            af_contracts::task::provider_event::ProviderEventV2::AdmissionReprobed {
                 category: notes.refusal_category.clone().filter(|category| {
                     !category.is_empty()
                         && category.len() <= 128

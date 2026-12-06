@@ -1,4 +1,4 @@
-//! `RunEvent@6` — the append-only source of truth.
+//! RunEvent envelopes for the append-only journal.
 
 use serde::{Deserialize, Serialize};
 
@@ -17,8 +17,8 @@ pub enum EventType {
     TaskGateDecidedV1,
     #[serde(rename = "TaskGateRetried@1")]
     TaskGateRetriedV1,
-    #[serde(rename = "TaskProviderEvent@1")]
-    TaskProviderEventV1,
+    #[serde(rename = "TaskProviderEvent@2")]
+    TaskProviderEventV2,
     #[serde(rename = "CheckCompleted@1")]
     CheckCompletedV1,
     #[serde(rename = "ChangeAttested@1")]
@@ -83,7 +83,7 @@ impl EventType {
         Self::TaskExecutionStartedV1,
         Self::TaskGateDecidedV1,
         Self::TaskGateRetriedV1,
-        Self::TaskProviderEventV1,
+        Self::TaskProviderEventV2,
         Self::CheckCompletedV1,
         Self::ChangeAttestedV1,
         Self::DemandRecordedV1,
@@ -120,7 +120,7 @@ impl EventType {
             Self::TaskExecutionStartedV1 => "TaskExecutionStarted@1",
             Self::TaskGateDecidedV1 => "TaskGateDecided@1",
             Self::TaskGateRetriedV1 => "TaskGateRetried@1",
-            Self::TaskProviderEventV1 => "TaskProviderEvent@1",
+            Self::TaskProviderEventV2 => "TaskProviderEvent@2",
             Self::CheckCompletedV1 => "CheckCompleted@1",
             Self::ChangeAttestedV1 => "ChangeAttested@1",
             Self::DemandRecordedV1 => "DemandRecorded@1",
@@ -158,7 +158,7 @@ impl EventType {
             Self::TaskExecutionStartedV1 => ("TaskExecutionStarted", 1),
             Self::TaskGateDecidedV1 => ("TaskGateDecided", 1),
             Self::TaskGateRetriedV1 => ("TaskGateRetried", 1),
-            Self::TaskProviderEventV1 => ("TaskProviderEvent", 1),
+            Self::TaskProviderEventV2 => ("TaskProviderEvent", 2),
             Self::CheckCompletedV1 => ("CheckCompleted", 1),
             Self::ChangeAttestedV1 => ("ChangeAttested", 1),
             Self::DemandRecordedV1 => ("DemandRecorded", 1),
@@ -237,7 +237,7 @@ impl std::str::FromStr for EventType {
             "TaskExecutionStarted@1" => Ok(Self::TaskExecutionStartedV1),
             "TaskGateDecided@1" => Ok(Self::TaskGateDecidedV1),
             "TaskGateRetried@1" => Ok(Self::TaskGateRetriedV1),
-            "TaskProviderEvent@1" => Ok(Self::TaskProviderEventV1),
+            "TaskProviderEvent@2" => Ok(Self::TaskProviderEventV2),
             "CheckCompleted@1" => Ok(Self::CheckCompletedV1),
             "ChangeAttested@1" => Ok(Self::ChangeAttestedV1),
             "DemandRecorded@1" => Ok(Self::DemandRecordedV1),
@@ -277,36 +277,25 @@ impl std::str::FromStr for EventType {
 /// never `occurred_at`: replay that depended on wall-clock time would stop being deterministic
 /// the moment two events shared a timestamp.
 ///
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(
-    tag = "schema",
-    rename = "review.kernel/RunEvent@6",
-    deny_unknown_fields
-)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RunEvent {
     pub event_id: String,
     pub run_id: String,
     /// Dense and gapless within a run. A gap means loss, not reordering.
     pub sequence: u64,
-    #[serde(rename = "type")]
     pub event_type: EventType,
     /// Observation time, for humans and forensics only.
     pub occurred_at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<String>,
     /// The event that caused this one. Absent for a run's first event.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub causation_id: Option<String>,
     /// The subject this event is about across its lifetime, e.g. a Finding ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifact_refs: Vec<String>,
     pub payload: serde_json::Value,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(remote = "RunEvent", deny_unknown_fields)]
 struct RunEventFields {
     pub event_id: String,
@@ -328,23 +317,38 @@ struct RunEventFields {
     pub payload: serde_json::Value,
 }
 
+impl Serialize for RunEvent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(tag = "schema")]
+        enum Wire<'a> {
+            #[serde(rename = "review.kernel/RunEvent@7")]
+            Current(#[serde(with = "RunEventFields")] &'a RunEvent),
+        }
+        Wire::Current(self).serialize(serializer)
+    }
+}
+
 impl<'de> Deserialize<'de> for RunEvent {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(tag = "schema")]
         enum Wire {
-            #[serde(rename = "review.kernel/RunEvent@6")]
+            #[serde(rename = "review.kernel/RunEvent@7")]
             Current(#[serde(with = "RunEventFields")] RunEvent),
         }
-        match Wire::deserialize(deserializer)? {
-            Wire::Current(value) => Ok(value),
+        let Wire::Current(value) = Wire::deserialize(deserializer)?;
+        if value.event_type == EventType::TaskProviderEventV2 {
+            validate_event_payload(value.event_type, &value.payload)
+                .map_err(serde::de::Error::custom)?;
         }
+        Ok(value)
     }
 }
 
 impl RunEvent {
     /// The closed envelope identity written in JSON and in the event Store.
-    pub const SCHEMA: &'static str = "review.kernel/RunEvent@6";
+    pub const SCHEMA: &'static str = "review.kernel/RunEvent@7";
 
     /// Split `Type@N` into its name and version.
     pub fn typed(&self) -> (&'static str, u32) {
@@ -412,12 +416,9 @@ pub fn validate_event_payload(
                 .validate()
                 .map_err(|error| format!("TaskGateDecided@1: {error}"))
         }
-        EventType::TaskProviderEventV1 => serde_json::from_value::<
-            crate::task::provider_event::TaskProviderEventV1,
-        >(payload.clone())
-        .map_err(|error| format!("TaskProviderEvent@1: {error}"))?
-        .validate()
-        .map_err(|error| format!("TaskProviderEvent@1: {error}")),
+        EventType::TaskProviderEventV2 => {
+            crate::task::provider_event::TaskProviderEventV2::read(event_type, payload).map(drop)
+        }
         EventType::CheckCompletedV1 => {
             let value: CheckCompletedPayloadV1 = serde_json::from_value(payload.clone())
                 .map_err(|error| format!("CheckCompleted@1: {error}"))?;

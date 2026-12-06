@@ -9,7 +9,7 @@
 use super::compatibility::protocol_incompatibility;
 use super::*;
 use af_contracts::task::plan::{ModelAuthorityV1, WorkerExecutionV4};
-use af_contracts::task::provider_event::{ProbeSilenceV1, ProviderEventV1};
+use af_contracts::task::provider_event::{ProbeSilenceV1, ProviderEventV2};
 use af_runner::models as rules;
 use af_runner::native_failure::NativeFailureKind;
 use af_runner::task::reply_schema::ReplyContract;
@@ -426,7 +426,7 @@ impl TaskProviderIdentity {
                     }
                     rechecked
                         .events
-                        .push(ProviderEventV1::IdentityReprobed { cause, probe });
+                        .push(ProviderEventV2::IdentityReprobed { cause, probe });
                 }
                 Err(other) => return Err(other),
             }
@@ -441,7 +441,7 @@ impl TaskProviderIdentity {
                 Some(deadline),
             );
             if let Some(version) = version.filter(|v| self.cli_version.as_ref() != Some(v)) {
-                rechecked.events.push(ProviderEventV1::IdentityRefreshed {
+                rechecked.events.push(ProviderEventV2::IdentityRefreshed {
                     provider: self.spec.id.clone(),
                     previous_version: self.cli_version.clone().unwrap_or_else(|| "unknown".into()),
                     current_version: version.clone(),
@@ -500,7 +500,7 @@ const IDENTITY_PROBES: u32 = 3;
 /// the executable and CLI version the capture follows from now on.
 #[derive(Default)]
 struct Rechecked {
-    events: Vec<ProviderEventV1>,
+    events: Vec<ProviderEventV2>,
     binary: Option<Option<BinaryStamp>>,
     cli_version: Option<String>,
 }
@@ -520,7 +520,7 @@ enum Recheck {
     /// the re-probes sent before giving up.
     Unverified {
         silences: Vec<ProbeSilenceV1>,
-        events: Vec<ProviderEventV1>,
+        events: Vec<ProviderEventV2>,
     },
     /// The Provider's CLI cannot start, or its app-server no longer answers `initialize`: an
     /// environment failure, not the model's or the login's.
@@ -862,6 +862,13 @@ impl CurrentTaskProviderAdapter {
         let mut current = self.current.lock().expect("Task Provider adapter");
         availability::check(&current.0.spec)?;
         if !is_executable(&current.0.program) {
+            // A replacement has no authority to spend under the captured adapter's ceiling.
+            if current.1.certified_invocation_ceiling().is_some() {
+                return Err(
+                    "Captured Provider executable with a certified invocation ceiling is missing"
+                        .into(),
+                );
+            }
             if current.0.spec.kind.is_sdk() {
                 return Err("Captured Pi Node executable is missing; restore the installed executable or replan with the intended installation".into());
             }
@@ -918,6 +925,12 @@ impl WorkerModelAdapter for CurrentTaskProviderAdapter {
     }
     fn provider_kind(&self) -> &'static str {
         self.native_kind().name()
+    }
+    fn strict_reply_framing(&self) -> bool {
+        self.native().strict_reply_framing()
+    }
+    fn certified_invocation_ceiling(&self) -> Option<std::num::NonZeroU64> {
+        self.native().certified_invocation_ceiling()
     }
     fn model_settings(&self) -> Option<(String, String)> {
         self.native().model_settings()

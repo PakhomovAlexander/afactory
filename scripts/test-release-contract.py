@@ -1291,6 +1291,12 @@ class ReleaseContract(unittest.TestCase):
 
 
 class HarnessRecords(unittest.TestCase):
+    def test_reviewed_feature_tokens_are_present_in_current_source(self):
+        for path, tokens in reviewed_policy()['required_features'].items():
+            with self.subTest(path=path):
+                source = (ROOT / path).read_text()
+                self.assertEqual([token for token in tokens if token not in source], [])
+
     def test_preflight_evidence_driver_compares_all_required_features(self):
         driver = ROOT / 'docs/performance-evidence/release-preflight-batch.py'
         result = subprocess.run([sys.executable, '-I', str(driver), str(ROOT), str(ROOT)],

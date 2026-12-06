@@ -101,6 +101,9 @@ pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE wake_session_stores_v1 (
  session_key TEXT PRIMARY KEY, store_incarnation TEXT NOT NULL, binding_digest TEXT NOT NULL
 )",
+];
+
+pub(super) const EVENT_TRIGGERS: &[&str] = &[
     "CREATE TRIGGER wake_source_updated_v1 AFTER UPDATE ON events BEGIN
  UPDATE wake_subscriptions_v1 SET valid=0
  WHERE json_extract(registration,'$.subscription.task.task_run_id')=OLD.run_id;

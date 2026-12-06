@@ -719,3 +719,71 @@ fn a_wall_end_another_attempt_produced_is_refused_at_recovery() {
         );
     });
 }
+
+#[test]
+fn capped_provider_event_is_durable_before_settlement_and_survives_writer_loss() {
+    use af_contracts::task::provider_event::ProviderEventV2;
+
+    test_clock::with_time(1_000_000, |clock| {
+        let mut f = Fixture::new(false).with_execution_graph();
+        let lease = f.open();
+        f.propose(&lease);
+        f.store
+            .admit_task_plan(&f.cas, &lease, &f.authority)
+            .unwrap();
+        f.record_execution_inputs(&lease);
+        let attempt = start(&mut f, &lease, "format repair", clock);
+        let raw_reply_id = f.cas.put(b"malformed reply").unwrap();
+        let reask_id = f.cas.put(b"corrective request").unwrap();
+        let admission = |ceiling_tokens| ProviderEventV2::CappedReplyReask {
+            ceiling_tokens,
+            raw_reply_id: raw_reply_id.clone(),
+            reask_id: reask_id.clone(),
+        };
+        let record = |f: &mut Fixture, ceiling_tokens| {
+            f.store.record_task_provider_event(
+                &f.cas,
+                &lease,
+                attempt.id(),
+                NODE,
+                admission(ceiling_tokens),
+            )
+        };
+        assert!(
+            record(&mut f, 6).is_err(),
+            "two ceilings exceed the reservation"
+        );
+        let before_deadline = clock.get();
+        clock.set(attempt.reservation().deadline_unix_ms);
+        assert!(
+            record(&mut f, 5).is_err(),
+            "an expired Attempt cannot dispatch"
+        );
+        clock.set(before_deadline);
+        assert!(f.state().provider_events.is_empty());
+        record(&mut f, 5).unwrap();
+
+        f.store = EventStore::open(&f.path).unwrap();
+        assert!(
+            record(&mut f, 5).is_err(),
+            "reopen cannot admit a second repair"
+        );
+        let execution = f.state().execution.unwrap();
+        assert_eq!(execution.budget.committed_tokens(), 10);
+        assert_eq!(execution.budget.reserved_tokens(), 0);
+        assert_eq!(execution.attempt_accounting()[0].usage_id, None);
+
+        take_over(&mut f, &lease, "writer-2", clock);
+        f.store = EventStore::open(&f.path).unwrap();
+        let execution = f.state().execution.unwrap();
+        let row = &execution.attempt_accounting()[0];
+        assert_eq!(row.charged_tokens, 10);
+        assert_eq!(
+            row.unknown_usage,
+            Some(task::usage::TaskUnknownUsageCauseV1::LeaseExpired)
+        );
+        assert_eq!(row.abandoned, Some(TaskAbandonCause::WriterLost));
+        assert_eq!(row.usage_id, None);
+        assert_eq!(execution.budget.committed_tokens(), 10);
+    });
+}

@@ -1,0 +1,1046 @@
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+
+use af_contracts::path::{decode_path, encode_path, is_valid_repo_path};
+use af_contracts::task::{findings::TaskReadFirstV2, source::NormalizedRequirementsV1};
+use af_runner::task::WorkerRequest;
+use af_source_git::{Entry, EntryKind, Manifest, digest_bytes};
+use af_store::Cas;
+use serde_json::Value;
+
+pub(super) const MAX_FILE_BYTES: usize = 16 * 1024;
+pub(super) const MAX_SPAN_BYTES: usize = 4 * 1024;
+pub(super) const MAX_BLOB_BYTES: usize = 1024 * 1024;
+const MAX_CONTEXT_BYTES: usize = 64 * 1024;
+const MAX_SCAN_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SCAN_FILES: usize = 8192;
+const MAX_LOOKUP_BYTES: usize = 64 * 1024 * 1024;
+const MAX_LOOKUP_FILES: usize = 16384;
+const MAX_LOOKUP_BLOB_BYTES: usize = 8 * 1024 * 1024;
+const NO_CONTEXT: &str = "Kimi source projection found no suitable context within its bounds";
+const MAX_PRESENTED_FILES: usize = 32;
+const MAX_LITERALS: usize = 16;
+const MAX_WORDS: usize = 64;
+
+pub(super) struct PresentedFile {
+    pub(super) digest: String,
+    pub(super) kind: EntryKind,
+    pub(super) size: usize,
+    pub(super) span: Option<std::ops::Range<usize>>,
+}
+
+pub(super) struct Projection {
+    pub(super) files: BTreeMap<String, PresentedFile>,
+    pub(super) incomplete: bool,
+}
+
+pub(super) fn project(
+    cas: &Cas,
+    manifest: &Manifest,
+    snapshot_id: &str,
+    request: &WorkerRequest,
+    prompt: &mut String,
+    check_live: impl Fn() -> Result<(), String>,
+) -> Result<Projection, String> {
+    let query = Query::from_request(request, snapshot_id, manifest)?;
+    let mut files: Vec<_> = manifest
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.kind != EntryKind::Symlink
+                && entry.path.len() <= 1024
+                && !entry.path.contains('\\')
+                && (!entry.path.contains('%') || !decode_path(&entry.path).contains(&b'\\'))
+        })
+        .map(|entry| (query.path_score(entry), entry))
+        .collect();
+    files.sort_unstable_by_key(|(score, entry)| (Reverse(*score), &entry.path));
+
+    let mut remaining = MAX_SCAN_BYTES;
+    let incomplete = files.len() > MAX_SCAN_FILES
+        || files.iter().any(|(_, entry)| {
+            if entry.size > MAX_BLOB_BYTES.min(remaining) as u64 {
+                return true;
+            }
+            remaining -= entry.size as usize;
+            false
+        });
+    if incomplete && query.ambiguous_directive {
+        return Err(format!(
+            "{NO_CONTEXT}: ambiguous or unsupported edit directive"
+        ));
+    }
+    let limit = (prompt.len() + MAX_CONTEXT_BYTES).min(crate::MAX_REQUEST_BYTES);
+    if incomplete && (query.excess_selectors || !query.selectors.is_empty()) {
+        if query.excess_selectors {
+            return Err(format!("{NO_CONTEXT}: too many existing-text selectors"));
+        }
+        return project_exact(cas, &files, &query, prompt, limit, check_live);
+    }
+
+    let mut remaining = MAX_SCAN_BYTES;
+    let mut best = Vec::<(Score, &Entry, String, Option<_>)>::new();
+    for (path_score, entry) in files.iter().copied().take(MAX_SCAN_FILES) {
+        check_live()?;
+        if incomplete && !path_score.0 || entry.size > MAX_BLOB_BYTES.min(remaining) as u64 {
+            continue;
+        }
+        let size = entry.size as usize;
+        remaining -= size;
+        let bytes = verified_blob(cas, entry)?;
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+
+        let (explicit_path, named_path, name_words) = path_score;
+        let selector = query.existing_text(text);
+        let (requirement_quote, quote_len, words, offset) = query.content_score(text);
+        let score = Score {
+            explicit_path,
+            existing_text: selector.is_some(),
+            requirement_quote,
+            quote_len,
+            named_path,
+            shared_words: words,
+            name_words,
+        };
+        let span = if size <= MAX_FILE_BYTES {
+            None
+        } else if let Some((start, len)) = selector {
+            Some(window(text, start + len / 2))
+        } else if explicit_path || quote_len != 0 || words >= 2 || (named_path && words != 0) {
+            Some(window(text, offset))
+        } else {
+            continue;
+        };
+        let index = best.partition_point(|(other, ..)| *other >= score);
+        if index < MAX_PRESENTED_FILES {
+            let excerpt = span.as_ref().map_or(text, |range| &text[range.clone()]);
+            best.insert(index, (score, entry, excerpt.to_owned(), span));
+            best.truncate(MAX_PRESENTED_FILES);
+        }
+    }
+
+    let mut shown = BTreeMap::new();
+    for (_, entry, text, span) in best {
+        if present(prompt, limit, entry, &text, span.as_ref()) {
+            shown.insert(entry.path.clone(), presented_file(entry, span));
+        }
+    }
+    if incomplete {
+        query.require_presented_paths(&shown)?;
+    }
+    if shown.is_empty() && !manifest.entries.is_empty() {
+        return Err(NO_CONTEXT.into());
+    }
+    Ok(Projection {
+        files: shown,
+        incomplete,
+    })
+}
+
+fn verified_blob(cas: &Cas, entry: &Entry) -> Result<Vec<u8>, String> {
+    let bytes = cas
+        .get_bounded(&entry.content, entry.size)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 != entry.size || digest_bytes(&bytes) != entry.content {
+        return Err("Kimi source projection disagrees with its admitted blob".into());
+    }
+    Ok(bytes)
+}
+
+type PathScore = (bool, bool, usize);
+
+fn project_exact(
+    cas: &Cas,
+    files: &[(PathScore, &Entry)],
+    query: &Query,
+    prompt: &mut String,
+    limit: usize,
+    check_live: impl Fn() -> Result<(), String>,
+) -> Result<Projection, String> {
+    let mut remaining = MAX_LOOKUP_BYTES;
+    let scope = files
+        .iter()
+        .filter(|((explicit, ..), _)| query.paths.is_empty() || *explicit);
+    let mut matches = vec![None; query.selectors.len()];
+    for (index, (_, entry)) in scope.enumerate() {
+        check_live()?;
+        if index >= MAX_LOOKUP_FILES || entry.size > MAX_LOOKUP_BLOB_BYTES.min(remaining) as u64 {
+            return Err(format!(
+                "{NO_CONTEXT}: existing-text lookup could not scan every eligible file"
+            ));
+        }
+        remaining -= entry.size as usize;
+        let bytes = verified_blob(cas, entry).map_err(|error| {
+            format!(
+                "{NO_CONTEXT}: cannot verify eligible file {}: {error}",
+                entry.path
+            )
+        })?;
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            // A non-editable blob can still contain a competing copy of the old text.
+            for (_, literal) in &query.selectors {
+                check_live()?;
+                if bytes
+                    .utf8_chunks()
+                    .any(|chunk| source_matches(chunk.valid(), literal).next().is_some())
+                {
+                    return Err(format!(
+                        "{NO_CONTEXT}: an existing-text selector matches non-UTF-8 file {}",
+                        entry.path
+                    ));
+                }
+            }
+            continue;
+        };
+        for (index, (_, literal)) in query.selectors.iter().enumerate() {
+            check_live()?;
+            let mut starts = source_matches(text, literal);
+            if let Some(start) = starts.next() {
+                if matches[index].is_some() || starts.next().is_some() {
+                    return Err(format!(
+                        "{NO_CONTEXT}: existing-text selector {} is ambiguous",
+                        index + 1
+                    ));
+                }
+                matches[index] = Some((*entry, start..start + literal.len()));
+            }
+        }
+    }
+
+    let mut targets: BTreeMap<_, (&Entry, Option<std::ops::Range<usize>>)> = files
+        .iter()
+        .filter(|((explicit, ..), _)| *explicit)
+        .map(|(_, entry)| (&entry.path, (*entry, None)))
+        .collect();
+    for (index, hit) in matches.into_iter().enumerate() {
+        let (entry, range) = hit.ok_or_else(|| {
+            format!(
+                "{NO_CONTEXT}: existing-text selector {} is missing from the eligible files",
+                index + 1
+            )
+        })?;
+        targets
+            .entry(&entry.path)
+            .and_modify(|(_, extent)| {
+                let extent = extent.get_or_insert_with(|| range.clone());
+                extent.start = extent.start.min(range.start);
+                extent.end = extent.end.max(range.end);
+            })
+            .or_insert((entry, Some(range)));
+    }
+    let mut shown = BTreeMap::new();
+    for (path, (entry, extent)) in targets {
+        check_live()?;
+        let cannot_present = || {
+            if extent.is_some() {
+                format!("{NO_CONTEXT}: cannot present all requested preimages in {path}")
+            } else {
+                format!("{NO_CONTEXT}: cannot present requested file {path}")
+            }
+        };
+        if entry.size > MAX_BLOB_BYTES as u64 {
+            return Err(cannot_present());
+        }
+        let bytes = verified_blob(cas, entry)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| cannot_present())?;
+        let span = (text.len() > MAX_FILE_BYTES).then(|| {
+            let center = extent.as_ref().map_or_else(
+                || query.content_score(text).3,
+                |extent| extent.start + extent.len() / 2,
+            );
+            window(text, center)
+        });
+        if span
+            .as_ref()
+            .zip(extent.as_ref())
+            .is_some_and(|(span, extent)| extent.start < span.start || extent.end > span.end)
+            || shown.len() >= MAX_PRESENTED_FILES
+            || !present(
+                prompt,
+                limit,
+                entry,
+                span.as_ref().map_or(text, |range| &text[range.clone()]),
+                span.as_ref(),
+            )
+        {
+            return Err(cannot_present());
+        }
+        shown.insert(path.clone(), presented_file(entry, span));
+    }
+    query.require_presented_paths(&shown)?;
+    Ok(Projection {
+        files: shown,
+        incomplete: true,
+    })
+}
+
+fn present(
+    prompt: &mut String,
+    limit: usize,
+    entry: &Entry,
+    text: &str,
+    span: Option<&std::ops::Range<usize>>,
+) -> bool {
+    let mut line = serde_json::json!({"path": entry.path, "before": entry.content, "text": text});
+    if let Some(range) = span {
+        line["offset"] = serde_json::json!(range.start);
+    }
+    let line = line.to_string();
+    if line.len() >= limit.saturating_sub(prompt.len()) {
+        return false;
+    }
+    prompt.push_str(&line);
+    prompt.push('\n');
+    true
+}
+
+fn presented_file(entry: &Entry, span: Option<std::ops::Range<usize>>) -> PresentedFile {
+    PresentedFile {
+        digest: entry.content.clone(),
+        kind: entry.kind,
+        size: entry.size as usize,
+        span,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Score {
+    explicit_path: bool,
+    existing_text: bool,
+    requirement_quote: bool,
+    quote_len: usize,
+    named_path: bool,
+    shared_words: u32,
+    name_words: usize,
+}
+
+struct Query {
+    paths: BTreeSet<String>,
+    names: BTreeSet<String>,
+    quotes: Vec<(bool, String)>,
+    selectors: Vec<(bool, String)>,
+    words: BTreeMap<String, usize>,
+    excess_selectors: bool,
+    ambiguous_directive: bool,
+}
+
+impl Query {
+    fn from_request(
+        request: &WorkerRequest,
+        snapshot_id: &str,
+        manifest: &Manifest,
+    ) -> Result<Self, String> {
+        let read_first = format!("\n\n{}\n", TaskReadFirstV2::heading(snapshot_id));
+        let mut prose = Vec::new();
+        let mut guidance = Vec::new();
+        for value in request.inputs.values().flatten() {
+            if value.artifact_type == "af/Requirements@1" {
+                let requirements: NormalizedRequirementsV1 =
+                    serde_json::from_value(value.payload.clone()).map_err(|e| e.to_string())?;
+                requirements.validate()?;
+                let mut text = requirements.text;
+                if let Some((goal, appendix)) = text.rsplit_once(&read_first) {
+                    guidance.push(appendix.to_owned());
+                    text.truncate(goal.len());
+                }
+                prose.push(text);
+                for (key, value) in requirements.specification.into_iter().flatten() {
+                    if matches!(
+                        key.as_str(),
+                        "goal"
+                            | "description"
+                            | "instructions"
+                            | "requirements"
+                            | "acceptance"
+                            | "issue_text"
+                    ) {
+                        match value {
+                            Value::String(text) => prose.push(text),
+                            Value::Array(items) => {
+                                prose.extend(items.into_iter().filter_map(|item| {
+                                    if let Value::String(text) = item {
+                                        Some(text)
+                                    } else {
+                                        None
+                                    }
+                                }))
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        collect_prose(value, &mut guidance);
+                    }
+                }
+            }
+        }
+        let instructions = request
+            .instructions
+            .split(&read_first)
+            .next()
+            .unwrap_or_default();
+        let directives = prose
+            .iter()
+            .map(|text| (true, text.as_str()))
+            .chain(std::iter::once((false, instructions)));
+        let mut paths = BTreeSet::new();
+        let mut selectors = Vec::new();
+        let mut excess_selectors = false;
+        let mut ambiguous_directive = false;
+        let mut replacements = BTreeSet::new();
+        for (requirement, text) in directives {
+            let mut sentences = text
+                .lines()
+                .flat_map(|line| {
+                    let mut line = directive_line(line);
+                    std::iter::from_fn(move || {
+                        if line.is_empty() {
+                            return None;
+                        }
+                        let (sentence, rest) = split_sentence(line);
+                        line = rest;
+                        Some(sentence)
+                    })
+                })
+                .peekable();
+            while let Some(sentence) = sentences.next() {
+                match edit_paths(sentence) {
+                    Ok(operands) => {
+                        if !operands.is_empty() {
+                            ambiguous_directive |= sentences
+                                .peek()
+                                .is_some_and(|next| may_continue_file_list(next));
+                        }
+                        for operand in operands {
+                            let literal = encode_path(operand.as_bytes());
+                            let encoded = decode_path(operand);
+                            let exists = |path: &str| {
+                                manifest
+                                    .entries
+                                    .binary_search_by(|entry| entry.path.as_str().cmp(path))
+                                    .is_ok()
+                            };
+                            if literal != operand
+                                && encode_path(&encoded) == operand
+                                && exists(operand)
+                            {
+                                ambiguous_directive |= exists(&literal);
+                                paths.insert(operand.to_owned());
+                            } else {
+                                paths.insert(literal);
+                            }
+                        }
+                    }
+                    Err(()) => ambiguous_directive = true,
+                }
+                if let Some((old, replacement)) =
+                    replacement_pair(sentence, sentences.peek().copied().unwrap_or_default())
+                {
+                    replacements.insert(replacement);
+                    if distinctive(old) && !selectors.iter().any(|(_, selector)| selector == old) {
+                        if selectors.len() < MAX_LITERALS {
+                            selectors.push((requirement, old.to_owned()));
+                        } else {
+                            excess_selectors = true;
+                        }
+                    }
+                }
+            }
+        }
+        selectors.sort_by_key(|(requirement, literal)| Reverse((*requirement, literal.len())));
+
+        let search = prose
+            .iter()
+            .map(|text| (true, text.as_str()))
+            .chain(guidance.iter().map(|text| (false, text.as_str())))
+            .chain(std::iter::once((false, request.instructions.as_str())));
+        let mut quotes = Vec::new();
+        let mut names = BTreeSet::new();
+        let mut words = BTreeMap::new();
+        for (requirement, text) in search {
+            for name in text.split(|c: char| !path_char(c)) {
+                if name.contains(['.', '/']) {
+                    names.insert(name.to_owned());
+                    names.insert(name.trim_end_matches('.').to_owned());
+                }
+            }
+            for mut line in text.lines() {
+                while quotes.len() + selectors.len() < MAX_LITERALS {
+                    let Some((quoted, rest)) = next_quote(line) else {
+                        break;
+                    };
+                    line = rest;
+                    if (8..=MAX_SPAN_BYTES / 2).contains(&quoted.len())
+                        && !replacements.contains(quoted)
+                        && !selectors.iter().any(|(_, literal)| literal == quoted)
+                        && !quotes.iter().any(|(_, literal)| literal == quoted)
+                    {
+                        quotes.push((requirement, quoted.to_owned()));
+                    }
+                }
+            }
+            for word in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+                if words.len() >= MAX_WORDS {
+                    break;
+                }
+                if (5..=64).contains(&word.len()) {
+                    let index = words.len();
+                    words.entry(word.to_ascii_lowercase()).or_insert(index);
+                }
+            }
+        }
+        quotes.sort_by_key(|(requirement, literal)| Reverse((*requirement, literal.len())));
+        Ok(Self {
+            paths,
+            names,
+            quotes,
+            selectors,
+            words,
+            excess_selectors,
+            ambiguous_directive,
+        })
+    }
+
+    fn path_score(&self, entry: &Entry) -> PathScore {
+        let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
+        let explicit = self.paths.contains(&entry.path);
+        let named = explicit
+            || self.names.contains(&entry.path)
+            || self.quotes.iter().any(|(_, quote)| quote == &entry.path);
+        let words = name
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| self.words.contains_key(&word.to_ascii_lowercase()))
+            .count();
+        (explicit, named, words)
+    }
+
+    fn require_presented_paths(
+        &self,
+        shown: &BTreeMap<String, PresentedFile>,
+    ) -> Result<(), String> {
+        if let Some(path) = self.paths.iter().find(|path| !shown.contains_key(*path)) {
+            return Err(format!(
+                "{NO_CONTEXT}: cannot present requested file {path}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn existing_text(&self, text: &str) -> Option<(usize, usize)> {
+        self.selectors.iter().find_map(|(_, selector)| {
+            let mut starts = source_matches(text, selector);
+            let start = starts.next()?;
+            starts.next().is_none().then_some((start, selector.len()))
+        })
+    }
+
+    fn content_score(&self, text: &str) -> (bool, usize, u32, usize) {
+        for (requirement, quote) in &self.quotes {
+            if let Some(offset) = text.find(quote) {
+                return (*requirement, quote.len(), 0, offset + quote.len() / 2);
+            }
+        }
+        let lower = text.to_ascii_lowercase();
+        let mut best = (0, 0);
+        let mut offset = 0;
+        for line in lower.split_inclusive('\n') {
+            let mut hits = 0_u64;
+            let mut first = None;
+            for word in line.split(|c: char| !c.is_ascii_alphanumeric()) {
+                if let Some(index) = self.words.get(word) {
+                    hits |= 1_u64 << index;
+                    first.get_or_insert(word.as_ptr() as usize - line.as_ptr() as usize);
+                }
+            }
+            if hits.count_ones() > best.0 {
+                best = (hits.count_ones(), offset + first.unwrap_or_default());
+            }
+            offset += line.len();
+        }
+        (false, 0, best.0, best.1)
+    }
+}
+
+fn directive_line(line: &str) -> &str {
+    let line = line.trim();
+    ["- ", "* ", "+ "]
+        .iter()
+        .find_map(|marker| line.strip_prefix(marker))
+        .unwrap_or(line)
+}
+
+fn path_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '/' | '_' | '-' | '.')
+}
+
+fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    text.get(..prefix.len())
+        .filter(|start| start.eq_ignore_ascii_case(prefix))
+        .map(|_| &text[prefix.len()..])
+}
+
+fn may_continue_file_list(line: &str) -> bool {
+    let line = line.strip_suffix('.').unwrap_or(line);
+    let (first, tail) = leading_quote(line).unwrap_or_else(|| {
+        let end = line
+            .find(|c: char| c.is_whitespace() || c == ',')
+            .unwrap_or(line.len());
+        line.split_at(end)
+    });
+    let tail = tail.trim_start();
+    let joins_list = |text| {
+        ["and ", "or "]
+            .iter()
+            .any(|join| strip_prefix_ci(text, join).is_some())
+    };
+    line.starts_with(',')
+        || joins_list(line)
+        || (first.contains(['.', '/', '%'])
+            && (tail.is_empty() || tail.starts_with(',') || joins_list(tail)))
+}
+
+// Treat a file directive as a whole sentence. An unsupported separator or suffix invalidates
+// the list rather than letting its first operand stand for the full request.
+fn edit_paths(line: &str) -> Result<Vec<&str>, ()> {
+    let Some(rest) = [
+        "edit", "update", "change", "revise", "modify", "fix", "replace", "file:",
+    ]
+    .iter()
+    .find_map(|verb| {
+        strip_prefix_ci(line, verb).filter(|tail| {
+            *verb == "file:"
+                || tail.is_empty()
+                || tail.starts_with(':')
+                || tail.starts_with(char::is_whitespace)
+        })
+    }) else {
+        return Ok(Vec::new());
+    };
+    if replacement_pair(line, "").is_some() {
+        return Ok(Vec::new());
+    }
+
+    let colon = rest.starts_with(':');
+    let rest = rest.strip_prefix(':').unwrap_or(rest).trim();
+    if rest.is_empty() {
+        return Err(());
+    }
+    let prefix = ["the files ", "files ", "the file ", "file "]
+        .iter()
+        .find_map(|prefix| strip_prefix_ci(rest, prefix));
+    let explicit = colon || strip_prefix_ci(line, "file:").is_some() || prefix.is_some();
+    let operands = prefix.unwrap_or(rest);
+    let mut rest = operands.strip_suffix('.').unwrap_or(operands);
+
+    let looks_like_path = |word: &str| {
+        word.contains('/') || word.trim_matches('.').contains('.') || word.contains('%')
+    };
+    let mut words = rest.split_whitespace();
+    let first = words.next().unwrap_or_default();
+    let next = words.clone().next();
+    let single_operand = next.is_none();
+    let list = first.contains(',')
+        || next.is_some_and(|word| {
+            word.eq_ignore_ascii_case("and") || word.eq_ignore_ascii_case("or")
+        });
+    let path_hint = words.any(|word| {
+        let word = word.trim_matches(['\'', '"', '`', '‘', '’', '“', '”', ',', '.', ';']);
+        !word.ends_with('/') && looks_like_path(word)
+    });
+    if !explicit
+        && !single_operand
+        && !list
+        && !looks_like_path(first)
+        && !path_hint
+        && !rest.starts_with(|c| opens_quote(c, None))
+        && !rest.ends_with(':')
+        && strip_prefix_ci(rest, "the following ").is_none()
+    {
+        return Ok(Vec::new());
+    }
+
+    let mut paths = Vec::new();
+    loop {
+        let (path, tail) = if rest.starts_with(|c| opens_quote(c, None)) {
+            leading_quote(rest).ok_or(())?
+        } else {
+            let end = rest
+                .find(|c: char| c.is_whitespace() || c == ',')
+                .unwrap_or(rest.len());
+            let path = &rest[..end];
+            if !path
+                .chars()
+                .all(|c| path_char(c) || matches!(c, '%' | '+' | '@'))
+            {
+                return Err(());
+            }
+            (path, &rest[end..])
+        };
+        if path.len() > 1024 || !is_valid_repo_path(path) {
+            return Err(());
+        }
+        paths.push(path);
+        let tail = tail.trim_start();
+        if tail.is_empty() {
+            return Ok(paths);
+        }
+        rest = if let Some(after_comma) = tail.strip_prefix(',') {
+            let after_comma = after_comma.trim_start();
+            strip_prefix_ci(after_comma, "and ").unwrap_or(after_comma)
+        } else {
+            strip_prefix_ci(tail, "and ").ok_or(())?
+        };
+        rest = rest.trim_start();
+    }
+}
+
+fn split_sentence(line: &str) -> (&str, &str) {
+    let mut rest = line;
+    let mut previous = None;
+    'scan: loop {
+        for (index, c) in rest.char_indices() {
+            if c == '.' && rest[index + 1..].starts_with(char::is_whitespace) {
+                let end = line.len() - rest.len() + index + 1;
+                return (&line[..end], line[end..].trim_start());
+            }
+            if opens_quote(c, previous) {
+                if let Some((_, tail)) = leading_quote(&rest[index..]) {
+                    rest = tail;
+                    previous = None;
+                    continue 'scan;
+                }
+                break;
+            }
+            previous = Some(c);
+        }
+        return (line, "");
+    }
+}
+
+fn replacement_pair<'a>(line: &'a str, next: &'a str) -> Option<(&'a str, &'a str)> {
+    if let Some(rest) =
+        strip_prefix_ci(line, "current text: ").or_else(|| strip_prefix_ci(line, "old text: "))
+    {
+        let (old, tail) = leading_quote(rest.trim_start())?;
+        let replacement = if tail.trim().trim_end_matches('.').is_empty() {
+            next
+        } else {
+            tail.trim_start()
+        };
+        let (new, _) = leading_quote(strip_prefix_ci(replacement, "replacement: ")?.trim_start())?;
+        return Some((old, new));
+    }
+
+    if let Some((rest, connector)) = strip_prefix_ci(line, "replace ")
+        .map(|rest| (rest, "with "))
+        .or_else(|| strip_prefix_ci(line, "change ").map(|rest| (rest, "to ")))
+    {
+        let rest = [
+            "the line ",
+            "the text ",
+            "the sentence ",
+            "the phrase ",
+            "the current text ",
+            "the existing text ",
+        ]
+        .iter()
+        .find_map(|prefix| strip_prefix_ci(rest, prefix))
+        .unwrap_or(rest);
+        let (old, tail) = leading_quote(rest.trim_start())?;
+        let (new, tail) =
+            leading_quote(strip_prefix_ci(tail.trim_start(), connector)?.trim_start())?;
+        return matches!(tail.trim(), "" | ".").then_some((old, new));
+    }
+
+    // A current-state observation supplies the old text only when the next
+    // sentence expressly refers back to it as the object of a replacement.
+    let (subject, old, tail) = quote_with_prefix(line)?;
+    let state = strip_prefix_ci(subject, "the ").unwrap_or(subject);
+    let predicate = state.split_whitespace().last()?;
+    if !(strip_prefix_ci(state, "current ").is_some()
+        || strip_prefix_ci(state, "existing ").is_some())
+        || !["is", "reads", "says"]
+            .iter()
+            .any(|verb| predicate.eq_ignore_ascii_case(verb))
+        || tail.trim() != "."
+    {
+        return None;
+    }
+    let new = strip_prefix_ci(next, "replace it with ")
+        .or_else(|| strip_prefix_ci(next, "change it to "))?;
+    let (new, _) = leading_quote(new.trim_start())?;
+    Some((old, new))
+}
+
+fn distinctive(old: &str) -> bool {
+    (8..=MAX_SPAN_BYTES / 2).contains(&old.len())
+        && old
+            .split_whitespace()
+            .filter(|part| part.chars().any(char::is_alphanumeric))
+            .take(2)
+            .count()
+            == 2
+}
+
+pub(super) fn source_matches<'a>(
+    text: &'a str,
+    selector: &'a str,
+) -> impl Iterator<Item = usize> + 'a {
+    let first = selector.chars().next().unwrap();
+    let last = selector.chars().next_back().unwrap();
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        while let Some(found) = text[offset..].find(selector) {
+            let start = offset + found;
+            let end = start + selector.len();
+            // Advance one character to include overlapping matches.
+            offset = start + first.len_utf8();
+            if source_boundary(text[..start].chars().next_back(), Some(first))
+                && source_boundary(text[end..].chars().next(), Some(last))
+            {
+                return Some(start);
+            }
+        }
+        None
+    })
+}
+
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn source_boundary(neighbor: Option<char>, edge: Option<char>) -> bool {
+    !(neighbor.is_some_and(word_char) && edge.is_some_and(word_char))
+}
+
+fn leading_quote(text: &str) -> Option<(&str, &str)> {
+    let open = text.chars().next()?;
+    let close = match open {
+        '\'' | '"' | '`' => open,
+        '‘' => '’',
+        '“' => '”',
+        _ => return None,
+    };
+    let body = &text[open.len_utf8()..];
+    for (index, _) in body.match_indices(close) {
+        let tail = &body[index + close.len_utf8()..];
+        if !tail.starts_with(|c: char| word_char(c) || c == close)
+            && !body[..index].ends_with(['\\', close])
+        {
+            return Some((&body[..index], tail));
+        }
+    }
+    None
+}
+
+fn next_quote(text: &str) -> Option<(&str, &str)> {
+    quote_with_prefix(text).map(|(_, quoted, rest)| (quoted, rest))
+}
+
+fn quote_with_prefix(text: &str) -> Option<(&str, &str, &str)> {
+    let mut previous = None;
+    for (index, c) in text.char_indices() {
+        if opens_quote(c, previous) {
+            return leading_quote(&text[index..])
+                .map(|(quoted, tail)| (&text[..index], quoted, tail));
+        }
+        previous = Some(c);
+    }
+    None
+}
+
+fn opens_quote(c: char, previous: Option<char>) -> bool {
+    matches!(c, '\'' | '‘' | '"' | '`' | '“')
+        && !previous.is_some_and(|ch| {
+            word_char(ch) || matches!(ch, '\\' | '\'' | '‘' | '’' | '"' | '`' | '“' | '”')
+        })
+}
+
+fn collect_prose(value: Value, prose: &mut Vec<String>) {
+    match value {
+        Value::String(text) => prose.push(text),
+        Value::Array(values) => {
+            for value in values {
+                collect_prose(value, prose);
+            }
+        }
+        Value::Object(fields) => {
+            for value in fields.into_values() {
+                collect_prose(value, prose);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn window(text: &str, offset: usize) -> std::ops::Range<usize> {
+    let mut start = offset.saturating_sub(MAX_SPAN_BYTES / 2);
+    let mut end = (start + MAX_SPAN_BYTES).min(text.len());
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    start..end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use af_runner::task::WorkerValue;
+    use serde_json::json;
+
+    #[test]
+    fn quoted_selectors_follow_replacement_syntax_and_quote_boundaries() {
+        assert_eq!(
+            replacement_pair(
+                "Current text: ‘The team's cabinet is locked’",
+                "Replacement: \"The cabinet is open\"",
+            ),
+            Some(("The team's cabinet is locked", "The cabinet is open"))
+        );
+        assert_eq!(
+            replacement_pair(
+                "Replace 'Don't close the hatch' with 'Keep the hatch open'",
+                ""
+            ),
+            Some(("Don't close the hatch", "Keep the hatch open"))
+        );
+        assert_eq!(next_quote("User's profile and team's settings"), None);
+        assert_eq!(next_quote("User’s profile and teams’ settings"), None);
+        assert_eq!(
+            replacement_pair("Change \"requested\" to \"ready\"", ""),
+            Some(("requested", "ready"))
+        );
+        assert!(!distinctive("requested"));
+        assert!(
+            edit_paths("Change \"draft.md\" to \"ready.md\"")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn oversized_blob_is_not_read_and_missing_context_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let cas = Cas::open(root.path().join("cas")).unwrap();
+        let manifest = Manifest::new(vec![Entry {
+            path: "oversized.txt".into(),
+            kind: EntryKind::File,
+            content: digest_bytes(b"not stored"),
+            size: MAX_BLOB_BYTES as u64 + 1,
+        }])
+        .unwrap();
+        let request = WorkerRequest::new(
+            "Change the passage marked \"western map inset\"",
+            BTreeMap::new(),
+            vec![],
+            BTreeMap::new(),
+        );
+        let mut prompt = String::from("request\n");
+        let snapshot_id = digest_bytes(b"snapshot");
+        let Err(error) = project(&cas, &manifest, &snapshot_id, &request, &mut prompt, || {
+            Ok(())
+        }) else {
+            panic!("expected bounded context refusal");
+        };
+        assert_eq!(
+            error,
+            "Kimi source projection found no suitable context within its bounds"
+        );
+        assert_eq!(prompt, "request\n");
+    }
+
+    #[test]
+    fn incomplete_scan_requires_task_evidence_in_the_rendered_context() {
+        let root = tempfile::tempdir().unwrap();
+        let cas = Cas::open(root.path().join("cas")).unwrap();
+        let snapshot_id = digest_bytes(b"snapshot");
+        let text = b"Requested supplies are ready. See the orientation chapter.\n";
+        let other = b"The orientation chapter covers regional storage.\n";
+        let manifest = Manifest::new(vec![
+            Entry {
+                path: "inventory.md".into(),
+                kind: EntryKind::File,
+                content: cas.put(other).unwrap(),
+                size: other.len() as u64,
+            },
+            Entry {
+                path: "handbook.md".into(),
+                kind: EntryKind::File,
+                content: cas.put(text).unwrap(),
+                size: text.len() as u64,
+            },
+            Entry {
+                path: "oversized.txt".into(),
+                kind: EntryKind::File,
+                content: cas.put(&vec![b'x'; MAX_BLOB_BYTES + 1]).unwrap(),
+                size: MAX_BLOB_BYTES as u64 + 1,
+            },
+        ])
+        .unwrap();
+        let request = |goal| {
+            WorkerRequest::new(
+                "Read handbook.md and review its \"orientation chapter\".",
+                BTreeMap::from([(
+                    "requirements".into(),
+                    vec![WorkerValue {
+                        artifact_id: digest_bytes(b"requirements"),
+                        artifact_type: "af/Requirements@1".into(),
+                        snapshot_id: None,
+                        payload: json!({"text": goal}),
+                    }],
+                )]),
+                vec![],
+                BTreeMap::new(),
+            )
+        };
+        let mut missing = manifest.clone();
+        let oversized = missing
+            .entries
+            .iter_mut()
+            .find(|entry| entry.path == "oversized.txt")
+            .unwrap();
+        oversized.content = digest_bytes(b"not stored");
+        let goal = request("Replace ‘Requested supplies’ with ‘Expected inventory’.");
+        let error = project(
+            &cas,
+            &missing,
+            &snapshot_id,
+            &goal,
+            &mut String::new(),
+            || Ok(()),
+        )
+        .err()
+        .expect("an unread eligible file cannot prove uniqueness");
+        assert!(
+            error.contains("cannot verify eligible file oversized.txt"),
+            "{error}"
+        );
+        let unrelated = request("Revise the requested rendering.");
+        let project_request = |request: &WorkerRequest, prompt: &mut String| {
+            project(&cas, &manifest, &snapshot_id, request, prompt, || Ok(()))
+        };
+        assert!(project_request(&unrelated, &mut String::new()).is_err());
+        for goal in [
+            "Replace \"orientation chapter\" with \"opening chapter\".",
+            "Revise handbook.md. Replace \"regional storage\" with \"local shelves\".",
+        ] {
+            assert!(project_request(&request(goal), &mut String::new()).is_err());
+        }
+        for goal in [
+            "Revise handbook.md.",
+            "Replace \"Requested supplies\" with \"Expected inventory\".",
+            "Revise handbook.md. Replace \"orientation chapter\" with \"opening chapter\".",
+        ] {
+            let request = request(goal);
+            let shown = project_request(&request, &mut String::new()).unwrap();
+            assert_eq!(shown.files.len(), 1);
+            assert!(shown.files["handbook.md"].span.is_none());
+            let mut full_prompt = " ".repeat(crate::MAX_REQUEST_BYTES - 1);
+            assert!(project_request(&request, &mut full_prompt).is_err());
+        }
+    }
+}

@@ -1328,7 +1328,7 @@ mod tests {
     }
 
     /// A Task whose file bound a root input port carries an `input_bindings` record in the same
-    /// `af/task-inspection@24` document. The adapter admits it, and its accounting reads exactly
+    /// `af/task-inspection@25` document. The adapter admits it, and its accounting reads exactly
     /// as the same receipt without the record (ADR-0117). The receipt is a real
     /// `af task plan --json` document from the `bound-inputs` fixture, written by
     /// `crates/af/tests/task_input_bindings.rs` under `AF_WRITE_INSPECTION_FIXTURE=1`.

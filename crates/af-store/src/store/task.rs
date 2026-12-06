@@ -430,8 +430,8 @@ pub struct TaskProjection {
     clock_started_unix_ms: Option<u64>,
     /// What started Attempts did about their Provider without failing, in log order: retry
     /// waits, re-asks, identity re-probes and refreshes, alternate admission probes
-    /// (`TaskProviderEvent@1`, ADR-0208).
-    pub provider_events: Vec<task::provider_event::TaskProviderEventV1>,
+    /// (`TaskProviderEvent@2`, ADR-0208).
+    pub provider_events: Vec<task::provider_event::TaskProviderEventV2>,
 }
 
 /// The light optimizer's final DAG node can only know trial accounting. After every Attempt has
@@ -1045,14 +1045,14 @@ impl TaskProjection {
         Ok(())
     }
 
-    /// Apply what a started Attempt did about its Provider (`TaskProviderEvent@1`, ADR-0208):
+    /// Apply what a started Attempt did about its Provider (`TaskProviderEvent@2`, ADR-0208):
     /// the next event of the log, by the current lease, at a time not before the last recorded,
-    /// for an Attempt of that node that has started and not settled. It changes no charge,
-    /// reservation, deadline or result.
+    /// for an Attempt of that node that has started and has not settled. Capped re-ask
+    /// admission also commits the verified ceilings within the existing reservation.
     fn apply_provider_event(
         &mut self,
         event: &RunEvent,
-        value: &task::provider_event::TaskProviderEventV1,
+        value: &task::provider_event::TaskProviderEventV2,
     ) -> Result<(), StoreError> {
         if event.sequence != self.next_sequence {
             return Err(conflict("Task event sequence has a gap or duplicate"));
@@ -1085,6 +1085,36 @@ impl TaskProjection {
         if !running {
             return Err(conflict(
                 "A Provider event names a started, unsettled Attempt of its node",
+            ));
+        }
+        use task::provider_event::ProviderEventV2;
+        if let ProviderEventV2::CappedReplyReask { ceiling_tokens, .. } = &value.event {
+            if self.provider_events.iter().any(|previous| {
+                previous.attempt_id == value.attempt_id
+                    && matches!(
+                        previous.event,
+                        ProviderEventV2::RetryWait { .. }
+                            | ProviderEventV2::ReplyReasked { .. }
+                            | ProviderEventV2::CappedReplyReask { .. }
+                    )
+            }) {
+                return Err(conflict(
+                    "Capped format repair requires the first call of its Attempt",
+                ));
+            }
+            self.execution
+                .as_mut()
+                .expect("running Attempt")
+                .charge_capped_reask(&value.attempt_id, value.epoch, time, *ceiling_tokens)?;
+        } else if matches!(
+            value.event,
+            ProviderEventV2::RetryWait { .. } | ProviderEventV2::ReplyReasked { .. }
+        ) && self.provider_events.iter().any(|previous| {
+            previous.attempt_id == value.attempt_id
+                && matches!(previous.event, ProviderEventV2::CappedReplyReask { .. })
+        }) {
+            return Err(conflict(
+                "Capped format repair already spent its one re-ask",
             ));
         }
         self.provider_events.push(value.clone());
@@ -1608,7 +1638,7 @@ fn fold_task_event(
             .apply_gate_decision(cas, event, &value)?;
         return Ok(());
     }
-    if event.event_type == EventType::TaskProviderEventV1 {
+    if journal::is_provider_event(event) {
         let value = read_provider_event(event)?;
         state
             .as_mut()
@@ -2465,8 +2495,8 @@ impl EventStore {
     }
 
     /// Record what the started Attempt `attempt_id` of `node` did about its Provider
-    /// (`TaskProviderEvent@1`, ADR-0208): its own event of the Task's log, by `lease`, stamped at
-    /// the lease's time. It grants nothing; it is refused for an Attempt that has not started, has
+    /// (`TaskProviderEvent@2`, ADR-0208): its own event of the Task's log, by `lease`, stamped at
+    /// the lease's time. It is refused for an Attempt that has not started, has
     /// settled or belongs to another node, and on a finished Task.
     pub fn record_task_provider_event(
         &mut self,
@@ -2474,13 +2504,13 @@ impl EventStore {
         lease: &TaskLease,
         attempt_id: &str,
         node: &str,
-        event: task::provider_event::ProviderEventV1,
+        event: task::provider_event::ProviderEventV2,
     ) -> Result<RunEvent, StoreError> {
         let mut state = self
             .task_projection(cas, &lease.task_id)?
             .ok_or_else(|| conflict("Unknown Task"))?;
         // Stamped before it is persisted, so the log stays monotonic and replays unchanged.
-        let value = task::provider_event::TaskProviderEventV1::new(
+        let value = task::provider_event::TaskProviderEventV2::new(
             &lease.writer,
             lease.epoch,
             state.lease_time(&lease.writer, lease.epoch, now()?),

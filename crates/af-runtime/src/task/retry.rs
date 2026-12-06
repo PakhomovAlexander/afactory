@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use af_contracts::task::provider_event::{MAX_PROVIDER_RETRIES, ProviderEventV1};
+use af_contracts::task::provider_event::{MAX_PROVIDER_RETRIES, ProviderEventV2};
 use af_runner::native_failure::{Transient, TransientClass};
 use af_store::store::task::execution::PreparedTaskAttempt;
 
@@ -91,8 +91,8 @@ impl Retries {
     }
 
     /// The event recorded before the wait for the next call.
-    pub(super) fn event(&self, transient: Transient, wait: Duration) -> ProviderEventV1 {
-        ProviderEventV1::RetryWait {
+    pub(super) fn event(&self, transient: Transient, wait: Duration) -> ProviderEventV2 {
+        ProviderEventV2::RetryWait {
             class: transient.class,
             retry: self.history.len() as u32 + 1,
             max_retries: MAX_PROVIDER_RETRIES,
@@ -266,7 +266,7 @@ mod tests {
         retries.waited(capacity, Duration::from_secs(120));
         assert_eq!(
             retries.event(capacity, Duration::from_secs(240)),
-            ProviderEventV1::RetryWait {
+            ProviderEventV2::RetryWait {
                 class: TransientClass::Capacity,
                 retry: 3,
                 max_retries: 3,

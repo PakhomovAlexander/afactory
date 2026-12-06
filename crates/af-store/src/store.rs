@@ -50,12 +50,11 @@ fn event_envelope_conflict() -> StoreError {
 
 // The SQLite layout version binds the database to the RunEvent envelope. The row
 // carries the full identity so replay also refuses a mixed or damaged log.
-const EVENT_LAYOUT_VERSION: u32 = 6;
-
+const EVENT_LAYOUT_VERSION: u32 = 7;
 // SQLite stores each CREATE statement in sqlite_schema without IF NOT EXISTS
 // or the terminating semicolon. Keep the spelling of the AF-produced layout.
 const EVENT_TABLE: &str = "CREATE TABLE events (
-                 envelope       TEXT NOT NULL CHECK (envelope = 'review.kernel/RunEvent@6'),
+                 envelope       TEXT NOT NULL CHECK (envelope = 'review.kernel/RunEvent@7'),
                  run_id         TEXT    NOT NULL,
                  sequence       INTEGER NOT NULL,
                  event_id       TEXT    NOT NULL UNIQUE,
@@ -105,9 +104,16 @@ fn required_layout() -> impl Iterator<Item = &'static str> {
     std::iter::once(EVENT_TABLE)
         .chain(EVENT_AUXILIARY_LAYOUT.iter().copied())
         .chain(wake::SCHEMA.iter().copied())
+        .chain(wake::EVENT_TRIGGERS.iter().copied())
 }
 
-fn check_event_layout(conn: &Connection) -> Result<bool, StoreError> {
+#[derive(PartialEq, Eq)]
+enum EventLayout {
+    Empty,
+    Current,
+}
+
+fn check_event_layout(conn: &Connection) -> Result<EventLayout, StoreError> {
     static QUERY: LazyLock<String> = LazyLock::new(|| {
         let required_count = required_layout().count();
         let definitions = (1..=required_count)
@@ -146,24 +152,24 @@ fn check_event_layout(conn: &Connection) -> Result<bool, StoreError> {
     // The provenance table is optional until the first append.
     let (version, empty, complete, writer_valid): (u32, bool, bool, bool) = conn.query_row(
         &QUERY,
-        rusqlite::params_from_iter(required_layout().chain(std::iter::once(writers::CREATE))),
+        rusqlite::params_from_iter(required_layout().chain([writers::CREATE])),
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
     match (version, empty, complete, writer_valid) {
-        (0, true, _, _) => Ok(false),
-        (EVENT_LAYOUT_VERSION, _, true, true) => Ok(true),
+        (0, true, _, _) => Ok(EventLayout::Empty),
+        (EVENT_LAYOUT_VERSION, _, true, true) => Ok(EventLayout::Current),
         _ => Err(event_envelope_conflict()),
     }
 }
 
 fn require_event_layout(conn: &Connection) -> Result<(), StoreError> {
-    if !check_event_layout(conn)? {
+    if check_event_layout(conn)? == EventLayout::Empty {
         return Err(event_envelope_conflict());
     }
     Ok(())
 }
 
-fn prepare_event_journal(conn: &Connection) -> Result<bool, StoreError> {
+fn prepare_event_journal(conn: &Connection) -> Result<EventLayout, StoreError> {
     use std::time::{Duration, Instant};
 
     // SQLite can skip its busy handler when two first openers both try to
@@ -715,7 +721,7 @@ impl EventStore {
         // FULL, not NORMAL: an accepted effect must survive process death, which is the entire
         // reason the log exists.
         conn.pragma_update(None, "synchronous", "FULL")?;
-        if !initialized {
+        if initialized != EventLayout::Current {
             Self::initialize_layout(&mut conn)?;
         }
         conn.set_db_config(checkpoint, false)?;
@@ -729,14 +735,14 @@ impl EventStore {
 
     fn initialize_layout(conn: &mut Connection) -> Result<(), StoreError> {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // A concurrent first opener may have installed the layout while we took the lock.
-        if check_event_layout(&tx)? {
+        // A concurrent opener may have installed the layout while we took the lock.
+        if check_event_layout(&tx)? == EventLayout::Current {
             return Ok(());
         }
         for definition in required_layout() {
             tx.execute(definition, [])?;
         }
-        // The table only: this release's marker is written with its first appended event.
+        // The provenance marker is written with the first append.
         tx.execute(writers::CREATE, [])?;
         tx.pragma_update(None, "user_version", EVENT_LAYOUT_VERSION)?;
         tx.commit()?;
@@ -826,7 +832,7 @@ impl EventStore {
                             | EventType::TaskGateDecidedV1
                             | EventType::TaskExecutionStartedV1
                             | EventType::TaskGateRetriedV1
-                            | EventType::TaskProviderEventV1
+                            | EventType::TaskProviderEventV2
                     )
                 {
                     return Err(StoreError::Conflict(
@@ -986,7 +992,7 @@ impl EventStore {
                     | EventType::TaskGateDecidedV1
                     | EventType::TaskExecutionStartedV1
                     | EventType::TaskGateRetriedV1
-                    | EventType::TaskProviderEventV1
+                    | EventType::TaskProviderEventV2
             )
         }) && task_permit.is_none()
         {
@@ -2110,7 +2116,7 @@ mod tests {
         let replay = store.replay("run-a").unwrap();
         assert_eq!(replay, [first]);
         let mut envelope = serde_json::to_value(&replay[0]).unwrap();
-        assert_eq!(envelope["schema"], "review.kernel/RunEvent@6");
+        assert_eq!(envelope["schema"], "review.kernel/RunEvent@7");
         assert_eq!(
             serde_json::from_value::<RunEvent>(envelope.clone()).unwrap(),
             replay[0],
@@ -2203,7 +2209,7 @@ mod tests {
             ),
             (
                 "missing envelope check",
-                EVENT_TABLE.replace(" CHECK (envelope = 'review.kernel/RunEvent@6')", ""),
+                EVENT_TABLE.replace(" CHECK (envelope = 'review.kernel/RunEvent@7')", ""),
             ),
         ] {
             let directory = tempfile::tempdir().unwrap();
@@ -2428,6 +2434,49 @@ mod tests {
     }
 
     #[test]
+    fn refuses_layout_six_with_a_provider_event_without_rewriting() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            let prior_table = EVENT_TABLE.replace(RunEvent::SCHEMA, "review.kernel/RunEvent@6");
+            conn.execute(&prior_table, []).unwrap();
+            for sql in required_layout().skip(1) {
+                conn.execute(sql, []).unwrap();
+            }
+            conn.execute(writers::CREATE, []).unwrap();
+            conn.pragma_update(None, "user_version", 6).unwrap();
+            conn.execute(
+                "INSERT INTO events (envelope,run_id,sequence,event_id,type,occurred_at,artifact_refs,payload)
+                 VALUES ('review.kernel/RunEvent@6','provider-fixture',0,?1,'TaskProviderEvent@1',
+                         '2026-12-05T00:00:00Z','[]',?2)",
+                params![
+                    derive_event_id("provider-fixture", 0),
+                    json!({
+                        "schema": "af/TaskProviderEvent@1",
+                        "writer": "fixture",
+                        "epoch": 1,
+                        "now_unix_ms": 123,
+                        "attempt_id": "01jd8m4qz9k7v3n2p6r8t0w200",
+                        "node": "root.nodes.write",
+                        "event": {"kind": "admission_reprobed", "category": null}
+                    }).to_string()
+                ],
+            ).unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        for open in [
+            EventStore::open_read_only(&path),
+            EventStore::open_unchanged(&path),
+            EventStore::open(&path),
+        ] {
+            assert!(matches!(open, Err(StoreError::Conflict(_))));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn current_store_records_and_checks_the_envelope_at_replay() {
         let (directory, mut store, cas) = fixture();
         let event = store
@@ -2634,7 +2683,7 @@ mod tests {
             for sequence in &sequences {
                 store.conn.execute(
                     "INSERT INTO events (envelope, run_id,sequence,event_id,type,occurred_at,artifact_refs,payload)
-                     VALUES ('review.kernel/RunEvent@6', 'pin',?1,?2,'SourceCaptured@1','2026-11-13T00:00:00Z','[]','{}')",
+                     VALUES ('review.kernel/RunEvent@7', 'pin',?1,?2,'SourceCaptured@1','2026-11-13T00:00:00Z','[]','{}')",
                     params![sequence, derive_event_id("pin", *sequence)],
                 ).unwrap();
             }
@@ -2848,11 +2897,12 @@ mod tests {
             "RoundStarted@1",
             "RoundInputSuperseded@1",
             "RunReport@6",
+            "TaskProviderEvent@1",
             "NodeInvocation@1",
             "TaskReviewResultSelected@1",
         ] {
             let (_, store, _) = fixture();
-            store.conn.execute("INSERT INTO events (envelope, run_id,sequence,event_id,type,occurred_at,artifact_refs,payload) VALUES ('review.kernel/RunEvent@6', 'old',0,?1,?2,'2026-11-10T00:00:00Z','[]','{}')",params![derive_event_id("old",0),retired]).unwrap();
+            store.conn.execute("INSERT INTO events (envelope, run_id,sequence,event_id,type,occurred_at,artifact_refs,payload) VALUES ('review.kernel/RunEvent@7', 'old',0,?1,?2,'2026-11-10T00:00:00Z','[]','{}')",params![derive_event_id("old",0),retired]).unwrap();
             assert_eq!(
                 store.unknown_event_type().unwrap().as_deref(),
                 Some(retired)

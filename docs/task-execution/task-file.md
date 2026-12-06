@@ -85,7 +85,7 @@ The branch and worktree must be absent. Delivery records its preparation before 
 verifies the materialized result, and supports retry/recovery with the same command. It makes
 no commit, push, PR or remote call. The common Store keeps delivery receipts alongside the Task.
 
-JSON inspection uses [`af/task-inspection@24`](../../schemas/task-inspection-v24.json) and list
+JSON inspection uses [`af/task-inspection@25`](../../schemas/task-inspection-v25.json) and list
 entries use [`af/task-list-entry@5`](../../schemas/task-list-entry-v5.json); their
 `chargeable_tokens` values are exact unsigned decimal strings. `explain` includes the captured
 [`af.compiled-task/7`](../../schemas/compiled-task-v7.json) graph and

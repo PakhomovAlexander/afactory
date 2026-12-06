@@ -46,13 +46,13 @@ fn direct_bundle_admits_large_repo_above_legacy_64mib_cap_and_refuses_oversized(
         &fetch,
     );
     crate::schemas::valid(
-        &crate::schemas::validator("cluster-direct-bundle-v4.json"),
+        &crate::schemas::validator("cluster-direct-bundle-v5.json"),
         &candidate,
     );
     let mut over_cap = candidate;
     over_cap["binding"]["input"]["length"] = serde_json::json!(268_435_457u64);
     assert!(
-        !crate::schemas::validator("cluster-direct-bundle-v4.json").is_valid(&over_cap),
+        !crate::schemas::validator("cluster-direct-bundle-v5.json").is_valid(&over_cap),
         "bundle schema must reject lengths above 256 MiB"
     );
 }

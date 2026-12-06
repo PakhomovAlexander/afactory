@@ -38,7 +38,7 @@ pub fn read_gate_decision(
 }
 /// Whether `event` of a Task log is one of its event kinds beside its transitions: a lease's
 /// execution marker (`TaskExecutionStarted@1`), a gate retry (`TaskGateRetried@1`) or what an
-/// Attempt did about its Provider (`TaskProviderEvent@1`).
+/// Attempt did about its Provider (`TaskProviderEvent@2`).
 pub fn is_beside_transitions(event: &RunEvent) -> bool {
     event.event_type == EventType::TaskGateDecidedV1
         || is_execution_started(event)
@@ -52,24 +52,19 @@ pub fn is_transition(event: &RunEvent) -> bool {
 }
 /// Whether `event` of a Task log is what an Attempt did about its Provider (ADR-0208).
 pub fn is_provider_event(event: &RunEvent) -> bool {
-    event.event_type == EventType::TaskProviderEventV1
+    event.event_type == EventType::TaskProviderEventV2
 }
 pub fn read_provider_event(
     event: &RunEvent,
-) -> Result<af_contracts::task::provider_event::TaskProviderEventV1, StoreError> {
-    if event.event_type != EventType::TaskProviderEventV1 {
-        return Err(conflict("Expected a Task Provider event"));
-    }
-    let value: af_contracts::task::provider_event::TaskProviderEventV1 =
-        serde_json::from_value(event.payload.clone())?;
-    value.validate().map_err(conflict)?;
-    Ok(value)
+) -> Result<af_contracts::task::provider_event::TaskProviderEventV2, StoreError> {
+    af_contracts::task::provider_event::TaskProviderEventV2::read(event.event_type, &event.payload)
+        .map_err(conflict)
 }
 pub(super) fn encode_provider_event(
-    value: &af_contracts::task::provider_event::TaskProviderEventV1,
+    value: &af_contracts::task::provider_event::TaskProviderEventV2,
 ) -> Result<(EventType, serde_json::Value), StoreError> {
     value.validate().map_err(conflict)?;
-    Ok((EventType::TaskProviderEventV1, serde_json::to_value(value)?))
+    Ok((EventType::TaskProviderEventV2, serde_json::to_value(value)?))
 }
 pub(super) fn encode_execution_started(
     value: &af_contracts::task::execution_started::TaskExecutionStartedV1,

@@ -5437,7 +5437,7 @@ fn show_lines(
 /// `NODE: retry 2 of 3 after capacity is running`. A settled Attempt prints none: its
 /// diagnostic carries its retry history.
 fn provider_event_lines(state: &TaskProjection) -> Vec<String> {
-    use af_contracts::task::provider_event::ProviderEventV1;
+    use af_contracts::task::provider_event::ProviderEventV2;
     let running: BTreeSet<String> = state
         .execution
         .iter()
@@ -5458,7 +5458,7 @@ fn provider_event_lines(state: &TaskProjection) -> Vec<String> {
         .values()
         .map(|event| {
             let line = match &event.event {
-                ProviderEventV1::RetryWait {
+                ProviderEventV2::RetryWait {
                     class,
                     retry,
                     max_retries,

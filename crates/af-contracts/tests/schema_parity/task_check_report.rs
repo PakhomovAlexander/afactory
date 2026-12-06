@@ -241,7 +241,7 @@ fn a_gate_retry_event_names_its_lease_result_and_failed_gates() {
     af_contracts::event::validate_event_payload(af_contracts::EventType::TaskGateRetriedV1, &value)
         .unwrap();
     let event = json!({
-        "schema": "review.kernel/RunEvent@6", "event_id": "01jd8m4qz9k7v3n2p6r8t0w202",
+        "schema": "review.kernel/RunEvent@7", "event_id": "01jd8m4qz9k7v3n2p6r8t0w202",
         "run_id": "task:retry",
         "sequence": 12,
         "type": "TaskGateRetried@1",
@@ -249,7 +249,7 @@ fn a_gate_retry_event_names_its_lease_result_and_failed_gates() {
         "artifact_refs": retry.artifact_refs(),
         "payload": value,
     });
-    assert_valid("run-event-v6.json", &event);
+    assert_valid("run-event-v7.json", &event);
     let mutate = |edit: &dyn Fn(&mut Value)| {
         let mut changed = serde_json::to_value(&retry).unwrap();
         edit(&mut changed);
@@ -281,7 +281,7 @@ fn a_gate_retry_event_names_its_lease_result_and_failed_gates() {
     }
 }
 
-/// `af task show --json` (`af/task-inspection@24`) carries a gate's evidence under `gate`
+/// `af task show --json` (`af/task-inspection@25`) carries a gate's evidence under `gate`
 /// beside its summary: each check node's latest check report, as recorded, and every gate
 /// retry of the Task's log (here a retry whose writer was lost before its check finished).
 /// Both are optional, never empty, and hold only those two shapes.
