@@ -1,0 +1,393 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{self, Read},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+use af_connector::{CheckProfile, MAX_DIFF, MAX_PACK, Overlay, OverlayScope, OverlayTree};
+use afl_engine::{
+    reducer::{
+        self,
+        execution::{Adapter, Allowance, Call, DispatchKind, Observation, OperationPin},
+    },
+    storage::EffectRequest,
+};
+use afl_ir::value::ArtifactRef;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{Result, State, digest, digest_name, host, open_regular, refused};
+
+pub(super) const CHECKOUT: &str = "@af/git@1.checkout_worktree@1";
+pub(super) const SEAL: &str = "@af/git@1.seal_snapshot@1";
+pub(super) const RELEASE: &str = "@af/git@1.release_worktree@1";
+pub(super) const CHECK: &str = "@std/exec@1.run@1";
+
+const TREE: &str = "application/vnd.afl.local-tree+json";
+const HANDLE: &str = "application/vnd.afl.worktree+json";
+const PATCH: &str = "text/x-patch";
+const MAX_TREE: usize = MAX_DIFF;
+const MAX_RECEIPT: usize = 2 * MAX_DIFF;
+
+pub(super) fn handles(operation: &str) -> bool {
+    matches!(operation, CHECKOUT | SEAL | RELEASE | CHECK)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Configuration {
+    repository: PathBuf,
+    git: PathBuf,
+    branches: BTreeSet<String>,
+    changed_paths: BTreeSet<String>,
+    patch_directory: Option<PathBuf>,
+    #[serde(default)]
+    profiles: BTreeMap<String, CheckProfile>,
+}
+
+impl Configuration {
+    pub(super) fn declaration(&self, repo: &str, operation: &str) -> Result<OperationPin> {
+        let bytes = serde_json::to_vec(&json!(["afl/local-git-adapter@1", repo, operation, self]))
+            .map_err(refused)?;
+        Ok(OperationPin {
+            adapter_digest: digest(&bytes),
+            authority_instance_id: format!("local-git:{repo}"),
+            kind: DispatchKind::Local,
+            ceiling: Allowance {
+                cost_microusd: 0,
+                tokens: 0,
+            },
+        })
+    }
+
+    fn overlay(&self, scratch: &Path, base: String, pack: String) -> reducer::Result<Overlay> {
+        Ok(Overlay::new(
+            OverlayScope {
+                base_tree_ref: pack,
+                base_sha: base,
+                changed_paths: self.changed_paths.clone(),
+            },
+            self.git.clone(),
+            scratch.to_owned(),
+            BTreeMap::new(),
+            [],
+        )?)
+    }
+}
+
+pub(super) struct LocalGit<'a> {
+    pub(super) config: &'a Configuration,
+    pub(super) state: &'a State,
+    pub(super) run: &'a str,
+}
+
+impl LocalGit<'_> {
+    pub(super) fn authorize(&self, call: &Call<'_>) -> reducer::Result<()> {
+        match call.operation {
+            CHECKOUT if self.config.branches.contains(field(call, "branch")?) => Ok(()),
+            SEAL | RELEASE => Ok(()),
+            CHECK if self.config.profiles.contains_key(field(call, "profile")?) => Ok(()),
+            _ => Err(reducer::Error::Invalid(
+                "local Git branch or check profile is not admitted",
+            )),
+        }
+    }
+
+    fn kind(&self, kind: &str) -> String {
+        format!(
+            "local-{kind}-{}",
+            digest(self.run.as_bytes()).trim_start_matches("sha256:")
+        )
+    }
+
+    fn put(&self, kind: &str, bytes: &[u8]) -> Result<String> {
+        let id = digest(bytes);
+        let path = self.state.object(&self.kind(kind), &id)?;
+        match host::write_new(&path, bytes) {
+            Ok(()) => Ok(id),
+            Err(_) if read(&path, bytes.len()).is_ok_and(|saved| saved == bytes) => Ok(id),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn get(&self, kind: &str, id: &str, limit: usize) -> Result<Vec<u8>> {
+        let bytes = read(&self.state.object(&self.kind(kind), id)?, limit)?;
+        if digest(&bytes) != id {
+            return Err(refused("AFL local artifact digest mismatch"));
+        }
+        Ok(bytes)
+    }
+
+    fn reference(&self, kind: &str, media: &str, bytes: &[u8]) -> Result<String> {
+        let id = self.put(kind, bytes)?;
+        Ok(ArtifactRef {
+            digest: &id,
+            media_type: media,
+            size: bytes.len() as u64,
+        }
+        .to_string())
+    }
+
+    fn read_reference(&self, kind: &str, media: &str, reference: &str) -> Result<Vec<u8>> {
+        let reference = parse(reference, media, MAX_TREE)?;
+        let bytes = self.get(kind, reference.digest, MAX_TREE)?;
+        if bytes.len() as u64 != reference.size {
+            return Err(refused("AFL local artifact length mismatch"));
+        }
+        Ok(bytes)
+    }
+
+    fn load_tree(&self, reference: &str) -> Result<(OverlayTree, Vec<u8>, Vec<u8>)> {
+        let tree: OverlayTree =
+            serde_json::from_slice(&self.read_reference("tree", TREE, reference)?)
+                .map_err(refused)?;
+        let diff = self.get("diff", &tree.diff_ref, MAX_DIFF)?;
+        let pack = self.get("pack", &tree.base_tree_ref, MAX_PACK)?;
+        Ok((tree, diff, pack))
+    }
+
+    fn patch(&self, value: &str) -> Result<Vec<u8>> {
+        let reference = parse(value, PATCH, MAX_DIFF)?;
+        let directory = self
+            .config
+            .patch_directory
+            .as_ref()
+            .ok_or_else(|| refused("no AFL local patch directory is configured"))?;
+        canonical(directory)?;
+        #[cfg(not(test))]
+        host::check_root_directories(&directory.join("patch"))?;
+        let bytes = read(&directory.join(digest_name(reference.digest)?), MAX_DIFF)?;
+        if bytes.len() as u64 != reference.size || digest(&bytes) != reference.digest {
+            return Err(refused(
+                "AFL local patch bytes differ from the input ArtifactRef",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn save_tree(&self, tree: &OverlayTree, diff: &[u8]) -> Result<(String, String)> {
+        let bytes = serde_json::to_vec(tree).map_err(refused)?;
+        if bytes.len() > MAX_TREE {
+            return Err(refused("AFL local tree exceeds its size limit"));
+        }
+        Ok((
+            self.reference("tree", TREE, &bytes)?,
+            self.reference("diff", PATCH, diff)?,
+        ))
+    }
+
+    fn checkout(&self, call: &Call<'_>, deadline: Instant) -> reducer::Result<Value> {
+        let repository = &self.config.repository;
+        canonical(repository).map_err(|_| reducer::Error::Invalid("local repository path"))?;
+        let source = af_source_git::Repo::open(repository, Path::new("/dev/null"));
+        let (base, pack) = source
+            .capture_branch_pack(
+                &self.config.git,
+                field(call, "branch")?,
+                MAX_PACK,
+                deadline,
+                call.cancellation,
+            )
+            .map_err(|error| {
+                reducer::Error::Reference(format!("local Git branch capture: {error}"))
+            })?;
+        let pack_id = digest(&pack);
+        let overlay = self
+            .config
+            .overlay(&self.state.0, base.clone(), pack_id.clone())?;
+        let (tree, diff) =
+            overlay.snapshot(pack.clone(), None, None, deadline, call.cancellation)?;
+        self.put("pack", &pack).map_err(binding_error)?;
+        let (tree_ref, empty_diff_ref) = self.save_tree(&tree, &diff).map_err(binding_error)?;
+        let handle = serde_json::to_vec(&json!({
+            "schema": "afl/local-worktree@1",
+            "run_id": self.run,
+            "tree_ref": tree_ref,
+        }))?;
+        let worktree_ref = self
+            .reference("worktree", HANDLE, &handle)
+            .map_err(binding_error)?;
+        Ok(
+            json!({"worktree_ref": worktree_ref, "tree_ref": tree_ref, "base_sha": base,
+            "empty_diff_ref": empty_diff_ref, "empty_diff_digest": tree.diff_ref}),
+        )
+    }
+
+    fn execute(&self, call: &Call<'_>) -> reducer::Result<Value> {
+        self.authorize(call)?;
+        let deadline = Instant::now()
+            .checked_add(call.timeout)
+            .ok_or(reducer::Error::Deadline)?;
+        // Validate any patch and the run-owned input references before opening an overlay.
+        match call.operation {
+            CHECKOUT => {
+                verify_program(&self.config.git).map_err(binding_error)?;
+                self.checkout(call, deadline)
+            }
+            SEAL => {
+                let patch = self
+                    .patch(field(call, "patch_ref")?)
+                    .map_err(binding_error)?;
+                let (parent, diff, pack) = self
+                    .load_tree(field(call, "base_tree_ref")?)
+                    .map_err(binding_error)?;
+                if parent.base_sha != field(call, "base_sha")? {
+                    return Err(reducer::Error::Invalid(
+                        "AFL local tree has a different original base",
+                    ));
+                }
+                verify_program(&self.config.git).map_err(binding_error)?;
+                let overlay = self.config.overlay(
+                    &self.state.0,
+                    parent.base_sha.clone(),
+                    parent.base_tree_ref.clone(),
+                )?;
+                let (tree, diff) = overlay.snapshot(
+                    pack,
+                    Some((&parent, &diff)),
+                    Some(&patch),
+                    deadline,
+                    call.cancellation,
+                )?;
+                let (tree_ref, diff_ref) = self.save_tree(&tree, &diff).map_err(binding_error)?;
+                Ok(json!({"commit_sha": tree.commit_sha, "tree_ref": tree_ref,
+                    "diff_ref": diff_ref, "diff_digest": tree.diff_ref, "changed_paths": tree.changed_paths}))
+            }
+            CHECK => {
+                let tree_ref = field(call, "tree_ref")?;
+                let (tree, diff, pack) = self.load_tree(tree_ref).map_err(binding_error)?;
+                let profile_name = field(call, "profile")?;
+                let profile = &self.config.profiles[profile_name];
+                verify_program(&self.config.git).map_err(binding_error)?;
+                verify_program(&profile.program).map_err(binding_error)?;
+                if let Some(vendor) = &profile.vendor_cargo_home {
+                    canonical(vendor).map_err(binding_error)?;
+                    #[cfg(not(test))]
+                    host::check_root_directories(&vendor.join("artifact"))
+                        .map_err(binding_error)?;
+                }
+                let overlay = self.config.overlay(
+                    &self.state.0,
+                    tree.base_sha.clone(),
+                    tree.base_tree_ref.clone(),
+                )?;
+                let check = overlay.check_snapshot(
+                    pack,
+                    &tree,
+                    &diff,
+                    profile,
+                    deadline,
+                    call.cancellation,
+                )?;
+                let checks_digest = digest(&serde_json::to_vec(&json!([
+                    "afl/local-check@1",
+                    call.pin.adapter_digest,
+                    tree_ref,
+                    profile_name,
+                    check
+                ]))?);
+                let summary = format!(
+                    "Profile {profile_name} exited with status {}",
+                    check.exit_code
+                );
+                Ok(
+                    json!({"passed": check.passed, "checks_digest": checks_digest, "summary": summary}),
+                )
+            }
+            RELEASE => {
+                self.read_reference("worktree", HANDLE, field(call, "worktree_ref")?)
+                    .map_err(binding_error)?;
+                // Each overlay already disposed of its own writable checkout. The handle and
+                // immutable snapshots remain available to confirm this cleanup on replay.
+                Ok(json!({}))
+            }
+            _ => Err(reducer::Error::AdapterUnavailable(call.operation.into())),
+        }
+    }
+
+    fn receipt(&self, effect: &EffectRequest) -> Result<PathBuf> {
+        self.state
+            .object(&self.kind("receipt"), &effect.key.effect_id)
+    }
+}
+
+impl Adapter for LocalGit<'_> {
+    fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
+        let value = self.execute(call)?;
+        let receipt = self.receipt(effect).map_err(binding_error)?;
+        host::write_new(&receipt, &serde_json::to_vec(&value)?).map_err(binding_error)?;
+        #[cfg(test)]
+        if call.operation == SEAL
+            && fs::remove_file(self.state.0.join("stop-after-local-seal")).is_ok()
+        {
+            std::process::exit(99);
+        }
+        Ok(value)
+    }
+
+    fn reconcile(&self, _call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Observation> {
+        let path = self.receipt(effect).map_err(binding_error)?;
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Observation::Unknown),
+            Err(_) => Err(reducer::Error::Invalid(
+                "AFL local effect receipt is unavailable",
+            )),
+            Ok(_) => {
+                let bytes = read(&path, MAX_RECEIPT).map_err(binding_error)?;
+                Ok(Observation::Completed(serde_json::from_slice(&bytes)?))
+            }
+        }
+    }
+}
+
+fn binding_error(error: super::Failure) -> reducer::Error {
+    reducer::Error::Reference(error.message)
+}
+
+fn field<'a>(call: &Call<'a>, key: &str) -> reducer::Result<&'a str> {
+    call.arguments[key]
+        .as_str()
+        .ok_or(reducer::Error::Invalid("local Git operation argument"))
+}
+
+fn parse<'a>(value: &'a str, media: &str, limit: usize) -> Result<ArtifactRef<'a>> {
+    ArtifactRef::parse(value)
+        .filter(|reference| reference.media_type == media && reference.size <= limit as u64)
+        .ok_or_else(|| refused("invalid AFL local artifact reference"))
+}
+
+fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_regular(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(refused)?;
+    if bytes.len() > limit {
+        return Err(refused("AFL local artifact exceeds its size limit"));
+    }
+    Ok(bytes)
+}
+
+fn canonical(path: &Path) -> Result<()> {
+    if !path.is_absolute() || fs::canonicalize(path).map_err(refused)? != path {
+        return Err(refused("AFL local Git mapping requires a canonical path"));
+    }
+    Ok(())
+}
+
+fn verify_program(program: &Path) -> Result<()> {
+    canonical(program)?;
+    #[cfg(not(test))]
+    host::check_root_directories(program)?;
+    let metadata = open_regular(program)?.metadata().map_err(refused)?;
+    if metadata.mode() & 0o022 != 0
+        || metadata.mode() & 0o111 == 0
+        || (!cfg!(test) && metadata.uid() != 0)
+    {
+        return Err(refused("AFL local executable must be host-controlled"));
+    }
+    Ok(())
+}

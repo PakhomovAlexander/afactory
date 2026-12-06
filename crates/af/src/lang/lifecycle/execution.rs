@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::{LoadedPin, Result, State, digest, host, open_regular, provider, refused};
+use super::{LoadedPin, Result, State, digest, host, local_git, open_regular, provider, refused};
 
 const RUN_PREFIX: &str = "run-exec-";
 const SCHEMA: &str = "afl/cli-execution@1";
@@ -47,6 +47,8 @@ pub(super) struct Configuration {
     connectors: BTreeMap<String, ConnectorConfiguration>,
     #[serde(default)]
     providers: BTreeMap<String, provider::Configuration>,
+    #[serde(default)]
+    local_repositories: BTreeMap<String, local_git::Configuration>,
 }
 
 #[derive(Deserialize)]
@@ -192,6 +194,15 @@ impl BoundExecution {
             }) else {
                 continue;
             };
+            if local_git::handles(operation) {
+                if let Some(repository) = config.local_repositories.get(&run.repository) {
+                    operations.insert(
+                        operation.to_owned(),
+                        repository.declaration(&run.repository, operation)?,
+                    );
+                }
+                continue;
+            }
             if let Some(connector) = config
                 .connectors
                 .get(operation)
@@ -252,6 +263,7 @@ impl BoundExecution {
 
     pub(super) fn runtime<'a>(
         &'a self,
+        state: &'a State,
         host: &'a host::Host,
         pin: &'a LoadedPin,
         run: &'a RunContext,
@@ -266,23 +278,43 @@ impl BoundExecution {
         {
             return Err(refused("AFL execution ceilings differ from the signed run"));
         }
-        let connectors = self
+        let (local_operations, connector_operations): (BTreeMap<_, _>, BTreeMap<_, _>) = self
             .policy
             .operations
             .iter()
+            .map(|(id, pin)| (id.as_str(), pin))
+            .partition(|(operation, _)| local_git::handles(operation));
+        let local_git = if local_operations.is_empty() {
+            None
+        } else {
+            let repository = config
+                .local_repositories
+                .get(&run.repository)
+                .ok_or_else(|| refused("AFL local repository mapping is unavailable"))?;
+            for (operation, pinned) in &local_operations {
+                if &repository.declaration(&run.repository, operation)? != *pinned {
+                    return Err(refused("AFL local Git mapping differs from the signed run"));
+                }
+            }
+            Some(local_git::LocalGit {
+                config: repository,
+                state,
+                run: &run.run_id,
+            })
+        };
+        let connectors = connector_operations
+            .into_iter()
             .map(|(operation, pinned)| {
                 let declaration = config
                     .connectors
                     .get(operation)
                     .filter(|declaration| declaration.repositories.contains(&run.repository))
-                    .ok_or_else(|| {
-                        refused(reducer::Error::AdapterUnavailable(operation.clone()))
-                    })?;
+                    .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(operation.into())))?;
                 let live = declaration.declaration(operation)?;
                 if &live != pinned {
                     return Err(refused("AFL local connector differs from the signed run"));
                 }
-                Ok((operation.as_str(), (declaration.connector()?, live)))
+                Ok((operation, (declaration.connector()?, live)))
             })
             .collect::<Result<_>>()?;
         let providers = self
@@ -308,6 +340,8 @@ impl BoundExecution {
             max_slew_ppm: self.policy.max_slew_ppm,
             cancellation: AtomicBool::new(false),
             connectors,
+            local_git,
+            local_operations,
             providers,
             response,
         };
@@ -322,6 +356,8 @@ pub(super) struct Runtime<'a> {
     max_slew_ppm: u32,
     pub(super) cancellation: AtomicBool,
     connectors: BTreeMap<&'a str, (Connector, OperationPin)>,
+    local_git: Option<local_git::LocalGit<'a>>,
+    local_operations: BTreeMap<&'a str, &'a OperationPin>,
     providers: BTreeMap<&'a str, (provider::ProviderAdapter<'a>, OperationPin)>,
     response: Option<(&'a DecisionKey, DecisionResponse)>,
 }
@@ -356,6 +392,11 @@ impl Host for Runtime<'_> {
                 .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?;
             return Ok((adapter, declaration));
         }
+        if let Some(adapter) = &self.local_git
+            && let Some(declaration) = self.local_operations.get(call.operation)
+        {
+            return Ok((adapter, declaration));
+        }
         let (connector, declaration) = self
             .connectors
             .get(call.operation)
@@ -371,6 +412,13 @@ impl Host for Runtime<'_> {
                 .get(id)
                 .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?;
             return adapter.authorize(run, call);
+        }
+        if local_git::handles(call.operation) {
+            return self
+                .local_git
+                .as_ref()
+                .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?
+                .authorize(call);
         }
         if call.pin.kind != DispatchKind::Local
             || call.provider.is_some()

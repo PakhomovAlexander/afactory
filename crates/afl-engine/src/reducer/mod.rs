@@ -284,10 +284,33 @@ impl Program {
             run_id,
             execution,
             admission,
+            cleanups: Vec::new(),
         });
-        let control = match Reducer.block(&ops, "", &mut state, &mut journal) {
+        let result = Reducer.block(&ops, "", &mut state, &mut journal);
+        let control = match result {
             Err(Error::Waiting(key)) => return Ok(Outcome::Waiting(key)),
-            other => other?,
+            Err(
+                error @ (Error::DecisionRequired(_)
+                | Error::Store(_)
+                | Error::Json(_)
+                | Error::Approval(_)
+                | Error::UnknownOutcome(_)
+                | Error::UncertainDispatch { .. }
+                | Error::Deadline
+                | Error::PinMismatch),
+            ) => return Err(error),
+            terminal => {
+                let cleanups = std::mem::take(&mut journal.as_mut().expect("run journal").cleanups);
+                for (path, mut captured) in cleanups.into_iter().rev() {
+                    if !matches!(
+                        Reducer.block(&ops, &path, &mut captured, &mut journal)?,
+                        Control::Next
+                    ) {
+                        return Err(Error::Invalid("workflow cleanup exit"));
+                    }
+                }
+                terminal?
+            }
         };
         match control {
             Control::Next => Ok(Outcome::Succeeded(
@@ -429,6 +452,7 @@ struct Journal<'a, 'host> {
     run_id: &'a str,
     admission: Option<&'a approval::Admission<'a>>,
     execution: Option<execution::Execution<'host>>,
+    cleanups: Vec<(String, State)>,
 }
 
 #[derive(Clone, Copy)]
@@ -458,6 +482,16 @@ impl Reducer {
                 continue;
             };
             if local.contains('/') {
+                continue;
+            }
+            if prefix.is_empty()
+                && step.opcode == "cleanup"
+                && let Some(journal) = journal.as_mut().filter(|entry| entry.execution.is_some())
+            {
+                if step.operands["on"] != "always" {
+                    return Err(Error::Invalid("workflow cleanup mode"));
+                }
+                journal.cleanups.push((step.path.to_owned(), state.clone()));
                 continue;
             }
             match self.frame(ops, *step, state, journal)? {

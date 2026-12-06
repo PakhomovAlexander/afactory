@@ -170,6 +170,46 @@ protocol use the [local connector contract](design/afl-local-connector.md).
 The CLI supports pure and read-only one-shot connector declarations. A
 structural workflow needs only the ordinary host admission configuration.
 
+### Local Git and check profiles
+
+Map a signed repository slug to a canonical local repository path in the host admission file.
+The four catalog operations `@af/git@1.checkout_worktree@1`, `@af/git@1.seal_snapshot@1`,
+`@af/git@1.release_worktree@1`, and `@std/exec@1.run@1` require signed workflow permission and
+the package's `sandbox_exec` ceiling. The run binds the host mapping, including the allowed
+branches, patch paths and check profile declarations.
+
+```toml
+[execution.local_repositories."local/example"]
+repository = "/srv/af/repositories/example"
+git = "/usr/bin/git"
+branches = ["main"]
+changed_paths = ["src/lib.rs"]
+patch_directory = "/srv/af/patches"
+
+[execution.local_repositories."local/example".profiles.task]
+program = "/usr/local/libexec/af-example-check"
+arguments = ["verify"]
+```
+
+Use a host-controlled executable that can run in the overlay sandbox with an empty environment.
+A profile can also declare a canonical `vendor_cargo_home` mounted read-only. The check call selects
+a profile name. The host selects its executable, arguments and mounts.
+
+Checkout reads a local branch by its full ref and records its commit, a run-owned tree reference
+and the canonical empty patch. Seal accepts a `text/x-patch` ArtifactRef and incrementally applies
+it to a tree from the same run. Put the patch bytes in the declared patch directory under the
+lowercase SHA-256 hex filename. The host verifies the reference's size and digest before applying
+it. The sealed diff is cumulative from the original checkout. Check reconstructs the exact sealed
+tree and records whether the profile passed, its exit summary and a digest bound to the tree and
+profile. Each operation disposes of its writable overlay. Release confirms cleanup of the
+run-owned handle. The immutable tree and diff remain available on resume.
+
+Resume uses the Store's settled results. If the process stops after saving the local receipt
+and before Store settlement, the host reconciles the original effect ID from that receipt.
+An interrupted launch with no receipt stays unresolved and resume issues no second launch.
+
+### Inference profiles
+
 An `execution.providers.NAME` entry configures a read-only, tool-free inference
 harness with the same connector fields under `harness` and an inference
 operation descriptor. The signed broker uses a pinned HTTPS `endpoint` with

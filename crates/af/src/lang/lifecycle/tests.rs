@@ -1155,6 +1155,7 @@ mod effects {
         os::unix::{fs::PermissionsExt, net::UnixListener},
         time::{Duration, Instant},
     };
+    mod local_git_cases;
 
     const LOCAL: &str = "@std/notify@1.send@1";
     const READ: &str = "@af/github@2.fetch_issue@2";
@@ -1806,6 +1807,10 @@ credential_ref = "fixture://afl"
             );
             f.json(&["resume", run], 3, None);
             assert_eq!(attempt(&f, run), saved);
+            eprintln!(
+                "AFL_PROVIDER route=pi branch=confinement_refused fixture_connections=0 attempts={} reserved_microusd={} reserved_tokens={}",
+                saved.0, saved.1, saved.2
+            );
         } else {
             let socket = listener.try_clone().unwrap();
             let service =
@@ -1850,6 +1855,11 @@ credential_ref = "fixture://afl"
             );
             assert_eq!(f.json(&["resume", run], 0, None), started);
             assert_eq!(attempt(&f, run), saved);
+            let result: Value = serde_json::from_slice(saved.4.as_deref().unwrap()).unwrap();
+            eprintln!(
+                "AFL_PROVIDER route=pi branch=settled fixture_connections=1 attempts={} cost_microusd={} tokens={} result={result} status={started}",
+                saved.0, saved.1, saved.2
+            );
         }
         assert!(
             matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
@@ -2104,6 +2114,10 @@ credential_ref = "fixture://afl"
             );
             f.json(&["resume", run], 3, None);
             assert_eq!(attempt(&f, run), saved);
+            eprintln!(
+                "AFL_PROVIDER route=codex branch=confinement_refused fixture_connections=0 attempts={} reserved_microusd={} reserved_tokens={}",
+                saved.0, saved.1, saved.2
+            );
         } else {
             let socket = listener.try_clone().unwrap();
             let service = std::thread::spawn(move || fixture_reply(socket, |_| Some(reply)));
@@ -2158,6 +2172,11 @@ credential_ref = "fixture://afl"
                 )
                 .unwrap();
             assert_eq!(count, 1);
+            let result: Value = serde_json::from_slice(saved.4.as_deref().unwrap()).unwrap();
+            eprintln!(
+                "AFL_PROVIDER route=codex branch=settled fixture_connections=1 attempts={} cost_microusd={} tokens={} result={result} status={succeeded}",
+                saved.0, saved.1, saved.2
+            );
         }
         assert!(
             matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)

@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 mod decisions;
 mod execution;
 mod host;
+mod local_git;
 mod provider;
 pub(crate) use provider::inference_harness;
 #[cfg(test)]
@@ -760,7 +761,7 @@ fn advance<'a>(
         now_ms: now()?,
     };
     let result = if let Some(execution) = execution::BoundExecution::open(state, context)? {
-        let runtime = execution.runtime(host, pin, context, response)?;
+        let runtime = execution.runtime(state, host, pin, context, response)?;
         crate::interrupt::forwarding(&runtime.cancellation, || {
             pin.program.execute_admitted(
                 store,

@@ -14,8 +14,8 @@ use tempfile::TempDir;
 const EXEC: &str = "@std/exec.run@1";
 const APPLY: &str = "@af/git.apply_patch@1";
 const SEAL: &str = "@af/git.seal_snapshot@1";
-const MAX_PACK: usize = 64 * 1024 * 1024;
-const MAX_DIFF: usize = 4 * 1024 * 1024;
+pub const MAX_PACK: usize = 64 * 1024 * 1024;
+pub const MAX_DIFF: usize = 4 * 1024 * 1024;
 const MAX_RETAINED: usize = 64 * 1024 * 1024;
 const MAX_TREES: usize = 256;
 
@@ -32,6 +32,8 @@ pub struct OverlayScope {
 }
 
 /// One host-declared check. Requests select a profile by name only.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CheckProfile {
     pub program: PathBuf,
     pub arguments: Vec<String>,
@@ -66,21 +68,30 @@ struct PatchArgs {
     patch_ref: String,
 }
 
-#[derive(Serialize)]
-struct SealedTree {
-    schema: &'static str,
-    base_tree_ref: String,
-    base_sha: String,
-    commit_sha: String,
-    git_tree_sha: String,
-    diff_ref: String,
-    changed_paths: Vec<String>,
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverlayTree {
+    pub schema: String,
+    pub base_tree_ref: String,
+    pub base_sha: String,
+    pub commit_sha: String,
+    pub git_tree_sha: String,
+    pub diff_ref: String,
+    pub changed_paths: Vec<String>,
 }
 
 struct Candidate {
-    tree: SealedTree,
+    tree: OverlayTree,
     tree_bytes: Vec<u8>,
     diff: Vec<u8>,
+}
+
+#[derive(Serialize)]
+pub struct CheckResult {
+    pub passed: bool,
+    pub exit_code: i32,
+    pub stdout_digest: String,
+    pub complete: bool,
 }
 
 impl Overlay {
@@ -152,6 +163,51 @@ impl Overlay {
             .map(|candidate| candidate.diff.clone())
     }
 
+    /// Capture the base (no parent or patch), or seal an incremental patch on a verified tree.
+    pub fn snapshot(
+        &self,
+        pack: Vec<u8>,
+        parent: Option<(&OverlayTree, &[u8])>,
+        patch: Option<&[u8]>,
+        deadline: Instant,
+        cancellation: &AtomicBool,
+    ) -> Result<(OverlayTree, Vec<u8>), Error> {
+        let run = Run {
+            overlay: self,
+            deadline,
+            cancellation,
+        };
+        let repository = run.unpack(pack)?;
+        if let Some((tree, diff)) = parent {
+            repository.restore(tree, diff)?;
+        }
+        if let Some(patch) = patch {
+            repository.apply(patch)?;
+        }
+        let candidate = repository.seal(parent.is_none() && patch.is_none())?;
+        Ok((candidate.tree, candidate.diff))
+    }
+
+    /// Run a fixed host profile against bytes reconstructed and verified from the sealed tree.
+    pub fn check_snapshot(
+        &self,
+        pack: Vec<u8>,
+        tree: &OverlayTree,
+        diff: &[u8],
+        profile: &CheckProfile,
+        deadline: Instant,
+        cancellation: &AtomicBool,
+    ) -> Result<CheckResult, Error> {
+        let run = Run {
+            overlay: self,
+            deadline,
+            cancellation,
+        };
+        let repository = run.unpack(pack)?;
+        repository.restore(tree, diff)?;
+        repository.check(profile)
+    }
+
     pub(crate) fn invoke(
         &self,
         request: Invocation<'_>,
@@ -186,12 +242,10 @@ impl Overlay {
                 let tree = self.resolve_tree(&args.tree_ref)?;
                 let repository = run.repository(&mounts)?;
                 if let Some(tree) = &tree {
-                    repository.apply(&tree.diff)?;
-                    if repository.write_tree()? != tree.tree.git_tree_sha {
-                        return Err(Error::InvalidResult);
-                    }
+                    repository.restore(&tree.tree, &tree.diff)?;
                 }
-                let value = repository.check(profile)?;
+                let check = repository.check(profile)?;
+                let value = json!({"passed": check.passed, "exit_code": check.exit_code});
                 operation.validate_result(&value)?;
                 run.active()?;
                 Ok(value)
@@ -231,13 +285,10 @@ impl Overlay {
                 };
                 let repository = run.repository(&base_mounts)?;
                 if let Some(prior) = prior {
-                    repository.apply(&prior.diff)?;
-                    if repository.write_tree()? != prior.tree.git_tree_sha {
-                        return Err(Error::InvalidResult);
-                    }
+                    repository.restore(&prior.tree, &prior.diff)?;
                 }
                 repository.apply(&patch)?;
-                let candidate = repository.seal()?;
+                let candidate = repository.seal(false)?;
                 let tree_ref = digest(&candidate.tree_bytes);
                 let patch_ref = &candidate.tree.diff_ref;
                 let value = if request.operation == APPLY {
@@ -319,6 +370,13 @@ impl Run<'_> {
             MAX_PACK,
             || self.active(),
         )?;
+        self.unpack(pack)
+    }
+
+    fn unpack(&self, pack: Vec<u8>) -> Result<Repository<'_>, Error> {
+        if pack.len() > MAX_PACK || digest(&pack) != self.overlay.scope.base_tree_ref {
+            return Err(Error::MountUnavailable);
+        }
         self.active()?;
         let directory = TempDir::with_prefix_in("afl-overlay-", &self.overlay.scratch)
             .map_err(|_| Error::AgentFailed)?;
@@ -361,6 +419,24 @@ struct Repository<'a> {
 }
 
 impl Repository<'_> {
+    fn restore(&self, tree: &OverlayTree, diff: &[u8]) -> Result<(), Error> {
+        let scope = &self.run.overlay.scope;
+        if tree.schema != "afl-local-tree/1"
+            || tree.base_tree_ref != scope.base_tree_ref
+            || tree.base_sha != scope.base_sha
+            || tree.diff_ref != digest(diff)
+        {
+            return Err(Error::MountUnavailable);
+        }
+        if !diff.is_empty() {
+            self.apply(diff)?;
+        }
+        if self.write_tree()? != tree.git_tree_sha {
+            return Err(Error::InvalidResult);
+        }
+        Ok(())
+    }
+
     fn git_output(&self, args: &[&str], input: Option<Vec<u8>>) -> Result<OverlayOutput, Error> {
         let mut arguments = vec![
             "-c",
@@ -479,45 +555,50 @@ impl Repository<'_> {
         oid(&self.git(&["write-tree"], None)?)
     }
 
-    fn seal(&self) -> Result<Candidate, Error> {
+    fn seal(&self, capture_base: bool) -> Result<Candidate, Error> {
         let base_sha = &self.run.overlay.scope.base_sha;
         let changed_paths = self.changed_paths()?;
-        if changed_paths.is_empty() {
+        if changed_paths.is_empty() != capture_base {
             return Err(Error::InvalidResult);
         }
         let git_tree_sha = self.write_tree()?;
-        let commit_sha = oid(&self.git(
-            &[
-                "commit-tree",
-                &git_tree_sha,
-                "-p",
-                base_sha,
-                "-m",
-                "AFL sealed snapshot",
-            ],
-            None,
-        )?)?;
-        let diff = self.git(
-            &[
-                "diff",
-                "--no-color",
-                "--no-renames",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-indent-heuristic",
-                "--diff-algorithm=myers",
-                "--binary",
-                "--full-index",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                base_sha,
-                &commit_sha,
-                "--",
-            ],
-            None,
-        )?;
-        let tree = SealedTree {
-            schema: "afl-local-tree/1",
+        let (commit_sha, diff) = if capture_base {
+            (base_sha.clone(), Vec::new())
+        } else {
+            let commit_sha = oid(&self.git(
+                &[
+                    "commit-tree",
+                    &git_tree_sha,
+                    "-p",
+                    base_sha,
+                    "-m",
+                    "AFL sealed snapshot",
+                ],
+                None,
+            )?)?;
+            let diff = self.git(
+                &[
+                    "diff",
+                    "--no-color",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-indent-heuristic",
+                    "--diff-algorithm=myers",
+                    "--binary",
+                    "--full-index",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    base_sha,
+                    &commit_sha,
+                    "--",
+                ],
+                None,
+            )?;
+            (commit_sha, diff)
+        };
+        let tree = OverlayTree {
+            schema: "afl-local-tree/1".into(),
             base_tree_ref: self.run.overlay.scope.base_tree_ref.clone(),
             base_sha: base_sha.clone(),
             commit_sha,
@@ -533,7 +614,7 @@ impl Repository<'_> {
         })
     }
 
-    fn check(&self, profile: &CheckProfile) -> Result<Value, Error> {
+    fn check(&self, profile: &CheckProfile) -> Result<CheckResult, Error> {
         self.validate_index()?;
         let worktree = self.directory.path().join("worktree");
         std::fs::create_dir(&worktree).map_err(|_| Error::AgentFailed)?;
@@ -560,7 +641,12 @@ impl Repository<'_> {
             output_limit: 16 * 1024,
         })?;
         let exit_code = output.status.code().ok_or(Error::AgentFailed)?;
-        Ok(json!({"passed": output.status.success(), "exit_code": exit_code}))
+        Ok(CheckResult {
+            passed: output.status.success(),
+            exit_code,
+            stdout_digest: digest(&output.stdout),
+            complete: output.complete,
+        })
     }
 }
 

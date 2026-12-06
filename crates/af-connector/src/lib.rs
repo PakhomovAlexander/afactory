@@ -12,7 +12,9 @@ pub use af_extension::{UnixMount, receive_descriptors};
 #[cfg(unix)]
 mod overlay;
 #[cfg(unix)]
-pub use overlay::{CheckProfile, Overlay, OverlayScope};
+pub use overlay::{
+    CheckProfile, CheckResult, MAX_DIFF, MAX_PACK, Overlay, OverlayScope, OverlayTree,
+};
 
 use protocol::Protocol;
 use serde_json::Value;

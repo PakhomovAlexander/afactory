@@ -48,11 +48,21 @@ int main(int argc, char **argv) {
 
     if (strstr(frame, "@af/github@2.fetch_issue@2")) {
         CHECK(strstr(frame, "\"repo\":\"local/example\""));
-        CHECK(strstr(frame, "\"issue_number\":1"));
-        send_frame("{\"method\":\"result\",\"params\":{"
-                   "\"author\":\"principal:approver\",\"editors\":[\"principal:approver\"],"
-                   "\"title\":\"Read-only connector answered\","
-                   "\"requirements_ref\":\"artifact:sha256:9f4673dd2a46453eaa1b52b53c2ac2b52c9e6b654488a99f2af33b124d1367d4@text/markdown:4200\"}}");
+        const char *author = "principal:approver", *editor = author;
+        if (strstr(frame, "\"issue_number\":2")) {
+            author = "principal:outsider";
+        } else if (strstr(frame, "\"issue_number\":3")) {
+            editor = "principal:outsider";
+        } else {
+            CHECK(strstr(frame, "\"issue_number\":1"));
+        }
+        int length = snprintf(frame, sizeof frame, "{\"method\":\"result\",\"params\":{"
+            "\"author\":\"%s\",\"editors\":[\"%s\"],"
+            "\"title\":\"Read-only connector answered\","
+            "\"requirements_ref\":\"artifact:sha256:9f4673dd2a46453eaa1b52b53c2ac2b52c9e6b654488a99f2af33b124d1367d4@text/markdown:4200\"}}",
+            author, editor);
+        CHECK(length > 0 && (size_t)length < sizeof frame);
+        send_frame(frame);
         return 0;
     }
 
