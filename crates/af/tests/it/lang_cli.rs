@@ -93,6 +93,12 @@ fn repository_proofs_require_the_v2_suite_in_schema_and_reader() {
     valid(&v2, &suite);
     afl_sim::Suite::parse(&suite.to_string()).unwrap();
 
+    suite["schema"] = json!("afl/sim-suite@3");
+    assert!(!v1.is_valid(&suite));
+    assert!(!v2.is_valid(&suite));
+    assert!(afl_sim::Suite::parse(&suite.to_string()).is_err());
+    suite["schema"] = json!("afl/sim-suite@2");
+
     suite["cases"][0]["cumulative_diff_proofs"] = json!({
         (format!("sha256:{}", "a".repeat(64))): {"schema": "afl/sim-cumulative-diff@1"}
     });

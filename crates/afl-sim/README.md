@@ -186,8 +186,10 @@ processes the supplied Git objects. The
 [repository capture schema](../../schemas/afl-sim-repository-capture-v1.json)
 is independent of the suite's cumulative diff proof.
 
-Use an [`afl/sim-suite@2` suite](../../schemas/afl-sim-suite-v2.json) for
-repository proofs. Place the Git objects in the case's `cumulative_diff_proofs`
+The simulator reads both suite versions. `af lang init` ships an
+[`afl/sim-suite@1` suite](../../schemas/afl-sim-suite-v1.json) for the quickstart.
+Repository proofs require an [`afl/sim-suite@2` suite](../../schemas/afl-sim-suite-v2.json).
+Place the Git objects in the case's `cumulative_diff_proofs`
 map, keyed by the SHA-256 digest of the canonical proof JSON. Each proof has schema
 `afl/sim-cumulative-diff@2`, `repo`, `base_sha`, `head_sha`, and
 `objects`. An object entry maps a Git object ID (`sha1:<hex>` or
