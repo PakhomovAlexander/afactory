@@ -1023,7 +1023,13 @@ fn signed_reference_workflows_admit_the_full_environment() {
         r#"schema = "afl-trust/1"
 serial = 1
 expires_at = "2099-01-01T00:00:00Z"
-packages = {{}}
+[packages."@af/git@1"]
+allowed_ops = ["checkout_worktree", "seal_snapshot", "release_worktree"]
+allowed_effect_classes = ["sandbox_exec"]
+
+[packages."@std/exec@1"]
+allowed_ops = ["run"]
+allowed_effect_classes = ["sandbox_exec"]
 
 [principals."{STARTER}"]
 pubkey = "{}"

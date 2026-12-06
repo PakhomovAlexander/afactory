@@ -1278,14 +1278,8 @@ fn published_schema_references_resolve_within_the_current_inventory() {
     }
 }
 
-<<<<<<< 122beef8f2b2d3f79b1aff95a3dff4687815a627
-/// The consolidated families have one current owner. Lower versions elsewhere are retained
-/// only for retained AFL simulator reports, immutable executor originals and captured
-/// Provider model observations.
-=======
 /// The consolidated families have one current shape. Coexisting versions require a current
 /// reader or writer, or a retained immutable observation.
->>>>>>> ada11c37535903ce33f12ce5d99fa0c071fe698b
 #[test]
 fn current_contract_owners_and_retained_observation_schemas_are_explicit() {
     let root = workspace_root();
@@ -1369,15 +1363,12 @@ fn current_contract_owners_and_retained_observation_schemas_are_explicit() {
     assert_eq!(
         versions,
         std::collections::BTreeMap::from([
-<<<<<<< 122beef8f2b2d3f79b1aff95a3dff4687815a627
-            ("afl-sim-test-report", vec![1, 2]),
-=======
             // afl_sim::Suite::parse reads both versions for af lang test/dev. The v1
             // quickstart is emitted by af lang init; v2 admits cumulative diff proofs.
             // lang_cli::repository_proofs_require_the_v2_suite_in_schema_and_reader
             // exercises both published schemas and the reader's version boundary.
             ("afl-sim-suite", vec![1, 2]),
->>>>>>> ada11c37535903ce33f12ce5d99fa0c071fe698b
+            ("afl-sim-test-report", vec![1, 2]),
             ("performance-executor-request", vec![1, 2, 3]),
             ("performance-executor-result", vec![2, 3]),
             ("provider-models", vec![2, 4, current_provider_models]),

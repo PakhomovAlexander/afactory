@@ -346,7 +346,8 @@ impl VerifiedTrust {
         Ok(())
     }
 
-    pub(crate) fn check_execution_operation(&self, op_id: &str) -> Result<()> {
+    /// Require the signed package to admit the operation name and its execution effect class.
+    pub fn check_execution_operation(&self, op_id: &str) -> Result<()> {
         let (_, ceiling, _) = self.package(op_id)?;
         self.check_operation(op_id)?;
         let effect = match op_id {

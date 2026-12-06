@@ -178,6 +178,19 @@ The four catalog operations `@af/git@1.checkout_worktree@1`, `@af/git@1.seal_sna
 the package's `sandbox_exec` ceiling. The run binds the host mapping, including the allowed
 branches, patch paths and check profile declarations.
 
+Pinning checks both the operation name and its effect class against the signed package ceiling.
+Dispatch checks them again and also checks signed workflow permission. The frozen
+[trust example](design/afl-v1/scenarios/afl-trust.example.toml) lists checkout, seal and release
+under `@af/git@1` but grants that package only `read_only`, `reconcilable_mutation` and
+`cas_mutation`. Checkout captures a branch into a writable overlay and persists a pack, tree,
+diff and run-owned handle. Seal reconstructs and patches the writable overlay and records a
+cumulative tree and diff. Release validates the handle and records completion of the sandbox
+lifecycle. The catalog requires `sandbox_exec` for the three operations. The language spec's
+content-addressed `cas_mutation` example covers the artifact-only `git.apply_patch@1` tool.
+The frozen reference also calls `evaluate_gate` and `verify_goal`. Its `@af/review@1` ceiling
+permits `read_only`, while the catalog classifies those local evaluations as `pure`.
+The reference is refused at pin time under the frozen Git ceiling, before a run or issue lookup.
+
 ```toml
 [execution.local_repositories."local/example"]
 repository = "/srv/af/repositories/example"

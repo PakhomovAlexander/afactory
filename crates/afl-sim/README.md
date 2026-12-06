@@ -70,16 +70,12 @@ cost ceiling.
   and ordered events for each case and seed. Boot time starts at zero and
   UTC starts at the fixture timestamp. Decision waits spend boot time.
   `Size` input values are nonnegative JSON integers in bytes. AFL size
-<<<<<<< 122beef8f2b2d3f79b1aff95a3dff4687815a627
-  literals support `B`, `KiB`, `MiB`, `GiB`, and `TiB`.
-  The contract inventory also tracks the
-  [original report schema](../../schemas/afl-sim-test-report-v1.json).
-=======
   literals support `KiB`, `MiB`, `GiB`, and `TiB`.
   `git.Sha` input and connector values use lowercase `sha1:<hex>` or
   `sha256:<hex>`. A bare hex literal used as a source `git.Sha` is compiled
   to the corresponding algorithm-prefixed value.
->>>>>>> ada11c37535903ce33f12ce5d99fa0c071fe698b
+  The contract inventory also tracks the
+  [original report schema](../../schemas/afl-sim-test-report-v1.json).
 - Unsigned simulation takes signer identities from fixture data. The executor shares the compiler's
   distinct-principal matching and operation catalog. It evaluates the
   decision exclusions and consumer arguments before a fake mutation can

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::lang::lifecycle::local_git::{CHECK, CHECKOUT, RELEASE, SEAL};
 
@@ -5,6 +7,9 @@ const REFERENCE: &str =
     include_str!("../../../../../../../docs/design/afl-v1/scenarios/af-dev-issue.afl");
 const ENVIRONMENT: &str =
     include_str!("../../../../../../../docs/design/afl-v1/scenarios/afl.env.example.toml");
+const FROZEN_TRUST: &str =
+    include_str!("../../../../../../../docs/design/afl-v1/scenarios/afl-trust.example.toml");
+const GIT_EXECUTION_EFFECTS: &str = r#"["sandbox_exec", "reconcilable_mutation"]"#;
 const WORKFLOW: &str = r#"afl 1
 import "@af/git@1" as git
 import "@std/exec@1" as exec
@@ -94,7 +99,7 @@ impl Repository {
     fn inputs(&self) -> Value {
         let patch_ref = |bytes: &[u8]| {
             let digest = digest(bytes);
-            fs::write(self.patches.join(digest_name(&digest).unwrap()), bytes).unwrap();
+            fs::write(self.patches.join(digest_name(&digest).ok().unwrap()), bytes).unwrap();
             format!("artifact:{digest}@text/x-patch:{}", bytes.len())
         };
         json!({"repo": "local/example", "base_branch": "main",
@@ -170,7 +175,7 @@ fn configure_host(f: &Fixture, repo: Option<&Repository>, include_issue: bool) {
     fs::write(&host, fs::read_to_string(&host).unwrap() + "\n" + &config).unwrap();
 }
 
-fn sign_local_trust(f: &Fixture) {
+fn sign_local_trust(f: &Fixture, git_effects: &str) {
     let trust = format!(
         r#"
 schema = "afl-trust/1"
@@ -195,7 +200,7 @@ ci_owners = ["principal:ci"]
 
 [packages."@af/git@1"]
 allowed_ops = ["checkout_worktree", "seal_snapshot", "release_worktree", "open_pr"]
-allowed_effect_classes = ["sandbox_exec", "reconcilable_mutation"]
+allowed_effect_classes = {git_effects}
 allowed_attestations = ["observation"]
 
 [packages."@std/exec@1"]
@@ -282,8 +287,8 @@ fn artifact(f: &Fixture, run: &str, kind: &str, value: &Value) -> Vec<u8> {
     let scope = digest(run.as_bytes());
     let path = f.dir.path().join("state/afl").join(format!(
         "local-{kind}-{}-{}",
-        digest_name(&scope).unwrap(),
-        digest_name(reference.digest).unwrap()
+        digest_name(&scope).ok().unwrap(),
+        digest_name(reference.digest).ok().unwrap()
     ));
     let bytes = fs::read(path).unwrap();
     assert_eq!(digest(&bytes), reference.digest);
@@ -308,7 +313,7 @@ fn signed_checkout_seal_check_and_release_reconcile_on_resume() {
     let f = Fixture::new();
     let repo = Repository::new(&f);
     configure_host(&f, Some(&repo), false);
-    sign_local_trust(&f);
+    sign_local_trust(&f, GIT_EXECUTION_EFFECTS);
     f.write(
         "policy.toml",
         "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\n",
@@ -326,7 +331,7 @@ fn signed_checkout_seal_check_and_release_reconcile_on_resume() {
     fs::rename(&repo.path, &source).unwrap();
     fs::remove_file(
         repo.patches
-            .join(digest_name(&digest(&repo.pass_patch)).unwrap()),
+            .join(digest_name(&digest(&repo.pass_patch)).ok().unwrap()),
     )
     .unwrap();
     let completed = f.json(&["resume", &run], 0, None);
@@ -387,7 +392,7 @@ fn signed_checkout_seal_check_and_release_reconcile_on_resume() {
 fn signed_local_git_refuses_missing_mapping_and_mismatched_patch() {
     let f = Fixture::new();
     let repo = Repository::new(&f);
-    sign_local_trust(&f);
+    sign_local_trust(&f, GIT_EXECUTION_EFFECTS);
     f.write(
         "policy.toml",
         "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\n",
@@ -396,13 +401,10 @@ fn signed_local_git_refuses_missing_mapping_and_mismatched_patch() {
     configure_host(&f, None, false);
     let pin = f.pin(WORKFLOW, true);
     let (run, failed) = signed_start(&f, &pin, 1);
-    assert!(
-        failed.unwrap()["reason"]
-            .as_str()
-            .unwrap()
-            .contains(CHECKOUT)
-    );
+    let failed = failed.unwrap();
+    assert!(failed["reason"].as_str().unwrap().contains(CHECKOUT));
     assert_eq!(counts(&f, &run), (0, 0, 0, 0));
+    eprintln!("AFL_LOCAL_GIT missing_mapping start_exit=1 {failed}");
 
     if !require_confinement() {
         return;
@@ -410,13 +412,14 @@ fn signed_local_git_refuses_missing_mapping_and_mismatched_patch() {
     configure_host(&f, Some(&repo), false);
     fs::write(
         repo.patches
-            .join(digest_name(&digest(&repo.pass_patch)).unwrap()),
+            .join(digest_name(&digest(&repo.pass_patch)).ok().unwrap()),
         b"wrong",
     )
     .unwrap();
     let (run, failed) = signed_start(&f, &pin, 3);
+    let failed = failed.unwrap();
     assert!(
-        failed.unwrap()["error"]
+        failed["error"]
             .as_str()
             .unwrap()
             .contains("patch bytes differ")
@@ -426,6 +429,38 @@ fn signed_local_git_refuses_missing_mapping_and_mismatched_patch() {
     assert!(unknown["error"].as_str().unwrap().contains("unresolved"));
     assert_eq!(counts(&f, &run), (2, 0, 0, 1));
     repo.assert_intact(&f);
+    eprintln!("AFL_LOCAL_GIT mismatched_patch start_exit=3 resume_exit=3 {failed} {unknown}");
+}
+
+#[test]
+fn signed_frozen_git_ceiling_refuses_reference_before_pin_or_run() {
+    let f = Fixture::new();
+    let example: toml::Table = toml::from_str(FROZEN_TRUST).unwrap();
+    let git_effects = &example["packages"]["@af/git@1"]["allowed_effect_classes"];
+    sign_local_trust(&f, &git_effects.to_string());
+    f.write("env.toml", ENVIRONMENT);
+    f.write("pipeline.afl", REFERENCE);
+    f.json(&["pkg", "lock", "pipeline.afl"], 0, None);
+    let refused = f.json(
+        &[
+            "pin",
+            "pipeline.afl",
+            "--env",
+            "env.toml",
+            "--trust",
+            "trust.toml",
+            "--policy",
+            "policy.toml",
+        ],
+        3,
+        None,
+    );
+    let error = refused["error"].as_str().unwrap();
+    assert!(
+        error.contains(CHECKOUT) && error.contains("effect class outside signed package ceiling")
+    );
+    assert!(!f.dir.path().join("state/afl").exists());
+    eprintln!("AFL_FROZEN_ISSUE pin_exit=3 store=absent {refused}");
 }
 
 #[test]
@@ -436,7 +471,7 @@ fn signed_frozen_issue_reaches_development_only_for_trusted_author_and_editor() 
     let f = Fixture::new();
     let repo = Repository::new(&f);
     configure_host(&f, Some(&repo), true);
-    sign_local_trust(&f);
+    sign_local_trust(&f, GIT_EXECUTION_EFFECTS);
     f.write("env.toml", ENVIRONMENT);
     let pin = f.pin(REFERENCE, true);
     for issue in [1, 2, 3] {
@@ -472,7 +507,15 @@ fn signed_frozen_issue_reaches_development_only_for_trusted_author_and_editor() 
             assert_eq!(counts(&f, &run), (3, 0, 0, 3));
             let wt: Value = serde_json::from_slice(&saved["fk1:worktree"]).unwrap();
             assert_eq!(wt["base_sha"], repo.base);
-            assert!(!artifact(&f, &run, "tree", &wt["tree_ref"]).is_empty());
+            let tree: Value =
+                serde_json::from_slice(&artifact(&f, &run, "tree", &wt["tree_ref"])).unwrap();
+            assert_eq!(tree["git_tree_sha"], repo.base_tree);
+            assert_eq!(wt["empty_diff_digest"], digest(b""));
+            assert!(artifact(&f, &run, "diff", &wt["empty_diff_ref"]).is_empty());
+            eprintln!(
+                "AFL_FROZEN_ISSUE branch=main git_tree={} checkout={wt}",
+                repo.base_tree
+            );
             let journal = state.store(false).ok().unwrap();
             let frame = FrameKey::new("fk1:dev_loop@0/impl_ctx").unwrap();
             let ctx: Value =

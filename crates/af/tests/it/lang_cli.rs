@@ -4779,11 +4779,6 @@ workflow item_loops {{
     assert_eq!(case["counts"]["remote_mutations"], 4);
 }
 
-<<<<<<< 122beef8f2b2d3f79b1aff95a3dff4687815a627
-#[cfg(unix)]
-#[path = "lang_publication.rs"]
-mod publication;
-=======
 #[test]
 fn optional_arms_spend_retry_and_backoff_only_within_grace() {
     use serde_json::json;
@@ -4992,4 +4987,7 @@ workflow spend {{
         assert_eq!(case["counts"]["agent_attempts"], active);
     }
 }
->>>>>>> ada11c37535903ce33f12ce5d99fa0c071fe698b
+
+#[cfg(unix)]
+#[path = "lang_publication.rs"]
+mod publication;

@@ -399,6 +399,16 @@ impl LoadedPin {
         verified
             .check_workflow(&program.ir().workflow_id)
             .map_err(refused)?;
+        for op in &program.ir().opcodes {
+            if let Some(operation) = op.operands["operation"]
+                .as_str()
+                .filter(|operation| local_git::handles(operation))
+            {
+                verified
+                    .check_execution_operation(operation)
+                    .map_err(|error| refused(format!("{operation}: {error}")))?;
+            }
+        }
         let pin = Pin {
             schema: "afl/pin@1".into(),
             source,

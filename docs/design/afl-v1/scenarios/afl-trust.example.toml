@@ -96,7 +96,7 @@ allowed_ops = ["scan_parquet"]
 [packages."@af/git@1"]
 max_output_trust = "VerifiedOp"
 allowed_attestations = ["observation", "independent"]
-allowed_effect_classes = ["read_only", "reconcilable_mutation", "cas_mutation", "sandbox_exec"]
+allowed_effect_classes = ["read_only", "reconcilable_mutation", "cas_mutation"]
 allowed_ops = ["fetch_pr", "checkout_worktree", "apply_patch", "seal_snapshot", "release_worktree", "merge", "open_pr"]
 protected_paths = [".github/**", "build.rs", ".cargo/**"]
 
