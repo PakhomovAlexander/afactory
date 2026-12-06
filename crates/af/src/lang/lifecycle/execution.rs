@@ -28,6 +28,7 @@ use sha2::{Digest, Sha256};
 
 use super::{LoadedPin, Result, State, digest, host, local_git, open_regular, provider, refused};
 
+const NOTIFY: &str = "@std/notify@1.send@1";
 const RUN_PREFIX: &str = "run-exec-";
 const SCHEMA: &str = "afl/cli-execution@1";
 static VALIDATOR: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
@@ -82,12 +83,34 @@ impl ConnectorConfiguration {
         {
             return Err(refused("invalid AFL local connector declaration"));
         }
+        if operation == NOTIFY
+            && !self.notification_scope().is_some_and(|scope| {
+                match (scope.get("const"), scope.get("enum")) {
+                    (Some(group), None) => valid_recipients(group),
+                    (None, Some(groups)) => groups.as_array().is_some_and(|groups| {
+                        !groups.is_empty() && groups.iter().all(valid_recipients)
+                    }),
+                    _ => false,
+                }
+            })
+        {
+            return Err(refused(
+                "AFL notification connector requires explicit recipients",
+            ));
+        }
         Ok(OperationPin {
             adapter_digest: digest(&serde_json::to_vec(self).map_err(refused)?),
             authority_instance_id: self.authority_instance_id.clone(),
             kind: DispatchKind::Local,
             ceiling: self.ceiling,
         })
+    }
+
+    fn notification_scope(&self) -> Option<&Value> {
+        self.operation
+            .args_schema
+            .get("properties")?
+            .get("recipient")
     }
 
     fn verify_executable(&self) -> Result<()> {
@@ -150,6 +173,20 @@ impl ConnectorConfiguration {
         let operation = Operation::new(self.operation.clone(), result).map_err(refused)?;
         Connector::new(self.executable.clone(), self.protocol.clone(), [operation]).map_err(refused)
     }
+}
+
+fn valid_recipients(value: &Value) -> bool {
+    fn principal(value: &Value) -> bool {
+        value
+            .as_str()
+            .and_then(|name| name.strip_prefix("principal:"))
+            .is_some_and(|name| !name.is_empty())
+    }
+
+    principal(value)
+        || value
+            .as_array()
+            .is_some_and(|group| !group.is_empty() && group.iter().all(principal))
 }
 
 /// The signed run ID commits to these bytes. The random ID preserves distinct runs
@@ -434,16 +471,30 @@ impl Host for Runtime<'_> {
         if builtin_review(call.operation).as_ref() == Some(call.pin) {
             return Ok(());
         }
-        if call.pin.kind != DispatchKind::Local
-            || call.provider.is_some()
-            || !self.host.execution.as_ref().is_some_and(|config| {
-                config
-                    .connectors
-                    .get(call.operation)
-                    .is_some_and(|declaration| declaration.repositories.contains(&run.repository))
-            })
+        let declaration = self
+            .host
+            .execution
+            .as_ref()
+            .and_then(|config| config.connectors.get(call.operation))
+            .filter(|declaration| declaration.repositories.contains(&run.repository))
+            .filter(|_| call.pin.kind == DispatchKind::Local)
+            .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?;
+        if call.operation == NOTIFY
+            && (!declaration.notification_scope().is_some_and(|scope| {
+                let recipients = &call.arguments["recipient"];
+                scope.get("const") == Some(recipients)
+                    || scope["enum"]
+                        .as_array()
+                        .is_some_and(|groups| groups.contains(recipients))
+            }) || !call.arguments["message"].as_str().is_some_and(|message| {
+                message
+                    .chars()
+                    .all(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+            }))
         {
-            return Err(reducer::Error::AdapterUnavailable(call.operation.into()));
+            return Err(reducer::Error::Invalid(
+                "notification recipient or message outside host scope",
+            ));
         }
         Ok(())
     }

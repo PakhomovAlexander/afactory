@@ -114,7 +114,7 @@ protected_paths = []
 
 [workflows.tag_release]
 repositories = ["{REPO}"]
-allowed_ops = ["@af/git@1.tag@1"]
+allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]
 allow_self_approval = false
 quorum_group = "maintainers"
 minimum_quorum = 1

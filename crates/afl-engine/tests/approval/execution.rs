@@ -209,11 +209,12 @@ impl Host for TestHost<'_> {
             return Ok((self, &self.pin.providers[provider]));
         }
         let pin = &self.pin.operations[call.operation];
-        if call.operation == LOCAL {
-            Ok((self.connector.as_ref().unwrap(), pin))
-        } else {
-            Ok((self, pin))
+        if call.operation == LOCAL
+            && let Some(connector) = &self.connector
+        {
+            return Ok((connector, pin));
         }
+        Ok((self, pin))
     }
     fn authorize(&self, _: &RunContext, call: &Call<'_>) -> Result<()> {
         self.checks.set(self.checks.get() + 1);
@@ -243,6 +244,22 @@ impl Adapter for TestHost<'_> {
     fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> Result<Value> {
         if let Some(mode) = self.mode.strip_prefix("review-") {
             return review_response(call, mode);
+        }
+        if call.operation == LOCAL {
+            assert_eq!(self.mode, "pending");
+            assert_eq!(call.frame.as_str(), "fk1:approve/$hook/notify_owners/print");
+            assert_eq!(call.arguments["message"], format!("Ready: {SHA}"));
+            assert_eq!(
+                call.arguments["recipient"],
+                json!([CI, MAINTAINER, REQUESTER])
+            );
+            let mut receipt = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.dir.join("notification"))
+                .unwrap();
+            writeln!(receipt, "{}", effect.idempotency_key).unwrap();
+            return Ok(json!({}));
         }
         if call.operation == PROVIDER {
             assert_eq!(call.provider, Some("local"));
@@ -517,7 +534,7 @@ fn pin_budget_deadline_and_signed_denial_refuse_before_dispatch() {
     let host = TestHost::new(path, &limited, "pending");
     assert!(matches!(
         execute(&program, &mut store, &host, REMOTE),
-        Err(ReduceError::DecisionRequired(_))
+        Ok(RunOutcome::Waiting(_))
     ));
     let host = TestHost::new(path, &limited, "resume");
     assert!(matches!(
@@ -565,6 +582,43 @@ fn pin_budget_deadline_and_signed_denial_refuse_before_dispatch() {
     );
     assert!(approval::inspect_receipt(&store, &key).unwrap().is_some());
     assert_remote(path, 0, false);
+}
+
+#[test]
+fn decision_requested_hook_precedes_bound_pending_decision() {
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let mut policy = pin(REMOTE, 4);
+    policy.operations.extend(pin(LOCAL, 2).operations);
+    let source = REMOTE_SOURCE
+        .replace("afl 1", "afl 1\nimport \"@std/notify@1\" as notify")
+        .replace(
+            "  step approve",
+            r#"  let message = "Ready: " + in.target_sha
+  hook notify_owners on_decision_requested(target: approve) for tag_release {
+    step print = call notify.send@1(recipient: policy.maintainers, message: message, timeout: 1m)
+  }
+  step approve"#,
+        );
+    let (program, mut store) = setup(path, &source, REMOTE, &policy);
+    let host = TestHost::new(path, &policy, "pending");
+    let first = execute(&program, &mut store, &host, REMOTE).unwrap();
+    let RunOutcome::Waiting(key) = &first else {
+        panic!("expected a pending decision, got {first:?}");
+    };
+    assert_eq!(
+        approval::inspect(&store, key).unwrap().1,
+        DecisionStatus::Pending
+    );
+    assert!(approval::inspect_receipt(&store, key).unwrap().is_none());
+    let notification = fs::read_to_string(path.join("notification")).unwrap();
+    assert!(!notification.trim().is_empty());
+    assert_eq!(execute(&program, &mut store, &host, REMOTE).unwrap(), first);
+    assert_remote(path, 0, false);
+    assert_eq!(
+        fs::read_to_string(path.join("notification")).unwrap(),
+        notification
+    );
 }
 
 #[test]

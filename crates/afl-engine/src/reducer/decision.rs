@@ -3,19 +3,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Control, Error, Journal, Reducer, Result, State, array, execution, string};
+use super::{Control, Error, Journal, Reducer, Result, State, Step, array, execution, string};
 use crate::approval::{self, Bindable, Consumer, DecisionSpec, Quorum, STRUCTURAL_DECISION_OP};
 use crate::storage::Store;
 
 impl Reducer {
     pub(super) fn structural_decision(
         &self,
-        path: &str,
-        args: &Value,
+        ops: &[Step<'_>],
+        step: Step<'_>,
         state: &State,
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
-        let Some(journal) = journal else {
+        let path = step.path;
+        let args = step.operands;
+        let Some(entry) = journal.as_ref() else {
             return Err(Error::DecisionRequired(path.into()));
         };
         let frame = state.frame(path)?;
@@ -63,7 +65,7 @@ impl Reducer {
         );
         let authority = &args["authority"];
         let spec = DecisionSpec {
-            run_id: journal.run_id.into(),
+            run_id: entry.run_id.into(),
             frame: frame.clone(),
             step_id: step.into(),
             expires_at_ms: 0,
@@ -86,30 +88,114 @@ impl Reducer {
                 git: None,
             },
         };
+        let Some(prepared) = self.request_decision(ops, &spec, duration, journal)? else {
+            return Ok(unsatisfiable());
+        };
         let Journal {
             store,
             admission,
             execution,
             ..
-        } = journal;
+        } = journal.as_mut().expect("decision journal");
         if let Some(exec) = execution {
             return exec.with_admission(|admission, _| {
-                settle(store, spec, duration, admission, Some(exec.host))
+                settle(store, prepared, admission, Some(exec.host))
             });
         }
         let admission = admission.ok_or_else(|| Error::DecisionRequired(path.into()))?;
-        settle(store, spec, duration, admission, None)
+        settle(store, prepared, admission, None)
     }
+
+    pub(super) fn request_decision(
+        &self,
+        ops: &[Step<'_>],
+        spec: &DecisionSpec,
+        duration: i64,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Option<approval::PreparedDecision>> {
+        fn prepare(
+            entry: &mut Journal<'_, '_>,
+            spec: &DecisionSpec,
+            duration: i64,
+            record: bool,
+        ) -> Result<approval::PreparedDecision> {
+            if let Some(exec) = &entry.execution {
+                return exec.with_admission(|admission, _| {
+                    Ok(approval::prepare_relative(
+                        entry.store,
+                        spec.clone(),
+                        admission,
+                        duration,
+                        record,
+                    )?)
+                });
+            }
+            let admission = entry
+                .admission
+                .ok_or_else(|| Error::DecisionRequired(spec.step_id.clone()))?;
+            Ok(approval::prepare_relative(
+                entry.store,
+                spec.clone(),
+                admission,
+                duration,
+                record,
+            )?)
+        }
+
+        let entry = journal.as_mut().expect("decision journal");
+        if !entry.decision_hooks.is_empty() {
+            // Validate the exact subject and quorum before running hooks. Delay
+            // writing the pending record so status cannot expose a partial request.
+            match prepare(entry, spec, duration, false) {
+                Ok(_) => {}
+                Err(Error::Approval(approval::Error::Unsatisfiable)) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+            for (path, mut captured) in entry.decision_hooks.clone() {
+                let hook = ops
+                    .iter()
+                    .find(|op| op.path == path)
+                    .ok_or(Error::Invalid("registered hook"))?;
+                let args = hook.operands;
+                if args["target"]
+                    .as_str()
+                    .is_some_and(|target| target != spec.step_id)
+                    || !args["filter"].is_null() && self.eval(&args["filter"], &captured)? != true
+                {
+                    continue;
+                }
+                captured.hook_trigger = Some(spec.frame.clone());
+                if !matches!(
+                    self.block(ops, &path, &mut captured, journal)?,
+                    Control::Next
+                ) {
+                    return Err(Error::Invalid("decision hook exit"));
+                }
+            }
+        }
+        match prepare(
+            journal.as_mut().expect("decision journal"),
+            spec,
+            duration,
+            true,
+        ) {
+            Ok(prepared) => Ok(Some(prepared)),
+            Err(Error::Approval(approval::Error::Unsatisfiable)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+pub(super) fn unsatisfiable() -> Control {
+    Control::Escalated("decide_unsatisfiable_escalated".into())
 }
 
 fn settle(
     store: &mut Store,
-    spec: DecisionSpec,
-    duration: i64,
+    prepared: approval::PreparedDecision,
     admission: &approval::Admission<'_>,
     host: Option<&dyn execution::Host>,
 ) -> Result<Control> {
-    let prepared = approval::prepare_relative(store, spec, admission, duration)?;
     let key = prepared.key()?;
     if let Some(host) = host
         && approval::inspect(store, &key)?.1 == crate::storage::DecisionStatus::Pending

@@ -286,7 +286,7 @@ impl Program {
             "run".into(),
             json!({
                 "started_by": execution.run.started_by,
-                "on_behalf_of": execution.run.on_behalf_of
+                "requested_by": execution.run.on_behalf_of
             }),
         );
         state.values.insert(

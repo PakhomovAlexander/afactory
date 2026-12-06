@@ -40,7 +40,6 @@ impl Reducer {
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let Some(Journal {
-            store,
             execution: Some(exec),
             ..
         }) = journal
@@ -60,10 +59,6 @@ impl Reducer {
         }
         let frame = state.frame(step.path)?;
         let target_frame = state.frame(target.path)?;
-        let arguments = self.values(&binding["args"], state)?;
-        let call = make_call(exec, *target, &target_frame, &arguments)?;
-        exec.authorize(&call)?;
-        let consumer = consumer(&call, &binding["args"], exec, None)?;
         let args = step.operands;
         let authority = &args["authority"];
         if authority["allow_self_approval"] != false
@@ -100,7 +95,7 @@ impl Reducer {
         } else {
             self.eval(&args["payload_digest"]["expression"], state)?
         };
-        let spec = DecisionSpec {
+        let mut spec = DecisionSpec {
             run_id: exec.run.run_id.clone(),
             frame,
             step_id: step
@@ -124,24 +119,60 @@ impl Reducer {
             prompt_digest: hash(&canonical(
                 &json!({"prompt": prompt, "payload_digest": payload}),
             )?),
-            consumer,
+            consumer: Consumer {
+                frame: target_frame,
+                op_id: string(&binding["op_id"])?.into(),
+                args: Default::default(),
+                git: None,
+            },
         };
-        let prepared = exec.with_admission(|admission, _| {
-            Ok(approval::prepare_relative(
-                store,
-                spec,
-                admission,
-                args["expires_ms"]
-                    .as_i64()
-                    .ok_or(Error::Invalid("decision expiry"))?,
-            )?)
-        })?;
+        match exec.with_admission(|admission, _| {
+            Ok(approval::check_spec_quorum(&spec, &exec.run, admission)?)
+        }) {
+            Ok(()) => {}
+            Err(Error::Approval(approval::Error::Unsatisfiable)) => {
+                return Ok(super::decision::unsatisfiable());
+            }
+            Err(error) => return Err(error),
+        }
+        let arguments = self.values(&binding["args"], state)?;
+        let call = make_call(exec, *target, &spec.consumer.frame, &arguments)?;
+        exec.authorize(&call)?;
+        if builtin_review(call.operation).is_none() {
+            let (_, declaration) = exec.host.adapter(&call)?;
+            if declaration != call.pin {
+                return Err(Error::Invalid(
+                    "live adapter differs from pinned declaration",
+                ));
+            }
+        }
+        spec.consumer = consumer(&call, &binding["args"], exec, None)?;
+        let Some(prepared) = self.request_decision(
+            ops,
+            &spec,
+            args["expires_ms"]
+                .as_i64()
+                .ok_or(Error::Invalid("decision expiry"))?,
+            journal,
+        )?
+        else {
+            return Ok(super::decision::unsatisfiable());
+        };
+        let Some(Journal {
+            store,
+            execution: Some(exec),
+            ..
+        }) = journal
+        else {
+            return Err(Error::Invalid("decision execution journal"));
+        };
         let key = prepared.key()?;
-        let response = match recorded_response(store, &key)? {
+        let Some(response) = (match recorded_response(store, &key)? {
             Some(response) => Some(response),
             None => exec.host.decision(&prepared)?,
-        }
-        .ok_or_else(|| Error::DecisionRequired(step.path.into()))?;
+        }) else {
+            return Err(Error::Waiting(key));
+        };
         exec.with_admission(|admission, _| {
             let approved =
                 prepared.verify(&response.choice, &response.receipt, &exec.run, admission)?;
@@ -174,8 +205,10 @@ impl Reducer {
             .iter()
             .find(|op| op.path == approval_path && op.opcode == "decide")
         {
-            let Control::Bind(value) = self.frame(ops, *inline, state, journal)? else {
-                return Err(Error::Invalid("inline approval transition"));
+            let value = match self.frame(ops, *inline, state, journal)? {
+                Control::Bind(value) => value,
+                exit @ (Control::Cancelled(_) | Control::Escalated(_)) => return Ok(exit),
+                _ => return Err(Error::Invalid("inline approval transition")),
             };
             if value["choice"] != "approve" {
                 return Ok(Control::Cancelled(approval::DECLINED.into()));

@@ -467,77 +467,17 @@ impl PreparedDecision {
     }
 
     fn eligible(&self, run: &RunContext, admission: &Admission<'_>) -> Result<BTreeSet<String>> {
-        let trust = admission.trust;
-        let policy = trust.workflow(&run.workflow, &run.repository)?;
-        let authority = &self.preimage.authority;
-        if authority.allow_self_approval != policy.allow_self_approval
-            || !policy
-                .allowed_ops
-                .contains(&self.preimage.consumer_binding.op_id)
-            || authority.quorum.group != policy.quorum_group
-            || authority.quorum.k.0 < policy.minimum_quorum
-            || !policy.required_groups.is_subset(&authority.require_groups)
-            || !policy.all_of_groups.is_subset(&authority.all_of_groups)
-            || self
-                .exclude_principals
-                .iter()
-                .any(|name| !trust.known(name))
-        {
-            return Err(Error::Trust(
-                "decision does not satisfy signed workflow scope",
-            ));
-        }
-        if !authority.allow_self_approval
-            && ![&run.on_behalf_of, &run.started_by]
-                .into_iter()
-                .all(|name| self.exclude_principals.contains(name))
-        {
-            return Err(Error::Trust("missing separation-of-duties exclusions"));
-        }
-        trust.check_operation(&self.preimage.consumer_binding.op_id)?;
-        let mut eligible = BTreeSet::new();
-        for group in std::iter::once(&authority.quorum.group)
-            .chain(&authority.require_groups)
-            .chain(&authority.all_of_groups)
-        {
-            eligible.extend(
-                trust
-                    .group(group)?
-                    .iter()
-                    .filter(|name| {
-                        !self.exclude_principals.contains(*name)
-                            && !admission.revoked.contains(*name)
-                            && policy
-                                .sole_operator
-                                .as_ref()
-                                .is_none_or(|operator| operator == *name)
-                    })
-                    .cloned(),
-            );
-        }
-        Ok(eligible)
+        eligible(
+            &self.preimage.authority,
+            &self.preimage.consumer_binding.op_id,
+            &self.exclude_principals,
+            run,
+            admission,
+        )
     }
 
     fn check_quorum(&self, trust: &VerifiedTrust, eligible: &BTreeSet<String>) -> Result<()> {
-        let authority = &self.preimage.authority;
-        let quorum = trust.group(&authority.quorum.group)?;
-        let k = usize::try_from(authority.quorum.k.0).map_err(|_| Error::Invalid("quorum size"))?;
-        if k == 0 || k > quorum.len() {
-            return Err(Error::Unsatisfiable);
-        }
-        let mut slots = vec![quorum.intersection(eligible).collect::<Vec<_>>(); k];
-        for group in &authority.require_groups {
-            slots.push(trust.group(group)?.intersection(eligible).collect());
-        }
-        for group in &authority.all_of_groups {
-            for name in trust.group(group)? {
-                if !eligible.contains(name) {
-                    return Err(Error::Unsatisfiable);
-                }
-                slots.push(vec![name]);
-            }
-        }
-        distinct_votes(&slots)
+        check_quorum(&self.preimage.authority, trust, eligible)
     }
 
     pub(crate) fn check_consumer(
@@ -580,6 +520,83 @@ impl PreparedDecision {
         }
         Ok(())
     }
+}
+
+fn eligible(
+    authority: &WireAuthority,
+    op_id: &str,
+    excludes: &BTreeSet<String>,
+    run: &RunContext,
+    admission: &Admission<'_>,
+) -> Result<BTreeSet<String>> {
+    let trust = admission.trust;
+    let policy = trust.workflow(&run.workflow, &run.repository)?;
+    if authority.allow_self_approval != policy.allow_self_approval
+        || !policy.allowed_ops.contains(op_id)
+        || authority.quorum.group != policy.quorum_group
+        || authority.quorum.k.0 < policy.minimum_quorum
+        || !policy.required_groups.is_subset(&authority.require_groups)
+        || !policy.all_of_groups.is_subset(&authority.all_of_groups)
+        || excludes.iter().any(|name| !trust.known(name))
+    {
+        return Err(Error::Trust(
+            "decision does not satisfy signed workflow scope",
+        ));
+    }
+    if !authority.allow_self_approval
+        && ![&run.on_behalf_of, &run.started_by]
+            .into_iter()
+            .all(|name| excludes.contains(name))
+    {
+        return Err(Error::Trust("missing separation-of-duties exclusions"));
+    }
+    trust.check_operation(op_id)?;
+    let mut eligible = BTreeSet::new();
+    for group in std::iter::once(&authority.quorum.group)
+        .chain(&authority.require_groups)
+        .chain(&authority.all_of_groups)
+    {
+        eligible.extend(
+            trust
+                .group(group)?
+                .iter()
+                .filter(|name| {
+                    !excludes.contains(*name)
+                        && !admission.revoked.contains(*name)
+                        && policy
+                            .sole_operator
+                            .as_ref()
+                            .is_none_or(|operator| operator == *name)
+                })
+                .cloned(),
+        );
+    }
+    Ok(eligible)
+}
+
+fn check_quorum(
+    authority: &WireAuthority,
+    trust: &VerifiedTrust,
+    eligible: &BTreeSet<String>,
+) -> Result<()> {
+    let quorum = trust.group(&authority.quorum.group)?;
+    let k = usize::try_from(authority.quorum.k.0).map_err(|_| Error::Invalid("quorum size"))?;
+    if k == 0 || k > quorum.len() {
+        return Err(Error::Unsatisfiable);
+    }
+    let mut slots = vec![quorum.intersection(eligible).collect::<Vec<_>>(); k];
+    for group in &authority.require_groups {
+        slots.push(trust.group(group)?.intersection(eligible).collect());
+    }
+    for group in &authority.all_of_groups {
+        for name in trust.group(group)? {
+            if !eligible.contains(name) {
+                return Err(Error::Unsatisfiable);
+            }
+            slots.push(vec![name]);
+        }
+    }
+    distinct_votes(&slots)
 }
 
 fn distinct_votes(slots: &[Vec<&String>]) -> Result<()> {
@@ -634,7 +651,7 @@ pub fn prepare(
     spec: &DecisionSpec,
     admission: &Admission<'_>,
 ) -> Result<PreparedDecision> {
-    prepare_inner(store, spec, admission, None)
+    prepare_inner(store, spec, admission, None, true)
 }
 
 pub(crate) fn prepare_relative(
@@ -642,9 +659,49 @@ pub(crate) fn prepare_relative(
     mut spec: DecisionSpec,
     admission: &Admission<'_>,
     ttl_ms: i64,
+    record: bool,
 ) -> Result<PreparedDecision> {
     spec.expires_at_ms = admission.now_ms.checked_add(ttl_ms).ok_or(Error::Expired)?;
-    prepare_inner(store, &spec, admission, Some(ttl_ms))
+    prepare_inner(store, &spec, admission, Some(ttl_ms), record)
+}
+
+fn decision_authority(
+    spec: &DecisionSpec,
+    run: &RunContext,
+    admission: &Admission<'_>,
+) -> Result<(WireAuthority, BTreeSet<String>)> {
+    let policy = admission.trust.workflow(&run.workflow, &run.repository)?;
+    let mut excludes = spec.exclude_principals.clone();
+    if !policy.allow_self_approval {
+        excludes.extend([run.on_behalf_of.clone(), run.started_by.clone()]);
+    } else if let Some(operator) = &policy.sole_operator {
+        excludes.extend(
+            [run.on_behalf_of.clone(), run.started_by.clone()]
+                .into_iter()
+                .filter(|actor| actor != operator),
+        );
+    }
+    let authority = WireAuthority {
+        quorum: WireQuorum {
+            group: spec.quorum.group.clone(),
+            k: Int(spec.quorum.k),
+        },
+        require_groups: spec.require_groups.clone(),
+        all_of_groups: spec.all_of_groups.clone(),
+        exclude_principals_digest: hash(&canonical(&excludes)?),
+        allow_self_approval: policy.allow_self_approval,
+    };
+    Ok((authority, excludes))
+}
+
+pub(crate) fn check_spec_quorum(
+    spec: &DecisionSpec,
+    run: &RunContext,
+    admission: &Admission<'_>,
+) -> Result<()> {
+    let (authority, excludes) = decision_authority(spec, run, admission)?;
+    let eligible = eligible(&authority, &spec.consumer.op_id, &excludes, run, admission)?;
+    check_quorum(&authority, admission.trust, &eligible)
 }
 
 fn prepare_inner(
@@ -652,6 +709,7 @@ fn prepare_inner(
     spec: &DecisionSpec,
     admission: &Admission<'_>,
     ttl_ms: Option<i64>,
+    record: bool,
 ) -> Result<PreparedDecision> {
     let run = requester::read_run(store, &spec.run_id, admission.trust)?;
     requester::check_run(&run, admission.trust, admission.revoked, admission.now_ms)?;
@@ -665,17 +723,7 @@ fn prepare_inner(
     for choice in &spec.choices {
         identifier(choice)?;
     }
-    let policy = admission.trust.workflow(&run.workflow, &run.repository)?;
-    let mut excludes = spec.exclude_principals.clone();
-    if !policy.allow_self_approval {
-        excludes.extend([run.on_behalf_of.clone(), run.started_by.clone()]);
-    } else if let Some(operator) = &policy.sole_operator {
-        excludes.extend(
-            [run.on_behalf_of.clone(), run.started_by.clone()]
-                .into_iter()
-                .filter(|actor| actor != operator),
-        );
-    }
+    let (authority, excludes) = decision_authority(spec, &run, admission)?;
     let mut prepared = PreparedDecision {
         schema: PREPARED.into(),
         preimage: Preimage {
@@ -686,16 +734,7 @@ fn prepare_inner(
             decide_step_id: spec.step_id.clone(),
             nonce: String::new(),
             expires_at_ms: Int(spec.expires_at_ms),
-            authority: WireAuthority {
-                quorum: WireQuorum {
-                    group: spec.quorum.group.clone(),
-                    k: Int(spec.quorum.k),
-                },
-                require_groups: spec.require_groups.clone(),
-                all_of_groups: spec.all_of_groups.clone(),
-                exclude_principals_digest: hash(&canonical(&excludes)?),
-                allow_self_approval: policy.allow_self_approval,
-            },
+            authority,
             authorized_choices: spec.authorized_choices.clone(),
             choice: default_choice.clone(),
             prompt_digest: spec.prompt_digest.clone(),
@@ -745,6 +784,9 @@ fn prepare_inner(
     }
     prepared.check_consumer(&spec.consumer, &run, admission.trust)?;
     prepared.check_quorum(admission.trust, &prepared.eligible(&run, admission)?)?;
+    if !record {
+        return Ok(prepared);
+    }
     prepared.preimage.nonce = nonce()?;
     let pending = PendingDecision {
         key: prepared.key()?,

@@ -631,15 +631,20 @@ fn signed_frozen_issue_reaches_development_only_for_trusted_author_and_editor() 
 
 #[test]
 fn signed_codex_implementer_applies_checks_and_replays_the_model_patch() {
-    signed_codex_issue(false);
+    signed_codex_issue(false, false);
 }
 
 #[test]
 fn frozen_issue_codex_reviewers_receive_the_sealed_candidate() {
-    signed_codex_issue(true);
+    signed_codex_issue(true, false);
 }
 
-fn signed_codex_issue(review: bool) {
+#[test]
+fn frozen_issue_protected_quorum_escalates_without_notification() {
+    signed_codex_issue(true, true);
+}
+
+fn signed_codex_issue(review: bool, protected: bool) {
     let confined = require_confinement();
     let f = Fixture::new();
     let repo = Repository::new(&f);
@@ -652,6 +657,24 @@ fn signed_codex_issue(review: bool) {
     write_fixture_host(&f, "codex-personal", Some(&requirements_ref));
     let listener = confined.then(|| fixture_listener(&f));
     sign_local_trust(&f, GIT_EXECUTION_EFFECTS);
+    if protected {
+        let trust = fs::read_to_string(f.dir.path().join("trust.toml")).unwrap();
+        let mut trust: toml::Table = toml::from_str(&trust).unwrap();
+        trust.remove("root_signatures");
+        trust.remove("policy_admin_signatures");
+        trust["owners"]["ci_owners"] =
+            toml::Value::try_from([STARTER, "principal:maintainer"]).unwrap();
+        let policy = trust["workflows"]["develop_af_issue_rc1"]
+            .as_table_mut()
+            .unwrap();
+        policy.insert(
+            "protected_paths".into(),
+            toml::Value::try_from(["answer"]).unwrap(),
+        );
+        policy.insert("protected_group".into(), "ci_owners".into());
+        f.sign_trust(&toml::to_string(&trust).unwrap());
+    }
+
     f.write(
         "inputs.json",
         r#"{"repo":"local/example","issue_number":1}"#,
@@ -824,19 +847,27 @@ fn signed_codex_issue(review: bool) {
         }
         review.then(|| issue_review_turns(&socket, requirements))
     });
-    let exit = i32::from(review);
+    let exit = i32::from(review && !protected);
     let (run, status) = signed_start(&f, &pin, exit);
     let reviews = service.join().unwrap();
     let status = status.unwrap();
     let result = if review {
-        assert_eq!(
-            status["reason"],
-            "required AFL adapter unavailable for @af/git@1.open_pr@1"
-        );
+        if protected {
+            assert_eq!(status["status"], "escalated");
+            assert_eq!(status["reason"], "decide_unsatisfiable_escalated");
+        } else {
+            assert_eq!(status["status"], "failed");
+            assert_eq!(
+                status["reason"],
+                "required AFL adapter unavailable for @af/git@1.open_pr@1"
+            );
+        }
         assert_eq!(status["pending_decisions"], json!([]));
         let seal = recorded_result(&f, &run, "fk1:dev_loop@0/snap");
         let check = recorded_result(&f, &run, "fk1:dev_loop@0/checks");
-        assert_eq!(recorded_result(&f, &run, "fk1:eval_gate")["accepted"], true);
+        let evaluation = recorded_result(&f, &run, "fk1:eval_gate");
+        assert_eq!(evaluation["accepted"], true);
+        assert_eq!(evaluation["touches_protected_paths"], protected);
         json!({
             "best_diff_ref": seal["diff_ref"],
             "best_tree_ref": seal["tree_ref"],

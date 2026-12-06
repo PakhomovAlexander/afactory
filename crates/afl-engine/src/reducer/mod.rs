@@ -121,7 +121,7 @@ impl Program {
         let mut state = self.bind_with_env(inputs, policy, env)?;
         state.values.insert(
             "run".into(),
-            json!({"started_by": run.started_by, "on_behalf_of": run.on_behalf_of}),
+            json!({"started_by": run.started_by, "requested_by": run.on_behalf_of}),
         );
         state.values.insert(
             "$owners".into(),
@@ -286,6 +286,7 @@ impl Program {
             execution,
             admission,
             cleanups: Vec::new(),
+            decision_hooks: Vec::new(),
         });
         let result = Reducer.block(&ops, "", &mut state, &mut journal);
         let control = match result {
@@ -401,11 +402,15 @@ struct State {
     values: BTreeMap<String, Value>,
     path: String,
     epochs: Vec<(String, u64)>,
+    hook_trigger: Option<FrameKey>,
 }
 
 impl State {
     fn frame(&self, path: &str) -> Result<FrameKey> {
-        let mut full = String::from("fk1:");
+        let mut full = self.hook_trigger.as_ref().map_or_else(
+            || String::from("fk1:"),
+            |trigger| format!("{}/$hook/", trigger.as_str()),
+        );
         let mut current = String::new();
         for (index, component) in path.split('/').enumerate() {
             if index > 0 {
@@ -454,6 +459,7 @@ struct Journal<'a, 'host> {
     admission: Option<&'a approval::Admission<'a>>,
     execution: Option<execution::Execution<'host>>,
     cleanups: Vec<(String, State)>,
+    decision_hooks: Vec<(String, State)>,
 }
 
 #[derive(Clone, Copy)]
@@ -473,6 +479,23 @@ impl Reducer {
         state: &mut State,
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
+        let hook_count = journal
+            .as_ref()
+            .map_or(0, |entry| entry.decision_hooks.len());
+        let result = self.block_steps(ops, prefix, state, journal);
+        if let Some(entry) = journal {
+            entry.decision_hooks.truncate(hook_count);
+        }
+        result
+    }
+
+    fn block_steps(
+        &self,
+        ops: &[Step<'_>],
+        prefix: &str,
+        state: &mut State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
         let nested = if prefix.is_empty() {
             String::new()
         } else {
@@ -483,6 +506,16 @@ impl Reducer {
                 continue;
             };
             if local.contains('/') {
+                continue;
+            }
+            if step.opcode == "hook" && step.operands["event"] == "on_decision_requested" {
+                if let Some(journal) = journal.as_mut()
+                    && state.hook_trigger.is_none()
+                {
+                    journal
+                        .decision_hooks
+                        .push((step.path.into(), state.clone()));
+                }
                 continue;
             }
             if prefix.is_empty()
@@ -619,7 +652,7 @@ impl Reducer {
             "revise" => self.revise(ops, path, args, state, journal)?,
             "call" => return self.effect(ops, step, state, journal),
             "decide" if args["consumer_binding"].is_null() => {
-                self.structural_decision(path, args, state, journal)?
+                self.structural_decision(ops, step, state, journal)?
             }
             "decide" => return self.decision(ops, step, state, journal),
             _ => return Err(Error::Unavailable(opcode.into())),

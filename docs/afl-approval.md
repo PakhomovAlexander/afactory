@@ -170,6 +170,30 @@ protocol use the [local connector contract](design/afl-local-connector.md).
 The CLI supports pure and read-only one-shot connector declarations. A
 structural workflow needs only the ordinary host admission configuration.
 
+### Decision notifications
+
+The durable reducer registers `on_decision_requested` hooks when it reaches their
+declarations and captures the values in scope there. A hook's `target` selects
+the named decision step. The reducer checks the signed owner groups, signer
+exclusions and distinct quorum before invoking matching hooks. An unsatisfiable
+quorum escalates with `decide_unsatisfiable_escalated`. A bound decision also
+requires a live, admitted consumer adapter and, for Git publication, the exact
+cumulative Git subject.
+
+For `@std/notify@1.send@1`, the signed workflow must allow the operation and
+the signed package must allow `idempotent_notify`. The host must register a
+root-controlled connector for the repository and pin the exact recipient or
+group with `operation.args_schema.properties.recipient.const`, or list the
+allowed values with `enum` at that location. The one-shot connector runs under the
+existing local confinement rules and receives the message as plain text.
+
+The synchronous CLI exposes a pending decision after the selected hooks
+complete. Resume replays their completed effect frames with the same decision
+identity. If a send was claimed and its outcome is unknown, resume leaves it
+unresolved. Publishing still requires a separate admitted publication adapter
+and a signature on the exact decision.
+[Decision notification authority](adr/2026-12-06-scope-afl-decision-notifications.md).
+
 ### Local Git and check profiles
 
 Map a signed repository slug to a canonical local repository path in the host admission file.

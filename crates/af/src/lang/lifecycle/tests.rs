@@ -2248,6 +2248,82 @@ workflow review_fixture {
     }
 
     #[test]
+    fn decision_requested_hooks_wait_and_replay_without_resending() {
+        let f = Fixture::new();
+        write_fixture_host(&f, "afl-https-inference", None);
+        let trust = fs::read_to_string(f.dir.path().join("trust.toml")).unwrap();
+        let mut trust: toml::Table = toml::from_str(&trust).unwrap();
+        trust.remove("root_signatures");
+        trust.remove("policy_admin_signatures");
+        trust["owners"]["ci"] = toml::Value::try_from([APPROVER, STARTER]).unwrap();
+        f.sign_trust(&toml::to_string(&trust).unwrap());
+        let pin = f.pin(
+            r#"afl 1
+import "@std/notify@1" as notify
+workflow unavailable {
+  inputs { protected: Bool, message: Text }
+  limits { max_wall: 8m, max_active_wall: 4m }
+  let captured = in.message
+  hook ordinary on_decision_requested(target: ordinary_vote) for unavailable {
+    step send = call notify.send@1(recipient: policy.reviewers, message: captured, timeout: 1m)
+  }
+  hook protected on_decision_requested(target: protected_vote) for unavailable {
+    step send = call notify.send@1(recipient: policy.ci, message: "protected", timeout: 1m)
+  }
+  step gate = branch in.protected {
+    true => {
+      step protected_vote = decide(choice: ["yes", "no"], authorized_choices: ["yes"], quorum: 1 of policy.reviewers, require: [policy.ci], exclude: [run.requested_by, run.started_by], expires: 1m, bind: [])
+      emit protected_vote is "yes"
+    }
+    else => {
+      step ordinary_vote = decide(choice: ["yes", "no"], authorized_choices: ["yes"], quorum: 1 of policy.reviewers, exclude: [run.requested_by, run.started_by], expires: 1m, bind: [])
+      emit ordinary_vote is "yes"
+    }
+  }
+  outputs { approved: gate }
+}
+"#,
+            true,
+        );
+        f.write("inputs.json", r#"{"protected":true,"message":"fixture"}"#);
+        let (run, status) = local_git_cases::signed_start(&f, &pin, 0);
+        let status = status.unwrap();
+        assert_eq!(status["status"], "escalated");
+        assert_eq!(status["reason"], "decide_unsatisfiable_escalated");
+        assert_eq!(status["pending_decisions"], json!([]));
+        let state = State(f.dir.path().join("state/afl"));
+        let store = state.store(false).ok().unwrap();
+        assert!(approval::waiting_decision(&store, &run).unwrap().is_none());
+        drop(store);
+        assert_eq!(f.json(&["status", &run], 0, None), status);
+        assert_eq!(f.json(&["resume", &run], 0, None), status);
+
+        if !can_confine() {
+            assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+            return;
+        }
+        f.write("inputs.json", r#"{"protected":false,"message":"fixture"}"#);
+        let (run, status) = local_git_cases::signed_start(&f, &pin, 0);
+        let status = status.unwrap();
+        assert_eq!(status["status"], "waiting_decision");
+        let decisions = status["pending_decisions"].as_array().unwrap();
+        assert_eq!(decisions.len(), 1);
+        let store = state.store(false).ok().unwrap();
+        let key = approval::waiting_decision(&store, &run).unwrap().unwrap();
+        assert_eq!(key.step_id, "ordinary_vote");
+        let notification =
+            FrameKey::new(format!("{}/$hook/ordinary/send", key.frame.as_str())).unwrap();
+        assert!(store.checkpoint(&run, &notification).unwrap().is_some());
+        drop(store);
+        let saved = attempt(&f, &run);
+        assert_eq!((saved.0, saved.1, saved.2), (1, 0, 0));
+        assert_eq!(saved.4.as_deref(), Some(b"{}".as_slice()));
+        assert_eq!(f.json(&["status", &run], 0, None), status);
+        assert_eq!(f.json(&["resume", &run], 0, None), status);
+        assert_eq!(attempt(&f, &run), saved);
+    }
+
+    #[test]
     fn signed_cli_dispatches_and_resumes_checked_local_effects() {
         let f = Fixture::new();
         let listener = configure(&f, "afl-https-inference");
