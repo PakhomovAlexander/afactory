@@ -17,7 +17,7 @@ use afl_engine::{
         self,
         execution::{
             Adapter, Allowance, Call, ClockEvidence, DecisionResponse, DispatchKind,
-            ExecutionPolicy, Host, OperationPin,
+            ExecutionPolicy, Host, OperationPin, builtin_review,
         },
     },
     storage::DecisionKey,
@@ -194,6 +194,7 @@ impl BoundExecution {
             }) else {
                 continue;
             };
+<<<<<<< 1e60b35fbb8abe97a4eaa08599aa0df3851c1809
             if local_git::handles(operation) {
                 if let Some(repository) = config.local_repositories.get(&run.repository) {
                     operations.insert(
@@ -204,6 +205,11 @@ impl BoundExecution {
                 continue;
             }
             if let Some(connector) = config
+=======
+            if let Some(builtin) = builtin_review(operation) {
+                operations.insert(operation.to_owned(), builtin);
+            } else if let Some(connector) = config
+>>>>>>> c090c0af7db6e33516c1fb32475b64b53e7af58b
                 .connectors
                 .get(operation)
                 .filter(|connector| connector.repositories.contains(&run.repository))
@@ -282,6 +288,7 @@ impl BoundExecution {
             .policy
             .operations
             .iter()
+<<<<<<< 1e60b35fbb8abe97a4eaa08599aa0df3851c1809
             .map(|(id, pin)| (id.as_str(), pin))
             .partition(|(operation, _)| local_git::handles(operation));
         let local_git = if local_operations.is_empty() {
@@ -304,6 +311,9 @@ impl BoundExecution {
         };
         let connectors = connector_operations
             .into_iter()
+=======
+            .filter(|(operation, _)| builtin_review(operation).is_none())
+>>>>>>> c090c0af7db6e33516c1fb32475b64b53e7af58b
             .map(|(operation, pinned)| {
                 let declaration = config
                     .connectors
@@ -413,12 +423,17 @@ impl Host for Runtime<'_> {
                 .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?;
             return adapter.authorize(run, call);
         }
+<<<<<<< 1e60b35fbb8abe97a4eaa08599aa0df3851c1809
         if local_git::handles(call.operation) {
             return self
                 .local_git
                 .as_ref()
                 .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?
                 .authorize(call);
+=======
+        if builtin_review(call.operation).as_ref() == Some(call.pin) {
+            return Ok(());
+>>>>>>> c090c0af7db6e33516c1fb32475b64b53e7af58b
         }
         if call.pin.kind != DispatchKind::Local
             || call.provider.is_some()

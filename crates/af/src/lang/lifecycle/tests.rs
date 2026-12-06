@@ -1541,6 +1541,151 @@ credential_ref = "fixture://afl"
     }
 
     #[test]
+    fn signed_cli_starts_and_resumes_bundled_review_operations() {
+        if !can_confine() {
+            assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+            return;
+        }
+        let f = Fixture::new();
+        let listener = configure(&f, "afl-https-inference");
+        let trust = fs::read_to_string(f.dir.path().join("trust.toml")).unwrap();
+        let mut trust: toml::Table = toml::from_str(&trust).unwrap();
+        trust.remove("root_signatures");
+        trust.remove("policy_admin_signatures");
+        let review_trust = r#"
+[workflows.review_fixture]
+repositories = ["local/example"]
+allowed_ops = ["@af/git@1.seal_snapshot@1", "@std/exec@1.run@1", "@std/agent@1.run@1", "@af/review@1.summarize_reviews@1", "@af/review@1.evaluate_gate@1", "@af/review@1.verify_goal@1"]
+allow_self_approval = false
+quorum_group = "reviewers"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+
+[packages."@af/review@1"]
+allowed_ops = ["summarize_reviews", "evaluate_gate", "verify_goal"]
+allowed_effect_classes = ["pure"]
+
+[packages."@std/exec@1"]
+allowed_ops = ["run"]
+allowed_effect_classes = ["sandbox_exec"]
+"#;
+        let trust = toml::to_string(&trust)
+            .unwrap()
+            .replace(
+                r#"["tag", "open_pr"]"#,
+                r#"["tag", "open_pr", "seal_snapshot"]"#,
+            )
+            .replace(
+                r#"["reconcilable_mutation"]"#,
+                r#"["reconcilable_mutation", "sandbox_exec"]"#,
+            );
+        f.sign_trust(&(trust + review_trust));
+
+        let env = fs::read_to_string(f.dir.path().join("env.toml"))
+            .unwrap()
+            .replace("0.25", "0.125");
+        let (_, settings) = env.split_once("[providers.fixture]").unwrap();
+        let env = format!("{env}\n[providers.evaluator]{settings}");
+        f.write("env.toml", &env);
+
+        let host = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
+        let mut host: Value = toml::from_str(&host).unwrap();
+        let execution = &mut host["execution"];
+        execution["run_ceiling"] = json!({"cost_microusd": 1_000_000, "tokens": 1000});
+        let route = &mut execution["providers"]["fixture"];
+        route["environment_digest"] = json!(digest(env.as_bytes()));
+        route["hard_cost_cap_microusd"] = json!(125000);
+        route["max_request_bytes"] = json!(4096);
+        route["harness"]["ceiling"]["cost_microusd"] = json!(125000);
+        let mut evaluator = route.clone();
+        evaluator["harness"]["result_schema"] = json!({
+            "type":"object", "additionalProperties":false,
+            "required":["accepted","reason"],
+            "properties":{"accepted":{"type":"boolean"}, "reason":{"type":"string"}},
+        });
+        for (name, route) in [("fixture", route), ("evaluator", &mut evaluator)] {
+            let operation = &mut route["harness"]["operation"];
+            let schema = &mut operation["args_schema"];
+            schema["properties"]["provider"] = json!({"const":name});
+            schema["properties"]["input"] = json!({"type":"object"});
+            operation["args_schema_digest"] = json!(af_connector::schema_digest(schema).unwrap());
+        }
+        execution["providers"]["evaluator"] = evaluator;
+        for operation in ["@af/git@1.seal_snapshot@1", "@std/exec@1.run@1"] {
+            execution["connectors"][operation] = descriptor(
+                &f,
+                operation,
+                "pure",
+                &json!({"type":"object"}),
+                json!({"type":"object"}),
+                json!({"cost_microusd":0, "tokens":0}),
+            );
+        }
+        f.write("host.toml", &toml::to_string(&host).unwrap());
+
+        let address = |byte: char| format!("sha256:{}", byte.to_string().repeat(64));
+        f.write(
+            "inputs.json",
+            &json!({
+                "issue_number": 41,
+                "base_sha": "e".repeat(40),
+                "base_tree": format!("artifact:{}@application/vnd.af.tree:45", address('a')),
+                "patch": format!("artifact:{}@text/x-patch:25", address('b')),
+                "verification_checks": address('d'),
+            })
+            .to_string(),
+        );
+        // This local provider has no admitted artifact mount route. Run the same
+        // workflow without mounts and verify that the goal refuses the evidence.
+        let workflow = include_str!("../../../../afl-engine/tests/approval/review.afl")
+            .replace("mounts: { diff_patch: snap.diff_ref }, ", "")
+            .replace(
+                "    mounts: { candidate_tree: snap.tree_ref, candidate_diff: snap.diff_ref }\n",
+                "",
+            );
+        let pin = f.pin(&workflow, false);
+        let challenge = f.requester_challenge(&pin);
+        let preimage = challenge["canonical_preimage_jcs"].as_str().unwrap();
+        let proof = sign(&f.starter, preimage.as_bytes());
+        let started = f.json(&Fixture::signed_args(&pin, &challenge, &proof), 0, None);
+        let run = started["run_id"].as_str().unwrap();
+        let outputs = &started["outputs"];
+        assert_eq!(started["status"], "succeeded");
+        assert_eq!(outputs["gate"]["passed"], true);
+        assert_eq!(outputs["summary"]["blocker_count"], 0);
+        assert_eq!(outputs["optional_summary"]["blocker_count"], 3);
+        assert_eq!(outputs["goal"]["accepted"], false, "{outputs}");
+        assert_eq!(
+            outputs["goal"]["reason"],
+            "Missing or inconsistent gate evidence"
+        );
+        assert_eq!(outputs["goal"]["evidence_digest"], digest(&[]));
+        let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+        let (effect_id, state, result): (String, String, Vec<u8>) = db.query_row(
+            "SELECT effect_id, state, result FROM effects WHERE run_id = ?1 AND op_id = '@af/review@1.verify_goal@1'",
+            [run],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(state, "completed");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result).unwrap(),
+            outputs["goal"]
+        );
+        let saved = attempt(&f, run);
+        assert_eq!((saved.0, saved.1, saved.2), (13, 875000, 840));
+        assert_eq!(f.json(&["resume", run], 0, None), started);
+        assert_eq!(attempt(&f, run), saved);
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+        eprintln!(
+            "completed_effects={} verify_effect={effect_id} {outputs}",
+            saved.0
+        );
+    }
+
+    #[test]
     fn signed_cli_persists_one_canonical_read_only_result() {
         let f = Fixture::new();
         let _listener = configure(&f, "afl-https-inference");

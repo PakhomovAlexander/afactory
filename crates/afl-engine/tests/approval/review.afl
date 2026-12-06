@@ -1,0 +1,78 @@
+afl 1
+import "@af/git@1" as git
+import "@af/review@1" as rev
+import "@std/exec@1" as exec
+
+defaults @af/git@1 { timeout: 1m }
+defaults @af/review@1 { timeout: 1m }
+defaults @std/exec@1 { timeout: 1m }
+
+workflow review_fixture {
+  inputs {
+    issue_number: Int<1..999999>
+    base_sha: git.Sha
+    base_tree: ArtifactRef
+    patch: ArtifactRef
+    verification_checks: Digest
+  }
+  limits { max_active_wall: 20m, max_wall: 20m, max_cost_usd: 1 }
+  agent reviewer {
+    provider: env.fixture
+    model: "fixture-model"
+    timeout: 1m
+    read_only: true
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  agent evaluator {
+    provider: env.evaluator
+    model: "fixture-model"
+    timeout: 1m
+    read_only: true
+    result_schema: "@std/agent@1/EvalVerdict"
+  }
+  step snap = call git.seal_snapshot@1(base_tree_ref: in.base_tree, patch_ref: in.patch, base_sha: in.base_sha)
+  step checks = call exec.run@1(tree_ref: snap.tree_ref, profile: "task")
+  context review_ctx { mounts: { diff_patch: snap.diff_ref }, max_tokens: 1, on_overflow: fail }
+  step bugs = agent.run(agent: reviewer, context: review_ctx, input: { focus: "bugs" })
+  step correctness = agent.run(agent: reviewer, context: review_ctx, input: { focus: "correctness" })
+  step perf = agent.run(agent: reviewer, context: review_ctx, input: { focus: "perf" })
+  step infra = agent.run(agent: reviewer, context: review_ctx, input: { focus: "infra" })
+  step security = agent.run(agent: reviewer, context: review_ctx, input: { focus: "security" })
+  step extra = agent.run(agent: reviewer, context: review_ctx, input: { focus: "optional" })
+  step summary = call rev.summarize_reviews@1(
+    findings: [bugs, correctness, perf, infra, security]
+    optional_findings: none
+    diff_digest: snap.diff_digest
+  )
+  step optional_summary = call rev.summarize_reviews@1(
+    findings: [bugs, correctness, perf, infra, security]
+    optional_findings: some(extra)
+    diff_digest: snap.diff_digest
+  )
+  step gate = call rev.evaluate_gate@1(
+    checks_passed: checks.passed
+    checks_summary: checks.summary
+    bugs_report: bugs
+    correctness_report: correctness
+    diff_digest: snap.diff_digest
+  )
+  context eval_ctx {
+    mounts: { candidate_tree: snap.tree_ref, candidate_diff: snap.diff_ref }
+    max_tokens: 1
+    on_overflow: fail
+  }
+  step evaluation = agent.run(
+    agent: evaluator
+    context: eval_ctx
+    input: { commit_sha: snap.commit_sha, diff_digest: snap.diff_digest }
+  )
+  step goal = call rev.verify_goal@1(
+    evaluation: evaluation
+    commit_sha: snap.commit_sha
+    diff_digest: snap.diff_digest
+    checks_digest: in.verification_checks
+    changed_paths: snap.changed_paths
+    rounds_used: 1
+  )
+  outputs { gate: gate, summary: summary, optional_summary: optional_summary, goal: goal }
+}

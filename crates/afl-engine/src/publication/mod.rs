@@ -4,6 +4,7 @@ mod git;
 mod github;
 mod report;
 
+pub(crate) use git::oid;
 pub use git::{GitEvidence, Subject, inspect_diff};
 pub use github::{GitHub, GitHubIo};
 pub use report::{Pin, Publisher, RunReport, UnsignedReport, Verification, VerifiedReport};
@@ -81,6 +82,14 @@ pub struct Check {
 }
 
 impl GateEvidence {
+    /// Address the publication evidence produced at a selected AFL verification frame.
+    pub fn review_frame(frame: &FrameKey) -> Result<FrameKey> {
+        Ok(FrameKey::new(format!(
+            "fk1:review-publication/{}",
+            digest(frame.as_str().as_bytes())
+        ))?)
+    }
+
     pub fn record(&self, store: &mut Store, run_id: &str, frame: &FrameKey) -> Result<()> {
         Ok(store.record_checkpoint(run_id, frame, &canonical(self)?)?)
     }
@@ -104,13 +113,17 @@ impl GateEvidence {
         Ok(())
     }
 
-    fn body(&self, issue: i64) -> Result<String> {
+    pub(crate) fn evidence_digest(&self) -> Result<String> {
+        Ok(digest(&canonical(self)?))
+    }
+
+    pub(crate) fn body(&self, issue: i64) -> Result<String> {
         Ok(format!(
             "Implements issue #{issue}.\n\nCommit: `{}`\n\nDiff: `{}`\n\nChecks: `{}`\n\nEvidence: `{}`\n",
             self.commit_sha,
             self.diff_digest,
             digest(&canonical(&self.checks)?),
-            digest(&canonical(self)?),
+            self.evidence_digest()?,
         ))
     }
 }
@@ -232,7 +245,7 @@ impl Binding<'_> {
                 ("summary".into(), Bindable::Text(gate.body(issue)?)),
                 (
                     "evidence_digest".into(),
-                    Bindable::Digest(digest(&canonical(gate)?)),
+                    Bindable::Digest(gate.evidence_digest()?),
                 ),
                 ("tree_ref".into(), Bindable::ArtifactRef(artifacts.tree)),
                 ("diff_ref".into(), Bindable::ArtifactRef(artifacts.patch)),
