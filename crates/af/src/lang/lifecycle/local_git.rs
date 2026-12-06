@@ -172,17 +172,19 @@ impl LocalGit<'_> {
             .state
             .object(&self.kind(kind), reference.digest)
             .map_err(unavailable)?;
-        match fs::symlink_metadata(path) {
+        match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound && kind == "diff" => {
                 return Ok(None);
             }
             Err(_) => return Err(af_connector::Error::MountUnavailable),
             Ok(_) => {}
         }
-        let bytes = self
-            .get(kind, reference.digest, MAX_TREE)
-            .map_err(unavailable)?;
-        if bytes.len() as u64 != reference.size {
+        let limit = usize::try_from(reference.size)
+            .ok()
+            .filter(|&limit| limit <= MAX_TREE)
+            .ok_or(af_connector::Error::MountUnavailable)?;
+        let bytes = read(&path, limit).map_err(unavailable)?;
+        if bytes.len() != limit || digest(&bytes) != reference.digest {
             return Err(af_connector::Error::MountUnavailable);
         }
         Ok(Some(bytes))

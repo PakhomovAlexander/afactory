@@ -33,6 +33,7 @@ use super::{
 use crate::lang::config::{BudgetEnforcement, Provider};
 
 mod codex;
+mod context;
 mod implementer;
 mod pi;
 #[cfg(test)]
@@ -64,6 +65,8 @@ pub(super) struct Configuration {
     hard_cost_cap_microusd: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex: Option<Route>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_artifact_directory: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_implementer: Option<implementer::Configuration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,6 +121,15 @@ fn is_zero(value: &u64) -> bool {
 }
 
 impl Configuration {
+    fn has_declared_context(&self, arguments: &Value) -> bool {
+        self.model_route().is_some()
+            && (arguments.get("role").is_some_and(Value::is_string)
+                || arguments.get("input").is_some()
+                || arguments["context"]["mounts"]
+                    .as_object()
+                    .is_some_and(|mounts| !mounts.is_empty()))
+    }
+
     fn model_route(&self) -> Option<&Route> {
         self.codex
             .as_ref()
@@ -176,7 +188,8 @@ impl Configuration {
         );
         let hard = matches!(provider.budget_enforcement, BudgetEnforcement::Hard);
         let cost = (provider.max_attempt_cost_usd.get_ref() * 1_000_000.0).ceil();
-        if self.harness.operation.name != AGENT
+        if (self.codex_artifact_directory.is_some() && self.codex.is_none())
+            || self.harness.operation.name != AGENT
             || self.harness.operation.effect_class != EffectClass::Inference
             || self.harness.authority_instance_id.is_empty()
             || expected_route != route
@@ -238,6 +251,9 @@ impl Configuration {
         }
         if let Some(route) = &self.pi {
             route.check_artifact_directory()?;
+        }
+        if let Some(directory) = &self.codex_artifact_directory {
+            context::check_artifact_directory(directory)?;
         }
         let connector = self.harness.connector()?;
         check_host_file(&self.minisign_secret_key)?;
@@ -325,21 +341,16 @@ impl ProviderAdapter<'_> {
             || !call.tools.is_empty()
             || !call.arguments["context"]["mounts"]
                 .as_object()
-                .is_some_and(|mounts| mounts.is_empty() || self.config.pi.is_some())
+                .is_some_and(|mounts| mounts.is_empty() || self.config.model_route().is_some())
         {
             return Err(reducer::Error::Invalid("AFL provider invocation scope"));
         }
         let output = self.output_tokens(call)?;
         if let Some(route) = self.config.model_route() {
-            // Pi can build its messages from declared mounts, role and input alone.
-            let context = &call.arguments["context"];
-            let has_pi_context = self.config.pi.is_some()
-                && (call.arguments.get("role").is_some_and(Value::is_string)
-                    || call.arguments.get("input").is_some()
-                    || context["mounts"]
-                        .as_object()
-                        .is_some_and(|mounts| !mounts.is_empty()));
-            messages(call.arguments, has_pi_context)?;
+            messages(
+                call.arguments,
+                self.config.has_declared_context(call.arguments),
+            )?;
             let input = call.arguments["context"]["max_tokens"]
                 .as_u64()
                 .ok_or(afl_engine::storage::Error::Budget)?;
@@ -400,6 +411,13 @@ impl Adapter for ProviderAdapter<'_> {
         }
         if let Some(route) = &self.config.pi {
             route.prepare_context(
+                &mut arguments,
+                self.config.max_request_bytes,
+                self.local_git.as_ref(),
+            )?;
+        } else if self.config.has_declared_context(call.arguments) {
+            context::prepare(
+                self.config.codex_artifact_directory.as_deref(),
                 &mut arguments,
                 self.config.max_request_bytes,
                 self.local_git.as_ref(),

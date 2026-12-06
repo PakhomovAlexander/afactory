@@ -1,6 +1,6 @@
 //! Signed AFL broker bindings for the Pi Kimi route.
 
-use std::{io::Read, path::PathBuf};
+use std::path::PathBuf;
 
 use af_connector::{
     Error,
@@ -9,10 +9,9 @@ use af_connector::{
 use af_runner_pi::kimi::Usage;
 use afl_engine::reducer::execution::Allowance;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::{LocalGit, Pricing, digest, refused};
-use crate::lang::lifecycle::open_regular;
+use super::{LocalGit, Pricing};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -27,15 +26,7 @@ impl Route {
         let Some(directory) = &self.artifact_directory else {
             return Ok(());
         };
-        if !directory.is_absolute()
-            || std::fs::canonicalize(directory).map_err(refused)? != *directory
-            || !directory.is_dir()
-        {
-            return Err(refused("AFL Pi requires a canonical artifact directory"));
-        }
-        #[cfg(not(test))]
-        crate::lang::lifecycle::host::check_root_directories(&directory.join("artifact"))?;
-        Ok(())
+        super::context::check_artifact_directory(directory)
     }
 
     pub(super) fn prepare_context(
@@ -44,73 +35,12 @@ impl Route {
         limit: usize,
         local_git: Option<&LocalGit<'_>>,
     ) -> Result<(), Error> {
-        let mut include = Vec::new();
-        if let Some(role) = arguments.get("role") {
-            include.push(json!(format!(
-                "Reviewer role: {}",
-                role.as_str().ok_or(Error::InvalidDeclaration)?
-            )));
-        }
-        if let Some(input) = arguments.get("input") {
-            include.push(json!(format!("Review input: {input}")));
-        }
-        let context = &mut arguments["context"];
-        include.append(
-            context["include"]
-                .as_array_mut()
-                .ok_or(Error::InvalidDeclaration)?,
-        );
-        let mounts = context["mounts"]
-            .as_object()
-            .ok_or(Error::InvalidDeclaration)?;
-        let mut remaining = u64::try_from(limit).map_err(|_| Error::MountUnavailable)?;
-        for (name, reference) in mounts {
-            let reference = afl_ir::value::ArtifactRef::parse(
-                reference.as_str().ok_or(Error::MountUnavailable)?,
-            )
-            .ok_or(Error::MountUnavailable)?;
-            remaining = remaining
-                .checked_sub(reference.size)
-                .ok_or(Error::MountUnavailable)?;
-            let local = match local_git {
-                Some(repository) => repository.mount(name, &reference)?,
-                None => None,
-            };
-            let bytes = match local {
-                Some(bytes) => bytes,
-                None => self.read_text_artifact(&reference)?,
-            };
-            if bytes.len() as u64 != reference.size || digest(&bytes) != reference.digest {
-                return Err(Error::MountUnavailable);
-            }
-            let text = String::from_utf8(bytes).map_err(|_| Error::MountUnavailable)?;
-            include.push(json!(format!("Context artifact {name}:\n{text}")));
-        }
-        context["include"] = Value::Array(include);
-        Ok(())
-    }
-    fn read_text_artifact(
-        &self,
-        reference: &afl_ir::value::ArtifactRef<'_>,
-    ) -> Result<Vec<u8>, Error> {
-        if !reference.media_type.starts_with("text/") {
-            return Err(Error::MountUnavailable);
-        }
-        let filename = reference
-            .digest
-            .strip_prefix("sha256:")
-            .ok_or(Error::MountUnavailable)?;
-        let directory = self
-            .artifact_directory
-            .as_ref()
-            .ok_or(Error::MountUnavailable)?;
-        let mut bytes = Vec::new();
-        open_regular(&directory.join(filename))
-            .map_err(|_| Error::MountUnavailable)?
-            .take(reference.size + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Error::MountUnavailable)?;
-        Ok(bytes)
+        super::context::prepare(
+            self.artifact_directory.as_deref(),
+            arguments,
+            limit,
+            local_git,
+        )
     }
 }
 
@@ -147,6 +77,8 @@ pub(super) fn broker_response(value: &Value, usage: &Usage) -> InferenceResponse
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lang::lifecycle::digest;
+    use serde_json::json;
 
     #[test]
     fn mounted_context_requires_the_declared_text_bytes() {

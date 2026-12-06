@@ -1248,14 +1248,17 @@ workflow unavailable {
     }
 
     fn configure(f: &Fixture, backend: &str) -> UnixListener {
-        configure_with_requirements(f, backend, None)
+        write_fixture_host(f, backend, None);
+        fixture_listener(f)
     }
 
-    fn configure_with_requirements(
-        f: &Fixture,
-        backend: &str,
-        requirements: Option<&str>,
-    ) -> UnixListener {
+    fn fixture_listener(f: &Fixture) -> UnixListener {
+        let service = UnixListener::bind(f.dir.path().join("provider.sock")).unwrap();
+        service.set_nonblocking(true).unwrap();
+        service
+    }
+
+    fn write_fixture_host(f: &Fixture, backend: &str, requirements: Option<&str>) {
         let source = f.dir.path().join("connector.c");
         let fixture = include_str!("../../../tests/fixtures/afl-connector.c");
         let body = match requirements {
@@ -1314,8 +1317,6 @@ credential_ref = "fixture://afl"
         }
         f.write("env.toml", &env);
         let socket = f.dir.path().join("provider.sock");
-        let service = UnixListener::bind(&socket).unwrap();
-        service.set_nonblocking(true).unwrap();
         let mut configuration = json!({
             "execution": {
                 "clock": {"max_slew_ppm": 100500, "utc_error_ms": 20},
@@ -1438,7 +1439,6 @@ credential_ref = "fixture://afl"
             "host.toml",
             &(host + "\n" + &toml::to_string(&configuration).unwrap()),
         );
-        service
     }
 
     fn fixture_reply(
@@ -1489,6 +1489,229 @@ credential_ref = "fixture://afl"
                 Err(error) => panic!("provider fixture: {error}"),
             }
         }
+    }
+
+    #[test]
+    fn frozen_pr_sol_uses_the_same_diff_bytes_as_pi() {
+        let source =
+            include_str!("../../../../../docs/design/afl-v1/scenarios/review-pipeline.afl");
+        let template = &source[source.find("agent template reviewer").unwrap()
+            ..source
+                .find("workflow diverse_code_review_and_merge")
+                .unwrap()];
+        let context = &source
+            [source.find("  context review_ctx").unwrap()..source.find("  step panel").unwrap()];
+        let context = context
+            .replace("snap.title", "in.title")
+            .replace("snap.changed_files_summary", "in.summary")
+            .replace("snap.diff_ref", "in.diff");
+        let confined = can_confine();
+        let mut observed = Vec::new();
+        for (backend, alias, next, model, effort, focus, role) in [
+            (
+                "pi-personal",
+                "ergo",
+                "  // VerifiedOp",
+                af_runner_pi::kimi::MODEL,
+                "low",
+                "ergonomics",
+                "Developer ergonomics and edge-case reviewer",
+            ),
+            (
+                "codex-personal",
+                "sol",
+                "  agent astra",
+                "gpt-6.2-sol",
+                "high",
+                "durability",
+                "Concurrency and durability reviewer",
+            ),
+        ] {
+            let f = Fixture::new();
+            write_fixture_host(&f, backend, None);
+            let listener = confined.then(|| fixture_listener(&f));
+            let repo = local_git_cases::Repository::new(&f);
+            let diff = repo.inputs()["first"].clone();
+            let reference = afl_ir::value::ArtifactRef::parse(diff.as_str().unwrap()).unwrap();
+            let patch =
+                fs::read(f.dir.path().join("patches").join(&reference.digest[7..])).unwrap();
+            let env =
+                include_str!("../../../../../docs/design/afl-v1/scenarios/afl.env.example.toml")
+                    .replace("https://api.openai.com/v1", "https://fixture.invalid/v1")
+                    .replace("https://api.moonshot.ai/v1", "https://fixture.invalid/v1");
+            f.write("env.toml", &env);
+            let provider = if alias == "sol" {
+                "codex_sol"
+            } else {
+                "pi_kimi"
+            };
+            let mut host: Value =
+                toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap())
+                    .unwrap();
+            let execution = &mut host["execution"];
+            execution["run_ceiling"] = json!({"cost_microusd": 2_500_000, "tokens": 65_000});
+            let mut route = execution["providers"]
+                .as_object_mut()
+                .unwrap()
+                .remove(if alias == "sol" { "fixture" } else { "pi_kimi" })
+                .unwrap();
+            bind_frozen_route(
+                &mut route,
+                provider,
+                model,
+                effort,
+                &env,
+                if alias == "sol" { 2_500_000 } else { 1_000_000 },
+            );
+            if alias == "ergo" {
+                route["pi"]["artifact_directory"] = json!(f.dir.path().join("patches"));
+            }
+            execution["providers"][provider] = route;
+            f.write("host.toml", &toml::to_string(&host).unwrap());
+            f.write(
+                "inputs.json",
+                &json!({
+                    "title":"Historical PR", "summary":"answer changed", "diff":diff
+                })
+                .to_string(),
+            );
+
+            let agent = &source[source.find(&format!("  agent {alias} from")).unwrap()
+                ..source.find(next).unwrap()];
+            let workflow = format!(
+                r#"afl 1
+{template}
+workflow unavailable {{
+  inputs {{ title: Text, summary: Text, diff: ArtifactRef }}
+  limits {{ max_wall: 16m, max_active_wall: 15m, max_cost_usd: 3 }}
+{agent}
+{context}
+  step report = agent.run(agent: {alias}, context: review_ctx, input: {{ focus: "{focus}" }})
+  outputs {{ report: report }}
+}}
+"#,
+            );
+            let pin = f.pin(&workflow, true);
+            if alias == "sol" {
+                // A file at the expected name grants no access without operator registration.
+                assert_mount_refused(&f, &pin);
+                host["execution"]["providers"][provider]["codex_artifact_directory"] =
+                    json!(f.dir.path().join("patches"));
+                f.write("host.toml", &toml::to_string(&host).unwrap());
+                let path = f.dir.path().join("patches").join(&reference.digest[7..]);
+                fs::remove_file(&path).unwrap();
+                assert_mount_refused(&f, &pin);
+                let mut changed = patch.clone();
+                changed[0] ^= 1;
+                fs::write(&path, changed).unwrap();
+                assert_mount_refused(&f, &pin);
+                fs::write(path, &patch).unwrap();
+            }
+            let Some(listener) = listener else {
+                assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+                eprintln!("AFL_FROZEN_PR positive_turn=unavailable reason=confinement");
+                continue;
+            };
+            let socket = listener.try_clone().unwrap();
+            let reply = json!({"blockers":0,"summary":"Historical diff verified"});
+            let request = std::thread::spawn(move || {
+                fixture_exchange(&socket, |_| {
+                    if alias == "sol" {
+                        codex_completion_with(model, reply)
+                    } else {
+                        pi_completion_with(&reply)
+                    }
+                })
+                .unwrap()
+            });
+            let (run, status) = local_git_cases::signed_start(&f, &pin, 0);
+            let request = request.join().unwrap();
+            assert_eq!(request["model"], model);
+            if alias == "sol" {
+                assert_eq!(request["reasoning"]["effort"], effort);
+                assert_eq!(request["tools"], json!([]));
+            }
+            let messages = request[if alias == "sol" { "input" } else { "messages" }]
+                .as_array()
+                .unwrap();
+            let messages = if alias == "sol" {
+                messages.as_slice()
+            } else {
+                &messages[1..]
+            };
+            let mount = messages[4]["content"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("Context artifact diff_patch:\n")
+                .unwrap();
+            assert_eq!(mount.as_bytes(), patch);
+            assert_eq!(messages[0]["content"], format!("Reviewer role: {role}"));
+            assert_eq!(
+                messages[1]["content"],
+                format!("Review input: {{\"focus\":\"{focus}\"}}")
+            );
+            assert_eq!(messages[2]["content"], "Historical PR");
+            assert_eq!(messages[3]["content"], "answer changed");
+            assert_eq!(messages.len(), 5);
+            observed.push(mount.as_bytes().to_vec());
+            let status = status.unwrap();
+            assert_eq!(status["outputs"]["report"]["blockers"], 0);
+            assert_eq!(f.json(&["status", &run], 0, None), status);
+            assert_eq!(f.json(&["resume", &run], 0, None), status);
+            assert_eq!(attempt(&f, &run).0, 1);
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            );
+        }
+        if confined {
+            assert_eq!(observed.len(), 2);
+            assert_eq!(observed[0], observed[1]);
+        }
+    }
+
+    fn assert_mount_refused(f: &Fixture, pin: &str) {
+        let (run, started) = local_git_cases::signed_start(f, pin, 3);
+        let started = started.unwrap();
+        assert!(
+            started["error"]
+                .as_str()
+                .unwrap()
+                .contains(&af_connector::Error::MountUnavailable.to_string()),
+            "{started}"
+        );
+        let status = f.json(&["status", &run], 0, None);
+        let _ = f.json(&["resume", &run], 3, None);
+        assert_eq!(f.json(&["status", &run], 0, None), status);
+    }
+
+    fn bind_frozen_route(
+        route: &mut Value,
+        provider: &str,
+        model: &str,
+        effort: &str,
+        env: &str,
+        cost: u64,
+    ) {
+        route["environment_digest"] = json!(digest(env.as_bytes()));
+        route["harness"]["authority_instance_id"] = json!(provider);
+        route["harness"]["ceiling"] = json!({"cost_microusd": cost, "tokens": 65_000});
+        let binding = if provider == "pi_kimi" {
+            route["credential_ref"] = json!("keychain://af/pi-personal");
+            &mut route["pi"]["binding"]
+        } else {
+            route["credential_ref"] = json!("keychain://af/codex-personal");
+            &mut route["codex"]
+        };
+        binding["model"] = json!(model);
+        binding["effort"] = json!(effort);
+        let operation = &mut route["harness"]["operation"];
+        let schema = &mut operation["args_schema"];
+        schema["properties"] = json!({
+            "provider":{"const":provider}, "context":{"type":"object"},
+            "model":{"const":model}, "effort":{"const":effort},
+            "max_output_tokens":{"const":20}, "role":{"type":"string"}, "input":{"type":"object"}
+        });
+        operation["args_schema_digest"] = json!(af_connector::schema_digest(schema).unwrap());
     }
 
     fn attempt(f: &Fixture, run: &str) -> (i64, i64, i64, String, Option<Vec<u8>>) {

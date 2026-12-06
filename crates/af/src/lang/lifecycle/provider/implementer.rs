@@ -108,14 +108,17 @@ impl Configuration {
             || !adapter
                 .local_git
                 .is_some_and(|git| git.admits_task_profile())
-            || !trust.allows_workflow_operation(&run.workflow, &run.repository, CHECK)?
         {
             return Err(reducer::Error::Invalid(
                 "AFL Codex implementer invocation scope",
             ));
         }
-        trust.check_execution_operation(APPLY)?;
-        trust.check_execution_operation(CHECK)?;
+        for operation in [APPLY, CHECK] {
+            if !trust.allows_workflow_operation(&run.workflow, &run.repository, operation)? {
+                return Err(Error::PermitDenied.into());
+            }
+            trust.check_execution_operation(operation)?;
+        }
         super::messages(call.arguments, false)?;
         self.output_tokens(adapter, call)?;
         Ok(())

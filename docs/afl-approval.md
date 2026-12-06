@@ -192,9 +192,10 @@ completed review receipts for the diff, plus a receipt for any supplied optional
 The development gate reads the sealed tree's check receipt and the distinct bugs and correctness
 receipts. Goal verification joins those receipts with the evaluator verdict and the exact
 candidate tree and diff mounts. The kernel journals this evidence for later publication admission.
-The signed Pi route resolves named tree and diff mounts from same-run local Git artifacts and
-checks the bytes against their ArtifactRefs before making a request. Pi can build its prompt
-from the declared mounts, role or input when the context has no explicit text.
+The signed Codex and Pi read-only routes resolve named tree and diff mounts from
+same-run local Git artifacts and check their bytes against the declared ArtifactRefs.
+Either route can build its prompt from the declared mounts, role or input when
+the context has no explicit text.
 
 ```toml
 [execution.local_repositories."local/example"]
@@ -257,10 +258,13 @@ wit_world_digest = "sha256:2505805ee4d6abd27c603dcd848c11c5216e5e22dbe7431a04843
 ```
 
 The Codex harness argument schema admits the same `provider`, `context` and
-`model` fields plus the host-supplied `effort` and `max_output_tokens`. Its result
-schema must support Responses structured output and match the compiled AFL
-result. This route supports read-only calls with text context and empty mount
-and tool lists. The child exchanges one request and one confirmed typed turn over
+`model` fields plus the host-supplied `effort` and `max_output_tokens`. For
+declared agent roles and call inputs, admit the optional `role` and `input`
+fields in the argument schema and update its digest. The result schema must
+support Responses structured output and match the compiled AFL result.
+The host renders the role, structured input, included text and named mounts
+in that order, with mounts in compiled record order. The child exchanges
+one tool-free request and one confirmed typed turn over
 the broker. The host handles the HTTPS Responses stream, token usage and
 credential. The child runs in the same network-denied sandbox as other
 connectors. Claude and Antigravity require their own admitted adapters.
@@ -271,6 +275,36 @@ applies to subsequent reservations. Codex in `hard` mode also requires a route
 that enforces the configured per-request cost cap upstream. The host checks the
 input and output token limits and prices a confirmed turn from the provider's
 observed usage. Interrupts and deadlines propagate to the broker watchdog.
+
+For external read-only text artifacts, the operator adds a directory to the
+registered provider entry in `/etc/af/host-admission.toml`.
+
+```toml
+[execution.providers.codex_sol]
+codex_artifact_directory = "/srv/af/review-artifacts"
+```
+
+Merge this key into the existing provider table. Use a canonical root-controlled
+directory and store each immutable UTF-8 artifact under its bare lowercase
+SHA-256 filename. Register the corresponding directory on each reader that
+needs it, such as issue correctness and evaluation for the requirements mount.
+The host checks each digest and size and enforces the configured request bound.
+A declared artifact that cannot be resolved or whose bytes have changed fails
+the call before any request is sent.
+
+After registering the provider and locking the workflow, use the public CLI
+to capture the signed environment and inspect the run.
+
+```sh
+af lang pin review.afl --env afl.env.toml --trust trust.toml --policy policy.toml --json
+af lang auth-challenge "$PIN" --inputs inputs.json --on-behalf-of "$PRINCIPAL" --json
+af lang start "$PIN" --inputs inputs.json --on-behalf-of "$PRINCIPAL" \
+  --requester-nonce "$NONCE" --requester-signature "$SIGNATURE" --json
+af lang status "$RUN_ID" --json
+```
+
+Set `PIN` from the pin response, `NONCE` and `SIGNATURE` from the signed requester
+challenge, and `RUN_ID` from the start response.
 
 #### Codex issue implementer
 
@@ -290,6 +324,9 @@ and `input`. Set the harness result schema to a closed object with one required
 string property, `patch_ref`, and bound `max_result_bytes` to accommodate the
 intermediate patch reply. The signed package ceilings must admit
 `git.apply_patch@1` as `cas_mutation` and `exec.run@1` as `sandbox_exec`.
+The signed workflow must also allow both operations for the mapped repository.
+Use the read-only Sol registration for PR review and the dedicated implementer
+registration with the PatchCandidate result schema for issue development.
 
 The first signed request receives the declared role, input, included text,
 requirements, prior diff, and the editable UTF-8 files from the verified
