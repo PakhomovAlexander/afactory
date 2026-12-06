@@ -162,7 +162,8 @@ selectors from the Task requirements and all paragraphs of the Worker instructio
 - Use `Replace "The reading room opens on Tuesday." with "The reading room opens on Thursday."`,
   `Change "old text…" to "new text…"`, or `Current text:` (also `Old text:`) and `Replacement:`
   with quoted values on the same or adjacent lines. A current-state clause such as
-  `The current inscription reads ‘Door closed’.` can be followed by `Replace it with ‘Door open’.`
+  `The current entrance notice reads ‘Door closed’.` can be followed by
+  `Replace it with ‘Door open’.`
   The old text must contain at least two whitespace-separated words and match exact bytes at
   word boundaries once in the eligible scanned source. Quote values with backticks, straight
   single or double quotes, or paired curly quotes. Apostrophes inside words do not delimit text.
@@ -172,12 +173,13 @@ selectors from the Task requirements and all paragraphs of the Worker instructio
 Requirements text and specification prose under `goal`, `description`, `instructions`,
 `requirements`, `fixed_requirements`, `deliverables`, `acceptance` and `issue_text` participate
 in admission, along with the Worker instructions. Packages that declare the standard change
-note can also specify existing file edits. AF skips the note declaration and unchanged procedural
-paragraphs from the installed issue template when selecting source. Nested object keys in these
-fields must be labels made of ASCII letters, digits, underscores or hyphens. Other specification
-metadata supplies ranking hints. The generated read-first appendix supplies ranking hints when
-every line has the generated shape and its path and digest match the admitted Manifest. Section
-anchors use the same syntax as labels.
+note can also specify existing file edits. When selecting source, AF skips the note declaration,
+unchanged issue-template procedures and recognized test-classification clauses in the template's
+test procedure. Edit clauses in that paragraph still participate in admission. Nested object keys
+in these fields must be labels made of ASCII letters, digits, underscores or hyphens. Other
+specification metadata supplies ranking hints. The generated read-first appendix supplies ranking
+hints when every line has the generated shape and its path and digest match the admitted Manifest.
+Section anchors use the same syntax as labels.
 
 For incomplete scans, each clause must match an edit form or a narrowly defined guidance form.
 These guidance forms include `Return a typed report`, delegation to the Task requirements,
@@ -186,9 +188,10 @@ passage to review. Guidance does not authorize an edit. Free-form introductions,
 purpose clauses, unknown verbs, and any unparsed remainder cause refusal before launch, even
 when another clause names a usable file. This includes existing broad Worker instruction
 packets on a partial scan. A bounded scan with no identified target that fits the prompt also
-refuses before launch. Incomplete scans allow changes only to the presented files. Complete
-scans continue to rank files with contextual quotations and selectors while keeping related
-small files eligible for editing and allowing file creation.
+refuses before launch. Exact lookup reports missing or ambiguous selectors and excerpts that
+cannot contain all requested preimages. Incomplete scans allow changes only to the presented
+files. Complete scans continue to rank files with contextual quotations and selectors while
+keeping related small files eligible for editing and allowing file creation.
 
 When the kernel assigns a change note, that path is the only file the Worker can create.
 Start each bullet with a hyphen (`-`) followed by a space. Write one or more bullets, indent

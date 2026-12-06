@@ -587,15 +587,35 @@ fn source_instructions(instructions: &str, bound_note: bool) -> std::borrow::Cow
     if !bound_note {
         return instructions.into();
     }
-    // The installed issue templates share this procedure. Exempt only unchanged
-    // paragraphs so edits added to a captured package still go through admission.
+    // Keep the issue template's general procedure out of edit admission.
     const PROCEDURE: &str = include_str!(
         "../../../../.af/task-packages/issue-internal/kimi-implementer/instructions.md"
     );
+    const TEST_PREAMBLE: &str = "Add focused regression coverage";
     let procedure: BTreeSet<_> = PROCEDURE.split("\n\n").map(str::trim).collect();
+    let test_clauses: BTreeSet<_> = procedure
+        .iter()
+        .filter(|paragraph| paragraph.starts_with(TEST_PREAMBLE))
+        .flat_map(|paragraph| procedure_clauses(paragraph))
+        .map(normalize_procedure)
+        .collect();
     instructions
         .split("\n\n")
         .filter(|paragraph| !procedure.contains(paragraph.trim()))
+        .flat_map(|paragraph| {
+            let paragraph = paragraph.trim_start();
+            if !paragraph.starts_with(TEST_PREAMBLE) {
+                return vec![paragraph];
+            }
+            // Captured packages can describe test classification differently.
+            // Leave each unrecognized clause for ordinary edit admission.
+            procedure_clauses(paragraph)
+                .filter(|clause| {
+                    let normalized = normalize_procedure(clause);
+                    !test_clauses.contains(&normalized) && !test_classification(&normalized)
+                })
+                .collect()
+        })
         .flat_map(str::lines)
         .map(|line| {
             ChangelogDestination::declaration_suffix(line).map_or(line, |suffix| {
@@ -609,6 +629,58 @@ fn source_instructions(instructions: &str, bound_note: bool) -> std::borrow::Cow
         .collect::<Vec<_>>()
         .join("\n")
         .into()
+}
+
+fn procedure_clauses(mut paragraph: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if paragraph.is_empty() {
+            return None;
+        }
+        let (clause, rest) = split_sentence(paragraph, true);
+        paragraph = rest;
+        Some(clause)
+    })
+}
+
+fn normalize_procedure(clause: &str) -> String {
+    clause
+        .trim()
+        .trim_end_matches('.')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn test_classification(clause: &str) -> bool {
+    let reference = if let Some(tail) = strip_prefix_ci(clause, "Classify new tests") {
+        let tail = strip_prefix_ci(tail, " by their behavior").unwrap_or(tail);
+        if tail.is_empty() {
+            return true;
+        }
+        [
+            " and follow ",
+            " and record their classes in ",
+            " according to ",
+            " as described in ",
+            " using ",
+            " in ",
+        ]
+        .iter()
+        .find_map(|prefix| strip_prefix_ci(tail, prefix))
+    } else {
+        [
+            "Record new test classifications in ",
+            "Follow the test classification procedure in ",
+            "Follow the test-classification procedure in ",
+        ]
+        .iter()
+        .find_map(|prefix| strip_prefix_ci(clause, prefix))
+    };
+    reference
+        .and_then(|reference| reference.strip_prefix('`')?.split_once('`'))
+        .is_some_and(|(reference, tail)| {
+            !reference.is_empty() && !reference.contains(char::is_whitespace) && tail.is_empty()
+        })
 }
 
 fn directive_line(line: &str) -> &str {
@@ -689,7 +761,13 @@ fn admitted_replacement<'a>(line: &'a str, next: &'a str) -> Option<(&'a str, &'
         let described_unit = description
             .split_once(" of ")
             .is_some_and(|(unit, subject)| editable_unit(unit) && unnamed_subject(subject));
-        if !(editable_unit(description) || described_unit)
+        let mut words = description.rsplitn(2, ' ');
+        let described_text = words.next().is_some_and(editable_unit)
+            && words.next().is_none_or(|modifiers| {
+                let words: Vec<_> = modifiers.split_whitespace().collect();
+                in_file_description(&words) && !words.iter().any(|word| looks_like_path(word))
+            });
+        if !(described_text || described_unit)
             || !["is", "reads", "says"]
                 .iter()
                 .any(|verb| predicate.eq_ignore_ascii_case(verb))
@@ -707,6 +785,7 @@ fn editable_unit(word: &str) -> bool {
         "inscription",
         "label",
         "line",
+        "notice",
         "paragraph",
         "phrase",
         "section",
@@ -1274,17 +1353,15 @@ fn replacement_pair<'a>(line: &'a str, next: &'a str, strict: bool) -> Option<(&
         .map(|rest| (rest, "with "))
         .or_else(|| strip_prefix_ci(line, "change ").map(|rest| (rest, "to ")))
     {
-        let rest = [
-            "the line ",
-            "the text ",
-            "the sentence ",
-            "the phrase ",
-            "the current text ",
-            "the existing text ",
-        ]
-        .iter()
-        .find_map(|prefix| strip_prefix_ci(rest, prefix))
-        .unwrap_or(rest);
+        let rest = strip_prefix_ci(rest, "the ")
+            .map(|description| {
+                strip_prefix_ci(description, "current ")
+                    .or_else(|| strip_prefix_ci(description, "existing "))
+                    .unwrap_or(description)
+            })
+            .and_then(|description| description.split_once(' '))
+            .filter(|(unit, _)| editable_unit(unit))
+            .map_or(rest, |(_, operand)| operand);
         let (old, tail) = leading_quote(rest.trim_start())?;
         let (new, tail) =
             leading_quote(strip_prefix_ci(tail.trim_start(), connector)?.trim_start())?;

@@ -828,6 +828,91 @@ fn change_note_package_admits_its_document_directives() {
 }
 
 #[test]
+fn captured_test_procedure_keeps_quoted_edit_operands() {
+    const PACKAGE: &str = include_str!(
+        "../../../../.af/task-packages/issue-internal/kimi-implementer/instructions.md"
+    );
+    const PATH: &str = "bulletins/welcome.md";
+    const OLD: &str = "The visitor desk opens after lunch.\n";
+    const NEW: &str = "The visitor desk opens at dawn.\n";
+    const NOTE: &str = "- Clarify the visitor desk hours.\n";
+    let oversized = "x".repeat(MAX_BLOB_BYTES + 1);
+    let base = [
+        (PATH, OLD),
+        ("changelog.d/README.md", "Keep change notes here.\n"),
+        ("oversized.txt", oversized.as_str()),
+    ];
+    let requirements = json!({"text": "Make the requested correction."});
+    for (procedure, edit) in [
+        (
+            "Record new test classifications in `policy/test-guide.md`.",
+            "Replace “The visitor desk opens after lunch.” with “The visitor desk opens at dawn.”.",
+        ),
+        (
+            "Classify new tests by their behavior in `checks/catalog.json`.",
+            "Change the existing line ‘The visitor desk opens after lunch.’ to ‘The visitor desk opens at dawn.’.",
+        ),
+        (
+            "Follow the test classification procedure in `checks/guide.md#classes`.",
+            "The current welcome notice reads ‘The visitor desk opens after lunch.’. Replace it with ‘The visitor desk opens at dawn.’.",
+        ),
+    ] {
+        // Keep the edit in the same paragraph as procedure to ensure only the
+        // procedural clauses are consumed. A guide citation is not a source path.
+        let instructions = PACKAGE.replace(
+            "Classify new tests\nby their behavior and follow `docs/test-classes.md#authoring-classification-records`.",
+            &format!("{procedure} {edit}"),
+        );
+        assert_ne!(instructions, PACKAGE);
+        let WorkerAccess::WriteSourceWithChangelog(destination) =
+            WorkerAccess::WriteSource.for_model("kimi", "fixture", "implement", &instructions)
+        else {
+            panic!("expected a bound change note");
+        };
+        let note = destination.path();
+        let fixture = Fixture::new(&base);
+        fixture
+            .invoke_request(
+                &instructions,
+                requirements.clone(),
+                vec![
+                    replace_file(PATH, OLD, NEW),
+                    json!({"path": note, "before": null, "text": NOTE}),
+                ],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(fixture.calls(), 1);
+        let presented = fixture.presented();
+        assert_eq!(presented.len(), 1);
+        assert_eq!(presented[0]["path"], PATH);
+        fixture.assert_contents(PATH, NEW);
+        fixture.assert_contents(&note, NOTE);
+
+        for (text, error) in [
+            ("Desk hours are posted outside.\n".into(), "is missing"),
+            (OLD.repeat(2), "is ambiguous"),
+        ] {
+            let fixture = Fixture::new(&[(PATH, &text), base[1], base[2]]);
+            fixture.assert_unstarted(
+                fixture.invoke_request(&instructions, requirements.clone(), vec![]),
+                error,
+            );
+            fixture.assert_contents(PATH, &text);
+            assert!(!fixture.tree.join(&note).exists());
+        }
+
+        let unresolved =
+            instructions.replace(edit, &format!("{edit} Proofread the weekly roster."));
+        let fixture = Fixture::new(&base);
+        fixture.assert_unstarted(
+            fixture.invoke_request(&unresolved, requirements.clone(), vec![]),
+            "unsupported edit directive",
+        );
+    }
+}
+
+#[test]
 fn incomplete_projection_keeps_exact_edits_independent_of_metadata() {
     let old = "The lantern stays lit.\n";
     let new = "The lantern is dim.\n";
