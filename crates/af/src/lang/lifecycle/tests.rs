@@ -1682,6 +1682,23 @@ workflow review_fixture {
 
     #[test]
     fn signed_cli_starts_and_resumes_bundled_review_operations() {
+        let mut workflow =
+            include_str!("../../../../afl-engine/tests/approval/review.afl").to_owned();
+        // Check each source declaration even on hosts that cannot run the confined workflow.
+        for declaration in [
+            "  context review_ctx { mounts: { diff_patch: snap.diff_ref }, max_tokens: 1,",
+            "  context eval_ctx {\n    mounts: { candidate_tree: snap.tree_ref, candidate_diff: snap.diff_ref }\n    max_tokens: 1\n",
+        ] {
+            assert_eq!(
+                workflow.matches(declaration).count(),
+                1,
+                "expected exactly one signed review fixture declaration matching {declaration:?}"
+            );
+            workflow = workflow.replace(
+                declaration,
+                &declaration.replace("max_tokens: 1", "max_tokens: 100"),
+            );
+        }
         if !can_confine() {
             assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
             eprintln!("AFL_REVIEW coverage=unavailable reason=confinement");
@@ -1694,11 +1711,11 @@ workflow review_fixture {
             "rejected",
             "missing-mount",
         ] {
-            signed_review_case(mode);
+            signed_review_case(mode, &workflow);
         }
     }
 
-    fn signed_review_case(mode: &'static str) {
+    fn signed_review_case(mode: &'static str, workflow: &str) {
         use afl_engine::publication::GateEvidence;
         use local_git_cases::{Repository, signed_start};
 
@@ -1744,11 +1761,10 @@ workflow review_fixture {
         f.write("host.toml", &toml::to_string(&host).unwrap());
         local_git_cases::add_repository_mapping(&f, &repo);
 
-        let workflow = include_str!("../../../../afl-engine/tests/approval/review.afl")
+        let workflow = workflow
             .replace("    base_sha: git.Sha\n    base_tree: ArtifactRef", "    repo: git.RepoSlug within policy.allowed_repos")
             .replace("env.fixture", "env.pi_kimi")
             .replace("fixture-model", af_runner_pi::kimi::MODEL)
-            .replace("max_tokens: 1,", "max_tokens: 100,")
             .replace("    verification_checks: Digest\n", "")
             .replace("checks_digest: in.verification_checks", "checks_digest: checks.checks_digest")
             .replace(
