@@ -58,6 +58,11 @@ impl<'a, T: GitHubIo> GitHub<'a, T> {
             .as_i64()
             .filter(|number| *number > 0)
             .ok_or(Error::AmbiguousEffect)?;
+        let open = match field("/state")? {
+            "open" => true,
+            "closed" => false,
+            _ => return Err(Error::AmbiguousEffect),
+        };
         Ok(PullRequest {
             number,
             subject: Subject {
@@ -70,7 +75,7 @@ impl<'a, T: GitHubIo> GitHub<'a, T> {
             contributor_logins: BTreeSet::new(),
             head_ref: format!("refs/heads/{}", field("/head/ref")?),
             body: field("/body")?.into(),
-            open: field("/state")? == "open",
+            open,
         })
     }
 
@@ -315,7 +320,21 @@ impl<T: GitHubIo> Remote for GitHub<'_, T> {
         let value = self.io.get(&endpoint)?;
         match value.as_array().map(Vec::as_slice) {
             Some([]) => Ok(None),
-            Some([pr]) => Ok(Some(self.parse(pr)?)),
+            Some([value]) => {
+                let listed = self.parse(value)?;
+                let detail = self.read_pr(listed.number)?;
+                let observed = self.parse(&detail)?;
+                if observed != listed {
+                    return Err(Error::AmbiguousEffect);
+                }
+                if self.base(&target.subject)? != target.subject.base_sha {
+                    return Err(Error::BaseMoved);
+                }
+                if self.ref_oid(branch)? != target.subject.head_sha {
+                    return Err(Error::HeadMoved);
+                }
+                Ok(Some(observed))
+            }
             _ => Err(Error::AmbiguousEffect),
         }
     }

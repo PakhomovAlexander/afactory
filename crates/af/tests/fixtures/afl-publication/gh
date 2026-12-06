@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+from urllib.parse import unquote
+
+state = Path(os.environ["GH_CONFIG_DIR"])
+args = sys.argv[1:]
+assert args[:4] == ["api", "--hostname", "github.com", "--method"]
+method, endpoint = args[4:6]
+repo = "fixture/afl"
+pr = state / "pr.json"
+
+def oid(branch):
+    return subprocess.check_output(
+        ["git", "--git-dir", state / "remote", "rev-parse", "refs/heads/" + branch],
+        text=True,
+    ).strip()
+
+if method == "POST":
+    assert args[6:] == ["--input", "-"]
+    body = json.load(sys.stdin)
+    if endpoint == "graphql":
+        assert "query AfIssueActors" in body["query"]
+        assert body["variables"] == {"owner": "fixture", "name": "afl", "number": 19}
+        editor = (state / "editor").read_text().strip()
+        result = {"data": {"repository": {"nameWithOwner": repo, "issue": {
+            "number": 19, "author": {"login": "requester"}, "lastEditedAt": "2026-01-01T00:00:00Z",
+            "userContentEdits": {
+                "totalCount": 1, "pageInfo": {"hasNextPage": editor == "partial"},
+                "nodes": [{"editor": {"login": editor}, "deletedAt": None}],
+            },
+        }}}}
+    else:
+        assert endpoint == f"repos/{repo}/pulls"
+        assert body["title"] == "Implement issue #19"
+        assert body["head"].startswith("af-publication/")
+        assert body["base"] == "main"
+        with (state / "post-attempts").open("a") as log:
+            print(endpoint, file=log)
+        result = {
+            "number": 42, "state": "open", "user": {"login": "publisher"},
+            "body": body["body"],
+            "head": {"ref": body["head"], "sha": oid(body["head"]), "repo": {"full_name": repo}},
+            "base": {"ref": body["base"], "sha": oid(body["base"]), "repo": {"full_name": repo}},
+        }
+        with pr.open("x") as out:
+            json.dump(result, out)
+            out.flush()
+            os.fsync(out.fileno())
+        if (state / "kill-on-post").exists():
+            os.kill(os.getppid(), signal.SIGKILL)
+elif endpoint == "user":
+    result = {"login": "publisher"}
+elif endpoint.startswith(f"repos/{repo}/git/ref/heads/"):
+    branch = unquote(endpoint.split("/git/ref/heads/", 1)[1])
+    result = {"ref": "refs/heads/" + branch, "object": {"type": "commit", "sha": oid(branch)}}
+elif endpoint.startswith(f"repos/{repo}/pulls?state=all&head=fixture%3Aaf-publication"):
+    result = [json.loads(pr.read_text())] if pr.exists() else []
+elif endpoint == f"repos/{repo}/pulls/42":
+    resource = state / "decoy.json"
+    result = json.loads((resource if resource.exists() else pr).read_text())
+else:
+    raise AssertionError(args)
+print(json.dumps(result))

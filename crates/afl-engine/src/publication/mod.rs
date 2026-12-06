@@ -542,6 +542,10 @@ impl Publication<'_> {
             }
             let dispatch =
                 load_dispatch(store)?.ok_or(Error::Invalid("missing dispatch checkpoint"))?;
+            if let Mutation::Open { target } = &dispatch.mutation {
+                RunReport::from_body(&target.body)?
+                    .check_publisher(publisher.ok_or(Error::Report)?, admission.trust)?;
+            }
             if let EffectState::Completed(bytes) = state {
                 return serde_json::from_slice(&bytes)
                     .map_err(|_| Error::Invalid("effect receipt"));
@@ -568,7 +572,7 @@ impl Publication<'_> {
         let dispatch = if let Some(saved) = load_dispatch(store)? {
             if let Mutation::Open { target } = &saved.mutation {
                 RunReport::from_body(&target.body)?
-                    .check_publisher(publisher.ok_or(Error::Report)?)?;
+                    .check_publisher(publisher.ok_or(Error::Report)?, admission.trust)?;
             }
             saved
         } else {

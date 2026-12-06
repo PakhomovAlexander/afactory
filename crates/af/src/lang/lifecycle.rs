@@ -188,7 +188,7 @@ fn now() -> Result<i64> {
         .map_err(refused)
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub(super) fn digest(bytes: &[u8]) -> String {
     format!(
         "sha256:{}",
         af_contracts::hex::encode(&Sha256::digest(bytes))
