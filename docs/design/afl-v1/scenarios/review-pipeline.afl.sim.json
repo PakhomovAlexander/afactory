@@ -1,0 +1,531 @@
+{
+  "schema": "afl/sim-suite@1",
+  "scenario": "review-pipeline.afl",
+  "mocks_mode": "strict",
+  "policy": {
+    "allowed_repos": [
+      "acme/af-core"
+    ]
+  },
+  "trust": {
+    "owners": {
+      "maintainers": [
+        "principal:alice@acme.example",
+        "principal:bob@acme.example",
+        "principal:carol@acme.example",
+        "principal:dave@acme.example"
+      ],
+      "sec_lead": [
+        "principal:sec-lead@acme.example"
+      ],
+      "ci_owners": [
+        "principal:ci-owner@acme.example"
+      ]
+    },
+    "identity_directory": {
+      "github:alice": "principal:alice@acme.example",
+      "github:bob": "principal:bob@acme.example",
+      "github:carol": "principal:carol@acme.example",
+      "github:dave": "principal:dave@acme.example",
+      "github:sec-lead": "principal:sec-lead@acme.example",
+      "github:owner": "principal:owner@acme.example",
+      "github:af-bot": "principal:ci-bot@acme.example",
+      "github:ci-owner": "principal:ci-owner@acme.example"
+    }
+  },
+  "cases": [
+    {
+      "name": "two_maintainers_plus_sec_lead_with_optional_ergo_present",
+      "run_meta": {
+        "started_by": "principal:ci-bot@acme.example",
+        "start_time": "2026-12-03T10:00:00Z"
+      },
+      "inputs": {
+        "repo": "acme/af-core",
+        "pr_number": 108,
+        "head_sha": "sha1:0123456789abcdef0123456789abcdef01234567"
+      },
+      "mocks": {
+        "snap": {
+          "base_branch": "main",
+          "base_sha": "sha1:0000111122223333444455556666777788889999",
+          "title": "feat(afl): separate data-plane Arrow IPC from control plane",
+          "changed_files_summary": "crates/af-connector/src/stream.rs (+210/-38)",
+          "contributors": [
+            "principal:bob@acme.example"
+          ],
+          "diff_ref": "artifact:sha256:f35f12bdf99bb513428b33cb628a6baf897d7d707db6dad075a9f9264d984faa@text/x-patch:14820",
+          "diff_digest": "sha256:4d30839d5279730e109461dc2bec94613a33e331c5445bd65f92cf66cfeac7b1",
+          "touches_protected_paths": false
+        },
+        "panel/carbon": {
+          "blockers": 0,
+          "summary": "Zero-copy batch path verified"
+        },
+        "panel/sol": {
+          "blockers": 0,
+          "summary": "Slot lease & crash recovery sound"
+        },
+        "panel/astra": {
+          "blockers": 0,
+          "summary": "Trust bounds and frame keys preserved"
+        },
+        "panel/sec": {
+          "blockers": 0,
+          "summary": "RBAC and permit scoping pass"
+        },
+        "panel/infra": {
+          "blockers": 0,
+          "summary": "Lock closure and WIT pins clean"
+        },
+        "panel/ergo": {
+          "latency_ms": 1200,
+          "present": true,
+          "value": {
+            "blockers": 0,
+            "summary": "Clear diagnostics"
+          }
+        },
+        "summary": {
+          "blocker_count": 0
+        },
+        "alert_maintainers/ping": {
+          "sent": true
+        },
+        "merge_pub/approve_merge": {
+          "decision": "merge",
+          "signers": [
+            "principal:alice@acme.example",
+            "principal:carol@acme.example",
+            "principal:sec-lead@acme.example"
+          ]
+        },
+        "merge_pub/merged": {
+          "commit_sha": "sha1:fedcba9876543210fedcba9876543210fedcba98"
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "merge_sha": "sha1:fedcba9876543210fedcba9876543210fedcba98",
+          "blocker_count": 0
+        }
+      }
+    },
+    {
+      "name": "committer_who_did_not_open_pr_excluded_via_contributors_list",
+      "run_meta": {
+        "started_by": "principal:ci-bot@acme.example",
+        "start_time": "2026-12-03T10:00:00Z"
+      },
+      "inputs": {
+        "repo": "acme/af-core",
+        "pr_number": 109,
+        "head_sha": "sha1:abcdefabcdefabcdefabcdefabcdefabcdefabcd"
+      },
+      "mocks": {
+        "snap": {
+          "base_branch": "main",
+          "base_sha": "sha1:0000111122223333444455556666777788889999",
+          "title": "chore: push follow-up commit to branch",
+          "changed_files_summary": "crates/af-policy/src/rbac.rs (+12/-4)",
+          "contributors": [
+            "principal:bob@acme.example",
+            "principal:carol@acme.example"
+          ],
+          "diff_ref": "artifact:sha256:ab54203c16ba5cf922ee9278ab5d26c5d92d484fe67d9c3cb00cb43e4bbd2dde@text/x-patch:980",
+          "diff_digest": "sha256:b9b81c8be53812d0772c93990e803e368be510d3c8d34bca157588c3fbc77a5b",
+          "touches_protected_paths": false
+        },
+        "panel/carbon": {
+          "blockers": 0,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/sol": {
+          "blockers": 0,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/astra": {
+          "blockers": 0,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/sec": {
+          "blockers": 0,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/infra": {
+          "blockers": 0,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/ergo": {
+          "latency_ms": 45000,
+          "present": false
+        },
+        "summary": {
+          "blocker_count": 0
+        },
+        "alert_maintainers/ping": {
+          "sent": true
+        },
+        "merge_pub/approve_merge": {
+          "decision": "merge",
+          "signers": [
+            "principal:alice@acme.example",
+            "principal:carol@acme.example",
+            "principal:sec-lead@acme.example"
+          ]
+        }
+      },
+      "expect": {
+        "status": "cancelled",
+        "reason": "decide_expired_short_quorum",
+        "audited_dropped_signers": {
+          "merge_pub/approve_merge": [
+            "principal:carol@acme.example"
+          ]
+        },
+        "valid_quorum_count": 1
+      }
+    },
+    {
+      "name": "blocking_review_finding_cancels_before_approve_merge",
+      "run_meta": {
+        "started_by": "principal:ci-bot@acme.example",
+        "start_time": "2026-12-03T10:00:00Z"
+      },
+      "inputs": {
+        "repo": "acme/af-core",
+        "pr_number": 110,
+        "head_sha": "sha1:9999999999999999999999999999999999999999"
+      },
+      "mocks": {
+        "snap": {
+          "base_branch": "main",
+          "base_sha": "sha1:0000111122223333444455556666777788889999",
+          "title": "fix: bypass policy check",
+          "changed_files_summary": "crates/af-policy/src/rbac.rs (+5/-1)",
+          "contributors": [
+            "principal:bob@acme.example"
+          ],
+          "diff_ref": "artifact:sha256:3ffa200d38e33ce58fda7db92da2f744bda1cd2ef43bd12581cdd2bcf9d318ba@text/x-patch:420",
+          "diff_digest": "sha256:e316e4bffa4b318518ca865faa50016c1b49be7a0b81d0c516dd667f1686a1b7",
+          "touches_protected_paths": false
+        },
+        "panel/carbon": {
+          "blockers": 0,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/sol": {
+          "blockers": 0,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/astra": {
+          "blockers": 0,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/sec": {
+          "blockers": 1,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/infra": {
+          "blockers": 0,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/ergo": {
+          "latency_ms": 1000,
+          "present": true,
+          "value": {
+            "blockers": 0,
+            "summary": "Ergonomics pass"
+          }
+        },
+        "summary": {
+          "blocker_count": 1
+        }
+      },
+      "expect": {
+        "status": "cancelled"
+      }
+    },
+    {
+      "name": "unsatisfiable_quorum_when_required_sec_lead_is_pr_contributor",
+      "run_meta": {
+        "started_by": "principal:ci-bot@acme.example",
+        "start_time": "2026-12-03T10:00:00Z"
+      },
+      "inputs": {
+        "repo": "acme/af-core",
+        "pr_number": 111,
+        "head_sha": "sha1:7777777777777777777777777777777777777777"
+      },
+      "mocks": {
+        "snap": {
+          "base_branch": "main",
+          "base_sha": "sha1:0000111122223333444455556666777788889999",
+          "title": "sec: rotate root signing keys",
+          "changed_files_summary": "crates/af-policy/src/tuf.rs (+20/-12)",
+          "contributors": [
+            "principal:sec-lead@acme.example"
+          ],
+          "diff_ref": "artifact:sha256:24b8b9dd5f0f0e8bb8e724c8ad93cf94dca87cb57b866b584ebf5d490f02e481@text/x-patch:640",
+          "diff_digest": "sha256:4cb5309a17f36041d8b46521cc48031b291f17efb3ad77549d44ab3ffcc35e0b",
+          "touches_protected_paths": false
+        },
+        "panel/carbon": {
+          "blockers": 0,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/sol": {
+          "blockers": 0,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/astra": {
+          "blockers": 0,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/sec": {
+          "blockers": 0,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/infra": {
+          "blockers": 0,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/ergo": {
+          "latency_ms": 1000,
+          "present": true,
+          "value": {
+            "blockers": 0,
+            "summary": "Ergonomics pass"
+          }
+        },
+        "summary": {
+          "blocker_count": 0
+        }
+      },
+      "expect": {
+        "status": "escalated",
+        "reason": "decide_unsatisfiable_escalated"
+      }
+    },
+    {
+      "name": "self_hosted_open_pr_sponsor_excluded_via_attested_store_receipt",
+      "run_meta": {
+        "started_by": "principal:ci-bot@acme.example",
+        "start_time": "2026-12-03T10:00:00Z"
+      },
+      "inputs": {
+        "repo": "acme/af-core",
+        "pr_number": 112,
+        "head_sha": "sha1:8888888888888888888888888888888888888888"
+      },
+      "mocks": {
+        "snap": {
+          "base_branch": "main",
+          "base_sha": "sha1:0000111122223333444455556666777788889999",
+          "title": "feat: implement M2.3 report chain",
+          "changed_files_summary": "crates/af-review/src/lib.rs (+45/-3)",
+          "contributors": [
+            "principal:alice@acme.example",
+            "principal:ci-bot@acme.example"
+          ],
+          "sponsor_receipt_ref": "sha256:0d9ea23ba7a87caa63012949e738413f883bc96945ecf93f8da68af61ffa0109",
+          "diff_ref": "artifact:sha256:7bbeaee530d9e34264a162e2879530307e5658d6578f04922575ef0793ca5cc0@text/x-patch:900",
+          "diff_digest": "sha256:75fde061e3411c2588427698102c1996e41cabdd951fb7b4ee0b50f26ac8dede",
+          "touches_protected_paths": false
+        },
+        "panel/carbon": {
+          "blockers": 0,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/sol": {
+          "blockers": 0,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/astra": {
+          "blockers": 0,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/sec": {
+          "blockers": 0,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/infra": {
+          "blockers": 0,
+          "summary": "Reviewed PR cleanly"
+        },
+        "panel/ergo": {
+          "latency_ms": 1000,
+          "present": true,
+          "value": {
+            "blockers": 0,
+            "summary": "Ergonomics pass"
+          }
+        },
+        "summary": {
+          "blocker_count": 0
+        },
+        "alert_maintainers/ping": {
+          "sent": true
+        },
+        "merge_pub/approve_merge": {
+          "decision": "merge",
+          "signers": [
+            "principal:alice@acme.example",
+            "principal:bob@acme.example",
+            "principal:sec-lead@acme.example"
+          ]
+        }
+      },
+      "expect": {
+        "status": "cancelled",
+        "reason": "decide_expired_short_quorum",
+        "audited_dropped_signers": {
+          "merge_pub/approve_merge": [
+            "principal:alice@acme.example"
+          ]
+        }
+      }
+    },
+    {
+      "name": "protected_path_merge_approved_with_ci_owner",
+      "run_meta": {
+        "started_by": "principal:ci-bot@acme.example",
+        "start_time": "2026-12-03T12:00:00Z"
+      },
+      "inputs": {
+        "repo": "acme/af-core",
+        "pr_number": 113,
+        "head_sha": "sha1:1212121212121212121212121212121212121212"
+      },
+      "mocks": {
+        "snap": {
+          "base_branch": "main",
+          "base_sha": "sha1:0000111122223333444455556666777788889999",
+          "touches_protected_paths": true,
+          "title": "ci: add pr-report verification workflow",
+          "changed_files_summary": ".github/workflows/pr-report.yml (+42/-4)",
+          "contributors": [
+            "principal:bob@acme.example"
+          ],
+          "diff_ref": "artifact:sha256:4740a5e8f4029e82362dcda40682b3a826442556eef4c5f5e592c7a90bab3c77@text/x-patch:1600",
+          "diff_digest": "sha256:59d6a9db967bbd5876d5dfae344f513f0348bb10138b4fb4194fc17476c828a6"
+        },
+        "panel/carbon": {
+          "blockers": 0,
+          "summary": "Zero perf regression"
+        },
+        "panel/sol": {
+          "blockers": 0,
+          "summary": "Workflow durability intact"
+        },
+        "panel/astra": {
+          "blockers": 0,
+          "summary": "Report invariants verified"
+        },
+        "panel/sec": {
+          "blockers": 0,
+          "summary": "Protected paths audited"
+        },
+        "panel/infra": {
+          "blockers": 0,
+          "summary": "Workflow triggers bounded"
+        },
+        "panel/ergo": {
+          "latency_ms": 900,
+          "present": true,
+          "value": {
+            "blockers": 0,
+            "summary": "Clear logs"
+          }
+        },
+        "summary": {
+          "blocker_count": 0
+        },
+        "alert_ci_owners/ping": {
+          "sent": true
+        },
+        "merge_pub/approve_protected_merge": {
+          "decision": "merge",
+          "signers": [
+            "principal:alice@acme.example",
+            "principal:carol@acme.example",
+            "principal:sec-lead@acme.example",
+            "principal:ci-owner@acme.example"
+          ]
+        },
+        "merge_pub/merged_protected": {
+          "commit_sha": "sha1:3434343434343434343434343434343434343434"
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "merge_sha": "sha1:3434343434343434343434343434343434343434",
+          "blocker_count": 0
+        }
+      }
+    },
+    {
+      "name": "protected_path_merge_unsatisfiable_when_ci_owner_contributor",
+      "run_meta": {
+        "started_by": "principal:ci-bot@acme.example",
+        "start_time": "2026-12-03T12:30:00Z"
+      },
+      "inputs": {
+        "repo": "acme/af-core",
+        "pr_number": 114,
+        "head_sha": "sha1:5656565656565656565656565656565656565656"
+      },
+      "mocks": {
+        "snap": {
+          "base_branch": "main",
+          "base_sha": "sha1:0000111122223333444455556666777788889999",
+          "touches_protected_paths": true,
+          "title": "cargo: adjust workspace vendoring settings",
+          "changed_files_summary": ".cargo/config.toml (+6/-2)",
+          "contributors": [
+            "principal:ci-owner@acme.example"
+          ],
+          "diff_ref": "artifact:sha256:e9bfe464691bf54884290add9411afa0c826f11071b4a7aa2020d46125f73ae5@text/x-patch:300",
+          "diff_digest": "sha256:13df6360f7a67897c4b2cf0f5cd41f515b50dae5de5b04409ac9ab2a14755a58"
+        },
+        "panel/carbon": {
+          "blockers": 0,
+          "summary": "OK"
+        },
+        "panel/sol": {
+          "blockers": 0,
+          "summary": "OK"
+        },
+        "panel/astra": {
+          "blockers": 0,
+          "summary": "OK"
+        },
+        "panel/sec": {
+          "blockers": 0,
+          "summary": "OK"
+        },
+        "panel/infra": {
+          "blockers": 0,
+          "summary": "OK"
+        },
+        "panel/ergo": {
+          "latency_ms": 800,
+          "present": true,
+          "value": {
+            "blockers": 0,
+            "summary": "OK"
+          }
+        },
+        "summary": {
+          "blocker_count": 0
+        }
+      },
+      "expect": {
+        "status": "escalated",
+        "reason": "decide_unsatisfiable_escalated"
+      }
+    }
+  ]
+}

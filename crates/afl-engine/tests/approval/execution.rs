@@ -1,0 +1,672 @@
+use super::*;
+use af_connector::{Connector, Operation, protocol, schema_digest};
+use afl_engine::reducer::{
+    Error as ReduceError, Outcome as RunOutcome, Program, Result,
+    execution::{
+        Adapter, Allowance, Call, ClockEvidence, DecisionResponse, DispatchKind, ExecutionPolicy,
+        Host, Observation, OperationPin,
+    },
+};
+use afl_engine::storage::EffectRequest;
+use afl_ir::package::{self, LockMode};
+use std::{
+    cell::Cell,
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    os::unix::process::ExitStatusExt,
+    process::{Child, Command, Stdio},
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
+
+const REMOTE: &str = "@af/git@1.tag@1";
+const PROVIDER: &str = "@std/agent@1.run@1";
+const PROVIDER_SOURCE: &str = r#"afl 1
+workflow provider_call {
+  limits { max_active_wall: 3m, max_wall: 3m, max_cost_usd: 1 }
+  agent worker {
+    provider: env.local
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx { include: ["hello"], max_tokens: 2, on_overflow: fail }
+  step first = agent.run(agent: worker, context: ctx)
+  step second = agent.run(agent: worker, context: ctx)
+  outputs { blockers: second.blockers }
+}
+"#;
+const LOCAL: &str = "@std/notify@1.send@1";
+const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const REMOTE_SOURCE: &str = r#"afl 1
+import "@af/git@1" as git
+workflow tag_release {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    target_sha: git.Sha
+  }
+  limits { max_active_wall: 3m, max_wall: 6m }
+  step approve = decide(choice: ["ok", "no"], authorized_choices: ["ok"], quorum: 1 of policy.maintainers, expires: 2m, bind: [in.repo, in.target_sha])
+  require approve is "ok" else cancel("Tag declined")
+  step tag = call git.tag@1(repo: in.repo, sha: in.target_sha, endorse_with: approve, timeout: 1m)
+  outputs { commit_sha: tag.commit_sha }
+}
+"#;
+const LOCAL_SOURCE: &str = r#"afl 1
+import "@std/notify@1" as notify
+workflow local_call {
+  limits { max_active_wall: 2m, max_wall: 2m }
+  step print = call notify.send@1(recipient: policy.maintainers, message: "fixture", timeout: 1m)
+  outputs { ran: true }
+}
+"#;
+
+fn pinned(dir: &Path, source: Option<&str>) -> Program {
+    let file = dir.join("workflow.afl");
+    if let Some(source) = source {
+        fs::write(&file, source).unwrap();
+        let loaded = package::load(&file, LockMode::Generate).unwrap();
+        fs::write(dir.join("afl.lock"), loaded.lock_bytes()).unwrap();
+    }
+    Program::compile(
+        &package::load(&file, LockMode::Check).unwrap(),
+        "workflow.afl",
+    )
+    .unwrap()
+}
+
+fn bindings(operation: &str) -> (Value, Value) {
+    if operation == REMOTE {
+        (
+            json!({"repo": REPO, "target_sha": SHA}),
+            json!({"allowed_repos": [REPO]}),
+        )
+    } else {
+        (json!({}), json!({}))
+    }
+}
+
+fn pin(operation: &str, tokens: u64) -> ExecutionPolicy {
+    ExecutionPolicy {
+        origin: ClockEvidence {
+            boot_id: "fixture-boot".into(),
+            boot_ms: 0,
+            utc_upper_ms: NOW,
+        },
+        max_slew_ppm: 100_500,
+        run_ceiling: Allowance {
+            cost_microusd: 50,
+            tokens,
+        },
+        operations: BTreeMap::from([(
+            operation.into(),
+            OperationPin {
+                adapter_digest: digest('a'),
+                authority_instance_id: "fixture-authority".into(),
+                kind: if operation == REMOTE {
+                    DispatchKind::RemoteMutation
+                } else {
+                    DispatchKind::Local
+                },
+                ceiling: Allowance {
+                    cost_microusd: 10,
+                    tokens: 2,
+                },
+            },
+        )]),
+        providers: BTreeMap::new(),
+    }
+}
+
+fn setup(dir: &Path, source: &str, operation: &str, pin: &ExecutionPolicy) -> (Program, Store) {
+    let fixture = Fixture::new();
+    let document = fixture.trust_document();
+    let trust = VerifiedTrust::verify(&document, &fixture.anchor(), NOW).unwrap();
+    fs::write(dir.join("trust.toml"), document).unwrap();
+    let program = pinned(dir, Some(source));
+    let (inputs, policy) = bindings(operation);
+    let run = program
+        .execution_context(run(&trust, false), &inputs, &policy, pin)
+        .unwrap();
+    let store_path = dir.join("store.sqlite");
+    let mut store = if store_path.exists() {
+        Store::open(store_path).unwrap()
+    } else {
+        Store::create(store_path).unwrap()
+    };
+    start(
+        &mut store,
+        &fixture,
+        &run,
+        &Admission {
+            trust: &trust,
+            revoked: &BTreeSet::new(),
+            now_ms: NOW,
+        },
+    );
+    (program, store)
+}
+
+struct TestHost<'a> {
+    dir: &'a Path,
+    pin: &'a ExecutionPolicy,
+    trust: VerifiedTrust,
+    cancellation: AtomicBool,
+    checks: Cell<u32>,
+    mode: &'a str,
+    connector: Option<Connector>,
+}
+
+impl<'a> TestHost<'a> {
+    fn new(dir: &'a Path, pin: &'a ExecutionPolicy, mode: &'a str) -> Self {
+        let document = fs::read_to_string(dir.join("trust.toml")).unwrap();
+        Self {
+            dir,
+            pin,
+            trust: VerifiedTrust::verify(&document, &Fixture::new().anchor(), NOW).unwrap(),
+            cancellation: AtomicBool::new(false),
+            checks: Cell::new(0),
+            mode,
+            connector: None,
+        }
+    }
+
+    fn pause(&self, name: &str) {
+        fs::write(self.dir.join(name), b"ready").unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+impl Host for TestHost<'_> {
+    fn trust(&self) -> &VerifiedTrust {
+        &self.trust
+    }
+    fn clock(&self) -> Result<ClockEvidence> {
+        let mut clock = self.pin.origin.clone();
+        match self.mode {
+            "elapsed" => clock.boot_ms += 360_001,
+            "late" => clock.boot_ms += 130_000,
+            _ => {}
+        }
+        Ok(clock)
+    }
+    fn revoked(&self) -> Result<BTreeSet<String>> {
+        let mut revoked = BTreeSet::new();
+        if self.mode == "revoked" {
+            revoked.insert(MAINTAINER.into());
+        }
+        Ok(revoked)
+    }
+    fn cancellation(&self) -> &AtomicBool {
+        &self.cancellation
+    }
+
+    fn adapter(&self, call: &Call<'_>) -> Result<(&dyn Adapter, &OperationPin)> {
+        if let Some(provider) = call.provider {
+            return Ok((self, &self.pin.providers[provider]));
+        }
+        let pin = &self.pin.operations[call.operation];
+        if call.operation == LOCAL {
+            Ok((self.connector.as_ref().unwrap(), pin))
+        } else {
+            Ok((self, pin))
+        }
+    }
+    fn authorize(&self, _: &RunContext, call: &Call<'_>) -> Result<()> {
+        self.checks.set(self.checks.get() + 1);
+        // Admission checks the decision target and then the call. This third
+        // check is the launch veto after the reservation transaction commits.
+        if call.operation == REMOTE && self.mode == "before" && self.checks.get() == 3 {
+            self.pause("reserved");
+        }
+        Ok(())
+    }
+
+    fn decision(&self, prepared: &PreparedDecision) -> Result<Option<DecisionResponse>> {
+        if self.mode == "pending" {
+            return Ok(None);
+        }
+        let choice = if self.mode == "deny" { "no" } else { "ok" };
+        Ok(Some(DecisionResponse {
+            choice: choice.into(),
+            receipt: signed(prepared, choice, |bytes| {
+                vec![proof(MAINTAINER, &SigningKey::from_bytes(&[4; 32]), bytes)]
+            }),
+        }))
+    }
+}
+
+impl Adapter for TestHost<'_> {
+    fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> Result<Value> {
+        if call.operation == PROVIDER {
+            assert_eq!(call.provider, Some("local"));
+            assert_eq!(call.pin.ceiling.tokens, 2);
+            assert_eq!(call.arguments["context"]["include"], json!(["hello"]));
+            assert_eq!(call.arguments["context"]["max_tokens"], 2);
+            assert_eq!(call.frame.as_str(), "fk1:first");
+            fs::write(
+                self.dir.join("provider_call"),
+                effect.idempotency_key.as_bytes(),
+            )
+            .unwrap();
+            return Ok(json!({"blockers": 0, "summary": "fixture"}));
+        }
+        assert_eq!(call.operation, REMOTE);
+        assert_eq!(call.frame.as_str(), "fk1:tag");
+        assert_eq!(call.arguments, &json!({"repo": REPO, "sha": SHA}));
+        assert_eq!(effect.key.authority_instance_id, "fixture-authority");
+        let mut calls = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(self.dir.join("calls"))
+            .unwrap();
+        writeln!(calls, "{}", effect.idempotency_key).unwrap();
+        calls.sync_all().unwrap();
+        if self.mode == "unknown" {
+            self.pause("dispatched");
+        }
+        let mut committed = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.dir.join("commit"))
+            .unwrap();
+        let result = json!({"commit_sha": SHA});
+        serde_json::to_writer(
+            &mut committed,
+            &json!({"identity": effect.idempotency_key, "result": result}),
+        )
+        .unwrap();
+        committed.sync_all().unwrap();
+        if self.mode == "after" {
+            self.pause("committed");
+        }
+        Ok(result)
+    }
+
+    fn reconcile(&self, _: &Call<'_>, effect: &EffectRequest) -> Result<Observation> {
+        let bytes = match fs::read(self.dir.join("commit")) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Observation::Unknown);
+            }
+            Err(err) => panic!("{err}"),
+        };
+        let record: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(record["identity"], effect.idempotency_key);
+        Ok(Observation::Completed(record["result"].clone()))
+    }
+}
+
+fn execute(
+    program: &Program,
+    store: &mut Store,
+    host: &TestHost<'_>,
+    operation: &str,
+) -> Result<RunOutcome> {
+    let (inputs, policy) = bindings(operation);
+    program.execute(store, "run_reference", &inputs, &policy, host.pin, host)
+}
+
+fn child(dir: &Path, mode: &str) -> Child {
+    Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "execution::crash_worker", "--nocapture"])
+        .env("AFL_EXEC_FIXTURE", dir)
+        .env("AFL_EXEC_MODE", mode)
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn crash_worker() {
+    let Some(dir) = std::env::var_os("AFL_EXEC_FIXTURE") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    let mode = std::env::var("AFL_EXEC_MODE").unwrap();
+    let pin = pin(REMOTE, 2);
+    let host = TestHost::new(dir, &pin, &mode);
+    let program = pinned(dir, None);
+    let mut store = Store::open(dir.join("store.sqlite")).unwrap();
+    let result = execute(&program, &mut store, &host, REMOTE);
+    match (mode.as_str(), result) {
+        ("observe", Err(ReduceError::UnknownOutcome(frame))) => assert_eq!(frame, "fk1:tag"),
+        ("resume" | "late", Ok(RunOutcome::Succeeded(output))) => {
+            assert_eq!(output, json!({"commit_sha": SHA}))
+        }
+        ("resume", Err(ReduceError::UnknownOutcome(frame))) => assert_eq!(frame, "fk1:tag"),
+        (_, result) => panic!("{mode}: {result:?}"),
+    }
+}
+
+fn kill_at(dir: &Path, mode: &str, marker: &str) {
+    let mut worker = child(dir, mode);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !dir.join(marker).exists() {
+        let status = worker.try_wait().unwrap();
+        assert!(
+            status.is_none(),
+            "worker exited before {marker}: {status:?}"
+        );
+        if Instant::now() >= deadline {
+            worker.kill().unwrap();
+            worker.wait().unwrap();
+            panic!("worker did not reach {marker}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    worker.kill().unwrap();
+    assert_eq!(worker.wait().unwrap().signal(), Some(nix::libc::SIGKILL));
+}
+
+fn assert_remote(dir: &Path, calls: usize, committed: bool) {
+    let actual = fs::read_to_string(dir.join("calls")).map_or(0, |s| s.lines().count());
+    assert_eq!(actual, calls);
+    assert_eq!(dir.join("commit").is_file(), committed);
+}
+
+#[test]
+fn fresh_processes_resume_after_reservation_and_reconcile_after_commit() {
+    let dir = tempdir().unwrap();
+    let pin = pin(REMOTE, 2);
+    let path = dir.path();
+    // Exercise signed admission and durable dispatch on a real, upgraded Stage 0 Store.
+    let store_path = path.join("store.sqlite");
+    let base = rusqlite::Connection::open(&store_path).unwrap();
+    fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
+    base.execute_batch(include_str!("../../../../fixtures/afl-store/stage0.sql"))
+        .unwrap();
+    base.execute_batch(include_str!(
+        "../../../../fixtures/afl-store/stage0-data.sql"
+    ))
+    .unwrap();
+    base.pragma_update(None, "journal_mode", "WAL").unwrap();
+    drop(base);
+    let (_, store) = setup(path, REMOTE_SOURCE, REMOTE, &pin);
+    drop(store);
+
+    kill_at(path, "before", "reserved");
+    assert_remote(path, 0, false);
+    let store = Store::open(path.join("store.sqlite")).unwrap();
+    let key = store
+        .current_decision_key(
+            "run_reference",
+            &FrameKey::new("fk1:approve").unwrap(),
+            "approve",
+        )
+        .unwrap()
+        .unwrap();
+    let (prepared, disposition) = approval::inspect(&store, &key).unwrap();
+    let DecisionStatus::Consumed { effect, .. } = &disposition else {
+        panic!("reservation did not consume the signed decision");
+    };
+    let receipt = approval::inspect_receipt(&store, &key).unwrap().unwrap();
+    let (request, state) = store.effect(effect).unwrap().unwrap();
+    assert_eq!(state, EffectState::Reserved);
+    assert_eq!(
+        receipt.canonical_preimage_jcs.as_bytes(),
+        prepared.signing_bytes("ok").unwrap()
+    );
+    drop(store);
+
+    kill_at(path, "after", "committed");
+    assert_remote(path, 1, true);
+    let mut first = child(path, "late");
+    let mut second = child(path, "late");
+    assert!(first.wait().unwrap().success());
+    assert!(second.wait().unwrap().success());
+    assert_remote(path, 1, true);
+    let store = Store::open(path.join("store.sqlite")).unwrap();
+    assert_eq!(approval::inspect(&store, &key).unwrap().1, disposition);
+    assert_eq!(
+        approval::inspect_receipt(&store, &key)
+            .unwrap()
+            .unwrap()
+            .canonical_preimage_jcs,
+        receipt.canonical_preimage_jcs
+    );
+    assert_eq!(store.effect(effect).unwrap().unwrap().0, request);
+    assert_eq!(store.run("closed").unwrap().unwrap().bytes, [1, 2]);
+    assert_eq!(store.run("current").unwrap().unwrap().bytes, [3, 4]);
+    assert!(
+        store
+            .checkpoint("run_reference", &FrameKey::new("fk1:tag").unwrap())
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn concurrent_resume_sends_one_call_and_keeps_unresolved_outcomes_explicit() {
+    let dir = tempdir().unwrap();
+    let pin = pin(REMOTE, 2);
+    let path = dir.path();
+    let (program, store) = setup(path, REMOTE_SOURCE, REMOTE, &pin);
+    drop(store);
+
+    let mut first = child(path, "resume");
+    let mut second = child(path, "resume");
+    assert!(first.wait().unwrap().success());
+    assert!(second.wait().unwrap().success());
+    assert_remote(path, 1, true);
+
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let (_, store) = setup(path, REMOTE_SOURCE, REMOTE, &pin);
+    drop(store);
+    kill_at(path, "unknown", "dispatched");
+    assert!(child(path, "observe").wait().unwrap().success());
+    assert_remote(path, 1, false);
+    let store = Store::open(path.join("store.sqlite")).unwrap();
+    let key = store
+        .current_decision_key(
+            "run_reference",
+            &FrameKey::new("fk1:approve").unwrap(),
+            "approve",
+        )
+        .unwrap()
+        .unwrap();
+    let DecisionStatus::Consumed { effect, .. } = approval::inspect(&store, &key).unwrap().1 else {
+        panic!("the reservation must retain its approval use");
+    };
+    assert_eq!(
+        store.effect(&effect).unwrap().unwrap().1,
+        EffectState::Ambiguous
+    );
+    assert!(
+        store
+            .checkpoint("run_reference", &FrameKey::new("fk1:tag").unwrap())
+            .unwrap()
+            .is_none()
+    );
+    drop(program);
+}
+
+#[test]
+fn pin_budget_deadline_and_signed_denial_refuse_before_dispatch() {
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let limited = pin(REMOTE, 1);
+    let (program, mut store) = setup(path, REMOTE_SOURCE, REMOTE, &limited);
+    let changed_source = pinned(
+        path,
+        Some(&REMOTE_SOURCE.replace("Tag declined", "Changed source")),
+    );
+    let host = TestHost::new(path, &limited, "resume");
+    assert!(matches!(
+        execute(&changed_source, &mut store, &host, REMOTE),
+        Err(ReduceError::PinMismatch)
+    ));
+    let changed = pin(REMOTE, 2);
+    let host = TestHost::new(path, &changed, "resume");
+    assert!(matches!(
+        execute(&program, &mut store, &host, REMOTE),
+        Err(ReduceError::PinMismatch)
+    ));
+    let host = TestHost::new(path, &limited, "elapsed");
+    assert!(matches!(
+        execute(&program, &mut store, &host, REMOTE),
+        Err(ReduceError::Deadline)
+    ));
+    let host = TestHost::new(path, &limited, "pending");
+    assert!(matches!(
+        execute(&program, &mut store, &host, REMOTE),
+        Err(ReduceError::DecisionRequired(_))
+    ));
+    let host = TestHost::new(path, &limited, "resume");
+    assert!(matches!(
+        execute(&program, &mut store, &host, REMOTE),
+        Err(ReduceError::Store(afl_engine::storage::Error::Budget))
+    ));
+    let key = store
+        .current_decision_key(
+            "run_reference",
+            &FrameKey::new("fk1:approve").unwrap(),
+            "approve",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        approval::inspect(&store, &key).unwrap().1,
+        DecisionStatus::Pending
+    );
+    let host = TestHost::new(path, &limited, "revoked");
+    assert!(matches!(
+        execute(&program, &mut store, &host, REMOTE),
+        Err(ReduceError::Approval(approval::Error::Excluded))
+    ));
+    assert_remote(path, 0, false);
+
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let (program, mut store) = setup(path, REMOTE_SOURCE, REMOTE, &limited);
+    let host = TestHost::new(path, &limited, "deny");
+    assert_eq!(
+        execute(&program, &mut store, &host, REMOTE).unwrap(),
+        RunOutcome::Cancelled("Tag declined".into())
+    );
+    let key = store
+        .current_decision_key(
+            "run_reference",
+            &FrameKey::new("fk1:approve").unwrap(),
+            "approve",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        approval::inspect(&store, &key).unwrap().1,
+        DecisionStatus::Denied
+    );
+    assert!(approval::inspect_receipt(&store, &key).unwrap().is_some());
+    assert_remote(path, 0, false);
+}
+
+#[test]
+fn actual_local_connector_advances_compiled_call_if_confinement_is_available() {
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let pin = pin(LOCAL, 2);
+    let (program, mut store) = setup(path, LOCAL_SOURCE, LOCAL, &pin);
+    let worker = path.join("worker");
+    let workspace = std::env::var_os("AF_WORKSPACE_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    assert!(
+        Command::new("cc")
+            .arg(workspace.join("crates/afl-engine/tests/approval/connector.c"))
+            .arg("-o")
+            .arg(&worker)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let arguments = json!({
+        "type": "object", "additionalProperties": false,
+        "required": ["recipient", "message"],
+        "properties": {"recipient": {"type": "array"}, "message": {"const": "fixture"}}
+    });
+    let schema_id = schema_digest(&json!({})).unwrap();
+    let mut host = TestHost::new(path, &pin, "local");
+    host.connector = Some(
+        Connector::new(
+            worker,
+            protocol::Protocol::rc1(schema_id.clone(), schema_id).unwrap(),
+            [Operation::new(
+                protocol::ToolDescriptor {
+                    name: LOCAL.into(),
+                    args_schema_digest: schema_digest(&arguments).unwrap(),
+                    args_schema: arguments.as_object().unwrap().clone(),
+                    effect_class: protocol::EffectClass::Pure,
+                    max_result_bytes: 2,
+                },
+                &json!({"type": "object", "additionalProperties": false}),
+            )
+            .unwrap()],
+        )
+        .unwrap(),
+    );
+    let outcome = execute(&program, &mut store, &host, LOCAL);
+    let frame = FrameKey::new("fk1:print").unwrap();
+    if matches!(
+        &outcome,
+        Err(ReduceError::UncertainDispatch { source, .. })
+            if matches!(source.as_ref(), ReduceError::Connector(af_connector::Error::ConfinementUnavailable))
+    ) {
+        #[cfg(target_os = "macos")]
+        {
+            let probe = Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-p",
+                    r#"(version 1)(deny default)(allow process-exec (literal "/usr/bin/true"))"#,
+                    "/usr/bin/true",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none()
+                    && !probe.status.success()
+                    && String::from_utf8_lossy(&probe.stderr)
+                        .contains("sandbox_apply: Operation not permitted"),
+                "required confined connector launch failed: {outcome:?}; probe: {}",
+                String::from_utf8_lossy(&probe.stderr)
+            );
+        }
+        eprintln!("The host refused process confinement. The call stayed uncheckpointed.");
+        assert!(store.checkpoint("run_reference", &frame).unwrap().is_none());
+    } else {
+        assert_eq!(
+            outcome.unwrap(),
+            RunOutcome::Succeeded(json!({"ran": true}))
+        );
+        assert!(store.checkpoint("run_reference", &frame).unwrap().is_some());
+    }
+}
+
+#[test]
+fn compiled_provider_uses_pinned_ceiling_and_reserves_across_frames() {
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let mut pin = pin(PROVIDER, 3);
+    let mut provider = pin.operations.remove(PROVIDER).unwrap();
+    provider.kind = DispatchKind::Provider;
+    pin.providers.insert("local".into(), provider);
+
+    let (program, mut store) = setup(path, PROVIDER_SOURCE, PROVIDER, &pin);
+    let host = TestHost::new(path, &pin, "provider");
+    assert!(matches!(
+        execute(&program, &mut store, &host, PROVIDER),
+        Err(ReduceError::Store(afl_engine::storage::Error::Budget))
+    ));
+    assert!(path.join("provider_call").is_file());
+    for (frame, completed) in [("fk1:first", true), ("fk1:second", false)] {
+        assert_eq!(
+            store
+                .checkpoint("run_reference", &FrameKey::new(frame).unwrap())
+                .unwrap()
+                .is_some(),
+            completed
+        );
+    }
+}

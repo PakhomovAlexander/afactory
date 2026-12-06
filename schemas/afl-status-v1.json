@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-status:1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "run_id",
+    "workflow_id",
+    "pin_digest",
+    "status",
+    "active_frames",
+    "pending_decisions"
+  ],
+  "properties": {
+    "schema": {
+      "const": "afl/status@1"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "workflow_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "pin_digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "status": {
+      "enum": [
+        "running",
+        "waiting_decision",
+        "waiting_monitor",
+        "suspended_call",
+        "succeeded",
+        "cancelled",
+        "escalated",
+        "failed"
+      ]
+    },
+    "reason": {
+      "type": "string"
+    },
+    "error_code": {
+      "type": "string"
+    },
+    "active_frames": {
+      "type": "array",
+      "items": {
+        "pattern": "^fk1:.+",
+        "type": "string"
+      },
+      "uniqueItems": true
+    },
+    "pending_decisions": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:af:schema:afl-decision:3"
+      }
+    },
+    "outputs": {
+      "type": "object"
+    }
+  }
+}

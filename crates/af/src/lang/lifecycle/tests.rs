@@ -1,0 +1,1811 @@
+use std::{
+    io::Write,
+    process::{Child, Command, Output, Stdio},
+};
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ed25519_dalek::{Signer, SigningKey};
+
+use super::*;
+
+const STARTER: &str = "principal:starter";
+const APPROVER: &str = "principal:approver";
+const SIMPLE: &str = r#"afl 1
+workflow simple {
+  inputs { count: Int<1..4> }
+  let next = in.count + 1
+  outputs { value: next }
+}
+"#;
+const DECISION: &str = r#"afl 1
+workflow gated {
+  inputs { content: ArtifactRef, checksum: Digest }
+  limits { max_wall: 2h, max_active_wall: 1h }
+  step allow = decide(choice: ["yes", "no"], authorized_choices: ["yes"], quorum: 1 of policy.reviewers, expires: 1h, bind: [in.content, in.checksum])
+  outputs { complete: true }
+}
+"#;
+
+#[test]
+fn fixture_process() {
+    let Some(args) = std::env::var_os("AF_TEST_AFL_ARGS") else {
+        return;
+    };
+    let args: Vec<String> = serde_json::from_str(args.to_str().unwrap()).unwrap();
+    crate::cli_main(["af".to_owned()].into_iter().chain(args).map(Into::into));
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    starter: SigningKey,
+    approver: SigningKey,
+    root: SigningKey,
+}
+
+fn public(key: &SigningKey) -> String {
+    format!(
+        "ed25519:{}",
+        af_contracts::hex::encode(key.verifying_key().as_bytes())
+    )
+}
+
+fn sign(key: &SigningKey, bytes: &[u8]) -> String {
+    format!(
+        "ed25519:{}",
+        URL_SAFE_NO_PAD.encode(key.sign(bytes).to_bytes())
+    )
+}
+
+fn validator(name: &str) -> jsonschema::Validator {
+    let root = std::env::var_os("AF_WORKSPACE_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    let read = |name: &str| -> Value {
+        serde_json::from_slice(&fs::read(root.join(format!("schemas/afl-{name}.json"))).unwrap())
+            .unwrap()
+    };
+    let registry = ["decision-v3", "decision-preimage-v3"]
+        .into_iter()
+        .fold(jsonschema::Registry::new(), |registry, name| {
+            let value = read(name);
+            let id = value["$id"].as_str().unwrap().to_owned();
+            registry.add(id, value).unwrap()
+        })
+        .prepare()
+        .unwrap();
+    jsonschema::options()
+        .with_registry(&registry)
+        .build(&read(name))
+        .unwrap()
+}
+
+fn validate(name: &str, value: &Value) {
+    assert!(validator(name).is_valid(value), "{name}: {value}");
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let fixture = Self {
+            dir: tempfile::tempdir().unwrap(),
+            starter: SigningKey::from_bytes(&[7; 32]),
+            approver: SigningKey::from_bytes(&[8; 32]),
+            root: SigningKey::from_bytes(&[9; 32]),
+        };
+        fixture.host(false, &[]);
+        fixture.write(
+            "env.toml",
+            "schema = \"afl-env/1\"\n[runtime]\nmax_slew_ppm = 100\n",
+        );
+        fixture.write("policy.toml", "schema = \"afl/policy@9\"\n");
+        let heading = format!(
+            r#"
+schema = "afl-trust/1"
+serial = 1
+expires_at = "2099-01-01T00:00:00Z"
+
+[principals."{STARTER}"]
+pubkey = "{}"
+[principals."{APPROVER}"]
+pubkey = "{}"
+[owners]
+reviewers = ["{APPROVER}"]
+[packages."@std/control@1"]
+allowed_ops = ["decide"]
+allowed_effect_classes = ["pure"]
+
+[packages."@af/git@1"]
+allowed_ops = ["tag", "open_pr"]
+allowed_effect_classes = ["reconcilable_mutation"]
+
+[packages."@af/github@2"]
+allowed_ops = ["fetch_issue"]
+allowed_effect_classes = ["read_only"]
+
+[packages."@std/notify@1"]
+allowed_ops = ["send"]
+allowed_effect_classes = ["idempotent_notify"]
+
+[packages."@std/agent@1"]
+allowed_ops = ["run"]
+allowed_effect_classes = ["sandbox_exec"]
+"#,
+            public(&fixture.starter),
+            public(&fixture.approver)
+        );
+        let mut body = heading;
+        for workflow in ["simple", "gated", "unavailable", "publish"] {
+            use std::fmt::Write as _;
+            let operations = match workflow {
+                "publish" => r#"["@af/git@1.tag@1"]"#,
+                "gated" => r#"["@std/control@1.decide@1", "@af/git@1.open_pr@1"]"#,
+                "unavailable" => {
+                    r#"["@std/notify@1.send@1", "@std/control@1.decide@1", "@std/agent@1.run@1", "@af/github@2.fetch_issue@2"]"#
+                }
+                _ => r#"["@std/control@1.decide@1"]"#,
+            };
+            writeln!(
+                body,
+                r#"
+[workflows.{workflow}]
+repositories = ["local/example"]
+allowed_ops = {operations}
+allow_self_approval = false
+quorum_group = "reviewers"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+"#
+            )
+            .unwrap();
+        }
+        fixture.sign_trust(&body);
+        fixture
+    }
+
+    fn sign_trust(&self, body: &str) {
+        let preimage = VerifiedTrust::signing_bytes(body).unwrap();
+        let signature = sign(&self.root, &preimage);
+        self.write("trust.toml", &format!(
+            "root_signatures = [{{signer = \"root\", signature = \"{signature}\"}}]\npolicy_admin_signatures = [{{signer = \"root\", signature = \"{signature}\"}}]\n{body}"
+        ));
+    }
+
+    fn host(&self, unsafe_local: bool, revoked: &[&str]) {
+        self.write(
+            "host.toml",
+            &format!(
+                r#"
+allow_unsafe_local_trust = {unsafe_local}
+revoked_principals = {revoked:?}
+[actors]
+"{}" = "{STARTER}"
+[anchor]
+minimum_serial = 1
+[anchor.roots]
+threshold = 1
+[anchor.roots.keys]
+root = "{}"
+[anchor.policy_admins]
+threshold = 1
+[anchor.policy_admins.keys]
+root = "{}"
+"#,
+                nix::unistd::geteuid().as_raw(),
+                public(&self.root),
+                public(&self.root)
+            ),
+        );
+    }
+
+    fn write(&self, path: &str, bytes: &str) {
+        fs::write(self.dir.path().join(path), bytes).unwrap();
+    }
+
+    fn run(&self, args: &[&str], stdin: Option<&Value>) -> Output {
+        self.run_until(args, stdin, false)
+    }
+
+    fn run_until(&self, args: &[&str], stdin: Option<&Value>, stop_after_decision: bool) -> Output {
+        let mut child = self.spawn(args, stdin.is_some(), stop_after_decision);
+        if let Some(stdin) = stdin {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&serde_json::to_vec(stdin).unwrap())
+                .unwrap();
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    fn spawn(&self, args: &[&str], has_stdin: bool, stop_after_decision: bool) -> Child {
+        let argv: Vec<_> = ["lang"]
+            .into_iter()
+            .chain(args.iter().copied())
+            .chain(["--json"])
+            .collect();
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--nocapture",
+                "--format",
+                "terse",
+                "--exact",
+                "lang::lifecycle::tests::fixture_process",
+            ])
+            .env("AF_TEST_AFL_ARGS", serde_json::to_string(&argv).unwrap())
+            .env("AF_TEST_AFL_HOST_FILE", self.dir.path().join("host.toml"))
+            .env(
+                "AF_TEST_AFL_STOP_AFTER_DECISION",
+                if stop_after_decision { "1" } else { "0" },
+            )
+            .env("HOME", self.dir.path())
+            .env("XDG_STATE_HOME", self.dir.path().join("state"))
+            .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
+            .env("XDG_CACHE_HOME", self.dir.path().join("cache"))
+            .env("XDG_DATA_HOME", self.dir.path().join("data"))
+            .current_dir(self.dir.path())
+            .stdin(if has_stdin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn json(&self, args: &[&str], code: i32, stdin: Option<&Value>) -> Value {
+        let output = self.run(args, stdin);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{args:?}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (_, document) = stdout
+            .split_once("\n{")
+            .unwrap_or_else(|| panic!("expected JSON from {args:?}: {stdout}"));
+        serde_json::from_str(&format!("{{{document}")).unwrap()
+    }
+
+    fn pin(&self, source: &str, policy: bool) -> String {
+        self.write("pipeline.afl", source);
+        self.json(&["pkg", "lock", "pipeline.afl"], 0, None);
+        let mut args = vec![
+            "pin",
+            "pipeline.afl",
+            "--env",
+            "env.toml",
+            "--trust",
+            "trust.toml",
+        ];
+        if policy {
+            args.extend(["--policy", "policy.toml"]);
+        }
+        let pinned = self.json(&args, 0, None);
+        validate("pin-v1", &pinned["pin"]);
+        pinned["pin_digest"].as_str().unwrap().into()
+    }
+
+    fn requester_challenge(&self, pin: &str) -> Value {
+        self.json(
+            &[
+                "auth-challenge",
+                pin,
+                "--inputs",
+                "inputs.json",
+                "--on-behalf-of",
+                STARTER,
+            ],
+            0,
+            None,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn signed_args<'a>(pin: &'a str, challenge: &'a Value, proof: &'a str) -> [&'a str; 10] {
+        [
+            "start",
+            pin,
+            "--inputs",
+            "inputs.json",
+            "--on-behalf-of",
+            STARTER,
+            "--requester-nonce",
+            challenge["nonce"].as_str().unwrap(),
+            "--requester-signature",
+            proof,
+        ]
+    }
+}
+
+#[test]
+fn signed_requester_and_structural_result_survive_fresh_processes() {
+    let f = Fixture::new();
+    let pin = f.pin(SIMPLE, false);
+    f.write("inputs.json", r#"{"count":3}"#);
+    let challenge = f.requester_challenge(&pin);
+    validate("auth-challenge-v1", &challenge);
+    let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+    let preimage: Value = serde_json::from_str(canonical).unwrap();
+    validate("auth-challenge-preimage-v1", &preimage);
+    assert!(!validator("auth-challenge-v1").is_valid(&preimage));
+    assert!(!validator("auth-challenge-preimage-v1").is_valid(&challenge));
+    assert_eq!(challenge["sha256"], digest(canonical.as_bytes()));
+    assert_eq!(challenge["nonce"], preimage["nonce"]);
+    assert_eq!(challenge["pin_digest"], preimage["run"]["pin_digest"]);
+    assert_eq!(challenge["inputs_digest"], preimage["run"]["inputs_digest"]);
+    assert_eq!(challenge["on_behalf_of"], preimage["run"]["on_behalf_of"]);
+    assert_eq!(
+        challenge["expires_at_ms"].to_string(),
+        preimage["expires_at_ms"]["$i64"].as_str().unwrap()
+    );
+    let bytes = challenge["canonical_preimage_jcs"]
+        .as_str()
+        .unwrap()
+        .as_bytes();
+    assert_eq!(challenge["sha256"], digest(bytes));
+    let nonce = challenge["nonce"].as_str().unwrap();
+    let proof = sign(&f.starter, bytes);
+    let wrong = sign(&f.approver, bytes);
+    let start = |signature| {
+        [
+            "start",
+            &pin,
+            "--inputs",
+            "inputs.json",
+            "--on-behalf-of",
+            STARTER,
+            "--requester-nonce",
+            nonce,
+            "--requester-signature",
+            signature,
+        ]
+    };
+    f.json(&start(&wrong), 3, None);
+    f.write("inputs.json", r#"{ "count": 3 }"#);
+    f.json(&start(&proof), 3, None);
+    f.write("inputs.json", r#"{"count":3}"#);
+    f.json(
+        &[
+            "start",
+            &pin,
+            "--inputs",
+            "inputs.json",
+            "--inputs-signature",
+            &wrong,
+        ],
+        3,
+        None,
+    );
+    let started = f.json(&start(&proof), 0, None);
+    validate("status-v1", &started);
+    assert_eq!(started["schema"], "afl/status@1");
+    assert_eq!(started["workflow_id"], "simple");
+    assert_eq!(started["active_frames"], json!([]));
+    assert_eq!(started["pending_decisions"], json!([]));
+    assert_eq!(started["status"], "succeeded");
+    assert_eq!(started["outputs"], json!({"value": 4}));
+    f.json(&start(&proof), 3, None);
+    fs::remove_file(f.dir.path().join("inputs.json")).unwrap();
+    let run = started["run_id"].as_str().unwrap();
+    for command in ["status", "wait", "resume"] {
+        assert_eq!(f.json(&[command, run], 0, None), started);
+    }
+    f.host(false, &[STARTER]);
+    f.json(&["resume", run], 3, None);
+    f.host(false, &[]);
+    f.write(
+        "env.toml",
+        "schema = \"afl-env/1\"\n[runtime]\nmax_slew_ppm = 200\n",
+    );
+    f.json(&["resume", run], 3, None);
+}
+
+// The fixture uses only ASCII object keys and the signed encoding has no JSON numbers.
+fn fixture_jcs(value: &Value) -> String {
+    match value {
+        Value::Object(fields) => {
+            let mut fields: Vec<_> = fields.iter().collect();
+            fields.sort_by_key(|(key, _)| key.as_str());
+            let entries = fields
+                .into_iter()
+                .map(|(key, value)| {
+                    assert!(key.is_ascii());
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(key).unwrap(),
+                        fixture_jcs(value)
+                    )
+                })
+                .collect::<Vec<_>>();
+            format!("{{{}}}", entries.join(","))
+        }
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(fixture_jcs).collect::<Vec<_>>().join(",")
+        ),
+        Value::Number(_) => panic!("signed AFL integers must be tagged"),
+        scalar => scalar.to_string(),
+    }
+}
+
+#[test]
+fn published_inspection_example_reconstructs_the_frozen_signing_bytes() {
+    let example: Value = serde_json::from_str(include_str!(
+        "../../../../../fixtures/afl-approval/decision.json"
+    ))
+    .unwrap();
+    validate("decision-v3", &example);
+    let choices = example["choice_preimages"].as_object().unwrap();
+    for (name, entry) in choices {
+        let preimage = &entry["canonical_jcs_object"];
+        assert_eq!(preimage["choice"].as_str(), Some(name.as_str()));
+        assert_eq!(entry["sha256"], digest(fixture_jcs(preimage).as_bytes()));
+    }
+    assert_eq!(
+        fixture_jcs(&choices["open_pr"]["canonical_jcs_object"]).as_bytes(),
+        include_bytes!("../../../../../fixtures/afl-approval/decision-preimage.jcs"),
+    );
+    validate(
+        "status-v1",
+        &json!({
+            "schema": "afl/status@1",
+            "run_id": example["run_id"],
+            "workflow_id": "reference",
+            "pin_digest": example["pin_digest"],
+            "status": "waiting_decision",
+            "active_frames": [example["frame_key"]],
+            "pending_decisions": [example],
+        }),
+    );
+}
+
+#[test]
+fn waiting_decisions_apply_signed_approval_and_retain_signed_denial() {
+    let f = Fixture::new();
+    let checksum = digest(b"fixture");
+    let content = format!("artifact:{checksum}@text/plain:7");
+    f.write(
+        "inputs.json",
+        &json!({"content": content, "checksum": checksum}).to_string(),
+    );
+    let pin = f.pin(DECISION, true);
+    for (choice, signed_start) in [("yes", false), ("no", false), ("yes", true), ("no", true)] {
+        let start = ["start", &pin, "--inputs", "inputs.json"];
+        let started = if signed_start {
+            let challenge = f.requester_challenge(&pin);
+            let preimage = challenge["canonical_preimage_jcs"].as_str().unwrap();
+            let signature = sign(&f.starter, preimage.as_bytes());
+            let mut args = start.to_vec();
+            args.extend([
+                "--on-behalf-of",
+                STARTER,
+                "--requester-nonce",
+                challenge["nonce"].as_str().unwrap(),
+                "--requester-signature",
+                &signature,
+            ]);
+            f.json(&args, 0, None)
+        } else {
+            f.json(&start, 0, None)
+        };
+        validate("status-v1", &started);
+        assert_eq!(started["schema"], "afl/status@1");
+        assert_eq!(started["workflow_id"], "gated");
+        assert_eq!(started["pin_digest"], pin);
+        assert_eq!(started["status"], "waiting_decision");
+        assert_eq!(started["active_frames"], json!(["fk1:allow"]));
+        let run = started["run_id"].as_str().unwrap();
+        for command in ["status", "wait", "resume"] {
+            assert_eq!(f.json(&[command, run], 0, None), started);
+        }
+        let inspect = ["decide", run, "--step", "allow", "--inspect"];
+        let inspected = f.json(&inspect, 0, None);
+        validate("decision-v3", &inspected);
+        assert_eq!(started["pending_decisions"], json!([inspected]));
+        assert_eq!(inspected["schema"], "afl/decision@3");
+        assert_eq!(inspected["run_id"], run);
+        assert_eq!(inspected["step_path"], "allow");
+        assert_eq!(inspected["frame_key"], "fk1:allow");
+        assert_eq!(
+            inspected["authority"]["quorum"],
+            json!({"group": "reviewers", "k": 1})
+        );
+        assert_eq!(inspected["authorized_choices"], json!(["yes"]));
+        assert_eq!(inspected["consumer_op_id"], "@std/control@1.decide@1");
+        assert_eq!(inspected["state"], "pending");
+        assert_eq!(inspected["received_principals"], json!([]));
+        assert_eq!(inspected["excluded_principals"], json!([STARTER]));
+        assert!(inspected.get("signed_preimage_sha256").is_none());
+        let mut show_diff = inspect.to_vec();
+        show_diff.push("--show-diff");
+        f.json(&show_diff, 3, None);
+
+        let args: Value =
+            serde_json::from_str(inspected["consumer_args_jcs"].as_str().unwrap()).unwrap();
+        let bindings = args["business_args"]["bindings"].as_array().unwrap();
+        assert_eq!(bindings.len(), 2);
+        assert!(bindings.contains(&json!({"$artifact_ref": content})));
+        assert!(bindings.contains(&json!({"$digest": checksum})));
+        let choices = inspected["choice_preimages"].as_object().unwrap();
+        assert_eq!(choices.len(), 2);
+        for offered in ["yes", "no"] {
+            let item = &choices[offered];
+            let object = &item["canonical_jcs_object"];
+            assert_eq!(object["choice"], offered);
+            assert_eq!(object["run_id"], run);
+            assert_eq!(object["nonce"], inspected["nonce"]);
+            assert_eq!(object["pin_digest"], pin);
+            assert_eq!(
+                object["consumer_binding"]["args_jcs"],
+                inspected["consumer_args_jcs"]
+            );
+            assert_eq!(item["sha256"], digest(fixture_jcs(object).as_bytes()));
+        }
+        let preimage = fixture_jcs(&choices[choice]["canonical_jcs_object"]);
+        let receipt = json!({
+            "schema": "afl/signed-decision@3",
+            "canonical_preimage_jcs": preimage,
+            "signatures": [{"signer": APPROVER, "signature": sign(&f.approver, preimage.as_bytes())}],
+        });
+        let submit = ["decide", run, "--step", "allow", "--choice", choice];
+        let mut bad = receipt.clone();
+        bad["signatures"][0]["signature"] = json!(sign(&f.starter, preimage.as_bytes()));
+        f.json(&submit, 3, Some(&bad));
+        f.host(false, &[APPROVER]);
+        f.json(&submit, 3, Some(&receipt));
+        let revoked = f.json(&inspect, 0, None);
+        assert_eq!(revoked["state"], "pending");
+        assert_eq!(revoked["excluded_principals"], json!([APPROVER, STARTER]));
+        assert_eq!(revoked["received_principals"], json!([]));
+        assert_eq!(revoked["choice_preimages"], inspected["choice_preimages"]);
+        f.host(false, &[]);
+
+        let result = f.json(&submit, 0, Some(&receipt));
+        validate("status-v1", &result);
+        assert_eq!(result["active_frames"], json!([]));
+        assert_eq!(result["pending_decisions"], json!([]));
+        if choice == "yes" {
+            assert_eq!(result["status"], "succeeded");
+            assert_eq!(result["outputs"], json!({"complete": true}));
+        } else {
+            assert_eq!(result["status"], "cancelled");
+            assert_eq!(result["reason"], "approval declined");
+            assert!(result.get("outputs").is_none());
+        }
+        for command in ["status", "wait", "resume"] {
+            assert_eq!(f.json(&[command, run], 0, None), result);
+        }
+        f.json(&submit, 3, Some(&receipt));
+
+        let store = Store::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+        let key = afl_engine::storage::DecisionKey {
+            run_id: run.into(),
+            frame: FrameKey::new("fk1:allow").unwrap(),
+            step_id: "allow".into(),
+            nonce: inspected["nonce"].as_str().unwrap().into(),
+        };
+        let saved = approval::inspect_receipt(&store, &key).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(saved).unwrap(), receipt);
+        let (settled, disposition) =
+            approval::inspect_decision(&store, &key, &Default::default()).unwrap();
+        assert_eq!(
+            disposition == afl_engine::storage::DecisionStatus::Denied,
+            choice == "no"
+        );
+        validate("decision-v3", &settled);
+        assert_eq!(
+            settled["state"],
+            if choice == "yes" {
+                "approved"
+            } else {
+                "cancelled"
+            }
+        );
+        assert_eq!(settled["received_principals"], json!([APPROVER]));
+        assert_eq!(settled["signed_preimage_sha256"], choices[choice]["sha256"]);
+        let checkpoint = store.checkpoint(run, &terminal_frame()).unwrap().unwrap();
+        validate(
+            "cli-terminal-v1",
+            &serde_json::from_slice(&checkpoint).unwrap(),
+        );
+    }
+}
+
+#[test]
+fn resume_reuses_loop_checkpoints_and_settles_the_same_signed_local_effect() {
+    use afl_engine::storage::{DecisionStatus, EffectState};
+
+    let f = Fixture::new();
+    f.write("inputs.json", "{}");
+    f.write("policy.toml", "schema = \"afl/policy@9\"\nmax_rounds = 2\n");
+    let pin = f.pin(
+        r#"afl 1
+workflow gated {
+  policy { max_rounds: Int<1..3> }
+  limits { max_wall: 2h, max_active_wall: 1h }
+  step result = revise(initial: { number: 0 }, max_iterations: policy.max_rounds, on_exhaust: emit_state) state {
+    let next = state.number + 1
+    continue { number: next }
+  }
+  step allow = decide(choice: ["yes", "no"], authorized_choices: ["yes"], quorum: 1 of policy.reviewers, expires: 1h, bind: [result.number])
+  outputs { count: result.number }
+}
+"#,
+        true,
+    );
+    let started = f.json(&["start", &pin, "--inputs", "inputs.json"], 0, None);
+    assert_eq!(started["status"], "waiting_decision");
+    let run = started["run_id"].as_str().unwrap();
+    let path = f.dir.path().join("state/afl/runs.sqlite");
+    let frame = FrameKey::new("fk1:result@1/next").unwrap();
+    let store = Store::open(&path).unwrap();
+    let checkpoint = store.checkpoint(run, &frame).unwrap().unwrap();
+    drop(store);
+    assert_eq!(f.json(&["resume", run], 0, None), started);
+
+    let inspected = f.json(&["decide", run, "--step", "allow", "--inspect"], 0, None);
+    assert_eq!(inspected, started["pending_decisions"][0]);
+    let preimage = fixture_jcs(&inspected["choice_preimages"]["yes"]["canonical_jcs_object"]);
+    let receipt = json!({
+        "schema": "afl/signed-decision@3",
+        "canonical_preimage_jcs": preimage,
+        "signatures": [{"signer": APPROVER, "signature": sign(&f.approver, preimage.as_bytes())}],
+    });
+    let submit = ["decide", run, "--step", "allow", "--choice", "yes"];
+    let stopped = f.run_until(&submit, Some(&receipt), true);
+    assert_eq!(stopped.status.code(), Some(86), "{stopped:?}");
+
+    let duplicate = f.json(&submit, 3, Some(&receipt));
+    assert_eq!(
+        duplicate,
+        json!({
+            "schema": "af/error@2",
+            "command": "af lang decide",
+            "error": format!("{run}: decision is already settled"),
+            "exit_code": 3,
+        })
+    );
+
+    let store = Store::open(&path).unwrap();
+    let key = approval::waiting_decision(&store, run).unwrap().unwrap();
+    let (_, consumed) = store.decision(&key).unwrap().unwrap();
+    let DecisionStatus::Consumed { receipt_id, effect } = &consumed else {
+        panic!("decision not committed: {consumed:?}");
+    };
+    assert_eq!(key.nonce, inspected["nonce"]);
+    assert_eq!(receipt_id, &digest(preimage.as_bytes()));
+    assert_eq!(effect.effect_id, digest(key.nonce.as_bytes()));
+    let (request, state) = store.effect(effect).unwrap().unwrap();
+    assert_eq!(state, EffectState::Reserved);
+    assert!(store.checkpoint(run, &terminal_frame()).unwrap().is_none());
+    drop(store);
+
+    let resumed = f.json(&["resume", run], 0, None);
+    assert_eq!(resumed["run_id"], run);
+    assert_eq!(resumed["pin_digest"], pin);
+    assert_eq!(resumed["status"], "succeeded");
+    assert_eq!(resumed["outputs"], json!({"count": 2}));
+    assert_eq!(f.json(&["resume", run], 0, None), resumed);
+    f.json(&submit, 3, Some(&receipt));
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.decision(&key).unwrap().unwrap().1, consumed);
+    let saved = approval::inspect_receipt(&store, &key).unwrap().unwrap();
+    assert_eq!(serde_json::to_value(saved).unwrap(), receipt);
+    assert_eq!(
+        store.effect(effect).unwrap().unwrap(),
+        (
+            request,
+            EffectState::Completed(br#"{"choice":"yes"}"#.to_vec())
+        ),
+    );
+    assert_eq!(store.checkpoint(run, &frame).unwrap().unwrap(), checkpoint);
+    let db =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let counts: (i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM decisions WHERE run_id = ?1),
+                    (SELECT count(*) FROM effects WHERE run_id = ?1)",
+            [run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (1, 1));
+}
+
+#[test]
+fn show_diff_prints_only_the_exact_verified_patch_bytes() {
+    use afl_engine::approval::{Admission, Consumer, DecisionSpec, GitSubject, Quorum};
+
+    let f = Fixture::new();
+    let pin = f.pin(DECISION, true);
+    let state = State(f.dir.path().join("state/afl"));
+    let host: host::Host =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    let loaded = LoadedPin::reopen(&state, &pin, &host, false).ok().unwrap();
+    let checksum = digest(b"fixture");
+    let content = format!("artifact:{checksum}@text/plain:7");
+    let inputs = Inputs::parse(json!({"content": content, "checksum": checksum}).to_string())
+        .ok()
+        .unwrap();
+    state
+        .put("inputs", &inputs.id, inputs.bytes.as_bytes())
+        .ok()
+        .unwrap();
+    let context = loaded.context(&pin, &inputs, &host, None).ok().unwrap();
+    let mut store = state.store(true).ok().unwrap();
+    let time = now().ok().unwrap();
+    approval::admit_local_actor(
+        &mut store,
+        context.clone(),
+        &loaded.trust,
+        &host.revoked_principals,
+        time,
+    )
+    .unwrap();
+    let patch =
+        b"diff --git a/answer b/answer\n--- a/answer\n+++ b/answer\n@@ -1 +1 @@\n-\xff\n+answer\n";
+    let patch_id = digest(patch);
+    let prepared = approval::prepare(
+        &mut store,
+        &DecisionSpec {
+            run_id: context.run_id.clone(),
+            frame: FrameKey::new("fk1:allow").unwrap(),
+            step_id: "allow".into(),
+            expires_at_ms: time + 60_000,
+            choices: ["yes".into()].into(),
+            authorized_choices: ["yes".into()].into(),
+            quorum: Quorum {
+                group: "reviewers".into(),
+                k: 1,
+            },
+            require_groups: Default::default(),
+            all_of_groups: Default::default(),
+            exclude_principals: Default::default(),
+            prompt_digest: digest(b"review the patch"),
+            consumer: Consumer {
+                frame: FrameKey::new("fk1:publish").unwrap(),
+                op_id: "@af/git@1.open_pr@1".into(),
+                args: Default::default(),
+                git: Some(GitSubject {
+                    repository: context.repository,
+                    base: "a".repeat(40),
+                    head: "b".repeat(40),
+                    cumulative_diff_digest: patch_id.clone(),
+                    changed_paths: vec!["answer".into()],
+                }),
+            },
+        },
+        &Admission {
+            trust: &loaded.trust,
+            revoked: &host.revoked_principals,
+            now_ms: time,
+        },
+    )
+    .unwrap();
+    drop(store);
+    let args = ["decide", &context.run_id, "--step", "allow", "--inspect"];
+    let document = f.json(&args, 0, None);
+    validate("decision-v3", &document);
+    assert_eq!(document["diff_ref"], patch_id);
+    assert_eq!(document["changed_paths"], json!(["answer"]));
+    assert_eq!(
+        fixture_jcs(&document["choice_preimages"]["yes"]["canonical_jcs_object"]).as_bytes(),
+        prepared.signing_bytes("yes").unwrap(),
+    );
+    let mut show = args.to_vec();
+    show.push("--show-diff");
+    f.json(&show, 3, None);
+    state.put("patch", &patch_id, patch).ok().unwrap();
+    let shown = f.run(&show, None);
+    assert!(shown.status.success());
+    assert_eq!(shown.stderr, patch);
+    assert_eq!(shown.stdout, f.run(&args, None).stdout);
+
+    fs::write(state.object("patch", &patch_id).ok().unwrap(), b"tampered").unwrap();
+    let refused = f.json(&show, 3, None);
+    assert!(refused.get("choice_preimages").is_none());
+}
+
+#[test]
+fn unsafe_local_requires_host_and_command_consent() {
+    let f = Fixture::new();
+    f.write("pipeline.afl", &SIMPLE.replace("simple", "local_dev"));
+    f.write("inputs.json", r#"{"count":1}"#);
+    f.json(&["pkg", "lock", "pipeline.afl"], 0, None);
+    f.json(
+        &["trust-dev-init", "--unsafe-local-dev", "--out", "dev.toml"],
+        0,
+        None,
+    );
+    f.json(
+        &["trust-dev-init", "--unsafe-local-dev", "--out", "dev.toml"],
+        3,
+        None,
+    );
+    let mut args = vec![
+        "pin",
+        "pipeline.afl",
+        "--env",
+        "env.toml",
+        "--trust",
+        "dev.toml",
+        "--allow-unsafe-local-trust",
+    ];
+    f.json(&args, 3, None);
+    f.host(true, &[]);
+    args.pop();
+    f.json(&args, 3, None);
+    args.push("--allow-unsafe-local-trust");
+    let pinned = f.json(&args, 0, None);
+    let pin = pinned["pin_digest"].as_str().unwrap();
+    f.json(&["start", pin, "--inputs", "inputs.json"], 3, None);
+    let started = f.json(
+        &[
+            "start",
+            pin,
+            "--inputs",
+            "inputs.json",
+            "--allow-unsafe-local-trust",
+        ],
+        0,
+        None,
+    );
+    let run = started["run_id"].as_str().unwrap();
+    f.json(&["resume", run], 3, None);
+    f.json(&["resume", run, "--allow-unsafe-local-trust"], 0, None);
+    f.host(false, &[]);
+    f.json(&["resume", run, "--allow-unsafe-local-trust"], 3, None);
+}
+
+#[test]
+fn reports_uninstalled_connector_and_refuses_later_features() {
+    let f = Fixture::new();
+    f.write("inputs.json", "{}");
+    let pin = f.pin(
+        r#"afl 1
+import "@std/notify@1" as notify
+workflow unavailable {
+  limits { max_wall: 5m, max_active_wall: 4m }
+  step send = call notify.send@1(recipient: policy.reviewers, message: "hello", timeout: 1m)
+  outputs { complete: true }
+}
+"#,
+        true,
+    );
+    let failed = f.json(&["start", &pin, "--inputs", "inputs.json"], 1, None);
+    assert_eq!(failed["status"], "failed");
+    assert!(
+        failed["reason"]
+            .as_str()
+            .unwrap()
+            .contains("@std/notify@1.send@1")
+    );
+    assert_eq!(
+        failed,
+        f.json(&["status", failed["run_id"].as_str().unwrap()], 0, None)
+    );
+    let rejected = f.json(
+        &["restart", "run", "--pin", &pin, "--from", "send"],
+        1,
+        None,
+    );
+    assert_eq!(rejected["diagnostics"][0]["code"], "E0901");
+    let rejected = f.json(&["compile", "pipeline.afl", "--opt=default"], 1, None);
+    assert_eq!(rejected["diagnostics"][0]["code"], "E0901");
+}
+
+#[test]
+fn unavailable_publisher_is_refused_before_preparing_approval() {
+    let f = Fixture::new();
+    f.write(
+        "inputs.json",
+        r#"{"repo":"local/example","target_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+    );
+    let pin = f.pin(
+        r#"afl 1
+import "@af/git@1" as git
+workflow publish {
+  inputs { repo: git.RepoSlug, target_sha: git.Sha }
+  limits { max_wall: 6m, max_active_wall: 3m }
+  step approve = decide(choice: ["ok", "no"], authorized_choices: ["ok"], quorum: 1 of policy.reviewers, expires: 2m, bind: [in.repo, in.target_sha])
+  require approve is "ok" else cancel("Tag declined")
+  step tag = call git.tag@1(repo: in.repo, sha: in.target_sha, endorse_with: approve, timeout: 1m)
+  outputs { commit_sha: tag.commit_sha }
+}
+"#,
+        true,
+    );
+    let status = f.json(&["start", &pin, "--inputs", "inputs.json"], 1, None);
+    validate("status-v1", &status);
+    assert_eq!(status["status"], "failed");
+    assert!(
+        status["reason"]
+            .as_str()
+            .unwrap()
+            .contains("adapter unavailable for @af/git@1.tag@1")
+    );
+    let state = State(f.dir.path().join("state/afl"));
+    let store = state
+        .store(false)
+        .unwrap_or_else(|err| panic!("{}", err.message));
+    let run_id = status["run_id"].as_str().unwrap();
+    assert!(
+        approval::waiting_decision(&store, run_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .checkpoint(run_id, &FrameKey::new("fk1:tag").unwrap())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn signed_reference_workflows_admit_the_full_environment() {
+    const ENVIRONMENT: &str =
+        include_str!("../../../../../docs/design/afl-v1/scenarios/afl.env.example.toml");
+    let f = Fixture::new();
+    let trust = format!(
+        r#"schema = "afl-trust/1"
+serial = 1
+expires_at = "2099-01-01T00:00:00Z"
+packages = {{}}
+
+[principals."{STARTER}"]
+pubkey = "{}"
+[principals."{APPROVER}"]
+pubkey = "{}"
+[principals."principal:maintainer"]
+pubkey = "{}"
+[principals."principal:security"]
+pubkey = "{}"
+[principals."principal:ci"]
+pubkey = "{}"
+[owners]
+maintainers = ["{APPROVER}", "principal:maintainer"]
+sec_lead = ["principal:security"]
+ci_owners = ["principal:ci"]
+
+[workflows.develop_af_issue_rc1]
+repositories = ["local/example", "local/other"]
+allowed_ops = ["@af/github@2.fetch_issue@2", "@af/git@1.checkout_worktree@1", "@af/git@1.release_worktree@1", "@af/git@1.seal_snapshot@1", "@af/git@1.open_pr@1", "@std/agent@1.run@1", "@std/exec@1.run@1", "@std/notify@1.send@1", "@af/review@1.evaluate_gate@1", "@af/review@1.verify_goal@1"]
+allow_self_approval = false
+quorum_group = "maintainers"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+
+[workflows.diverse_code_review_and_merge]
+repositories = ["local/example", "local/other"]
+allowed_ops = ["@af/git@1.fetch_pr@1", "@std/agent@1.run@1", "@af/review@1.summarize_reviews@1", "@std/notify@1.send@1", "@af/git@1.merge@1"]
+allow_self_approval = false
+quorum_group = "maintainers"
+minimum_quorum = 2
+required_groups = []
+protected_paths = []
+"#,
+        public(&f.starter),
+        public(&f.approver),
+        public(&SigningKey::from_bytes(&[10; 32])),
+        public(&SigningKey::from_bytes(&[11; 32])),
+        public(&SigningKey::from_bytes(&[12; 32])),
+    );
+    f.sign_trust(&trust);
+    let policy = "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\n";
+    let issue_policy = format!("trusted_issue_authors = [\"{APPROVER}\"]\nmax_dev_rounds = 3\n");
+    let sources = [
+        (
+            include_str!("../../../../../docs/design/afl-v1/scenarios/af-dev-issue.afl"),
+            json!({"repo": "local/example", "issue_number": 1}),
+            "[providers.codex_sol]",
+            "gpt-6.2-sol",
+            issue_policy.as_str(),
+        ),
+        (
+            include_str!("../../../../../docs/design/afl-v1/scenarios/review-pipeline.afl"),
+            json!({"repo": "local/example", "pr_number": 1, "head_sha": "a".repeat(40)}),
+            "[providers.gemini_carbon]",
+            "gemini-4-carbon-high",
+            "",
+        ),
+    ];
+    let args = [
+        "pin",
+        "pipeline.afl",
+        "--env",
+        "env.toml",
+        "--trust",
+        "trust.toml",
+        "--policy",
+        "policy.toml",
+    ];
+    for (source, mut inputs, table, model, bounds) in sources {
+        f.write("policy.toml", &format!("{policy}{bounds}"));
+        f.write("env.toml", ENVIRONMENT);
+        let pin = f.pin(source, true);
+        f.write("inputs.json", &inputs.to_string());
+        let challenge = f.requester_challenge(&pin);
+        validate("auth-challenge-v1", &challenge);
+        assert_eq!(challenge["pin_digest"], pin);
+        if bounds.is_empty() {
+            f.write("policy.toml", &format!("{policy}max_dev_rounds = 3\n"));
+            let refused = f.json(&args, 3, None);
+            assert!(
+                refused["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("max_dev_rounds")
+            );
+            f.write("policy.toml", policy);
+        }
+
+        inputs["repo"] = json!("local/other");
+        f.write("inputs.json", &inputs.to_string());
+        let invalid_repo = f.run(
+            &[
+                "auth-challenge",
+                &pin,
+                "--inputs",
+                "inputs.json",
+                "--on-behalf-of",
+                STARTER,
+            ],
+            None,
+        );
+        assert_eq!(invalid_repo.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&invalid_repo.stdout).contains("outside allowlist"));
+
+        f.write(
+            "env.toml",
+            &ENVIRONMENT.replace(table, "[providers.undeclared_in_source]"),
+        );
+        f.json(&args, 3, None);
+        f.write("env.toml", &ENVIRONMENT.replace(model, "different-model"));
+        f.json(&args, 3, None);
+    }
+
+    f.write("env.toml", ENVIRONMENT);
+    f.write("trust.toml", &trust);
+    f.json(&args, 3, None);
+    f.sign_trust(&trust.replace("sec_lead = [\"principal:security\"]\n", ""));
+    let missing_group = f.run(&args, None);
+    assert!(!missing_group.status.success());
+    assert!(String::from_utf8_lossy(&missing_group.stdout).contains("sec_lead"));
+}
+
+#[cfg(target_os = "linux")]
+mod effects {
+    use super::*;
+    use std::{
+        io::Read,
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+        time::{Duration, Instant},
+    };
+
+    const LOCAL: &str = "@std/notify@1.send@1";
+    const READ: &str = "@af/github@2.fetch_issue@2";
+    const READ_WORKFLOW: &str = r#"afl 1
+import "@af/github@2" as github
+import "@af/git@1" as git
+workflow unavailable {
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_wall: 5m, max_active_wall: 4m }
+  step issue = call github.fetch_issue@2(repo: in.repo, issue_number: 1, timeout: 1m)
+  outputs { title: issue.title }
+}
+"#;
+    const PROVIDER: &str = "@std/agent@1.run@1";
+    const LOCAL_WORKFLOW: &str = r#"afl 1
+import "@std/notify@1" as notify
+workflow unavailable {
+  limits { max_wall: 5m, max_active_wall: 4m }
+  step send = call notify.send@1(recipient: policy.reviewers, message: "fixture", timeout: 1m)
+  outputs { complete: true }
+}
+"#;
+    const PROVIDER_WORKFLOW: &str = r#"afl 1
+workflow unavailable {
+  limits { max_wall: 65m, max_active_wall: 4m, max_cost_usd: 1 }
+  agent worker {
+    provider: env.fixture
+    timeout: 1m
+    read_only: true
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx { include: ["fixture prompt"], max_tokens: 100, on_overflow: fail }
+  step response = agent.run(agent: worker, context: ctx)
+  step allow = decide(choice: ["yes", "no"], authorized_choices: ["yes"], quorum: 1 of policy.reviewers, expires: 1h, bind: [])
+  outputs { value: response.blockers }
+}
+"#;
+
+    fn descriptor(
+        f: &Fixture,
+        operation: &str,
+        effect_class: &str,
+        args_schema: &Value,
+        result_schema: Value,
+        ceiling: Value,
+    ) -> Value {
+        let executable = f.dir.path().join("worker");
+        let schema_id = af_connector::schema_digest(&json!({})).unwrap();
+        json!({
+            "executable": executable.canonicalize().unwrap(),
+            "executable_digest": digest(&fs::read(executable).unwrap()),
+            "authority_instance_id": "local-fixture",
+            "repositories": ["local/example"],
+            "protocol": af_connector::protocol::Protocol::rc1(schema_id.clone(), schema_id).unwrap(),
+            "operation": {
+                "name": operation,
+                "args_schema_digest": af_connector::schema_digest(args_schema).unwrap(),
+                "args_schema": args_schema,
+                "effect_class": effect_class,
+                "max_result_bytes": 512,
+            },
+            "result_schema": result_schema,
+            "ceiling": ceiling,
+        })
+    }
+
+    fn configure(f: &Fixture, backend: &str) -> UnixListener {
+        let source = f.dir.path().join("connector.c");
+        fs::write(
+            &source,
+            include_bytes!("../../../tests/fixtures/afl-connector.c"),
+        )
+        .unwrap();
+        assert!(
+            Command::new("cc")
+                .arg(&source)
+                .arg("-o")
+                .arg(f.dir.path().join("worker"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let secret = f.dir.path().join("signer.key");
+        let keys = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        fs::write(&secret, keys.sk.to_box(None).unwrap().into_string()).unwrap();
+        let public = keys.pk.to_box().unwrap().into_string();
+        let bearer = f.dir.path().join("bearer");
+        fs::write(&bearer, "fixture-bearer").unwrap();
+        for file in [&secret, &bearer] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let env = r#"schema = "afl-env/1"
+[runtime]
+max_slew_ppm = 100500
+[providers.fixture]
+backend = "FIXTURE_BACKEND"
+endpoint = "https://fixture.invalid/inference"
+model = "fixture-model"
+reasoning_effort = "low"
+max_attempt_cost_usd = 0.25
+budget_enforcement = "hard"
+credential_ref = "fixture://afl"
+"#;
+        let codex = backend == "codex-personal";
+        let mut env = env.replace("FIXTURE_BACKEND", backend);
+        if codex {
+            env = env
+                .replace("inference", "v1")
+                .replace("hard", "soft_per_attempt");
+        }
+        f.write("env.toml", &env);
+        let socket = f.dir.path().join("provider.sock");
+        let service = UnixListener::bind(&socket).unwrap();
+        service.set_nonblocking(true).unwrap();
+        let mut configuration = json!({
+            "execution": {
+                "clock": {"max_slew_ppm": 100500, "utc_error_ms": 20},
+                "run_ceiling": {"cost_microusd": 250000, "tokens": 120},
+                "connectors": {
+                    READ: descriptor(f, READ, "read_only", &json!({
+                        "type":"object", "additionalProperties":false,
+                        "required":["repo","issue_number"],
+                        "properties":{"repo":{"const":"local/example"},"issue_number":{"const":1}}
+                    }), json!({
+                        "type":"object", "additionalProperties":false,
+                        "required":["author","editors","title","requirements_ref"],
+                        "properties":{
+                            "author":{"const":APPROVER}, "editors":{"const":[APPROVER]},
+                            "title":{"type":"string"}, "requirements_ref":{"type":"string"}
+                        }
+                    }), json!({"cost_microusd":0, "tokens":0})),
+                    LOCAL: descriptor(f, LOCAL, "pure", &json!({
+                        "type": "object", "additionalProperties": false,
+                        "required": ["recipient", "message"],
+                        "properties": {
+                            "recipient": {"const": [APPROVER]}, "message": {"const": "fixture"}
+                        }
+                    }), json!({"type":"object", "additionalProperties":false}),
+                    json!({"cost_microusd":0, "tokens":0})),
+                },
+                "providers": {
+                    "fixture": {
+                        "harness": descriptor(f, PROVIDER, "inference",
+                            &json!({
+                                "type":"object", "additionalProperties":false,
+                                "required":["provider","context","model"],
+                                "properties": {
+                                    "provider":{"const":"fixture"}, "context":{"type":"object"},
+                                    "model":{"const":"fixture-model"}
+                                }
+                            }),
+                            json!({
+                                "type":"object", "additionalProperties":false,
+                                "required":["blockers","summary"],
+                                "properties":{"blockers":{"type":"integer"},"summary":{"type":"string"}}
+                            }),
+                            json!({"cost_microusd":250000, "tokens":120})),
+                        "environment_digest": digest(env.as_bytes()),
+                        "endpoint": {"hostname":"fixture.invalid","address":"127.0.0.1","port":443,"path":"/inference"},
+                        "credential_ref":"fixture://afl",
+                        "bearer_file": bearer.canonicalize().unwrap(),
+                        "minisign_secret_key": secret.canonicalize().unwrap(),
+                        "minisign_public_key": public,
+                        "max_request_bytes":512, "max_response_bytes":128, "max_output_tokens":12,
+                        "hard_cost_cap_microusd":250000,
+                        "fixture_socket":socket,
+                    }
+                }
+            }
+        });
+        if codex {
+            let af = std::env::current_exe()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("af");
+            let entry = &mut configuration["execution"]["providers"]["fixture"];
+            let harness = &mut entry["harness"];
+            harness["executable"] = json!(af.canonicalize().unwrap());
+            harness["executable_digest"] = json!(digest(&fs::read(&af).unwrap()));
+            harness["protocol"] = json!(provider::codex_protocol().unwrap());
+            let args = &mut harness["operation"]["args_schema"];
+            args["required"]
+                .as_array_mut()
+                .unwrap()
+                .extend([json!("effort"), json!("max_output_tokens")]);
+            args["properties"]["effort"] = json!({"const":"low"});
+            args["properties"]["max_output_tokens"] = json!({"const":20});
+            harness["operation"]["args_schema_digest"] =
+                json!(af_connector::schema_digest(args).unwrap());
+            entry["codex"] = json!({
+                "backend": backend, "model": "fixture-model", "effort": "low",
+                "pricing": {"input": 2_000_000, "cached_input": 1_000_000, "output": 5_000_000}
+            });
+            entry["endpoint"]["path"] = json!("/v1/responses");
+            entry["max_request_bytes"] = json!(4096);
+            entry["max_response_bytes"] = json!(4096);
+            entry["max_output_tokens"] = json!(20);
+            entry
+                .as_object_mut()
+                .unwrap()
+                .remove("hard_cost_cap_microusd");
+        }
+        let host = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
+        f.write(
+            "host.toml",
+            &(host + "\n" + &toml::to_string(&configuration).unwrap()),
+        );
+        service
+    }
+
+    fn fixture_reply(
+        listener: UnixListener,
+        reply: impl FnOnce() -> Option<String>,
+    ) -> Option<Value> {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            match listener.accept() {
+                Ok((mut socket, _)) => {
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    (&socket).take(4097).read_to_end(&mut request).unwrap();
+                    let request = serde_json::from_slice(&request).unwrap();
+                    if let Some(reply) = reply() {
+                        socket.write_all(reply.as_bytes()).unwrap();
+                    }
+                    assert!(matches!(listener.accept(), Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock));
+                    return Some(request);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= until {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("provider fixture: {error}"),
+            }
+        }
+    }
+
+    fn attempt(f: &Fixture, run: &str) -> (i64, i64, i64, String, Option<Vec<u8>>) {
+        let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+        db.query_row(
+            "SELECT count(*), sum(cost_microusd), sum(tokens), min(effect_id), min(result)
+             FROM operation_attempts JOIN effects USING (run_id, authority_id, effect_id)
+             WHERE run_id = ?1",
+            [run],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn provider_backend_without_signed_broker_route_is_refused() {
+        let f = Fixture::new();
+        let listener = configure(&f, "unsupported-backend");
+        f.write("inputs.json", "{}");
+        let pin = f.pin(PROVIDER_WORKFLOW, true);
+        let refused = f.run(
+            &[
+                "auth-challenge",
+                &pin,
+                "--inputs",
+                "inputs.json",
+                "--on-behalf-of",
+                STARTER,
+            ],
+            None,
+        );
+        assert_eq!(refused.status.code(), Some(3));
+        assert!(
+            String::from_utf8_lossy(&refused.stdout)
+                .contains("the pinned backend has no signed inference broker route")
+        );
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[test]
+    fn execution_reader_refuses_a_schema_invalid_content_addressed_declaration() {
+        let f = Fixture::new();
+        let _listener = configure(&f, "afl-https-inference");
+        f.write("inputs.json", "{}");
+        let pin = f.pin(PROVIDER_WORKFLOW, true);
+        let challenge = f.requester_challenge(&pin);
+        let preimage: Value =
+            serde_json::from_str(challenge["canonical_preimage_jcs"].as_str().unwrap()).unwrap();
+        let mut run: RunContext = serde_json::from_value(preimage["run"].clone()).unwrap();
+        let state = State(f.dir.path().join("state/afl"));
+        assert!(
+            execution::BoundExecution::open(&state, &run)
+                .ok()
+                .flatten()
+                .is_some()
+        );
+        let commitment = run.run_id.strip_prefix("run-exec-").unwrap();
+        let saved = state
+            .get("execution", &format!("sha256:{commitment}"))
+            .ok()
+            .unwrap();
+        let mut invalid: Value = serde_json::from_str(&saved).unwrap();
+        invalid["policy"]["providers"]["fixture"]["kind"] = json!("local");
+        assert!(!validator("cli-execution-v1").is_valid(&invalid));
+        let bytes = serde_json::to_vec(&invalid).unwrap();
+        let id = digest(&bytes);
+        state.put("execution", &id, &bytes).ok().unwrap();
+        run.run_id = format!("run-exec-{}", id.strip_prefix("sha256:").unwrap());
+        let Err(error) = execution::BoundExecution::open(&state, &run) else {
+            panic!("reader accepted a provider declared as a local operation");
+        };
+        assert_eq!(error.message, "invalid afl/cli-execution@1 declaration");
+    }
+
+    fn can_confine() -> bool {
+        Command::new("/usr/bin/bwrap")
+            .args([
+                "--unshare-all",
+                "--unshare-user",
+                "--disable-userns",
+                "--ro-bind",
+                "/",
+                "/",
+                "--",
+                "/usr/bin/true",
+            ])
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    #[test]
+    fn signed_cli_persists_one_canonical_read_only_result() {
+        let f = Fixture::new();
+        let _listener = configure(&f, "afl-https-inference");
+        f.write(
+            "policy.toml",
+            "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\n",
+        );
+        f.write("inputs.json", r#"{"repo":"local/example"}"#);
+        let pin = f.pin(READ_WORKFLOW, true);
+        let challenge = f.requester_challenge(&pin);
+        let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+        let preimage: Value = serde_json::from_str(canonical).unwrap();
+        let run = preimage["run"]["run_id"].as_str().unwrap();
+        let proof = sign(&f.starter, canonical.as_bytes());
+        let start = Fixture::signed_args(&pin, &challenge, &proof);
+        if !can_confine() {
+            assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+            let failure = f.json(&start, 3, None);
+            assert!(
+                failure["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no confirmed outcome")
+            );
+            return;
+        }
+
+        let started = f.json(&start, 0, None);
+        assert_eq!(started["run_id"], run);
+        assert_eq!(
+            started["outputs"],
+            json!({"title":"Read-only connector answered"})
+        );
+        let saved = attempt(&f, run);
+        assert_eq!((saved.0, saved.1, saved.2), (1, 0, 0));
+        let result: Value = serde_json::from_slice(saved.4.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            result["requirements_ref"],
+            "artifact:sha256:9f4673dd2a46453eaa1b52b53c2ac2b52c9e6b654488a99f2af33b124d1367d4@text/markdown:4200"
+        );
+        assert_eq!(f.json(&["resume", run], 0, None), started);
+        assert_eq!(attempt(&f, run), saved);
+    }
+
+    #[test]
+    fn signed_cli_dispatches_and_resumes_checked_local_effects() {
+        let f = Fixture::new();
+        let listener = configure(&f, "afl-https-inference");
+        f.write("inputs.json", "{}");
+        let can_confine = can_confine();
+        for (source, operation) in [(LOCAL_WORKFLOW, LOCAL), (PROVIDER_WORKFLOW, PROVIDER)] {
+            let pin = f.pin(source, true);
+            let challenge = f.requester_challenge(&pin);
+            let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+            let preimage: Value = serde_json::from_str(canonical).unwrap();
+            let proof = sign(&f.starter, canonical.as_bytes());
+            let run = preimage["run"]["run_id"].as_str().unwrap();
+            let state = State(f.dir.path().join("state/afl"));
+            let commitment = run.strip_prefix("run-exec-").unwrap();
+            let saved_plan = state
+                .get("execution", &format!("sha256:{commitment}"))
+                .ok()
+                .unwrap();
+            validate(
+                "cli-execution-v1",
+                &serde_json::from_str(&saved_plan).unwrap(),
+            );
+            let start = Fixture::signed_args(&pin, &challenge, &proof);
+            let service = (can_confine && operation == PROVIDER).then(|| {
+                let socket = listener.try_clone().unwrap();
+                std::thread::spawn(move || fixture_reply(socket, || Some("7".into())))
+            });
+            let result = if can_confine {
+                Some(f.json(&start, 0, None))
+            } else {
+                assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+                let refusal = f.run(&start, None);
+                assert_eq!(refusal.status.code(), Some(3), "{refusal:?}");
+                assert!(
+                    String::from_utf8_lossy(&refusal.stdout).contains("no confirmed outcome"),
+                    "{refusal:?}"
+                );
+                None
+            };
+            let expected_attempt = if operation == LOCAL {
+                (1, 0, 0)
+            } else {
+                (1, 250000, 120)
+            };
+            let saved = attempt(&f, run);
+            assert_eq!((saved.0, saved.1, saved.2), expected_attempt);
+            if let Some(result) = result {
+                assert_eq!(f.json(&["resume", run], 0, None), result);
+                let bytes = saved.4.as_deref().unwrap();
+                if let Some(thread) = service {
+                    let request = thread.join().unwrap().unwrap();
+                    assert_eq!(
+                        request,
+                        json!({
+                            "model":"fixture-model","effort":"low","max_output_tokens":12,
+                            "messages":[{"role":"user","content":"fixture prompt"}],
+                        })
+                    );
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(bytes).unwrap()["blockers"],
+                        7
+                    );
+                    let decision = &result["pending_decisions"][0];
+                    let signed =
+                        fixture_jcs(&decision["choice_preimages"]["yes"]["canonical_jcs_object"]);
+                    let receipt = json!({
+                        "schema":"afl/signed-decision@3", "canonical_preimage_jcs":signed,
+                        "signatures":[{"signer":APPROVER,"signature":sign(&f.approver, signed.as_bytes())}],
+                    });
+                    let succeeded = f.json(
+                        &["decide", run, "--step", "allow", "--choice", "yes"],
+                        0,
+                        Some(&receipt),
+                    );
+                    assert_eq!(succeeded["outputs"], json!({"value":7}));
+                    assert_eq!(f.json(&["resume", run], 0, None), succeeded);
+                    let store = Store::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+                    let key = afl_engine::storage::DecisionKey {
+                        run_id: run.into(),
+                        frame: FrameKey::new("fk1:allow").unwrap(),
+                        step_id: "allow".into(),
+                        nonce: decision["nonce"].as_str().unwrap().into(),
+                    };
+                    let recorded = approval::inspect_receipt(&store, &key).unwrap().unwrap();
+                    assert_eq!(serde_json::to_value(recorded).unwrap(), receipt);
+                } else {
+                    assert_eq!(result["outputs"], json!({"complete":true}));
+                    assert_eq!(bytes, b"{}");
+                }
+            } else {
+                assert!(saved.4.is_none());
+                f.json(&["resume", run], 3, None);
+            }
+            assert_eq!(attempt(&f, run), saved);
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            );
+        }
+    }
+
+    fn codex_completion() -> String {
+        let event = json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "service_tier": "default",
+                "model": "fixture-model",
+                "usage": {
+                    "input_tokens": 36, "input_tokens_details": {"cached_tokens": 4},
+                    "output_tokens": 16, "total_tokens": 52
+                },
+                "output": [
+                    {"type": "reasoning"},
+                    {"type": "message", "role": "assistant", "status": "completed", "content": [
+                        {"type": "output_text", "text": json!({"blockers": 7, "summary": "Codex fixture"}).to_string()}
+                    ]}
+                ]
+            }
+        });
+        format!(
+            "event: response.output_text.delta\ndata: {}\n\nevent: response.completed\ndata: {event}\n\n",
+            json!({"type": "response.output_text.delta", "delta": "{"})
+        )
+    }
+
+    #[test]
+    fn codex_harness_decodes_responses_frames() {
+        use af_connector::protocol::{
+            AgentMessage, Call, Hello, HostMessage, InferenceResponse, InferenceResult,
+            InferenceUsage, read_frame, write_frame,
+        };
+
+        let hello = Hello {
+            protocol: provider::codex_protocol().unwrap(),
+            launch_nonce: "a".repeat(64),
+        };
+        let call = || Call {
+            operation: PROVIDER.into(),
+            arguments: json!({
+                "model": "fixture-model", "effort": "low", "max_output_tokens": 20,
+                "context": {"include": ["fixture prompt"]}
+            }),
+            mounts: vec![],
+            permits: vec!["opaque-permit".into()],
+        };
+        let completion = codex_completion();
+        for reply in [
+            completion.as_str(),
+            "data: {\"type\":\"response.failed\"}\n\n",
+        ] {
+            let mut input = Vec::new();
+            write_frame(&mut input, &HostMessage::Hello(hello.clone())).unwrap();
+            write_frame(&mut input, &HostMessage::Call(call())).unwrap();
+            write_frame(
+                &mut input,
+                &HostMessage::InferenceResult(InferenceResult::Ok {
+                    response: InferenceResponse {
+                        bytes: reply.as_bytes().to_vec(),
+                        usage: InferenceUsage::Observed {
+                            input_tokens: 36,
+                            output_tokens: 16,
+                        },
+                    },
+                }),
+            )
+            .unwrap();
+            let mut frames = Vec::new();
+            let result = crate::lang::codex_harness(&mut input.as_slice(), &mut frames);
+            let mut frames = frames.as_slice();
+            assert!(
+                matches!(read_frame(&mut frames).unwrap(), AgentMessage::Hello(value) if value == hello)
+            );
+            let AgentMessage::Inference(request) = read_frame(&mut frames).unwrap() else {
+                panic!("expected one broker inference request");
+            };
+            assert_eq!(request.permit, "opaque-permit");
+            assert_eq!(request.request.model, "fixture-model");
+            assert_eq!(request.request.effort, "low");
+            if reply == completion {
+                result.unwrap();
+                assert!(
+                    matches!(read_frame(&mut frames).unwrap(), AgentMessage::Result(value)
+                    if value == json!({"blockers": 7, "summary": "Codex fixture"}))
+                );
+            } else {
+                assert!(result.is_err());
+            }
+            assert!(frames.is_empty());
+        }
+    }
+
+    #[test]
+    fn signed_codex_responses_route_settles_once_and_resumes() {
+        let reply = codex_completion();
+        let f = Fixture::new();
+        let listener = configure(&f, "codex-personal");
+        f.write("inputs.json", "{}");
+        let pin = f.pin(PROVIDER_WORKFLOW, true);
+        let challenge = f.requester_challenge(&pin);
+        let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+        let preimage: Value = serde_json::from_str(canonical).unwrap();
+        let run = preimage["run"]["run_id"].as_str().unwrap();
+        let proof = sign(&f.starter, canonical.as_bytes());
+        let start = Fixture::signed_args(&pin, &challenge, &proof);
+
+        if !can_confine() {
+            assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+            let failure = f.json(&start, 3, None);
+            assert!(
+                failure["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no confirmed outcome")
+            );
+            let saved = attempt(&f, run);
+            assert_eq!(
+                (saved.0, saved.1, saved.2, &saved.4),
+                (1, 250000, 120, &None)
+            );
+            f.json(&["resume", run], 3, None);
+            assert_eq!(attempt(&f, run), saved);
+        } else {
+            let socket = listener.try_clone().unwrap();
+            let service = std::thread::spawn(move || fixture_reply(socket, || Some(reply)));
+            let started = f.json(&start, 0, None);
+            let request = service.join().unwrap().unwrap();
+            assert_eq!(
+                request,
+                json!({
+                    "model": "fixture-model",
+                    "reasoning": {"effort": "low"},
+                    "max_output_tokens": 20,
+                    "input": [{"role": "user", "content": "fixture prompt"}],
+                    "tools": [], "tool_choice": "none", "parallel_tool_calls": false,
+                    "store": false, "stream": true, "service_tier": "default",
+                    "text": {"format": {"type": "json_schema", "name": "afl_result", "strict": true,
+                        "schema": {
+                            "type": "object", "additionalProperties": false,
+                            "required": ["blockers", "summary"],
+                            "properties": {"blockers": {"type":"integer"}, "summary": {"type":"string"}}
+                        }
+                    }}
+                })
+            );
+            let saved = attempt(&f, run);
+            assert_eq!((saved.0, saved.1, saved.2), (1, 148, 52));
+            assert_eq!(
+                serde_json::from_slice::<Value>(saved.4.as_deref().unwrap()).unwrap(),
+                json!({"blockers": 7, "summary": "Codex fixture"})
+            );
+            assert_eq!(f.json(&["resume", run], 0, None), started);
+            let decision = &started["pending_decisions"][0];
+            let signed = fixture_jcs(&decision["choice_preimages"]["yes"]["canonical_jcs_object"]);
+            let receipt = json!({
+                "schema":"afl/signed-decision@3", "canonical_preimage_jcs":signed,
+                "signatures":[{"signer":APPROVER,"signature":sign(&f.approver, signed.as_bytes())}],
+            });
+            let succeeded = f.json(
+                &["decide", run, "--step", "allow", "--choice", "yes"],
+                0,
+                Some(&receipt),
+            );
+            assert_eq!(succeeded["outputs"], json!({"value": 7}));
+            assert_eq!(f.json(&["resume", run], 0, None), succeeded);
+            assert_eq!(attempt(&f, run), saved);
+            let db =
+                rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+            let count: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM decisions WHERE run_id = ?1",
+                    [run],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[test]
+    fn signed_codex_interrupt_keeps_the_launched_reservation() {
+        use nix::{
+            sys::signal::{Signal, kill},
+            unistd::Pid,
+        };
+
+        if !can_confine() {
+            assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+            return;
+        }
+
+        let f = Fixture::new();
+        let listener = configure(&f, "codex-personal");
+        f.write("inputs.json", "{}");
+        let pin = f.pin(PROVIDER_WORKFLOW, true);
+        let challenge = f.requester_challenge(&pin);
+        let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+        let preimage: Value = serde_json::from_str(canonical).unwrap();
+        let run = preimage["run"]["run_id"].as_str().unwrap();
+        let proof = sign(&f.starter, canonical.as_bytes());
+        let start = Fixture::signed_args(&pin, &challenge, &proof);
+
+        let child = f.spawn(&start, false, false);
+        let pid = Pid::from_raw(child.id().try_into().unwrap());
+        let socket = listener.try_clone().unwrap();
+        let (release, hold) = std::sync::mpsc::channel();
+        let service = std::thread::spawn(move || {
+            fixture_reply(socket, || {
+                kill(pid, Signal::SIGTERM).unwrap();
+                hold.recv_timeout(Duration::from_secs(5)).unwrap();
+                None
+            })
+        });
+        let output = child.wait_with_output().unwrap();
+        release.send(()).unwrap();
+        assert_eq!(service.join().unwrap().unwrap()["model"], "fixture-model");
+        use std::os::unix::process::ExitStatusExt as _;
+        assert_eq!(output.status.signal(), Some(Signal::SIGTERM as i32));
+        let saved = attempt(&f, run);
+        assert_eq!(
+            (saved.0, saved.1, saved.2, &saved.4),
+            (1, 250000, 120, &None)
+        );
+        f.json(&["resume", run], 3, None);
+        assert_eq!(attempt(&f, run), saved);
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+}

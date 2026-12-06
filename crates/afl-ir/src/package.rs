@@ -27,6 +27,7 @@ pub enum LockMode<'a> {
     Generate,
     Check,
     Compile,
+    Require,
     Pinned(&'a str),
 }
 
@@ -203,6 +204,10 @@ impl LoadedSource {
         &self.package_files
     }
 
+    pub fn source_digest(&self) -> String {
+        self.lock.closure.source_digest.clone()
+    }
+
     pub fn source(&self) -> &str {
         &self.source
     }
@@ -244,7 +249,8 @@ pub fn load(file: &Path, mode: LockMode<'_>) -> Result<LoadedSource> {
     let loaded = resolve(files, source, source_mode)?;
     if !matches!(mode, LockMode::Generate) {
         let lock_path = Relative::name(LOCK);
-        let required = !loaded.resolved_imports.is_empty() || matches!(mode, LockMode::Pinned(_));
+        let required = !loaded.resolved_imports.is_empty()
+            || matches!(mode, LockMode::Require | LockMode::Pinned(_));
         match root.text(&lock_path) {
             Ok(bytes) => {
                 let lock: Lock = serde_json::from_str(&bytes)

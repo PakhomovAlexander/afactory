@@ -2217,10 +2217,13 @@ fn exempt_from_dispatch(argv: &[String]) -> bool {
     // instead of running early neither dispatches, installs nor schedules a check.
     // `doctor` reads this machine as it is and writes nothing: it never dispatches to a pin,
     // installs one, or schedules an update check.
-    // `schema` prints the schemas of the running af, as `help` lists them, and writes nothing.
+    // `schema` prints the schemas of this executable. `lang` also belongs to this
+    // executable, including malformed invocations that could not dispatch early.
     matches!(
         first,
-        None | Some("help" | "schema" | "completions" | "config" | "doctor" | "infra" | "cluster")
+        None | Some(
+            "help" | "schema" | "completions" | "config" | "doctor" | "infra" | "cluster" | "lang"
+        )
     ) || binary_management_self
         || matches!(
             (first, argv.get(command_index + 1).map(String::as_str)),

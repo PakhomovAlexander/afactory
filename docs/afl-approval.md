@@ -1,0 +1,264 @@
+# AFL approvals on one host
+
+The approval API admits requester identities, prepares decisions, verifies offline signatures,
+and consumes a decision in the same transaction that reserves its effect. It requires the
+`afl/signed-decision@3` signature contract.
+
+Signed consumer arguments encode a Digest as `{"$digest":"sha256:…"}` and an
+ArtifactRef as `{"$artifact_ref":"artifact:sha256:…@text/markdown:4200"}`. The
+reference binds the content digest, media type and size in bytes. Git publication
+derives these values from the candidate tree object and cumulative binary patch.
+
+The public Store format is `afl/store@20`. Opening an exact Stage 0 layout validates its schema
+and integrity before adding the signed lifecycle and attempt ledger in one SQLite transaction.
+Existing run headers, checkpoints, decisions, receipt uses and effects keep their original keys
+and values. Stage 0 decisions lack signed preimages and remain readable through the Store API,
+without granting dispatch authority. Codes 21 and 22 identify private candidate layouts and are
+refused alongside legacy and unknown versions.
+
+## Host and trust
+
+The embedding host supplies the authenticated Pin and run context, a UTC clock,
+a current additive principal revocation set, and current consumer state. Use a host
+trust anchor provisioned outside the repository. The anchor names root and
+policy-admin public keys, independent signature thresholds, and the minimum accepted
+serial. Keep private keys in signer-controlled storage.
+
+`VerifiedTrust::signing_bytes` renders the canonical body of an `afl-trust/1` TOML
+document. The `root_signatures` and `policy_admin_signatures` arrays are detached
+from this body. `VerifiedTrust::verify` authenticates both thresholds over the same
+body and checks expiry and serial. Each proof has a `signer` and a `signature`.
+Use `ed25519:<lowercase public-key hex>` with
+`ed25519:<unpadded base64url signature>`, or `minisign:<base64 public key>` with
+the full detached minisign signature text.
+
+The signed body holds principal keys, owner groups, identity directories, delegation,
+workflow scope, and package ceilings. The workflow specifies repositories, exact
+consumer operations, minimum quorum, required groups, and any sole operator.
+Protected-path globs come from the applicable package and workflow. An exact package
+ceiling takes precedence over its namespace wildcard.
+
+For a one-person Afactory workflow, restrict the signed workflow scope to
+`PakhomovAlexander/afactory`, name the owner as `sole_operator`, set a minimum quorum of
+one in a group containing that owner, and explicitly set `allow_self_approval = true`.
+Each approval still requires the owner's signature over the exact prepared choice.
+If policy requires an independent protected-path signer, that decision escalates in
+a one-person workflow. A reference workflow can instead require a maintainer vote
+and a separate CI owner vote even when the groups overlap.
+
+## Request and decision flow
+
+1. Use `issue_auth_challenge` with the resolved run context, including the Pin's
+   trust digest and serial and the digest of the exact inputs. Show the requester
+   `AuthChallenge::signing_bytes`. Reload an unconsumed challenge with
+   `inspect_auth_challenge`. `admit_requester` checks the detached signature and in
+   one transaction stores the proof and inserts the run. A replay cannot start a run.
+2. Use `prepare` with explicit authorized choices, the resolved exclusions and
+   quorum, and the typed consumer arguments. Unsatisfiable authority is rejected
+   before a pending decision exists. The prepared decision survives restart with the
+   same frame key and nonce. `inspect` reloads the decision and its disposition.
+3. Show the selected choice, authorized choices, authority, and canonical consumer
+   arguments to each signer. `PreparedDecision::signing_bytes` returns the exact
+   UTF-8 bytes, without a trailing newline. Signers can compute SHA-256 locally
+   before creating a detached signature over those bytes.
+4. At consumption, derive the business arguments and Git subject from current
+   state. For Git mutation that includes repository, base, head, cumulative diff
+   digest and the complete sorted changed paths. Pass that data to `consume`.
+   Only `Approved(Reservation::Send)` authorizes the host to attempt dispatch.
+   Use the exact reserved request and enforce base/head preconditions at dispatch.
+   A replay permits reconciliation. A signed denial records its receipt and
+   reserves no effect. `inspect_receipt` returns the first recorded receipt.
+
+The host is responsible
+for resolving the verified Pin, mapping platform identities, and enforcing Git
+preconditions when dispatching. Public wire examples are under
+[`fixtures/afl-approval`](../fixtures/afl-approval).
+
+## Structural replay
+
+The engine's `reducer::Program` API takes a loaded package closure and compiles its
+verified IR. It writes an `afl/structural-run@1` header that binds the IR and closure
+digests, input values, and policy values. Resume loads the recorded bindings
+and verifies the same program and closure digests. Completed structural frames use `afl/structural-checkpoint@1`
+records, with iteration epochs in the keys of nested revise frames.
+
+The direct reducer entry point evaluates structural IR. The CLI admits structural
+decisions through the approval API. Connector calls require separately admitted
+connector authority.
+
+## CLI lifecycle
+
+Use `af lang pkg lock workflow.afl`, then
+`af lang pin workflow.afl --env afl.env.toml --trust trust.toml --json`.
+Supply `--policy policy.toml` for workflows that use policy bindings. Pin records bind
+source, identity IR, package closure, environment, trust and policy. Keep those files
+available at their pinned paths. Reopening a pin checks their digests and the current
+host policy. An `env.NAME` reference selects the corresponding `[providers.NAME]`
+table. When an agent names a model, it must match that table's model. Owner groups
+resolve through the verified trust document. The AFL state directory is
+`$XDG_STATE_HOME/afl`, defaulting to
+`$HOME/.local/state/afl`.
+
+Host admission reads a root-controlled `/etc/af/host-admission.toml`. Its `anchor`
+contains `minimum_serial`, `roots` and `policy_admins`. Each quorum contains a
+`threshold` and a map of signer names to public `keys`. The `actors` table maps
+numeric effective user IDs to principals. The host can set `revoked_principals`
+and `require_inputs_signature`. AF reloads this policy on execution and decision
+commands.
+
+Use `af lang auth-challenge PIN --inputs inputs.json --on-behalf-of PRINCIPAL --json`
+and sign the exact UTF-8 `canonical_preimage_jcs` with the requester's key. Pass the
+principal, nonce and detached signature to `af lang start PIN --inputs inputs.json`
+using `--on-behalf-of`, `--requester-nonce` and `--requester-signature`. Without those
+flags the host-authenticated local principal requests its own run. An
+`--inputs-signature`, when supplied or required by the host, signs the exact JSON
+file bytes. Changing whitespace changes the inputs digest.
+
+`af lang start`, `resume`, `wait` and `status` emit
+[`afl/status@1`](../schemas/afl-status-v1.json) with `--json`. Status and wait
+observe the durable result or wait boundary. A run waiting for a signature reports
+`waiting_decision` with the active frame and its pending decision. A terminal run
+reports empty `active_frames` and `pending_decisions`. Resume revalidates the pin
+and admission and passes the saved inputs and checkpoints to the durable reducer.
+
+Structural decisions use the signed `@std/control@1.decide@1` workflow operation
+and its package ceiling. Inspect with
+`af lang decide RUN --step STEP --inspect --json` to get an
+[`afl/decision@3`](../schemas/afl-decision-v3.json) document. The
+[inspection example](../fixtures/afl-approval/decision.json) includes both offered
+choices and their preimages. For your selected
+choice, canonicalize its `choice_preimages[CHOICE].canonical_jcs_object` using
+RFC 8785 and check that the bytes hash to the entry's `sha256`. Sign those exact
+UTF-8 bytes and submit an `afl/signed-decision@3` document on stdin to
+`af lang decide RUN --step STEP --choice CHOICE`. A verified choice outside
+`authorized_choices` cancels the structural run and retains the signed denial
+in the Store. The displayed exclusions include current host revocations. The
+signed exclusion digest binds the exclusions from decision preparation.
+An effectful decision advances through the same execution engine as start and
+resume. The engine applies the signed response to the matching prepared frame
+and uses its normal decision and reservation transaction.
+
+If a run is still at a decision that has already settled, resubmission exits
+with code `3`. With `--json`, the
+[`af/error@2`](../schemas/error-v2.json) document reports
+`RUN: decision is already settled`, where `RUN` is the run ID.
+
+With `--show-diff`, inspection verifies the saved patch bytes against the signed
+Git subject before emitting the decision. It writes the exact patch to stderr
+and the decision to stdout. Missing or mismatched patch bytes block inspection.
+
+`af lang trust-dev-init --unsafe-local-dev --out trust.toml` creates disposable
+trust for the structural `local_dev` workflow. The host must enable
+`allow_unsafe_local_trust` and the operator must pass
+`--allow-unsafe-local-trust` on pin, start and resume. The generator writes only
+the requested trust file.
+
+## Executing compiled workflows
+
+On Linux, the CLI can use an optional `execution` table in the root-controlled
+host admission file. `execution.clock` attests a calibrated `utc_error_ms` upper
+bound and a `max_slew_ppm` no greater than the pinned environment's allowance.
+`execution.run_ceiling` supplies the run's `cost_microusd` and `tokens` ceilings.
+Each `execution.connectors` entry is keyed by a compiled operation ID and
+declares `repositories`, `authority_instance_id`, `executable`,
+`executable_digest`, `protocol`, `operation`, `result_schema` and `ceiling`.
+The executable must be canonical and root-controlled. The operation and
+protocol use the [local connector contract](design/afl-local-connector.md).
+The CLI supports pure and read-only one-shot connector declarations. A
+structural workflow needs only the ordinary host admission configuration.
+
+An `execution.providers.NAME` entry configures a read-only, tool-free inference
+harness with the same connector fields under `harness` and an inference
+operation descriptor. The signed broker uses a pinned HTTPS `endpoint` with
+`hostname`, `address`, `port` and `path`. The entry also binds the
+`environment_digest`, `credential_ref`, `bearer_file`, `minisign_secret_key`,
+`minisign_public_key`, `max_request_bytes`, `max_response_bytes`,
+`max_output_tokens` and, for a hard route, `hard_cost_cap_microusd`. The
+root-controlled files supply the route credential and the unencrypted Minisign
+signing key. The generic `backend = "afl-https-inference"` route uses the broker
+JSON request and requires `budget_enforcement = "hard"` with an upstream endpoint
+that enforces the configured per-request cost cap.
+
+For `backend = "codex-personal"`, the host registers a `codex` table inside the
+same entry. Its `backend`, `model` and `effort` must match the signed environment.
+Its `pricing` table supplies `input`, `cached_input` and `output` rates in
+microdollars per million tokens for the admitted model and default service tier.
+The HTTPS resource is the environment's base URL plus `/responses`. The harness
+executable is the canonical installed `af` binary with its recorded SHA-256.
+Set the following values in `harness.protocol`.
+
+```toml
+rpc_version = "afl-ext/rpc@1"
+harness_abi_version = "afl-harness@1"
+harness_schemas_digest = "sha256:a8ba4f7efddb2f83e73d13ddcdf8d9d9f973f0308e00562e58e4fdc3dc5310b8"
+wit_world_digest = "sha256:2505805ee4d6abd27c603dcd848c11c5216e5e22dbe7431a048435201eaeb41f"
+```
+
+The Codex harness argument schema admits the same `provider`, `context` and
+`model` fields plus the host-supplied `effort` and `max_output_tokens`. Its result
+schema must support Responses structured output and match the compiled AFL
+result. This route supports read-only calls with text context and empty mount
+and tool lists. The child exchanges one request and one confirmed typed turn over
+the broker. The host handles the HTTPS Responses stream, token usage and
+credential. The child runs in the same network-denied sandbox as other
+connectors. Claude, Pi and Antigravity require their own admitted adapters.
+
+A Codex route accepts `soft_per_attempt` and reserves the pinned maximum before
+launch. A soft route can let an in-flight send settle and the run ceiling still
+applies to subsequent reservations. Codex in `hard` mode also requires a route
+that enforces the configured per-request cost cap upstream. The host checks the
+input and output token limits and prices a confirmed turn from the provider's
+observed usage. Interrupts and deadlines propagate to the broker watchdog.
+
+The requester challenge's run ID commits to the execution declarations and
+initial clock evidence. Start, decide and resume verify the declaration against
+the current host configuration before dispatch. The engine checks the live
+signed workflow and package scope and records its reservation and checked result
+in the existing Store. A missing adapter refuses the call before reservation.
+
+An embedding host compiles the locked source with `reducer::Program`, then calls
+`execution_context` to bind the compiler IR, package closure, inputs, policy,
+signed trust and machine operation declarations to the requester challenge.
+After requester admission, `Program::execute` starts or resumes that exact run
+against the admitted Store. The host supplies its currently usable clock evidence,
+revocations, scoped adapters, and any signed responses to prepared decisions.
+The boot evidence must use a sleep-aware clock with a calibrated UTC upper bound
+and a validated slew ceiling. A changed or regressed boot identity refuses dispatch.
+
+The Store reserves the attempt ceiling and effect identity in the transaction
+that consumes a matching positive receipt. A separate atomic launch claim lets
+a fresh process dispatch a reservation that had not reached launch. Once a claim
+exists, the reducer consults the adapter by the original effect identity. It
+checkpoints completed results after validating the compiled result type. An
+expired receipt can verify an already launched effect for reconciliation while
+live authorization and the run deadline still permit inspection. An
+inconclusive observation leaves the frame unresolved and its ceiling reserved.
+Ceilings are tracked in integer microdollars and tokens. The reducer commits a
+confirmed result and its known usage in one transaction. When there is no
+confirmed usage, the full reservation remains charged against the run ceiling.
+An uncertain dispatch is eligible for reconciliation by its original effect
+identity.
+
+A `Host` checks the live operation and target and supplies the corresponding
+adapter declaration. The host is responsible for enforcing provider and tool
+authority, per-call timeout and cancellation, and the effect identity at the
+remote sink. Git publication requires a freshly derived cumulative subject as
+well as a signed receipt. Remote adapters must provide any operation-specific
+atomic compare-and-swap and authoritative reconciliation.
+
+## Qualifying process confinement on macOS
+
+Run these commands on a macOS host that can install a Seatbelt profile.
+
+```sh
+AF_REQUIRE_OVERLAY_CONFINEMENT=1 cargo test --locked -p af-connector --lib
+AF_REQUIRE_OVERLAY_CONFINEMENT=1 cargo test --locked -p af-extension --lib macos_worker_launches_a_real_signed_child
+AF_REQUIRE_OVERLAY_CONFINEMENT=1 cargo test --locked -p afl-engine --test approval actual_local_connector_advances_compiled_call_if_confinement_is_available
+```
+
+The qualification requires the signed `/usr/bin/true` worker, the native Git and
+shell overlay across two cumulative patches, and the compiled one-shot connector.
+Seatbelt needs to open the root directory for dyld's `openat` lookup and read
+the OS cryptex's dyld cache. The profiles admit the cache and metadata for its
+ancestors. Executable identity and overlay tree and vendor access remain scoped
+to their declared paths.

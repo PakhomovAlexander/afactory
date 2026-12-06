@@ -30,7 +30,9 @@ use af_contracts::{
 };
 use serde_json::{Value, json};
 
-const SCHEMAS: [&str; 287] = [
+const SCHEMAS: [&str; 289] = [
+    "afl-sim-test-report-v1.json",
+    "afl-sim-test-report-v2.json",
     "task-wake-traversal-v1.json",
     "task-wake-route-traversal-v1.json",
     "task-wake-pi-config-v1.json",
@@ -1277,7 +1279,8 @@ fn published_schema_references_resolve_within_the_current_inventory() {
 }
 
 /// The consolidated families have one current owner. Lower versions elsewhere are retained
-/// only for the immutable executor originals and captured Provider model observations.
+/// only for retained AFL simulator reports, immutable executor originals and captured
+/// Provider model observations.
 #[test]
 fn current_contract_owners_and_retained_observation_schemas_are_explicit() {
     let root = workspace_root();
@@ -1361,12 +1364,57 @@ fn current_contract_owners_and_retained_observation_schemas_are_explicit() {
     assert_eq!(
         versions,
         std::collections::BTreeMap::from([
+            ("afl-sim-test-report", vec![1, 2]),
             ("performance-executor-request", vec![1, 2, 3]),
             ("performance-executor-result", vec![2, 3]),
             ("provider-models", vec![2, 4, current_provider_models]),
         ]),
         "additional coexisting schema versions need a concrete current owner and proof"
     );
+
+    const V1: &str = "afl-sim-test-report-v1.json";
+    const V2: &str = "afl-sim-test-report-v2.json";
+    for (file, version) in [(V1, 1), (V2, 2)] {
+        let document = schema(file);
+        assert_eq!(
+            document["$id"],
+            format!("urn:af:schema:afl-sim-test-report:{version}")
+        );
+        assert_eq!(
+            document["properties"]["schema"]["const"],
+            format!("afl/sim-test-report@{version}")
+        );
+    }
+    let writer = std::fs::read_to_string(root.join("crates/af/src/lang/simulation.rs")).unwrap();
+    assert!(writer.contains(r#"schema: "afl/sim-test-report@2","#));
+    let retained: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/afl-approval/sim-test-report-v1.json"
+    ))
+    .unwrap();
+    assert_valid(V1, &retained);
+    assert_invalid(V2, &retained, "the retained v1 report has no cost evidence");
+
+    // The CLI integration tests validate actual v2 output from both cost modes.
+    let mut current = retained;
+    current["schema"] = json!("afl/sim-test-report@2");
+    current["cost_mode"] = json!("symbolic_local_mocks");
+    current["paid_budget_verified"] = json!(false);
+    current["suites"][0]["cases"][0]["cost"] = json!({
+        "paid_budget_verified": false,
+        "settled_ceiling_usd": "0",
+        "outstanding_ceiling_usd": "0",
+    });
+    assert_valid(V2, &current);
+    assert_invalid(V1, &current, "the v2 wire identity differs");
+    current["schema"] = json!("afl/sim-test-report@1");
+    assert_invalid(
+        V1,
+        &current,
+        "cost evidence is outside the retained v1 contract",
+    );
+    current["schema"] = json!("afl/sim-test-report@2");
+    current["paid_budget_verified"] = json!(true);
+    assert_invalid(V2, &current, "local mocks cannot verify a paid budget");
 }
 
 #[test]

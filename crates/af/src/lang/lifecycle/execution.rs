@@ -1,0 +1,434 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Read,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::{LazyLock, atomic::AtomicBool},
+};
+
+use af_connector::{
+    Connector, Operation,
+    protocol::{EffectClass, Protocol, ToolDescriptor},
+};
+use afl_engine::{
+    approval::{PreparedDecision, RunContext, VerifiedTrust},
+    reducer::{
+        self,
+        execution::{
+            Adapter, Allowance, Call, ClockEvidence, DecisionResponse, DispatchKind,
+            ExecutionPolicy, Host, OperationPin,
+        },
+    },
+    storage::DecisionKey,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use super::{LoadedPin, Result, State, digest, host, open_regular, provider, refused};
+
+const RUN_PREFIX: &str = "run-exec-";
+const SCHEMA: &str = "afl/cli-execution@1";
+static VALIDATOR: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../../schemas/afl-cli-execution-v1.json"
+    ))
+    .expect("valid embedded AFL execution schema JSON");
+    jsonschema::validator_for(&schema).expect("valid embedded AFL execution schema")
+});
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Configuration {
+    clock: ClockCalibration,
+    run_ceiling: Allowance,
+    #[serde(default)]
+    connectors: BTreeMap<String, ConnectorConfiguration>,
+    #[serde(default)]
+    providers: BTreeMap<String, provider::Configuration>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClockCalibration {
+    max_slew_ppm: u32,
+    utc_error_ms: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ConnectorConfiguration {
+    executable: PathBuf,
+    pub(super) executable_digest: String,
+    pub(super) authority_instance_id: String,
+    pub(super) repositories: BTreeSet<String>,
+    pub(super) protocol: Protocol,
+    pub(super) operation: ToolDescriptor,
+    pub(super) result_schema: Value,
+    pub(super) ceiling: Allowance,
+}
+
+impl ConnectorConfiguration {
+    fn declaration(&self, operation: &str) -> Result<OperationPin> {
+        if self.operation.name != operation
+            || !matches!(
+                self.operation.effect_class,
+                EffectClass::Pure | EffectClass::ReadOnly
+            )
+            || self.authority_instance_id.is_empty()
+        {
+            return Err(refused("invalid AFL local connector declaration"));
+        }
+        Ok(OperationPin {
+            adapter_digest: digest(&serde_json::to_vec(self).map_err(refused)?),
+            authority_instance_id: self.authority_instance_id.clone(),
+            kind: DispatchKind::Local,
+            ceiling: self.ceiling,
+        })
+    }
+
+    fn verify_executable(&self) -> Result<()> {
+        if !self.executable.is_absolute()
+            || fs::canonicalize(&self.executable).map_err(refused)? != self.executable
+        {
+            return Err(refused(
+                "AFL connector requires a canonical executable path",
+            ));
+        }
+        #[cfg(not(test))]
+        host::check_root_directories(&self.executable)?;
+        let mut file = open_regular(&self.executable)?;
+        let metadata = file.metadata().map_err(refused)?;
+        if metadata.mode() & 0o022 != 0
+            || metadata.mode() & 0o111 == 0
+            || (!cfg!(test) && metadata.uid() != 0)
+        {
+            return Err(refused(
+                "AFL connector requires a host-controlled executable",
+            ));
+        }
+        let mut hash = Sha256::new();
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            let len = file.read(&mut buffer).map_err(refused)?;
+            if len == 0 {
+                break;
+            }
+            hash.update(&buffer[..len]);
+        }
+        let actual = format!("sha256:{}", af_contracts::hex::encode(&hash.finalize()));
+        if actual != self.executable_digest {
+            return Err(refused(
+                "AFL connector executable digest differs from the host declaration",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn verify_running_af(&self) -> Result<()> {
+        let running = std::env::current_exe()
+            .and_then(fs::canonicalize)
+            .map_err(refused)?;
+        if self.executable != running {
+            return Err(refused(
+                "AFL Codex requires the running af executable as its harness",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn connector(&self) -> Result<Connector> {
+        self.verify_executable()?;
+        let operation =
+            Operation::new(self.operation.clone(), &self.result_schema).map_err(refused)?;
+        Connector::new(self.executable.clone(), self.protocol.clone(), [operation]).map_err(refused)
+    }
+}
+
+/// The signed run ID commits to these bytes. The random ID preserves distinct runs
+/// of the same Pin and inputs, even when the clock gives them the same origin.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BoundExecution {
+    schema: String,
+    pin_digest: String,
+    random_id: String,
+    policy: ExecutionPolicy,
+}
+
+impl BoundExecution {
+    pub(super) fn bind(
+        state: &State,
+        run: &mut RunContext,
+        pin: &LoadedPin,
+        host: &host::Host,
+    ) -> Result<()> {
+        let Some(config) = host.execution.as_ref().filter(|_| !pin.unsafe_local) else {
+            return Ok(());
+        };
+        let mut operations = BTreeMap::new();
+        let mut providers = BTreeMap::new();
+        for op in &pin.program.ir().opcodes {
+            if op.op == "call" && op.operands["harness"] == "afl-harness@1" {
+                let Some(id) = provider::alias(&op.operands["args"]["provider"]) else {
+                    return Err(refused(
+                        "AFL agent provider must reference a declared env alias",
+                    ));
+                };
+                if let Some(config) = config
+                    .providers
+                    .get(id)
+                    .filter(|config| config.applies(&run.repository))
+                {
+                    providers.insert(id.to_owned(), config.declaration(id, pin)?);
+                }
+            }
+            let Some(operation) = op.operands["operation"].as_str().filter(|operation| {
+                op.op == "call"
+                    && op.operands["harness"].is_null()
+                    && !afl_ir::is_remote_mutation(operation)
+            }) else {
+                continue;
+            };
+            if let Some(connector) = config
+                .connectors
+                .get(operation)
+                .filter(|connector| connector.repositories.contains(&run.repository))
+            {
+                operations.insert(operation.to_owned(), connector.declaration(operation)?);
+            }
+        }
+        if operations.is_empty() && providers.is_empty() {
+            return Ok(());
+        }
+        let max_slew_ppm = pin.environment.max_slew_ppm();
+        let binding = Self {
+            schema: SCHEMA.into(),
+            pin_digest: run.pin_digest.clone(),
+            random_id: run.run_id.clone(),
+            policy: ExecutionPolicy {
+                origin: config.clock.read(max_slew_ppm).map_err(refused)?,
+                max_slew_ppm,
+                run_ceiling: config.run_ceiling,
+                operations,
+                providers,
+            },
+        };
+        let bytes = serde_json::to_vec(&binding).map_err(refused)?;
+        Self::validate(&serde_json::from_slice(&bytes).map_err(refused)?)?;
+        let id = digest(&bytes);
+        state.put("execution", &id, &bytes)?;
+        run.run_id = format!("{RUN_PREFIX}{}", super::digest_name(&id)?);
+        Ok(())
+    }
+
+    pub(super) fn open(state: &State, run: &RunContext) -> Result<Option<Self>> {
+        let Some(commitment) = run.run_id.strip_prefix(RUN_PREFIX) else {
+            return Ok(None);
+        };
+        let bytes = state.get("execution", &format!("sha256:{commitment}"))?;
+        let binding: Self = serde_json::from_str(&bytes).map_err(refused)?;
+        Self::validate(&serde_json::from_str(&bytes).map_err(refused)?)?;
+        if binding.pin_digest != run.pin_digest {
+            return Err(refused(
+                "AFL execution declaration differs from the signed run",
+            ));
+        }
+        Ok(Some(binding))
+    }
+
+    fn validate(value: &Value) -> Result<()> {
+        if !VALIDATOR.is_valid(value) {
+            return Err(refused("invalid afl/cli-execution@1 declaration"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn policy(&self) -> &ExecutionPolicy {
+        &self.policy
+    }
+
+    pub(super) fn runtime<'a>(
+        &'a self,
+        host: &'a host::Host,
+        pin: &'a LoadedPin,
+        run: &'a RunContext,
+        response: Option<(&'a DecisionKey, DecisionResponse)>,
+    ) -> Result<Runtime<'a>> {
+        let config = host
+            .execution
+            .as_ref()
+            .ok_or_else(|| refused("AFL host execution configuration is unavailable"))?;
+        if self.policy.max_slew_ppm != pin.environment.max_slew_ppm()
+            || self.policy.run_ceiling != config.run_ceiling
+        {
+            return Err(refused("AFL execution ceilings differ from the signed run"));
+        }
+        let connectors = self
+            .policy
+            .operations
+            .iter()
+            .map(|(operation, pinned)| {
+                let declaration = config
+                    .connectors
+                    .get(operation)
+                    .filter(|declaration| declaration.repositories.contains(&run.repository))
+                    .ok_or_else(|| {
+                        refused(reducer::Error::AdapterUnavailable(operation.clone()))
+                    })?;
+                let live = declaration.declaration(operation)?;
+                if &live != pinned {
+                    return Err(refused("AFL local connector differs from the signed run"));
+                }
+                Ok((operation.as_str(), (declaration.connector()?, live)))
+            })
+            .collect::<Result<_>>()?;
+        let providers = self
+            .policy
+            .providers
+            .iter()
+            .map(|(id, pinned)| {
+                let config = config
+                    .providers
+                    .get(id)
+                    .filter(|config| config.applies(&run.repository))
+                    .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.clone())))?;
+                let live = config.declaration(id, pin)?;
+                if &live != pinned {
+                    return Err(refused("AFL provider differs from the signed run"));
+                }
+                Ok((id.as_str(), (config.adapter(id, pin)?, live)))
+            })
+            .collect::<Result<_>>()?;
+        let runtime = Runtime {
+            host,
+            trust: &pin.trust,
+            max_slew_ppm: self.policy.max_slew_ppm,
+            cancellation: AtomicBool::new(false),
+            connectors,
+            providers,
+            response,
+        };
+        runtime.clock().map_err(refused)?;
+        Ok(runtime)
+    }
+}
+
+pub(super) struct Runtime<'a> {
+    host: &'a host::Host,
+    trust: &'a VerifiedTrust,
+    max_slew_ppm: u32,
+    pub(super) cancellation: AtomicBool,
+    connectors: BTreeMap<&'a str, (Connector, OperationPin)>,
+    providers: BTreeMap<&'a str, (provider::ProviderAdapter<'a>, OperationPin)>,
+    response: Option<(&'a DecisionKey, DecisionResponse)>,
+}
+
+impl Host for Runtime<'_> {
+    fn trust(&self) -> &VerifiedTrust {
+        self.trust
+    }
+
+    fn clock(&self) -> reducer::Result<ClockEvidence> {
+        self.host
+            .execution
+            .as_ref()
+            .ok_or(reducer::Error::Deadline)?
+            .clock
+            .read(self.max_slew_ppm)
+    }
+
+    fn revoked(&self) -> reducer::Result<BTreeSet<String>> {
+        Ok(self.host.revoked_principals.clone())
+    }
+
+    fn cancellation(&self) -> &AtomicBool {
+        &self.cancellation
+    }
+
+    fn adapter(&self, call: &Call<'_>) -> reducer::Result<(&dyn Adapter, &OperationPin)> {
+        if let Some(id) = call.provider {
+            let (adapter, declaration) = self
+                .providers
+                .get(id)
+                .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?;
+            return Ok((adapter, declaration));
+        }
+        let (connector, declaration) = self
+            .connectors
+            .get(call.operation)
+            .filter(|_| call.provider.is_none())
+            .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?;
+        Ok((connector, declaration))
+    }
+
+    fn authorize(&self, run: &RunContext, call: &Call<'_>) -> reducer::Result<()> {
+        if let Some(id) = call.provider {
+            let (adapter, _) = self
+                .providers
+                .get(id)
+                .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?;
+            return adapter.authorize(run, call);
+        }
+        if call.pin.kind != DispatchKind::Local
+            || call.provider.is_some()
+            || !self.host.execution.as_ref().is_some_and(|config| {
+                config
+                    .connectors
+                    .get(call.operation)
+                    .is_some_and(|declaration| declaration.repositories.contains(&run.repository))
+            })
+        {
+            return Err(reducer::Error::AdapterUnavailable(call.operation.into()));
+        }
+        Ok(())
+    }
+
+    fn decision(&self, prepared: &PreparedDecision) -> reducer::Result<Option<DecisionResponse>> {
+        let Some((key, response)) = &self.response else {
+            return Ok(None);
+        };
+        Ok((&prepared.key()? == *key).then(|| DecisionResponse {
+            choice: response.choice.clone(),
+            receipt: response.receipt.clone(),
+        }))
+    }
+}
+
+impl ClockCalibration {
+    fn read(&self, pinned_slew_ppm: u32) -> reducer::Result<ClockEvidence> {
+        if self.max_slew_ppm > pinned_slew_ppm || self.utc_error_ms == 0 {
+            return Err(reducer::Error::Deadline);
+        }
+        read_clock(self.utc_error_ms)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_clock(utc_error_ms: u32) -> reducer::Result<ClockEvidence> {
+    use rustix::time::{ClockId, clock_gettime};
+    let boot = clock_gettime(ClockId::Boottime);
+    let boot_ms = u64::try_from(boot.tv_sec)
+        .ok()
+        .and_then(|seconds| seconds.checked_mul(1_000))
+        .and_then(|ms| ms.checked_add(u64::try_from(boot.tv_nsec).ok()? / 1_000_000))
+        .ok_or(reducer::Error::Deadline)?;
+    let utc_upper_ms = super::now()
+        .ok()
+        .and_then(|ms| ms.checked_add(i64::from(utc_error_ms)))
+        .ok_or(reducer::Error::Deadline)?;
+    let boot_id = fs::read_to_string(Path::new("/proc/sys/kernel/random/boot_id"))
+        .map_err(|_| reducer::Error::Deadline)?;
+    Ok(ClockEvidence {
+        boot_id: boot_id.trim().into(),
+        boot_ms,
+        utc_upper_ms,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_clock(_utc_error_ms: u32) -> reducer::Result<ClockEvidence> {
+    Err(reducer::Error::Deadline)
+}

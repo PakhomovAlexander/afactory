@@ -19,35 +19,7 @@ pub(crate) fn principal(value: &str) -> bool {
     })
 }
 
-pub(crate) fn digest(value: &str) -> bool {
-    let Some((algorithm, hex)) = value.split_once(':') else {
-        return false;
-    };
-    let size = match algorithm {
-        "sha1" => 40,
-        "sha256" => 64,
-        _ => return false,
-    };
-    hex.len() == size
-        && hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn artifact(value: &str) -> bool {
-    let Some((hash, descriptor)) = value
-        .strip_prefix("artifact:")
-        .and_then(|s| s.split_once('@'))
-    else {
-        return false;
-    };
-    digest(hash)
-        && descriptor.rsplit_once(':').is_some_and(|(mime, size)| {
-            mime.contains('/')
-                && !mime.bytes().any(|b| b.is_ascii_whitespace())
-                && size.parse::<u64>().is_ok()
-        })
-}
+pub(crate) use afl_ir::value::is_digest as digest;
 
 pub(crate) fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
     let spec = &ty["value"];
@@ -60,7 +32,10 @@ pub(crate) fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
             "Text" | "Identifier" => value.is_string(),
             "Principal" => value.as_str().is_some_and(principal),
             "Digest" | "@af/git@1.Sha" => value.as_str().is_some_and(digest),
-            "ArtifactRef" => value.as_str().is_some_and(artifact),
+            "ArtifactRef" => value
+                .as_str()
+                .and_then(afl_ir::value::ArtifactRef::parse)
+                .is_some(),
             "Uri" | "@std/types@1.Url" => {
                 value.as_str().is_some_and(|s| url::Url::parse(s).is_ok())
             }

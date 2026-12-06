@@ -1,0 +1,24 @@
+schema = "afl-ext/1"
+id = "@ext/geo_enricher"
+version = "1.0.0"
+kind = "connector"
+runtime = "python"
+entrypoint = "src/geo_enricher.py"
+os_support = ["linux", "macos", "windows"]
+isolation = "per_tenant_profile"
+pool = { min_workers = 16, max_workers = 32, max_inflight_per_worker = 1 }
+
+[ops.lookup_region]
+input_schema = "schemas/lookup_region_in.json"
+output_schema = "schemas/lookup_region_out.json"
+execution_mode = "active"
+min_pc_trust = "Untrusted"
+required_in_trust = { arrow_batch = "Untrusted" }
+output_trust = "TaskOutput"  # Least-privilege Layer-3 ceiling (`afl-trust/1`); downstream sink requires human `decide` endorsement
+pure = false
+effect_class = "read_only"
+max_input_shm_bytes = 268435456
+max_output_shm_bytes = 268435456
+secrets = []
+egress = []  # Empty egress + no secrets still runs under mandatory no-net worker sandbox!
+clock_contract = { max_skew_ms = 5000, worst_accept_delay_ms = 10000, timestamp_granularity_ms = 1000, min_retention_ms = 86400000, max_clock_rate_error_ppm = 100 }

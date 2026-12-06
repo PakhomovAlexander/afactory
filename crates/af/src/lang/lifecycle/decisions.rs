@@ -1,0 +1,134 @@
+use std::io::Write;
+
+use afl_engine::{
+    approval::{self, Admission, Outcome, RunContext, SignedDecision},
+    reducer::execution::DecisionResponse,
+    storage::{DecisionKey, DecisionStatus, Reservation, Store},
+};
+
+use super::{
+    Decide, Result, State, Status, advance, emit, execution, host, invalid, io, now, refused,
+    run_pin, terminal, text,
+};
+
+pub(super) fn status<'a>(
+    store: &Store,
+    key: &DecisionKey,
+    context: &'a RunContext,
+    host: &host::Host,
+) -> Result<Status<'a>> {
+    let (document, disposition) =
+        approval::inspect_decision(store, key, &host.revoked_principals).map_err(refused)?;
+    match disposition {
+        DecisionStatus::Pending => {
+            let mut status = Status::new(context, "waiting_decision");
+            status.active_frames.push(key.frame.as_str().into());
+            status.pending_decisions.push(document);
+            Ok(status)
+        }
+        DecisionStatus::Consumed { .. } | DecisionStatus::Revoked => {
+            let mut status = Status::new(context, "running");
+            status.active_frames.push(key.frame.as_str().into());
+            Ok(status)
+        }
+        DecisionStatus::Denied => {
+            // A structural denial is durable before the reducer writes the terminal checkpoint.
+            let mut status = Status::new(context, "cancelled");
+            status.reason = Some(approval::DECLINED.into());
+            Ok(status)
+        }
+    }
+}
+
+pub(super) fn run(args: &Decide) -> Result<()> {
+    // Read a detached receipt before loading the live revocations. An operator
+    // can leave stdin open while collecting the signatures.
+    let receipt = args
+        .choice
+        .as_ref()
+        .map(|_| {
+            serde_json::from_str::<SignedDecision>(&text(io::stdin().lock())?).map_err(refused)
+        })
+        .transpose()?;
+    let state = State::locate(false)?;
+    let mut store = state.store(false)?;
+    let host = host::Host::load()?;
+    let (context, pin, inputs) = run_pin(&state, &store, &args.run.run_id, &host, false)?;
+    if terminal(&store, &context)?.is_some() {
+        return Err(refused("run is already terminal"));
+    }
+    let key = approval::waiting_decision(&store, &context.run_id)
+        .map_err(refused)?
+        .filter(|key| {
+            let frame = key
+                .frame
+                .as_str()
+                .strip_prefix("fk1:")
+                .expect("validated frame");
+            let path = frame
+                .split('/')
+                .map(|part| part.split('@').next().unwrap_or(part))
+                .collect::<Vec<_>>()
+                .join("/");
+            args.step == path || args.step == frame
+        })
+        .ok_or_else(|| refused("no waiting decision at that step"))?;
+    if args.inspect {
+        let (document, _) =
+            approval::inspect_decision(&store, &key, &host.revoked_principals).map_err(refused)?;
+        if args.show_diff {
+            let id = document["diff_ref"]
+                .as_str()
+                .ok_or_else(|| refused("the decision has no bound Git patch bytes to verify"))?;
+            let bytes = state.verified_object("patch", id)?;
+            io::stderr().lock().write_all(&bytes).map_err(refused)?;
+        }
+        return emit(
+            args.run.json,
+            &document,
+            &serde_json::to_string_pretty(&document).map_err(invalid)?,
+        );
+    }
+    if approval::inspect(&store, &key).map_err(refused)?.1 != DecisionStatus::Pending {
+        return Err(refused("decision is already settled"));
+    }
+    let choice = args
+        .choice
+        .as_deref()
+        .expect("clap requires a choice or inspection");
+    let receipt = receipt.as_ref().expect("choice requires a signed receipt");
+    let admission = Admission {
+        trust: &pin.trust,
+        revoked: &host.revoked_principals,
+        now_ms: now()?,
+    };
+    let response = if execution::BoundExecution::open(&state, &context)?.is_some() {
+        let (prepared, _) = approval::inspect(&store, &key).map_err(refused)?;
+        prepared
+            .verify(choice, receipt, &context, &admission)
+            .map_err(refused)?;
+        Some((
+            &key,
+            DecisionResponse {
+                choice: choice.into(),
+                receipt: receipt.clone(),
+            },
+        ))
+    } else {
+        match approval::apply_structural_decision(&mut store, &key, choice, receipt, &admission)
+            .map_err(refused)?
+        {
+            Outcome::Approved(Reservation::Replay(_)) => {
+                return Err(refused("decision is already settled"));
+            }
+            Outcome::Approved(Reservation::Send) | Outcome::Denied => {}
+        }
+        #[cfg(test)]
+        if std::env::var("AF_TEST_AFL_STOP_AFTER_DECISION").as_deref() == Ok("1") {
+            std::process::exit(86);
+        }
+        None
+    };
+    advance(&state, &mut store, &context, &pin, &inputs, &host, response)?
+        .execution_result(args.run.json)
+}

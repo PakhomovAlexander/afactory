@@ -1,0 +1,188 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-decision:3",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "run_id",
+    "step_path",
+    "frame_key",
+    "pin_digest",
+    "nonce",
+    "authority",
+    "prompt_digest",
+    "state",
+    "consumer_op_id",
+    "consumer_args_jcs",
+    "authorized_choices",
+    "choice_preimages",
+    "received_principals",
+    "excluded_principals",
+    "expires_at_ms"
+  ],
+  "properties": {
+    "schema": {
+      "const": "afl/decision@3"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "step_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "frame_key": {
+      "pattern": "^fk1:.+",
+      "type": "string"
+    },
+    "pin_digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "nonce": {
+      "type": "string",
+      "minLength": 1
+    },
+    "authority": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "quorum",
+        "require_groups",
+        "all_of_groups",
+        "exclude_principals_digest",
+        "allow_self_approval"
+      ],
+      "properties": {
+        "quorum": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "group",
+            "k"
+          ],
+          "properties": {
+            "group": {
+              "type": "string",
+              "minLength": 1
+            },
+            "k": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "require_groups": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "all_of_groups": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "exclude_principals_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "allow_self_approval": {
+          "type": "boolean"
+        }
+      }
+    },
+    "prompt_digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "state": {
+      "enum": [
+        "pending",
+        "approved",
+        "cancelled",
+        "escalated"
+      ]
+    },
+    "signed_preimage_sha256": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "consumer_op_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "consumer_args_jcs": {
+      "type": "string",
+      "minLength": 1
+    },
+    "changed_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "diff_ref": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "authorized_choices": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "choice_preimages": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "canonical_jcs_object",
+          "sha256"
+        ],
+        "properties": {
+          "canonical_jcs_object": {
+            "$ref": "urn:af:schema:afl-decision-preimage:3"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^sha256:[a-f0-9]{64}$"
+          }
+        }
+      }
+    },
+    "received_principals": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "excluded_principals": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "expires_at_ms": {
+      "type": "integer"
+    }
+  }
+}

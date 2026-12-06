@@ -55,13 +55,19 @@ an attempt below one percent. Registering the hook does not produce a budget eve
   The closed suite expectation supports terminal state, outputs and other
   behavioral assertions. Regression tests check effect counts, attempts,
   and simulated time on the report.
-- The [report schema](../../schemas/afl-sim-test-report-v2.json) covers the
+- The [current report schema](../../schemas/afl-sim-test-report-v2.json) covers the
   matched and mismatched assertions, terminal state, outputs, effect counts,
   and ordered events for each case and seed. Boot time starts at zero and
+<<<<<<< 1987743582a0a641f220be008204c2b741f37596
   UTC starts at the fixture timestamp. Decision waits spend boot time.
   `Size` input values are nonnegative JSON integers in bytes. AFL size
   literals support `B`, `KiB`, `MiB`, `GiB`, and `TiB`.
 - Unsigned simulation takes signer identities from fixture data. The executor shares the compiler's
+=======
+  UTC starts at the fixture timestamp. Decision waits spend boot time. The contract
+  inventory also tracks the [original report schema](../../schemas/afl-sim-test-report-v1.json).
+- Simulated signers are fixture data. The executor shares the compiler's
+>>>>>>> 245b66bccc54e067a55074646631615604e72e96
   distinct-principal matching and operation catalog. It evaluates the
   decision exclusions and consumer arguments before a fake mutation can
   consume a receipt. Simulation uses the same source and package loader

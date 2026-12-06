@@ -55,6 +55,11 @@ class InventoryTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             INVENTORY.check()
 
+    def test_simulation_family_owns_both_retained_report_schemas(self):
+        families = {family['name']: family for family in INVENTORY.declaration()['families']}
+        self.assertIn('schemas/afl-sim-test-report-v1.json', families['afl-simulation']['schemas'])
+        self.assertIn('schemas/afl-sim-test-report-v2.json', families['afl-simulation']['schemas'])
+
     def test_missing_or_orphan_schema_fails(self):
         self.check()
         self.write('schemas/unlisted.json', {'type': 'string'})

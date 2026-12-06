@@ -1,0 +1,414 @@
+//! Admission and transport for one typed inference on the private RPC socket.
+
+use crate::broker::valid_https_route;
+use crate::protocol::{
+    InferenceRequest, InferenceResponse, InferenceResult, InferenceUsage, MAX_FRAME_BYTES,
+    valid_digest,
+};
+use crate::{Error, Invocation, hex, nonce, schema_digest};
+use af_process::{ExitPolicy, run_supervised_duplex_cancellable_until};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::net::IpAddr;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Exact route selected by the host. An SDK transport also receives this binding.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceEndpoint {
+    pub hostname: String,
+    pub address: IpAddr,
+    pub port: u16,
+    pub path: String,
+}
+
+impl InferenceEndpoint {
+    fn valid(&self) -> bool {
+        self.port != 0
+            && valid_https_route(&self.hostname, &self.path)
+            // Exclude alternate numeric host spellings that curl can interpret as IPs
+            // and normalize before applying a DNS override.
+            && self.hostname.rsplit('.').next().is_some_and(|label| {
+                label.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceBinding {
+    pub operation: String,
+    pub resource: String,
+    pub arguments_digest: String,
+    pub harness_digest: String,
+    pub provider: String,
+    pub endpoint: InferenceEndpoint,
+    pub environment_digest: String,
+    pub model: String,
+    pub effort: String,
+    pub max_request_bytes: usize,
+    pub max_response_bytes: usize,
+    pub max_output_tokens: u32,
+    pub deadline_unix_ms: u64,
+    pub attempts: u32,
+}
+
+impl InferenceBinding {
+    fn valid(&self) -> bool {
+        [
+            &self.operation,
+            &self.resource,
+            &self.provider,
+            &self.model,
+            &self.effort,
+        ]
+        .into_iter()
+        .all(|value| (1..=128).contains(&value.len()) && !value.chars().any(char::is_control))
+            && [
+                &self.arguments_digest,
+                &self.harness_digest,
+                &self.environment_digest,
+            ]
+            .into_iter()
+            .all(|value| valid_digest(value))
+            && self.endpoint.valid()
+            && (1..=MAX_FRAME_BYTES - 1024).contains(&self.max_request_bytes)
+            // JSON arrays of bytes use at most four bytes per byte on the wire.
+            && (1..=(MAX_FRAME_BYTES - 1024) / 4).contains(&self.max_response_bytes)
+            && self.max_output_tokens > 0
+            && self.attempts == 1
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceGrant {
+    pub invocation_id: String,
+    pub binding: InferenceBinding,
+}
+
+impl InferenceGrant {
+    /// Domain-separated compact JSON in this DTO's field order.
+    pub fn signing_bytes(&self) -> Result<Vec<u8>, Error> {
+        if self.invocation_id.len() != 64
+            || !af_redact::is_lower_hex(&self.invocation_id)
+            || !self.binding.valid()
+        {
+            return Err(Error::PermitDenied);
+        }
+        let mut bytes = b"afl/inference-grant/1\n".to_vec();
+        serde_json::to_writer(&mut bytes, self).map_err(|_| Error::PermitDenied)?;
+        Ok(bytes)
+    }
+}
+
+/// A fresh, non-cloneable host challenge. Its binding comes from the selected invocation and
+/// the host's provider configuration. It is never constructed from an RPC request.
+pub struct InferenceChallenge(InferenceGrant);
+
+impl InferenceChallenge {
+    pub fn new(binding: InferenceBinding) -> Result<Self, Error> {
+        if !binding.valid() || remaining(binding.deadline_unix_ms).is_none() {
+            return Err(Error::PermitDenied);
+        }
+        Ok(Self(InferenceGrant {
+            invocation_id: nonce()?,
+            binding,
+        }))
+    }
+
+    pub fn grant(&self) -> &InferenceGrant {
+        &self.0
+    }
+
+    /// Verify against the host's configured trust root and exact challenge. The move into this
+    /// method prevents a signature for this invocation from minting another permit.
+    pub fn authorize(
+        self,
+        signed: &InferenceGrant,
+        signature: &str,
+        trusted_key: &str,
+    ) -> Result<InferencePermit, Error> {
+        if self.0 != *signed
+            || signature.len() > 8192
+            || trusted_key.len() > 1024
+            || remaining(signed.binding.deadline_unix_ms).is_none()
+        {
+            return Err(Error::PermitDenied);
+        }
+        let key =
+            minisign_verify::PublicKey::decode(trusted_key).map_err(|_| Error::PermitDenied)?;
+        let signature =
+            minisign_verify::Signature::decode(signature).map_err(|_| Error::PermitDenied)?;
+        key.verify(&signed.signing_bytes()?, &signature, false)
+            .map_err(|_| Error::PermitDenied)?;
+        Ok(InferencePermit(self.0))
+    }
+}
+
+/// Verified, in-memory, single-use authority. Only an opaque handle crosses the RPC boundary.
+pub struct InferencePermit(InferenceGrant);
+
+impl InferencePermit {
+    pub(crate) fn invocation_id(&self) -> &str {
+        &self.0.invocation_id
+    }
+
+    pub(crate) fn admit(&self, invocation: &Invocation<'_>) -> Result<Instant, Error> {
+        let binding = &self.0.binding;
+        if invocation.operation != binding.operation
+            || invocation.resource != Some(binding.resource.as_str())
+            || schema_digest(&invocation.arguments)? != binding.arguments_digest
+        {
+            return Err(Error::PermitDenied);
+        }
+        Instant::now()
+            .checked_add(remaining(binding.deadline_unix_ms).ok_or(Error::PermitDenied)?)
+            .ok_or(Error::PermitDenied)
+    }
+
+    pub(crate) fn verify_program(
+        &self,
+        path: &Path,
+        check_active: impl Fn() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut file = std::fs::File::open(path).map_err(|_| Error::ConfinementUnavailable)?;
+        let mut digest = Sha256::new();
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            check_active()?;
+            let len = file.read(&mut buffer).map_err(|_| Error::PermitDenied)?;
+            if len == 0 {
+                break;
+            }
+            digest.update(&buffer[..len]);
+        }
+        if format!("sha256:{}", hex(&digest.finalize())) != self.0.binding.harness_digest {
+            return Err(Error::PermitDenied);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn allows(&self, request: &InferenceRequest) -> bool {
+        let binding = &self.0.binding;
+        request.model == binding.model
+            && request.effort == binding.effort
+            && !request.messages.is_empty()
+            && (1..=binding.max_output_tokens).contains(&request.max_output_tokens)
+            && serde_json::to_vec(request)
+                .is_ok_and(|bytes| bytes.len() <= binding.max_request_bytes)
+    }
+
+    pub(crate) fn consume(
+        self,
+        request: &InferenceRequest,
+        transport: &mut dyn InferenceTransport,
+        deadline: Instant,
+        cancellation: &AtomicBool,
+    ) -> InferenceResult {
+        let context = InferenceContext {
+            binding: &self.0.binding,
+            deadline,
+            cancellation,
+        };
+        if !context.is_active() {
+            return InferenceResult::Denied {};
+        }
+        let Ok(response) = transport.infer(context, request) else {
+            return InferenceResult::Failed {};
+        };
+        if response.bytes.len() > self.0.binding.max_response_bytes
+            || af_redact::carries_auth_material(&response.bytes)
+            || String::from_utf8_lossy(&response.bytes)
+                .lines()
+                .any(af_redact::looks_like_credential)
+        {
+            return InferenceResult::Failed {};
+        }
+        InferenceResult::Ok { response }
+    }
+}
+
+fn remaining(deadline_unix_ms: u64) -> Option<Duration> {
+    let deadline = UNIX_EPOCH.checked_add(Duration::from_millis(deadline_unix_ms))?;
+    deadline
+        .duration_since(SystemTime::now())
+        .ok()
+        .filter(|duration| !duration.is_zero())
+}
+
+#[derive(Clone, Copy)]
+pub struct InferenceContext<'a> {
+    pub binding: &'a InferenceBinding,
+    pub deadline: Instant,
+    pub cancellation: &'a AtomicBool,
+}
+
+impl InferenceContext<'_> {
+    pub fn is_active(&self) -> bool {
+        !self.cancellation.load(Ordering::Acquire) && Instant::now() < self.deadline
+    }
+}
+
+/// Implemented by trusted host transports. Dispatch at most once, using the exact binding
+/// (including provider identity, environment, and destination) and request. Apply verified TLS
+/// and address pinning for network transports, with no redirects, retries or ambient egress.
+/// Stop and release outstanding work on cancellation or expiry. Cap reads at the signed limit
+/// and suppress credentials and transport diagnostics before returning any provider bytes.
+pub trait InferenceTransport: Send {
+    fn infer(
+        &mut self,
+        context: InferenceContext<'_>,
+        request: &InferenceRequest,
+    ) -> Result<InferenceResponse, InferenceTransportError>;
+}
+
+#[derive(Debug)]
+pub struct InferenceTransportError;
+
+/// HTTPS JSON transport for endpoints that accept the broker's typed request body. The host
+/// binds the bearer credential to its independently selected provider, environment and route.
+pub struct HttpsInference {
+    provider: String,
+    endpoint: InferenceEndpoint,
+    environment_digest: String,
+    bearer: String,
+}
+
+impl HttpsInference {
+    pub fn new(
+        provider: String,
+        endpoint: InferenceEndpoint,
+        environment_digest: String,
+        bearer: String,
+    ) -> Result<Self, Error> {
+        if !valid_digest(&environment_digest)
+            || !endpoint.valid()
+            || !(1..=8192).contains(&bearer.len())
+            || !bearer
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte))
+        {
+            return Err(Error::InvalidDeclaration);
+        }
+        Ok(Self {
+            provider,
+            endpoint,
+            environment_digest,
+            bearer,
+        })
+    }
+}
+
+impl HttpsInference {
+    /// POST a trusted host codec's JSON body using this exact signed endpoint.
+    pub fn post_json(
+        &mut self,
+        context: InferenceContext<'_>,
+        body: &str,
+    ) -> Result<Vec<u8>, InferenceTransportError> {
+        let binding = context.binding;
+        if !context.is_active()
+            || body.len() > binding.max_request_bytes
+            || body.contains(['\n', '\r'])
+            || self.provider != binding.provider
+            || self.endpoint != binding.endpoint
+            || self.environment_digest != binding.environment_digest
+        {
+            return Err(InferenceTransportError);
+        }
+        let InferenceEndpoint {
+            hostname,
+            address,
+            port,
+            path,
+        } = &self.endpoint;
+        let ip = match address {
+            IpAddr::V4(ip) => ip.to_string(),
+            IpAddr::V6(ip) => format!("[{ip}]"),
+        };
+        let max_bytes = binding.max_response_bytes;
+        // curl's quoted config syntax needs both escapes. JSON emits no literal line breaks.
+        let escaped = body.replace('\\', "\\\\").replace('"', "\\\"");
+        let input = format!(
+            "header = \"Authorization: Bearer {}\"\ndata-binary = \"{escaped}\"\n",
+            self.bearer
+        );
+        let mut command = Command::new("/usr/bin/curl");
+        command.env_clear().current_dir("/").args([
+            "--disable",
+            "--silent",
+            "--noproxy",
+            "*",
+            "--proto",
+            "=https",
+            "--http1.1",
+            "--request",
+            "POST",
+            "--path-as-is",
+            "--resolve",
+            &format!("{hostname}:{port}:{ip}"),
+            "--header",
+            "Content-Type: application/json",
+            "--max-filesize",
+            &max_bytes.to_string(),
+            "--write-out",
+            "\n%{http_code}",
+            "--config",
+            "-",
+            "--",
+            &format!("https://{hostname}:{port}{path}"),
+        ]);
+        let output = run_supervised_duplex_cancellable_until(
+            &mut command,
+            context.deadline,
+            ExitPolicy::KillProcessGroup,
+            context.cancellation,
+            |stdin| stdin.write_all(input.as_bytes()),
+            |stdout| {
+                // Bound reads even on curl versions whose --max-filesize only inspects headers.
+                let mut bytes = Vec::new();
+                stdout
+                    .take((max_bytes + 5) as u64)
+                    .read_to_end(&mut bytes)?;
+                Ok::<_, std::io::Error>(bytes)
+            },
+        )
+        .map_err(|_| InferenceTransportError)?;
+        if !output.status.success() || output.input.is_err() {
+            return Err(InferenceTransportError);
+        }
+        let mut bytes = output.output.map_err(|_| InferenceTransportError)?;
+        if bytes.len() > max_bytes + 4 {
+            return Err(InferenceTransportError);
+        }
+        let end = bytes.len().checked_sub(4).ok_or(InferenceTransportError)?;
+        let status = &bytes[end..];
+        if !status.starts_with(b"\n2") || !status[2..].iter().all(u8::is_ascii_digit) {
+            return Err(InferenceTransportError);
+        }
+        bytes.truncate(end);
+        if String::from_utf8_lossy(&bytes).contains(&self.bearer) {
+            return Err(InferenceTransportError);
+        }
+        Ok(bytes)
+    }
+}
+
+impl InferenceTransport for HttpsInference {
+    fn infer(
+        &mut self,
+        context: InferenceContext<'_>,
+        request: &InferenceRequest,
+    ) -> Result<InferenceResponse, InferenceTransportError> {
+        let body = serde_json::to_string(request).map_err(|_| InferenceTransportError)?;
+        Ok(InferenceResponse {
+            bytes: self.post_json(context, &body)?,
+            usage: InferenceUsage::Unknown {},
+        })
+    }
+}

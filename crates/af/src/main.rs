@@ -202,6 +202,22 @@ fn help_refusal(error: &str) -> i32 {
 }
 
 fn main() {
+    #[cfg(unix)]
+    if std::env::args_os()
+        .skip(1)
+        .eq(["--rpc-fd", "0"].map(std::ffi::OsString::from))
+    {
+        use std::{os::fd::AsFd as _, os::unix::net::UnixStream};
+
+        let code = match std::io::stdin().as_fd().try_clone_to_owned() {
+            Ok(fd) => {
+                let socket = UnixStream::from(fd);
+                i32::from(lang::codex_harness(&mut &socket, &mut &socket).is_err())
+            }
+            Err(_) => 1,
+        };
+        std::process::exit(code);
+    }
     cli_main(std::env::args_os());
 }
 
@@ -260,7 +276,19 @@ fn cli_main(args: impl Iterator<Item = std::ffi::OsString>) {
         ..
     }) = &parsed
     {
-        std::process::exit(lang::run(command));
+        if matches!(
+            command,
+            lang::Command::Start(_) | lang::Command::Decide(_) | lang::Command::Resume(_)
+        ) && let Err(error) = interrupt::install()
+        {
+            eprintln!("af: {}", terminal_lines(&error));
+            std::process::exit(1);
+        }
+        let code = lang::run(command);
+        if let Some(signal) = interrupt::received() {
+            interrupt::exit(signal);
+        }
+        std::process::exit(code);
     }
     // `af catalog digest` reads one directory and writes nothing (ADR-0157), so it runs and
     // exits before every self-management hook: it never dispatches to or installs a pinned
