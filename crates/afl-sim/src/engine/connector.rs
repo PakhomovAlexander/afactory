@@ -4,9 +4,11 @@ use afl_ir::Opcode;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{Mock, Mode, Object, Result, Status, fail, values};
+use crate::{Mock, Mode, Object, Result, fail, values};
 
-use super::{Clock, Execution, StepResult, Stop, denied, list, number, object, text};
+use super::{
+    Clock, Execution, FailureCode, StepResult, Stop, denied, failed, list, number, object, text,
+};
 
 /// The remote schedules effects at dispatch, independently of the caller's receipt.
 pub(super) struct Connector {
@@ -243,7 +245,10 @@ impl Execution<'_> {
                 }
                 cancellation?;
                 (
-                    denied("E0702", format!("{frame}: call timed out")),
+                    failed(
+                        FailureCode::Connector("E0702".into()),
+                        format!("{frame}: call timed out"),
+                    ),
                     reconcilable,
                 )
             } else if mutable && missing && mock.error.is_none() {
@@ -255,8 +260,12 @@ impl Execution<'_> {
                 (ambiguous(frame), true)
             } else if let Some(code) = &mock.error {
                 self.event(frame, "call_failed");
-                let error = denied(code, format!("{frame}: mock returned an error"));
-                if !retryable_error(code) {
+                let detail = format!("{frame}: mock returned an error");
+                if is_diagnostic_code(code) {
+                    return Err(denied(code, detail));
+                }
+                let error = failed(FailureCode::Connector(code.clone()), detail);
+                if code == "non_retryable" {
                     return Err(error);
                 }
                 (error, reconcilable && attempt < retries)
@@ -391,8 +400,8 @@ impl Execution<'_> {
             return Ok(json!({}));
         }
         let mut lanes = vec![self.clock; capacity];
-        let mut first_error = None;
-        let mut result = Object::new();
+        let mut results = ParallelResults::default();
+        let fail_fast = operands["fail_fast"] == true;
         for arm in arms {
             let lane = lanes
                 .iter_mut()
@@ -420,47 +429,8 @@ impl Execution<'_> {
                 .map(|_| nested.remove(path).unwrap_or(Value::Null));
             self.arm_deadline = inherited;
             *lane = self.clock;
-            match outcome {
-                Ok(value) => {
-                    result.insert(name, value);
-                }
-                Err(Stop::OptionalExpired(deadline)) if own_deadline == Some(deadline) => {
-                    result.insert(name, Value::Null);
-                }
-                Err(error @ Stop::OptionalExpired(_)) => {
-                    first_error.get_or_insert(error);
-                }
-                Err(error @ Stop::AmbiguousEffect(_)) => {
-                    if !matches!(first_error, Some(Stop::AmbiguousEffect(_))) {
-                        first_error = Some(error);
-                    }
-                    if operands["fail_fast"] == true {
-                        break;
-                    }
-                }
-                Err(Stop::Terminal {
-                    status: Status::Failed,
-                    ref code,
-                    ..
-                }) if operands["fail_fast"] == false
-                    && grace.is_some()
-                    && code.as_deref() != Some("E0701") =>
-                {
-                    result.insert(name, Value::Null);
-                }
-                Err(error) if matches!(&error, Stop::Terminal { code, .. } if code.as_deref() == Some("E0701")) =>
-                {
-                    if !matches!(first_error, Some(Stop::AmbiguousEffect(_))) {
-                        first_error = Some(error);
-                    }
-                    break;
-                }
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                    if operands["fail_fast"] == true {
-                        break;
-                    }
-                }
+            if results.record(name, outcome, grace.is_some(), own_deadline, fail_fast) {
+                break;
             }
         }
         self.clock.boot = lanes.iter().map(|clock| clock.boot).max().expect("lanes");
@@ -469,10 +439,68 @@ impl Execution<'_> {
             .map(|clock: &Clock| clock.active)
             .max()
             .expect("lanes");
-        if let Some(error) = first_error {
-            return Err(error);
+        results.finish()
+    }
+}
+
+#[derive(Default)]
+struct ParallelResults {
+    values: Object,
+    error: Option<Stop>,
+}
+
+impl ParallelResults {
+    /// Returns whether to stop scheduling arms.
+    fn record(
+        &mut self,
+        name: String,
+        outcome: StepResult<Value>,
+        optional: bool,
+        own_deadline: Option<u64>,
+        fail_fast: bool,
+    ) -> bool {
+        let value = match outcome {
+            Ok(value) => value,
+            Err(Stop::OptionalExpired(deadline)) if own_deadline == Some(deadline) => Value::Null,
+            Err(error @ Stop::OptionalExpired(_)) => {
+                self.error.get_or_insert(error);
+                return false;
+            }
+            Err(error @ Stop::AmbiguousEffect(_)) => {
+                if !matches!(self.error, Some(Stop::AmbiguousEffect(_))) {
+                    self.error = Some(error);
+                }
+                return fail_fast;
+            }
+            Err(Stop::Terminal {
+                code: Some(FailureCode::Connector(_)),
+                ..
+            }) if optional && !fail_fast => Value::Null,
+            Err(
+                error @ Stop::Terminal {
+                    code: Some(FailureCode::Budget),
+                    ..
+                },
+            ) => {
+                if !matches!(self.error, Some(Stop::AmbiguousEffect(_))) {
+                    self.error = Some(error);
+                }
+                return true;
+            }
+            Err(error) => {
+                self.error.get_or_insert(error);
+                return fail_fast;
+            }
+        };
+        self.values.insert(name, value);
+        false
+    }
+
+    fn finish(self) -> StepResult<Value> {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(json!(self.values)),
         }
-        Ok(json!(result))
     }
 }
 
@@ -480,13 +508,10 @@ fn ambiguous(frame: &str) -> Stop {
     Stop::AmbiguousEffect(frame.into())
 }
 
-fn retryable_error(code: &str) -> bool {
-    // AFL diagnostics are terminal refusals. Other connector errors are
-    // retryable unless the mock marks the error as non-retryable.
-    code != "non_retryable"
-        && !code.strip_prefix("E0").is_some_and(|digits| {
-            digits.len() == 3 && digits.bytes().all(|byte| byte.is_ascii_digit())
-        })
+fn is_diagnostic_code(code: &str) -> bool {
+    // Classify the mock's untyped code at the connector boundary.
+    code.strip_prefix("E0")
+        .is_some_and(|digits| digits.len() == 3 && digits.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn validate_call(mock: &Mock, frame: &str, args: &Object, optional: bool) -> Result<()> {
