@@ -32,6 +32,14 @@ const PATCH: &str = "text/x-patch";
 const MAX_TREE: usize = MAX_DIFF;
 const MAX_RECEIPT: usize = 2 * MAX_DIFF;
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CheckoutDescriptor<'a> {
+    schema: &'a str,
+    run_id: &'a str,
+    tree_ref: &'a str,
+}
+
 pub(super) fn handles(operation: &str) -> bool {
     matches!(operation, CHECKOUT | SEAL | RELEASE | CHECK)
 }
@@ -50,7 +58,7 @@ pub(super) struct Configuration {
 
 impl Configuration {
     pub(super) fn declaration(&self, repo: &str, operation: &str) -> Result<OperationPin> {
-        let bytes = serde_json::to_vec(&json!(["afl/local-git-adapter@1", repo, operation, self]))
+        let bytes = serde_json::to_vec(&json!(["afl/local-git-adapter@2", repo, operation, self]))
             .map_err(refused)?;
         Ok(OperationPin {
             adapter_digest: digest(&bytes),
@@ -78,6 +86,7 @@ impl Configuration {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct LocalGit<'a> {
     pub(super) config: &'a Configuration,
     pub(super) state: &'a State,
@@ -140,6 +149,37 @@ impl LocalGit<'_> {
         Ok(bytes)
     }
 
+    pub(super) fn mount(
+        &self,
+        name: &str,
+        reference: &ArtifactRef<'_>,
+    ) -> std::result::Result<Option<Vec<u8>>, af_connector::Error> {
+        let kind = match (name, reference.media_type) {
+            ("candidate_tree", TREE) => "tree",
+            ("diff_patch" | "candidate_diff", PATCH) => "diff",
+            _ => return Ok(None),
+        };
+        let unavailable = |_| af_connector::Error::MountUnavailable;
+        let path = self
+            .state
+            .object(&self.kind(kind), reference.digest)
+            .map_err(unavailable)?;
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && kind == "diff" => {
+                return Ok(None);
+            }
+            Err(_) => return Err(af_connector::Error::MountUnavailable),
+            Ok(_) => {}
+        }
+        let bytes = self
+            .get(kind, reference.digest, MAX_TREE)
+            .map_err(unavailable)?;
+        if bytes.len() as u64 != reference.size {
+            return Err(af_connector::Error::MountUnavailable);
+        }
+        Ok(Some(bytes))
+    }
+
     fn load_tree(&self, reference: &str) -> Result<(OverlayTree, Vec<u8>, Vec<u8>)> {
         let tree: OverlayTree =
             serde_json::from_slice(&self.read_reference("tree", TREE, reference)?)
@@ -183,7 +223,7 @@ impl LocalGit<'_> {
         let repository = &self.config.repository;
         canonical(repository).map_err(|_| reducer::Error::Invalid("local repository path"))?;
         let source = af_source_git::Repo::open(repository, Path::new("/dev/null"));
-        let (base, pack) = source
+        let (base, git_tree_sha, pack) = source
             .capture_branch_pack(
                 &self.config.git,
                 field(call, "branch")?,
@@ -194,19 +234,27 @@ impl LocalGit<'_> {
             .map_err(|error| {
                 reducer::Error::Reference(format!("local Git branch capture: {error}"))
             })?;
-        let pack_id = digest(&pack);
-        let overlay = self
-            .config
-            .overlay(&self.state.0, base.clone(), pack_id.clone())?;
-        let (tree, diff) =
-            overlay.snapshot(pack.clone(), None, None, deadline, call.cancellation)?;
-        self.put("pack", &pack).map_err(binding_error)?;
-        let (tree_ref, empty_diff_ref) = self.save_tree(&tree, &diff).map_err(binding_error)?;
-        let handle = serde_json::to_vec(&json!({
-            "schema": "afl/local-worktree@1",
-            "run_id": self.run,
-            "tree_ref": tree_ref,
-        }))?;
+        if base.len() != 40 || git_tree_sha.len() != 40 {
+            return Err(reducer::Error::Invalid("AFL local Git SHA-1 object format"));
+        }
+        let pack_id = self.put("pack", &pack).map_err(binding_error)?;
+        let tree = OverlayTree {
+            schema: "afl-local-tree/1".into(),
+            base_tree_ref: pack_id,
+            base_sha: base.clone(),
+            commit_sha: base.clone(),
+            git_tree_sha,
+            diff_ref: digest(&[]),
+            changed_paths: Vec::new(),
+        };
+        let (tree_ref, empty_diff_ref) = self.save_tree(&tree, &[]).map_err(binding_error)?;
+        // The public handle is an immutable descriptor. Its artifact namespace
+        // supplies run ownership, and no live worktree survives this call.
+        let handle = serde_json::to_vec(&CheckoutDescriptor {
+            schema: "afl/local-worktree@1",
+            run_id: self.run,
+            tree_ref: &tree_ref,
+        })?;
         let worktree_ref = self
             .reference("worktree", HANDLE, &handle)
             .map_err(binding_error)?;
@@ -282,6 +330,11 @@ impl LocalGit<'_> {
                     deadline,
                     call.cancellation,
                 )?;
+                if !check.complete {
+                    return Err(reducer::Error::Invalid(
+                        "incomplete AFL local check evidence",
+                    ));
+                }
                 let checks_digest = digest(&serde_json::to_vec(&json!([
                     "afl/local-check@1",
                     call.pin.adapter_digest,
@@ -298,10 +351,18 @@ impl LocalGit<'_> {
                 )
             }
             RELEASE => {
-                self.read_reference("worktree", HANDLE, field(call, "worktree_ref")?)
+                let bytes = self
+                    .read_reference("worktree", HANDLE, field(call, "worktree_ref")?)
                     .map_err(binding_error)?;
-                // Each overlay already disposed of its own writable checkout. The handle and
-                // immutable snapshots remain available to confirm this cleanup on replay.
+                let descriptor: CheckoutDescriptor<'_> = serde_json::from_slice(&bytes)?;
+                if descriptor.schema != "afl/local-worktree@1" || descriptor.run_id != self.run {
+                    return Err(reducer::Error::Invalid(
+                        "AFL local checkout descriptor ownership",
+                    ));
+                }
+                self.read_reference("tree", TREE, descriptor.tree_ref)
+                    .map_err(binding_error)?;
+                // Each check and seal owns and disposes of its own private overlay.
                 Ok(json!({}))
             }
             _ => Err(reducer::Error::AdapterUnavailable(call.operation.into())),

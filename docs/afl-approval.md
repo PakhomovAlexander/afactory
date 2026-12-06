@@ -173,23 +173,27 @@ structural workflow needs only the ordinary host admission configuration.
 ### Local Git and check profiles
 
 Map a signed repository slug to a canonical local repository path in the host admission file.
-The four catalog operations `@af/git@1.checkout_worktree@1`, `@af/git@1.seal_snapshot@1`,
-`@af/git@1.release_worktree@1`, and `@std/exec@1.run@1` require signed workflow permission and
-the package's `sandbox_exec` ceiling. The run binds the host mapping, including the allowed
-branches, patch paths and check profile declarations.
+The run binds the host mapping, including its allowed branches, patch paths and check profiles.
+Pinning and dispatch check the catalog effect class against the signed package ceiling. Dispatch
+also checks the signed workflow permission and repository scope.
 
-Pinning checks both the operation name and its effect class against the signed package ceiling.
-Dispatch checks them again and also checks signed workflow permission. The frozen
-[trust example](design/afl-v1/scenarios/afl-trust.example.toml) lists checkout, seal and release
-under `@af/git@1` but grants that package only `read_only`, `reconcilable_mutation` and
-`cas_mutation`. Checkout captures a branch into a writable overlay and persists a pack, tree,
-diff and run-owned handle. Seal reconstructs and patches the writable overlay and records a
-cumulative tree and diff. Release validates the handle and records completion of the sandbox
-lifecycle. The catalog requires `sandbox_exec` for the three operations. The language spec's
-content-addressed `cas_mutation` example covers the artifact-only `git.apply_patch@1` tool.
-The frozen reference also calls `evaluate_gate` and `verify_goal`. Its `@af/review@1` ceiling
-permits `read_only`, while the catalog classifies those local evaluations as `pure`.
-The reference is refused at pin time under the frozen Git ceiling, before a run or issue lookup.
+- `git.checkout_worktree@1` reads the exact branch and captures its commit, tree, and bounded
+  object pack. It returns an empty diff and an immutable descriptor scoped to the run. The
+  kernel stores the artifacts and receipt without opening a writable Git worktree.
+- `git.release_worktree@1` reads the descriptor to confirm it belongs to the run. Each private
+  overlay already cleans up before its operation finishes. Checkout and release use `read_only`.
+- `git.seal_snapshot@1` reconstructs and validates the admitted tree inside a private overlay.
+  Its outputs are content-addressed snapshots and cumulative diffs. It uses `cas_mutation`.
+- `exec.run@1` runs a declared check against the reconstructed snapshot under `sandbox_exec`.
+
+The bundled review operations use the `read_only` ceiling from the frozen
+[trust example](design/afl-v1/scenarios/afl-trust.example.toml). Panel summaries require five
+completed review receipts for the diff, plus a receipt for any supplied optional report.
+The development gate reads the sealed tree's check receipt and the distinct bugs and correctness
+receipts. Goal verification joins those receipts with the evaluator verdict and the exact
+candidate tree and diff mounts. The kernel journals this evidence for later publication admission.
+The signed Pi route resolves named tree and diff mounts from same-run local Git artifacts and
+checks the bytes against their ArtifactRefs before making a request.
 
 ```toml
 [execution.local_repositories."local/example"]
@@ -274,12 +278,11 @@ provider ID), the same model and effort as the signed environment, and a
 million tokens.
 The HTTPS resource appends `/chat/completions` to the signed base URL.
 Use the installed `af` executable. The harness accepts the Codex argument
-fields and the reviewer's optional `role` and `input`. For workflows with
-context mounts, set `execution.providers.pi_kimi.pi.artifact_directory` to a
-canonical root-controlled directory containing UTF-8 artifacts named by their
-bare SHA-256 hex digest. The host verifies each declared text mount by size and
-digest before including it in the bounded prompt. Set the following protocol
-values in `harness.protocol`.
+fields and the reviewer's optional `role` and `input`. For external text mounts,
+set `execution.providers.pi_kimi.pi.artifact_directory` to a canonical root-controlled
+directory containing UTF-8 artifacts named by their bare SHA-256 hex digest. The host verifies
+each mount by size and digest before including it in the bounded prompt. Set the following
+protocol values in `harness.protocol`.
 
 ```toml
 rpc_version = "afl-ext/rpc@1"

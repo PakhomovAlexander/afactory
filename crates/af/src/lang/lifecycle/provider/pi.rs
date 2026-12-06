@@ -11,7 +11,7 @@ use afl_engine::reducer::execution::Allowance;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Pricing, digest, refused};
+use super::{LocalGit, Pricing, digest, refused};
 use crate::lang::lifecycle::open_regular;
 
 #[derive(Deserialize, Serialize)]
@@ -38,7 +38,12 @@ impl Route {
         Ok(())
     }
 
-    pub(super) fn prepare_context(&self, arguments: &mut Value, limit: usize) -> Result<(), Error> {
+    pub(super) fn prepare_context(
+        &self,
+        arguments: &mut Value,
+        limit: usize,
+        local_git: Option<&LocalGit<'_>>,
+    ) -> Result<(), Error> {
         let mut include = Vec::new();
         if let Some(role) = arguments.get("role") {
             include.push(json!(format!(
@@ -64,26 +69,17 @@ impl Route {
                 reference.as_str().ok_or(Error::MountUnavailable)?,
             )
             .ok_or(Error::MountUnavailable)?;
-            let filename = reference
-                .digest
-                .strip_prefix("sha256:")
-                .ok_or(Error::MountUnavailable)?;
-            if !reference.media_type.starts_with("text/") {
-                return Err(Error::MountUnavailable);
-            }
             remaining = remaining
                 .checked_sub(reference.size)
                 .ok_or(Error::MountUnavailable)?;
-            let directory = self
-                .artifact_directory
-                .as_ref()
-                .ok_or(Error::MountUnavailable)?;
-            let mut bytes = Vec::new();
-            open_regular(&directory.join(filename))
-                .map_err(|_| Error::MountUnavailable)?
-                .take(reference.size + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| Error::MountUnavailable)?;
+            let local = match local_git {
+                Some(repository) => repository.mount(name, &reference)?,
+                None => None,
+            };
+            let bytes = match local {
+                Some(bytes) => bytes,
+                None => self.read_text_artifact(&reference)?,
+            };
             if bytes.len() as u64 != reference.size || digest(&bytes) != reference.digest {
                 return Err(Error::MountUnavailable);
             }
@@ -92,6 +88,29 @@ impl Route {
         }
         context["include"] = Value::Array(include);
         Ok(())
+    }
+    fn read_text_artifact(
+        &self,
+        reference: &afl_ir::value::ArtifactRef<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        if !reference.media_type.starts_with("text/") {
+            return Err(Error::MountUnavailable);
+        }
+        let filename = reference
+            .digest
+            .strip_prefix("sha256:")
+            .ok_or(Error::MountUnavailable)?;
+        let directory = self
+            .artifact_directory
+            .as_ref()
+            .ok_or(Error::MountUnavailable)?;
+        let mut bytes = Vec::new();
+        open_regular(&directory.join(filename))
+            .map_err(|_| Error::MountUnavailable)?
+            .take(reference.size + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Error::MountUnavailable)?;
+        Ok(bytes)
     }
 }
 
@@ -151,11 +170,19 @@ mod tests {
             }
         });
         std::fs::write(&path, "changed patch").unwrap();
-        assert!(route.prepare_context(&mut arguments.clone(), 4096).is_err());
+        assert!(
+            route
+                .prepare_context(&mut arguments.clone(), 4096, None)
+                .is_err()
+        );
         std::fs::write(&path, text).unwrap();
-        assert!(route.prepare_context(&mut arguments.clone(), 4).is_err());
+        assert!(
+            route
+                .prepare_context(&mut arguments.clone(), 4, None)
+                .is_err()
+        );
         let mut actual = arguments;
-        route.prepare_context(&mut actual, 4096).unwrap();
+        route.prepare_context(&mut actual, 4096, None).unwrap();
         assert_eq!(
             actual["context"]["include"],
             json!(["title", "Context artifact diff_patch:\nfixture patch"])

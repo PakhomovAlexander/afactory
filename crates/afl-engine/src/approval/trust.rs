@@ -1,5 +1,6 @@
 use super::encoding::{canonical, hash, identifier, principal};
 use super::{Error, Result};
+use afl_ir::trust::{EffectClass, effect_class};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -54,17 +55,6 @@ pub struct WorkflowPolicy {
 #[serde(deny_unknown_fields)]
 struct Identity {
     pubkey: String,
-}
-
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum EffectClass {
-    Pure,
-    ReadOnly,
-    SandboxExec,
-    IdempotentNotify,
-    CasMutation,
-    ReconcilableMutation,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -350,24 +340,9 @@ impl VerifiedTrust {
     pub fn check_execution_operation(&self, op_id: &str) -> Result<()> {
         let (_, ceiling, _) = self.package(op_id)?;
         self.check_operation(op_id)?;
-        let effect = match op_id {
-            op if afl_ir::is_remote_mutation(op) => EffectClass::ReconcilableMutation,
-            "@af/git@1.fetch_pr@1" | "@af/github@2.fetch_issue@2" => EffectClass::ReadOnly,
-            "@af/git@1.checkout_worktree@1"
-            | "@af/git@1.release_worktree@1"
-            | "@af/git@1.seal_snapshot@1"
-            | "@std/exec@1.run@1"
-            | "@std/agent@1.run@1" => EffectClass::SandboxExec,
-            "@af/review@1.summarize_reviews@1"
-            | "@af/review@1.evaluate_gate@1"
-            | "@af/review@1.verify_goal@1" => EffectClass::Pure,
-            "@std/notify@1.send@1" => EffectClass::IdempotentNotify,
-            _ => {
-                return Err(Error::Trust(
-                    "operation has no admitted execution effect class",
-                ));
-            }
-        };
+        let effect = effect_class(op_id).ok_or(Error::Trust(
+            "operation has no admitted execution effect class",
+        ))?;
         if !ceiling.allowed_effect_classes.contains(&effect) {
             return Err(Error::Trust("effect class outside signed package ceiling"));
         }

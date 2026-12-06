@@ -27,7 +27,9 @@ use afl_engine::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{LoadedPin, Result, digest, execution::ConnectorConfiguration, refused};
+use super::{
+    LoadedPin, Result, digest, execution::ConnectorConfiguration, local_git::LocalGit, refused,
+};
 use crate::lang::config::{BudgetEnforcement, Provider};
 
 mod codex;
@@ -208,6 +210,7 @@ impl Configuration {
         &'a self,
         id: &'a str,
         pin: &'a LoadedPin,
+        local_git: Option<LocalGit<'a>>,
     ) -> Result<ProviderAdapter<'a>> {
         let settings = pin
             .environment
@@ -242,6 +245,7 @@ impl Configuration {
             id,
             config: self,
             settings,
+            local_git,
             connector,
             bearer,
             signer,
@@ -274,6 +278,7 @@ pub(super) struct ProviderAdapter<'a> {
     id: &'a str,
     config: &'a Configuration,
     settings: &'a Provider,
+    local_git: Option<LocalGit<'a>>,
     connector: Connector,
     bearer: String,
     signer: minisign::SecretKey,
@@ -351,7 +356,11 @@ impl Adapter for ProviderAdapter<'_> {
         arguments["model"] = Value::String(self.settings.model.clone());
         let max_output_tokens = self.output_tokens(call)?;
         if let Some(route) = &self.config.pi {
-            route.prepare_context(&mut arguments, self.config.max_request_bytes)?;
+            route.prepare_context(
+                &mut arguments,
+                self.config.max_request_bytes,
+                self.local_git.as_ref(),
+            )?;
         }
         if self.config.model_route().is_some() {
             arguments["effort"] = Value::String(self.settings.reasoning_effort.clone());

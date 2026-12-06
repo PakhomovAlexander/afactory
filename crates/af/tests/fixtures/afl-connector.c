@@ -66,43 +66,8 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (strstr(frame, "@af/git@1.seal_snapshot@1")) {
-        send_frame("{\"method\":\"result\",\"params\":{"
-                   "\"commit_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
-                   "\"diff_digest\":\"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\","
-                   "\"tree_ref\":\"artifact:sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc@application/vnd.af.tree:50\","
-                   "\"diff_ref\":\"artifact:sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb@text/x-patch:25\","
-                   "\"changed_paths\":[\"src/lib.rs\"]}}");
-        return 0;
-    }
-
-    if (strstr(frame, "@std/exec@1.run@1")) {
-        CHECK(strstr(frame, "\"profile\":\"task\""));
-        CHECK(strstr(frame, "@application/vnd.af.tree:50"));
-        send_frame("{\"method\":\"result\",\"params\":{"
-                   "\"passed\":true,\"summary\":\"task check fixture\","
-                   "\"checks_digest\":\"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"}}");
-        return 0;
-    }
-
     CHECK(strstr(frame, "@std/agent@1.run@1"));
     CHECK(strstr(frame, "\"model\":\"fixture-model\""));
-    if (strstr(frame, "\"provider\":\"evaluator\"")) {
-        send_frame("{\"method\":\"result\",\"params\":{\"accepted\":true,\"reason\":\"independent fixture evaluation\"}}");
-        return 0;
-    }
-    if (strstr(frame, "\"focus\"")) {
-        if (strstr(frame, "\"focus\":\"bugs\"")) {
-            send_frame("{\"method\":\"result\",\"params\":{\"blockers\":0,\"summary\":\"bugs\"}}");
-        } else if (strstr(frame, "\"focus\":\"correctness\"")) {
-            send_frame("{\"method\":\"result\",\"params\":{\"blockers\":0,\"summary\":\"correctness\"}}");
-        } else if (strstr(frame, "\"focus\":\"optional\"")) {
-            send_frame("{\"method\":\"result\",\"params\":{\"blockers\":3,\"summary\":\"optional\"}}");
-        } else {
-            send_frame("{\"method\":\"result\",\"params\":{\"blockers\":0,\"summary\":\"fixture review\"}}");
-        }
-        return 0;
-    }
     CHECK(strstr(frame, "\"provider\":\"fixture\""));
     CHECK(strstr(frame, "\"include\":[\"fixture prompt\"]"));
     CHECK(!strstr(frame, "fixture-bearer"));

@@ -10,7 +10,7 @@ use afl_engine::{
     approval::{self, Proof, RunContext, VerifiedTrust},
     reducer::{
         self, Program,
-        execution::{AdmittedExecution, DecisionResponse},
+        execution::{AdmittedExecution, DecisionResponse, builtin_review},
     },
     storage::{DecisionKey, FrameKey, Store},
 };
@@ -400,10 +400,9 @@ impl LoadedPin {
             .check_workflow(&program.ir().workflow_id)
             .map_err(refused)?;
         for op in &program.ir().opcodes {
-            if let Some(operation) = op.operands["operation"]
-                .as_str()
-                .filter(|operation| local_git::handles(operation))
-            {
+            if let Some(operation) = op.operands["operation"].as_str().filter(|operation| {
+                local_git::handles(operation) || builtin_review(operation).is_some()
+            }) {
                 verified
                     .check_execution_operation(operation)
                     .map_err(|error| refused(format!("{operation}: {error}")))?;

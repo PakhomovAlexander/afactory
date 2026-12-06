@@ -2,7 +2,7 @@
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     CHECKPOINT_SCHEMA, Checkpoint, Control, Error, Result, State, Step,
@@ -127,13 +127,21 @@ impl<'a> Evidence<'a, '_> {
         let Some((request, EffectState::Completed(bytes))) = self.store.effect(&key)? else {
             return Ok(None);
         };
-        if request.run_id != self.exec.run.run_id
+        if !self.store.launch_recorded(&key)?
+            || request.run_id != self.exec.run.run_id
             || request.frame != frame
             || request.consumer.op_id != operation
         {
             return Err(Error::Invalid("review evidence effect identity"));
         }
         let binding: Value = serde_json::from_slice(&request.consumer.args_jcs)?;
+        if binding["consumer_frame"] != frame.as_str()
+            || binding["repository"] != self.exec.run.repository
+            || binding["workflow"] != self.exec.run.workflow
+            || !binding["business_args"].is_object()
+        {
+            return Err(Error::Invalid("review evidence consumer binding"));
+        }
         let identity = hash(&canonical(&json!([
             key.authority_instance_id,
             key.effect_id,
@@ -195,6 +203,83 @@ impl<'a> Evidence<'a, '_> {
             return Ok(None);
         }
         Ok(Some(context["mounts"].clone()))
+    }
+
+    fn review_matches(&self, state: &State, receipt: &Receipt<'_>, diff: &Value) -> Result<bool> {
+        Ok(self.mounts(state, receipt)?.is_some_and(|mounts| {
+            mounts["diff_patch"]
+                .as_str()
+                .and_then(afl_ir::value::ArtifactRef::parse)
+                .is_some_and(|reference| {
+                    reference.media_type == "text/x-patch" && diff == reference.digest
+                })
+        }))
+    }
+
+    fn panel(&self, state: &State, args: &Value) -> Result<()> {
+        let required = super::array(&args["findings"])?;
+        let optional = args["optional_findings"].get("some");
+        let mut reports = required.iter().chain(optional).collect::<Vec<_>>();
+        for &step in self.ops {
+            if step.opcode == "call"
+                && step.operands["operation"] == AGENT
+                && let Some(receipt) = self.receipt(step, state, AGENT)?
+                && self.review_matches(state, &receipt, &args["diff_digest"])?
+                && let Some(index) = reports.iter().position(|report| *report == &receipt.value)
+            {
+                reports.swap_remove(index);
+            }
+        }
+        if reports.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Invalid(
+                "missing or inconsistent review panel evidence",
+            ))
+        }
+    }
+
+    fn development_gate(&self, state: &State, args: &Value) -> Result<()> {
+        let seal = self.unique(state, SEAL, |receipt| {
+            Ok(receipt.value["diff_digest"] == args["diff_digest"])
+        })?;
+        let check = if let Some(seal) = seal {
+            self.unique(state, CHECK, |receipt| {
+                Ok(
+                    receipt.args["tree_ref"]["$artifact_ref"] == seal.value["tree_ref"]
+                        && receipt.args["profile"] == "task"
+                        && receipt.value["passed"] == args["checks_passed"]
+                        && receipt.value["summary"] == args["checks_summary"]
+                        && receipt.value["checks_digest"]
+                            .as_str()
+                            .is_some_and(af_contracts::is_digest),
+                )
+            })?
+        } else {
+            None
+        };
+        if check.is_none() {
+            return Err(Error::Invalid(
+                "missing or inconsistent development check receipt",
+            ));
+        }
+        let mut frames = BTreeSet::new();
+        for (field, focus) in [
+            ("bugs_report", "bugs"),
+            ("correctness_report", "correctness"),
+        ] {
+            let receipt = self.unique(state, AGENT, |receipt| {
+                Ok(receipt.args["input"]["focus"] == focus
+                    && receipt.value == args[field]
+                    && self.review_matches(state, receipt, &args["diff_digest"])?)
+            })?;
+            if !receipt.is_some_and(|receipt| frames.insert(receipt.step.path)) {
+                return Err(Error::Invalid(
+                    "missing or inconsistent development review receipt",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Resolve the selected round's gate. A top-level gate is a single round.
@@ -264,9 +349,12 @@ impl<'a> Evidence<'a, '_> {
         let patch = &seal.value["diff_ref"];
         if !afl_ir::value::ArtifactRef::parse(super::string(patch)?).is_some_and(|reference| {
             reference.digest == diff && reference.media_type == "text/x-patch"
-        }) || afl_ir::value::ArtifactRef::parse(super::string(tree)?)
-            .is_none_or(|reference| reference.media_type != "application/vnd.af.tree")
-        {
+        }) || afl_ir::value::ArtifactRef::parse(super::string(tree)?).is_none_or(|reference| {
+            !matches!(
+                reference.media_type,
+                "application/vnd.af.tree" | "application/vnd.afl.local-tree+json"
+            )
+        }) {
             return Ok(None);
         }
         let Some(check) = self.unique(&round, CHECK, |r| {
@@ -342,20 +430,32 @@ impl<'a> Evidence<'a, '_> {
 pub(super) fn dispatch(
     ops: &[Step<'_>],
     state: &State,
-    store: &mut Store,
+    store: &Store,
     exec: &Execution<'_>,
     call: &Call<'_>,
-) -> Result<Value> {
+) -> Result<(Value, Option<GateEvidence>)> {
     let args = call.arguments;
+    let evidence = Evidence { ops, store, exec };
     match call.operation {
-        SUMMARY => summary(args),
-        GATE => gate(args),
+        SUMMARY => {
+            let value = summary(args)?;
+            evidence.panel(state, args)?;
+            Ok((value, None))
+        }
+        GATE => {
+            let value = gate(args)?;
+            evidence.development_gate(state, args)?;
+            Ok((value, None))
+        }
         VERIFY => {
             let rejected = |reason: &str| {
-                json!({
-                    "accepted": false, "reason": reason, "pr_body": "",
-                    "evidence_digest": hash(&[]), "touches_protected_paths": false,
-                })
+                (
+                    json!({
+                        "accepted": false, "reason": reason, "pr_body": "",
+                        "evidence_digest": hash(&[]), "touches_protected_paths": false,
+                    }),
+                    None,
+                )
             };
             let reason = super::string(&args["evaluation"]["reason"])?;
             if !super::boolean(&args["evaluation"]["accepted"])? {
@@ -364,7 +464,6 @@ pub(super) fn dispatch(
             if reason.trim().is_empty() {
                 return Ok(rejected("Missing evaluation reason"));
             }
-            let evidence = Evidence { ops, store, exec };
             let Some(gate) = evidence.goal(state, args)? else {
                 return Ok(rejected("Missing or inconsistent gate evidence"));
             };
@@ -400,16 +499,13 @@ pub(super) fn dispatch(
             let body = gate
                 .body(issue)
                 .map_err(|_| Error::Invalid("publication report body"))?;
-            GateEvidence::review_frame(call.frame)
-                .and_then(|frame| gate.record(store, &exec.run.run_id, &frame))
-                .map_err(|error| match error {
-                    crate::publication::Error::Store(error) => Error::Store(error),
-                    _ => Error::Invalid("publication evidence checkpoint"),
-                })?;
-            Ok(json!({
-                "accepted": true, "reason": reason, "pr_body": body,
-                "evidence_digest": digest, "touches_protected_paths": !protected.is_empty(),
-            }))
+            Ok((
+                json!({
+                    "accepted": true, "reason": reason, "pr_body": body,
+                    "evidence_digest": digest, "touches_protected_paths": !protected.is_empty(),
+                }),
+                Some(gate),
+            ))
         }
         _ => Err(Error::AdapterUnavailable(call.operation.into())),
     }

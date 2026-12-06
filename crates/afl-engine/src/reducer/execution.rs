@@ -168,7 +168,7 @@ impl Adapter for Connector {
 /// Declaration of the shipped, deterministic review operations.
 pub fn builtin_review(operation: &str) -> Option<OperationPin> {
     super::review::registered(operation).then(|| OperationPin {
-        adapter_digest: hash(format!("afl/native-review@1\0{operation}").as_bytes()),
+        adapter_digest: hash(format!("afl/native-review@2\0read_only\0{operation}").as_bytes()),
         authority_instance_id: "afl-native-review".into(),
         kind: DispatchKind::Local,
         ceiling: Allowance {

@@ -366,9 +366,20 @@ impl Reducer {
             (None, _) => {
                 // These deterministic reads can be recomputed after a crash
                 // between claiming the launch and recording completion.
-                let value = exec.with_admission(|_, _| {
+                let (value, evidence) = exec.with_admission(|_, _| {
+                    exec.authorize(&call)?;
                     super::review::dispatch(ops, state, store, exec, &call)
                 })?;
+                if let Some(gate) = evidence {
+                    // This checkpoint is the kernel's journal of the read, for later
+                    // publication admission. The operation only reads admitted evidence.
+                    crate::publication::GateEvidence::review_frame(call.frame)
+                        .and_then(|frame| gate.record(store, &exec.run.run_id, &frame))
+                        .map_err(|error| match error {
+                            crate::publication::Error::Store(error) => Error::Store(error),
+                            _ => Error::Invalid("publication evidence checkpoint"),
+                        })?;
+                }
                 (value, None)
             }
         };

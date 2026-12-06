@@ -512,7 +512,7 @@ impl Repo {
         limit: usize,
         deadline: Instant,
         cancellation: &AtomicBool,
-    ) -> Result<(String, Vec<u8>), GitError> {
+    ) -> Result<(String, String, Vec<u8>), GitError> {
         self.program = git.to_owned();
         self.deadline = Some(deadline);
         let mut resolve = self.command();
@@ -544,6 +544,29 @@ impl Repo {
         };
         let base = parse_object_id(&capture(&mut resolve, None, "show-ref")?, "show-ref")?;
         let objects = self.object_repository()?;
+        let mut tree = self.command();
+        tree.current_dir(objects.git_dir())
+            .arg("--git-dir")
+            .arg(objects.git_dir())
+            .envs(objects.environment())
+            .args([
+                "show",
+                "--no-patch",
+                "--no-notes",
+                "--no-show-signature",
+                "--format=%H%n%T",
+                &base,
+                "--",
+            ]);
+        let output = capture(&mut tree, None, "show")?;
+        let mut lines = output.split(|byte| *byte == b'\n');
+        let commit = parse_object_id(lines.next().unwrap_or_default(), "show")?;
+        if commit != base {
+            return Err(GitError::MalformedTreeDiff {
+                detail: "branch does not point directly to a commit".into(),
+            });
+        }
+        let tree = parse_object_id(lines.next().unwrap_or_default(), "show")?;
         let mut pack = self.command();
         pack.current_dir(objects.git_dir())
             .arg("--git-dir")
@@ -555,7 +578,7 @@ impl Repo {
             Some(format!("{base}\n").into_bytes()),
             "pack-objects",
         )?;
-        Ok((base, bytes))
+        Ok((base, tree, bytes))
     }
 
     /// Every inherited environment variable git is given. The list is exhaustive by

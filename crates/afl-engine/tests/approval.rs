@@ -151,7 +151,7 @@ protected_paths = ["policy/**"]
 
 [packages."@af/review@1"]
 allowed_ops = ["summarize_reviews", "evaluate_gate", "verify_goal"]
-allowed_effect_classes = ["pure"]
+allowed_effect_classes = ["read_only"]
 
 [packages."@std/exec@1"]
 allowed_ops = ["run"]
@@ -167,7 +167,7 @@ allowed_effect_classes = ["idempotent_notify"]
 
 [packages."@af/git@1"]
 allowed_ops = ["open_pr", "tag", "merge", "seal_snapshot"]
-allowed_effect_classes = ["reconcilable_mutation", "sandbox_exec"]
+allowed_effect_classes = ["reconcilable_mutation", "cas_mutation"]
 protected_paths = [".github/**", "build.rs", ".cargo/**"]
 "#,
             pubkey(&self.owner),
