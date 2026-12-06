@@ -133,7 +133,7 @@ impl ConnectorConfiguration {
             .map_err(refused)?;
         if self.executable != running {
             return Err(refused(
-                "AFL Codex requires the running af executable as its harness",
+                "The AFL provider requires the running af executable as its harness",
             ));
         }
         Ok(())

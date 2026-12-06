@@ -1,6 +1,7 @@
 //! A host-registered one-shot inference harness using the signed connector broker.
 
 use std::{
+    io::{Read, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -8,9 +9,13 @@ use std::{
 use af_connector::{
     Connector, Error, HttpsInference, InferenceBinding, InferenceChallenge, InferenceContext,
     InferenceEndpoint, InferenceTransport, InferenceTransportError, Invocation,
-    protocol::{EffectClass, InferenceRequest, InferenceResponse},
+    protocol::{
+        AgentMessage, EffectClass, HostMessage, InferenceCall, InferenceMessage, InferenceRequest,
+        InferenceResponse, InferenceResult, InferenceRole, InferenceUsage, read_frame, write_frame,
+    },
     schema_digest,
 };
+use af_runner_pi::kimi;
 use afl_engine::{
     approval::RunContext,
     reducer::{
@@ -26,9 +31,11 @@ use super::{LoadedPin, Result, digest, execution::ConnectorConfiguration, refuse
 use crate::lang::config::{BudgetEnforcement, Provider};
 
 mod codex;
-pub(crate) use codex::harness as codex_harness;
+mod pi;
 #[cfg(test)]
 pub(super) use codex::protocol as codex_protocol;
+#[cfg(test)]
+pub(super) use pi::protocol as pi_protocol;
 
 const AGENT: &str = "@std/agent@1.run@1";
 
@@ -53,10 +60,52 @@ pub(super) struct Configuration {
     #[serde(default, skip_serializing_if = "is_zero")]
     hard_cost_cap_microusd: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    codex: Option<codex::Route>,
+    codex: Option<Route>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pi: Option<pi::Route>,
     #[cfg(test)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fixture_socket: Option<PathBuf>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Route {
+    pub(super) backend: String,
+    pub(super) model: String,
+    pub(super) effort: String,
+    pub(super) pricing: Pricing,
+}
+
+/// Host-admitted microdollars per million tokens.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Pricing {
+    pub(super) input: u64,
+    pub(super) cached_input: u64,
+    pub(super) output: u64,
+}
+
+impl Pricing {
+    pub(super) fn valid(&self) -> bool {
+        self.input > 0 && self.output > 0 && self.cached_input <= self.input
+    }
+
+    pub(super) fn maximum(&self, input: u64, output: u64) -> Option<u64> {
+        self.charge(input, 0, output)
+    }
+
+    pub(super) fn charge(&self, input: u64, cached_input: u64, output: u64) -> Option<u64> {
+        let tokens = [
+            (input.checked_sub(cached_input)?, self.input),
+            (cached_input, self.cached_input),
+            (output, self.output),
+        ];
+        let total = tokens.into_iter().try_fold(0u128, |sum, (count, rate)| {
+            sum.checked_add(u128::from(count) * u128::from(rate))
+        })?;
+        u64::try_from(total.div_ceil(1_000_000)).ok()
+    }
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -64,6 +113,12 @@ fn is_zero(value: &u64) -> bool {
 }
 
 impl Configuration {
+    fn model_route(&self) -> Option<&Route> {
+        self.codex
+            .as_ref()
+            .or(self.pi.as_ref().map(|pi| &pi.binding))
+    }
+
     pub(super) fn applies(&self, repository: &str) -> bool {
         self.harness.repositories.contains(repository)
     }
@@ -73,22 +128,31 @@ impl Configuration {
             .environment
             .provider(id)
             .ok_or_else(|| refused("AFL provider is absent from the pinned environment"))?;
-        let codex = self.codex.as_ref();
-        if match codex {
-            None => provider.backend != "afl-https-inference",
-            Some(route) => {
-                route.backend != provider.backend
-                    || route.backend != "codex-personal"
-                    || route.model != provider.model
-                    || route.effort != provider.reasoning_effort
-                    || !route.pricing.valid()
-                    || self.harness.protocol != codex::protocol().map_err(refused)?
+        let concrete = match (&self.codex, &self.pi, provider.backend.as_str()) {
+            (Some(route), None, "codex-personal")
+                if route.backend == provider.backend
+                    && self.harness.protocol == codex::protocol().map_err(refused)? =>
+            {
+                Some((route, "/responses"))
             }
-        } {
-            return Err(refused(
-                "AFL provider transport unavailable: the pinned backend has no signed inference broker route",
-            ));
-        }
+            (None, Some(route), "pi-personal")
+                if route.binding.backend == kimi::BACKEND
+                    && kimi::supports(&route.binding.model, &route.binding.effort)
+                    && self.harness.protocol == pi::protocol().map_err(refused)?
+                    && matches!(
+                        provider.budget_enforcement,
+                        BudgetEnforcement::SoftPerAttempt
+                    ) =>
+            {
+                Some((&route.binding, "/chat/completions"))
+            }
+            (None, None, "afl-https-inference") => None,
+            _ => {
+                return Err(refused(
+                    "AFL provider transport unavailable: the pinned backend has no signed inference broker route",
+                ));
+            }
+        };
         let endpoint = &self.endpoint;
         let port = if endpoint.port == 443 {
             String::new()
@@ -96,18 +160,25 @@ impl Configuration {
             format!(":{}", endpoint.port)
         };
         let route = format!("https://{}{port}{}", endpoint.hostname, endpoint.path);
-        let expected_route = if codex.is_some() {
-            format!("{}/responses", provider.endpoint.trim_end_matches('/'))
-        } else {
-            provider.endpoint.clone()
-        };
+        let expected_route = concrete.map_or_else(
+            || provider.endpoint.clone(),
+            |(_, suffix)| format!("{}{suffix}", provider.endpoint.trim_end_matches('/')),
+        );
         let hard = matches!(provider.budget_enforcement, BudgetEnforcement::Hard);
         let cost = (provider.max_attempt_cost_usd.get_ref() * 1_000_000.0).ceil();
         if self.harness.operation.name != AGENT
             || self.harness.operation.effect_class != EffectClass::Inference
             || self.harness.authority_instance_id.is_empty()
             || expected_route != route
-            || (codex.is_none() && !hard)
+            || (concrete.is_none() && !hard)
+            || concrete.is_some_and(|(route, _)| {
+                route.model != provider.model
+                    || route.effort != provider.reasoning_effort
+                    || !route.pricing.valid()
+            })
+            || (self.pi.is_some()
+                && (self.hard_cost_cap_microusd != 0
+                    || self.max_output_tokens > kimi::MAX_OUTPUT_TOKENS))
             || provider.credential_ref != self.credential_ref
             || pin.pin.environment_digest != self.environment_digest
             || cost >= i64::MAX as f64
@@ -142,9 +213,12 @@ impl Configuration {
             .environment
             .provider(id)
             .ok_or_else(|| refused("AFL provider is absent from the pinned environment"))?;
-        if self.codex.is_some() {
+        if self.codex.is_some() || self.pi.is_some() {
             #[cfg(not(test))]
             self.harness.verify_running_af()?;
+        }
+        if let Some(route) = &self.pi {
+            route.check_artifact_directory()?;
         }
         let connector = self.harness.connector()?;
         check_host_file(&self.minisign_secret_key)?;
@@ -215,7 +289,7 @@ impl ProviderAdapter<'_> {
             || !call.tools.is_empty()
             || !call.arguments["context"]["mounts"]
                 .as_object()
-                .is_some_and(serde_json::Map::is_empty)
+                .is_some_and(|mounts| mounts.is_empty() || self.config.pi.is_some())
             || call
                 .arguments
                 .get("model")
@@ -224,12 +298,12 @@ impl ProviderAdapter<'_> {
             return Err(reducer::Error::Invalid("AFL provider invocation scope"));
         }
         let output = self.output_tokens(call)?;
-        if let Some(codex) = &self.config.codex {
-            codex::messages(call.arguments)?;
+        if let Some(route) = self.config.model_route() {
+            messages(call.arguments)?;
             let input = call.arguments["context"]["max_tokens"]
                 .as_u64()
                 .ok_or(afl_engine::storage::Error::Budget)?;
-            let maximum = codex.pricing.maximum(input, u64::from(output));
+            let maximum = route.pricing.maximum(input, u64::from(output));
             let ceiling = if matches!(self.settings.budget_enforcement, BudgetEnforcement::Hard) {
                 self.config.hard_cost_cap_microusd
             } else {
@@ -272,14 +346,17 @@ impl Adapter for ProviderAdapter<'_> {
         call: &Call<'_>,
         _effect: &EffectRequest,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
+        let start = Instant::now();
         let mut arguments = call.arguments.clone();
         arguments["model"] = Value::String(self.settings.model.clone());
         let max_output_tokens = self.output_tokens(call)?;
-        if self.config.codex.is_some() {
+        if let Some(route) = &self.config.pi {
+            route.prepare_context(&mut arguments, self.config.max_request_bytes)?;
+        }
+        if self.config.model_route().is_some() {
             arguments["effort"] = Value::String(self.settings.reasoning_effort.clone());
             arguments["max_output_tokens"] = Value::from(max_output_tokens);
         }
-        let start = Instant::now();
         let deadline = start
             .checked_add(call.timeout)
             .ok_or(reducer::Error::Deadline)?;
@@ -328,8 +405,8 @@ impl Adapter for ProviderAdapter<'_> {
             cancellation: call.cancellation,
         };
         let mut https = self.https()?;
-        if let Some(route) = &self.config.codex {
-            let mut transport = CodexTransport {
+        if let Some(route) = self.config.model_route() {
+            let mut transport = ModelTransport {
                 adapter: self,
                 https,
                 pricing: &route.pricing,
@@ -360,25 +437,38 @@ impl Adapter for ProviderAdapter<'_> {
     }
 }
 
-struct CodexTransport<'a> {
+struct ModelTransport<'a> {
     adapter: &'a ProviderAdapter<'a>,
     https: HttpsInference,
-    pricing: &'a codex::Pricing,
+    pricing: &'a Pricing,
     input_limit: u64,
     usage: Option<Allowance>,
 }
 
-impl InferenceTransport for CodexTransport<'_> {
+impl InferenceTransport for ModelTransport<'_> {
     fn infer(
         &mut self,
         context: InferenceContext<'_>,
         request: &InferenceRequest,
     ) -> std::result::Result<InferenceResponse, InferenceTransportError> {
-        let body = serde_json::to_string(&codex::body(
-            request,
-            &self.adapter.config.harness.result_schema,
-        ))
-        .map_err(|_| InferenceTransportError)?;
+        let pi = self.adapter.config.pi.is_some();
+        let schema = &self.adapter.config.harness.result_schema;
+        let body = if pi {
+            kimi::request(
+                &request.effort,
+                request.max_output_tokens,
+                request
+                    .messages
+                    .iter()
+                    .map(serde_json::to_value)
+                    .collect::<serde_json::Result<_>>()
+                    .map_err(|_| InferenceTransportError)?,
+                schema,
+            )
+        } else {
+            codex::body(request, schema)
+        };
+        let body = serde_json::to_string(&body).map_err(|_| InferenceTransportError)?;
         if body.len() > context.binding.max_request_bytes {
             return Err(InferenceTransportError);
         }
@@ -391,6 +481,21 @@ impl InferenceTransport for CodexTransport<'_> {
         };
         #[cfg(not(test))]
         let bytes = self.https.post_json(context, &body)?;
+        if pi {
+            // Screen the public value, including escapes decoded by the native parser.
+            if !context.is_active() {
+                return Err(InferenceTransportError);
+            }
+            let (value, usage) = kimi::completed(&bytes).ok_or(InferenceTransportError)?;
+            if value.to_string().contains(&self.adapter.bearer)
+                || usage.prompt_tokens > self.input_limit
+                || usage.completion_tokens > u64::from(request.max_output_tokens)
+            {
+                return Err(InferenceTransportError);
+            }
+            self.usage = Some(pi::allowance(&usage, self.pricing).ok_or(InferenceTransportError)?);
+            return Ok(pi::broker_response(&value, &usage));
+        }
         let response = codex::completed(&bytes)?;
         let usage: codex::Usage = serde_json::from_value(response["usage"].clone())
             .map_err(|_| InferenceTransportError)?;
@@ -416,6 +521,88 @@ impl InferenceTransport for CodexTransport<'_> {
         );
         Ok(codex::broker_response(&value, &usage))
     }
+}
+
+pub(crate) fn inference_harness(
+    input: &mut dyn Read,
+    output: &mut dyn Write,
+) -> std::result::Result<(), Error> {
+    let HostMessage::Hello(hello) = read_frame(input)? else {
+        return Err(Error::ProtocolMismatch);
+    };
+    let pi = hello.protocol == pi::protocol()?;
+    let protocol = if pi {
+        pi::protocol()?
+    } else {
+        codex::protocol()?
+    };
+    write_frame(output, &AgentMessage::Hello(hello.accept(&protocol)?))?;
+    let HostMessage::Call(call) = read_frame(input)? else {
+        return Err(Error::Frame);
+    };
+    let [permit] = call.permits.as_slice() else {
+        return Err(Error::PermitDenied);
+    };
+    if call.operation != AGENT || !call.mounts.is_empty() {
+        return Err(Error::InvalidDeclaration);
+    }
+    let string = |key: &str| {
+        call.arguments[key]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(Error::InvalidDeclaration)
+    };
+    let messages = messages(&call.arguments)?;
+    let request = InferenceRequest {
+        model: string("model")?,
+        effort: string("effort")?,
+        messages,
+        max_output_tokens: call.arguments["max_output_tokens"]
+            .as_u64()
+            .and_then(|tokens| u32::try_from(tokens).ok())
+            .ok_or(Error::InvalidDeclaration)?,
+    };
+    if pi && !kimi::supports(&request.model, &request.effort) {
+        return Err(Error::InvalidDeclaration);
+    }
+    write_frame(
+        output,
+        &AgentMessage::Inference(InferenceCall {
+            permit: permit.clone(),
+            request,
+        }),
+    )?;
+    let HostMessage::InferenceResult(InferenceResult::Ok { response }) = read_frame(input)? else {
+        return Err(Error::AgentFailed);
+    };
+    let value = if pi {
+        if !matches!(response.usage, InferenceUsage::Observed { .. }) {
+            return Err(Error::InvalidResult);
+        }
+        serde_json::from_slice(&response.bytes).map_err(|_| Error::InvalidResult)?
+    } else {
+        codex::completed(&response.bytes)
+            .ok()
+            .as_ref()
+            .and_then(codex::result)
+            .ok_or(Error::InvalidResult)?
+    };
+    write_frame(output, &AgentMessage::Result(value))
+}
+
+fn messages(arguments: &Value) -> std::result::Result<Vec<InferenceMessage>, Error> {
+    arguments["context"]["include"]
+        .as_array()
+        .filter(|values| !values.is_empty())
+        .ok_or(Error::InvalidDeclaration)?
+        .iter()
+        .map(|value| {
+            Ok(InferenceMessage {
+                role: InferenceRole::User,
+                content: value.as_str().ok_or(Error::InvalidDeclaration)?.to_owned(),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

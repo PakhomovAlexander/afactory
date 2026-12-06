@@ -201,7 +201,7 @@ result. This route supports read-only calls with text context and empty mount
 and tool lists. The child exchanges one request and one confirmed typed turn over
 the broker. The host handles the HTTPS Responses stream, token usage and
 credential. The child runs in the same network-denied sandbox as other
-connectors. Claude, Pi and Antigravity require their own admitted adapters.
+connectors. Claude and Antigravity require their own admitted adapters.
 
 A Codex route accepts `soft_per_attempt` and reserves the pinned maximum before
 launch. A soft route can let an in-flight send settle and the run ceiling still
@@ -209,6 +209,38 @@ applies to subsequent reservations. Codex in `hard` mode also requires a route
 that enforces the configured per-request cost cap upstream. The host checks the
 input and output token limits and prices a confirmed turn from the provider's
 observed usage. Interrupts and deadlines propagate to the broker watchdog.
+
+For `env.pi_kimi`, the signed environment selects `backend = "pi-personal"`
+and `model = "kimi-for-coding"`. Register a `binding` table under
+`execution.providers.pi_kimi.pi` with `backend = "kimi-coding"` (the Pi
+provider ID), the same model and effort as the signed environment, and a
+`pricing` table with `input`, `cached_input` and `output` in microdollars per
+million tokens.
+The HTTPS resource appends `/chat/completions` to the signed base URL.
+Use the installed `af` executable. The harness accepts the Codex argument
+fields and the reviewer's optional `role` and `input`. For workflows with
+context mounts, set `execution.providers.pi_kimi.pi.artifact_directory` to a
+canonical root-controlled directory containing UTF-8 artifacts named by their
+bare SHA-256 hex digest. The host verifies each declared text mount by size and
+digest before including it in the bounded prompt. Set the following protocol
+values in `harness.protocol`.
+
+```toml
+rpc_version = "afl-ext/rpc@1"
+harness_abi_version = "afl-harness@1"
+harness_schemas_digest = "sha256:8d39364d06062dc176758f5a6a68e0fb8e9e5fbb9662c507304c21b9da375b31"
+wit_world_digest = "sha256:9ab3ae93a098bbbbeb18ac6b66e5ecab38fcd3531c38084b6461a1497e5342c9"
+```
+
+The tool-free Pi reviewer uses the Kimi Chat Completions stream. The host
+requires a complete JSON reply with terminal provider usage, and the broker
+validates the result schema before the AFL engine admits the typed result. The
+token charge is total prompt plus completion. The cost uses the host rates and
+requires an observed cache count when cached input has a different price.
+The Pi route uses `soft_per_attempt` and requires the entire attempt reservation
+before opening the stream. An interrupted or incomplete turn retains that
+reservation on resume. The confined child exchanges a typed request and result
+over the broker descriptor, while the bearer and signing key stay with the host.
 
 The requester challenge's run ID commits to the execution declarations and
 initial clock evidence. Start, decide and resume verify the declaration against

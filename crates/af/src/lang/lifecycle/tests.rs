@@ -85,11 +85,16 @@ fn validate(name: &str, value: &Value) {
 
 impl Fixture {
     fn new() -> Self {
+        let key = || {
+            let mut seed = [0; 32];
+            getrandom::fill(&mut seed).unwrap();
+            SigningKey::from_bytes(&seed)
+        };
         let fixture = Self {
             dir: tempfile::tempdir().unwrap(),
-            starter: SigningKey::from_bytes(&[7; 32]),
-            approver: SigningKey::from_bytes(&[8; 32]),
-            root: SigningKey::from_bytes(&[9; 32]),
+            starter: key(),
+            approver: key(),
+            root: key(),
         };
         fixture.host(false, &[]);
         fixture.write(
@@ -1192,11 +1197,20 @@ budget_enforcement = "hard"
 credential_ref = "fixture://afl"
 "#;
         let codex = backend == "codex-personal";
+        let pi = backend == "pi-personal";
+        let model = if pi {
+            af_runner_pi::kimi::MODEL
+        } else {
+            "fixture-model"
+        };
+        let alias = if pi { "pi_kimi" } else { "fixture" };
         let mut env = env.replace("FIXTURE_BACKEND", backend);
-        if codex {
+        if codex || pi {
             env = env
                 .replace("inference", "v1")
-                .replace("hard", "soft_per_attempt");
+                .replace("hard", "soft_per_attempt")
+                .replace("fixture-model", model)
+                .replace("[providers.fixture]", &format!("[providers.{alias}]"));
         }
         f.write("env.toml", &env);
         let socket = f.dir.path().join("provider.sock");
@@ -1229,14 +1243,14 @@ credential_ref = "fixture://afl"
                     json!({"cost_microusd":0, "tokens":0})),
                 },
                 "providers": {
-                    "fixture": {
+                    (alias): {
                         "harness": descriptor(f, PROVIDER, "inference",
                             &json!({
                                 "type":"object", "additionalProperties":false,
                                 "required":["provider","context","model"],
                                 "properties": {
-                                    "provider":{"const":"fixture"}, "context":{"type":"object"},
-                                    "model":{"const":"fixture-model"}
+                                    "provider":{"const":alias}, "context":{"type":"object"},
+                                    "model":{"const":model}
                                 }
                             }),
                             json!({
@@ -1258,7 +1272,7 @@ credential_ref = "fixture://afl"
                 }
             }
         });
-        if codex {
+        if codex || pi {
             let af = std::env::current_exe()
                 .unwrap()
                 .parent()
@@ -1266,11 +1280,15 @@ credential_ref = "fixture://afl"
                 .parent()
                 .unwrap()
                 .join("af");
-            let entry = &mut configuration["execution"]["providers"]["fixture"];
+            let entry = &mut configuration["execution"]["providers"][alias];
             let harness = &mut entry["harness"];
             harness["executable"] = json!(af.canonicalize().unwrap());
             harness["executable_digest"] = json!(digest(&fs::read(&af).unwrap()));
-            harness["protocol"] = json!(provider::codex_protocol().unwrap());
+            harness["protocol"] = json!(if pi {
+                provider::pi_protocol().unwrap()
+            } else {
+                provider::codex_protocol().unwrap()
+            });
             let args = &mut harness["operation"]["args_schema"];
             args["required"]
                 .as_array_mut()
@@ -1280,11 +1298,33 @@ credential_ref = "fixture://afl"
             args["properties"]["max_output_tokens"] = json!({"const":20});
             harness["operation"]["args_schema_digest"] =
                 json!(af_connector::schema_digest(args).unwrap());
-            entry["codex"] = json!({
-                "backend": backend, "model": "fixture-model", "effort": "low",
+            let route = json!({
+                "backend": if pi { af_runner_pi::kimi::BACKEND } else { backend },
+                "model": model, "effort": "low",
                 "pricing": {"input": 2_000_000, "cached_input": 1_000_000, "output": 5_000_000}
             });
-            entry["endpoint"]["path"] = json!("/v1/responses");
+            if pi {
+                let artifacts = f.dir.path().join("artifacts");
+                fs::create_dir(&artifacts).unwrap();
+                harness["operation"]["args_schema"]["properties"]["role"] =
+                    json!({"type":"string"});
+                harness["operation"]["args_schema"]["properties"]["input"] =
+                    json!({"type":"object"});
+                harness["operation"]["args_schema_digest"] = json!(
+                    af_connector::schema_digest(&harness["operation"]["args_schema"]).unwrap()
+                );
+                entry["pi"] = json!({
+                    "binding": route,
+                    "artifact_directory": artifacts.canonicalize().unwrap(),
+                });
+            } else {
+                entry["codex"] = route;
+            }
+            entry["endpoint"]["path"] = json!(if pi {
+                "/v1/chat/completions"
+            } else {
+                "/v1/responses"
+            });
             entry["max_request_bytes"] = json!(4096);
             entry["max_response_bytes"] = json!(4096);
             entry["max_output_tokens"] = json!(20);
@@ -1303,7 +1343,7 @@ credential_ref = "fixture://afl"
 
     fn fixture_reply(
         listener: UnixListener,
-        reply: impl FnOnce() -> Option<String>,
+        reply: impl FnOnce(&mut std::os::unix::net::UnixStream) -> Option<String>,
     ) -> Option<Value> {
         let until = Instant::now() + Duration::from_secs(10);
         loop {
@@ -1315,7 +1355,7 @@ credential_ref = "fixture://afl"
                     let mut request = Vec::new();
                     (&socket).take(4097).read_to_end(&mut request).unwrap();
                     let request = serde_json::from_slice(&request).unwrap();
-                    if let Some(reply) = reply() {
+                    if let Some(reply) = reply(&mut socket) {
                         socket.write_all(reply.as_bytes()).unwrap();
                     }
                     assert!(matches!(listener.accept(), Err(error)
@@ -1502,7 +1542,7 @@ credential_ref = "fixture://afl"
             let start = Fixture::signed_args(&pin, &challenge, &proof);
             let service = (can_confine && operation == PROVIDER).then(|| {
                 let socket = listener.try_clone().unwrap();
-                std::thread::spawn(move || fixture_reply(socket, || Some("7".into())))
+                std::thread::spawn(move || fixture_reply(socket, |_| Some("7".into())))
             });
             let result = if can_confine {
                 Some(f.json(&start, 0, None))
@@ -1577,6 +1617,251 @@ credential_ref = "fixture://afl"
         }
     }
 
+    fn pi_workflow() -> String {
+        PROVIDER_WORKFLOW.replace(
+            "provider: env.fixture",
+            "provider: env.pi_kimi\n    model: \"kimi-for-coding\"",
+        )
+    }
+
+    fn pi_completion() -> String {
+        let chunk = |choices: Value, usage: Value| {
+            format!(
+                "data: {}\r\n\r\n",
+                json!({
+                    "id": "fixture-turn",
+                    "object": "chat.completion.chunk",
+                    "model": "kimi-for-coding",
+                    "choices": choices,
+                    "usage": usage,
+                })
+            )
+        };
+        [
+            chunk(json!([{"index":0,"delta":{"role":"assistant","reasoning_content":"fixture reasoning"},
+                "finish_reason":null}]), Value::Null),
+            chunk(json!([{"index":0,"delta":{"content":"{\"blockers\":7,"},
+                "finish_reason":null}]), Value::Null),
+            chunk(json!([{"index":0,"delta":{"content":"\"summary\":\"Pi fixture\"}"},
+                "finish_reason":"stop"}]), Value::Null),
+            chunk(json!([]), json!({
+                "prompt_tokens":36,"completion_tokens":16,"total_tokens":52,
+                "prompt_cache_hit_tokens":4,"completion_tokens_details":{"reasoning_tokens":3}
+            })),
+            "data: [DONE]\r\n\r\n".into(),
+        ].concat()
+    }
+
+    #[test]
+    fn pi_native_turn_requires_final_usage_and_terminal_marker() {
+        let reply = pi_completion();
+        let (value, usage) = af_runner_pi::kimi::completed(reply.as_bytes()).unwrap();
+        assert_eq!(value, json!({"blockers":7,"summary":"Pi fixture"}));
+        assert_eq!(
+            (
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.tokens(),
+                usage.cached_input()
+            ),
+            (36, 16, Some(52), Some(4))
+        );
+        for invalid in [
+            reply.replace("data: [DONE]\r\n\r\n", ""),
+            reply.replace("\"stop\"", "\"length\""),
+            reply.replace("\"prompt_tokens\":36", "\"prompt_tokens\":null"),
+            reply.replace("\"reasoning_tokens\":3", "\"reasoning_tokens\":17"),
+            reply.replace(
+                "\"prompt_cache_hit_tokens\":4",
+                "\"prompt_cache_hit_tokens\":37",
+            ),
+            reply.replace("\"total_tokens\":52", "\"total_tokens\":51"),
+            reply.replace("kimi-for-coding", "other-model"),
+            reply.replace(
+                "\"role\":\"assistant\"",
+                "\"role\":\"assistant\",\"tool_calls\":[{}]",
+            ),
+        ] {
+            assert!(
+                af_runner_pi::kimi::completed(invalid.as_bytes()).is_none(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn signed_pi_route_settles_once_and_resumes() {
+        let f = Fixture::new();
+        let listener = configure(&f, "pi-personal");
+        let patch = "fixture diff";
+        let patch_id = digest(patch.as_bytes());
+        f.write(&format!("artifacts/{}", &patch_id[7..]), patch);
+        f.write(
+            "inputs.json",
+            &json!({
+                "diff": format!("artifact:{patch_id}@text/x-patch:{}", patch.len())
+            })
+            .to_string(),
+        );
+        let source = pi_workflow()
+            .replace(
+                "workflow unavailable {",
+                "workflow unavailable {\n  inputs { diff: ArtifactRef }",
+            )
+            .replace(
+                "read_only: true",
+                "read_only: true\n    role: \"Bug reviewer\"",
+            )
+            .replace(
+                "max_tokens: 100",
+                "mounts: { diff_patch: in.diff }, max_tokens: 100",
+            )
+            .replace("context: ctx)", "context: ctx, input: { focus: \"bugs\" })");
+        let pin = f.pin(&source, true);
+        let challenge = f.requester_challenge(&pin);
+        let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+        let preimage: Value = serde_json::from_str(canonical).unwrap();
+        let run = preimage["run"]["run_id"].as_str().unwrap();
+        let proof = sign(&f.starter, canonical.as_bytes());
+        let start = Fixture::signed_args(&pin, &challenge, &proof);
+
+        if !can_confine() {
+            assert!(
+                std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none(),
+                "required nested confinement is unavailable"
+            );
+            let failed = f.json(&start, 3, None);
+            assert!(
+                failed["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no confirmed outcome")
+            );
+            let saved = attempt(&f, run);
+            assert_eq!(
+                (saved.0, saved.1, saved.2, &saved.4),
+                (1, 250000, 120, &None)
+            );
+            f.json(&["resume", run], 3, None);
+            assert_eq!(attempt(&f, run), saved);
+        } else {
+            let socket = listener.try_clone().unwrap();
+            let service =
+                std::thread::spawn(move || fixture_reply(socket, |_| Some(pi_completion())));
+            let started = f.json(&start, 0, None);
+            let mut request = service.join().unwrap().unwrap();
+            let system = request["messages"].as_array_mut().unwrap().remove(0);
+            assert_eq!(system["role"], "system");
+            let schema = system["content"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("Return one JSON value matching this schema without Markdown: ")
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(schema).unwrap(),
+                json!({
+                    "type":"object","additionalProperties":false,"required":["blockers","summary"],
+                    "properties":{"blockers":{"type":"integer"},"summary":{"type":"string"}}
+                })
+            );
+            assert_eq!(
+                request,
+                json!({
+                    "model": "kimi-for-coding",
+                    "reasoning_effort": "low",
+                    "max_tokens": 20,
+                    "stream": true,
+                    "stream_options": {"include_usage": true},
+                    "messages": [
+                        {"role": "user", "content": "Reviewer role: Bug reviewer"},
+                        {"role": "user", "content": "Review input: {\"focus\":\"bugs\"}"},
+                        {"role": "user", "content": "fixture prompt"},
+                        {"role": "user", "content": "Context artifact diff_patch:\nfixture diff"}
+                    ]
+                })
+            );
+            let saved = attempt(&f, run);
+            assert_eq!((saved.0, saved.1, saved.2), (1, 148, 52));
+            assert_eq!(
+                serde_json::from_slice::<Value>(saved.4.as_deref().unwrap()).unwrap(),
+                json!({"blockers": 7, "summary": "Pi fixture"})
+            );
+            assert_eq!(f.json(&["resume", run], 0, None), started);
+            assert_eq!(attempt(&f, run), saved);
+        }
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[test]
+    fn signed_pi_incompatible_resource_binding_is_refused() {
+        let f = Fixture::new();
+        let listener = configure(&f, "pi-personal");
+        let host = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
+        f.write(
+            "host.toml",
+            &host.replace("/v1/chat/completions", "/v1/responses"),
+        );
+        f.write("inputs.json", "{}");
+        let pin = f.pin(&pi_workflow(), true);
+        let failure = f.json(
+            &[
+                "auth-challenge",
+                &pin,
+                "--inputs",
+                "inputs.json",
+                "--on-behalf-of",
+                STARTER,
+            ],
+            3,
+            None,
+        );
+        assert!(
+            failure["error"]
+                .as_str()
+                .unwrap()
+                .contains("route or ceiling differs")
+        );
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[test]
+    fn signed_pi_soft_attempt_requires_run_budget_before_send() {
+        let f = Fixture::new();
+        let listener = configure(&f, "pi-personal");
+        f.write("inputs.json", "{}");
+        let host = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
+        let mut configuration: toml::Value = toml::from_str(&host).unwrap();
+        configuration["execution"]["run_ceiling"]["cost_microusd"] = toml::Value::Integer(240000);
+        f.write("host.toml", &toml::to_string(&configuration).unwrap());
+        let pin = f.pin(&pi_workflow(), true);
+        let challenge = f.requester_challenge(&pin);
+        let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+        let preimage: Value = serde_json::from_str(canonical).unwrap();
+        let run = preimage["run"]["run_id"].as_str().unwrap();
+        let proof = sign(&f.starter, canonical.as_bytes());
+        let start = Fixture::signed_args(&pin, &challenge, &proof);
+        for args in [&start[..], &["resume", run]] {
+            let failed = f.json(args, 3, None);
+            assert!(failed["error"].as_str().unwrap().contains("budget"));
+        }
+        let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+        let count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM operation_attempts WHERE run_id = ?1",
+                [run],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+
     fn codex_completion() -> String {
         let event = json!({
             "type": "response.completed",
@@ -1600,6 +1885,62 @@ credential_ref = "fixture://afl"
             "event: response.output_text.delta\ndata: {}\n\nevent: response.completed\ndata: {event}\n\n",
             json!({"type": "response.output_text.delta", "delta": "{"})
         )
+    }
+
+    #[test]
+    fn pi_harness_returns_one_confirmed_review() {
+        use af_connector::protocol::{
+            AgentMessage, Call, Hello, HostMessage, InferenceResponse, InferenceResult,
+            InferenceUsage, read_frame, write_frame,
+        };
+
+        let hello = Hello {
+            protocol: provider::pi_protocol().unwrap(),
+            launch_nonce: "a".repeat(64),
+        };
+        let call = Call {
+            operation: PROVIDER.into(),
+            arguments: json!({
+                "model": af_runner_pi::kimi::MODEL, "effort": "low", "max_output_tokens": 20,
+                "context": {"include": ["fixture prompt"]}
+            }),
+            mounts: vec![],
+            permits: vec!["opaque-permit".into()],
+        };
+        let reply = json!({"blockers": 7, "summary": "Pi fixture"});
+        let mut input = Vec::new();
+        write_frame(&mut input, &HostMessage::Hello(hello.clone())).unwrap();
+        write_frame(&mut input, &HostMessage::Call(call)).unwrap();
+        write_frame(
+            &mut input,
+            &HostMessage::InferenceResult(InferenceResult::Ok {
+                response: InferenceResponse {
+                    bytes: reply.to_string().into_bytes(),
+                    usage: InferenceUsage::Observed {
+                        input_tokens: 36,
+                        output_tokens: 16,
+                    },
+                },
+            }),
+        )
+        .unwrap();
+        let mut frames = Vec::new();
+        crate::lang::inference_harness(&mut input.as_slice(), &mut frames).unwrap();
+        let mut frames = frames.as_slice();
+        assert!(
+            matches!(read_frame(&mut frames).unwrap(), AgentMessage::Hello(value) if value == hello)
+        );
+        let AgentMessage::Inference(request) = read_frame(&mut frames).unwrap() else {
+            panic!("expected one broker inference request");
+        };
+        assert_eq!(request.permit, "opaque-permit");
+        assert_eq!(request.request.model, af_runner_pi::kimi::MODEL);
+        assert_eq!(request.request.effort, "low");
+        assert_eq!(request.request.max_output_tokens, 20);
+        assert!(
+            matches!(read_frame(&mut frames).unwrap(), AgentMessage::Result(value) if value == reply)
+        );
+        assert!(frames.is_empty());
     }
 
     #[test]
@@ -1644,7 +1985,7 @@ credential_ref = "fixture://afl"
             )
             .unwrap();
             let mut frames = Vec::new();
-            let result = crate::lang::codex_harness(&mut input.as_slice(), &mut frames);
+            let result = crate::lang::inference_harness(&mut input.as_slice(), &mut frames);
             let mut frames = frames.as_slice();
             assert!(
                 matches!(read_frame(&mut frames).unwrap(), AgentMessage::Hello(value) if value == hello)
@@ -1700,7 +2041,7 @@ credential_ref = "fixture://afl"
             assert_eq!(attempt(&f, run), saved);
         } else {
             let socket = listener.try_clone().unwrap();
-            let service = std::thread::spawn(move || fixture_reply(socket, || Some(reply)));
+            let service = std::thread::spawn(move || fixture_reply(socket, |_| Some(reply)));
             let started = f.json(&start, 0, None);
             let request = service.join().unwrap().unwrap();
             assert_eq!(
@@ -1760,20 +2101,32 @@ credential_ref = "fixture://afl"
 
     #[test]
     fn signed_codex_interrupt_keeps_the_launched_reservation() {
+        signed_interrupt("codex-personal", PROVIDER_WORKFLOW, "fixture-model");
+    }
+
+    #[test]
+    fn signed_pi_interrupt_keeps_the_launched_reservation() {
+        signed_interrupt("pi-personal", &pi_workflow(), af_runner_pi::kimi::MODEL);
+    }
+
+    fn signed_interrupt(backend: &str, workflow: &str, model: &str) {
         use nix::{
             sys::signal::{Signal, kill},
             unistd::Pid,
         };
 
         if !can_confine() {
-            assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+            assert!(
+                std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none(),
+                "required nested confinement is unavailable"
+            );
             return;
         }
 
         let f = Fixture::new();
-        let listener = configure(&f, "codex-personal");
+        let listener = configure(&f, backend);
         f.write("inputs.json", "{}");
-        let pin = f.pin(PROVIDER_WORKFLOW, true);
+        let pin = f.pin(workflow, true);
         let challenge = f.requester_challenge(&pin);
         let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
         let preimage: Value = serde_json::from_str(canonical).unwrap();
@@ -1785,8 +2138,20 @@ credential_ref = "fixture://afl"
         let pid = Pid::from_raw(child.id().try_into().unwrap());
         let socket = listener.try_clone().unwrap();
         let (release, hold) = std::sync::mpsc::channel();
+        let pi = backend == "pi-personal";
         let service = std::thread::spawn(move || {
-            fixture_reply(socket, || {
+            fixture_reply(socket, |stream| {
+                if pi {
+                    stream
+                        .write_all(
+                            pi_completion()
+                                .split_once("data: [DONE]")
+                                .unwrap()
+                                .0
+                                .as_bytes(),
+                        )
+                        .unwrap();
+                }
                 kill(pid, Signal::SIGTERM).unwrap();
                 hold.recv_timeout(Duration::from_secs(5)).unwrap();
                 None
@@ -1794,7 +2159,7 @@ credential_ref = "fixture://afl"
         });
         let output = child.wait_with_output().unwrap();
         release.send(()).unwrap();
-        assert_eq!(service.join().unwrap().unwrap()["model"], "fixture-model");
+        assert_eq!(service.join().unwrap().unwrap()["model"], model);
         use std::os::unix::process::ExitStatusExt as _;
         assert_eq!(output.status.signal(), Some(Signal::SIGTERM as i32));
         let saved = attempt(&f, run);

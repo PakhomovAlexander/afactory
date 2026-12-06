@@ -144,12 +144,14 @@ and the real Git overlay checks. The inference fixture uses zero live Providers.
 
 The original pure and read-only calls retain their ABI. Unbound
 `@std/agent.run@1` is refused before subprocess launch, including when a custom
-operation table declares that name. The AFL host composes a one-turn Codex Responses harness and transport in the
-`af` crate. It sends one structured-output request and extracts the typed result
-from the completed SSE event. The host forwards a completed event containing
+operation table declares that name. The `af` crate composes the one-turn Codex
+Responses and Pi Kimi Chat Completions routes. The Codex route sends one
+structured-output request and extracts the typed result from the completed SSE
+event. The host forwards a completed event containing
 only the result and carries observed token counts in the broker's typed usage
 field. The broker screens the forwarded result for credential material. The
 upstream wire format follows the [Responses API reference](https://developers.openai.com/api/reference/python/resources/responses/methods/create).
-The legacy Task adapters keep their own CLI
-protocols. See the [AFL host registry](../afl-approval.md#executing-compiled-workflows)
-for the Codex declaration and limits.
+The Pi route confirms an assistant stop, observed usage and the stream terminator
+before forwarding its JSON result and typed usage. The legacy Task adapters keep
+their own protocols. See the [AFL host registry](../afl-approval.md#executing-compiled-workflows)
+for the provider declarations and limits.
