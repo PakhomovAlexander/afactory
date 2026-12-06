@@ -394,7 +394,9 @@ impl Query {
                     })
                 })
                 .peekable();
+            let mut instructed_path = false;
             while let Some(sentence) = sentences.next() {
+                let follows_instructed_path = std::mem::take(&mut instructed_path);
                 let next = sentences.peek().copied().unwrap_or_default();
                 let pair = if incomplete {
                     admitted_replacement(sentence, next)
@@ -422,10 +424,19 @@ impl Query {
                 } else {
                     edit_paths(sentence)
                 };
-                let Ok(operands) = operands else {
-                    unsupported |= incomplete;
-                    continue;
+                let operands = match operands {
+                    Ok(operands) => operands,
+                    // A description immediately after a single Worker-instructed file
+                    // can specify the change within that file.
+                    Err(()) if follows_instructed_path && describes_instructed_change(sentence) => {
+                        continue;
+                    }
+                    Err(()) => {
+                        unsupported |= incomplete;
+                        continue;
+                    }
                 };
+                instructed_path = incomplete && !requirement && operands.len() == 1;
                 for operand in operands {
                     let literal = encode_path(operand.as_bytes());
                     let encoded = decode_path(operand);
@@ -782,6 +793,19 @@ fn non_target_guidance(line: &str) -> bool {
     {
         return true;
     }
+    let edit_noun = |word: &str| matches!(word, "change" | "correction" | "edit" | "update");
+    if let Some(noun) = strip_prefix_ci(line, "make the requested ")
+        && edit_noun(noun)
+    {
+        return true;
+    }
+    if let Some((noun, scope)) =
+        strip_prefix_ci(line, "keep the ").and_then(|rest| rest.split_once(' '))
+        && edit_noun(noun)
+        && matches!(scope, "small" | "focused" | "minimal")
+    {
+        return true;
+    }
     if let Some(value) = strip_prefix_ci(line, "Background: ") {
         return leading_quote(value).is_some_and(|(_, tail)| tail.trim().is_empty());
     }
@@ -847,6 +871,66 @@ fn non_target_guidance(line: &str) -> bool {
         || strip_prefix_ci(tail, "and review its ")
             .and_then(leading_quote)
             .is_some_and(|(_, end)| end.trim().is_empty())
+}
+
+fn describes_instructed_change(sentence: &str) -> bool {
+    let sentence = sentence.strip_suffix('.').unwrap_or(sentence);
+    let Some((subject, value)) = ["change the ", "adjust the ", "set the ", "update the "]
+        .into_iter()
+        .find_map(|prefix| strip_prefix_ci(sentence, prefix))
+        .and_then(|rest| rest.split_once(" to "))
+    else {
+        return false;
+    };
+    let subject: Vec<_> = subject
+        .split_whitespace()
+        .map(|word| {
+            word.strip_suffix("'s")
+                .or_else(|| word.strip_suffix("’s"))
+                .unwrap_or(word)
+        })
+        .collect();
+    // Keep file-like values and clauses containing another operand out of this form.
+    let plain_value = value.to_ascii_lowercase();
+    subject.len() >= 2
+        && in_file_description(&subject)
+        && !value.split_whitespace().any(looks_like_path)
+        && in_file_description(&plain_value.split_whitespace().collect::<Vec<_>>())
+}
+
+fn in_file_description(words: &[&str]) -> bool {
+    plain_description(words)
+        && !words.iter().any(|word| {
+            matches!(
+                *word,
+                "file"
+                    | "files"
+                    | "path"
+                    | "paths"
+                    | "inside"
+                    | "within"
+                    | "under"
+                    | "near"
+                    | "over"
+                    | "outside"
+                    | "across"
+                    | "through"
+                    | "before"
+                    | "after"
+                    | "from"
+                    | "into"
+                    | "for"
+                    | "with"
+                    | "without"
+                    | "by"
+                    | "using"
+                    | "via"
+                    | "but"
+                    | "also"
+                    | "then"
+                    | "set"
+            )
+        })
 }
 
 fn strip_directive_modifiers(mut line: &str, incomplete: bool) -> &str {

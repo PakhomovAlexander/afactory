@@ -467,6 +467,75 @@ fn partial_scan_accounts_for_targets_across_requirements_and_worker_paragraphs()
 }
 
 #[test]
+fn incomplete_projection_applies_a_described_change_to_the_instructed_file() {
+    let old = "The exhibition opens at dawn.\n";
+    let new = "The exhibition opens at midday.\n";
+    let oversized = "x".repeat(MAX_BLOB_BYTES + 1);
+    let files = [
+        ("schedule.txt", old),
+        ("roster", old),
+        ("oversized.txt", oversized.as_str()),
+    ];
+    let requirements = json!({
+        "text": "Make the requested update.",
+        "specification": {"acceptance": ["Keep the edit focused."]},
+    });
+    let description = "Set the exhibition’s opening hour to Midday.";
+    let fixture = Fixture::new(&files);
+    fixture
+        .invoke_request(
+            &format!("Edit schedule.txt. {description}"),
+            requirements.clone(),
+            vec![replace_file("schedule.txt", old, new)],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixture.calls(), 1);
+    let presented = fixture.presented();
+    assert_eq!(presented.len(), 1);
+    assert_eq!(presented[0]["path"], "schedule.txt");
+    fixture.assert_contents("schedule.txt", new);
+    fixture.assert_contents("roster", old);
+
+    for (instructions, error) in [
+        (
+            description.to_owned(),
+            "found no suitable context within its bounds",
+        ),
+        (
+            format!("Edit missing.txt. {description}"),
+            "cannot present requested file missing.txt",
+        ),
+        (
+            format!("Edit schedule.txt. {description} Also update missing.txt."),
+            "cannot present requested file missing.txt",
+        ),
+        (
+            "Edit schedule.txt. Change the opening hour in roster to Midday.".into(),
+            "unsupported edit directive",
+        ),
+        (
+            "Edit schedule.txt. Change the opening hour within roster to Midday.".into(),
+            "unsupported edit directive",
+        ),
+        (
+            "Edit schedule.txt. Change the file roster to Midday.".into(),
+            "unsupported edit directive",
+        ),
+        (
+            "Edit schedule.txt. Change the opening hour to Midday then proofread roster.".into(),
+            "unsupported edit directive",
+        ),
+    ] {
+        let fixture = Fixture::new(&files);
+        let result = fixture.invoke_request(&instructions, requirements.clone(), vec![]);
+        fixture.assert_unstarted(result, error);
+        fixture.assert_contents("schedule.txt", old);
+        fixture.assert_contents("roster", old);
+    }
+}
+
+#[test]
 fn incomplete_projection_accounts_for_all_clauses_before_dispatch() {
     let old = "The desk opens at noon.\n";
     let new = "The desk opens at nine.\n";
