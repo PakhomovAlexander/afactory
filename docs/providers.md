@@ -152,7 +152,7 @@ A source-only Worker receives a bounded text projection of its admitted Snapshot
 propose changes to regular UTF-8 files. AF presents complete small files or excerpts of larger
 files. Word overlap, path mentions and contextual quotations help rank files during projection.
 If a scan limit leaves blobs unsearched, AF uses explicit edit paths and exact existing-text
-selectors from the Task requirements and all paragraphs of the Worker instructions.
+selectors from the Task requirements and Worker instructions.
 
 - Use `Edit handbook.md` or `File: "notes/reading room.md"` to name an exact repository-relative
   path. Quote paths with spaces. Edit clauses can follow a list marker or a connector such as
@@ -175,11 +175,13 @@ Requirements text and specification prose under `goal`, `description`, `instruct
 in admission, along with the Worker instructions. Packages that declare the standard change
 note can also specify existing file edits. When selecting source, AF skips the note declaration,
 unchanged issue-template procedures and recognized references to classification guides in the
-template's test procedure. An instruction to record or update an entry in a named file selects
-that file for editing, including in the same paragraph as test instructions. Nested object keys
-in these fields must be labels made of ASCII letters, digits, underscores or hyphens. Other
-specification metadata supplies ranking hints. The generated read-first appendix supplies ranking
-hints when every line has the generated shape and its path and digest match the admitted Manifest.
+template's test procedure. Descriptive lists attached to those references can use commas,
+parentheticals and alphanumeric class labels. A separate instruction to record or update an
+entry in a named file selects that file for editing, including in the same paragraph as test
+instructions. Nested object keys in these fields must be labels made of ASCII letters, digits,
+underscores or hyphens. Other specification metadata supplies ranking hints. The generated
+read-first appendix supplies ranking hints when every line has the generated shape and its path
+and digest match the admitted Manifest.
 Section anchors use the same syntax as labels.
 
 For incomplete scans, each clause must match an edit form or a narrowly defined guidance form.

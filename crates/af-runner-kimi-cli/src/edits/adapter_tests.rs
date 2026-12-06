@@ -837,32 +837,50 @@ fn ordinary_notice_and_assigned_note_work_with_both_package_versions() {
     const OLD: &str = "The reading room opens at nine.\n";
     const NEW: &str = "The reading room opens at ten.\n";
     const NOTE: &str = "- Update the reading-room hours.\n";
+    const ORIGINAL: &str = "including every ignored test's reason";
+    let descriptive_list = CAPTURED.replace(ORIGINAL, "including functional, e2e and uix tests");
+    let oxford_comma = CAPTURED.replace(ORIGINAL, "including functional, e2e, and uix tests");
+    let punctuated = CAPTURED.replace(
+        ORIGINAL,
+        "including these classes: fast-path, E2E (tier 2), and UIX — with each class’s name",
+    );
+    // Each variant is the complete captured package with only its qualifier changed.
+    assert!(CAPTURED.contains(ORIGINAL));
     let oversized = "z".repeat(MAX_BLOB_BYTES + 1);
-    for (version, package) in [("captured", CAPTURED), ("bundled", BUNDLED)] {
-        let fixture = Fixture::new(&[
-            (PATH, OLD),
-            ("changelog.d/README.md", "Change notes.\n"),
-            ("appendix.txt", &oversized),
-        ]);
+    let files = [
+        (PATH, OLD),
+        ("changelog.d/README.md", "Change notes.\n"),
+        ("appendix.txt", oversized.as_str()),
+    ];
+    for (version, package) in [
+        ("captured", CAPTURED),
+        ("bundled", BUNDLED),
+        ("descriptive-list", descriptive_list.as_str()),
+        ("oxford-comma", oxford_comma.as_str()),
+        ("punctuated", punctuated.as_str()),
+    ] {
         let WorkerAccess::WriteSourceWithChangelog(destination) =
             WorkerAccess::WriteSource.for_model("kimi", "fixture", "implement", package)
         else {
             panic!("{version} package must bind a change note");
         };
         let note = destination.path();
-        let result = fixture.invoke_request(
-            package,
-            json!({"text": "Replace “The reading room opens at nine.” with “The reading room opens at ten.”."}),
-            vec![
-                replace_file(PATH, OLD, NEW),
-                json!({"path": note, "before": null, "text": NOTE}),
-            ],
-        );
-        assert!(matches!(result, Ok(Ok(_))), "{version}: {result:?}");
-        assert_eq!(fixture.calls(), 1);
-        assert_eq!(fixture.presented()[0]["path"], PATH);
-        fixture.assert_contents(PATH, NEW);
-        fixture.assert_contents(&note, NOTE);
+        for view in [&files[..2], &files[..]] {
+            let fixture = Fixture::new(view);
+            let result = fixture.invoke_request(
+                package,
+                json!({"text": "Replace “The reading room opens at nine.” with “The reading room opens at ten.”."}),
+                vec![
+                    replace_file(PATH, OLD, NEW),
+                    json!({"path": note, "before": null, "text": NOTE}),
+                ],
+            );
+            assert!(matches!(result, Ok(Ok(_))), "{version}: {result:?}");
+            assert_eq!(fixture.calls(), 1);
+            assert_eq!(fixture.presented()[0]["path"], PATH);
+            fixture.assert_contents(PATH, NEW);
+            fixture.assert_contents(&note, NOTE);
+        }
     }
 }
 
@@ -891,6 +909,7 @@ fn captured_test_procedure_preserves_requested_register_writes() {
         "Record new test classifications in `notices/register.md`.",
         "Classify new tests by their behavior and record their classes in `notices/register.md`.",
         "Update the record in `notices/register.md`.",
+        "Classify new tests under `checks/catalog.json`, including smoke-test, E2E, and fixture tests, and\nrecord their classes in `notices/register.md`.",
     ] {
         let instructions = PACKAGE.replace(
             "Use `tests-exact` for a single-test override.",
@@ -911,25 +930,30 @@ fn captured_test_procedure_preserves_requested_register_writes() {
         missing.assert_contents(NOTICE, OLD);
         assert!(!missing.tree.join(&note).exists());
 
-        let fixture = Fixture::new(&[base[0], base[1], base[2], (REGISTER, OLD_REGISTER)]);
-        let result = fixture.invoke_request(
-            &instructions,
-            requirements.clone(),
-            vec![
-                replace_file(NOTICE, OLD, NEW),
-                replace_file(REGISTER, OLD_REGISTER, NEW_REGISTER),
-                json!({"path": note, "before": null, "text": NOTE}),
-            ],
-        );
-        assert!(matches!(result, Ok(Ok(_))), "{write}: {result:?}");
-        assert_eq!(fixture.calls(), 1);
-        let presented = fixture.presented();
-        assert_eq!(presented.len(), 2);
-        assert!(presented.iter().any(|file| file["path"] == NOTICE));
-        assert!(presented.iter().any(|file| file["path"] == REGISTER));
-        fixture.assert_contents(NOTICE, NEW);
-        fixture.assert_contents(REGISTER, NEW_REGISTER);
-        fixture.assert_contents(&note, NOTE);
+        let files = [base[0], base[1], (REGISTER, OLD_REGISTER), base[2]];
+        for view in [&files[..3], &files[..]] {
+            let fixture = Fixture::new(view);
+            let result = fixture.invoke_request(
+                &instructions,
+                requirements.clone(),
+                vec![
+                    replace_file(NOTICE, OLD, NEW),
+                    replace_file(REGISTER, OLD_REGISTER, NEW_REGISTER),
+                    json!({"path": note, "before": null, "text": NOTE}),
+                ],
+            );
+            assert!(matches!(result, Ok(Ok(_))), "{write}: {result:?}");
+            assert_eq!(fixture.calls(), 1);
+            let presented = fixture.presented();
+            assert!(presented.iter().any(|file| file["path"] == NOTICE));
+            assert!(presented.iter().any(|file| file["path"] == REGISTER));
+            if view.len() == files.len() {
+                assert_eq!(presented.len(), 2);
+            }
+            fixture.assert_contents(NOTICE, NEW);
+            fixture.assert_contents(REGISTER, NEW_REGISTER);
+            fixture.assert_contents(&note, NOTE);
+        }
     }
 }
 

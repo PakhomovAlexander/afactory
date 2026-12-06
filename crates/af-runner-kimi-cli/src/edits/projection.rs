@@ -725,18 +725,19 @@ fn test_classification_qualifier(tail: &str) -> bool {
     else {
         return false;
     };
-    // A qualifier describes classification. A file reference or an edit verb
-    // in the remainder must still go through ordinary directive admission.
-    !description.trim().is_empty()
-        && description.split_whitespace().all(|word| {
-            let word = word
-                .strip_suffix("'s")
-                .or_else(|| word.strip_suffix("’s"))
-                .or_else(|| word.strip_suffix(['\'', '’']))
-                .unwrap_or(word);
-            !word.is_empty()
-                && !looks_like_path(word)
-                && word.chars().all(|c| c.is_alphabetic() || c == '-')
+    // The clause splitter has already separated coordinated edit directives.
+    // Allow prose list punctuation here, while leaving file operands and
+    // unparsed edit verbs for ordinary directive admission.
+    let mut words = description
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | '(' | ')' | '—' | '–'))
+        .filter(|word| !word.is_empty())
+        .peekable();
+    words.peek().is_some()
+        && words.all(|word| {
+            word.chars().any(char::is_alphanumeric)
+                && word
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '\'' | '’'))
                 && edit_verb_tail(word, true).is_none()
         })
 }
@@ -1349,6 +1350,12 @@ fn after_file_join(tail: &str) -> Option<&str> {
 }
 
 fn split_sentence(line: &str, incomplete: bool, classification: bool) -> (&str, &str) {
+    fn after_and(text: &str) -> Option<&str> {
+        strip_prefix_ci(text, "and")?
+            .strip_prefix(char::is_whitespace)
+            .map(str::trim_start)
+    }
+
     let edit_clause = classification || edit_verb_tail(line, incomplete).is_some();
     let mut rest = line;
     let mut previous = None;
@@ -1368,11 +1375,11 @@ fn split_sentence(line: &str, incomplete: bool, classification: bool) -> (&str, 
             let coordinated = match c {
                 ',' if edit_clause => Some(tail.trim_start()),
                 ':' | '—' | '–' if classification => Some(tail.trim_start()),
-                c if c.is_whitespace() && edit_clause => strip_prefix_ci(tail, "and "),
+                c if c.is_whitespace() && edit_clause => after_and(tail),
                 _ => None,
             };
             if let Some(next) = coordinated {
-                let next = strip_prefix_ci(next, "and ").unwrap_or(next);
+                let next = after_and(next).unwrap_or(next);
                 if edit_verb_tail(strip_directive_modifiers(next, incomplete), incomplete)
                     .is_some_and(|operand| !operand.trim().is_empty())
                 {
