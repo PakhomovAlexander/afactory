@@ -24,7 +24,7 @@ mod decisions;
 mod execution;
 mod host;
 mod provider;
-pub(crate) use provider::codex_harness;
+pub(crate) use provider::inference_harness;
 #[cfg(test)]
 mod tests;
 

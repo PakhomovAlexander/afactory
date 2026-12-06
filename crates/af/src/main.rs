@@ -212,7 +212,7 @@ fn main() {
         let code = match std::io::stdin().as_fd().try_clone_to_owned() {
             Ok(fd) => {
                 let socket = UnixStream::from(fd);
-                i32::from(lang::codex_harness(&mut &socket, &mut &socket).is_err())
+                i32::from(lang::inference_harness(&mut &socket, &mut &socket).is_err())
             }
             Err(_) => 1,
         };

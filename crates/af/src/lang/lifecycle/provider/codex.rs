@@ -1,60 +1,14 @@
 //! One-turn Codex Responses protocol for the signed, tool-free AFL harness.
 
-use std::io::{Read, Write};
-
 use af_connector::{
     Error, InferenceTransportError,
-    protocol::{
-        AgentMessage, HostMessage, InferenceCall, InferenceMessage, InferenceRequest,
-        InferenceResponse, InferenceResult, InferenceRole, InferenceUsage, Protocol, read_frame,
-        write_frame,
-    },
+    protocol::{InferenceRequest, InferenceResponse, InferenceUsage, Protocol},
 };
 use afl_engine::reducer::execution::Allowance;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+
+use super::Pricing;
 use serde_json::{Value, json};
-
-use super::AGENT;
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Route {
-    pub(super) backend: String,
-    pub(super) model: String,
-    pub(super) effort: String,
-    pub(super) pricing: Pricing,
-}
-
-/// Host-admitted standard-tier microdollars per million tokens.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Pricing {
-    pub(super) input: u64,
-    pub(super) cached_input: u64,
-    pub(super) output: u64,
-}
-
-impl Pricing {
-    pub(super) fn valid(&self) -> bool {
-        self.input > 0 && self.output > 0 && self.cached_input <= self.input
-    }
-
-    pub(super) fn maximum(&self, input: u64, output: u64) -> Option<u64> {
-        self.charge(input, 0, output)
-    }
-
-    fn charge(&self, input: u64, cached_input: u64, output: u64) -> Option<u64> {
-        let tokens = [
-            (input.checked_sub(cached_input)?, self.input),
-            (cached_input, self.cached_input),
-            (output, self.output),
-        ];
-        let total = tokens.into_iter().try_fold(0u128, |sum, (count, rate)| {
-            sum.checked_add(u128::from(count) * u128::from(rate))
-        })?;
-        u64::try_from(total.div_ceil(1_000_000)).ok()
-    }
-}
 
 pub(in crate::lang::lifecycle) fn protocol() -> Result<Protocol, Error> {
     Protocol::rc1(
@@ -188,69 +142,6 @@ pub(super) fn result(response: &Value) -> Option<Value> {
         }
     }
     serde_json::from_str(text?).ok()
-}
-
-pub(crate) fn harness(input: &mut dyn Read, output: &mut dyn Write) -> Result<(), Error> {
-    let HostMessage::Hello(hello) = read_frame(input)? else {
-        return Err(Error::ProtocolMismatch);
-    };
-    write_frame(output, &AgentMessage::Hello(hello.accept(&protocol()?)?))?;
-    let HostMessage::Call(call) = read_frame(input)? else {
-        return Err(Error::Frame);
-    };
-    let [permit] = call.permits.as_slice() else {
-        return Err(Error::PermitDenied);
-    };
-    if call.operation != AGENT || !call.mounts.is_empty() {
-        return Err(Error::InvalidDeclaration);
-    }
-    let string = |key: &str| {
-        call.arguments[key]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or(Error::InvalidDeclaration)
-    };
-    let messages = messages(&call.arguments)?;
-    let request = InferenceRequest {
-        model: string("model")?,
-        effort: string("effort")?,
-        messages,
-        max_output_tokens: call.arguments["max_output_tokens"]
-            .as_u64()
-            .and_then(|tokens| u32::try_from(tokens).ok())
-            .ok_or(Error::InvalidDeclaration)?,
-    };
-    write_frame(
-        output,
-        &AgentMessage::Inference(InferenceCall {
-            permit: permit.clone(),
-            request,
-        }),
-    )?;
-    let HostMessage::InferenceResult(InferenceResult::Ok { response }) = read_frame(input)? else {
-        return Err(Error::AgentFailed);
-    };
-    let value = completed(&response.bytes)
-        .ok()
-        .as_ref()
-        .and_then(result)
-        .ok_or(Error::InvalidResult)?;
-    write_frame(output, &AgentMessage::Result(value))
-}
-
-pub(super) fn messages(arguments: &Value) -> Result<Vec<InferenceMessage>, Error> {
-    arguments["context"]["include"]
-        .as_array()
-        .filter(|values| !values.is_empty())
-        .ok_or(Error::InvalidDeclaration)?
-        .iter()
-        .map(|value| {
-            Ok(InferenceMessage {
-                role: InferenceRole::User,
-                content: value.as_str().ok_or(Error::InvalidDeclaration)?.to_owned(),
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
