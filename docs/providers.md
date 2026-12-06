@@ -191,7 +191,8 @@ scans continue to rank files with contextual quotations and selectors while keep
 small files eligible for editing and allowing file creation.
 
 When the kernel assigns a change note, that path is the only file the Worker can create.
-Write one or more bullets starting with `- `, indent wrapped lines, and omit headings.
+Start each bullet with a hyphen (`-`) followed by a space. Write one or more bullets, indent
+wrapped lines, and omit headings.
 
 For an excerpt, the Worker supplies the shown offset and exact old text. That text must
 match once at token boundaries in the full file and lie entirely inside the shown excerpt
