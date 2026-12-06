@@ -45,8 +45,13 @@ fn render(ir_path: &str, mut epoch: impl FnMut(&str) -> Option<String>) -> Strin
         }
         prefix.push_str(segment);
         // Internal branch arms and cleanup declarations are not public StepPath segments.
-        if !segment.starts_with('$') {
-            rendered.push(format!("{segment}{}", epoch(&prefix).unwrap_or_default()));
+        let visible = if segment == "$budget_pause" {
+            "budget_pause"
+        } else {
+            segment
+        };
+        if !visible.starts_with('$') {
+            rendered.push(format!("{visible}{}", epoch(&prefix).unwrap_or_default()));
         }
     }
     rendered.join("/")
@@ -115,7 +120,7 @@ fn specificity(selector: &str) -> (usize, std::cmp::Reverse<usize>) {
 pub(super) fn template(plan: &Plan<'_>, op: &afl_ir::Opcode) -> String {
     render(&op.path, |p| {
         if p == op.path {
-            return None;
+            return (p.rsplit('/').next() == Some("$budget_pause")).then(|| "@*".into());
         }
         match plan.ops.get(p)?.op.as_str() {
             "for_each" => Some("@*#*".into()),

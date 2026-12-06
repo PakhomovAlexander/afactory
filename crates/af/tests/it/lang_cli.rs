@@ -71,6 +71,46 @@ fn frozen_arrow_maps_still_validate_under_the_v1_suite_schema() {
 }
 
 #[test]
+fn repository_proofs_require_the_v2_suite_in_schema_and_reader() {
+    use serde_json::json;
+
+    let v1 = validator("afl-sim-suite-v1.json");
+    let v2 = validator("afl-sim-suite-v2.json");
+    let mut suite = simulated_call_suite("fixture.afl", json!({}), json!({"status": "succeeded"}));
+    valid(&v1, &suite);
+    assert!(!v2.is_valid(&suite));
+    afl_sim::Suite::parse(&suite.to_string()).unwrap();
+
+    for proofs in [json!({}), Value::Null] {
+        suite["cases"][0]["cumulative_diff_proofs"] = proofs;
+        assert!(!v1.is_valid(&suite));
+        assert!(afl_sim::Suite::parse(&suite.to_string()).is_err());
+    }
+    suite["schema"] = json!("afl/sim-suite@2");
+    assert!(!v2.is_valid(&suite));
+    assert!(afl_sim::Suite::parse(&suite.to_string()).is_err());
+    suite["cases"][0]["cumulative_diff_proofs"] = json!({});
+    valid(&v2, &suite);
+    afl_sim::Suite::parse(&suite.to_string()).unwrap();
+
+    suite["schema"] = json!("afl/sim-suite@3");
+    assert!(!v1.is_valid(&suite));
+    assert!(!v2.is_valid(&suite));
+    assert!(afl_sim::Suite::parse(&suite.to_string()).is_err());
+    suite["schema"] = json!("afl/sim-suite@2");
+
+    suite["cases"][0]["cumulative_diff_proofs"] = json!({
+        (format!("sha256:{}", "a".repeat(64))): {"schema": "afl/sim-cumulative-diff@1"}
+    });
+    assert!(!v2.is_valid(&suite));
+    assert!(afl_sim::Suite::parse(&suite.to_string()).is_err());
+    suite["cases"][0]["cumulative_diff_proofs"] = json!({});
+    suite["cases"][0]["unexpected"] = json!(true);
+    assert!(!v2.is_valid(&suite));
+    assert!(afl_sim::Suite::parse(&suite.to_string()).is_err());
+}
+
+#[test]
 fn generated_reference_lists_the_offline_commands_and_their_effects() {
     use serde_json::json;
 
@@ -3421,7 +3461,8 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
         if evidence != "missing evidence" {
             case["cumulative_diff_proofs"] = json!({ (diff_digest): diff });
         }
-        valid(&validator("afl-sim-suite-v1.json"), &suite);
+        suite["schema"] = json!("afl/sim-suite@2");
+        valid(&validator("afl-sim-suite-v2.json"), &suite);
         std::fs::write(root.join("fixture.afl.sim.json"), suite.to_string()).unwrap();
         if evidence == "unpinned capture" {
             let output = run_with_anchor(
@@ -4166,6 +4207,167 @@ workflow nested {
 }
 
 #[test]
+fn git_sha_defaults_and_inputs_use_canonical_object_ids() {
+    use serde_json::json;
+
+    let bare = "0000111122223333444455556666777788889999";
+    let sha1 = format!("sha1:{bare}");
+    let sha256 = format!("sha256:{}", "a".repeat(64));
+    for (literal, input, expected) in [
+        (bare, None, sha1.as_str()),
+        (sha1.as_str(), None, sha1.as_str()),
+        (sha256.as_str(), Some(sha1.as_str()), sha1.as_str()),
+        (sha1.as_str(), Some(sha256.as_str()), sha256.as_str()),
+    ] {
+        let source = format!(
+            r#"afl 1
+import "@af/git@1" as git
+workflow ids {{
+  inputs {{ sha: git.Sha = "{literal}" }}
+  outputs {{ result: in.sha }}
+}}
+"#
+        );
+        compile_and_simulate_values(
+            &source,
+            input.map_or_else(|| json!({}), |sha| json!({"sha": sha})),
+            json!({"result": expected}),
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = |default: &str| {
+        format!(
+            r#"afl 1
+import "@af/git@1" as git
+workflow ids {{
+  inputs {{ sha: git.Sha = "{default}" }}
+  outputs {{ result: in.sha }}
+}}
+"#
+        )
+    };
+    for invalid in [
+        "sha1:abcd".to_owned(),
+        format!("sha256:{bare}"),
+        format!("sha1:{}", "A".repeat(40)),
+    ] {
+        std::fs::write(root.join("ids.afl"), source(&invalid)).unwrap();
+        refuses(lang(root, &["compile", "ids.afl"]), 1, "E0201");
+    }
+    std::fs::write(root.join("ids.afl"), source(&sha1)).unwrap();
+    let mut suite = simulated_call_suite("ids.afl", json!({}), json!({"status":"failed"}));
+    suite["cases"][0]["inputs"] = json!({"sha": bare});
+    std::fs::write(root.join("ids.afl.sim.json"), suite.to_string()).unwrap();
+    let output = lang(root, &["test", "ids.afl", "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(out(&output).contains("invalid value for sha"));
+}
+
+#[test]
+fn source_integer_extrema_round_trip_and_neighbors_are_rejected() {
+    use serde_json::json;
+
+    compile_and_simulate_values(
+        r#"afl 1
+workflow bounds {
+  outputs { min: -9223372036854775808, max: 9223372036854775807 }
+}
+"#,
+        json!({}),
+        json!({"min": i64::MIN, "max": i64::MAX}),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for literal in [
+        "-9223372036854775809",
+        "9223372036854775808",
+        "-(-9223372036854775808)",
+    ] {
+        std::fs::write(
+            root.join("bounds.afl"),
+            format!("afl 1\nworkflow bounds {{ outputs {{ result: {literal} }} }}\n"),
+        )
+        .unwrap();
+        refuses(lang(root, &["compile", "bounds.afl"]), 1, "E0201");
+    }
+}
+
+#[test]
+fn within_coerces_scalar_and_subset_without_erasing_union_tags() {
+    use serde_json::json;
+
+    let source = r#"afl 1
+workflow membership {
+  inputs {
+    ident: Identifier
+    texts: List<Text>
+    idents: List<Identifier>
+    allowed: List<Text | Identifier>
+  }
+  outputs {
+    text: "same" within in.allowed
+    ident: in.ident within in.allowed
+    texts: in.texts within in.allowed
+    idents: in.idents within in.allowed
+    empty: [] within in.allowed
+  }
+}
+"#;
+    for (arm, text) in [("Text", true), ("Identifier", false)] {
+        compile_and_simulate_values(
+            source,
+            json!({
+                "ident": "same", "texts": ["same"], "idents": ["same"],
+                "allowed": [{"type": {"kind": "scalar", "value": arm}, "value": "same"}]
+            }),
+            json!({"text": text, "ident": !text, "texts": text, "idents": !text, "empty": true}),
+        );
+    }
+}
+
+#[test]
+fn url_input_refinement_and_expression_share_uri_containment() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("urls.afl"),
+        r#"afl 1
+import "@std/types@1" as std
+workflow urls {
+  inputs { source: std.Url within policy.etl_sources }
+  outputs { within_source: in.source within policy.etl_sources }
+}
+"#,
+    )
+    .unwrap();
+    let output = lang(root, &["compile", "urls.afl", "--json"]);
+    let compilation: Value = serde_json::from_str(&success(output)).unwrap();
+    valid(&validator("afl-compilation-v2.json"), &compilation);
+    for (url, allowed) in [
+        ("https://data.example/etl/daily/file.parquet", true),
+        ("https://other.example/etl/file.parquet", false),
+        ("https://data.example:444/etl/file.parquet", false),
+        ("https://data.example/etl-other/file.parquet", false),
+        ("https://data.example/etl/%2e%2e/file.parquet", false),
+    ] {
+        let expect = if allowed {
+            json!({"status": "succeeded", "outputs": {"within_source": true}})
+        } else {
+            json!({"status": "failed", "error_code": "E0401"})
+        };
+        let mut suite = simulated_call_suite("urls.afl", json!({}), expect);
+        suite["policy"]["etl_sources"] = json!(["https://data.example/etl/"]);
+        suite["cases"][0]["inputs"]["source"] = json!(url);
+        std::fs::write(root.join("urls.afl.sim.json"), suite.to_string()).unwrap();
+        success(lang(root, &["test", "urls.afl", "--json"]));
+    }
+}
+
+#[test]
 fn one_tib_literal_compiles_to_bytes() {
     use serde_json::json;
     compile_and_simulate_values(
@@ -4192,11 +4394,11 @@ workflow example {
     compile_and_simulate_values(
         r#"afl 1
 workflow sizes {
-  outputs { result: [1B, 1KiB, 1MiB, 1GiB, 1TiB] }
+  outputs { result: [1KiB, 1MiB, 1GiB, 1TiB] }
 }
 "#,
         json!({}),
-        json!({"result": [1, 1_i64 << 10, 1_i64 << 20, 1_i64 << 30, 1_i64 << 40]}),
+        json!({"result": [1_i64 << 10, 1_i64 << 20, 1_i64 << 30, 1_i64 << 40]}),
     );
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -4577,6 +4779,217 @@ workflow item_loops {{
     assert_eq!(case["counts"]["remote_mutations"], 4);
 }
 
+<<<<<<< 122beef8f2b2d3f79b1aff95a3dff4687815a627
 #[cfg(unix)]
 #[path = "lang_publication.rs"]
 mod publication;
+=======
+#[test]
+fn optional_arms_spend_retry_and_backoff_only_within_grace() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let call = r#"git.fetch_pr@1(repo: "test/local", pr_number: 1, head_sha: "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", timeout: 10ms, retries: 2, retry_backoff: 5ms)"#;
+    for nested in [false, true] {
+        for (grace, elapsed, attempts, backoffs) in [(25, 19, 3, 2), (6, 6, 1, 1), (9, 9, 2, 1)] {
+            let arm = if nested { "read_nested()" } else { call };
+            let source = format!(
+                r#"afl 1
+import "@af/git@1" as git
+subflow read_nested() -> Int {{
+  limits {{ max_active_wall: 50ms, max_wall: 50ms }}
+  step fetch = call {call}
+  emit 1
+}}
+workflow optional_retry {{
+  limits {{ max_active_wall: 100ms, max_wall: 100ms }}
+  step panel = parallel(max_concurrency: 1, fail_fast: false) {{
+    read: optional(grace: {grace}ms) call {arm}
+  }}
+}}
+"#
+            );
+            std::fs::write(root.join("retry.afl"), source).unwrap();
+            let selector = if nested {
+                "panel/read/fetch"
+            } else {
+                "panel/read"
+            };
+            let suite = simulated_call_suite(
+                "retry.afl",
+                json!({ (selector): {"latency_ms": 3, "error": "transient"} }),
+                json!({"status":"succeeded"}),
+            );
+            std::fs::write(root.join("retry.afl.sim.json"), suite.to_string()).unwrap();
+            let report: Value =
+                serde_json::from_str(&success(lang(root, &["test", "retry.afl", "--json"])))
+                    .unwrap();
+            let case = &report["suites"][0]["cases"][0];
+            assert_eq!(case["boot_ms"], elapsed);
+            assert_eq!(case["active_ms"], elapsed);
+            assert_eq!(case["counts"]["effect_calls"], attempts);
+            assert_eq!(
+                case["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|event| event["kind"] == "retry_backoff")
+                    .count(),
+                backoffs,
+            );
+        }
+    }
+}
+
+#[test]
+fn budget_pause_requires_quorum_expiry_and_conservative_wall() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = |wall, properties| {
+        format!(
+            r#"afl 1
+workflow spend {{
+  limits {{
+    max_active_wall: 20ms
+    max_wall: {wall}ms
+    max_cost_usd: 5
+    on_budget_threshold: {{ action: pause_for_decide, percent: 40, {properties} }}
+  }}
+  agent worker {{
+    provider: env.synthetic
+    timeout: 10ms
+    read_only: true
+    result_schema: "@std/agent@1/ReviewReport"
+  }}
+  context ctx {{ max_tokens: 100, on_overflow: fail }}
+  step first = agent.run(agent: worker, context: ctx)
+  step second = agent.run(agent: worker, context: ctx)
+}}
+"#
+        )
+    };
+    let threshold = "quorum: 2 of policy.owners, expires: 7ms";
+    let compile = |wall, props| {
+        std::fs::write(root.join("budget.afl"), source(wall, props)).unwrap();
+        lang(root, &["compile", "budget.afl", "--json"])
+    };
+
+    for (wall, props, code) in [
+        (27, "expires: 7ms", "E0503"),
+        (27, "quorum: 2 of policy.owners", "E0702"),
+        (27, "quorum: 0 of policy.owners, expires: 7ms", "E0503"),
+        (27, "quorum: 2 of policy.etl_sources, expires: 7ms", "E0406"),
+        (27, "quorum: 2 of policy.owners, expires: 0ms", "E0702"),
+        (26, threshold, "E0701"),
+        (
+            33,
+            "quorum: 2 of policy.owners, expires: 7ms, max_pauses: 2",
+            "E0701",
+        ),
+        (
+            100,
+            "quorum: 2 of policy.owners, expires: 7ms, max_pauses: 0",
+            "E0701",
+        ),
+    ] {
+        let output = compile(wall, props);
+        assert_eq!(output.status.code(), Some(1), "{}", out(&output));
+        let report: Value = serde_json::from_str(&out(&output)).unwrap();
+        assert_eq!(report["diagnostics"][0]["code"], code, "{props}");
+    }
+    let two_pauses = compile(
+        34,
+        "quorum: 2 of policy.owners, expires: 7ms, max_pauses: 2",
+    );
+    let compiled: Value = serde_json::from_str(&success(two_pauses)).unwrap();
+    valid(&validator("afl-compilation-v2.json"), &compiled);
+    let limits = compiled["ir"]["opcodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["op"] == "limits")
+        .unwrap();
+    assert_eq!(limits["operands"]["bound"]["wait_ms"], 14);
+
+    success(compile(27, threshold));
+    let owners = [(
+        "owners".to_owned(),
+        ["principal:approver".to_owned()].into(),
+    )]
+    .into();
+    assert!(
+        afl_ir::compile_with_owners("budget.afl", &source(27, threshold), Some(&owners)).is_err()
+    );
+
+    for (price, signers, latency, status, elapsed, active, error) in [
+        (
+            "2",
+            vec!["principal:alice", "principal:bob"],
+            3,
+            "succeeded",
+            5,
+            2,
+            None,
+        ),
+        (
+            "2",
+            vec!["principal:alice", "principal:alice"],
+            3,
+            "cancelled",
+            8,
+            1,
+            None,
+        ),
+        (
+            "2",
+            vec!["principal:alice", "principal:bob"],
+            7,
+            "cancelled",
+            8,
+            1,
+            None,
+        ),
+        (
+            "3",
+            vec!["principal:alice", "principal:bob"],
+            3,
+            "failed",
+            4,
+            1,
+            Some("E0701"),
+        ),
+    ] {
+        std::fs::write(
+            root.join("env.toml"),
+            format!("{OFFLINE_ENV}{}", provider_pin("synthetic", price)),
+        )
+        .unwrap();
+        let response = json!({"blockers": 0, "summary": "fixture", "latency_ms": 1});
+        let mut mocks = json!({
+            "first": response,
+            "budget_pause@0": {"decision": "resume_within_cap", "signers": signers, "latency_ms": latency}
+        });
+        if status != "cancelled" {
+            mocks["second"] = response;
+        }
+        let mut suite = simulated_call_suite("budget.afl", mocks, json!({"status": status}));
+        if let Some(code) = error {
+            suite["cases"][0]["expect"]["error_code"] = json!(code);
+        }
+        suite["trust"]["owners"]["owners"] = json!(["principal:alice", "principal:bob"]);
+        std::fs::write(root.join("budget.afl.sim.json"), suite.to_string()).unwrap();
+        let report: Value = serde_json::from_str(&success(lang(
+            root,
+            &["test", "budget.afl", "--env", "env.toml", "--json"],
+        )))
+        .unwrap();
+        let case = &report["suites"][0]["cases"][0];
+        assert_eq!(case["boot_ms"], elapsed);
+        assert_eq!(case["active_ms"], active);
+        assert_eq!(case["counts"]["agent_attempts"], active);
+    }
+}
+>>>>>>> ada11c37535903ce33f12ce5d99fa0c071fe698b

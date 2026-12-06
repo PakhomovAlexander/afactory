@@ -34,7 +34,7 @@ impl Trust {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Type {
     Scalar(String),
@@ -73,6 +73,26 @@ impl Type {
             (Type::Scalar(a), Type::Scalar(b)) if a == "Uri" && b == "@std/types@1.Url" => true,
             _ => self == provided,
         }
+    }
+
+    /// Resolve the overload and the type used to compare the left operand.
+    pub fn within_operation(&self, allowlist: &Type) -> Option<(&'static str, Type)> {
+        let Type::List(items) = allowlist else {
+            return None;
+        };
+        if let Type::List(item) = self
+            && items.accepts(item)
+        {
+            return Some(("within_subset", allowlist.clone()));
+        }
+        items.accepts(self).then(|| {
+            let operation = if **items == Type::scalar("Uri") {
+                "within_uri_prefix"
+            } else {
+                "within_member"
+            };
+            (operation, items.as_ref().clone())
+        })
     }
 
     pub(crate) fn bindable(&self) -> bool {

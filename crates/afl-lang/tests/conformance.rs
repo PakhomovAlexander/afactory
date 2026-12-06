@@ -387,3 +387,11 @@ monitor watch_jobs {
         ],
     );
 }
+
+#[test]
+fn appendix_a_size_suffixes_are_closed() {
+    for suffix in ["KiB", "MiB", "GiB", "TiB"] {
+        afl_lang::parse(&format!("afl 1\nworkflow w {{ let x = 1{suffix} }}\n")).unwrap();
+    }
+    assert!(afl_lang::parse("afl 1\nworkflow w { let x = 1B }\n").is_err());
+}

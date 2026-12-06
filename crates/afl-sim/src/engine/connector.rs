@@ -107,18 +107,16 @@ impl Execution<'_> {
         if mutable && missing && mock.latency_ms.is_none() && mock.error.is_none() {
             return Err(self.optional_absent(frame));
         }
-        let optional_absent = !mutable && grace.is_some() && (missing || latency > capped);
-        let timed_out = latency > capped;
-        let wait = latency.min(capped);
+        let optional_read = !mutable && grace.is_some();
         let reconcile_timeout = number(&timing["reconcile_timeout_ms"]);
         let reconcilable = mutable && reconcile_timeout > 0;
         let cancel_grace = number(&timing["cancel_grace_ms"]);
         let lose_completion = reconcilable && self.connector.allow_late_completion(frame);
-        let retries = grace.map_or_else(|| number(&timing["retries"]), |_| 0);
+        let retries = number(&timing["retries"]);
 
         // Keep the raw fixture response until the caller actually observes it.
         let response = (!missing).then(|| mock.value.clone().unwrap_or_else(|| json!(mock.fields)));
-        self.check_call_start(agent, wait)?;
+        self.check_call_start(agent, latency.min(capped))?;
         let endorsed = &operands["endorse_with"];
         let verified_paths = if let Some(trust) = self.trust
             && matches!(operation, "@af/git@1.open_pr@1" | "@af/git@1.merge@1")
@@ -150,7 +148,7 @@ impl Execution<'_> {
             let Some(receipt) = self.receipts.get_mut(receipt_id) else {
                 return Err(denied("E0506", "unknown decision receipt"));
             };
-            if !optional_absent {
+            if !optional_read || (!missing && latency <= capped) {
                 afl_ir::trust::check_protected_paths(
                     op,
                     &receipt.authority,
@@ -180,6 +178,12 @@ impl Execution<'_> {
             }
         }
         for attempt in 0..=retries {
+            let remaining = self.arm_time_left()?;
+            let capped = remaining.map_or(timeout, |grace| grace.min(timeout));
+            let timed_out = latency > capped;
+            let wait = latency.min(capped);
+            let optional_absent = optional_read
+                && (missing || timed_out && (attempt == retries || remaining == Some(capped)));
             self.check_call_start(agent, wait)?;
             let cost = if agent {
                 let cost = self
@@ -224,6 +228,7 @@ impl Execution<'_> {
                 && let Some(limit) = self.limits()["max_cost_usd"].as_u64()
             {
                 let percent = self.ledger.percent(limit);
+                self.pause_for_budget(&op.path, scope)?;
                 self.fire_hooks("on_budget_threshold", "", Some(percent))?;
             }
             if optional_absent {
@@ -311,9 +316,15 @@ impl Execution<'_> {
             if attempt == retries {
                 return Err(error);
             }
+            let remaining = self.arm_time_left()?;
             self.check_call_start(agent, wait)?;
             self.event(frame, "retry_backoff");
-            self.call_time(number(&timing["retry_backoff_ms"]))?;
+            let backoff = number(&timing["retry_backoff_ms"]);
+            let elapsed = remaining.map_or(backoff, |grace| grace.min(backoff));
+            self.call_time(elapsed)?;
+            if remaining == Some(elapsed) {
+                return Err(self.optional_absent(frame));
+            }
         }
         unreachable!("at least one call attempt")
     }

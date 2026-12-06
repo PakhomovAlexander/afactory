@@ -51,6 +51,33 @@ impl Kind {
     }
 }
 
+pub(crate) fn validate_fixtures(fixtures: &Object) -> crate::Result<()> {
+    for (digest, fixture) in fixtures {
+        if !digest.starts_with("sha256:") || !afl_ir::valid_git_sha(digest) {
+            return Err(crate::fail("E0801", "invalid cumulative diff digest key"));
+        }
+        let diff = CumulativeDiff::deserialize(fixture)
+            .map_err(|error| crate::fail("E0801", format!("invalid cumulative diff: {error}")))?;
+        if !afl_ir::valid_git_sha(&diff.base_sha)
+            || !afl_ir::valid_git_sha(&diff.head_sha)
+            || diff.objects.len() > MAX_ENTRIES
+            || diff.objects.iter().any(|(id, object)| {
+                !afl_ir::valid_git_sha(id)
+                    || !object
+                        .data
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            })
+        {
+            return Err(crate::fail(
+                "E0801",
+                "invalid cumulative diff Git object fixture",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn checked_paths(
     trust: &VerifiedTrust,
     fixtures: Option<&Object>,

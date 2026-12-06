@@ -525,6 +525,7 @@ impl<'s> Compiler<'s> {
         };
         self.check_limits(
             "$limits",
+            &scope,
             limits.as_ref().map(|(props, span)| (props, *span)),
             bound,
             body.span,
@@ -561,13 +562,14 @@ impl<'s> Compiler<'s> {
     pub(crate) fn check_limits(
         &mut self,
         path: &str,
+        scope: &Scope,
         limits: Option<(&Props<'_>, Span)>,
         bound: Bound,
         span: Span,
-    ) -> Result<()> {
+    ) -> Result<Bound> {
         let Some((props, limit_span)) = limits else {
             if bound.active_ms == 0 && bound.wait_ms == 0 && bound.agent_attempts == 0 {
-                return Ok(());
+                return Ok(Bound::default());
             }
             return Err(error(
                 "E0701",
@@ -586,20 +588,6 @@ impl<'s> Compiler<'s> {
         )?;
         let active = duration(required(props, "max_active_wall", limit_span, "E0701")?)?;
         let wall = duration(required(props, "max_wall", limit_span, "E0701")?)?;
-        if active < bound.active_ms
-            || active
-                .checked_add(bound.wait_ms)
-                .is_none_or(|total| wall < total)
-        {
-            return Err(error(
-                "E0701",
-                limit_span,
-                format!(
-                    "critical path requires {}ms active and {}ms decision wait",
-                    bound.active_ms, bound.wait_ms
-                ),
-            ));
-        }
         let cost = props
             .get("max_cost_usd")
             .map(|value| {
@@ -619,41 +607,115 @@ impl<'s> Compiler<'s> {
                 "agent attempts require max_cost_usd",
             ));
         }
-        let threshold = props
-            .get("on_budget_threshold")
-            .map(|value| {
-                let ExpressionKind::Record(items) = &value.kind else {
+        let mut threshold = None;
+        let mut pause_bound = Bound::default();
+        if let Some(value) = props.get("on_budget_threshold") {
+            let ExpressionKind::Record(items) = &value.kind else {
+                return Err(error(
+                    "E0701",
+                    value.span,
+                    "expected budget threshold record",
+                ));
+            };
+            let props = properties(items)?;
+            let action = required(&props, "action", value.span, "E0701")?;
+            let percent = required(&props, "percent", value.span, "E0701")?;
+            let Some(percent @ 1..=100) = integer(percent).filter(|_| cost.is_some()) else {
+                return Err(error(
+                    "E0701",
+                    value.span,
+                    "expected a threshold from 1 to 100 and max_cost_usd",
+                ));
+            };
+            match &action.kind {
+                ExpressionKind::Name(name) if name.kind == "notify" => {
+                    only(&props, &["action", "percent"])?;
+                    threshold = Some(percent);
+                }
+                ExpressionKind::Name(name) if name.kind == "pause_for_decide" => {
+                    if scope.restrict_decisions {
+                        return Err(error(
+                            "E0701",
+                            value.span,
+                            "this block cannot pause for a decision",
+                        ));
+                    }
+                    only(
+                        &props,
+                        &["action", "percent", "quorum", "expires", "max_pauses"],
+                    )?;
+                    let quorum = required(&props, "quorum", value.span, "E0503")?;
+                    let (quorum, group) = self.quorum(scope, quorum)?;
+                    if let Some(owners) = self.owners {
+                        crate::authority::verify_quorum(
+                            owners,
+                            &group,
+                            quorum,
+                            &[],
+                            &[],
+                            value.span,
+                        )?;
+                    }
+                    let expires = duration(required(&props, "expires", value.span, "E0702")?)?;
+                    let max_pauses = props.get("max_pauses").map_or(Ok(1), |expr| {
+                        integer(expr).filter(|n| *n > 0).ok_or_else(|| {
+                            error("E0701", expr.span, "expected a positive finite max_pauses")
+                        })
+                    })?;
+                    pause_bound = Bound {
+                        wait_ms: expires,
+                        ..Bound::default()
+                    }
+                    .multiply(max_pauses, value.span)?;
+                    let pause_path = path
+                        .strip_suffix("$limits")
+                        .expect("limits path")
+                        .to_owned()
+                        + "$budget_pause";
+                    self.emit(&pause_path, "decide", json!({
+                        "percent": percent, "max_pauses": max_pauses, "max_cost_usd": cost,
+                        "choice": ["resume_within_cap"], "authorized_choices": ["resume_within_cap"],
+                        "authority": {
+                            "quorum": {"group": group, "k": quorum},
+                            "require_groups": [], "all_of_groups": [],
+                            "exclude": [{"expression": {"ref": "run.started_by"}}],
+                            "allow_self_approval": false
+                        },
+                        "expires_ms": expires, "bind": []
+                    }), value.span)?;
+                }
+                _ => {
                     return Err(error(
                         "E0701",
-                        value.span,
-                        "expected budget threshold record",
+                        action.span,
+                        "unknown budget threshold action",
                     ));
-                };
-                let props = properties(items)?;
-                only(&props, &["action", "percent"])?;
-                let action = required(&props, "action", value.span, "E0701")?;
-                let percent = required(&props, "percent", value.span, "E0701")?;
-                match (&action.kind, integer(percent)) {
-                    (ExpressionKind::Name(name), Some(percent @ 1..=100))
-                        if name.kind == "notify" && cost.is_some() =>
-                    {
-                        Ok(json!(percent))
-                    }
-                    _ => Err(error(
-                        "E0701",
-                        value.span,
-                        "only a bounded notify threshold is supported",
-                    )),
                 }
-            })
-            .transpose()?;
+            }
+        }
+        let bound = bound.add(pause_bound, limit_span)?;
+        if active < bound.active_ms
+            || active
+                .checked_add(bound.wait_ms)
+                .is_none_or(|total| wall < total)
+        {
+            return Err(error(
+                "E0701",
+                limit_span,
+                format!(
+                    "critical path requires {}ms active and {}ms decision wait",
+                    bound.active_ms, bound.wait_ms
+                ),
+            ));
+        }
         self.emit(
             path,
             "limits",
             json!({"max_active_wall_ms": active, "max_wall_ms": wall, "max_cost_usd": cost,
             "budget_notify_percent": threshold, "bound": bound}),
             limit_span,
-        )
+        )?;
+        Ok(pause_bound)
     }
 
     pub(crate) fn charge_hooks(

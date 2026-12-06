@@ -47,6 +47,16 @@ Its percentage is the floor of 100 times settled plus reserved cost divided by
 the ceiling. A matching hook fires once, including for a zero-cost attempt or
 an attempt below one percent. Registering the hook does not produce a budget event.
 
+A `pause_for_decide` budget threshold requires a positive owner quorum and
+a finite `expires`. Gate 6 adds `max_pauses * expires` to the required wall
+bound. The default is one pause. Use the mock selector `budget_pause@0` for
+the first pause and increasing indices for later pauses. Prefix the selector
+with the subflow frame for a threshold declared in a subflow. The decision
+uses the `resume_within_cap` choice and the ordinary simulated decision rules,
+including detached signatures under authenticated trust. Waiting spends wall
+time. Every subsequent attempt still reserves against the original workflow
+cost ceiling.
+
 - The [suite schema](../../schemas/afl-sim-suite-v1.json) describes the fixture
   shape. When a direct call or reconciliation observes a successful response,
   its fields are checked against the compiled operation's result type. A
@@ -60,9 +70,16 @@ an attempt below one percent. Registering the hook does not produce a budget eve
   and ordered events for each case and seed. Boot time starts at zero and
   UTC starts at the fixture timestamp. Decision waits spend boot time.
   `Size` input values are nonnegative JSON integers in bytes. AFL size
+<<<<<<< 122beef8f2b2d3f79b1aff95a3dff4687815a627
   literals support `B`, `KiB`, `MiB`, `GiB`, and `TiB`.
   The contract inventory also tracks the
   [original report schema](../../schemas/afl-sim-test-report-v1.json).
+=======
+  literals support `KiB`, `MiB`, `GiB`, and `TiB`.
+  `git.Sha` input and connector values use lowercase `sha1:<hex>` or
+  `sha256:<hex>`. A bare hex literal used as a source `git.Sha` is compiled
+  to the corresponding algorithm-prefixed value.
+>>>>>>> ada11c37535903ce33f12ce5d99fa0c071fe698b
 - Unsigned simulation takes signer identities from fixture data. The executor shares the compiler's
   distinct-principal matching and operation catalog. It evaluates the
   decision exclusions and consumer arguments before a fake mutation can
@@ -74,7 +91,10 @@ an attempt below one percent. Registering the hook does not produce a budget eve
   when one arm matches. A bare string also selects `Text` when it spells a
   valid value of a more specific arm. Use an explicit tag for that arm.
   Comparisons and literal patterns select the arm of the concrete operand.
-  Explicit alternatives remain distinct when their values have the same spelling.
+  Scalar membership and list subset checks compare values in the allowlist's
+  type. Explicit alternatives remain distinct when their values have the same
+  spelling. A package `Url` input constrained by a URI allowlist uses the same
+  origin and path-segment containment as the `within` expression.
 - Ordinary mock errors spend the attempt latency and declared backoff on each
   retry. AFL diagnostic codes and the explicit mock error `non_retryable`
   stop after one attempt. Exhausted retries preserve the mock error.
@@ -88,7 +108,9 @@ an attempt below one percent. Registering the hook does not produce a budget eve
   `AmbiguousEffect` without dispatching again. A mutation without a reconciliation
   operation escalates after timeout regardless of the fault schedule. In an
   optional arm the deadline covers approval and all nested work. Each call
-  uses the remaining grace up to its own timeout. Expiry before dispatch
+  uses the remaining grace up to its own timeout. Retries recompute the
+  remaining grace, including inside subflows. Backoff stops at the arm deadline
+  when it would otherwise run past it. Expiry before dispatch
   can leave the arm absent, as can a timed-out read. A dispatched
   mutation follows timeout recovery at that deadline, including escalation
   when its outcome remains unknown. For optional mutations, `present: false`
@@ -170,8 +192,11 @@ processes the supplied Git objects. The
 [repository capture schema](../../schemas/afl-sim-repository-capture-v1.json)
 is independent of the suite's cumulative diff proof.
 
-Place the Git objects in `cumulative_diff_proofs`, keyed by the SHA-256
-digest of the canonical proof JSON. Each proof has schema
+The simulator reads both suite versions. `af lang init` ships an
+[`afl/sim-suite@1` suite](../../schemas/afl-sim-suite-v1.json) for the quickstart.
+Repository proofs require an [`afl/sim-suite@2` suite](../../schemas/afl-sim-suite-v2.json).
+Place the Git objects in the case's `cumulative_diff_proofs`
+map, keyed by the SHA-256 digest of the canonical proof JSON. Each proof has schema
 `afl/sim-cumulative-diff@2`, `repo`, `base_sha`, `head_sha`, and
 `objects`. An object entry maps a Git object ID (`sha1:<hex>` or
 `sha256:<hex>`) to its `kind` (`commit`, `tree`, or `blob`) and `data`
@@ -181,5 +206,5 @@ for the captured commits, their complete root trees, and referenced
 blobs before comparing paths, modes and object IDs offline. A matching
 protected path, including a deletion, requires the signed protected group.
 Missing objects and unsupported tree entries such as submodules fail
-closed. The optional v1 `bytestore_fixtures` field carries deferred Arrow
-fixture data.
+closed. The v1 case still accepts the optional `bytestore_fixtures` field
+for deferred Arrow fixture data.

@@ -19,7 +19,28 @@ pub(crate) fn principal(value: &str) -> bool {
     })
 }
 
+<<<<<<< 122beef8f2b2d3f79b1aff95a3dff4687815a627
 pub(crate) use afl_ir::value::is_digest as digest;
+=======
+pub(crate) fn digest(value: &str) -> bool {
+    afl_ir::valid_git_sha(value)
+}
+
+fn artifact(value: &str) -> bool {
+    let Some((hash, descriptor)) = value
+        .strip_prefix("artifact:")
+        .and_then(|s| s.split_once('@'))
+    else {
+        return false;
+    };
+    digest(hash)
+        && descriptor.rsplit_once(':').is_some_and(|(mime, size)| {
+            mime.contains('/')
+                && !mime.bytes().any(|b| b.is_ascii_whitespace())
+                && size.parse::<u64>().is_ok()
+        })
+}
+>>>>>>> ada11c37535903ce33f12ce5d99fa0c071fe698b
 
 pub(crate) fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
     let spec = &ty["value"];

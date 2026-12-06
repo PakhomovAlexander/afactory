@@ -96,7 +96,7 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
                 match &source[start + digits..pos] {
                     "" => Int,
                     "ms" | "s" | "m" | "h" | "d" => Duration,
-                    "B" | "KiB" | "MiB" | "GiB" | "TiB" => Size,
+                    "KiB" | "MiB" | "GiB" | "TiB" => Size,
                     invalid => {
                         return Err(Diagnostic {
                             kind: DiagnosticKind::InvalidNumericSuffix,
