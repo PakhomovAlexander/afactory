@@ -158,6 +158,7 @@ selectors from the Task requirements and all paragraphs of the Worker instructio
   path. Quote paths with spaces. Edit clauses can follow a list marker or a connector such as
   `Also` or `Please`. Separate operands with commas or `and`. An operand may instead name an
   editable unit and its location, as in `Update both notes.md and the heading in roster.`
+  Location descriptions can use mixed case. Use the exact repository-relative spelling for paths.
 - Use `Replace "The reading room opens on Tuesday." with "The reading room opens on Thursday."`,
   `Change "old text…" to "new text…"`, or `Current text:` (also `Old text:`) and `Replacement:`
   with quoted values on the same or adjacent lines. A current-state clause such as
@@ -170,11 +171,13 @@ selectors from the Task requirements and all paragraphs of the Worker instructio
 
 Requirements text and specification prose under `goal`, `description`, `instructions`,
 `requirements`, `fixed_requirements`, `deliverables`, `acceptance` and `issue_text` participate
-in admission, along with the Worker instructions. Nested object keys in these fields must be
-labels made of ASCII letters, digits, underscores or hyphens. Other specification metadata supplies
-ranking hints. The generated read-first appendix supplies ranking hints when every line has
-the generated shape and its path and digest match the admitted Manifest. Section anchors use
-the same syntax as labels.
+in admission, along with the Worker instructions. Packages that declare the standard change
+note can also specify existing file edits. AF skips the note declaration and unchanged procedural
+paragraphs from the installed issue template when selecting source. Nested object keys in these
+fields must be labels made of ASCII letters, digits, underscores or hyphens. Other specification
+metadata supplies ranking hints. The generated read-first appendix supplies ranking hints when
+every line has the generated shape and its path and digest match the admitted Manifest. Section
+anchors use the same syntax as labels.
 
 For incomplete scans, each clause must match an edit form or a narrowly defined guidance form.
 These guidance forms include `Return a typed report`, delegation to the Task requirements,
@@ -186,6 +189,9 @@ packets on a partial scan. A bounded scan with no identified target that fits th
 refuses before launch. Incomplete scans allow changes only to the presented files. Complete
 scans continue to rank files with contextual quotations and selectors while keeping related
 small files eligible for editing and allowing file creation.
+
+When the kernel assigns a change note, that path is the only file the Worker can create.
+Write one or more bullets starting with `- `, indent wrapped lines, and omit headings.
 
 For an excerpt, the Worker supplies the shown offset and exact old text. That text must
 match once at token boundaries in the full file and lie entirely inside the shown excerpt

@@ -136,7 +136,12 @@ exec /bin/cat "$root/response"
                 &self.tree,
                 request.rendered().unwrap(),
                 Duration::from_secs(15),
-                WorkerAccess::WriteSource,
+                WorkerAccess::WriteSource.for_model(
+                    self.worker.provider_kind(),
+                    "fixture",
+                    "implement",
+                    instructions,
+                ),
                 None,
                 &[],
             )
@@ -710,7 +715,7 @@ fn incomplete_projection_consumes_mixed_location_operands_in_either_order() {
     let oversized = "x".repeat(MAX_BLOB_BYTES + 1);
     for goal in [
         "Update both docs/a.md and the heading in roster.",
-        "Update both the heading in roster and docs/a.md.",
+        "Update both the Opening Hours in roster and docs/a.md.",
     ] {
         for missing in [None, Some("docs/a.md"), Some("roster")] {
             let files = [
@@ -750,6 +755,75 @@ fn incomplete_projection_consumes_mixed_location_operands_in_either_order() {
                 fixture.assert_contents("roster", new);
             }
         }
+    }
+}
+
+#[test]
+fn change_note_package_admits_its_document_directives() {
+    const DECLARATION: &str = "- One change note as a new file under `changelog.d/<topic>.md`";
+    const FIRST: &str = "docs/library.md";
+    const SECOND: &str = "docs/cafe.md";
+    const OLD: &str = "Open at noon.\n";
+    const NEW: &str = "Open at nine.\n";
+    const NOTE: &str = "- Update the opening hours.\n  Include the weekday schedule.\n- Refresh the cafe notice.\n";
+
+    for instructions in [
+        format!(
+            "Edit {FIRST}.\n\n{DECLARATION} (its README gives the shape); Update the Opening Hours in {SECOND}."
+        ),
+        format!(
+            "{}\n\nPlease revise both the Opening Hours within {FIRST} and {SECOND}.",
+            include_str!(
+                "../../../../.af/task-packages/issue-internal/kimi-implementer/instructions.md"
+            )
+        ),
+    ] {
+        let WorkerAccess::WriteSourceWithChangelog(destination) =
+            WorkerAccess::WriteSource.for_model("kimi", "fixture", "implement", &instructions)
+        else {
+            panic!("expected a bound change note");
+        };
+        let note = destination.path();
+        let requirements = json!({"text": "Make the requested correction."});
+        let oversized = "x".repeat(MAX_BLOB_BYTES + 1);
+        let base = [
+            (FIRST, OLD),
+            ("changelog.d/README.md", "Keep change notes here.\n"),
+            ("oversized.txt", oversized.as_str()),
+        ];
+        for files in [&base[..2], &base[..]] {
+            let fixture = Fixture::new(files);
+            fixture.assert_unstarted(
+                fixture.invoke_request(&instructions, requirements.clone(), vec![]),
+                &format!("cannot present requested file {SECOND}"),
+            );
+        }
+        let fixture = Fixture::new(&[base[0], base[1], base[2], (SECOND, OLD)]);
+        let ambiguous = format!("{instructions}\n\nProofread the weekly schedule.");
+        fixture.assert_unstarted(
+            fixture.invoke_request(&ambiguous, requirements.clone(), vec![]),
+            "unsupported edit directive",
+        );
+        fixture
+            .invoke_request(
+                &instructions,
+                requirements,
+                vec![
+                    replace_file(FIRST, OLD, NEW),
+                    replace_file(SECOND, OLD, NEW),
+                    json!({"path": note, "before": null, "text": NOTE}),
+                ],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(fixture.calls(), 1);
+        let presented = fixture.presented();
+        assert_eq!(presented.len(), 2);
+        assert!(presented.iter().any(|file| file["path"] == FIRST));
+        assert!(presented.iter().any(|file| file["path"] == SECOND));
+        fixture.assert_contents(FIRST, NEW);
+        fixture.assert_contents(SECOND, NEW);
+        fixture.assert_contents(&note, NOTE);
     }
 }
 
@@ -1077,6 +1151,10 @@ fn captured_kimi_request_applies_existing_edit_and_bound_note_in_one_reply() {
             vec![edit(), note(&path, "# Heading\n")],
             "must start with a Markdown bullet",
         ),
+        (
+            vec![edit(), note(&path, "- Good start\n\n# Heading\n")],
+            "must contain Markdown bullets",
+        ),
         (vec![edit()], "omitted the bound change note"),
     ] {
         let error = invoke(changes).unwrap_err();
@@ -1087,7 +1165,7 @@ fn captured_kimi_request_applies_existing_edit_and_bound_note_in_one_reply() {
     }
 
     invoke(vec![edit(), note(&path, NOTE)]).unwrap();
-    assert_eq!(fixture.calls(), 4);
+    assert_eq!(fixture.calls(), 5);
     assert_eq!(fixture.presented().len(), 1);
     let prompt = fs::read_to_string(fixture.root.path().join("prompt")).unwrap();
     assert!(prompt.contains(&format!("Create the required change note at {path}")));

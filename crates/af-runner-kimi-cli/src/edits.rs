@@ -122,7 +122,7 @@ impl SourceEdits {
             check_changelog_destination(&root, &manifest, path)?;
             writeln!(
                 prompt,
-                "Create the required change note at {path} with null before and Markdown bullet text. This is the sole new-file destination."
+                "Create the required change note at {path} with null before. Write one or more Markdown bullets starting with `- `, indent wrapped lines, and omit headings. This is the sole new-file destination."
             )
             .expect("writing to a string");
         }
@@ -140,6 +140,7 @@ impl SourceEdits {
             &source_tree.snapshot_id,
             &request,
             &mut prompt,
+            changelog.is_some(),
             check_live,
         )?;
         let contract = WorkerContract::capture(cas, serde_json::json!({}), request.output_schemas)?;
@@ -305,15 +306,7 @@ impl SourceEdits {
                                 .into(),
                         );
                     }
-                    if edit
-                        .text
-                        .as_deref()
-                        .and_then(|text| text.strip_prefix("- "))
-                        .and_then(|bullet| bullet.lines().next())
-                        .is_none_or(|line| line.trim().is_empty())
-                    {
-                        return Err("Kimi change note must start with a Markdown bullet".into());
-                    }
+                    check_change_note(edit.text.as_deref().unwrap_or_default())?;
                 } else if self.incomplete_projection {
                     return Err("Kimi source creation requires a complete projection scan".into());
                 }
@@ -373,6 +366,24 @@ impl SourceEdits {
             replacement,
         }))
     }
+}
+
+fn check_change_note(text: &str) -> Result<(), String> {
+    let mut lines = text.lines();
+    let bullet = |line: &str| {
+        line.strip_prefix("- ")
+            .is_some_and(|text| !text.trim().is_empty())
+    };
+    if !lines.next().is_some_and(bullet) {
+        return Err("Kimi change note must start with a Markdown bullet".into());
+    }
+    if !lines.all(|line| line.trim().is_empty() || bullet(line) || line.starts_with("  ")) {
+        return Err(
+            "Kimi change note must contain Markdown bullets with indented continuation lines"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn check_changelog_destination(
@@ -560,8 +571,7 @@ mod tests {
         ));
         let normalized: NormalizedRequirementsV1 = serde_json::from_value(requirements).unwrap();
         normalized.validate().unwrap();
-        let instructions =
-            include_str!("../../../.af/task-packages/issue-internal/kimi/instructions.md");
+        let instructions = "Use the Task requirements as the specification.";
         let request = WorkerRequest::new(
             instructions,
             BTreeMap::from([

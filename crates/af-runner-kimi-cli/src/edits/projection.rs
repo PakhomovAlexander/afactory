@@ -40,6 +40,7 @@ pub(super) fn project(
     snapshot_id: &str,
     request: &WorkerRequest,
     prompt: &mut String,
+    bound_note: bool,
     check_live: impl Fn() -> Result<(), String>,
 ) -> Result<Projection, String> {
     let files: Vec<_> = manifest
@@ -62,7 +63,7 @@ pub(super) fn project(
             remaining -= entry.size as usize;
             false
         });
-    let query = Query::from_request(request, snapshot_id, manifest, incomplete)?;
+    let query = Query::from_request(request, snapshot_id, manifest, incomplete, bound_note)?;
     let mut files: Vec<_> = files
         .into_iter()
         .map(|entry| (query.path_score(entry), entry))
@@ -125,9 +126,9 @@ pub(super) fn project(
             shown.insert(entry.path.clone(), presented_file(entry, span));
         }
     }
-    if incomplete {
-        query.require_presented_paths(&shown)?;
-    }
+    query.require_presented_paths(&shown, |path| {
+        incomplete || bound_note || manifest.get(path).is_some()
+    })?;
     if shown.is_empty() && !manifest.entries.is_empty() {
         return Err(NO_CONTEXT.into());
     }
@@ -267,7 +268,7 @@ fn project_exact(
         }
         shown.insert(path.clone(), presented_file(entry, span));
     }
-    query.require_presented_paths(&shown)?;
+    query.require_presented_paths(&shown, |_| true)?;
     Ok(Projection {
         files: shown,
         incomplete: true,
@@ -329,6 +330,7 @@ impl Query {
         snapshot_id: &str,
         manifest: &Manifest,
         incomplete: bool,
+        bound_note: bool,
     ) -> Result<Self, String> {
         let read_first = format!("\n\n{}\n", TaskReadFirstV2::heading(snapshot_id));
         let mut prose = Vec::new();
@@ -367,13 +369,11 @@ impl Query {
                 }
             }
         }
-        // The captured change note convention separates package procedure from the Task's
-        // source operands. Package prose still contributes ranking hints.
-        let procedural = ChangelogDestination::declared_by(&request.instructions);
+        let instructions = source_instructions(&request.instructions, bound_note);
         let directives = prose
             .iter()
             .map(|text| (true, text.as_str()))
-            .chain((!procedural).then_some((false, request.instructions.as_str())));
+            .chain(std::iter::once((false, instructions.as_ref())));
         let mut paths = BTreeSet::new();
         let mut selectors = Vec::new();
         let mut excess_selectors = false;
@@ -419,11 +419,13 @@ impl Query {
                     continue;
                 }
 
-                let operands = if incomplete {
-                    admitted_paths(sentence)
-                } else {
-                    edit_paths(sentence)
-                };
+                let operands = admitted_paths(sentence).or_else(|()| {
+                    if incomplete {
+                        Err(())
+                    } else {
+                        edit_paths(sentence)
+                    }
+                });
                 let operands = match operands {
                     Ok(operands) => operands,
                     // A description immediately after a single Worker-instructed file
@@ -532,8 +534,13 @@ impl Query {
     fn require_presented_paths(
         &self,
         shown: &BTreeMap<String, PresentedFile>,
+        required: impl Fn(&str) -> bool,
     ) -> Result<(), String> {
-        if let Some(path) = self.paths.iter().find(|path| !shown.contains_key(*path)) {
+        if let Some(path) = self
+            .paths
+            .iter()
+            .find(|path| required(path) && !shown.contains_key(*path))
+        {
             return Err(format!(
                 "{NO_CONTEXT}: cannot present requested file {path}"
             ));
@@ -574,6 +581,34 @@ impl Query {
         }
         (false, 0, best.0, best.1)
     }
+}
+
+fn source_instructions(instructions: &str, bound_note: bool) -> std::borrow::Cow<'_, str> {
+    if !bound_note {
+        return instructions.into();
+    }
+    // The installed issue templates share this procedure. Exempt only unchanged
+    // paragraphs so edits added to a captured package still go through admission.
+    const PROCEDURE: &str = include_str!(
+        "../../../../.af/task-packages/issue-internal/kimi-implementer/instructions.md"
+    );
+    let procedure: BTreeSet<_> = PROCEDURE.split("\n\n").map(str::trim).collect();
+    instructions
+        .split("\n\n")
+        .filter(|paragraph| !procedure.contains(paragraph.trim()))
+        .flat_map(str::lines)
+        .map(|line| {
+            ChangelogDestination::declaration_suffix(line).map_or(line, |suffix| {
+                let suffix = suffix.trim_start();
+                let suffix = suffix
+                    .strip_prefix("(its README gives the shape)")
+                    .unwrap_or(suffix);
+                suffix.trim_start_matches([' ', '.', ';'])
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into()
 }
 
 fn directive_line(line: &str) -> &str {
@@ -651,15 +686,10 @@ fn admitted_replacement<'a>(line: &'a str, next: &'a str) -> Option<(&'a str, &'
             .into_iter()
             .find_map(|ordinal| strip_prefix_ci(description, ordinal))
             .unwrap_or(description);
-        let help_description = description
+        let described_unit = description
             .split_once(" of ")
-            .is_some_and(|(unit, command)| {
-                editable_unit(unit)
-                    && command.strip_suffix(" --help").is_some_and(|command| {
-                        plain_description(&command.split_whitespace().collect::<Vec<_>>())
-                    })
-            });
-        if !(editable_unit(description) || help_description)
+            .is_some_and(|(unit, subject)| editable_unit(unit) && unnamed_subject(subject));
+        if !(editable_unit(description) || described_unit)
             || !["is", "reads", "says"]
                 .iter()
                 .any(|verb| predicate.eq_ignore_ascii_case(verb))
@@ -759,10 +789,17 @@ fn plain_description(words: &[&str]) -> bool {
     !words.is_empty()
         && words.iter().all(|word| {
             word.bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
-                && !matches!(*word, "and" | "or" | "in" | "at" | "on" | "of" | "to")
+                .all(|byte| byte.is_ascii_alphabetic() || byte == b'-')
+                && !["and", "or", "in", "at", "on", "of", "to"]
+                    .iter()
+                    .any(|part| word.eq_ignore_ascii_case(part))
                 && edit_verb_tail(word, true).is_none()
         })
+}
+
+fn unnamed_subject(text: &str) -> bool {
+    let words: Vec<_> = text.split_whitespace().collect();
+    words.len() >= 2 && plain_description(&words) && !words.iter().any(|word| looks_like_path(word))
 }
 
 fn location_path(text: &str) -> Option<&str> {
@@ -822,14 +859,14 @@ fn non_target_guidance(line: &str) -> bool {
                     .split_whitespace()
                     .all(|word| !looks_like_path(word) && edit_verb_tail(word, true).is_none())
         })
-        || line
-            .strip_prefix("This ")
-            .and_then(|text| text.split_once(" changes exactly one "))
-            .is_some_and(|(subject, unit)| {
+        || strip_prefix_ci(line, "This ")
+            .and_then(|text| text.split_once(" changes "))
+            .is_some_and(|(subject, scope)| {
+                let scope = strip_prefix_ci(scope, "exactly ").unwrap_or(scope);
                 plain_description(&subject.split_whitespace().collect::<Vec<_>>())
-                    && editable_unit(unit)
+                    && strip_prefix_ci(scope, "one ").is_some_and(editable_unit)
             })
-        || ((line.starts_with("The ") && line.contains(" appears exactly "))
+        || ((line.starts_with("The ") && line.contains(" appears "))
             || line.ends_with(" are preserved")
             || (line.starts_with("Run ") && line.ends_with(" checks")))
             && !has_edit_verb()
@@ -850,12 +887,16 @@ fn non_target_guidance(line: &str) -> bool {
         {
             return true;
         }
-        if line.starts_with("Clarify the ")
-            && let Some((unit, subject)) = description.split_once(" of ")
+        if let Some((unit, subject)) = description.split_once(" of ")
             && editable_unit(unit)
-            && let Some((command, context)) = subject.split_once(" in its ")
-            && plain_description(&command.split_whitespace().collect::<Vec<_>>())
-            && matches!(context, "CLI help" | "command help" | "help text")
+            && let Some((subject, context)) = subject.split_once(" in its ")
+            && unnamed_subject(subject)
+            && let context_words = context.split_whitespace().collect::<Vec<_>>()
+            && context_words.len() >= 2
+            && plain_description(&context_words)
+            && context_words
+                .last()
+                .is_some_and(|word| !looks_like_path(word))
         {
             return true;
         }
@@ -902,7 +943,7 @@ fn in_file_description(words: &[&str]) -> bool {
     plain_description(words)
         && !words.iter().any(|word| {
             matches!(
-                *word,
+                word.to_ascii_lowercase().as_str(),
                 "file"
                     | "files"
                     | "path"
@@ -1447,9 +1488,15 @@ mod tests {
         );
         let mut prompt = String::from("request\n");
         let snapshot_id = digest_bytes(b"snapshot");
-        let Err(error) = project(&cas, &manifest, &snapshot_id, &request, &mut prompt, || {
-            Ok(())
-        }) else {
+        let Err(error) = project(
+            &cas,
+            &manifest,
+            &snapshot_id,
+            &request,
+            &mut prompt,
+            false,
+            || Ok(()),
+        ) else {
             panic!("expected bounded context refusal");
         };
         assert_eq!(
@@ -1517,6 +1564,7 @@ mod tests {
             &snapshot_id,
             &goal,
             &mut String::new(),
+            false,
             || Ok(()),
         )
         .err()
@@ -1527,7 +1575,15 @@ mod tests {
         );
         let unrelated = request("Revise the requested rendering.");
         let project_request = |request: &WorkerRequest, prompt: &mut String| {
-            project(&cas, &manifest, &snapshot_id, request, prompt, || Ok(()))
+            project(
+                &cas,
+                &manifest,
+                &snapshot_id,
+                request,
+                prompt,
+                false,
+                || Ok(()),
+            )
         };
         assert!(project_request(&unrelated, &mut String::new()).is_err());
         for goal in [

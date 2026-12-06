@@ -771,13 +771,17 @@ pub enum WorkerAccess {
 pub struct ChangelogDestination([u8; 64]);
 
 impl ChangelogDestination {
+    pub fn declaration_suffix(line: &str) -> Option<&str> {
+        const DECLARATION: &str = "- One change note as a new file under `changelog.d/<topic>.md`";
+        line.strip_prefix(DECLARATION)
+            .filter(|tail| tail.is_empty() || tail.starts_with([' ', '.', ';']))
+    }
+
     /// The installed convention already present in captured source-only Worker packages.
     pub fn declared_by(package_instructions: &str) -> bool {
-        const DECLARATION: &str = "- One change note as a new file under `changelog.d/<topic>.md`";
-        package_instructions.lines().any(|line| {
-            line.strip_prefix(DECLARATION)
-                .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', '.', ';']))
-        })
+        package_instructions
+            .lines()
+            .any(|line| Self::declaration_suffix(line).is_some())
     }
 
     pub fn path(self) -> String {
