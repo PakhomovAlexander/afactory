@@ -174,8 +174,9 @@ Requirements text and specification prose under `goal`, `description`, `instruct
 `requirements`, `fixed_requirements`, `deliverables`, `acceptance` and `issue_text` participate
 in admission, along with the Worker instructions. Packages that declare the standard change
 note can also specify existing file edits. When selecting source, AF skips the note declaration,
-unchanged issue-template procedures and recognized test-classification clauses in the template's
-test procedure. Edit clauses in that paragraph still participate in admission. Nested object keys
+unchanged issue-template procedures and recognized references to classification guides in the
+template's test procedure. An instruction to record or update an entry in a named file selects
+that file for editing, including in the same paragraph as test instructions. Nested object keys
 in these fields must be labels made of ASCII letters, digits, underscores or hyphens. Other
 specification metadata supplies ranking hints. The generated read-first appendix supplies ranking
 hints when every line has the generated shape and its path and digest match the admitted Manifest.

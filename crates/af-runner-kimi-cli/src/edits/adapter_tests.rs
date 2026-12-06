@@ -828,6 +828,112 @@ fn change_note_package_admits_its_document_directives() {
 }
 
 #[test]
+fn ordinary_notice_and_assigned_note_work_with_both_package_versions() {
+    const BUNDLED: &str = include_str!(
+        "../../../../.af/task-packages/issue-internal/kimi-implementer/instructions.md"
+    );
+    const CAPTURED: &str = include_str!("fixtures/captured-test-package.txt");
+    const PATH: &str = "notices/timetable.md";
+    const OLD: &str = "The reading room opens at nine.\n";
+    const NEW: &str = "The reading room opens at ten.\n";
+    const NOTE: &str = "- Update the reading-room hours.\n";
+    let oversized = "z".repeat(MAX_BLOB_BYTES + 1);
+    for (version, package) in [("captured", CAPTURED), ("bundled", BUNDLED)] {
+        let fixture = Fixture::new(&[
+            (PATH, OLD),
+            ("changelog.d/README.md", "Change notes.\n"),
+            ("appendix.txt", &oversized),
+        ]);
+        let WorkerAccess::WriteSourceWithChangelog(destination) =
+            WorkerAccess::WriteSource.for_model("kimi", "fixture", "implement", package)
+        else {
+            panic!("{version} package must bind a change note");
+        };
+        let note = destination.path();
+        let result = fixture.invoke_request(
+            package,
+            json!({"text": "Replace “The reading room opens at nine.” with “The reading room opens at ten.”."}),
+            vec![
+                replace_file(PATH, OLD, NEW),
+                json!({"path": note, "before": null, "text": NOTE}),
+            ],
+        );
+        assert!(matches!(result, Ok(Ok(_))), "{version}: {result:?}");
+        assert_eq!(fixture.calls(), 1);
+        assert_eq!(fixture.presented()[0]["path"], PATH);
+        fixture.assert_contents(PATH, NEW);
+        fixture.assert_contents(&note, NOTE);
+    }
+}
+
+#[test]
+fn captured_test_procedure_preserves_requested_register_writes() {
+    const PACKAGE: &str = include_str!(
+        "../../../../.af/task-packages/issue-internal/kimi-implementer/instructions.md"
+    );
+    const NOTICE: &str = "notices/timetable.md";
+    const REGISTER: &str = "notices/register.md";
+    const OLD: &str = "The reading room opens at nine.\n";
+    const NEW: &str = "The reading room opens at ten.\n";
+    const OLD_REGISTER: &str = "Test classifications:\n";
+    const NEW_REGISTER: &str = "Test classifications:\n- Reading-room notice: functional.\n";
+    const NOTE: &str = "- Update the reading-room hours and record the test classification.\n";
+    let requirements = json!({"text": format!(
+        "Edit {NOTICE}. Replace “{}” with “{}”.", OLD.trim_end(), NEW.trim_end()
+    )});
+    let oversized = "z".repeat(MAX_BLOB_BYTES + 1);
+    let base = [
+        (NOTICE, OLD),
+        ("changelog.d/README.md", "Change notes.\n"),
+        ("appendix.txt", oversized.as_str()),
+    ];
+    for write in [
+        "Record new test classifications in `notices/register.md`.",
+        "Classify new tests by their behavior and record their classes in `notices/register.md`.",
+        "Update the record in `notices/register.md`.",
+    ] {
+        let instructions = PACKAGE.replace(
+            "Use `tests-exact` for a single-test override.",
+            &format!("Use `tests-exact` for a single-test override. {write}"),
+        );
+        assert_ne!(instructions, PACKAGE);
+        let WorkerAccess::WriteSourceWithChangelog(destination) =
+            WorkerAccess::WriteSource.for_model("kimi", "fixture", "implement", &instructions)
+        else {
+            panic!("expected a bound change note");
+        };
+        let note = destination.path();
+        let missing = Fixture::new(&base);
+        missing.assert_unstarted(
+            missing.invoke_request(&instructions, requirements.clone(), vec![]),
+            &format!("cannot present requested file {REGISTER}"),
+        );
+        missing.assert_contents(NOTICE, OLD);
+        assert!(!missing.tree.join(&note).exists());
+
+        let fixture = Fixture::new(&[base[0], base[1], base[2], (REGISTER, OLD_REGISTER)]);
+        let result = fixture.invoke_request(
+            &instructions,
+            requirements.clone(),
+            vec![
+                replace_file(NOTICE, OLD, NEW),
+                replace_file(REGISTER, OLD_REGISTER, NEW_REGISTER),
+                json!({"path": note, "before": null, "text": NOTE}),
+            ],
+        );
+        assert!(matches!(result, Ok(Ok(_))), "{write}: {result:?}");
+        assert_eq!(fixture.calls(), 1);
+        let presented = fixture.presented();
+        assert_eq!(presented.len(), 2);
+        assert!(presented.iter().any(|file| file["path"] == NOTICE));
+        assert!(presented.iter().any(|file| file["path"] == REGISTER));
+        fixture.assert_contents(NOTICE, NEW);
+        fixture.assert_contents(REGISTER, NEW_REGISTER);
+        fixture.assert_contents(&note, NOTE);
+    }
+}
+
+#[test]
 fn captured_test_procedure_keeps_quoted_edit_operands() {
     const PACKAGE: &str = include_str!(
         "../../../../.af/task-packages/issue-internal/kimi-implementer/instructions.md"
@@ -845,7 +951,7 @@ fn captured_test_procedure_keeps_quoted_edit_operands() {
     ];
     for (procedure, edit, second) in [
         (
-            "Record new test classifications in `policy/test-guide.md`.",
+            "Follow the test-classification procedure in `policy/test-guide.md`.",
             "Replace “The visitor desk opens after lunch.” with “The visitor desk opens at dawn.”.",
             false,
         ),
@@ -870,7 +976,7 @@ fn captured_test_procedure_keeps_quoted_edit_operands() {
             true,
         ),
         (
-            "Record new test classifications in `checks/catalog.json` — including each ignored test’s reason and",
+            "Classify new tests under `checks/catalog.json` — including each ignored test’s reason and",
             "edit bulletins/welcome.md and update bulletins/directions.md.",
             true,
         ),

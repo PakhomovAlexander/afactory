@@ -610,8 +610,8 @@ fn source_instructions(instructions: &str, bound_note: bool) -> std::borrow::Cow
             if !paragraph.starts_with(TEST_PREAMBLE) {
                 return vec![paragraph];
             }
-            // Captured packages can describe test classification differently.
-            // Leave each unrecognized clause for ordinary edit admission.
+            // Captured packages can cite different classification guides.
+            // Keep writes and unrecognized clauses for ordinary edit admission.
             procedure_clauses(paragraph)
                 .filter(|clause| {
                     let normalized = normalize_procedure(clause);
@@ -634,16 +634,17 @@ fn source_instructions(instructions: &str, bound_note: bool) -> std::borrow::Cow
         .into()
 }
 
+const CLASSIFY_TESTS: &str = "Classify new tests";
+
 fn procedure_clauses(mut paragraph: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         if paragraph.is_empty() {
             return None;
         }
-        let (clause, rest) = split_sentence(
-            paragraph,
-            true,
-            test_classification_reference(paragraph).is_some(),
-        );
+        let subject = strip_directive_modifiers(paragraph, true);
+        let classification = strip_prefix_ci(subject, CLASSIFY_TESTS).is_some()
+            || test_classification_reference(subject).is_some();
+        let (clause, rest) = split_sentence(paragraph, true, classification);
         paragraph = rest;
         Some(clause)
     })
@@ -659,8 +660,7 @@ fn normalize_procedure(clause: &str) -> String {
 }
 
 fn test_classification_reference(clause: &str) -> Option<&str> {
-    let clause = strip_directive_modifiers(clause, true);
-    if let Some(tail) = strip_prefix_ci(clause, "Classify new tests") {
+    if let Some(tail) = strip_prefix_ci(clause, CLASSIFY_TESTS) {
         if tail.is_empty() || tail == "." {
             return Some("");
         }
@@ -675,7 +675,6 @@ fn test_classification_reference(clause: &str) -> Option<&str> {
         let tail = tail.trim_start();
         [
             "and follow ",
-            "and record their classes in ",
             "according to ",
             "as described in ",
             "using ",
@@ -686,7 +685,6 @@ fn test_classification_reference(clause: &str) -> Option<&str> {
         .find_map(|prefix| strip_prefix_ci(tail, prefix).map(str::trim_start))
     } else {
         [
-            "Record new test classifications in ",
             "Follow the test classification procedure in ",
             "Follow the test-classification procedure in ",
         ]
@@ -696,16 +694,18 @@ fn test_classification_reference(clause: &str) -> Option<&str> {
 }
 
 fn test_classification(clause: &str) -> bool {
-    test_classification_reference(clause).is_some_and(|reference| {
-        if reference.is_empty() {
-            return true;
-        }
-        leading_quote(reference).is_some_and(|(reference, tail)| {
-            !reference.is_empty()
-                && !reference.contains(char::is_whitespace)
-                && (tail.is_empty() || test_classification_qualifier(tail))
-        })
-    })
+    test_classification_reference(strip_directive_modifiers(clause, true)).is_some_and(
+        |reference| {
+            if reference.is_empty() {
+                return true;
+            }
+            leading_quote(reference).is_some_and(|(reference, tail)| {
+                !reference.is_empty()
+                    && !reference.contains(char::is_whitespace)
+                    && (tail.is_empty() || test_classification_qualifier(tail))
+            })
+        },
+    )
 }
 
 fn test_classification_qualifier(tail: &str) -> bool {
@@ -868,6 +868,7 @@ fn admitted_paths(line: &str) -> Result<Vec<&str>, ()> {
     let rest = strip_file_label(rest).unwrap_or(rest);
     let both = strip_prefix_ci(rest, "both ");
     let mut rest = both.unwrap_or(rest);
+    let record = strip_prefix_ci(line, "record ").is_some();
     if strip_prefix_ci(line, "append ").is_some()
         && let Some((description, location)) = rest.split_once(" to ")
         && description.starts_with("the ")
@@ -877,7 +878,11 @@ fn admitted_paths(line: &str) -> Result<Vec<&str>, ()> {
     }
     let mut paths = Vec::new();
     loop {
-        let location = location_path(rest);
+        let recording_entry = record && paths.is_empty();
+        let location = location_path(rest, recording_entry);
+        if recording_entry && location.is_none() {
+            return Err(());
+        }
         let operand = location.unwrap_or(rest);
         let (path, tail) = file_operand(operand)?;
         let mut tail = tail.trim_start();
@@ -939,8 +944,8 @@ fn unnamed_subject(text: &str) -> bool {
     words.len() >= 2 && plain_description(&words) && !words.iter().any(|word| looks_like_path(word))
 }
 
-fn location_path(text: &str) -> Option<&str> {
-    let text = strip_prefix_ci(text, "the ")?;
+fn location_path(text: &str, allow_bare_description: bool) -> Option<&str> {
+    let text = strip_prefix_ci(text, "the ").or(allow_bare_description.then_some(text))?;
     let (description, path) = text
         .match_indices(char::is_whitespace)
         .find_map(|(index, _)| {
@@ -1181,6 +1186,8 @@ fn edit_verb_tail(line: &str, incomplete: bool) -> Option<&str> {
                 || tail.starts_with(char::is_whitespace)
         })
     })
+    // "Record" also names the editable unit in directives such as "update the record".
+    .or_else(|| strip_prefix_ci(line, "record ").filter(|tail| !tail.trim().is_empty()))
 }
 
 // A file list must consume the clause. Descriptive edits can name a file directly or as
