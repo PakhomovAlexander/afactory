@@ -238,7 +238,10 @@ validates the result schema before the AFL engine admits the typed result. The
 token charge is total prompt plus completion. The cost uses the host rates and
 requires an observed cache count when cached input has a different price.
 The Pi route uses `soft_per_attempt` and requires the entire attempt reservation
-before opening the stream. An interrupted or incomplete turn retains that
+before opening the stream. When the run ceiling cannot fund the attempt, `af lang
+start` and `af lang resume` exit 3 with `AFL attempt exceeds the pinned run reservation`,
+prefixed by the pin digest on start and the run ID on resume. The host records no
+operation attempt for that refusal. An interrupted or incomplete turn retains its
 reservation on resume. The confined child exchanges a typed request and result
 over the broker descriptor, while the bearer and signing key stay with the host.
 

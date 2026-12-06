@@ -1844,9 +1844,12 @@ credential_ref = "fixture://afl"
         let run = preimage["run"]["run_id"].as_str().unwrap();
         let proof = sign(&f.starter, canonical.as_bytes());
         let start = Fixture::signed_args(&pin, &challenge, &proof);
-        for args in [&start[..], &["resume", run]] {
+        for (args, subject) in [(&start[..], pin.as_str()), (&["resume", run][..], run)] {
             let failed = f.json(args, 3, None);
-            assert!(failed["error"].as_str().unwrap().contains("budget"));
+            assert_eq!(
+                failed["error"],
+                format!("{subject}: AFL attempt exceeds the pinned run reservation"),
+            );
         }
         let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
         let count: i64 = db
