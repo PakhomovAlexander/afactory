@@ -833,6 +833,7 @@ fn captured_test_procedure_keeps_quoted_edit_operands() {
         "../../../../.af/task-packages/issue-internal/kimi-implementer/instructions.md"
     );
     const PATH: &str = "bulletins/welcome.md";
+    const SECOND: &str = "bulletins/directions.md";
     const OLD: &str = "The visitor desk opens after lunch.\n";
     const NEW: &str = "The visitor desk opens at dawn.\n";
     const NOTE: &str = "- Clarify the visitor desk hours.\n";
@@ -842,21 +843,43 @@ fn captured_test_procedure_keeps_quoted_edit_operands() {
         ("changelog.d/README.md", "Keep change notes here.\n"),
         ("oversized.txt", oversized.as_str()),
     ];
-    let requirements = json!({"text": "Make the requested correction."});
-    for (procedure, edit) in [
+    for (procedure, edit, second) in [
         (
             "Record new test classifications in `policy/test-guide.md`.",
             "Replace “The visitor desk opens after lunch.” with “The visitor desk opens at dawn.”.",
+            false,
         ),
         (
             "Classify new tests by their behavior in `checks/catalog.json`.",
             "Change the existing line ‘The visitor desk opens after lunch.’ to ‘The visitor desk opens at dawn.’.",
+            false,
         ),
         (
             "Follow the test classification procedure in `checks/guide.md#classes`.",
             "The current welcome notice reads ‘The visitor desk opens after lunch.’. Replace it with ‘The visitor desk opens at dawn.’.",
+            false,
+        ),
+        (
+            "Classify new tests\nby their behavior under `checks/catalog.json`, including the reason for each ignored test,",
+            "Edit bulletins/welcome.md and bulletins/directions.md.",
+            true,
+        ),
+        (
+            "Please classify new tests using “checks/catalog.json” (with reasons for ignored tests),",
+            "edit bulletins/welcome.md and update bulletins/directions.md.",
+            true,
+        ),
+        (
+            "Record new test classifications in `checks/catalog.json` — including each ignored test’s reason and",
+            "edit bulletins/welcome.md and update bulletins/directions.md.",
+            true,
         ),
     ] {
+        let requirements = if second {
+            json!({"text": format!("Replace “{}” with “{}”.", OLD.trim_end(), NEW.trim_end())})
+        } else {
+            json!({"text": "Make the requested correction."})
+        };
         // Keep the edit in the same paragraph as procedure to ensure only the
         // procedural clauses are consumed. A guide citation is not a source path.
         let instructions = PACKAGE.replace(
@@ -870,23 +893,38 @@ fn captured_test_procedure_keeps_quoted_edit_operands() {
             panic!("expected a bound change note");
         };
         let note = destination.path();
-        let fixture = Fixture::new(&base);
+        let mut files = base.to_vec();
+        let mut changes = vec![
+            replace_file(PATH, OLD, NEW),
+            json!({"path": note, "before": null, "text": NOTE}),
+        ];
+        if second {
+            let missing = Fixture::new(&files);
+            missing.assert_unstarted(
+                missing.invoke_request(&instructions, requirements.clone(), vec![]),
+                &format!("cannot present requested file {SECOND}"),
+            );
+            files.push((SECOND, "Follow the signs.\n"));
+            changes.push(replace_file(
+                SECOND,
+                "Follow the signs.\n",
+                "Follow the blue signs.\n",
+            ));
+        }
+        let fixture = Fixture::new(&files);
         fixture
-            .invoke_request(
-                &instructions,
-                requirements.clone(),
-                vec![
-                    replace_file(PATH, OLD, NEW),
-                    json!({"path": note, "before": null, "text": NOTE}),
-                ],
-            )
+            .invoke_request(&instructions, requirements.clone(), changes)
             .unwrap()
             .unwrap();
         assert_eq!(fixture.calls(), 1);
         let presented = fixture.presented();
-        assert_eq!(presented.len(), 1);
-        assert_eq!(presented[0]["path"], PATH);
+        assert_eq!(presented.len(), if second { 2 } else { 1 });
+        assert!(presented.iter().any(|file| file["path"] == PATH));
         fixture.assert_contents(PATH, NEW);
+        if second {
+            assert!(presented.iter().any(|file| file["path"] == SECOND));
+            fixture.assert_contents(SECOND, "Follow the blue signs.\n");
+        }
         fixture.assert_contents(&note, NOTE);
 
         for (text, error) in [

@@ -387,8 +387,11 @@ impl Query {
                         if line.is_empty() {
                             return None;
                         }
-                        let (sentence, rest) =
-                            split_sentence(strip_directive_modifiers(line, incomplete), incomplete);
+                        let (sentence, rest) = split_sentence(
+                            strip_directive_modifiers(line, incomplete),
+                            incomplete,
+                            false,
+                        );
                         line = rest;
                         Some(sentence)
                     })
@@ -636,7 +639,11 @@ fn procedure_clauses(mut paragraph: &str) -> impl Iterator<Item = &str> {
         if paragraph.is_empty() {
             return None;
         }
-        let (clause, rest) = split_sentence(paragraph, true);
+        let (clause, rest) = split_sentence(
+            paragraph,
+            true,
+            test_classification_reference(paragraph).is_some(),
+        );
         paragraph = rest;
         Some(clause)
     })
@@ -651,22 +658,32 @@ fn normalize_procedure(clause: &str) -> String {
         .join(" ")
 }
 
-fn test_classification(clause: &str) -> bool {
-    let reference = if let Some(tail) = strip_prefix_ci(clause, "Classify new tests") {
-        let tail = strip_prefix_ci(tail, " by their behavior").unwrap_or(tail);
-        if tail.is_empty() {
-            return true;
+fn test_classification_reference(clause: &str) -> Option<&str> {
+    let clause = strip_directive_modifiers(clause, true);
+    if let Some(tail) = strip_prefix_ci(clause, "Classify new tests") {
+        if tail.is_empty() || tail == "." {
+            return Some("");
         }
+        let tail = tail.strip_prefix(char::is_whitespace)?.trim_start();
+        let tail = strip_prefix_ci(tail, "by their behavior")
+            .or_else(|| strip_prefix_ci(tail, "by behavior"))
+            .filter(|rest| rest.is_empty() || *rest == "." || rest.starts_with(char::is_whitespace))
+            .unwrap_or(tail);
+        if tail.is_empty() || tail == "." {
+            return Some("");
+        }
+        let tail = tail.trim_start();
         [
-            " and follow ",
-            " and record their classes in ",
-            " according to ",
-            " as described in ",
-            " using ",
-            " in ",
+            "and follow ",
+            "and record their classes in ",
+            "according to ",
+            "as described in ",
+            "using ",
+            "under ",
+            "in ",
         ]
         .iter()
-        .find_map(|prefix| strip_prefix_ci(tail, prefix))
+        .find_map(|prefix| strip_prefix_ci(tail, prefix).map(str::trim_start))
     } else {
         [
             "Record new test classifications in ",
@@ -675,11 +692,52 @@ fn test_classification(clause: &str) -> bool {
         ]
         .iter()
         .find_map(|prefix| strip_prefix_ci(clause, prefix))
+    }
+}
+
+fn test_classification(clause: &str) -> bool {
+    test_classification_reference(clause).is_some_and(|reference| {
+        if reference.is_empty() {
+            return true;
+        }
+        leading_quote(reference).is_some_and(|(reference, tail)| {
+            !reference.is_empty()
+                && !reference.contains(char::is_whitespace)
+                && (tail.is_empty() || test_classification_qualifier(tail))
+        })
+    })
+}
+
+fn test_classification_qualifier(tail: &str) -> bool {
+    let tail = tail.trim_start();
+    let tail = tail
+        .strip_prefix([',', '—', '–'])
+        .unwrap_or(tail)
+        .trim_start();
+    let tail = tail
+        .strip_prefix('(')
+        .and_then(|inner| inner.strip_suffix(')'))
+        .unwrap_or(tail)
+        .trim();
+    let Some(description) = ["including ", "with ", "covering ", "and include "]
+        .iter()
+        .find_map(|prefix| strip_prefix_ci(tail, prefix))
+    else {
+        return false;
     };
-    reference
-        .and_then(|reference| reference.strip_prefix('`')?.split_once('`'))
-        .is_some_and(|(reference, tail)| {
-            !reference.is_empty() && !reference.contains(char::is_whitespace) && tail.is_empty()
+    // A qualifier describes classification. A file reference or an edit verb
+    // in the remainder must still go through ordinary directive admission.
+    !description.trim().is_empty()
+        && description.split_whitespace().all(|word| {
+            let word = word
+                .strip_suffix("'s")
+                .or_else(|| word.strip_suffix("’s"))
+                .or_else(|| word.strip_suffix(['\'', '’']))
+                .unwrap_or(word);
+            !word.is_empty()
+                && !looks_like_path(word)
+                && word.chars().all(|c| c.is_alphabetic() || c == '-')
+                && edit_verb_tail(word, true).is_none()
         })
 }
 
@@ -1283,8 +1341,8 @@ fn after_file_join(tail: &str) -> Option<&str> {
     strip_prefix_ci(tail, "and ").map(str::trim_start)
 }
 
-fn split_sentence(line: &str, incomplete: bool) -> (&str, &str) {
-    let edit_clause = edit_verb_tail(line, incomplete).is_some();
+fn split_sentence(line: &str, incomplete: bool, classification: bool) -> (&str, &str) {
+    let edit_clause = classification || edit_verb_tail(line, incomplete).is_some();
     let mut rest = line;
     let mut previous = None;
     'scan: loop {
@@ -1302,6 +1360,7 @@ fn split_sentence(line: &str, incomplete: bool) -> (&str, &str) {
             }
             let coordinated = match c {
                 ',' if edit_clause => Some(tail.trim_start()),
+                ':' | '—' | '–' if classification => Some(tail.trim_start()),
                 c if c.is_whitespace() && edit_clause => strip_prefix_ci(tail, "and "),
                 _ => None,
             };
