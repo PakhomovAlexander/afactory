@@ -1243,7 +1243,24 @@ fn review_handoff(
             "type":"object","required":["repo", "pr_number", "head_sha"],"additionalProperties":false,
             "properties":{"repo":{"const":subject.repository},"pr_number":{"const":number},"head_sha":{"const":head}},
         }),
-        json!({"const":observed}),
+        json!({
+            "type":"object",
+            "additionalProperties":false,
+            "required":[
+                "title", "changed_files_summary", "diff_ref", "base_branch", "base_sha",
+                "diff_digest", "contributors", "touches_protected_paths"
+            ],
+            "properties":{
+                "title":{"type":"string"},
+                "changed_files_summary":{"type":"string"},
+                "diff_ref":{"type":"string"},
+                "base_branch":{"type":"string"},
+                "base_sha":{"type":"string"},
+                "diff_digest":{"type":"string"},
+                "contributors":{"type":"array","items":{"type":"string"}},
+                "touches_protected_paths":{"type":"boolean"}
+            }
+        }),
         json!({"cost_microusd":0,"tokens":0}),
     );
     connector["executable"] = json!(reader.canonicalize().unwrap());
@@ -1296,6 +1313,7 @@ fn review_handoff(
     );
     let (run, status) = signed_start(f, review_pin, 1);
     let status = status.unwrap();
+    assert_eq!(status["workflow_id"], "diverse_code_review_and_merge");
     assert_eq!(status["status"], "failed");
     assert_eq!(
         status["reason"],

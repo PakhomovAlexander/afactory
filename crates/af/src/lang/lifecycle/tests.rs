@@ -223,7 +223,8 @@ root = "{}"
         let output = child.wait_with_output().unwrap();
         if std::env::var_os("AF_TEST_AFL_TRACE").is_some() {
             eprintln!(
-                "AFL_CLI args=lang {args:?} --json exit={:?}\nstdout:\n{}\nstderr:\n{}",
+                "AFL_CLI args={:?} exit={:?}\nstdout:\n{}\nstderr:\n{}",
+                Self::argv(args),
                 output.status.code(),
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
@@ -232,12 +233,15 @@ root = "{}"
         output
     }
 
-    fn spawn(&self, args: &[&str], has_stdin: bool, stop_after_decision: bool) -> Child {
-        let argv: Vec<_> = ["lang"]
+    fn argv<'a>(args: &[&'a str]) -> Vec<&'a str> {
+        ["lang"]
             .into_iter()
             .chain(args.iter().copied())
             .chain((args.first() != Some(&"run-report")).then_some("--json"))
-            .collect();
+            .collect()
+    }
+
+    fn spawn(&self, args: &[&str], has_stdin: bool, stop_after_decision: bool) -> Child {
         Command::new(std::env::current_exe().unwrap())
             .args([
                 "--nocapture",
@@ -246,7 +250,10 @@ root = "{}"
                 "--exact",
                 "lang::lifecycle::tests::fixture_process",
             ])
-            .env("AF_TEST_AFL_ARGS", serde_json::to_string(&argv).unwrap())
+            .env(
+                "AF_TEST_AFL_ARGS",
+                serde_json::to_string(&Self::argv(args)).unwrap(),
+            )
             .env("AF_TEST_AFL_HOST_FILE", self.dir.path().join("host.toml"))
             .env(
                 "AF_TEST_AFL_STOP_AFTER_DECISION",
@@ -1258,6 +1265,16 @@ workflow unavailable {
         service
     }
 
+    fn built_af() -> PathBuf {
+        std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("af")
+    }
+
     fn write_fixture_host(f: &Fixture, backend: &str, requirements: Option<&str>) {
         let source = f.dir.path().join("connector.c");
         let fixture = include_str!("../../../tests/fixtures/afl-connector.c");
@@ -1374,13 +1391,9 @@ credential_ref = "fixture://afl"
             }
         });
         if codex || pi {
-            let af = std::env::current_exe()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("af");
+            let af = f.dir.path().join("af");
+            fs::copy(built_af(), &af).unwrap();
+            fs::set_permissions(&af, fs::Permissions::from_mode(0o755)).unwrap();
             let entry = &mut configuration["execution"]["providers"][alias];
             let harness = &mut entry["harness"];
             harness["executable"] = json!(af.canonicalize().unwrap());
@@ -1438,6 +1451,35 @@ credential_ref = "fixture://afl"
         f.write(
             "host.toml",
             &(host + "\n" + &toml::to_string(&configuration).unwrap()),
+        );
+    }
+
+    #[test]
+    fn installed_harness_refuses_group_writable_executable() {
+        let f = Fixture::new();
+        write_fixture_host(&f, "codex-personal", None);
+        let host: Value =
+            toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+        let harness: execution::ConnectorConfiguration =
+            serde_json::from_value(host["execution"]["providers"]["fixture"]["harness"].clone())
+                .unwrap();
+        let installed = f.dir.path().join("af");
+        let metadata = fs::symlink_metadata(&installed).unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o755);
+        assert_eq!(
+            harness.executable_digest,
+            digest(&fs::read(built_af()).unwrap())
+        );
+        assert!(harness.connector().is_ok());
+
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o775)).unwrap();
+        let Err(error) = harness.connector() else {
+            panic!("AFL accepted a group-writable harness");
+        };
+        assert_eq!(
+            error.message,
+            "AFL connector requires a host-controlled executable"
         );
     }
 

@@ -11,8 +11,8 @@ use std::{
 use afl_engine::{
     approval::{self, Admission, DecisionSpec, PreparedDecision},
     publication::{
-        self, Approval, Error, GateEvidence, GitHub, GitHubIo, MERGE, OPEN, Pin, Publication,
-        Receipt, RunReport, Subject, Target, Verification, inspect_diff,
+        Approval, Error, GateEvidence, GitHub, GitHubIo, MERGE, OPEN, Pin, Publication, Receipt,
+        RunReport, Subject, Target, Verification, inspect_diff,
     },
     reducer::{
         self,
