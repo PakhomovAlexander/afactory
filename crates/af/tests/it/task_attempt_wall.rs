@@ -124,7 +124,7 @@ fn valid(name: &str, value: &Value) {
 }
 
 /// Pin every package digest of the copied tree and commit it.
-fn pin(repo: &Path, message: &str) {
+pub(super) fn pin(repo: &Path, message: &str) {
     let path = repo.join(".af/task-catalog.toml");
     let source = std::fs::read_to_string(&path).unwrap();
     let mut catalog: toml::Value = toml::from_str(&source).unwrap();

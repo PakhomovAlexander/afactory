@@ -53,6 +53,7 @@ struct RecordedAttempt {
     /// reported 0 tokens: whether usage is known is its own fact, never read from the charge
     /// (ADR-0143).
     usage_observed: bool,
+    capped_reask: bool,
     /// Why this Attempt was settled as abandoned, read from who settled it (ADR-0209).
     abandoned: Option<TaskAbandonCause>,
     /// When abandoned work stopped: its own writer's settlement, or the last time its lost
@@ -133,9 +134,9 @@ pub struct TaskAttemptAccounting {
     pub context_id: Option<String>,
     pub raw_artifact_ids: Vec<String>,
     pub usage_id: Option<String>,
-    /// Why this settled Attempt's usage is unknown: no usage was reported, so it was charged
-    /// zero (ADR-0143). None for every Attempt whose usage is known, including one a later
-    /// observation reported after it settled, even one that reported 0 tokens.
+    /// Why this settled Attempt's usage is unknown. A certified format-repair charge may
+    /// coexist with this marker. None for Attempts whose usage was reported, including a
+    /// late observation or a reported zero.
     pub unknown_usage: Option<task::usage::TaskUnknownUsageCauseV1>,
     /// Why this Attempt was abandoned, when it was (ADR-0209). An abandoned Attempt counts
     /// against its node's recovery allowance, not against any Attempt limit.
@@ -677,6 +678,41 @@ impl TaskExecutionProjection {
                 }
             })
             .collect()
+    }
+
+    /// Spend both ceilings inside a live reservation, independently of provider usage.
+    pub(super) fn charge_capped_reask(
+        &mut self,
+        attempt_id: &str,
+        epoch: u64,
+        time: u64,
+        ceiling: u64,
+    ) -> Result<(), StoreError> {
+        let attempt = self
+            .attempts
+            .get_mut(attempt_id)
+            .ok_or_else(|| conflict("Unknown Task Attempt"))?;
+        if attempt.prepared_epoch != epoch
+            || time >= attempt.reservation.deadline_unix_ms
+            || attempt.capped_reask
+            || attempt.usage_observed
+            || self.budget.breached()
+            || ceiling == 0
+            || ceiling > attempt.reservation.tokens / 2
+        {
+            return Err(conflict(
+                "Capped format repair exceeds the live Attempt allowance",
+            ));
+        }
+        let charge = u128::from(ceiling) * 2;
+        self.budget
+            .observe_charge_exact(&attempt.reservation.id, charge)
+            .map_err(conflict)?;
+        self.ledger
+            .charge_exact(&AttemptId(attempt_id.into()), charge)
+            .map_err(conflict)?;
+        attempt.capped_reask = true;
+        Ok(())
     }
 
     /// The recovery state of every node of the current graph that has abandoned Attempts,
@@ -1304,6 +1340,7 @@ impl TaskProjection {
                         released: false,
                         settlement: None,
                         usage_observed: false,
+                        capped_reask: false,
                         abandoned: None,
                         abandoned_unix_ms: None,
                     },
@@ -1469,6 +1506,7 @@ impl TaskProjection {
                 if matches!(result, TaskAttemptResultV1::Abandoned { .. })
                     && unknown_usage.is_none()
                     && usage_id.is_none()
+                    && !attempt.capped_reask
                     && !attempt.usage_observed
                     && *charged_tokens < u128::from(attempt.reservation.tokens)
                 {
@@ -1627,8 +1665,9 @@ fn recorded_wall_end(
 
 impl EventStore {
     /// Recover a previous writer's pending work before new dispatch. Started work is settled
-    /// as abandoned by a lost writer and charged its observed usage, or zero with its usage
-    /// unknown (ADR-0143, ADR-0209), unless its writer kept the wall end of an Attempt its wall
+    /// as abandoned by a lost writer and retains its observed usage and any committed certified
+    /// repair charge. The Writer records unknown usage when no counters were reported. If it kept
+    /// the wall end of an Attempt its wall
     /// ended: that one settles failed at its wall with the wall end and its partial tree
     /// (ADR-0257). Only a durable prepare with no start record may release its credit.
     pub fn recover_task_attempts(
@@ -1675,24 +1714,27 @@ impl EventStore {
                 return Err(conflict("Current writer still owns this Task Attempt"));
             }
             let record = if attempt.started {
-                let ledger_charge = execution
-                    .ledger
-                    .attempt(&AttemptId(id.clone()))
-                    .map_or(0, |a| a.charged);
                 let observation =
                     self.task_attempt_usage_observation(&task_run_id(&lease.task_id)?, id)?;
                 // Usage was reported when the lost writer retained counters, an observation
                 // with counters or a recorded usage observation, even one of 0 tokens.
-                // Otherwise it is unknown: the Attempt is charged zero, never its reservation
-                // (ADR-0143).
+                // Otherwise usage is unknown. A committed repair charge remains in its own
+                // event and does not supply a usage observation.
                 let reported = walls
                     .iter()
                     .any(|w| &w.attempt_id == id && w.usage.is_some())
                     || attempt.usage_observed
-                    || ledger_charge > 0
                     || observation
                         .as_ref()
                         .is_some_and(|o| o.reported_usage.is_some());
+                let ledger_charge = if attempt.usage_observed && !attempt.capped_reask {
+                    execution
+                        .ledger
+                        .attempt(&AttemptId(id.clone()))
+                        .map_or(0, |a| a.charged)
+                } else {
+                    0
+                };
                 let observed = walls
                     .iter()
                     .filter(|w| &w.attempt_id == id)
@@ -1746,7 +1788,8 @@ impl EventStore {
                     .transpose()?;
                 let incomplete_floor = observation
                     .as_ref()
-                    .is_some_and(|o| !o.charge_complete && o.reported_usage.is_some());
+                    .is_some_and(|o| !o.charge_complete && o.reported_usage.is_some())
+                    && !attempt.capped_reask;
                 let raw_artifact_ids = observation
                     .map(|observation| {
                         usage_observation::capture_task_usage_observation(

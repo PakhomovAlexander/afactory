@@ -2047,7 +2047,7 @@ fn append_raw(scratch: &Path, kind: &str, payload: &str) {
     connection
         .execute(
             "INSERT INTO events (envelope, run_id, sequence, event_id, type, occurred_at, artifact_refs, \
-             payload) SELECT 'review.kernel/RunEvent@6', ?1, MAX(sequence) + 1, 'evt-damage', ?2, \
+             payload) SELECT 'review.kernel/RunEvent@7', ?1, MAX(sequence) + 1, 'evt-damage', ?2, \
              '2026-10-19T00:00:00Z', '[]', ?3 FROM events WHERE run_id = ?1",
             rusqlite::params![run, kind, payload],
         )

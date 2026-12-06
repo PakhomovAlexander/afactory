@@ -1,5 +1,5 @@
-//! `af task events ID` (ADR-0250): a Task's log as JSON lines, one `af/task-event@5` document per
-//! event the Store recorded, followed until the Task settles and ended by one terminal record.
+//! `af task events ID` (ADR-0250): a Task's log as JSON lines, followed until the Task settles.
+//! The v5 line and terminal contracts retain their meaning. A v2 Provider event uses a v6 line.
 //! Every line is read from the Task's own log and projection, never from a second record: an
 //! event's `sequence` is the Store's, so the stream is gap-free and `--after N` resumes it.
 
@@ -81,7 +81,7 @@ pub(crate) fn events(
             let state = view.state;
             let exit_code = TaskEventTerminalV1::exit_code_of(&state);
             write_line(&TaskEventV1::Terminal(TaskEventTerminalV1 {
-                schema: TASK_EVENT_V5.into(),
+                schema: TASK_EVENT_V6.into(),
                 task_id: id.into(),
                 last_sequence: through.saturating_sub(1),
                 state,
@@ -156,7 +156,7 @@ fn entry(
             .map_err(|e| format!("event {} of the Task's log: {e}", event.sequence))
     }
     let mut line = TaskEventEntryV1 {
-        schema: TASK_EVENT_V5.into(),
+        schema: TASK_EVENT_V6.into(),
         task_id: task_id.into(),
         sequence: event.sequence,
         event_id: event.event_id.clone(),
@@ -199,8 +199,9 @@ fn entry(
             line.at_unix_ms = retry.now_unix_ms;
             line.change = TaskEventChangeV1::GateRetried;
         }
-        EventType::TaskProviderEventV1 => {
-            let provider: af_contracts::task::provider_event::TaskProviderEventV1 = payload(event)?;
+        EventType::TaskProviderEventV2 => {
+            let provider = af_store::store::task::read_provider_event(event)
+                .map_err(|error| error.to_string())?;
             line.at_unix_ms = provider.now_unix_ms;
             line.change = TaskEventChangeV1::ProviderEvent;
             line.detail = Some(kind_of(&provider.event)?);

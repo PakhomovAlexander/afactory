@@ -20,8 +20,8 @@ const MAX_OBJECTS: usize = 25_000;
 
 #[derive(Deserialize, Serialize)]
 enum Version {
-    #[serde(rename = "af/cluster-direct-bundle@4")]
-    V4,
+    #[serde(rename = "af/cluster-direct-bundle@5")]
+    V5,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -167,7 +167,7 @@ fn collect(
         objects.insert(id, STANDARD.encode(bytes));
     }
     Ok(Bundle {
-        schema: Version::V4,
+        schema: Version::V5,
         binding,
         events,
         objects,
@@ -322,7 +322,7 @@ mod tests {
             let file = File::create(&pkg).unwrap();
             let mut out = BufWriter::new(file);
             out.write_all(
-                br#"{"schema":"af/cluster-direct-bundle@4","binding":{"kind":"input"},"events":[],"objects":{"sha256:0000000000000000000000000000000000000000000000000000000000000000":""#,
+                br#"{"schema":"af/cluster-direct-bundle@5","binding":{"kind":"input"},"events":[],"objects":{"sha256:0000000000000000000000000000000000000000000000000000000000000000":""#,
             )
             .unwrap();
             let chunk = [b'A'; 64 * 1024];

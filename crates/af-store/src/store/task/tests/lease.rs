@@ -724,7 +724,7 @@ fn a_gate_cleanup_is_recorded_for_a_task_that_stopped_before_it_finished() {
 /// for another node or for no Attempt at all is refused, and nothing is appended.
 #[test]
 fn a_provider_event_is_refused_for_an_attempt_that_is_not_running() {
-    use af_contracts::task::provider_event::{ProviderEventV1, TransientClassV1};
+    use af_contracts::task::provider_event::{ProviderEventV2, TransientClassV1};
     let mut f = Fixture::new(false).with_execution_graph();
     let lease = f.open();
     f.propose(&lease);
@@ -744,7 +744,7 @@ fn a_provider_event_is_refused_for_an_attempt_that_is_not_running() {
         .replay(&task_run_id("task-1").unwrap())
         .unwrap()
         .len();
-    let wait = ProviderEventV1::RetryWait {
+    let wait = ProviderEventV2::RetryWait {
         class: TransientClassV1::Capacity,
         retry: 1,
         max_retries: 3,

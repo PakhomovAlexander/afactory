@@ -116,7 +116,7 @@ fn fixture(root: &Path) -> (PathBuf, PathBuf) {
 
 /// A source refresh replaces the requirements artifact and nothing else. The binding record is
 /// provenance no port carries, so it has to survive the new revision on its own — in the
-/// revision the Store admitted, in the `af/task-inspection@24` document and in every view.
+/// revision the Store admitted, in the `af/task-inspection@25` document and in every view.
 #[test]
 fn an_issue_refresh_keeps_the_binding_record_of_the_revision_it_replaces() {
     let root = tempfile::tempdir().unwrap();

@@ -242,7 +242,7 @@
     "type": "af/ExecutionPlan@6"
   },
   "inspection": {
-    "schema": "af/task-inspection@24",
+    "schema": "af/task-inspection@25",
     "task_id": "cold-only",
     "revision_id": "<run:1>",
     "phase": {

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use af_contracts::Producer;
 use af_contracts::task::feedback::{TaskFeedbackCodeV1, WORKER_REPLY_REASK_V1, WorkerReplyReaskV1};
-use af_contracts::task::provider_event::ProviderEventV1;
+use af_contracts::task::provider_event::ProviderEventV2;
 use af_contracts::task::usage::{TaskTokenUsageV3, TaskUsageObservationV1};
 use af_store::Cas;
 
@@ -102,12 +102,17 @@ pub fn merge_usage(
 
 /// The reply strictly, else the first balanced object of a reply with prose around it, else why
 /// neither is a reply.
-fn admit(contract: &WorkerContract, bytes: &[u8]) -> Result<WorkerReply, Refusal> {
+fn admit(
+    contract: &WorkerContract,
+    bytes: &[u8],
+    strict_framing: bool,
+) -> Result<WorkerReply, Refusal> {
     let strict = match contract.validate_reply(bytes) {
         Ok(reply) => return Ok(reply),
         Err(error) => error,
     };
-    if let Some(object) = extract_object(bytes)
+    if !strict_framing
+        && let Some(object) = extract_object(bytes)
         && let Ok(reply) = contract.validate_reply(object)
     {
         return Ok(reply);
@@ -199,6 +204,13 @@ fn reask_request(
     Ok(bytes)
 }
 
+fn reported_usage(returned: &ModelWorkerReturn) -> Option<&TaskTokenUsageV3> {
+    returned
+        .usage
+        .as_ref()
+        .or_else(|| returned.usage_observation.as_ref()?.reported_usage.as_ref())
+}
+
 /// Why the first refused reply is not re-asked, or None when it is.
 fn no_reask(
     returned: &ModelWorkerReturn,
@@ -211,9 +223,6 @@ fn no_reask(
     }
     if remaining.is_none_or(|left| left < MIN_REASK_WALL) {
         return Some("the Attempt's wall is spent");
-    }
-    if returned.usage_observation.is_some() || returned.usage.is_none() {
-        return Some("the first call's usage was not completely reported");
     }
     if returned
         .usage
@@ -239,6 +248,7 @@ pub(super) fn invoke(
     environment: &[(String, String)],
     policy: super::ModelCallPolicy,
     activity: Option<crate::activity::Sink>,
+    commit_capped_reask: Option<super::CommitCappedReask<'_>>,
 ) -> WorkerReturn {
     invoke_with_reask_preparer(
         cas,
@@ -253,6 +263,7 @@ pub(super) fn invoke(
         environment,
         policy,
         activity,
+        commit_capped_reask,
         |cas, request, refusal, raw_reply_id, raw| {
             let reask = reask_request(cas, request, refusal, raw_reply_id)?;
             let reask_id = keep(cas, &reask, raw)?;
@@ -275,6 +286,7 @@ fn invoke_with_reask_preparer(
     environment: &[(String, String)],
     policy: super::ModelCallPolicy,
     activity: Option<crate::activity::Sink>,
+    commit_capped_reask: Option<super::CommitCappedReask<'_>>,
     prepare_reask: impl FnOnce(
         &Cas,
         &[u8],
@@ -283,7 +295,13 @@ fn invoke_with_reask_preparer(
         &mut Vec<String>,
     ) -> Result<(Vec<u8>, String), String>,
 ) -> WorkerReturn {
-    let allowance = match super::RemainingTokenAllowance::new(reserved_tokens) {
+    let certified = (policy == super::ModelCallPolicy::RecoverWithinAttempt)
+        .then(|| commit_capped_reask.zip(adapter.certified_invocation_ceiling()))
+        .flatten();
+    let first_tokens = certified.map_or(reserved_tokens, |(_, ceiling)| {
+        reserved_tokens.min(ceiling.get())
+    });
+    let allowance = match super::RemainingTokenAllowance::new(first_tokens) {
         Ok(allowance) => allowance,
         Err(error) => {
             return WorkerReturn {
@@ -315,7 +333,8 @@ fn invoke_with_reask_preparer(
             notes: Default::default(),
         };
     };
-    let first = adapter
+    let strict_framing = adapter.strict_reply_framing();
+    let mut first = adapter
         .invoke_with_activity(
             cas,
             workdir,
@@ -329,6 +348,7 @@ fn invoke_with_reask_preparer(
             first_activity,
         )
         .unwrap_or_else(|unstarted| *unstarted.0);
+    first.notes.capped_format_charge = 0;
     let message = match &first.message {
         Ok(message) => message.clone(),
         Err(error) => {
@@ -343,7 +363,7 @@ fn invoke_with_reask_preparer(
             };
         }
     };
-    let refusal = match admit(contract, &message) {
+    let refusal = match admit(contract, &message, strict_framing) {
         Ok(reply) => {
             return WorkerReturn {
                 reply: Ok(reply),
@@ -357,6 +377,15 @@ fn invoke_with_reask_preparer(
         }
         Err(refusal) => refusal,
     };
+    let incomplete_first = first.usage_observation.is_some() || first.usage.is_none();
+    if incomplete_first
+        && (strict_framing
+            || (policy == super::ModelCallPolicy::RecoverWithinAttempt
+                && commit_capped_reask.is_some()))
+    {
+        first.notes.unbounded_format_failure = true;
+        first.notes.transient = None;
+    }
     let mut raw = first.raw_artifact_ids.clone();
     let failed = |raw: Vec<String>, first: ModelWorkerReturn, error: String| WorkerReturn {
         reply: Err(error),
@@ -391,22 +420,93 @@ fn invoke_with_reask_preparer(
     if let Some(why) = no_reask(&first, reserved_tokens, remaining, cancellation) {
         return failed(raw, first, format!("{kept}; not re-asked: {why}"));
     }
+    let capped = if incomplete_first {
+        let Some((commit, ceiling)) = certified else {
+            return failed(
+                raw,
+                first,
+                format!(
+                    "{kept}; not re-asked: the first call's usage was not completely reported and no certified ceiling is available"
+                ),
+            );
+        };
+        let ceiling = ceiling.get();
+        let reported = reported_usage(&first).map_or(0, |usage| usage.chargeable_tokens.get());
+        if ceiling > reserved_tokens / 2 || reported > u128::from(ceiling) {
+            return failed(
+                raw,
+                first,
+                format!(
+                    "{kept}; not re-asked: the certified invocation ceilings do not fit the Attempt budget"
+                ),
+            );
+        }
+        Some((commit, ceiling))
+    } else {
+        None
+    };
     let (reask, reask_id) = match prepare_reask(cas, &request, &refusal, &raw_reply_id, &mut raw) {
         Ok(prepared) => prepared,
         Err(why) => return failed(raw, first, format!("{kept}; not re-asked: {why}")),
     };
-    // Recompute remaining wall after preparing and persisting the re-ask payload so CAS I/O
-    // cannot extend or launch the second call past the original monotonic Attempt deadline.
-    let Some(remaining) = deadline
-        .and_then(|d| d.checked_duration_since(Instant::now()))
-        .filter(|remaining| !remaining.is_zero())
-    else {
+    let remaining_wall = || deadline.and_then(|d| d.checked_duration_since(Instant::now()));
+    if remaining_wall().is_none_or(|remaining| remaining.is_zero()) {
+        return failed(
+            raw,
+            first,
+            format!("{kept}; not re-asked: the Attempt's wall is spent"),
+        );
+    }
+    if cancellation.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return failed(
+            raw,
+            first,
+            format!("{kept}; not re-asked: the Attempt was cancelled"),
+        );
+    }
+
+    let second_tokens = if let Some((commit, ceiling)) = capped {
+        let admission = ProviderEventV2::CappedReplyReask {
+            ceiling_tokens: ceiling,
+            raw_reply_id: raw_reply_id.clone(),
+            reask_id: reask_id.clone(),
+        };
+        if let Err(error) = commit(admission) {
+            return failed(
+                raw,
+                first,
+                format!("{kept}; not re-asked: cannot commit the certified charge: {error}"),
+            );
+        }
+        first.notes.capped_format_charge = ceiling * 2;
+        ceiling
+    } else {
+        reserved_tokens
+            - u64::try_from(
+                first
+                    .usage
+                    .as_ref()
+                    .expect("checked usage")
+                    .chargeable_tokens
+                    .get(),
+            )
+            .expect("charge below reservation")
+    };
+    // Preparing transport and persisting admission consume the original monotonic wall.
+    let Some(remaining) = remaining_wall().filter(|remaining| !remaining.is_zero()) else {
         return failed(
             raw,
             first,
             format!("{kept}; not re-asked: the Attempt's wall is spent"),
         );
     };
+    if cancellation.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return failed(
+            raw,
+            first,
+            format!("{kept}; not re-asked: the Attempt was cancelled"),
+        );
+    }
     let second = adapter
         .invoke_with_activity(
             cas,
@@ -416,19 +516,8 @@ fn invoke_with_reask_preparer(
             access,
             cancellation,
             environment,
-            super::RemainingTokenAllowance::new(
-                reserved_tokens
-                    - u64::try_from(
-                        first
-                            .usage
-                            .as_ref()
-                            .expect("checked usage")
-                            .chargeable_tokens
-                            .get(),
-                    )
-                    .expect("charge below reservation"),
-            )
-            .expect("positive remaining reservation"),
+            super::RemainingTokenAllowance::new(second_tokens)
+                .expect("positive remaining reservation"),
             super::reply_schema::ReplyContract::Request,
             activity.clone(),
         )
@@ -441,30 +530,43 @@ fn invoke_with_reask_preparer(
     // The two calls are one Attempt's spend: their counters add. A second call that reported
     // nothing leaves the Attempt's billing incomplete, never charged as the first alone.
     let reported = merge_usage(
-        first.usage.clone(),
-        second
-            .usage
-            .clone()
-            .or_else(|| second.usage_observation.as_ref()?.reported_usage.clone()),
+        reported_usage(&first).cloned(),
+        reported_usage(&second).cloned(),
     );
-    let complete = second.usage_observation.is_none() && second.usage.is_some()
-        || second
-            .usage_observation
-            .as_ref()
-            .is_some_and(|observation| observation.charge_complete);
+    let exceeded_ceiling = capped.is_some_and(|(_, ceiling)| {
+        reported_usage(&second)
+            .is_some_and(|usage| usage.chargeable_tokens.get() > u128::from(ceiling))
+    });
+    let complete = capped.is_none()
+        && (second.usage_observation.is_none() && second.usage.is_some()
+            || second
+                .usage_observation
+                .as_ref()
+                .is_some_and(|observation| observation.charge_complete));
     let usage_observation =
         (!complete || second.usage_observation.is_some()).then(|| TaskUsageObservationV1 {
             reported_usage: reported.clone(),
             charge_complete: complete,
         });
     let mut notes = first.notes;
-    notes.events.push(ProviderEventV1::ReplyReasked {
-        raw_reply_id: raw_reply_id.clone(),
-        reask_id,
-    });
-    let notes = notes.then(second.notes);
-    let (reply, feedback_code) = match second.message {
-        Ok(message) => match admit(contract, &message) {
+    if capped.is_none() {
+        notes.events.push(ProviderEventV2::ReplyReasked {
+            raw_reply_id: raw_reply_id.clone(),
+            reask_id,
+        });
+    }
+    let mut notes = notes.then(second.notes);
+    if capped.is_some() {
+        notes.transient = None;
+        notes.unbounded_format_failure = true;
+    }
+    let second_message = if exceeded_ceiling {
+        Err("Worker exceeded the certified invocation ceiling".into())
+    } else {
+        second.message
+    };
+    let (reply, feedback_code) = match second_message {
+        Ok(message) => match admit(contract, &message, strict_framing) {
             Ok(reply) => (Ok(reply), None),
             Err(again) => {
                 let second_id = keep(cas, &message, &mut raw)
@@ -651,6 +753,7 @@ mod tests {
             &[],
             crate::task::ModelCallPolicy::RecoverWithinAttempt,
             None,
+            None,
             |cas, req, refusal, raw_reply_id, raw| {
                 std::thread::sleep(Duration::from_millis(80));
                 let reask = reask_request(cas, req, refusal, raw_reply_id)?;
@@ -681,6 +784,7 @@ mod tests {
             100,
             &[],
             crate::task::ModelCallPolicy::RecoverWithinAttempt,
+            None,
             None,
             |cas, req, refusal, raw_reply_id, raw| {
                 std::thread::sleep(Duration::from_millis(1100));

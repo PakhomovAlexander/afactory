@@ -1,6 +1,6 @@
 //! The agent loop's documents and records (ADR-0211, ADR-0248, ADR-0250): `af/task-findings@3`,
 //! `af/task-materialized@1`, `af/task-diff@1`, `af/task-status@3`, `af/task-detached@4`,
-//! `af/task-cancelled@3`, the lines of `af task events` (`af/task-event@5`), the `runs/` records
+//! `af/task-cancelled@3`, the lines of `af task events` (`af/task-event@6`), the `runs/` records
 //! `af/task-run-process@1` and `af/task-cancel-request@1`, and the `af/TaskDeliveryProof@1` a
 //! verification Task's delivery references. A typed value the Rust validator accepts satisfies
 //! its schema, both reject the same broken shapes, and another version fails closed.
@@ -555,7 +555,7 @@ fn detached_cancelled_and_the_delivery_proof_are_closed() {
 #[test]
 fn event_stream_lines_are_closed() {
     let settled = TaskEventV1::Event(TaskEventEntryV1 {
-        schema: TASK_EVENT_V5.into(),
+        schema: TASK_EVENT_V6.into(),
         task_id: "pagination-cli".into(),
         sequence: 12,
         event_id: "0123456789abcdef0123456789".into(),
@@ -569,7 +569,7 @@ fn event_stream_lines_are_closed() {
         charged_tokens: Some(41_200u128.into()),
     });
     both(
-        "task-event-v5.json",
+        "task-event-v6.json",
         &settled,
         TaskEventV1::validate,
         vec![
@@ -586,7 +586,7 @@ fn event_stream_lines_are_closed() {
                 "a settlement without its result",
             ),
             (
-                Box::new(|v: &mut Value| v["event_type"] = json!("TaskProviderEvent@1")),
+                Box::new(|v: &mut Value| v["event_type"] = json!("TaskProviderEvent@2")),
                 "an execution record the Provider event type does not record",
             ),
             (
@@ -606,7 +606,7 @@ fn event_stream_lines_are_closed() {
         ],
     );
     let lease = TaskEventV1::Event(TaskEventEntryV1 {
-        schema: TASK_EVENT_V5.into(),
+        schema: TASK_EVENT_V6.into(),
         task_id: "pagination-cli".into(),
         sequence: 0,
         event_id: "fedcba9876543210fedcba9876".into(),
@@ -620,7 +620,7 @@ fn event_stream_lines_are_closed() {
         charged_tokens: None,
     });
     both(
-        "task-event-v5.json",
+        "task-event-v6.json",
         &lease,
         TaskEventV1::validate,
         vec![
@@ -635,7 +635,7 @@ fn event_stream_lines_are_closed() {
         ],
     );
     let terminal = TaskEventV1::Terminal(TaskEventTerminalV1 {
-        schema: TASK_EVENT_V5.into(),
+        schema: TASK_EVENT_V6.into(),
         task_id: "pagination-cli".into(),
         last_sequence: 57,
         state: TaskStateV1::ended(
@@ -647,7 +647,7 @@ fn event_stream_lines_are_closed() {
         exit_code: 4,
     });
     both(
-        "task-event-v5.json",
+        "task-event-v6.json",
         &terminal,
         TaskEventV1::validate,
         vec![
@@ -675,7 +675,7 @@ fn event_stream_lines_are_closed() {
         ],
     );
     let failed_terminal = TaskEventV1::Terminal(TaskEventTerminalV1 {
-        schema: TASK_EVENT_V5.into(),
+        schema: TASK_EVENT_V6.into(),
         task_id: "pagination-cli".into(),
         last_sequence: 57,
         state: TaskStateV1::ended(
@@ -687,7 +687,7 @@ fn event_stream_lines_are_closed() {
         exit_code: 8,
     });
     both(
-        "task-event-v5.json",
+        "task-event-v6.json",
         &failed_terminal,
         TaskEventV1::validate,
         vec![(
@@ -696,14 +696,14 @@ fn event_stream_lines_are_closed() {
         )],
     );
     let verified_terminal = TaskEventV1::Terminal(TaskEventTerminalV1 {
-        schema: TASK_EVENT_V5.into(),
+        schema: TASK_EVENT_V6.into(),
         task_id: "pagination-cli".into(),
         last_sequence: 0,
         state: verified().with_next("af task deliver pagination-cli"),
         exit_code: 0,
     });
     both(
-        "task-event-v5.json",
+        "task-event-v6.json",
         &verified_terminal,
         TaskEventV1::validate,
         vec![(
@@ -711,4 +711,31 @@ fn event_stream_lines_are_closed() {
             "a verified Task that exits as cancelled",
         )],
     );
+}
+
+#[test]
+fn provider_event_lines_admit_only_the_current_event_type() {
+    let entry = TaskEventV1::Event(TaskEventEntryV1 {
+        schema: TASK_EVENT_V6.into(),
+        task_id: "provider-repair".into(),
+        sequence: 3,
+        event_id: "a".repeat(26),
+        event_type: "TaskProviderEvent@2".into(),
+        at_unix_ms: 100,
+        change: TaskEventChangeV1::ProviderEvent,
+        detail: Some("capped_reply_reask".into()),
+        node: Some("write".into()),
+        attempt_id: Some("01jd8m4qz9k7v3n2p6r8t0w200".into()),
+        result: None,
+        charged_tokens: None,
+    });
+    entry.validate().unwrap();
+    let mut wire = serde_json::to_value(entry).unwrap();
+    assert_valid("task-event-v6.json", &wire);
+    for kind in ["TaskProviderEvent@1", "TaskTransition@7"] {
+        wire["event_type"] = json!(kind);
+        assert_invalid("task-event-v6.json", &wire, kind);
+        let invalid: TaskEventV1 = serde_json::from_value(wire.clone()).unwrap();
+        assert!(invalid.validate().is_err());
+    }
 }

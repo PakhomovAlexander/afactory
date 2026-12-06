@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use af_contracts::task::execution::TaskInvocationV1;
 use af_contracts::task::feedback::TaskFeedbackCodeV1;
-use af_contracts::task::provider_event::ProviderEventV1;
+use af_contracts::task::provider_event::ProviderEventV2;
 use af_contracts::task::usage::TaskTokenUsageV3;
 use af_runner::task::{
     ModelWorkerReturn, WorkerAccess, WorkerContract, WorkerModelAdapter, invoke_model,
@@ -196,7 +196,7 @@ fn a_reply_that_does_not_parse_is_reasked_once_and_the_second_reply_is_admitted(
             .any(|id| id == raw_reply_id)
     );
     let [
-        ProviderEventV1::ReplyReasked {
+        ProviderEventV2::ReplyReasked {
             raw_reply_id: recorded,
             reask_id,
         },

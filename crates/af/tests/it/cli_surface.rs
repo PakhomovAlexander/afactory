@@ -1608,7 +1608,7 @@ fn the_agent_loop_verbs_and_the_agents_topic_describe_the_commands() {
             &[
                 "--after <N>",
                 "--timeout <S>",
-                "af/task-event@5",
+                "af/task-event@6",
                 "gap-free from 0",
                 "exactly once, last",
                 "--after N prints only the events after sequence N",

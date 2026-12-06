@@ -1,11 +1,11 @@
 //! ADR-0208 through the common runtime: what one Attempt does about its Provider without failing.
 //! A transient failure is called again inside the same Attempt, each wait recorded as a
-//! `TaskProviderEvent@1` before it begins; a typed reply that does not parse is re-asked once; a
+//! `TaskProviderEvent@2` before it begins; a typed reply that does not parse is re-asked once; a
 //! refused admission probe is sent once more in its alternate wording. Every call's usage adds to
 //! the one Attempt, and nothing resets its reservation or its deadline.
 use super::*;
 use af_contracts::task::execution::TaskAttemptResultV1;
-use af_contracts::task::provider_event::{ProviderEventV1, TransientClassV1};
+use af_contracts::task::provider_event::{ProviderEventV2, TransientClassV1};
 use af_contracts::task::usage::TaskTokenUsageV3;
 use af_runner::native_failure::{NativeFailureKind, Transient};
 use af_runner::task::provider::{PROBE_INPUT, PROBE_INPUT_ALTERNATE};
@@ -20,6 +20,7 @@ const VALID: &str = r#"{"schema":"af.worker-reply/1","outputs":{"output":[{"outc
 enum Answer {
     /// A reply with this text.
     Reply(&'static str),
+    UnreportedReply(&'static str),
     /// A transient failure of this class, asking for a 5 ms wait.
     Transient(TransientClassV1),
     /// The provider connection was lost after dispatch, before any usage was reported.
@@ -42,6 +43,7 @@ struct Scripted {
     business: Mutex<Vec<Answer>>,
     calls: AtomicUsize,
     inputs: Mutex<Vec<Vec<u8>>>,
+    certified_ceiling: Option<std::num::NonZeroU64>,
 }
 
 impl Scripted {
@@ -51,6 +53,7 @@ impl Scripted {
             business: Mutex::new(business.iter().rev().cloned().collect()),
             calls: AtomicUsize::new(0),
             inputs: Mutex::new(Vec::new()),
+            certified_ceiling: None,
         }
     }
 }
@@ -59,9 +62,41 @@ impl WorkerModelAdapter for Scripted {
     fn provider_kind(&self) -> &'static str {
         "fixture"
     }
+    fn certified_invocation_ceiling(&self) -> Option<std::num::NonZeroU64> {
+        self.certified_ceiling
+    }
     fn model_settings(&self) -> Option<(String, String)> {
         Some(("typed-model-1".into(), "high".into()))
     }
+    fn invoke_with_allowance(
+        &self,
+        cas: &Cas,
+        workdir: &std::path::Path,
+        input: Vec<u8>,
+        timeout: std::time::Duration,
+        access: af_runner::task::WorkerAccess,
+        cancellation: Option<&AtomicBool>,
+        environment: &[(String, String)],
+        allowance: af_runner::task::RemainingTokenAllowance,
+        _contract: af_runner::task::reply_schema::ReplyContract,
+    ) -> Result<ModelWorkerReturn, af_runner::task::Unstarted> {
+        if let Some(ceiling) = self.certified_ceiling
+            && input != PROBE_INPUT
+            && input != PROBE_INPUT_ALTERNATE
+        {
+            assert_eq!(allowance.tokens(), ceiling.get());
+        }
+        Ok(self.invoke(
+            cas,
+            workdir,
+            input,
+            timeout,
+            access,
+            cancellation,
+            environment,
+        ))
+    }
+
     fn invoke(
         &self,
         cas: &Cas,
@@ -91,9 +126,14 @@ impl WorkerModelAdapter for Scripted {
                 .unwrap(),
         ];
         // A Worker killed at its wall reported no usage: the Attempt's usage is unknown.
-        let reported = !matches!(answer, Answer::TimedOut | Answer::LostReply);
+        let reported = !matches!(
+            answer,
+            Answer::TimedOut | Answer::LostReply | Answer::UnreportedReply(_)
+        );
         let (message, native_failure, notes) = match answer {
-            Answer::Reply(text) => (Ok(text.as_bytes().to_vec()), None, CallNotes::default()),
+            Answer::Reply(text) | Answer::UnreportedReply(text) => {
+                (Ok(text.as_bytes().to_vec()), None, CallNotes::default())
+            }
             Answer::Transient(class) => (
                 Err(format!("Claude Worker failed: a fixture failure ({})", class.as_str())),
                 match class {
@@ -141,7 +181,7 @@ impl WorkerModelAdapter for Scripted {
                 Some(NativeFailureKind::Environment),
                 CallNotes {
                     events: [2, 3]
-                        .map(|probe| ProviderEventV1::IdentityReprobed {
+                        .map(|probe| ProviderEventV2::IdentityReprobed {
                             cause: af_contracts::task::provider_event::ProbeSilenceV1::TimedOut,
                             probe,
                         })
@@ -216,6 +256,14 @@ fn run_with_stage(
     model: &Scripted,
     stage: Option<af_runtime::task::DirectTaskStage<'_>>,
 ) -> (Ran, Option<String>) {
+    run_with_controls(model, stage, None)
+}
+
+fn run_with_controls(
+    model: &Scripted,
+    stage: Option<af_runtime::task::DirectTaskStage<'_>>,
+    fence: Option<af_runtime::task::EffectFence<'_>>,
+) -> (Ran, Option<String>) {
     let mut f = super::wide_usage::configured_fixture();
     let (report, refusal) = {
         let models = f
@@ -261,6 +309,9 @@ fn run_with_stage(
         if let Some(stage) = stage {
             runtime = runtime.with_direct_stage(stage);
         }
+        if let Some(fence) = fence {
+            runtime = runtime.with_effect_fence(fence);
+        }
         let report = runtime.execute();
         let refusal = runtime.execution_refusal();
         (report.unwrap(), refusal)
@@ -293,7 +344,7 @@ fn direct_finish_stops_model_dispatch_after_an_unknown_usage_network_failure() {
         !ran.projection()
             .provider_events
             .iter()
-            .any(|record| matches!(record.event, ProviderEventV1::RetryWait { .. }))
+            .any(|record| matches!(record.event, ProviderEventV2::RetryWait { .. }))
     );
     // The known-usage admission probe succeeded. The model Worker dispatched exactly once.
     let inputs = model.inputs.lock().unwrap();
@@ -333,7 +384,7 @@ fn each_transient_class_failing_twice_is_retried_within_one_attempt() {
             waits,
             [1, 2].map(|retry| (
                 "root.nodes.write".to_string(),
-                ProviderEventV1::RetryWait {
+                ProviderEventV2::RetryWait {
                     class,
                     retry,
                     max_retries: 3,
@@ -401,7 +452,7 @@ fn a_reply_that_does_not_parse_once_is_reasked_and_completes_the_node() {
     let [event] = events.as_slice() else {
         panic!("{events:?}");
     };
-    let ProviderEventV1::ReplyReasked {
+    let ProviderEventV2::ReplyReasked {
         raw_reply_id,
         reask_id,
     } = &event.event
@@ -417,6 +468,108 @@ fn a_reply_that_does_not_parse_once_is_reasked_and_completes_the_node() {
             .unwrap()
             .contains(r#""outcome":"passed" "text""#)
     );
+}
+
+#[test]
+fn certified_format_repair_honors_the_exact_reservation_and_remains_unknown_on_reopen() {
+    let f = super::wide_usage::configured_fixture();
+    let limit = f.graph.allowances["root.nodes.write"].tokens_per_attempt;
+    assert_eq!(limit % 2, 0);
+    for (ceiling, admits, valid) in [
+        (None, false, true),
+        (Some(limit / 2 + 1), false, true),
+        (Some(limit / 2 - 1), true, true),
+        (Some(limit / 2), true, true),
+        (Some(limit / 2), true, false),
+    ] {
+        let mut model = Scripted::new(
+            Answer::Reply("OK"),
+            &[
+                Answer::UnreportedReply("malformed first reply"),
+                Answer::UnreportedReply(if valid {
+                    VALID
+                } else {
+                    "malformed second reply"
+                }),
+            ],
+        );
+        model.certified_ceiling = ceiling.and_then(std::num::NonZeroU64::new);
+        let mut ran = run(&model);
+        assert_eq!(model.calls.load(Ordering::SeqCst), 2 + usize::from(admits));
+        assert_eq!(ran.report.complete(), admits && valid, "{:?}", ran.report);
+        let projection = ran.projection();
+        let charged = ceiling.filter(|_| admits).unwrap_or(0) * 2;
+        let worker = projection
+            .execution
+            .as_ref()
+            .unwrap()
+            .attempt_accounting()
+            .into_iter()
+            .filter(|attempt| attempt.reservation.node == "root.nodes.write")
+            .collect::<Vec<_>>();
+        let [attempt] = worker.as_slice() else {
+            panic!("{worker:?}")
+        };
+        assert_eq!(attempt.charged_tokens, u128::from(charged));
+        assert!(attempt.usage_id.is_none());
+        assert!(attempt.unknown_usage.is_some());
+        assert!(!attempt.billing_complete(&ran.f.cas, true).unwrap());
+        assert_eq!(
+            projection.execution.unwrap().budget.committed_tokens(),
+            u128::from(charged) + 7
+        );
+        if admits {
+            let [event] = projection.provider_events.as_slice() else {
+                panic!("{:?}", projection.provider_events)
+            };
+            let ProviderEventV2::CappedReplyReask {
+                ceiling_tokens,
+                raw_reply_id,
+                reask_id,
+            } = &event.event
+            else {
+                panic!("{event:?}")
+            };
+            assert_eq!(*ceiling_tokens, ceiling.unwrap());
+            assert!(attempt.raw_artifact_ids.contains(raw_reply_id));
+            assert!(attempt.raw_artifact_ids.contains(reask_id));
+        } else {
+            assert!(projection.provider_events.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_failed_repair_dispatch_fence_stops_before_the_second_call() {
+    let mut model = Scripted::new(
+        Answer::Reply("OK"),
+        &[
+            Answer::UnreportedReply("invalid"),
+            Answer::UnreportedReply(VALID),
+        ],
+    );
+    model.certified_ceiling = std::num::NonZeroU64::new(1);
+    let fence = || {
+        if model.calls.load(Ordering::SeqCst) >= 2 {
+            Err("fixture repair dispatch refused".into())
+        } else {
+            Ok(())
+        }
+    };
+    let (mut ran, _) = run_with_controls(&model, None, Some(&fence));
+    assert!(!ran.report.complete());
+    assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+    let settled = ran.settled("root.nodes.write");
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].0, 0);
+    assert!(
+        settled[0]
+            .2
+            .as_ref()
+            .unwrap()
+            .contains("fixture repair dispatch refused")
+    );
+    assert!(ran.projection().provider_events.is_empty());
 }
 
 /// A reply that does not parse twice fails the Attempt, its diagnostic naming both kept replies;
@@ -486,7 +639,7 @@ fn a_refused_admission_probe_is_sent_once_more_in_its_alternate_wording() {
     assert!(event.node.starts_with("root.providers.admit"), "{event:?}");
     assert_eq!(
         event.event,
-        ProviderEventV1::AdmissionReprobed {
+        ProviderEventV2::AdmissionReprobed {
             category: Some("cyber".into())
         }
     );
@@ -711,7 +864,7 @@ fn an_exhausted_identity_reprobe_is_recorded_as_an_environment_failure() {
     let reprobes = projection
         .provider_events
         .iter()
-        .filter(|event| matches!(event.event, ProviderEventV1::IdentityReprobed { .. }))
+        .filter(|event| matches!(event.event, ProviderEventV2::IdentityReprobed { .. }))
         .count();
     assert_eq!(
         reprobes,
