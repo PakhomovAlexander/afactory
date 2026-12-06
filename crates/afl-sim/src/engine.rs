@@ -1,0 +1,784 @@
+//! RC1 execution rules over compiled opcodes. The backend owns effect results and time inputs.
+use std::collections::{BTreeMap, BTreeSet};
+
+use afl_ir::{Ir, Opcode, Type, trust::VerifiedTrust};
+use serde_json::{Value, json};
+
+use crate::values::{self, arm_matches, arm_scope, eval, lookup, typed, within};
+use crate::{
+    Case, CaseReport, Counts, Event, Failure, Object, Reason, Result, Status, Suite, fail,
+};
+
+mod authority;
+mod connector;
+pub(crate) mod cost;
+pub(super) mod cumulative_diff;
+mod selectors;
+
+use authority::Receipt;
+use connector::Connector;
+use cost::{Ledger, ProviderCosts};
+
+pub(super) struct Plan<'a> {
+    ir: &'a Ir,
+    blocks: BTreeMap<&'a str, Vec<&'a Opcode>>,
+    ops: BTreeMap<&'a str, &'a Opcode>,
+}
+
+impl<'a> Plan<'a> {
+    pub fn new(ir: &'a Ir) -> Self {
+        let mut blocks = BTreeMap::<_, Vec<_>>::new();
+        let mut ops = BTreeMap::new();
+        for opcode in &ir.opcodes {
+            let (parent, _) = opcode.path.rsplit_once('/').unwrap_or(("", &opcode.path));
+            blocks.entry(parent).or_default().push(opcode);
+            ops.insert(opcode.path.as_str(), opcode);
+        }
+        Self { ir, blocks, ops }
+    }
+
+    pub fn run(
+        &self,
+        suite: &Suite,
+        case: &Case,
+        seed: u64,
+        faults: bool,
+        costs: ProviderCosts<'_>,
+        trust: Option<&VerifiedTrust>,
+    ) -> CaseReport {
+        let mut run = Execution {
+            plan: self,
+            suite,
+            case,
+            trust,
+            connector: Connector::new(seed, faults),
+            costs,
+            ledger: Ledger::default(),
+            clock: Clock::default(),
+            arm_deadline: None,
+            iterations: BTreeMap::new(),
+            hooks: Vec::new(),
+            in_hook: false,
+            fired_budget_hooks: BTreeSet::new(),
+            budget_pauses: BTreeMap::new(),
+            cleanups: Vec::new(),
+            receipts: BTreeMap::new(),
+            used: BTreeSet::new(),
+            report: CaseReport {
+                name: case.name.clone(),
+                seed,
+                passed: false,
+                status: Status::Succeeded,
+                reason: None,
+                error_code: None,
+                detail: None,
+                outputs: Object::new(),
+                counts: Counts::default(),
+                cost: cost::CostReport::default(),
+                boot_ms: 0,
+                utc_ms: 0,
+                active_ms: 0,
+                audited_dropped_signers: BTreeMap::new(),
+                valid_quorum_count: 0,
+                events: Vec::new(),
+                failures: Vec::new(),
+            },
+        };
+        let result = run.start();
+        match result {
+            Ok(()) => {}
+            Err(Stop::Terminal {
+                status,
+                reason,
+                detail,
+                code,
+            }) => {
+                run.report.status = status;
+                run.report.reason = reason;
+                run.report.detail = detail;
+                run.report.error_code = code;
+            }
+            Err(Stop::Invalid(failure)) => {
+                run.report.status = Status::Failed;
+                run.report.error_code = Some(failure.code.into());
+                run.report.failures.push(failure);
+            }
+            Err(Stop::AmbiguousEffect(frame)) => {
+                run.report.status = Status::Escalated;
+                run.report.detail = Some(format!("{frame}: AmbiguousEffect"));
+            }
+            Err(Stop::OptionalExpired(_)) => unreachable!("parallel arm owns its deadline"),
+        }
+        for selector in case
+            .mocks
+            .keys()
+            .filter(|key| !run.used.contains(key.as_str()))
+        {
+            run.report
+                .failures
+                .push(fail("E0802", format!("unused mock {selector}")));
+        }
+        run.report.counts.remote_mutations = run.connector.commits(run.clock.boot);
+        run.report.boot_ms = run.clock.boot;
+        run.report.active_ms = run.clock.active;
+        run.report.utc_ms = run.clock.utc();
+        run.report
+            .events
+            .sort_by_key(|event| (event.boot_ms, event.sequence));
+        for (sequence, event) in run.report.events.iter_mut().enumerate() {
+            event.sequence = sequence;
+        }
+        run.report.assert(&case.expect);
+        run.report.cost = run.ledger.report(
+            matches!(costs, ProviderCosts::Pinned(_))
+                && run.report.passed
+                && run.report.status == Status::Succeeded,
+        );
+        run.report
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Clock {
+    epoch: i64,
+    boot: u64,
+    active: u64,
+}
+
+impl Clock {
+    fn advance(&mut self, elapsed: u64, active: bool) -> Result<()> {
+        let overflow = || fail("E0803", "virtual clock overflow");
+        self.boot = self.boot.checked_add(elapsed).ok_or_else(overflow)?;
+        let delta = i64::try_from(self.boot).map_err(|_| overflow())?;
+        self.epoch.checked_add(delta).ok_or_else(overflow)?;
+        if active {
+            self.active = self.active.checked_add(elapsed).ok_or_else(overflow)?;
+        }
+        Ok(())
+    }
+
+    fn utc(self) -> i64 {
+        self.epoch + i64::try_from(self.boot).expect("checked by advance")
+    }
+}
+
+struct Execution<'a> {
+    plan: &'a Plan<'a>,
+    suite: &'a Suite,
+    case: &'a Case,
+    trust: Option<&'a VerifiedTrust>,
+    connector: Connector,
+    costs: ProviderCosts<'a>,
+    ledger: Ledger,
+    clock: Clock,
+    arm_deadline: Option<u64>,
+    iterations: BTreeMap<String, selectors::Occurrence>,
+    hooks: Vec<(&'a Opcode, Object)>,
+    in_hook: bool,
+    fired_budget_hooks: BTreeSet<&'a str>,
+    budget_pauses: BTreeMap<String, u64>,
+    cleanups: Vec<(&'a Opcode, Object, bool)>,
+    receipts: BTreeMap<String, Receipt>,
+    used: BTreeSet<&'a str>,
+    report: CaseReport,
+}
+
+enum Stop {
+    Terminal {
+        status: Status,
+        reason: Option<Reason>,
+        detail: Option<String>,
+        code: Option<String>,
+    },
+    Invalid(Failure),
+    AmbiguousEffect(String),
+    OptionalExpired(u64),
+}
+
+type StepResult<T> = std::result::Result<T, Stop>;
+
+impl From<Failure> for Stop {
+    fn from(value: Failure) -> Self {
+        Self::Invalid(value)
+    }
+}
+
+fn terminal(status: Status, reason: Option<Reason>, detail: Option<String>) -> Stop {
+    Stop::Terminal {
+        status,
+        reason,
+        detail,
+        code: None,
+    }
+}
+
+fn denied(code: &str, detail: impl Into<String>) -> Stop {
+    Stop::Terminal {
+        status: Status::Failed,
+        reason: None,
+        detail: Some(detail.into()),
+        code: Some(code.into()),
+    }
+}
+
+enum Flow {
+    Next,
+    Emit(Value),
+    Continue(Value),
+    Break(Value),
+}
+
+impl Flow {
+    fn emitted(self) -> StepResult<Value> {
+        if let Self::Emit(value) = self {
+            return Ok(value);
+        }
+        Err(fail("E0803", "expected a block value").into())
+    }
+}
+
+impl<'a> Execution<'a> {
+    fn owners(&self) -> &afl_ir::OwnerGroups {
+        self.trust
+            .map_or(&self.suite.trust.owners, VerifiedTrust::owners)
+    }
+
+    fn start(&mut self) -> StepResult<()> {
+        selectors::validate(self.plan, self.case)?;
+        if self.case.cumulative_diff_proofs.is_some() && self.trust.is_none() {
+            return Err(fail(
+                "E0801",
+                "cumulative diff fixtures require authenticated trust",
+            )
+            .into());
+        }
+        let meta = &self.case.run_meta;
+        self.clock.epoch = chrono::DateTime::parse_from_rfc3339(&meta.start_time)
+            .map_err(|e| fail("E0801", format!("invalid start_time: {e}")))?
+            .timestamp_millis();
+        if !values::principal(&meta.started_by) {
+            return Err(fail("E0801", "invalid starter principal").into());
+        }
+        if meta.requested_by.is_some() || meta.requester_attestation.is_some() {
+            let attested = meta
+                .requester_attestation
+                .as_ref()
+                .is_some_and(|attestation| {
+                    attestation.verified
+                        && !attestation.nonce.is_empty()
+                        && attestation
+                            .status
+                            .as_ref()
+                            .is_none_or(|s| *s == crate::AttestationStatus::Ok)
+                });
+            if !attested || !meta.requested_by.as_deref().is_some_and(values::principal) {
+                return Err(denied("E0507", "requester attestation failed"));
+            }
+        }
+
+        let mut scope = Object::from([
+            (
+                "run".into(),
+                json!({"started_by": meta.started_by, "requested_by": meta.requested_by}),
+            ),
+            ("$owners".into(), json!(self.owners())),
+            ("policy".into(), json!(self.suite.policy)),
+        ]);
+        let policy_decls = self
+            .plan
+            .ops
+            .get("$policy")
+            .map_or(&[][..], |op| list(&op.operands));
+        if !policy_decls.is_empty() {
+            let fields = fields(
+                policy_decls,
+                self.suite.policy.clone(),
+                &scope,
+                true,
+                policy_decls,
+            )?;
+            scope.insert("policy".into(), json!(fields));
+        }
+        let inputs = fields(
+            &self.plan.ir.inputs,
+            self.case.inputs.clone(),
+            &scope,
+            false,
+            policy_decls,
+        )?;
+        scope.insert("in".into(), json!(inputs));
+        let result = self.block("", &mut scope);
+        let mut cleanup_error = None;
+        while let Some((op, mut captured, from_hook)) = self.cleanups.pop() {
+            self.in_hook = from_hook;
+            if let Err(error) = self.block(&op.path, &mut captured) {
+                if matches!(error, Stop::AmbiguousEffect(_)) {
+                    cleanup_error = Some(error);
+                } else {
+                    cleanup_error.get_or_insert(error);
+                }
+            }
+        }
+        self.in_hook = false;
+        if matches!(result, Err(Stop::AmbiguousEffect(_))) {
+            return result.map(|_| ());
+        }
+        if let Some(error) = cleanup_error {
+            return Err(error);
+        }
+        self.check_limits()?;
+        result?;
+        self.report.outputs = scope.remove("$outputs").map_or_else(Object::new, object);
+        Ok(())
+    }
+
+    // Gate 6 permits no limits opcode only for a zero-bound workflow.
+    fn limits(&self) -> &Value {
+        self.plan
+            .ops
+            .get("$limits")
+            .map_or(&Value::Null, |op| &op.operands)
+    }
+
+    fn agent_attempt_limit(&self) -> u64 {
+        self.limits()["bound"]["agent_attempts"]
+            .as_u64()
+            .unwrap_or(0)
+    }
+
+    fn check_limits(&self) -> StepResult<()> {
+        let limits = self.limits();
+        for (key, actual) in [
+            ("max_wall_ms", self.clock.boot),
+            ("max_active_wall_ms", self.clock.active),
+        ] {
+            if actual > limits[key].as_u64().unwrap_or(0) {
+                return Err(denied("E0701", format!("{key} exceeded")));
+            }
+        }
+        if self.report.counts.agent_attempts > self.agent_attempt_limit() {
+            return Err(denied("E0701", "agent attempt bound exceeded"));
+        }
+        Ok(())
+    }
+
+    fn event(&mut self, step: &str, kind: &'static str) {
+        self.event_at(step, kind, self.clock.boot);
+    }
+
+    fn event_at(&mut self, step: &str, kind: &'static str, boot_ms: u64) {
+        self.report.events.push(Event {
+            sequence: self.report.events.len(),
+            boot_ms,
+            step: step.into(),
+            kind,
+        });
+    }
+
+    fn value(&self, value: &Value, scope: &Object, path: &str) -> Result<Value> {
+        eval(
+            &value["expression"],
+            scope,
+            &selectors::path(path, &self.iterations),
+        )
+    }
+
+    fn values(&self, values: &Value, scope: &Object, path: &str) -> Result<Object> {
+        values
+            .as_object()
+            .expect("compiled record")
+            .iter()
+            .map(|(key, value)| Ok((key.clone(), self.value(value, scope, path)?)))
+            .collect()
+    }
+
+    fn mock(&mut self, path: &str) -> Result<&'a crate::Mock> {
+        let Some((key, mock)) = selectors::select(&self.case.mocks, path)? else {
+            return Err(fail("E0803", format!("missing mock {path}")));
+        };
+        self.used.insert(key);
+        Ok(mock)
+    }
+
+    fn block(&mut self, path: &str, scope: &mut Object) -> StepResult<Flow> {
+        let registered = self.hooks.len();
+        let result = self.block_inner(path, scope);
+        self.hooks.truncate(registered);
+        result
+    }
+
+    fn block_inner(&mut self, path: &str, scope: &mut Object) -> StepResult<Flow> {
+        for op in self.plan.blocks.get(path).into_iter().flatten().copied() {
+            match self.step(op, scope)? {
+                Flow::Next => {}
+                exit => return Ok(exit),
+            }
+        }
+        Ok(Flow::Next)
+    }
+
+    fn fire_hooks(&mut self, event: &str, target: &str, percent: Option<u64>) -> StepResult<()> {
+        if self.in_hook {
+            return Ok(());
+        }
+        for index in 0..self.hooks.len() {
+            let (hook, captured) = &self.hooks[index];
+            let args = &hook.operands;
+            if args["event"] != event
+                || args["target"].as_str().is_some_and(|name| target != name)
+                || self.fired_budget_hooks.contains(hook.path.as_str())
+            {
+                continue;
+            }
+            let mut scope = captured.clone();
+            if let Some(percent) = percent {
+                if args["filter"].is_null()
+                    && percent
+                        < self.limits()["budget_notify_percent"]
+                            .as_u64()
+                            .unwrap_or(100)
+                {
+                    continue;
+                }
+                scope.insert("$hook_percent".into(), json!(percent));
+            }
+            if !args["filter"].is_null() && eval(&args["filter"], &scope, &hook.path)? != true {
+                continue;
+            }
+            if percent.is_some() {
+                self.fired_budget_hooks.insert(&hook.path);
+            }
+            self.in_hook = true;
+            let result = self.block(&hook.path, &mut scope);
+            self.in_hook = false;
+            result?;
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, op: &'a Opcode, scope: &mut Object) -> StepResult<Flow> {
+        if op.op == "call"
+            && let Some(approval) = self.plan.ops.get(format!("{}/approval", op.path).as_str())
+            && approval.op == "decide"
+        {
+            self.step(approval, scope)?;
+            if let Some(require) = self
+                .plan
+                .ops
+                .get(format!("{}/require", approval.path).as_str())
+            {
+                self.step(require, scope)?;
+            }
+        }
+        if !op.is_step() || self.hooks.is_empty() || self.in_hook {
+            return self.step_inner(op, scope);
+        }
+        let name = op.path.rsplit('/').next().expect("step has a name");
+        self.fire_hooks("on_step_start", name, None)?;
+        let result = self.step_inner(op, scope);
+        if result.is_ok() {
+            self.fire_hooks("on_step_complete", name, None)?;
+        } else if !matches!(result, Err(Stop::OptionalExpired(_))) {
+            match self.fire_hooks("on_error", name, None) {
+                Err(Stop::Invalid(failure)) => self.report.failures.push(failure),
+                Err(Stop::Terminal { detail, .. }) => self.report.failures.push(fail(
+                    "E0804",
+                    format!("{name}: error hook stopped: {}", detail.unwrap_or_default()),
+                )),
+                Err(error @ (Stop::OptionalExpired(_) | Stop::AmbiguousEffect(_)))
+                    if !matches!(result, Err(Stop::AmbiguousEffect(_))) =>
+                {
+                    return Err(error);
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+
+    fn step_inner(&mut self, op: &'a Opcode, scope: &mut Object) -> StepResult<Flow> {
+        let path = op.path.as_str();
+        let args = &op.operands;
+        let frame = selectors::path(path, &self.iterations);
+        let value = match op.op.as_str() {
+            "policy" | "limits" => return Ok(Flow::Next),
+            "hook" => {
+                self.hooks.push((op, scope.clone()));
+                return Ok(Flow::Next);
+            }
+            "cleanup" => {
+                self.cleanups.push((op, scope.clone(), self.in_hook));
+                return Ok(Flow::Next);
+            }
+            "outputs" => json!(
+                list(args)
+                    .iter()
+                    .map(|entry| {
+                        Ok((
+                            text(&entry["name"]).to_owned(),
+                            self.value(&entry["value"], scope, path)?,
+                        ))
+                    })
+                    .collect::<Result<Object>>()?
+            ),
+            "context" => {
+                let include = list(&args["include"])
+                    .iter()
+                    .map(|v| self.value(v, scope, path))
+                    .collect::<Result<Vec<_>>>()?;
+                json!({"include": include, "mounts": self.value(&args["mounts"], scope, path)?})
+            }
+            "let" => self.value(args, scope, path)?,
+            "require" => {
+                if eval(&args["condition"], scope, &frame)? == true {
+                    return Ok(Flow::Next);
+                }
+                let failure = &args["failure"];
+                let detail = eval(&failure["reason"], scope, &frame)?;
+                let status = if failure["action"] == "escalate" {
+                    Status::Escalated
+                } else {
+                    Status::Cancelled
+                };
+                return Err(terminal(status, None, detail.as_str().map(str::to_owned)));
+            }
+            "emit" | "yield" => return Ok(Flow::Emit(self.value(args, scope, path)?)),
+            "continue" => return Ok(Flow::Continue(self.value(args, scope, path)?)),
+            "break" => return Ok(Flow::Break(self.value(args, scope, path)?)),
+            "abort" | "escalate" => {
+                let detail = self.value(args, scope, path)?;
+                let status = if op.op == "abort" {
+                    Status::Cancelled
+                } else {
+                    Status::Escalated
+                };
+                return Err(terminal(status, None, detail.as_str().map(str::to_owned)));
+            }
+            "branch" | "match" => match self.dispatch(op, scope, &frame)? {
+                Flow::Emit(value) if !path.ends_with("/$exit") => value,
+                flow => return Ok(flow),
+            },
+            "revise" | "for" | "for_each" => self.iterate(op, scope)?,
+            "subflow" => {
+                let arguments = self.values(&args["args"], scope, path)?;
+                let mut nested = Object::from([(format!("{path}/$args"), json!(arguments))]);
+                for key in ["run", "policy", "$owners"] {
+                    nested.insert(key.into(), scope[key].clone());
+                }
+                self.block(path, &mut nested)?.emitted()?
+            }
+            "parallel" => self.parallel(op, scope)?,
+            "decide" if path.rsplit('/').next() == Some("$budget_pause") => return Ok(Flow::Next),
+            "decide" => self.decide(op, scope, &frame)?,
+            "call" => self.call(op, scope, &frame)?,
+            unknown => return Err(fail("E0803", format!("unsupported opcode {unknown}")).into()),
+        };
+        scope.insert(path.into(), value);
+        Ok(Flow::Next)
+    }
+
+    fn dispatch(&mut self, op: &Opcode, scope: &Object, frame: &str) -> StepResult<Flow> {
+        let subject = self.value(&op.operands["subject"], scope, &op.path)?;
+        for arm in list(&op.operands["arms"]) {
+            let guard = &arm["guard"];
+            let body = text(&arm["body"]);
+            if arm_matches(guard, &subject, &op.operands["subject"]["ty"], scope, frame)? {
+                return self.block(body, &mut arm_scope(guard, &subject, body, scope));
+            }
+        }
+        Ok(Flow::Next)
+    }
+
+    fn iterate(&mut self, op: &Opcode, scope: &Object) -> StepResult<Value> {
+        let path = &op.path;
+        let args = &op.operands;
+        let revise = op.op == "revise";
+        let counter = if revise {
+            "max_iterations"
+        } else {
+            "max_items"
+        };
+        let max = self
+            .value(&args[counter], scope, path)?
+            .as_u64()
+            .filter(|n| *n <= number(&args["upper_bound"]))
+            .ok_or_else(|| denied("E0701", format!("{path}: bound exceeded")))?;
+        let mut state = if revise {
+            self.value(&args["initial"], scope, path)?
+        } else if op.op == "for" {
+            self.value(&args["accumulator"][2], scope, path)?
+        } else {
+            Value::Null
+        };
+        let mut items = Vec::new();
+        if !revise {
+            let source = self.value(&args["source"], scope, path)?;
+            items = list(&source).to_vec();
+            if items.len() as u64 > max {
+                return Err(denied("E0701", format!("{path}: item bound exceeded")));
+            }
+        }
+        let mut collected = Vec::new();
+        let count = if revise { max } else { items.len() as u64 };
+        for iteration in 0..count {
+            let index =
+                usize::try_from(iteration).map_err(|_| fail("E0803", "iteration out of range"))?;
+            self.iterations.insert(
+                path.clone(),
+                selectors::Occurrence::new(index, items.get(index).filter(|_| op.op == "for_each")),
+            );
+            let mut nested = scope.clone();
+            if revise {
+                nested.insert(format!("{path}/$state"), state.clone());
+            } else {
+                nested.insert(format!("{path}/$item"), items[index].clone());
+                nested.insert(format!("{path}/$acc"), state.clone());
+            }
+            let result = self.block(path, &mut nested);
+            self.iterations.remove(path);
+            match result? {
+                Flow::Break(value) => return Ok(value),
+                Flow::Continue(value) => state = value,
+                Flow::Emit(value) if op.op == "for" => state = value,
+                Flow::Emit(value) if !revise => collected.push(value),
+                _ => return Err(fail("E0803", format!("{path}: invalid loop exit")).into()),
+            }
+        }
+        if !revise {
+            return Ok(if op.op == "for" {
+                state
+            } else {
+                json!(collected)
+            });
+        }
+        match text(&args["on_exhaust"]) {
+            "emit_state" => Ok(state),
+            action => Err(terminal(
+                if action == "cancel" {
+                    Status::Cancelled
+                } else {
+                    Status::Escalated
+                },
+                None,
+                Some("revise exhausted".into()),
+            )),
+        }
+    }
+}
+
+fn text(value: &Value) -> &str {
+    value.as_str().expect("compiled text")
+}
+fn number(value: &Value) -> u64 {
+    value.as_u64().expect("compiled number")
+}
+fn list(value: &Value) -> &[Value] {
+    value.as_array().expect("compiled list")
+}
+fn object(value: Value) -> Object {
+    value
+        .as_object()
+        .expect("compiled object")
+        .clone()
+        .into_iter()
+        .collect()
+}
+
+fn fields(
+    decls: &[Value],
+    mut values: Object,
+    scope: &Object,
+    policy: bool,
+    policy_decls: &[Value],
+) -> StepResult<Object> {
+    if !policy {
+        for key in values.keys() {
+            if !decls.iter().any(|decl| decl["name"] == key.as_str()) {
+                return Err(fail("E0801", format!("unknown workflow input {key}")).into());
+            }
+        }
+    }
+    for decl in decls {
+        let name = text(&decl["name"]);
+        if !values.contains_key(name) && !decl["default"].is_null() {
+            values.insert(
+                name.into(),
+                eval(&decl["default"]["expression"], scope, "")?,
+            );
+        }
+        let value = values
+            .get(name)
+            .ok_or_else(|| fail("E0803", format!("missing input {name}")))?;
+        if !typed(value, &decl["type"], true) {
+            return Err(fail("E0803", format!("invalid value for {name}")).into());
+        }
+        if let Some(range) = decl["range"].as_array()
+            && !value.as_i64().is_some_and(|n| {
+                range[0].as_i64().expect("compiled lower bound") <= n
+                    && n <= range[1].as_i64().expect("compiled upper bound")
+            })
+        {
+            return Err(denied("E0701", format!("{name}: range exceeded")));
+        }
+        let normalized = values::normalize(
+            values.remove(name).expect("checked input"),
+            &decl["type"],
+            &Value::Null,
+        )?;
+        if let Some(allowlist) = decl["within"].as_str() {
+            let invalid = || fail("E0803", format!("{name}: invalid compiled allowlist"));
+            let ty: Type = serde_json::from_value(decl["type"].clone()).map_err(|_| invalid())?;
+            let policy_key = allowlist.strip_prefix("policy.").ok_or_else(invalid)?;
+            let allowed_type = match policy_decls.iter().find(|decl| decl["name"] == policy_key) {
+                Some(decl) => {
+                    serde_json::from_value(decl["type"].clone()).map_err(|_| invalid())?
+                }
+                None => afl_ir::policy_value_type(policy_key).ok_or_else(invalid)?,
+            };
+            let (kind, target) = ty.within_operation(&allowed_type).ok_or_else(invalid)?;
+            let comparable = values::normalize(normalized.clone(), &json!(target), &decl["type"])?;
+            let allowed = values::normalize(
+                lookup(scope, allowlist)?,
+                &json!(allowed_type),
+                &Value::Null,
+            )?;
+            if !within(&comparable, &allowed, kind) {
+                return Err(denied(
+                    "E0401",
+                    format!("{name}: policy allowlist denied input"),
+                ));
+            }
+        }
+        values.insert(name.into(), normalized);
+    }
+    Ok(values)
+}
+
+pub(super) fn scaffold(ir: &Ir) -> Object {
+    let plan = Plan::new(ir);
+    plan.ops
+        .values()
+        .filter(|op| matches!(op.op.as_str(), "decide" | "call"))
+        .map(|op| {
+            let fields = if op.op == "decide" {
+                json!({"decision": null, "signers": []})
+            } else {
+                let ty = &op.operands["result_type"];
+                let record = if ty["kind"] == "schema" {
+                    &ty["value"][1]
+                } else {
+                    &ty["value"]
+                };
+                json!(
+                    record
+                        .as_object()
+                        .expect("compiled result record")
+                        .keys()
+                        .map(|key| (key, Value::Null))
+                        .collect::<BTreeMap<_, _>>()
+                )
+            };
+            (selectors::template(&plan, op).replace("#*", ""), fields)
+        })
+        .collect()
+}

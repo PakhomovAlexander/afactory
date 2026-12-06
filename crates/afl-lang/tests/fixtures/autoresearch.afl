@@ -1,0 +1,257 @@
+afl 1
+
+import "@std/notify@1" as notify
+import "@af/bench@1" as bench
+import "@af/git@1" as git
+
+defaults @af/git@1 {
+  timeout: 4m
+  retries: 1
+}
+
+workflow autoresearch_loop {
+  inputs {
+    repo_ref: git.RepoSlug within policy.allowed_repos
+    target_branch: git.Branch
+    objective_metric: Identifier within policy.allowed_metrics
+    budget_usd: Int<1..200> = 40
+  }
+
+  policy {
+    max_research_experiments: Int<1..6>
+  }
+
+  limits {
+    max_active_wall: 6h
+    max_wall: 44h
+    max_cost_usd: in.budget_usd
+    on_budget_threshold: { percent: 90, action: pause_for_decide, quorum: 1 of policy.research_owners, expires: 12h }
+  }
+
+  agent researcher {
+    provider: env.codex_sol
+    model: "gpt-6.2-sol"
+    role: "Autonomous optimization hypothesis author"
+    placement: env.bench_pool
+    result_schema: "@af/bench@1/PatchProposal"
+    tools: [git.apply_patch]
+  }
+
+  // Baseline resolves mutable branch to immutable `resolved_commit` & VerifiedOp metadata.
+  step baseline = call bench.run_suite@1(
+    repo_ref: in.repo_ref
+    branch: in.target_branch
+    metric: in.objective_metric
+    placement: env.bench_pool
+    timeout: 20m
+  )
+
+  // Declared after `baseline` so `entity(...)` uses VerifiedOp (`baseline.verified_repo`, `baseline.verified_metric`).
+  // Under `pc_call_done`, `lab_metrics` mixes `eval` outputs with non-discharged experiment args (`TaskOutput`), so `min_trust: TaskOutput`
+  // while `harness_integrity_digest` & `worker_fingerprint` verification in `bench.evaluate_delta@1` preserve measurement integrity; `lab_notes` isolates hypotheses.
+  memory lab_metrics : EventLog<bench.ExperimentMetric> {
+    scope: entity((policy.org_ns, baseline.verified_repo, baseline.verified_metric))
+    min_trust: TaskOutput
+    retention: 90d
+  }
+
+  memory lab_notes : EventLog<bench.HypothesisNote> {
+    scope: entity((policy.org_ns, baseline.verified_repo, baseline.verified_metric))
+    min_trust: TaskOutput
+    retention: 90d
+  }
+
+  hook budget_alert on_budget_threshold(percent >= 90) for autoresearch_loop {
+    step warn = call notify.send@1(
+      recipient: policy.research_owners
+      message: "Autoresearch reached 90% cost budget on " + baseline.verified_repo
+      timeout: 30s
+    )
+  }
+
+  // Policy-pinned `max_iterations` ensures Untrusted callers cannot control VerifiedOp loop count (pc_trust = PolicyLiteral).
+  step search = revise(
+    initial: {
+      iter: 0
+      best_score: baseline.score
+      best_patch_sha: baseline.resolved_commit
+      best_tree_ref: baseline.tree_ref
+      best_diff_ref: baseline.empty_diff_ref
+      best_diff_digest: baseline.empty_diff_digest
+      best_changed_paths: []
+      best_touches_protected_paths: false
+      best_report_digest: baseline.report_digest
+      worker_fp: baseline.worker_fingerprint
+      improved: false
+    }
+    max_iterations: policy.max_research_experiments
+    on_exhaust: emit_state
+  ) state {
+    step recent_metrics = call lab_metrics.recent(limit: 20, timeout: 1m)
+    step recent_notes = call lab_notes.recent(limit: 10, timeout: 1m)
+
+    context hyp_ctx {
+      include: [recent_metrics.summary, recent_notes.summary, state.best_score, state.worker_fp]
+      mounts: {
+        baseline_trace: baseline.profile_ref
+      }
+      max_tokens: 32000
+      on_overflow: truncate_tail
+    }
+
+    // Reads prior history into researcher context; proposal stays TaskOutput until human approve_pr!
+    step proposal = agent.run(
+      agent: researcher
+      context: hyp_ctx
+      input: { iteration: state.iter, metric: baseline.verified_metric, best_patch: state.best_patch_sha, base_tree_ref: state.best_tree_ref }
+      timeout: 15m
+    )
+
+    // `bench.run_patch@1` receives BOTH `origin_base_sha: baseline.resolved_commit` (cumulative PR diff base)
+    // and `base_ref: state.best_patch_sha` (incremental stacking base), returning cumulative `trial.{diff_ref, diff_digest, changed_paths}`.
+    step trial = call bench.run_patch@1(
+      repo_ref: baseline.verified_repo
+      origin_base_sha: baseline.resolved_commit
+      base_ref: state.best_patch_sha
+      patch_ref: proposal.patch_ref
+      metric: baseline.verified_metric
+      expected_worker_fingerprint: state.worker_fp
+      placement: env.bench_pool
+      timeout: 25m
+    )
+
+    step eval = call bench.evaluate_delta@1(
+      baseline_report: state.best_report_digest
+      candidate_report: trial.report_digest
+      expected_worker_fingerprint: state.worker_fp
+      actual_worker_fingerprint: trial.worker_fingerprint
+      harness_integrity_digest: trial.harness_integrity_digest
+      candidate_score: trial.score
+      best_score: state.best_score
+      timeout: 5m
+    )
+
+    step record_metric = call lab_metrics.append_entry(
+      idempotency_key: frame_key()
+      entry: {
+        iter: state.iter
+        score: eval.measured_score
+        report_digest: eval.report_digest
+        worker_fingerprint: trial.worker_fingerprint
+      }
+      timeout: 1m
+    )
+
+    step record_note = call lab_notes.append_entry(
+      idempotency_key: frame_key()
+      entry: {
+        iter: state.iter
+        metric_seq: record_metric.seq
+        hypothesis: proposal.hypothesis
+      }
+      timeout: 1m
+    )
+
+    branch eval.is_improvement {
+      true => {
+        continue {
+          iter: state.iter + 1
+          best_score: eval.measured_score
+          best_patch_sha: trial.patch_sha
+          best_tree_ref: trial.tree_ref
+          best_diff_ref: trial.diff_ref
+          best_diff_digest: trial.diff_digest
+          best_changed_paths: trial.changed_paths
+          best_touches_protected_paths: trial.touches_protected_paths
+          best_report_digest: eval.report_digest
+          worker_fp: state.worker_fp
+          improved: true
+        }
+      }
+      else => {
+        continue {
+          iter: state.iter + 1
+          best_score: state.best_score
+          best_patch_sha: state.best_patch_sha
+          best_tree_ref: state.best_tree_ref
+          best_diff_ref: state.best_diff_ref
+          best_diff_digest: state.best_diff_digest
+          best_changed_paths: state.best_changed_paths
+          best_touches_protected_paths: state.best_touches_protected_paths
+          best_report_digest: state.best_report_digest
+          worker_fp: state.worker_fp
+          improved: state.improved
+        }
+      }
+    }
+  }
+
+  require search.improved else cancel("No candidate beat baseline " + baseline.score)
+
+  // Choice "open_pr" explicitly bound as permitted consumer trigger (`authorized_choices`), incl. immutable `baseline.resolved_commit`.
+  // Protected-path candidates route cleanly to require an extra `policy.ci_owners` signer.
+  step pr_pub = branch search.best_touches_protected_paths {
+    true => {
+      step approve_protected_pr = decide(
+        choice: ["open_pr", "discard"]
+        authorized_choices: ["open_pr"]
+        quorum: 1 of policy.research_owners
+        require: [policy.ci_owners]
+        exclude: [run.started_by]
+        prompt: "Open protected-path PR for improved " + baseline.verified_metric + " (" + search.best_score + ")"
+        expires: 24h
+        payload_digest: search.best_report_digest
+        bind: [baseline.verified_repo, in.target_branch, baseline.resolved_commit, search.best_patch_sha, search.best_diff_ref, search.best_diff_digest, search.best_changed_paths, search.best_report_digest]
+      )
+
+      require approve_protected_pr is "open_pr" else cancel("Research or CI owner discarded protected-path PR")
+
+      step opened_protected_pr = call git.open_pr@1(
+        repo: baseline.verified_repo
+        base_branch: in.target_branch
+        base_sha: baseline.resolved_commit
+        head_sha: search.best_patch_sha
+        diff_ref: search.best_diff_ref
+        diff_digest: search.best_diff_digest
+        changed_paths: search.best_changed_paths
+        summary: search.best_report_digest
+        endorse_with: approve_protected_pr
+      )
+      emit opened_protected_pr
+    }
+    else => {
+      step approve_pr = decide(
+        choice: ["open_pr", "discard"]
+        authorized_choices: ["open_pr"]
+        quorum: 1 of policy.research_owners
+        exclude: [run.started_by]
+        prompt: "Open PR for improved " + baseline.verified_metric + " (" + search.best_score + ")"
+        expires: 24h
+        payload_digest: search.best_report_digest
+        bind: [baseline.verified_repo, in.target_branch, baseline.resolved_commit, search.best_patch_sha, search.best_diff_ref, search.best_diff_digest, search.best_changed_paths, search.best_report_digest]
+      )
+
+      require approve_pr is "open_pr" else cancel("Research owner discarded candidate PR")
+
+      step opened_pr = call git.open_pr@1(
+        repo: baseline.verified_repo
+        base_branch: in.target_branch
+        base_sha: baseline.resolved_commit
+        head_sha: search.best_patch_sha
+        diff_ref: search.best_diff_ref
+        diff_digest: search.best_diff_digest
+        changed_paths: search.best_changed_paths
+        summary: search.best_report_digest
+        endorse_with: approve_pr
+      )
+      emit opened_pr
+    }
+  }
+
+  outputs {
+    baseline_score: baseline.score
+    best_score: search.best_score
+    best_report_digest: search.best_report_digest
+    pr_url: pr_pub.pr_url
+  }
+}

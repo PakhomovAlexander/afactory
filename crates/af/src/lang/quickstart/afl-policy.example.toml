@@ -1,0 +1,9 @@
+# Workflow allowlists and bounds. Identity and owner groups need signed trust.
+schema = "afl/policy@9"
+allowed_repos = ["afactory/af", "afactory/docs", "acme/af-engine"]
+allowed_metrics = ["p99_dispatch_us", "p99_latency_ms", "throughput_rps"]
+etl_sources = ["s3://lake/raw/events/", "s3://acme-datalake/raw/"]
+trusted_issue_authors = ["principal:owner@afactory.example"]
+org_ns = "org:acme"
+max_dev_rounds = 3
+max_research_experiments = 6

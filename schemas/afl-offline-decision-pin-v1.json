@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-offline-decision-pin:1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "decision_schema",
+    "source_digest",
+    "ir_digest",
+    "compiler",
+    "optimizer",
+    "closure_digest",
+    "policy_digest",
+    "trust_digest",
+    "trust_serial",
+    "env_digest"
+  ],
+  "properties": {
+    "schema": {
+      "const": "afl/offline-decision-pin@1"
+    },
+    "decision_schema": {
+      "enum": [
+        "afl/signed-decision@2",
+        "afl/signed-decision@3"
+      ]
+    },
+    "source_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "ir_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "compiler": {
+      "type": "string",
+      "minLength": 1
+    },
+    "optimizer": {
+      "type": "string",
+      "minLength": 1
+    },
+    "closure_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "policy_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "trust_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "trust_serial": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "env_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    }
+  }
+}

@@ -1,0 +1,987 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use afl_lang::{Span, ast::*};
+use serde_json::{Value as Json, json};
+
+use crate::compiler::{
+    Compiler, check_range, duration, expect, integer, only, properties, required, string,
+    type_range,
+};
+use crate::expression::{literal_value, unify};
+use crate::model::{Bound, Edge, Scope};
+use crate::{Result, Trust, Type, Value, error};
+
+pub(crate) fn join(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.into()
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExitMode {
+    Statement,
+    Value,
+    Revise,
+}
+
+impl<'s> Compiler<'s> {
+    pub(crate) fn edge(&mut self, from: &str, to: &str) {
+        self.edges.push(Edge {
+            from: from.into(),
+            to: to.into(),
+        });
+    }
+
+    pub(crate) fn statements(
+        &mut self,
+        scope: &mut Scope,
+        prefix: &str,
+        statements: &'s [Statement<'s>],
+    ) -> Result<Bound> {
+        let mut bound = Bound::default();
+        let mut previous: Option<String> = None;
+        for (index, stmt) in statements.iter().enumerate() {
+            let path = join(prefix, &format!("${index}"));
+            let (entry, exit, cost) = match &stmt.kind {
+                StatementKind::Let { name, ty, value } => {
+                    let value = if let Some(ty) = ty {
+                        let range = type_range(ty)?;
+                        let ty = self.resolve_type(ty)?;
+                        let mut checked = self.expected_expr(scope, value, &ty)?;
+                        check_range(&checked, range, value.span)?;
+                        checked.range = range.or(checked.range);
+                        checked
+                    } else {
+                        self.expr(scope, value)?
+                    };
+                    if !value.ty.bindable() {
+                        return Err(error(
+                            "E0501",
+                            stmt.span,
+                            "let cannot copy a receipt or authority handle",
+                        ));
+                    }
+                    let path = join(prefix, name.kind);
+                    self.emit(&path, "let", json!(value), stmt.span)?;
+                    let value = under_pc(value, scope.pc).reference(&path);
+                    bind(scope, name, value)?;
+                    (path.clone(), path, Bound::default())
+                }
+                StatementKind::Step { name, step } => {
+                    let path = join(prefix, name.kind);
+                    let (value, cost) = self.step(scope, &path, step)?;
+                    bind(scope, name, value)?;
+                    let approval = format!("{path}/approval");
+                    let entry = if self.spans.contains_key(&approval) {
+                        approval
+                    } else {
+                        path.clone()
+                    };
+                    (entry, path, cost)
+                }
+                StatementKind::Context { name, properties } => {
+                    let path = join(prefix, name.kind);
+                    let value = self.context(scope, &path, properties, stmt.span)?;
+                    bind(scope, name, value)?;
+                    (path.clone(), path, Bound::default())
+                }
+                StatementKind::Agent(agent) => {
+                    self.register_agent(agent, prefix)?;
+                    self.agent_properties(agent)?;
+                    continue;
+                }
+                StatementKind::Require { condition, failure } => {
+                    let value = self.expected_expr(scope, condition, &Type::scalar("Bool"))?;
+                    self.prove_choice(scope, condition)?;
+                    let mut failed = scope.clone();
+                    failed.pc = failed.pc.meet(value.trust);
+                    let reason = self.expected_expr(
+                        &mut failed,
+                        &failure.kind.reason,
+                        &Type::scalar("Text"),
+                    )?;
+                    scope.depend_on(value.trust);
+                    let action = match failure.kind.action {
+                        FailureAction::Cancel => "cancel",
+                        FailureAction::Escalate => "escalate",
+                    };
+                    self.emit(&path, "require", json!({"condition": value.expression, "failure": {"action": action, "reason": reason.expression}}), stmt.span)?;
+                    (path.clone(), path, Bound::default())
+                }
+                StatementKind::Escalate(reason) => {
+                    let reason = self.expected_expr(scope, reason, &Type::scalar("Text"))?;
+                    self.emit(&path, "escalate", json!(reason), stmt.span)?;
+                    scope.depend_on(reason.trust);
+                    (path.clone(), path, Bound::default())
+                }
+                StatementKind::Dispatch(dispatch) => {
+                    let (_, bound) =
+                        self.dispatch(scope, &path, dispatch, stmt.span, ExitMode::Statement)?;
+                    (path.clone(), path, bound)
+                }
+                StatementKind::Cleanup {
+                    properties: props,
+                    body,
+                } => {
+                    let props = properties(props)?;
+                    only(&props, &["on"])?;
+                    let on = required(&props, "on", stmt.span, "E0301")?;
+                    if !matches!(&on.kind, ExpressionKind::Name(name) if name.kind == "always") {
+                        return Err(error(
+                            "E0301",
+                            on.span,
+                            "only cleanup(on: always) is supported",
+                        ));
+                    }
+                    let mut nested = scope.clone();
+                    nested.pc = Trust::Untrusted;
+                    nested.restrict_decisions = true;
+                    nested.loop_depth += 1;
+                    self.emit(&path, "cleanup", json!({"on": "always"}), stmt.span)?;
+                    let (_, cost, _) = self.block(&mut nested, &path, body)?;
+                    bound = bound.add(cost, stmt.span)?;
+                    continue;
+                }
+                StatementKind::Hook {
+                    name,
+                    event,
+                    filter,
+                    workflow,
+                    body,
+                } => {
+                    let mut nested = scope.clone();
+                    nested.pc = Trust::Untrusted;
+                    nested.restrict_decisions = true;
+                    nested.loop_depth += 1;
+                    let mut target = None;
+                    let mut predicate = Json::Null;
+                    match filter {
+                        Some(HookFilter::Properties(props))
+                            if event.kind != "on_budget_threshold" =>
+                        {
+                            let props = properties(props)?;
+                            only(&props, &["target"])?;
+                            let value = required(&props, "target", stmt.span, "E0301")?;
+                            let ExpressionKind::Name(name) = &value.kind else {
+                                return Err(error(
+                                    "E0301",
+                                    value.span,
+                                    "hook target must be a name",
+                                ));
+                            };
+                            target = Some(name.kind);
+                        }
+                        Some(HookFilter::Properties(_)) => {
+                            return Err(error(
+                                "E0301",
+                                event.span,
+                                "budget hook filter must be a Boolean expression",
+                            ));
+                        }
+                        Some(HookFilter::Expression(expr)) => {
+                            if event.kind == "on_budget_threshold" {
+                                nested.values.insert(
+                                    "percent".into(),
+                                    Value::new(Type::scalar("Int"), Trust::Untrusted, Json::Null)
+                                        .reference("$hook_percent"),
+                                );
+                            }
+                            predicate = self
+                                .expected_expr(&mut nested, expr, &Type::scalar("Bool"))?
+                                .expression;
+                        }
+                        None => {}
+                    }
+                    let path = join(prefix, name.kind);
+                    let mut operands =
+                        json!({"event": event.kind, "target": target, "workflow": workflow.kind});
+                    if !predicate.is_null() {
+                        operands["filter"] = predicate;
+                    }
+                    self.emit(&path, "hook", operands, stmt.span)?;
+                    let (_, cost, _) = self.block(&mut nested, &path, body)?;
+                    self.hook_bounds.insert(path, cost);
+                    continue;
+                }
+                _ => {
+                    return Err(error(
+                        "E0901",
+                        stmt.span,
+                        "statement is deferred beyond RC1",
+                    ));
+                }
+            };
+            if let Some(previous) = previous {
+                self.edge(&previous, &entry);
+            }
+            previous = Some(exit);
+            bound = bound.add(cost, stmt.span)?;
+        }
+        Ok(bound)
+    }
+
+    fn prove_choice(&mut self, scope: &mut Scope, condition: &'s Expression<'s>) -> Result<()> {
+        let ExpressionKind::Binary { first, rest } = &condition.kind else {
+            if let ExpressionKind::Group(inner) = &condition.kind {
+                self.prove_choice(scope, inner)?;
+            }
+            return Ok(());
+        };
+        if rest
+            .iter()
+            .all(|operand| operand.operator.kind == BinaryOperator::And)
+        {
+            self.prove_choice(scope, first)?;
+            for operand in rest {
+                self.prove_choice(scope, &operand.operand)?;
+            }
+            return Ok(());
+        }
+        if let [operand] = rest.as_slice()
+            && matches!(
+                operand.operator.kind,
+                BinaryOperator::Is | BinaryOperator::Eq
+            )
+            && let Some(choice) = string(&operand.operand)
+        {
+            let value = self.expr(scope, first)?;
+            if let Some(receipt) = value.receipt {
+                scope.choices.insert(receipt, choice);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn block(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        block: &'s Block<'s>,
+    ) -> Result<(Option<Value>, Bound, bool)> {
+        let bound = self.statements(scope, path, &block.kind.statements)?;
+        let Some(exit) = &block.kind.exit else {
+            return Ok((None, bound, false));
+        };
+        let exit_path = join(path, "$exit");
+        let (value, extra, terminal) = match &exit.kind {
+            Exit::Emit(expr) | Exit::Yield(expr) => {
+                let value = self.expr(scope, expr)?;
+                if !value.ty.bindable() {
+                    return Err(error(
+                        "E0502",
+                        exit.span,
+                        "a block cannot export an authority handle",
+                    ));
+                }
+                let op = if matches!(exit.kind, Exit::Yield(_)) {
+                    "yield"
+                } else {
+                    "emit"
+                };
+                self.emit(&exit_path, op, json!(value), exit.span)?;
+                (Some(value), Bound::default(), true)
+            }
+            Exit::Continue(props) | Exit::Break(props) => {
+                let value = self.record(scope, props)?;
+                let state = &scope.values["state"];
+                if unify(&state.ty, &value.ty).is_none() || !value.ty.bindable() {
+                    return Err(error(
+                        "E0305",
+                        exit.span,
+                        "revise exit state differs from initial state type",
+                    ));
+                }
+                let op = if matches!(exit.kind, Exit::Continue(_)) {
+                    scope.join_back_edge(scope.pc, value.trust);
+                    "continue"
+                } else {
+                    "break"
+                };
+                self.emit(&exit_path, op, json!(value), exit.span)?;
+                (Some(value), Bound::default(), true)
+            }
+            Exit::Abort(reason) => {
+                let reason = self.expected_expr(scope, reason, &Type::scalar("Text"))?;
+                self.emit(&exit_path, "abort", json!(reason), exit.span)?;
+                scope.depend_on(reason.trust);
+                (None, Bound::default(), true)
+            }
+            Exit::ReviseDispatch(dispatch) => {
+                let (value, cost) =
+                    self.dispatch(scope, &exit_path, dispatch, exit.span, ExitMode::Revise)?;
+                (value, cost, true)
+            }
+        };
+        let value = value.map(|value| under_pc(value, scope.pc));
+        Ok((value, bound.add(extra, exit.span)?, terminal))
+    }
+
+    fn dispatch(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        dispatch: &'s Dispatch<'s>,
+        span: Span,
+        mode: ExitMode,
+    ) -> Result<(Option<Value>, Bound)> {
+        let subject = self.expr(scope, &dispatch.subject)?;
+        let mut fallthrough = scope.pc.meet(subject.trust);
+        let mut seen = Coverage::default();
+        let mut bound = Bound::default();
+        let mut result = None;
+        let mut continuation = scope.pc;
+        let mut dependent = false;
+        let mut spent = scope.spent.clone();
+        let mut wire_arms = Vec::new();
+        self.emit(
+            path,
+            if dispatch.kind == DispatchKind::Branch {
+                "branch"
+            } else {
+                "match"
+            },
+            Json::Null,
+            span,
+        )?;
+        let opcode = self.opcodes.len() - 1;
+        let arms = dispatch
+            .arms
+            .iter()
+            .map(|arm| (Some(&arm.kind.guard), &arm.kind.body))
+            .chain(dispatch.fallback.iter().map(|body| (None, body.as_ref())));
+        for (index, (guard, body)) in arms.enumerate() {
+            if seen.all {
+                return Err(error("E0301", body.span, "unreachable dispatch arm"));
+            }
+            let arm_path = join(path, &format!("$arm{index}"));
+            let mut nested = scope.clone();
+            nested.back_edge = None;
+            nested.pc = fallthrough;
+            nested.dependent_continuation = false;
+            let guard = match guard {
+                Some(Guard::When(condition)) => {
+                    let value =
+                        self.expected_expr(&mut nested, condition, &Type::scalar("Bool"))?;
+                    fallthrough = nested.pc.meet(value.trust);
+                    nested.pc = fallthrough;
+                    self.prove_choice(&mut nested, condition)?;
+                    json!({"when": value})
+                }
+                Some(Guard::Pattern(pattern)) => {
+                    Self::pattern(&mut nested, &arm_path, &subject, pattern, &mut seen)?
+                }
+                None => {
+                    seen.all = true;
+                    json!({"fallback": true})
+                }
+            };
+            let (value, cost, terminal) = self.block(&mut nested, &arm_path, body)?;
+            if let Some((pc, state)) = nested.back_edge {
+                scope.join_back_edge(pc, state);
+            }
+            if mode == ExitMode::Value && value.is_none() || mode == ExitMode::Revise && !terminal {
+                return Err(error(
+                    if mode == ExitMode::Revise {
+                        "E0305"
+                    } else {
+                        "E0301"
+                    },
+                    body.span,
+                    "dispatch arm has no required exit value",
+                ));
+            }
+            if let Some(value) = value {
+                result = Some(merge_values(result, value, body.span)?);
+            }
+            bound = bound.max(cost);
+            continuation = continuation.meet(nested.pc);
+            dependent |= nested.dependent_continuation;
+            spent.extend(nested.spent);
+            wire_arms.push(json!({"body": arm_path, "guard": guard}));
+        }
+        if (mode != ExitMode::Statement || dispatch.kind == DispatchKind::Match)
+            && !seen.total(&subject.ty)
+        {
+            return Err(error(
+                if mode == ExitMode::Revise {
+                    "E0305"
+                } else {
+                    "E0301"
+                },
+                span,
+                "dispatch is not total",
+            ));
+        }
+        if dependent || mode == ExitMode::Revise {
+            scope.depend_on(continuation);
+        }
+        scope.spent = spent;
+        self.opcodes[opcode].operands = json!({"subject": subject, "arms": wire_arms});
+        Ok((result.map(|value| value.reference(path)), bound))
+    }
+
+    fn pattern(
+        scope: &mut Scope,
+        path: &str,
+        subject: &Value,
+        pattern: &Pattern<'_>,
+        seen: &mut Coverage,
+    ) -> Result<Json> {
+        match &pattern.kind {
+            PatternKind::Wildcard => {
+                seen.all = true;
+                Ok(json!({"wildcard": true}))
+            }
+            PatternKind::Binding(name) => {
+                if !subject.ty.bindable() {
+                    return Err(error(
+                        "E0501",
+                        name.span,
+                        "pattern cannot alias an authority handle",
+                    ));
+                }
+                seen.all = true;
+                bind(
+                    scope,
+                    name,
+                    subject.clone().reference(&join(path, name.kind)),
+                )?;
+                Ok(json!({"bind": name.kind}))
+            }
+            PatternKind::Some(name) => {
+                let Type::Optional(item) = &subject.ty else {
+                    return Err(error(
+                        "E0201",
+                        pattern.span,
+                        "some pattern requires Optional",
+                    ));
+                };
+                seen.mark("some", pattern.span)?;
+                let binding = Value::new(*item.clone(), subject.trust, Json::Null)
+                    .reference(&join(path, name.kind));
+                bind(scope, name, binding)?;
+                Ok(json!({"some": name.kind}))
+            }
+            PatternKind::Literal(literal) => {
+                let value = literal_value(*literal, pattern.span)?;
+                let receipt_choice = subject
+                    .receipt
+                    .as_ref()
+                    .and(value.expression["literal"].as_str());
+                if let (Some(choice), Some(receipt)) = (receipt_choice, &subject.receipt) {
+                    scope.choices.insert(receipt.clone(), choice.into());
+                } else {
+                    expect(&value, &subject.ty, pattern.span)?;
+                }
+                seen.mark(&value.expression["literal"].to_string(), pattern.span)?;
+                if subject.ty.contains_union() {
+                    Ok(json!({"literal": crate::binding::tagged(
+                        &json!(value.ty),
+                        value.expression["literal"].clone(),
+                    )}))
+                } else {
+                    Ok(json!({"literal": value.expression["literal"]}))
+                }
+            }
+            PatternKind::Alternatives(items)
+                if items
+                    .iter()
+                    .all(|item| matches!(item.kind, PatternKind::Literal(_))) =>
+            {
+                let mut alternatives = Vec::new();
+                for item in items {
+                    let mut local = scope.clone();
+                    alternatives.push(Self::pattern(&mut local, path, subject, item, seen)?);
+                }
+                Ok(json!({"alternatives": alternatives}))
+            }
+            _ => Err(error("E0301", pattern.span, "unsupported pattern")),
+        }
+    }
+
+    pub(crate) fn pure_dispatch(
+        &mut self,
+        scope: &mut Scope,
+        dispatch: &'s Dispatch<'s>,
+        span: Span,
+    ) -> Result<Value> {
+        // Pure expressions carry their own nested IR so their identity is independent
+        // of source byte offsets and the enclosing statement can still short circuit.
+        let op_start = self.opcodes.len();
+        let edge_start = self.edges.len();
+        let path = format!("$expression{}", self.inline_expressions);
+        self.inline_expressions += 1;
+        let mut pure = scope.clone();
+        pure.dependent_continuation = false;
+        pure.pure = true;
+        let (value, _) = self.dispatch(&mut pure, &path, dispatch, span, ExitMode::Value)?;
+        let ops = self.opcodes.split_off(op_start);
+        let edges = self.edges.split_off(edge_start);
+        let mut result = value.expect("value dispatch is total");
+        result.expression = json!({"dispatch": ops, "edges": edges});
+        result.traps = pure.dependent_continuation;
+        if result.traps {
+            scope.depend_on(pure.pc);
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn control_step(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        step: &'s Step<'s>,
+    ) -> Result<(Value, Bound)> {
+        match &step.kind {
+            StepKind::Dispatch(dispatch) => {
+                let (value, bound) =
+                    self.dispatch(scope, path, dispatch, step.span, ExitMode::Value)?;
+                Ok((value.expect("value dispatch is total"), bound))
+            }
+            StepKind::Parallel {
+                properties: props,
+                arms,
+            } => self.parallel(scope, path, props, arms, step.span),
+            StepKind::Revise {
+                properties: props,
+                body,
+            } => self.revise(scope, path, props, body, step.span),
+            StepKind::ForEach(item) => self.item_loop(scope, path, Loop::Each(item), step.span),
+            StepKind::For {
+                item,
+                source,
+                accumulator,
+                properties,
+                body,
+            } => self.item_loop(
+                scope,
+                path,
+                Loop::Sequential {
+                    item,
+                    source,
+                    accumulator,
+                    properties,
+                    body,
+                },
+                step.span,
+            ),
+            _ => Err(error("E0901", step.span, "step is deferred beyond RC1")),
+        }
+    }
+
+    fn parallel(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        props: &'s [Property<'s>],
+        arms: &'s [Node<ParallelArm<'s>>],
+        span: Span,
+    ) -> Result<(Value, Bound)> {
+        let props = properties(props)?;
+        only(&props, &["max_concurrency", "fail_fast"])?;
+        let max_concurrency = required(&props, "max_concurrency", span, "E0701")?;
+        let max_concurrency = integer(max_concurrency).filter(|n| *n > 0).ok_or_else(|| {
+            error(
+                "E0701",
+                max_concurrency.span,
+                "parallel requires finite max_concurrency",
+            )
+        })?;
+        let fail_fast = props
+            .get("fail_fast")
+            .map(|expr| match expr.kind {
+                ExpressionKind::Literal(Literal::Bool(value)) => Ok(value),
+                _ => Err(error("E0201", expr.span, "fail_fast must be Boolean")),
+            })
+            .transpose()?
+            .unwrap_or(false);
+        self.emit(path, "parallel", Json::Null, span)?;
+        let opcode = self.opcodes.len() - 1;
+        let mut fields = BTreeMap::new();
+        let mut spent = BTreeSet::new();
+        let mut bound = Bound::default();
+        let mut pc = scope.pc;
+        let mut wire_arms = Vec::new();
+        for arm in arms {
+            let arm_path = join(path, arm.kind.name.kind);
+            let mut nested = scope.clone();
+            let (mut value, mut cost) = self.step(&mut nested, &arm_path, &arm.kind.step)?;
+            if !value.ty.bindable() {
+                return Err(error(
+                    "E0502",
+                    arm.span,
+                    "parallel arm cannot export an authority handle",
+                ));
+            }
+            let grace = arm
+                .kind
+                .optional
+                .as_ref()
+                .map(|optional| {
+                    let props = properties(&optional.kind)?;
+                    only(&props, &["grace"])?;
+                    duration(required(&props, "grace", optional.span, "E0702")?)
+                })
+                .transpose()?;
+            if let Some(grace) = grace {
+                cost.active_ms = cost
+                    .active_ms
+                    .checked_add(grace)
+                    .ok_or_else(|| error("E0701", arm.span, "optional grace overflow"))?;
+                value.ty = Type::Optional(Box::new(value.ty));
+                value.fields.clear();
+            }
+            for receipt in nested.spent.difference(&scope.spent) {
+                if !spent.insert(receipt.clone()) {
+                    return Err(error(
+                        "E0501",
+                        arm.span,
+                        "parallel arms can consume the same receipt",
+                    ));
+                }
+            }
+            pc = pc.meet(nested.pc);
+            // This serial upper bound is valid for any allowed lane schedule.
+            bound = bound.add(cost, arm.span)?;
+            fields.insert(arm.kind.name.kind.into(), value);
+            wire_arms.push(json!({"path": arm_path, "grace_ms": grace}));
+        }
+        scope.depend_on(pc);
+        scope.spent.extend(spent);
+        self.opcodes[opcode].operands =
+            json!({"max_concurrency": max_concurrency, "fail_fast": fail_fast, "arms": wire_arms});
+        Ok((Value::record(fields).reference(path), bound))
+    }
+
+    fn revise(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        props: &'s [Property<'s>],
+        body: &'s Block<'s>,
+        span: Span,
+    ) -> Result<(Value, Bound)> {
+        let props = properties(props)?;
+        only(&props, &["initial", "max_iterations", "on_exhaust"])?;
+        let initial = self.expr(scope, required(&props, "initial", span, "E0305")?)?;
+        if !matches!(initial.ty, Type::Record(_)) || !initial.ty.bindable() {
+            return Err(error(
+                "E0305",
+                span,
+                "revise initial state must be a record without receipts",
+            ));
+        }
+        let (count, max) =
+            self.counter(scope, required(&props, "max_iterations", span, "E0701")?)?;
+        let on_exhaust = required(&props, "on_exhaust", span, "E0305")?;
+        let action = match &on_exhaust.kind {
+            ExpressionKind::Name(name)
+                if matches!(name.kind, "emit_state" | "cancel" | "escalate") =>
+            {
+                name.kind
+            }
+            _ => {
+                return Err(error(
+                    "E0305",
+                    on_exhaust.span,
+                    "unsupported revise exhaustion action",
+                ));
+            }
+        };
+        self.emit(path, "revise", json!({"initial": initial, "max_iterations": count, "upper_bound": max, "on_exhaust": action}), span)?;
+        let (nested, (value, bound, terminal)) = self.loop_body(
+            loop_scope(scope, count.trust),
+            max,
+            Some(("state", initial.clone().reference(&join(path, "$state")))),
+            |compiler, nested| compiler.block(nested, path, body),
+        )?;
+        if !terminal {
+            return Err(error("E0305", body.span, "revise requires a total exit"));
+        }
+        if max > 0 {
+            scope.depend_on(nested.pc);
+        }
+        let result = if let Some(value) = value.filter(|_| max > 0) {
+            merge_values(Some(initial), value, span)?
+        } else {
+            initial
+        };
+        Ok((
+            under_pc(result, scope.pc).reference(path),
+            bound.multiply(max, span)?,
+        ))
+    }
+
+    fn counter(&mut self, scope: &mut Scope, expr: &'s Expression<'s>) -> Result<(Value, u64)> {
+        let value = self.expected_expr(scope, expr, &Type::scalar("Int"))?;
+        let bound = integer(expr)
+            .or_else(|| {
+                value.expression["ref"]
+                    .as_str()
+                    .filter(|r| r.starts_with("policy."))
+                    .and(value.range)
+                    .and_then(|(min, max)| (min >= 0).then_some(max as u64))
+            })
+            .ok_or_else(|| {
+                error(
+                    "E0701",
+                    expr.span,
+                    "missing finite literal or bounded policy counter",
+                )
+            })?;
+        Ok((value, bound))
+    }
+
+    fn item_loop(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        kind: Loop<'s>,
+        span: Span,
+    ) -> Result<(Value, Bound)> {
+        let (item, source, props, body, accumulator) = match kind {
+            Loop::Each(item) => (
+                &item.item,
+                &item.source,
+                item.properties.as_slice(),
+                &item.body,
+                None,
+            ),
+            Loop::Sequential {
+                item,
+                source,
+                accumulator,
+                properties,
+                body,
+            } => (item, source, properties, body, Some(accumulator)),
+        };
+        let source = self.lookup_path(scope, source)?;
+        let Type::List(item_ty) = &source.ty else {
+            return Err(error("E0201", span, "loop source must be a List"));
+        };
+        let props = properties(props)?;
+        only(
+            &props,
+            if accumulator.is_some() {
+                &["max_items"]
+            } else {
+                &["max_items", "parallel"]
+            },
+        )?;
+        let (count, max) = self.counter(scope, required(&props, "max_items", span, "E0701")?)?;
+        let parallel = props
+            .get("parallel")
+            .map(|expr| {
+                integer(expr).filter(|n| *n > 0).ok_or_else(|| {
+                    error(
+                        "E0701",
+                        expr.span,
+                        "parallel must be a positive integer literal",
+                    )
+                })
+            })
+            .transpose()?;
+        let initial = if let Some(acc) = accumulator {
+            let ty = self.resolve_type(&acc.kind.ty)?;
+            let initial = self.expected_expr(scope, &acc.kind.initial, &ty)?;
+            Some((acc.kind.name.kind, ty, initial))
+        } else {
+            None
+        };
+        let selector = source.trust.meet(count.trust);
+        let mut nested = loop_scope(scope, selector);
+        bind(
+            &mut nested,
+            item,
+            Value::new(*item_ty.clone(), source.trust, Json::Null).reference(&join(path, "$item")),
+        )?;
+        if let (Some(acc), Some((_, _, initial))) = (accumulator, &initial) {
+            bind(
+                &mut nested,
+                &acc.kind.name,
+                initial.clone().reference(&join(path, "$acc")),
+            )?;
+        }
+        let op = if accumulator.is_some() {
+            "for"
+        } else {
+            "for_each"
+        };
+        self.emit(
+            path,
+            op,
+            json!({"item": item.kind, "source": source, "max_items": count, "upper_bound": max,
+            "parallel": parallel, "accumulator": initial}),
+            span,
+        )?;
+        let state = initial
+            .as_ref()
+            .map(|(name, _, value)| (*name, value.clone().reference(&join(path, "$acc"))));
+        let (nested, (value, bound, _)) =
+            self.loop_body(nested, max, state, |compiler, nested| {
+                let result = compiler.block(nested, path, body)?;
+                if let Some(value) = &result.0 {
+                    nested.join_back_edge(nested.pc, value.trust);
+                }
+                Ok(result)
+            })?;
+        let mut value =
+            value.ok_or_else(|| error("E0301", body.span, "loop must yield or emit a value"))?;
+        if let Some((_, ty, initial)) = initial {
+            expect(&value, &ty, body.span)?;
+            value = if max == 0 {
+                initial
+            } else {
+                merge_values(Some(initial), value, body.span)?
+            };
+        } else {
+            value = Value::new(Type::list(value.ty), value.trust, Json::Null);
+        }
+        scope.depend_on(if max == 0 { selector } else { nested.pc });
+        Ok((
+            under_pc(value, scope.pc).reference(path),
+            bound.multiply(max, span)?,
+        ))
+    }
+
+    fn loop_body<T>(
+        &mut self,
+        mut entry: Scope,
+        max: u64,
+        state: Option<(&str, Value)>,
+        compile: impl Fn(&mut Self, &mut Scope) -> Result<T>,
+    ) -> Result<(Scope, T)> {
+        // A speculative pass may assign consumers only to decisions made at
+        // this loop depth. Those decisions and their opcodes belong to the body.
+        let checkpoint = (max > 1).then(|| {
+            (
+                self.opcodes.len(),
+                self.edges.len(),
+                self.inline_expressions,
+                self.spans.clone(),
+                self.agents.clone(),
+                self.hook_bounds.clone(),
+                self.decisions.clone(),
+            )
+        });
+        let mut state_trust = state.as_ref().map_or(Trust::Top, |(_, value)| value.trust);
+        loop {
+            let mut nested = entry.clone();
+            if let Some((name, initial)) = &state {
+                let value = if max > 1 {
+                    Value::new(initial.ty.clone(), state_trust, initial.expression.clone())
+                } else {
+                    initial.clone()
+                };
+                nested.values.insert((*name).into(), value);
+            }
+            let result = compile(self, &mut nested)?;
+            let Some((opcodes, edges, expressions, spans, agents, hooks, decisions)) = &checkpoint
+            else {
+                return Ok((nested, result));
+            };
+            let Some((back_pc, back_state)) = nested.back_edge else {
+                return Ok((nested, result));
+            };
+            let pc = entry.pc.meet(back_pc);
+            let trust = if state.is_some() {
+                state_trust.meet(back_state).meet(back_pc)
+            } else {
+                state_trust
+            };
+            if pc == entry.pc && trust == state_trust {
+                return Ok((nested, result));
+            }
+            entry.pc = pc;
+            state_trust = trust;
+            self.opcodes.truncate(*opcodes);
+            self.edges.truncate(*edges);
+            self.inline_expressions = *expressions;
+            self.spans.clone_from(spans);
+            self.agents.clone_from(agents);
+            self.hook_bounds.clone_from(hooks);
+            self.decisions.clone_from(decisions);
+        }
+    }
+}
+
+enum Loop<'s> {
+    Each(&'s ItemLoop<'s>),
+    Sequential {
+        item: &'s Name<'s>,
+        source: &'s Path<'s>,
+        accumulator: &'s Node<Accumulator<'s>>,
+        properties: &'s [Property<'s>],
+        body: &'s Block<'s>,
+    },
+}
+
+fn loop_scope(scope: &Scope, selector: Trust) -> Scope {
+    let mut nested = scope.clone();
+    nested.loop_depth += 1;
+    nested.pc = scope.pc.meet(selector);
+    nested.back_edge = None;
+    nested
+}
+
+fn bind(scope: &mut Scope, name: &Name<'_>, value: Value) -> Result<()> {
+    if matches!(name.kind, "in" | "run" | "env" | "policy" | "state")
+        || scope.values.insert(name.kind.into(), value).is_some()
+    {
+        return Err(error(
+            "E0102",
+            name.span,
+            format!("name `{}` is already in scope or reserved", name.kind),
+        ));
+    }
+    Ok(())
+}
+
+fn under_pc(mut value: Value, pc: Trust) -> Value {
+    value.trust = value.trust.meet(pc);
+    for field in value.fields.values_mut() {
+        *field = under_pc(field.clone(), pc);
+    }
+    if !pc.satisfies(Trust::VerifiedOp) {
+        value.within = None;
+    }
+    value
+}
+
+fn merge_values(prior: Option<Value>, value: Value, span: Span) -> Result<Value> {
+    let Some(prior) = prior else {
+        return Ok(value);
+    };
+    let ty = unify(&prior.ty, &value.ty)
+        .ok_or_else(|| error("E0201", span, "arm result types differ"))?;
+    // A join forgets branch-local refinements and recomputes projections from the joined type.
+    Ok(Value::new(ty, prior.trust.meet(value.trust), Json::Null))
+}
+
+#[derive(Default)]
+struct Coverage {
+    all: bool,
+    values: BTreeSet<String>,
+}
+
+impl Coverage {
+    fn mark(&mut self, key: &str, span: Span) -> Result<()> {
+        if self.values.insert(key.into()) {
+            Ok(())
+        } else {
+            Err(error("E0301", span, "duplicate dispatch pattern"))
+        }
+    }
+
+    fn total(&self, ty: &Type) -> bool {
+        self.all
+            || (ty == &Type::scalar("Bool")
+                && self.values.contains("true")
+                && self.values.contains("false"))
+            || (matches!(ty, Type::Optional(_))
+                && self.values.contains("some")
+                && self.values.contains("null"))
+    }
+}
