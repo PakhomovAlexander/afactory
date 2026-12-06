@@ -68,7 +68,8 @@ connector to reach its publication step through `af lang start` and
 `resume`. The standalone receipt provides the data for a review handoff.
 
 After a lost reply, rerun the same command. The Store reconciles using the
-saved signed body, an exact PR lookup and current base and head refs. If
+saved signed body and current base and head refs. The PR listing and the
+read of that PR by number must agree. If
 only the branch was created, or the PR cannot be attributed to the approved
 effect, publication remains unresolved and the command does not send again.
 

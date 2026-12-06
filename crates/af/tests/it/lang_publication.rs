@@ -18,7 +18,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     os::unix::{fs::PermissionsExt, process::ExitStatusExt},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Output},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -27,6 +27,7 @@ const REPO: &str = "fixture/afl";
 const OWNER: &str = "principal:owner@example.test";
 const REQUESTER: &str = "principal:requester@example.test";
 const EDITOR: &str = "principal:editor@example.test";
+const MERGE_MAINTAINER: &str = "principal:merge-maintainer@example.test";
 const SOURCE: &[u8] = b"fixture source";
 const IR: &[u8] = b"fixture IR";
 
@@ -65,6 +66,7 @@ fn trust(owner: &SigningKey, requester: &SigningKey) -> (String, TrustAnchor) {
     let root = SigningKey::from_bytes(&[3; 32]);
     let admin = SigningKey::from_bytes(&[4; 32]);
     let editor = SigningKey::from_bytes(&[5; 32]);
+    let merge_maintainer = SigningKey::from_bytes(&[6; 32]);
     let body = format!(
         r#"
 schema = "afl-trust/1"
@@ -77,6 +79,8 @@ pubkey = "{}"
 pubkey = "{}"
 [principals."{EDITOR}"]
 pubkey = "{}"
+[principals."{MERGE_MAINTAINER}"]
+pubkey = "{}"
 
 [identity_directory]
 "github:requester" = "{REQUESTER}"
@@ -84,7 +88,7 @@ pubkey = "{}"
 "github:publisher" = "{EDITOR}"
 
 [owners]
-maintainers = ["{OWNER}"]
+maintainers = ["{OWNER}", "{MERGE_MAINTAINER}"]
 
 [workflows.fixture]
 repositories = ["{REPO}"]
@@ -101,7 +105,8 @@ allowed_effect_classes = ["reconcilable_mutation"]
 "#,
         public(owner),
         public(requester),
-        public(&editor)
+        public(&editor),
+        public(&merge_maintainer)
     );
     let bytes = VerifiedTrust::signing_bytes(&body).unwrap();
     let quorum = |name: &str, key: &SigningKey| KeyQuorum {
@@ -476,6 +481,8 @@ fn exercise_open(occupied_head: bool) {
         &remote,
         &["update-ref", "refs/heads/main", &subject.base_sha],
     );
+    let unrelated = "refs/heads/unrelated";
+    git(&remote, &["update-ref", unrelated, &subject.base_sha]);
     fs::write(root.join("kill-on-post"), []).unwrap();
     assert_eq!(open("fk1:gate").status.signal(), Some(9));
     let pr: Value = serde_json::from_slice(&fs::read(root.join("pr.json")).unwrap()).unwrap();
@@ -484,7 +491,9 @@ fn exercise_open(occupied_head: bool) {
     let mut decoy = pr.clone();
     decoy["user"]["login"] = json!("unrelated");
     write_json(&root.join("decoy.json"), &decoy);
-    assert_eq!(open("fk1:gate").status.code(), Some(3));
+    let mismatched = open("fk1:gate");
+    assert_eq!(mismatched.status.code(), Some(3));
+    assert!(err(&mismatched).contains("AmbiguousEffect"));
     fs::remove_file(root.join("decoy.json")).unwrap();
     git(&remote, &["update-ref", &branch, &subject.base_sha]);
     let moved = open("fk1:gate");
@@ -532,6 +541,7 @@ fn exercise_open(occupied_head: bool) {
         git(&root.join("remote"), &["rev-parse", &branch]),
         subject.head_sha
     );
+    assert_eq!(git(&remote, &["rev-parse", unrelated]), subject.base_sha);
     assert_eq!(
         fs::read_to_string(root.join("post-attempts")).unwrap(),
         "repos/fixture/afl/pulls\n",

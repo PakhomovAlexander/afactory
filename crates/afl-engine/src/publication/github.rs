@@ -322,7 +322,8 @@ impl<T: GitHubIo> Remote for GitHub<'_, T> {
             Some([]) => Ok(None),
             Some([value]) => {
                 let listed = self.parse(value)?;
-                let observed = self.parse(&self.read_pr(listed.number)?)?;
+                let detail = self.read_pr(listed.number)?;
+                let observed = self.parse(&detail)?;
                 if observed != listed {
                     return Err(Error::AmbiguousEffect);
                 }
