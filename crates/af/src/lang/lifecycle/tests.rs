@@ -322,6 +322,68 @@ root = "{}"
 }
 
 #[test]
+fn signed_pin_requires_current_lock_and_reopen_requires_pinned_closure() {
+    const PACKAGE: &str = "schema = \"afl-package/1\"\npackage = \"@ext/example@1\"\n";
+    for imported in [false, true] {
+        let f = Fixture::new();
+        let source = if imported {
+            f.write("package.toml", PACKAGE);
+            format!(
+                "afl 1\nimport \"./package.toml\" as sample\n{}",
+                SIMPLE.strip_prefix("afl 1\n").unwrap()
+            )
+        } else {
+            SIMPLE.to_owned()
+        };
+        f.write("pipeline.afl", &source);
+        // The challenge command reopens the Pin before reading its inputs.
+        f.write("inputs.json", "invalid JSON");
+        let pin_args = [
+            "pin",
+            "pipeline.afl",
+            "--env",
+            "env.toml",
+            "--trust",
+            "trust.toml",
+        ];
+        let assert_lock_error = |args: &[&str], expected: &str| {
+            let reply = f.json(args, 3, None);
+            let error = reply["error"].as_str().unwrap();
+            assert!(error.contains(expected), "{args:?}: {error}");
+        };
+        assert_lock_error(&pin_args, "cannot read afl.lock");
+        let pin = f.pin(&source, false);
+        let challenge = [
+            "auth-challenge",
+            &pin,
+            "--inputs",
+            "inputs.json",
+            "--on-behalf-of",
+            STARTER,
+        ];
+        let reply = f.json(&challenge, 1, None);
+        assert!(reply["error"].as_str().unwrap().contains("expected value"));
+
+        // A byte change can preserve semantics while changing the closure identity.
+        if imported {
+            f.write("package.toml", &format!("{PACKAGE}# changed bytes\n"));
+        } else {
+            f.write("pipeline.afl", &format!("{source}\n"));
+        }
+        let mismatch = "afl.lock does not match the resolved closure";
+        assert_lock_error(&pin_args, mismatch);
+        assert_lock_error(&challenge, mismatch);
+        f.json(&["pkg", "lock", "pipeline.afl"], 0, None);
+        let new_pin = f.json(&pin_args, 0, None);
+        assert_ne!(new_pin["pin_digest"].as_str().unwrap(), pin);
+        assert_lock_error(&challenge, mismatch);
+
+        fs::remove_file(f.dir.path().join("afl.lock")).unwrap();
+        assert_lock_error(&challenge, "cannot read afl.lock");
+    }
+}
+
+#[test]
 fn signed_requester_and_structural_result_survive_fresh_processes() {
     let f = Fixture::new();
     let pin = f.pin(SIMPLE, false);

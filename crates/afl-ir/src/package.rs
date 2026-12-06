@@ -22,12 +22,14 @@ const MAX_PACKAGE_BYTES: usize = 32 * 1024 * 1024;
 const LOCK: &str = "afl.lock";
 const LOCK_SCHEMA: &str = "afl-lock/1";
 
-/// Select whether to build a new lock, check a source file, or verify a Pin's lock identity.
+/// Select how to resolve source and enforce its lock.
 pub enum LockMode<'a> {
     Generate,
     Check,
     Compile,
+    /// Require a matching lock for signed admission before a Pin exists.
     Require,
+    /// Require a matching lock and the closure digest recorded in the Pin.
     Pinned(&'a str),
 }
 
@@ -244,7 +246,7 @@ pub fn load(file: &Path, mode: LockMode<'_>) -> Result<LoadedSource> {
             stage_boundary: false,
         },
         LockMode::Generate => SourceMode::Generate,
-        LockMode::Pinned(_) => SourceMode::Closure,
+        LockMode::Require | LockMode::Pinned(_) => SourceMode::Closure,
     };
     let loaded = resolve(files, source, source_mode)?;
     if !matches!(mode, LockMode::Generate) {

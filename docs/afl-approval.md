@@ -90,11 +90,14 @@ connector authority.
 
 Use `af lang pkg lock workflow.afl`, then
 `af lang pin workflow.afl --env afl.env.toml --trust trust.toml --json`.
-Supply `--policy policy.toml` for workflows that use policy bindings. Pin records bind
-source, identity IR, package closure, environment, trust and policy. Keep those files
-available at their pinned paths. Reopening a pin checks their digests and the current
-host policy. An `env.NAME` reference selects the corresponding `[providers.NAME]`
-table. When an agent names a model, it must match that table's model. Owner groups
+Pinning requires a matching `afl.lock` beside the source, including for workflows
+without imports. Reopening a Pin also requires the closure digest recorded in
+that Pin. Supply `--policy policy.toml` for workflows that use policy bindings.
+Pin records bind source, identity IR, package closure, environment, trust and
+policy. Keep those files available at their pinned paths. Reopening checks their
+digests and the current host policy. An `env.NAME` reference selects the
+corresponding `[providers.NAME]` table. When an agent names a model, it must
+match that table's model. Owner groups
 resolve through the verified trust document. The AFL state directory is
 `$XDG_STATE_HOME/afl`, defaulting to
 `$HOME/.local/state/afl`.

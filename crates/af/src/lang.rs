@@ -91,6 +91,9 @@ pub(crate) enum Command {
         json: bool,
     },
     /// Open or reconcile a prepared and signed GitHub pull request
+    #[command(
+        override_usage = "af lang open-pr [OPTIONS] --repo <REPO> --source <SOURCE> --ir <IR>\n       --pin-digest <PIN_DIGEST> --repository <REPOSITORY> --base-branch <BASE_BRANCH>\n       --base-sha <BASE_SHA> --head-sha <HEAD_SHA> --trust <TRUST> --trust-anchor <TRUST_ANCHOR>\n       --revoked <REVOKED> --publisher-key <PUBLISHER_KEY> --publisher-login <PUBLISHER_LOGIN>\n       --pin <PIN> --publisher-secret <PUBLISHER_SECRET> --store <STORE>\n       --consumer-frame <CONSUMER_FRAME> --gate-frame <GATE_FRAME> --issue <ISSUE>\n       --prepared <PREPARED> --signed <SIGNED>"
+    )]
     OpenPr(Box<run_report::OpenPr>),
     /// Apply or reconcile a prepared and signed GitHub merge on the publication host
     #[command(
