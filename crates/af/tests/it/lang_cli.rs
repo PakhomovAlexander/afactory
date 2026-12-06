@@ -2943,7 +2943,6 @@ workflow shared_budget {
     );
 }
 
-<<<<<<< 1987743582a0a641f220be008204c2b741f37596
 #[test]
 fn pure_workflow_without_limits_compiles_and_simulates() {
     use serde_json::json;
@@ -4577,8 +4576,7 @@ workflow item_loops {{
     let case = &report["suites"][0]["cases"][0];
     assert_eq!(case["counts"]["remote_mutations"], 4);
 }
-=======
+
 #[cfg(unix)]
 #[path = "lang_publication.rs"]
 mod publication;
->>>>>>> 245b66bccc54e067a55074646631615604e72e96
