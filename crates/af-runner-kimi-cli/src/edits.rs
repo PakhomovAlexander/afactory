@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
@@ -10,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use af_contracts::path::{decode_path, encode_path, is_valid_repo_path};
-use af_runner::task::{WORKER_REPLY_FORMAT, WorkerContract, WorkerRequest};
+use af_runner::task::{ChangelogDestination, WORKER_REPLY_FORMAT, WorkerContract, WorkerRequest};
 use af_source_git::task::{SOURCE_TREE_V1, SourceTree, read_snapshot_for_projection};
 use af_source_git::{EntryKind, Manifest, digest_bytes, git_refuses_path};
 use af_store::Cas;
@@ -42,8 +43,6 @@ Use an empty replacement to remove text. For entries without offset, use complet
 Use at most 32 changes, one per path, with at least one effective change.
 Return the declared model output ports only in reply. The host applies the edits
 and creates the candidate.
-
-Worker request:
 "#;
 
 pub(super) struct SourceEdits {
@@ -51,6 +50,7 @@ pub(super) struct SourceEdits {
     root: OwnedFd,
     shown: BTreeMap<String, PresentedFile>,
     incomplete_projection: bool,
+    changelog: Option<String>,
     manifest: Manifest,
     contract: WorkerContract,
 }
@@ -93,6 +93,7 @@ impl SourceEdits {
         cas: &Cas,
         workdir: &Path,
         input: &str,
+        changelog: Option<ChangelogDestination>,
         check_live: impl Fn() -> Result<(), String>,
     ) -> Result<(Self, String), String> {
         if input.len() > crate::MAX_REQUEST_BYTES {
@@ -115,7 +116,21 @@ impl SourceEdits {
         let manifest = read_snapshot_for_projection(cas, &source_tree.snapshot_id)?;
         let root = open(workdir, DIR_FLAGS, Mode::empty()).map_err(|e| e.to_string())?;
 
-        let mut prompt = format!("{INSTRUCTIONS}{input}\n\nSource files (JSON lines):\n");
+        let changelog = changelog.map(ChangelogDestination::path);
+        let mut prompt = INSTRUCTIONS.to_owned();
+        if let Some(path) = &changelog {
+            check_changelog_destination(&root, &manifest, path)?;
+            writeln!(
+                prompt,
+                "Create the required change note at {path} with null before and Markdown bullet text. This is the sole new-file destination."
+            )
+            .expect("writing to a string");
+        }
+        write!(
+            prompt,
+            "\nWorker request:\n{input}\n\nSource files (JSON lines):\n"
+        )
+        .expect("writing to a string");
         if prompt.len() > crate::MAX_REQUEST_BYTES {
             return Err("Kimi source prompt exceeds the CLI byte bound".into());
         }
@@ -134,6 +149,7 @@ impl SourceEdits {
                 root,
                 shown: projection.files,
                 incomplete_projection: projection.incomplete,
+                changelog,
                 manifest,
                 contract,
             },
@@ -176,6 +192,13 @@ impl SourceEdits {
             if let Some(edit) = self.check_edit(edit, staging.path())? {
                 checked.push(edit);
             }
+        }
+        if self
+            .changelog
+            .as_ref()
+            .is_some_and(|path| !seen.contains(path))
+        {
+            return Err("Kimi source-edit response omitted the bound change note".into());
         }
         check_live()?;
         if checked.is_empty() {
@@ -275,7 +298,23 @@ impl SourceEdits {
                 Some(metadata.permissions().mode() & 0o777)
             }
             None => {
-                if self.incomplete_projection {
+                if let Some(path) = &self.changelog {
+                    if &edit.path != path {
+                        return Err(
+                            "Kimi source creation must use the bound change note destination"
+                                .into(),
+                        );
+                    }
+                    if edit
+                        .text
+                        .as_deref()
+                        .and_then(|text| text.strip_prefix("- "))
+                        .and_then(|bullet| bullet.lines().next())
+                        .is_none_or(|line| line.trim().is_empty())
+                    {
+                        return Err("Kimi change note must start with a Markdown bullet".into());
+                    }
+                } else if self.incomplete_projection {
                     return Err("Kimi source creation requires a complete projection scan".into());
                 }
                 if self
@@ -334,6 +373,43 @@ impl SourceEdits {
             replacement,
         }))
     }
+}
+
+fn check_changelog_destination(
+    root: &OwnedFd,
+    manifest: &Manifest,
+    path: &str,
+) -> Result<(), String> {
+    let name = path
+        .strip_prefix("changelog.d/")
+        .expect("kernel change note path");
+    let prefix = format!("{path}/");
+    let has_child = |prefix: &str| {
+        let index = manifest
+            .entries
+            .partition_point(|entry| entry.path.as_str() < prefix);
+        manifest
+            .entries
+            .get(index)
+            .is_some_and(|entry| entry.path.starts_with(prefix))
+    };
+    if manifest.get(path).is_some() || has_child(&prefix) {
+        return Err("Kimi bound change note destination already exists in the Snapshot".into());
+    }
+    if !has_child("changelog.d/") {
+        return Err(
+            "Kimi bound change note requires a changelog.d directory in the Snapshot".into(),
+        );
+    }
+    let directory = openat(root, "changelog.d", DIR_FLAGS, Mode::empty())
+        .map_err(|error| format!("Cannot open Kimi change note directory: {error}"))?;
+    if !matches!(
+        statat(directory, name, AtFlags::SYMLINK_NOFOLLOW),
+        Err(Errno::NOENT)
+    ) {
+        return Err("Kimi bound change note destination must be absent in the workspace".into());
+    }
+    Ok(())
 }
 
 fn checked_span(
@@ -520,7 +596,7 @@ mod tests {
             )]),
         );
         let input = String::from_utf8(request.rendered().unwrap()).unwrap();
-        let prepare = || SourceEdits::prepare(&cas, &workdir, &input, || Ok(())).unwrap();
+        let prepare = || SourceEdits::prepare(&cas, &workdir, &input, None, || Ok(())).unwrap();
 
         // Preparation reads the admitted Snapshot even when the workspace is empty.
         let (prepared, prompt) = prepare();
@@ -662,7 +738,7 @@ mod tests {
         );
         let request = String::from_utf8(request.rendered().unwrap()).unwrap();
         let prepare = || {
-            SourceEdits::prepare(&cas, &workdir, &request, || Ok(()))
+            SourceEdits::prepare(&cas, &workdir, &request, None, || Ok(()))
                 .unwrap()
                 .0
         };

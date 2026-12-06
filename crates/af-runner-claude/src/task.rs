@@ -23,7 +23,7 @@ mod structured;
 /// fills `--tools` and `--allowedTools`; a package cannot add Bash, MCP or permission flags.
 pub fn task_tools(access: WorkerAccess) -> &'static str {
     match access {
-        WorkerAccess::ReadOnly => "Read,Glob,Grep",
+        WorkerAccess::ReadOnly | WorkerAccess::WriteSourceWithChangelog(_) => "Read,Glob,Grep",
         // Build and drive the candidate from a shell. The sandbox is an ephemeral clone whose
         // declared source the kernel requires unchanged at seal; there are no edit tools.
         WorkerAccess::ExecuteChecks => "Read,Glob,Grep,Bash",

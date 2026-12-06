@@ -201,7 +201,8 @@ pub trait TaskOperatorHost: Sync {
         cancellation: Option<&AtomicBool>,
     ) -> TaskWorkOutput;
 
-    /// Allow a captured model Worker to commit conservative repair accounting before dispatch.
+    /// Pass a retry's remaining tokens and allow durable repair admission on the initial call.
+    #[allow(clippy::too_many_arguments)]
     fn execute_with_reask_accounting(
         &self,
         cas: &Cas,
@@ -209,6 +210,7 @@ pub trait TaskOperatorHost: Sync {
         definition: &af_graph::task::CompiledNode,
         attempt: Option<&PreparedTaskAttempt>,
         cancellation: Option<&AtomicBool>,
+        _retry_tokens: Option<u64>,
         _commit_capped_reask: Option<af_runner::task::CommitCappedReask<'_>>,
     ) -> TaskWorkOutput {
         self.execute(cas, input, definition, attempt, cancellation)
@@ -567,9 +569,9 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
         input: &TaskInvocationV1,
         attempt: Option<&PreparedTaskAttempt>,
     ) -> TaskWorkOutput {
-        let call = |first_call| {
+        let call = |retry_tokens| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.execute_host(input, attempt, first_call)
+                self.execute_host(input, attempt, retry_tokens)
             }))
             .unwrap_or_else(|_| TaskWorkOutput {
                 notes: Default::default(),
@@ -584,7 +586,7 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
                 refused_input: false,
             })
         };
-        let mut result = call(true);
+        let mut result = call(None);
         let Some(attempt) = attempt else {
             return result;
         };
@@ -612,13 +614,14 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
                     .direct_provider
                     .lock()
                     .map_or(true, |state| *state == DirectProvider::Reconciliation);
-            let wait = match retries.next_wait(transient, &result, attempt, reconciliation) {
-                Ok(wait) => wait,
-                Err(why) => {
-                    retries.stopped(why);
-                    break;
-                }
-            };
+            let (wait, remaining_tokens) =
+                match retries.next_wait(transient, &result, attempt, reconciliation) {
+                    Ok(wait) => wait,
+                    Err(why) => {
+                        retries.stopped(why);
+                        break;
+                    }
+                };
             let recorded = self
                 .store
                 .lock()
@@ -644,7 +647,7 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
                 result.outputs = Err(error);
                 break;
             }
-            let mut next = call(false);
+            let mut next = call(Some(remaining_tokens));
             self.record_provider_events(input, attempt, &mut next);
             result = retry::merge(result, next);
         }
@@ -700,7 +703,7 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
         &self,
         input: &TaskInvocationV1,
         attempt: Option<&PreparedTaskAttempt>,
-        first_call: bool,
+        retry_tokens: Option<u64>,
     ) -> TaskWorkOutput {
         if let Err(error) = control::check(self.cancellation) {
             return control::refused(error);
@@ -728,7 +731,7 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
                 .map_err(|error| error.to_string())?;
             Ok(())
         };
-        let commit = (first_call && attempt.is_some() && self.direct_stage.is_none())
+        let commit = (retry_tokens.is_none() && attempt.is_some() && self.direct_stage.is_none())
             .then_some(&commit as af_runner::task::CommitCappedReask<'_>);
         let execute = || {
             self.host.execute_with_reask_accounting(
@@ -737,6 +740,7 @@ impl<'store, 'host> TaskRuntime<'store, 'host> {
                 &resolved.definition,
                 attempt,
                 self.cancellation,
+                retry_tokens,
                 commit,
             )
         };

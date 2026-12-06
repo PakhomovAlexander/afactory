@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use af_contracts::path::{decode_path, encode_path, is_valid_repo_path};
 use af_contracts::task::{findings::TaskReadFirstV2, source::NormalizedRequirementsV1};
-use af_runner::task::WorkerRequest;
+use af_runner::task::{ChangelogDestination, WorkerRequest};
 use af_source_git::{Entry, EntryKind, Manifest, digest_bytes};
 use af_store::Cas;
 use serde_json::Value;
@@ -42,8 +42,7 @@ pub(super) fn project(
     prompt: &mut String,
     check_live: impl Fn() -> Result<(), String>,
 ) -> Result<Projection, String> {
-    let query = Query::from_request(request, snapshot_id, manifest)?;
-    let mut files: Vec<_> = manifest
+    let files: Vec<_> = manifest
         .entries
         .iter()
         .filter(|entry| {
@@ -52,24 +51,23 @@ pub(super) fn project(
                 && !entry.path.contains('\\')
                 && (!entry.path.contains('%') || !decode_path(&entry.path).contains(&b'\\'))
         })
-        .map(|entry| (query.path_score(entry), entry))
         .collect();
-    files.sort_unstable_by_key(|(score, entry)| (Reverse(*score), &entry.path));
 
     let mut remaining = MAX_SCAN_BYTES;
     let incomplete = files.len() > MAX_SCAN_FILES
-        || files.iter().any(|(_, entry)| {
+        || files.iter().any(|entry| {
             if entry.size > MAX_BLOB_BYTES.min(remaining) as u64 {
                 return true;
             }
             remaining -= entry.size as usize;
             false
         });
-    if incomplete && query.ambiguous_directive {
-        return Err(format!(
-            "{NO_CONTEXT}: ambiguous or unsupported edit directive"
-        ));
-    }
+    let query = Query::from_request(request, snapshot_id, manifest, incomplete)?;
+    let mut files: Vec<_> = files
+        .into_iter()
+        .map(|entry| (query.path_score(entry), entry))
+        .collect();
+    files.sort_unstable_by_key(|(score, entry)| (Reverse(*score), &entry.path));
     let limit = (prompt.len() + MAX_CONTEXT_BYTES).min(crate::MAX_REQUEST_BYTES);
     if incomplete && (query.excess_selectors || !query.selectors.is_empty()) {
         if query.excess_selectors {
@@ -323,7 +321,6 @@ struct Query {
     selectors: Vec<(bool, String)>,
     words: BTreeMap<String, usize>,
     excess_selectors: bool,
-    ambiguous_directive: bool,
 }
 
 impl Query {
@@ -331,17 +328,22 @@ impl Query {
         request: &WorkerRequest,
         snapshot_id: &str,
         manifest: &Manifest,
+        incomplete: bool,
     ) -> Result<Self, String> {
         let read_first = format!("\n\n{}\n", TaskReadFirstV2::heading(snapshot_id));
         let mut prose = Vec::new();
         let mut guidance = Vec::new();
+        let mut unsupported = false;
         for value in request.inputs.values().flatten() {
             if value.artifact_type == "af/Requirements@1" {
                 let requirements: NormalizedRequirementsV1 =
                     serde_json::from_value(value.payload.clone()).map_err(|e| e.to_string())?;
                 requirements.validate()?;
                 let mut text = requirements.text;
-                if let Some((goal, appendix)) = text.rsplit_once(&read_first) {
+                if let Some((goal, appendix)) = text
+                    .rsplit_once(&read_first)
+                    .filter(|(_, appendix)| !incomplete || generated_read_first(appendix, manifest))
+                {
                     guidance.push(appendix.to_owned());
                     text.truncate(goal.len());
                 }
@@ -353,41 +355,28 @@ impl Query {
                             | "description"
                             | "instructions"
                             | "requirements"
+                            | "fixed_requirements"
+                            | "deliverables"
                             | "acceptance"
                             | "issue_text"
                     ) {
-                        match value {
-                            Value::String(text) => prose.push(text),
-                            Value::Array(items) => {
-                                prose.extend(items.into_iter().filter_map(|item| {
-                                    if let Value::String(text) = item {
-                                        Some(text)
-                                    } else {
-                                        None
-                                    }
-                                }))
-                            }
-                            _ => {}
-                        }
+                        unsupported |= !collect_prose(value, &mut prose, incomplete);
                     } else {
-                        collect_prose(value, &mut guidance);
+                        collect_prose(value, &mut guidance, false);
                     }
                 }
             }
         }
-        let instructions = request
-            .instructions
-            .split(&read_first)
-            .next()
-            .unwrap_or_default();
+        // The captured change note convention separates package procedure from the Task's
+        // source operands. Package prose still contributes ranking hints.
+        let procedural = ChangelogDestination::declared_by(&request.instructions);
         let directives = prose
             .iter()
             .map(|text| (true, text.as_str()))
-            .chain(std::iter::once((false, instructions)));
+            .chain((!procedural).then_some((false, request.instructions.as_str())));
         let mut paths = BTreeSet::new();
         let mut selectors = Vec::new();
         let mut excess_selectors = false;
-        let mut ambiguous_directive = false;
         let mut replacements = BTreeSet::new();
         for (requirement, text) in directives {
             let mut sentences = text
@@ -398,46 +387,26 @@ impl Query {
                         if line.is_empty() {
                             return None;
                         }
-                        let (sentence, rest) = split_sentence(line);
+                        let (sentence, rest) =
+                            split_sentence(strip_directive_modifiers(line, incomplete), incomplete);
                         line = rest;
                         Some(sentence)
                     })
                 })
                 .peekable();
             while let Some(sentence) = sentences.next() {
-                match edit_paths(sentence) {
-                    Ok(operands) => {
-                        if !operands.is_empty() {
-                            ambiguous_directive |= sentences
-                                .peek()
-                                .is_some_and(|next| may_continue_file_list(next));
-                        }
-                        for operand in operands {
-                            let literal = encode_path(operand.as_bytes());
-                            let encoded = decode_path(operand);
-                            let exists = |path: &str| {
-                                manifest
-                                    .entries
-                                    .binary_search_by(|entry| entry.path.as_str().cmp(path))
-                                    .is_ok()
-                            };
-                            if literal != operand
-                                && encode_path(&encoded) == operand
-                                && exists(operand)
-                            {
-                                ambiguous_directive |= exists(&literal);
-                                paths.insert(operand.to_owned());
-                            } else {
-                                paths.insert(literal);
-                            }
-                        }
+                let next = sentences.peek().copied().unwrap_or_default();
+                let pair = if incomplete {
+                    admitted_replacement(sentence, next)
+                } else {
+                    replacement_pair(sentence, next, false)
+                };
+                if let Some((old, replacement)) = pair {
+                    if replacement_pair(sentence, "", incomplete).is_none() {
+                        sentences.next();
                     }
-                    Err(()) => ambiguous_directive = true,
-                }
-                if let Some((old, replacement)) =
-                    replacement_pair(sentence, sentences.peek().copied().unwrap_or_default())
-                {
                     replacements.insert(replacement);
+                    unsupported |= incomplete && !distinctive(old);
                     if distinctive(old) && !selectors.iter().any(|(_, selector)| selector == old) {
                         if selectors.len() < MAX_LITERALS {
                             selectors.push((requirement, old.to_owned()));
@@ -445,8 +414,43 @@ impl Query {
                             excess_selectors = true;
                         }
                     }
+                    continue;
+                }
+
+                let operands = if incomplete {
+                    admitted_paths(sentence)
+                } else {
+                    edit_paths(sentence)
+                };
+                let Ok(operands) = operands else {
+                    unsupported |= incomplete;
+                    continue;
+                };
+                for operand in operands {
+                    let literal = encode_path(operand.as_bytes());
+                    let encoded = decode_path(operand);
+                    let exists = |path: &str| {
+                        manifest
+                            .entries
+                            .binary_search_by(|entry| entry.path.as_str().cmp(path))
+                            .is_ok()
+                    };
+                    if literal != operand && encode_path(&encoded) == operand && exists(operand) {
+                        unsupported |= incomplete && exists(&literal);
+                        paths.insert(operand.to_owned());
+                    } else {
+                        paths.insert(literal);
+                    }
                 }
             }
+        }
+        if incomplete && paths.is_empty() && selectors.is_empty() {
+            return Err(NO_CONTEXT.into());
+        }
+        if unsupported {
+            return Err(format!(
+                "{NO_CONTEXT}: ambiguous or unsupported edit directive"
+            ));
         }
         selectors.sort_by_key(|(requirement, literal)| Reverse((*requirement, literal.len())));
 
@@ -498,7 +502,6 @@ impl Query {
             selectors,
             words,
             excess_selectors,
-            ambiguous_directive,
         })
     }
 
@@ -564,10 +567,19 @@ impl Query {
 
 fn directive_line(line: &str) -> &str {
     let line = line.trim();
-    ["- ", "* ", "+ "]
+    let line = ["- ", "* ", "+ "]
         .iter()
         .find_map(|marker| line.strip_prefix(marker))
-        .unwrap_or(line)
+        .unwrap_or(line);
+    let number = line.bytes().take_while(u8::is_ascii_digit).count();
+    if number > 0 {
+        for marker in [". ", ") "] {
+            if let Some(rest) = line[number..].strip_prefix(marker) {
+                return rest.trim_start();
+            }
+        }
+    }
+    line.trim_start()
 }
 
 fn path_char(c: char) -> bool {
@@ -580,44 +592,343 @@ fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
         .map(|_| &text[prefix.len()..])
 }
 
-fn may_continue_file_list(line: &str) -> bool {
-    let line = line.strip_suffix('.').unwrap_or(line);
-    let (first, tail) = leading_quote(line).unwrap_or_else(|| {
-        let end = line
-            .find(|c: char| c.is_whitespace() || c == ',')
-            .unwrap_or(line.len());
-        line.split_at(end)
-    });
-    let tail = tail.trim_start();
-    let joins_list = |text| {
-        ["and ", "or "]
-            .iter()
-            .any(|join| strip_prefix_ci(text, join).is_some())
+// The read-first list is inert only when the whole suffix has the generated
+// record shape and every path/digest belongs to this manifest.
+fn generated_read_first(appendix: &str, manifest: &Manifest) -> bool {
+    let mut lines = appendix.lines();
+    let valid_entry = |line: &str| {
+        let line = line.strip_prefix("- ").ok_or(())?;
+        let (reference, identity) = line.rsplit_once(" (").ok_or(())?;
+        let identity = if reference == ".af/rules.md" {
+            identity
+                .strip_suffix(" — the project's standing rules")
+                .unwrap_or(identity)
+        } else {
+            identity
+        };
+        let digest = identity
+            .strip_suffix(" — supporting context")
+            .unwrap_or(identity)
+            .strip_suffix(')')
+            .ok_or(())?;
+        let path = match reference.split_once('#') {
+            Some((path, anchor)) if structural_label(anchor) => path,
+            Some(_) => return Err(()),
+            None => reference,
+        };
+        manifest
+            .get(path)
+            .filter(|entry| entry.kind != EntryKind::Symlink && entry.content == digest)
+            .map(|_| ())
+            .ok_or(())
     };
-    line.starts_with(',')
-        || joins_list(line)
-        || (first.contains(['.', '/', '%'])
-            && (tail.is_empty() || tail.starts_with(',') || joins_list(tail)))
+    lines.next().is_some_and(|line| valid_entry(line).is_ok())
+        && lines.all(|line| valid_entry(line).is_ok())
 }
 
-// Treat a file directive as a whole sentence. An unsupported separator or suffix invalidates
-// the list rather than letting its first operand stand for the full request.
-fn edit_paths(line: &str) -> Result<Vec<&str>, ()> {
-    let Some(rest) = [
-        "edit", "update", "change", "revise", "modify", "fix", "replace", "file:",
+fn admitted_replacement<'a>(line: &'a str, next: &'a str) -> Option<(&'a str, &'a str)> {
+    let direct = ["replace ", "change ", "current text: ", "old text: "]
+        .iter()
+        .any(|prefix| strip_prefix_ci(line, prefix).is_some());
+    if !direct {
+        let (subject, _, _) = quote_with_prefix(line)?;
+        let subject = strip_prefix_ci(subject, "the ").unwrap_or(subject);
+        let subject = strip_prefix_ci(subject, "current ")
+            .or_else(|| strip_prefix_ci(subject, "existing "))?;
+        let (description, predicate) = subject.trim_end().rsplit_once(' ')?;
+        let description = ["first ", "second ", "third ", "last "]
+            .into_iter()
+            .find_map(|ordinal| strip_prefix_ci(description, ordinal))
+            .unwrap_or(description);
+        let help_description = description
+            .split_once(" of ")
+            .is_some_and(|(unit, command)| {
+                editable_unit(unit)
+                    && command.strip_suffix(" --help").is_some_and(|command| {
+                        plain_description(&command.split_whitespace().collect::<Vec<_>>())
+                    })
+            });
+        if !(editable_unit(description) || help_description)
+            || !["is", "reads", "says"]
+                .iter()
+                .any(|verb| predicate.eq_ignore_ascii_case(verb))
+        {
+            return None;
+        }
+    }
+    replacement_pair(line, next, true)
+}
+
+fn editable_unit(word: &str) -> bool {
+    [
+        "description",
+        "heading",
+        "inscription",
+        "label",
+        "line",
+        "paragraph",
+        "phrase",
+        "section",
+        "sentence",
+        "text",
+        "title",
+        "word",
     ]
     .iter()
+    .any(|unit| word.eq_ignore_ascii_case(unit))
+}
+
+// Unlike ranking, admission must account for the entire clause. Parse each
+// operand independently, including a location operand anywhere in the list.
+fn admitted_paths(line: &str) -> Result<Vec<&str>, ()> {
+    let line = line.strip_suffix('.').unwrap_or(line);
+    if non_target_guidance(line) || admitted_replacement(line, "").is_some() {
+        return Ok(Vec::new());
+    }
+    let rest = edit_verb_tail(line, true).ok_or(())?;
+    let rest = rest.strip_prefix(':').unwrap_or(rest).trim_start();
+    let rest = strip_file_label(rest).unwrap_or(rest);
+    let both = strip_prefix_ci(rest, "both ");
+    let mut rest = both.unwrap_or(rest);
+    if strip_prefix_ci(line, "append ").is_some()
+        && let Some((description, location)) = rest.split_once(" to ")
+        && description.starts_with("the ")
+        && plain_description(&description.split_whitespace().collect::<Vec<_>>())
+    {
+        rest = location;
+    }
+    let mut paths = Vec::new();
+    loop {
+        let location = location_path(rest);
+        let operand = location.unwrap_or(rest);
+        let (path, tail) = file_operand(operand)?;
+        let mut tail = tail.trim_start();
+        if location.is_some()
+            || looks_like_path(path)
+            || operand.starts_with(|c| opens_quote(c, None))
+            || !paths.is_empty()
+        {
+            tail = after_purpose(tail);
+        }
+        paths.push(path);
+        if tail.is_empty() {
+            return if both.is_some() && paths.len() != 2 {
+                Err(())
+            } else {
+                Ok(paths)
+            };
+        }
+        rest = after_file_join(tail).ok_or(())?;
+    }
+}
+
+// Consume a narrow purpose clause without consuming the next operand or a location.
+fn after_purpose(tail: &str) -> &str {
+    let Some(purpose) = strip_prefix_ci(tail, "to ") else {
+        return tail;
+    };
+    let end = purpose
+        .match_indices([',', ' '])
+        .find(|&(index, _)| {
+            purpose[index..].starts_with(',') || purpose[index..].starts_with(" and ")
+        })
+        .map_or(purpose.len(), |(index, _)| index);
+    let mut words = purpose[..end].split_whitespace();
+    let action = words.next().unwrap_or_default();
+    let description: Vec<_> = words.collect();
+    match (action, description.as_slice()) {
+        ("fix" | "correct", ["typos" | "spelling" | "grammar"])
+        | ("clarify", ["directions" | "wording" | "instructions"]) => purpose[end..].trim_start(),
+        ("reflect", ["the", rest @ ..]) if plain_description(rest) => purpose[end..].trim_start(),
+        _ => tail,
+    }
+}
+
+fn plain_description(words: &[&str]) -> bool {
+    !words.is_empty()
+        && words.iter().all(|word| {
+            word.bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+                && !matches!(*word, "and" | "or" | "in" | "at" | "on" | "of" | "to")
+                && edit_verb_tail(word, true).is_none()
+        })
+}
+
+fn location_path(text: &str) -> Option<&str> {
+    let text = strip_prefix_ci(text, "the ")?;
+    let (description, path) = text
+        .match_indices(char::is_whitespace)
+        .find_map(|(index, _)| {
+            let tail = text[index..].trim_start();
+            let path = ["in ", "of ", "inside ", "within ", "on ", "at "]
+                .iter()
+                .find_map(|relation| strip_prefix_ci(tail, relation))?;
+            Some((&text[..index], path))
+        })?;
+    if !plain_description(&description.split_whitespace().collect::<Vec<_>>()) {
+        return None;
+    }
+    let path = path.trim_start();
+    Some(strip_prefix_ci(path, "the ").unwrap_or(path))
+}
+
+fn non_target_guidance(line: &str) -> bool {
+    if [
+        "Return a typed report",
+        "Use the Task requirements as the specification",
+    ]
+    .iter()
+    .any(|guidance| line.eq_ignore_ascii_case(guidance))
+    {
+        return true;
+    }
+    if let Some(value) = strip_prefix_ci(line, "Background: ") {
+        return leading_quote(value).is_some_and(|(_, tail)| tail.trim().is_empty());
+    }
+    let has_edit_verb = || {
+        line.split(|c: char| c.is_whitespace() || c == ',')
+            .any(|word| edit_verb_tail(word, true).is_some())
+    };
+    if line
+        .trim_start_matches('#')
+        .strip_prefix(' ')
+        .is_some_and(|heading| {
+            line.starts_with('#')
+                && heading
+                    .split_whitespace()
+                    .all(|word| !looks_like_path(word) && edit_verb_tail(word, true).is_none())
+        })
+        || line
+            .strip_prefix("This ")
+            .and_then(|text| text.split_once(" changes exactly one "))
+            .is_some_and(|(subject, unit)| {
+                plain_description(&subject.split_whitespace().collect::<Vec<_>>())
+                    && editable_unit(unit)
+            })
+        || ((line.starts_with("The ") && line.contains(" appears exactly "))
+            || line.ends_with(" are preserved")
+            || (line.starts_with("Run ") && line.ends_with(" checks")))
+            && !has_edit_verb()
+    {
+        return true;
+    }
+    if let Some(description) = ["Clarify the ", "Refresh the ", "Update the "]
+        .into_iter()
+        .find_map(|prefix| line.strip_prefix(prefix))
+    {
+        let words: Vec<_> = description.split_whitespace().collect();
+        if words.len() >= 2 && plain_description(&words) {
+            return true;
+        }
+        if let Some((subject, _)) = description.split_once(" to ")
+            && !subject.split_whitespace().any(looks_like_path)
+            && after_purpose(&description[subject.len() + 1..]).is_empty()
+        {
+            return true;
+        }
+        if line.starts_with("Clarify the ")
+            && let Some((unit, subject)) = description.split_once(" of ")
+            && editable_unit(unit)
+            && let Some((command, context)) = subject.split_once(" in its ")
+            && plain_description(&command.split_whitespace().collect::<Vec<_>>())
+            && matches!(context, "CLI help" | "command help" | "help text")
+        {
+            return true;
+        }
+    }
+    let Some(rest) = strip_prefix_ci(line, "Read ") else {
+        return false;
+    };
+    let Ok((_, tail)) = file_operand(rest) else {
+        return false;
+    };
+    let tail = tail.trim_start();
+    tail.is_empty()
+        || strip_prefix_ci(tail, "and review its ")
+            .and_then(leading_quote)
+            .is_some_and(|(_, end)| end.trim().is_empty())
+}
+
+fn strip_directive_modifiers(mut line: &str, incomplete: bool) -> &str {
+    if incomplete {
+        if let Some(rest) = strip_prefix_ci(line, "for ")
+            && let Some((purpose, clause)) = rest.split_once(',')
+            && plain_description(&purpose.split_whitespace().collect::<Vec<_>>())
+        {
+            line = clause.trim_start();
+        }
+        for prefix in [
+            "before the next release ",
+            "have the editor ",
+            "the editor needs to ",
+        ] {
+            if let Some(rest) = strip_prefix_ci(line, prefix) {
+                line = rest;
+                break;
+            }
+        }
+    }
+    while let Some(end) = line.find(|c: char| c.is_whitespace() || matches!(c, ',' | ':')) {
+        if let Some(rest) = strip_prefix_ci(line, "in addition") {
+            if rest.starts_with(|c: char| c.is_whitespace() || matches!(c, ',' | ':')) {
+                line =
+                    rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ':'));
+                continue;
+            }
+        }
+        let word = &line[..end];
+        let modifier = [
+            "also",
+            "then",
+            "please",
+            "next",
+            "additionally",
+            "independently",
+        ]
+        .iter()
+        .any(|modifier| word.eq_ignore_ascii_case(modifier));
+        let adverb = !incomplete
+            && word.len() > 2
+            && word.bytes().all(|byte| byte.is_ascii_alphabetic())
+            && word[word.len() - 2..].eq_ignore_ascii_case("ly");
+        if !modifier && !adverb {
+            break;
+        }
+        line =
+            line[end..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ':'));
+    }
+    line
+}
+
+fn edit_verb_tail(line: &str, incomplete: bool) -> Option<&str> {
+    [
+        "edit", "update", "change", "revise", "modify", "fix", "replace", "file:", "touch",
+        "remove", "delete", "create", "add", "rename", "refresh", "adjust", "correct", "rewrite",
+    ]
+    .into_iter()
+    .chain(
+        ["append", "insert", "amend", "reword", "format"]
+            .into_iter()
+            .filter(|_| incomplete),
+    )
     .find_map(|verb| {
         strip_prefix_ci(line, verb).filter(|tail| {
-            *verb == "file:"
+            verb == "file:"
                 || tail.is_empty()
                 || tail.starts_with(':')
                 || tail.starts_with(char::is_whitespace)
         })
-    }) else {
+    })
+}
+
+// A file list must consume the clause. Descriptive edits can name a file directly or as
+// the location of the edit, but an unrecognized suffix cannot silently discard an operand.
+fn edit_paths(line: &str) -> Result<Vec<&str>, ()> {
+    let line = line.strip_suffix('.').unwrap_or(line);
+    let Some(rest) = edit_verb_tail(line, false) else {
         return Ok(Vec::new());
     };
-    if replacement_pair(line, "").is_some() {
+    if replacement_pair(line, "", false).is_some() {
         return Ok(Vec::new());
     }
 
@@ -626,16 +937,10 @@ fn edit_paths(line: &str) -> Result<Vec<&str>, ()> {
     if rest.is_empty() {
         return Err(());
     }
-    let prefix = ["the files ", "files ", "the file ", "file "]
-        .iter()
-        .find_map(|prefix| strip_prefix_ci(rest, prefix));
+    let prefix = strip_file_label(rest);
     let explicit = colon || strip_prefix_ci(line, "file:").is_some() || prefix.is_some();
-    let operands = prefix.unwrap_or(rest);
-    let mut rest = operands.strip_suffix('.').unwrap_or(operands);
+    let rest = prefix.unwrap_or(rest);
 
-    let looks_like_path = |word: &str| {
-        word.contains('/') || word.trim_matches('.').contains('.') || word.contains('%')
-    };
     let mut words = rest.split_whitespace();
     let first = words.next().unwrap_or_default();
     let next = words.clone().next();
@@ -646,8 +951,24 @@ fn edit_paths(line: &str) -> Result<Vec<&str>, ()> {
         });
     let path_hint = words.any(|word| {
         let word = word.trim_matches(['\'', '"', '`', '‘', '’', '“', '”', ',', '.', ';']);
-        !word.ends_with('/') && looks_like_path(word)
+        !word.ends_with('/') && qualified_path(word)
     });
+    if !explicit && !single_operand && !list {
+        if let Ok((path, tail)) = file_operand(rest) {
+            if looks_like_path(path) || rest.starts_with(|c| opens_quote(c, None)) {
+                return if has_edit_description(tail.trim_start())
+                    && strip_prefix_ci(line, "rename").is_none()
+                {
+                    Ok(vec![path])
+                } else {
+                    file_list(rest)
+                };
+            }
+        }
+        if let Some(paths) = location_operands(rest) {
+            return paths;
+        }
+    }
     if !explicit
         && !single_operand
         && !list
@@ -660,49 +981,133 @@ fn edit_paths(line: &str) -> Result<Vec<&str>, ()> {
         return Ok(Vec::new());
     }
 
-    let mut paths = Vec::new();
-    loop {
-        let (path, tail) = if rest.starts_with(|c| opens_quote(c, None)) {
-            leading_quote(rest).ok_or(())?
-        } else {
-            let end = rest
-                .find(|c: char| c.is_whitespace() || c == ',')
-                .unwrap_or(rest.len());
-            let path = &rest[..end];
-            if !path
-                .chars()
-                .all(|c| path_char(c) || matches!(c, '%' | '+' | '@'))
-            {
-                return Err(());
+    file_list(rest)
+}
+
+fn strip_file_label(text: &str) -> Option<&str> {
+    ["the files ", "files ", "the file ", "file "]
+        .iter()
+        .find_map(|prefix| strip_prefix_ci(text, prefix))
+}
+
+fn looks_like_path(word: &str) -> bool {
+    qualified_path(word)
+        || (word.bytes().any(|byte| byte.is_ascii_uppercase())
+            && word.bytes().all(|byte| {
+                byte.is_ascii_uppercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+            }))
+}
+
+fn qualified_path(word: &str) -> bool {
+    word.contains(['/', '%']) || word.trim_matches('.').contains('.')
+}
+
+fn has_edit_description(tail: &str) -> bool {
+    ["to ", "by ", "so "]
+        .iter()
+        .any(|prefix| strip_prefix_ci(tail, prefix).is_some())
+}
+
+fn location_operands(mut text: &str) -> Option<Result<Vec<&str>, ()>> {
+    while !text.is_empty() {
+        if text.starts_with(|c| opens_quote(c, None)) {
+            text = leading_quote(text)?.1.trim_start();
+            continue;
+        }
+        let (word, tail) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        text = tail.trim_start();
+        if !["in", "of"].iter().any(|p| word.eq_ignore_ascii_case(p)) {
+            continue;
+        }
+        let quoted = text.starts_with(|c| opens_quote(c, None));
+        if let Ok((path, tail)) = file_operand(text) {
+            if quoted || qualified_path(path) {
+                return Some(if has_edit_description(tail.trim_start()) {
+                    Ok(vec![path])
+                } else {
+                    file_list(text)
+                });
             }
-            (path, &rest[end..])
-        };
-        if path.len() > 1024 || !is_valid_repo_path(path) {
+            if looks_like_path(path) {
+                return Some(Err(()));
+            }
+        }
+    }
+    None
+}
+
+fn file_operand(rest: &str) -> Result<(&str, &str), ()> {
+    let (path, tail) = if rest.starts_with(|c| opens_quote(c, None)) {
+        leading_quote(rest).ok_or(())?
+    } else {
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == ',')
+            .unwrap_or(rest.len());
+        let path = &rest[..end];
+        if !path
+            .chars()
+            .all(|c| path_char(c) || matches!(c, '%' | '+' | '@'))
+        {
             return Err(());
         }
+        (path, &rest[end..])
+    };
+    if path.len() > 1024 || !is_valid_repo_path(path) {
+        return Err(());
+    }
+    Ok((path, tail))
+}
+
+fn file_list(mut rest: &str) -> Result<Vec<&str>, ()> {
+    let mut paths = Vec::new();
+    loop {
+        let (path, tail) = file_operand(rest)?;
         paths.push(path);
         let tail = tail.trim_start();
         if tail.is_empty() {
             return Ok(paths);
         }
-        rest = if let Some(after_comma) = tail.strip_prefix(',') {
-            let after_comma = after_comma.trim_start();
-            strip_prefix_ci(after_comma, "and ").unwrap_or(after_comma)
-        } else {
-            strip_prefix_ci(tail, "and ").ok_or(())?
-        };
-        rest = rest.trim_start();
+        rest = after_file_join(tail).ok_or(())?;
     }
 }
 
-fn split_sentence(line: &str) -> (&str, &str) {
+fn after_file_join(tail: &str) -> Option<&str> {
+    if let Some(rest) = tail.strip_prefix(',') {
+        let rest = rest.trim_start();
+        return Some(strip_prefix_ci(rest, "and ").unwrap_or(rest).trim_start());
+    }
+    strip_prefix_ci(tail, "and ").map(str::trim_start)
+}
+
+fn split_sentence(line: &str, incomplete: bool) -> (&str, &str) {
+    let edit_clause = edit_verb_tail(line, incomplete).is_some();
     let mut rest = line;
     let mut previous = None;
     'scan: loop {
         for (index, c) in rest.char_indices() {
-            if c == '.' && rest[index + 1..].starts_with(char::is_whitespace) {
-                let end = line.len() - rest.len() + index + 1;
-                return (&line[..end], line[end..].trim_start());
+            let start = line.len() - rest.len() + index;
+            let tail = &rest[index + c.len_utf8()..];
+            if c == '.' && tail.starts_with(char::is_whitespace) {
+                return (&line[..start + 1], tail.trim_start());
+            }
+            if c == ';'
+                || (matches!(c, '!' | '?')
+                    && (tail.starts_with(char::is_whitespace) || incomplete && tail.is_empty()))
+            {
+                return (line[..start].trim_end(), tail.trim_start());
+            }
+            let coordinated = match c {
+                ',' if edit_clause => Some(tail.trim_start()),
+                c if c.is_whitespace() && edit_clause => strip_prefix_ci(tail, "and "),
+                _ => None,
+            };
+            if let Some(next) = coordinated {
+                let next = strip_prefix_ci(next, "and ").unwrap_or(next);
+                if edit_verb_tail(strip_directive_modifiers(next, incomplete), incomplete)
+                    .is_some_and(|operand| !operand.trim().is_empty())
+                {
+                    return (line[..start].trim_end(), next);
+                }
             }
             if opens_quote(c, previous) {
                 if let Some((_, tail)) = leading_quote(&rest[index..]) {
@@ -718,7 +1123,12 @@ fn split_sentence(line: &str) -> (&str, &str) {
     }
 }
 
-fn replacement_pair<'a>(line: &'a str, next: &'a str) -> Option<(&'a str, &'a str)> {
+fn replacement_value(text: &str, strict: bool) -> Option<&str> {
+    let (value, tail) = leading_quote(text)?;
+    (!strict || matches!(tail.trim(), "" | ".")).then_some(value)
+}
+
+fn replacement_pair<'a>(line: &'a str, next: &'a str, strict: bool) -> Option<(&'a str, &'a str)> {
     if let Some(rest) =
         strip_prefix_ci(line, "current text: ").or_else(|| strip_prefix_ci(line, "old text: "))
     {
@@ -728,7 +1138,10 @@ fn replacement_pair<'a>(line: &'a str, next: &'a str) -> Option<(&'a str, &'a st
         } else {
             tail.trim_start()
         };
-        let (new, _) = leading_quote(strip_prefix_ci(replacement, "replacement: ")?.trim_start())?;
+        let new = replacement_value(
+            strip_prefix_ci(replacement, "replacement: ")?.trim_start(),
+            strict,
+        )?;
         return Some((old, new));
     }
 
@@ -769,7 +1182,7 @@ fn replacement_pair<'a>(line: &'a str, next: &'a str) -> Option<(&'a str, &'a st
     }
     let new = strip_prefix_ci(next, "replace it with ")
         .or_else(|| strip_prefix_ci(next, "change it to "))?;
-    let (new, _) = leading_quote(new.trim_start())?;
+    let new = replacement_value(new.trim_start(), strict)?;
     Some((old, new))
 }
 
@@ -857,20 +1270,27 @@ fn opens_quote(c: char, previous: Option<char>) -> bool {
         })
 }
 
-fn collect_prose(value: Value, prose: &mut Vec<String>) {
+fn structural_label(label: &str) -> bool {
+    !label.is_empty()
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn collect_prose(value: Value, prose: &mut Vec<String>, require_labels: bool) -> bool {
     match value {
-        Value::String(text) => prose.push(text),
-        Value::Array(values) => {
-            for value in values {
-                collect_prose(value, prose);
-            }
+        Value::String(text) => {
+            prose.push(text);
+            true
         }
-        Value::Object(fields) => {
-            for value in fields.into_values() {
-                collect_prose(value, prose);
-            }
-        }
-        _ => {}
+        Value::Array(values) => values
+            .into_iter()
+            .all(|value| collect_prose(value, prose, require_labels)),
+        Value::Object(fields) => fields.into_iter().all(|(label, value)| {
+            (!require_labels || structural_label(&label))
+                && collect_prose(value, prose, require_labels)
+        }),
+        _ => true,
     }
 }
 
@@ -898,25 +1318,27 @@ mod tests {
             replacement_pair(
                 "Current text: ‘The team's cabinet is locked’",
                 "Replacement: \"The cabinet is open\"",
+                true,
             ),
             Some(("The team's cabinet is locked", "The cabinet is open"))
         );
         assert_eq!(
             replacement_pair(
                 "Replace 'Don't close the hatch' with 'Keep the hatch open'",
-                ""
+                "",
+                true,
             ),
             Some(("Don't close the hatch", "Keep the hatch open"))
         );
         assert_eq!(next_quote("User's profile and team's settings"), None);
         assert_eq!(next_quote("User’s profile and teams’ settings"), None);
         assert_eq!(
-            replacement_pair("Change \"requested\" to \"ready\"", ""),
+            replacement_pair("Change \"requested\" to \"ready\"", "", true),
             Some(("requested", "ready"))
         );
         assert!(!distinctive("requested"));
         assert!(
-            edit_paths("Change \"draft.md\" to \"ready.md\"")
+            admitted_paths("Change \"draft.md\" to \"ready.md\"")
                 .unwrap()
                 .is_empty()
         );

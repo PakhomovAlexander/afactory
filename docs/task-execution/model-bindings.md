@@ -162,6 +162,13 @@ through recovery. The refusal's diagnostic keeps the reason the Worker failed wi
 identities. See
 [ADR-0088](../adr/0088-retain-native-billing-completeness-with-task-usage.md).
 
+A certified adapter receives the lesser of its per-invocation ceiling and the remaining
+Attempt reservation on each call, including transient retries and metered format repairs.
+Reported charges above that allowance refuse the reply and stay in the accounting record.
+With incomplete usage on a first malformed reply, format repair requires the Task Store to
+commit both ceilings before dispatch. A prior retry makes this capped repair unavailable.
+See the [format repair decision](../adr/2026-12-05-charge-certified-ceilings-before-format-repair.md).
+
 Generic Claude Task returns also account for an optional per-model usage breakdown, without
 adding its overlapping top-level summary twice. A breakdown that no top-level billed counter
 exceeds is the complete bill: Claude Code 2.1.285 counts requests there that its top-level

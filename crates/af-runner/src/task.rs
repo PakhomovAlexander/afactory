@@ -758,13 +758,57 @@ pub enum WorkerAccess {
     ExecuteChecks,
     /// Edit files inside the sandbox; the kernel captures the sealed tree as the candidate.
     WriteSource,
+    /// Kimi's confined source editor with a kernel-selected change note destination.
+    WriteSourceWithChangelog(ChangelogDestination),
     /// Edit files and run a shell inside the sandbox, so the Worker can format, lint and test
     /// what it wrote. The kernel captures the sealed tree as the candidate, minus the scratch a
     /// shell leaves: anything added beneath a top-level name the source did not have.
     WriteSourceWithShell,
 }
 
+/// Host authority carried outside the rendered Worker request and model reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangelogDestination([u8; 64]);
+
+impl ChangelogDestination {
+    /// The installed convention already present in captured source-only Worker packages.
+    pub fn declared_by(package_instructions: &str) -> bool {
+        const DECLARATION: &str = "- One change note as a new file under `changelog.d/<topic>.md`";
+        package_instructions.lines().any(|line| {
+            line.strip_prefix(DECLARATION)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', '.', ';']))
+        })
+    }
+
+    pub fn path(self) -> String {
+        let topic = std::str::from_utf8(&self.0).expect("ASCII digest");
+        format!("changelog.d/task-{topic}.md")
+    }
+}
+
 impl WorkerAccess {
+    /// Bind the change note convention from the captured package, before domain guidance or
+    /// model output can contribute text. The Task and node keep the name stable across retries.
+    pub fn for_model(
+        self,
+        provider: &str,
+        task_run_id: &str,
+        node: &str,
+        package_instructions: &str,
+    ) -> Self {
+        if self != Self::WriteSource
+            || provider != "kimi"
+            || !ChangelogDestination::declared_by(package_instructions)
+        {
+            return self;
+        }
+        let id = af_store::content_id(&serde_json::json!(["task-changelog", task_run_id, node]))
+            .expect("strings have canonical JSON identities");
+        Self::WriteSourceWithChangelog(ChangelogDestination(
+            id.as_bytes()[7..].try_into().expect("SHA-256 hex digest"),
+        ))
+    }
+
     /// Whether the adapter must let the process write inside its sandbox root.
     pub fn writes_sandbox(self) -> bool {
         !matches!(self, Self::ReadOnly)
@@ -789,6 +833,10 @@ impl RemainingTokenAllowance {
     }
     pub fn tokens(self) -> u64 {
         self.0
+    }
+
+    pub fn bounded_by(self, ceiling: Option<std::num::NonZeroU64>) -> Self {
+        ceiling.map_or(self, |limit| Self(self.0.min(limit.get())))
     }
 }
 
@@ -948,6 +996,29 @@ pub trait WorkerModelAdapter: Send + Sync {
 }
 
 impl ModelWorkerReturn {
+    /// Refuse a response that violated its certified allowance while retaining reported usage.
+    pub fn enforce_certified_allowance(
+        &mut self,
+        ceiling: Option<std::num::NonZeroU64>,
+        allowance: RemainingTokenAllowance,
+    ) {
+        if ceiling.is_some()
+            && self
+                .usage
+                .iter()
+                .chain(
+                    self.usage_observation
+                        .iter()
+                        .filter_map(|o| o.reported_usage.as_ref()),
+                )
+                .any(|usage| usage.chargeable_tokens.get() > u128::from(allowance.tokens()))
+        {
+            self.message = Err("Worker exceeded the certified invocation allowance".into());
+            self.notes.transient = None;
+            self.native_failure = None;
+        }
+    }
+
     pub fn failed(error: RunnerError) -> Self {
         Self {
             usage_observation: None,
