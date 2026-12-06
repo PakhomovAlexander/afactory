@@ -198,6 +198,24 @@ enum Stop {
     OptionalExpired(u64),
 }
 
+impl Stop {
+    fn priority(&self) -> u8 {
+        match self {
+            Self::AmbiguousEffect(_) => 3,
+            Self::Terminal {
+                code: Some(FailureCode::Budget),
+                ..
+            } => 2,
+            Self::OptionalExpired(_)
+            | Self::Terminal {
+                code: Some(FailureCode::Connector(_)),
+                ..
+            } => 0,
+            Self::Terminal { .. } | Self::Invalid(_) => 1,
+        }
+    }
+}
+
 enum FailureCode {
     Diagnostic(String),
     Connector(String),
@@ -205,6 +223,14 @@ enum FailureCode {
 }
 
 type StepResult<T> = std::result::Result<T, Stop>;
+
+fn finish_cleanup(primary: StepResult<()>, cleanup: StepResult<()>) -> StepResult<()> {
+    match (primary, cleanup) {
+        (Err(primary), Err(cleanup)) if cleanup.priority() > primary.priority() => Err(cleanup),
+        (Err(primary), _) => Err(primary),
+        (Ok(()), cleanup) => cleanup,
+    }
+}
 
 impl From<Failure> for Stop {
     fn from(value: Failure) -> Self {
@@ -337,14 +363,8 @@ impl<'a> Execution<'a> {
             }
         }
         self.in_hook = false;
-        if matches!(result, Err(Stop::AmbiguousEffect(_))) {
-            return result.map(|_| ());
-        }
-        if let Some(error) = cleanup_error {
-            return Err(error);
-        }
-        self.check_limits()?;
-        result?;
+        let cleanup_result = cleanup_error.map_or_else(|| self.check_limits(), Err);
+        finish_cleanup(result.map(|_| ()), cleanup_result)?;
         self.report.outputs = scope.remove("$outputs").map_or_else(Object::new, object);
         Ok(())
     }
@@ -798,4 +818,66 @@ pub(super) fn scaffold(ir: &Ir) -> Object {
             (selectors::template(&plan, op).replace("#*", ""), fields)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_result_preserves_the_first_error_at_the_highest_priority() {
+        let connector = || failed(FailureCode::Connector("transient".into()), "connector");
+        let diagnostic = || denied("E0804", "primary diagnostic");
+        let ambiguity = || Stop::AmbiguousEffect("cleanup frame".into());
+
+        assert!(finish_cleanup(Ok(()), Ok(())).is_ok());
+        for (primary, cleanup) in [(Ok(()), Err(connector())), (Err(connector()), Ok(()))] {
+            assert!(matches!(
+                finish_cleanup(primary, cleanup),
+                Err(Stop::Terminal {
+                    code: Some(FailureCode::Connector(code)),
+                    ..
+                }) if code == "transient"
+            ));
+        }
+        for cleanup in [
+            connector(),
+            Stop::OptionalExpired(10),
+            Stop::Invalid(fail("E0803", "cleanup error")),
+        ] {
+            assert!(matches!(
+                finish_cleanup(Err(diagnostic()), Err(cleanup)),
+                Err(Stop::Terminal {
+                    code: Some(FailureCode::Diagnostic(code)),
+                    detail: Some(detail),
+                    ..
+                }) if code == "E0804" && detail == "primary diagnostic"
+            ));
+        }
+        assert!(matches!(
+            finish_cleanup(Err(connector()), Err(diagnostic())),
+            Err(Stop::Terminal {
+                code: Some(FailureCode::Diagnostic(code)),
+                ..
+            }) if code == "E0804"
+        ));
+        assert!(matches!(
+            finish_cleanup(Err(diagnostic()), Err(denied("E0701", "budget"))),
+            Err(Stop::Terminal {
+                code: Some(FailureCode::Budget),
+                ..
+            })
+        ));
+        assert!(matches!(
+            finish_cleanup(Err(denied("E0701", "budget")), Err(ambiguity())),
+            Err(Stop::AmbiguousEffect(frame)) if frame == "cleanup frame"
+        ));
+        assert!(matches!(
+            finish_cleanup(
+                Err(Stop::AmbiguousEffect("primary frame".into())),
+                Err(ambiguity())
+            ),
+            Err(Stop::AmbiguousEffect(frame)) if frame == "primary frame"
+        ));
+    }
 }

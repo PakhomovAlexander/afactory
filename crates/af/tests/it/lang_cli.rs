@@ -9,6 +9,8 @@ const MISSING: &str = include_str!("../../../afl-ir/tests/fixtures/missing-autho
 #[test]
 fn frozen_workflows_reach_the_public_stage_one_boundary() {
     let dir = tempfile::tempdir().unwrap();
+    let diagnostics = validator("afl-diagnostics-v1.json");
+    let compilation = validator("afl-compilation-v2.json");
     for (name, source, supported) in [
         (
             "af-dev-issue",
@@ -34,15 +36,33 @@ fn frozen_workflows_reach_the_public_stage_one_boundary() {
     ] {
         let file = format!("{name}.afl");
         std::fs::write(dir.path().join(&file), source).unwrap();
-        let output = lang(dir.path(), &["compile", &file, "--json"]);
-        if supported {
-            let compiled: Value = serde_json::from_str(&success(output)).unwrap();
-            valid(&validator("afl-compilation-v2.json"), &compiled);
-        } else {
-            assert_eq!(output.status.code(), Some(1), "{name}: {}", err(&output));
-            let diagnostic: Value = serde_json::from_str(&out(&output)).unwrap();
-            valid(&validator("afl-diagnostics-v1.json"), &diagnostic);
-            assert_eq!(diagnostic["diagnostics"][0]["code"], "E0901", "{name}");
+        let mut expected_diagnostics = None;
+        for verb in ["check", "validate", "compile"] {
+            let output = lang(dir.path(), &[verb, &file, "--json"]);
+            let context = format!("{verb} {name}");
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(!supported)),
+                "{context}: {} {}",
+                err(&output),
+                out(&output)
+            );
+            let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+            if supported && verb == "compile" {
+                valid(&compilation, &document);
+                continue;
+            }
+            valid(&diagnostics, &document);
+            if supported {
+                assert_eq!(document["diagnostics"], serde_json::json!([]), "{context}");
+            } else {
+                assert_eq!(document["diagnostics"][0]["code"], "E0901", "{context}");
+            }
+            assert_eq!(
+                *expected_diagnostics.get_or_insert_with(|| document.clone()),
+                document,
+                "{context}"
+            );
         }
     }
 }
@@ -469,6 +489,17 @@ fn package_closure_is_anchored_and_refuses_missing_changed_or_linked_inputs() {
         &QUICKSTART[6..]
     );
     std::fs::write(workspace.join("quick.afl"), &with_import).unwrap();
+    for verb in ["check", "validate", "compile"] {
+        let output = lang(root, &[verb, "workflow/quick.afl", "--json"]);
+        assert_eq!(output.status.code(), Some(3), "{verb}: {}", out(&output));
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(document["schema"], "af/error@2");
+        assert!(
+            out(&output).contains("pkg/package.toml"),
+            "{verb}: {}",
+            out(&output)
+        );
+    }
     let bytes = b"fixture artifact";
     let hex = sha256_hex(bytes);
     let manifest = format!(

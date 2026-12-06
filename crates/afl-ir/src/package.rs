@@ -230,14 +230,7 @@ pub fn load(file: &Path, mode: LockMode<'_>) -> Result<LoadedSource> {
     };
     let file = file.to_string_lossy();
     let source_mode = match mode {
-        LockMode::Compile => SourceMode::Verify {
-            file: &file,
-            stage_boundary: true,
-        },
-        LockMode::Check => SourceMode::Verify {
-            file: &file,
-            stage_boundary: false,
-        },
+        LockMode::Compile | LockMode::Check => SourceMode::Verify { file: &file },
         LockMode::Generate => SourceMode::Generate,
         LockMode::Pinned(_) => SourceMode::Closure,
     };
@@ -335,7 +328,7 @@ enum Files<'a> {
 #[derive(Clone, Copy)]
 enum SourceMode<'a> {
     Generate,
-    Verify { file: &'a str, stage_boundary: bool },
+    Verify { file: &'a str },
     Closure,
 }
 
@@ -366,27 +359,29 @@ fn resolve(files: Files<'_>, source: String, mode: SourceMode<'_>) -> Result<Loa
     let mut resolved_imports = BTreeMap::new();
     match afl_lang::parse(&source) {
         Ok(program) => {
-            if let SourceMode::Verify {
-                file,
-                stage_boundary: true,
-            } = mode
-            {
-                // Package locks still gate every supported source. Stage 1 can
-                // reject recognized deferred syntax without loading its packages.
-                crate::compiler::check_rc1(&program).map_err(|error| diagnose(file, error))?;
-            }
-            for decl in program.declarations {
-                let DeclarationKind::Import { specifier, .. } = decl.kind else {
+            // A deferred workflow can refer to local packages that Stage 1
+            // cannot use. Keep lock and configuration admission in front of
+            // lowering when no local descriptor needs to be opened.
+            let mut verify_before_local_import = match mode {
+                SourceMode::Verify { file } => Some(file),
+                _ => None,
+            };
+            for decl in &program.declarations {
+                let DeclarationKind::Import { specifier, .. } = &decl.kind else {
                     continue;
                 };
                 let spec: String = serde_json::from_str(specifier.kind)
                     .map_err(|error| package_error(format!("invalid import: {error}")))?;
-                if spec.starts_with("./") {
-                    let selector = resolver.local(&Relative::import(&spec)?)?;
-                    imports.insert(spec.clone(), selector.clone());
-                    resolved_imports.insert(spec, selector);
-                } else if spec.starts_with("@ext/") {
-                    let selector = resolver.by_selector(&spec)?;
+                if spec.starts_with("./") || spec.starts_with("@ext/") {
+                    if let Some(file) = verify_before_local_import.take() {
+                        crate::compiler::check_rc1(&program)
+                            .map_err(|error| diagnose(file, error))?;
+                    }
+                    let selector = if spec.starts_with("./") {
+                        resolver.local(&Relative::import(&spec)?)?
+                    } else {
+                        resolver.by_selector(&spec)?
+                    };
                     imports.insert(spec.clone(), selector.clone());
                     resolved_imports.insert(spec, selector);
                 } else if catalog::known_package(&spec) {
@@ -400,7 +395,7 @@ fn resolve(files: Files<'_>, source: String, mode: SourceMode<'_>) -> Result<Loa
         }
         Err(error) if generating => return Err(package_error(error.message)),
         Err(error) => {
-            if let SourceMode::Verify { file, .. } = mode {
+            if let SourceMode::Verify { file } = mode {
                 return Err(diagnose(file, crate::parse_error(error)));
             }
         }

@@ -475,9 +475,11 @@ impl ParallelResults {
                     } => true,
                     _ => fail_fast,
                 };
-                if self.error.as_ref().is_none_or(|previous| {
-                    Self::error_priority(&error) > Self::error_priority(previous)
-                }) {
+                if self
+                    .error
+                    .as_ref()
+                    .is_none_or(|previous| error.priority() > previous.priority())
+                {
                     self.error = Some(error);
                 }
                 return stop_scheduling;
@@ -485,22 +487,6 @@ impl ParallelResults {
         };
         self.values.insert(name, value);
         false
-    }
-
-    fn error_priority(error: &Stop) -> u8 {
-        match error {
-            Stop::AmbiguousEffect(_) => 3,
-            Stop::Terminal {
-                code: Some(FailureCode::Budget),
-                ..
-            } => 2,
-            Stop::OptionalExpired(_)
-            | Stop::Terminal {
-                code: Some(FailureCode::Connector(_)),
-                ..
-            } => 0,
-            Stop::Terminal { .. } | Stop::Invalid(_) => 1,
-        }
     }
 
     fn finish(self) -> StepResult<Value> {
