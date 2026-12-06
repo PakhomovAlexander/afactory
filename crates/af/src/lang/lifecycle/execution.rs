@@ -602,7 +602,82 @@ fn read_clock(utc_error_ms: u32) -> reducer::Result<ClockEvidence> {
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn read_clock(utc_error_ms: u32) -> reducer::Result<ClockEvidence> {
+    use nix::time::{ClockId, clock_gettime};
+
+    let boot_id = macos_boot_id()?;
+    // Darwin's CLOCK_MONOTONIC_RAW includes sleep and is unaffected by frequency adjustments.
+    let boot = clock_gettime(ClockId::from_raw(nix::libc::CLOCK_MONOTONIC_RAW))
+        .map_err(|_| reducer::Error::Deadline)?;
+    let boot_ms = u64::try_from(boot.tv_sec())
+        .ok()
+        .and_then(|seconds| seconds.checked_mul(1_000))
+        .and_then(|ms| {
+            let nanos = u64::try_from(boot.tv_nsec()).ok()?;
+            if nanos >= 1_000_000_000 {
+                return None;
+            }
+            ms.checked_add(nanos / 1_000_000)
+        })
+        .ok_or(reducer::Error::Deadline)?;
+    let utc_upper_ms = super::now()
+        .ok()
+        .and_then(|ms| ms.checked_add(i64::from(utc_error_ms)))
+        .ok_or(reducer::Error::Deadline)?;
+    Ok(ClockEvidence {
+        boot_id,
+        boot_ms,
+        utc_upper_ms,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_boot_id() -> reducer::Result<String> {
+    use std::{
+        process::Command,
+        time::{Duration, Instant},
+    };
+
+    let mut command = Command::new("/usr/sbin/sysctl");
+    command.args(["-n", "kern.bootsessionuuid"]).env_clear();
+    let output = af_process::run_supervised_captured_bounded_until(
+        &mut command,
+        None,
+        Instant::now() + Duration::from_secs(2),
+        af_process::ExitPolicy::KillProcessGroup,
+        None,
+        128,
+    )
+    .into_result()
+    .map_err(|_| reducer::Error::Deadline)?;
+    if !output.status.success() || output.truncation.is_truncated() || output.stderr_held {
+        return Err(reducer::Error::Deadline);
+    }
+    parse_macos_boot_id(&output.stdout)
+}
+
+#[cfg(target_os = "macos")]
+fn parse_macos_boot_id(bytes: &[u8]) -> reducer::Result<String> {
+    let uuid = std::str::from_utf8(bytes)
+        .map_err(|_| reducer::Error::Deadline)?
+        .trim();
+    if uuid.len() != 36
+        || !uuid.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+        || uuid == "00000000-0000-0000-0000-000000000000"
+    {
+        return Err(reducer::Error::Deadline);
+    }
+    Ok(uuid.to_ascii_lowercase())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn read_clock(_utc_error_ms: u32) -> reducer::Result<ClockEvidence> {
     Err(reducer::Error::Deadline)
 }
@@ -612,6 +687,70 @@ mod tests {
     use super::*;
     use afl_engine::publication::{MERGE, OPEN};
     use serde_json::json;
+
+    #[test]
+    fn clock_rejects_invalid_calibration() {
+        for (max_slew_ppm, utc_error_ms) in [(101, 25), (100, 0)] {
+            let calibration = ClockCalibration {
+                max_slew_ppm,
+                utc_error_ms,
+            };
+            assert!(matches!(
+                calibration.read(100),
+                Err(reducer::Error::Deadline)
+            ));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_boot_id_rejects_invalid_evidence() {
+        assert_eq!(
+            parse_macos_boot_id(b"01234567-89AB-4DEF-8123-456789ABCDEF\n").unwrap(),
+            "01234567-89ab-4def-8123-456789abcdef"
+        );
+        for bytes in [
+            b"".as_slice(),
+            b"\xff",
+            b"------------------------------------",
+            b"012345678-9AB-4DEF-8123-456789ABCDEF",
+            b"00000000-0000-0000-0000-000000000000",
+        ] {
+            assert!(matches!(
+                parse_macos_boot_id(bytes),
+                Err(reducer::Error::Deadline)
+            ));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_clock_samples_keep_boot_identity_and_advance() {
+        use std::time::{Duration, Instant};
+
+        let calibration = ClockCalibration {
+            max_slew_ppm: 100,
+            utc_error_ms: 25,
+        };
+        let utc_before = super::super::now().ok().unwrap();
+        let started = Instant::now();
+        let first = calibration.read(100).unwrap();
+        let interval = Duration::from_millis(25);
+        std::thread::sleep(interval);
+        let second = calibration.read(100).unwrap();
+        let elapsed = started.elapsed();
+        let utc_after = super::super::now().ok().unwrap();
+
+        assert!(!first.boot_id.is_empty());
+        assert_eq!(first.boot_id, second.boot_id);
+        assert!(first.boot_ms > 0);
+        let boot_elapsed_ms = u128::from(second.boot_ms.checked_sub(first.boot_ms).unwrap());
+        assert!((interval.as_millis() - 1..=elapsed.as_millis() + 1).contains(&boot_elapsed_ms));
+        let error = i64::from(calibration.utc_error_ms);
+        assert!(first.utc_upper_ms >= utc_before + error);
+        assert!(second.utc_upper_ms >= first.utc_upper_ms);
+        assert!(second.utc_upper_ms <= utc_after + error);
+    }
 
     #[test]
     fn publication_pins_match_the_execution_schema() {

@@ -325,7 +325,7 @@ root = "{}"
         )
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn signed_args<'a>(pin: &'a str, challenge: &'a Value, proof: &'a str) -> [&'a str; 10] {
         [
             "start",
@@ -340,6 +340,72 @@ root = "{}"
             proof,
         ]
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_clock_allows_signed_configured_host_to_reach_local_dispatch() {
+    let f = Fixture::new();
+    let mut trust: toml::Table =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("trust.toml")).unwrap()).unwrap();
+    trust.remove("root_signatures");
+    trust.remove("policy_admin_signatures");
+    let review = "@af/review@1";
+    let operation = "@af/review@1.summarize_reviews@1";
+    trust["packages"].as_table_mut().unwrap().insert(
+        review.into(),
+        toml::Value::try_from(json!({
+            "allowed_ops": ["summarize_reviews"],
+            "allowed_effect_classes": ["read_only"]
+        }))
+        .unwrap(),
+    );
+    trust["workflows"]["unavailable"]["allowed_ops"] =
+        toml::Value::try_from(json!([operation])).unwrap();
+    f.sign_trust(&toml::to_string(&trust).unwrap());
+
+    let mut host = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
+    host.push_str(
+        "\n[execution.clock]\nmax_slew_ppm = 100\nutc_error_ms = 25\n\
+         [execution.run_ceiling]\ncost_microusd = 0\ntokens = 0\n",
+    );
+    f.write("host.toml", &host);
+    f.write(
+        "inputs.json",
+        &json!({ "diff_digest": format!("sha256:{}", "b".repeat(64)) }).to_string(),
+    );
+    let pin = f.pin(
+        r#"afl 1
+import "@af/review@1" as rev
+workflow unavailable {
+  inputs { diff_digest: Digest }
+  limits { max_wall: 5m, max_active_wall: 4m }
+  step panel = call rev.summarize_reviews@1(
+    findings: []
+    optional_findings: none
+    diff_digest: in.diff_digest
+    timeout: 1m
+  )
+  outputs { panel: panel }
+}
+"#,
+        false,
+    );
+    let challenge = f.requester_challenge(&pin);
+    let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+    let preimage: Value = serde_json::from_str(canonical).unwrap();
+    assert!(
+        preimage["run"]["run_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("run-exec-")
+    );
+    let proof = sign(&f.starter, canonical.as_bytes());
+    let status = f.json(&Fixture::signed_args(&pin, &challenge, &proof), 1, None);
+    assert_eq!(
+        status["reason"],
+        "invalid five required review reports in AFL execution"
+    );
 }
 
 #[test]

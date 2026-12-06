@@ -158,8 +158,9 @@ the requested trust file.
 
 ## Executing compiled workflows
 
-On Linux, the CLI can use an optional `execution` table in the root-controlled
-host admission file. `execution.clock` attests a calibrated `utc_error_ms` upper
+On Linux and macOS, the CLI can use an optional `execution` table in the root-controlled
+host admission file. On macOS, the host samples the sleep-aware `CLOCK_MONOTONIC_RAW` clock
+and reads the kernel boot-session UUID. `execution.clock` attests a calibrated `utc_error_ms` upper
 bound and a `max_slew_ppm` no greater than the pinned environment's allowance.
 `execution.run_ceiling` supplies the run's `cost_microusd` and `tokens` ceilings.
 Each `execution.connectors` entry is keyed by a compiled operation ID and
