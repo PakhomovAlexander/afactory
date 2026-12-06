@@ -139,6 +139,24 @@ minimum_quorum = 1
 required_groups = []
 protected_paths = []
 
+[workflows.review_fixture]
+repositories = ["{REPO}"]
+allowed_ops = ["@std/agent@1.run@1", "@std/exec@1.run@1", "@af/git@1.seal_snapshot@1", "@af/review@1.summarize_reviews@1", "@af/review@1.evaluate_gate@1", "@af/review@1.verify_goal@1"]
+allow_self_approval = false
+quorum_group = "maintainers"
+minimum_quorum = 1
+required_groups = []
+protected_group = "ci_owners"
+protected_paths = ["policy/**"]
+
+[packages."@af/review@1"]
+allowed_ops = ["summarize_reviews", "evaluate_gate", "verify_goal"]
+allowed_effect_classes = ["pure"]
+
+[packages."@std/exec@1"]
+allowed_ops = ["run"]
+allowed_effect_classes = ["sandbox_exec"]
+
 [packages."@std/agent@1"]
 allowed_ops = ["run"]
 allowed_effect_classes = ["sandbox_exec"]
@@ -148,8 +166,8 @@ allowed_ops = ["send"]
 allowed_effect_classes = ["idempotent_notify"]
 
 [packages."@af/git@1"]
-allowed_ops = ["open_pr", "tag", "merge"]
-allowed_effect_classes = ["reconcilable_mutation"]
+allowed_ops = ["open_pr", "tag", "merge", "seal_snapshot"]
+allowed_effect_classes = ["reconcilable_mutation", "sandbox_exec"]
 protected_paths = [".github/**", "build.rs", ".cargo/**"]
 "#,
             pubkey(&self.owner),

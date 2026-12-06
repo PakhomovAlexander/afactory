@@ -4,11 +4,12 @@ use afl_engine::reducer::{
     Error as ReduceError, Outcome as RunOutcome, Program, Result,
     execution::{
         Adapter, Allowance, Call, ClockEvidence, DecisionResponse, DispatchKind, ExecutionPolicy,
-        Host, Observation, OperationPin,
+        Host, Observation, OperationPin, builtin_review,
     },
 };
 use afl_engine::storage::EffectRequest;
 use afl_ir::package::{self, LockMode};
+use sha2::Digest as _;
 use std::{
     cell::Cell,
     fs::{self, OpenOptions},
@@ -240,6 +241,9 @@ impl Host for TestHost<'_> {
 
 impl Adapter for TestHost<'_> {
     fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> Result<Value> {
+        if let Some(mode) = self.mode.strip_prefix("review-") {
+            return review_response(call, mode);
+        }
         if call.operation == PROVIDER {
             assert_eq!(call.provider, Some("local"));
             assert_eq!(call.pin.ceiling.tokens, 2);
@@ -668,5 +672,173 @@ fn compiled_provider_uses_pinned_ceiling_and_reserves_across_frames() {
                 .is_some(),
             completed
         );
+    }
+}
+
+const REVIEW_SOURCE: &str = include_str!("review.afl");
+const SEAL: &str = "@af/git@1.seal_snapshot@1";
+const CHECK: &str = "@std/exec@1.run@1";
+
+fn review_response(call: &Call<'_>, mode: &str) -> Result<Value> {
+    Ok(match call.operation {
+        SEAL => {
+            let path = match mode {
+                "protected-package" => ".github/workflows/ci.yml",
+                "protected-workflow" => "policy/rules.toml",
+                _ => "src/lib.rs",
+            };
+            json!({
+                "commit_sha": SHA, "diff_digest": digest('b'),
+                "tree_ref": format!("artifact:{}@application/vnd.af.tree:50", digest('c')),
+                "diff_ref": format!("artifact:{}@text/x-patch:25", digest('b')),
+                "changed_paths": [path],
+            })
+        }
+        CHECK => json!({
+            "passed": mode != "failed-check",
+            "summary": "task check fixture",
+            "checks_digest": digest('d'),
+        }),
+        PROVIDER if call.provider == Some("evaluator") => {
+            json!({"accepted": mode != "rejected", "reason": "independent fixture evaluation"})
+        }
+        PROVIDER => {
+            let focus = call.arguments["input"]["focus"].as_str().unwrap();
+            let count = match focus {
+                "bugs" if mode == "blocking" => 2,
+                "optional" => 3,
+                _ => 0,
+            };
+            json!({"blockers": count, "summary": focus})
+        }
+        _ => panic!("unexpected fixture operation: {}", call.operation),
+    })
+}
+
+#[test]
+fn signed_review_gate_evidence_and_replay() {
+    use afl_engine::publication::GateEvidence;
+    use afl_engine::storage::FrameKey;
+
+    for (mode, passed, accepted, protected, blockers) in [
+        ("ordinary", true, true, false, 0),
+        ("protected-package", true, true, true, 0),
+        ("protected-workflow", true, true, true, 0),
+        ("rejected", true, false, false, 0),
+        ("inconsistent", true, false, false, 0),
+        ("failed-check", false, false, false, 0),
+        ("blocking", false, false, false, 2),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut pin = pin(SEAL, 100);
+        pin.run_ceiling.cost_microusd = 100;
+        pin.operations
+            .insert(CHECK.into(), pin.operations[SEAL].clone());
+        for op in ["summarize_reviews", "evaluate_gate", "verify_goal"] {
+            let id = format!("@af/review@1.{op}@1");
+            pin.operations
+                .insert(id.clone(), builtin_review(&id).unwrap());
+        }
+        let mut provider = pin.operations[SEAL].clone();
+        provider.kind = DispatchKind::Provider;
+        pin.providers.insert("fixture".into(), provider.clone());
+        pin.providers.insert("evaluator".into(), provider);
+        let fixture = Fixture::new();
+        fs::write(path.join("trust.toml"), fixture.trust_document()).unwrap();
+        let host_mode = format!("review-{mode}");
+        let host = TestHost::new(path, &pin, &host_mode);
+        let program = pinned(path, Some(REVIEW_SOURCE));
+        let inputs = json!({
+            "issue_number": 41,
+            "base_sha": "efffffffffffffffffffffffffffffffffffffff",
+            "base_tree": format!("artifact:{}@application/vnd.af.tree:45", digest('a')),
+            "patch": format!("artifact:{}@text/x-patch:25", digest('b')),
+            "verification_checks": digest(if mode == "inconsistent" { 'e' } else { 'd' }),
+        });
+        let policy = json!({});
+        let run = program
+            .execution_context(run(&host.trust, false), &inputs, &policy, &pin)
+            .unwrap();
+        let store_path = path.join("store.sqlite");
+        let mut store = Store::create(&store_path).unwrap();
+        start(
+            &mut store,
+            &fixture,
+            &run,
+            &Admission {
+                trust: &host.trust,
+                revoked: &BTreeSet::new(),
+                now_ms: NOW,
+            },
+        );
+        let execute =
+            |store: &mut Store| program.execute(store, &run.run_id, &inputs, &policy, &pin, &host);
+        let outcome = execute(&mut store).unwrap();
+        let RunOutcome::Succeeded(output) = &outcome else {
+            panic!("{outcome:?}")
+        };
+        let gate = &output["gate"];
+        assert_eq!(gate["passed"], passed, "{mode}: {output}");
+        let check_status = if mode == "failed-check" {
+            "failed"
+        } else {
+            "passed"
+        };
+        assert_eq!(
+            gate["feedback"],
+            format!(
+                "Checks {check_status}: task check fixture\nBugs ({blockers} blockers): bugs\nCorrectness (0 blockers): correctness"
+            )
+        );
+        assert_eq!(output["summary"]["blocker_count"], blockers);
+        assert_eq!(output["optional_summary"]["blocker_count"], blockers + 3);
+        let goal = &output["goal"];
+        assert_eq!(goal["accepted"], accepted, "{mode}: {output}");
+        assert_eq!(goal["touches_protected_paths"], protected);
+        let frame = GateEvidence::review_frame(&FrameKey::new("fk1:goal").unwrap()).unwrap();
+        let recorded = store.checkpoint(&run.run_id, &frame).unwrap();
+        if accepted {
+            let bytes = recorded.unwrap();
+            let evidence: GateEvidence = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                goal["evidence_digest"],
+                format!(
+                    "sha256:{}",
+                    af_contracts::hex::encode(&sha2::Sha256::digest(bytes))
+                )
+            );
+            assert_eq!(evidence.checks["task"].receipt_digest, digest('d'));
+            assert_eq!(evidence.commit_sha, SHA);
+            assert_eq!(evidence.diff_digest, digest('b'));
+            assert!(
+                goal["pr_body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Implements issue #41.\n")
+            );
+        } else {
+            assert!(recorded.is_none());
+            let reason = if mode == "rejected" {
+                "independent fixture evaluation"
+            } else {
+                "Missing or inconsistent gate evidence"
+            };
+            assert_eq!(goal["reason"], reason);
+            assert_eq!(goal["pr_body"], "");
+        }
+        drop(store);
+        let mut store = Store::open(&store_path).unwrap();
+        assert_eq!(execute(&mut store).unwrap(), outcome);
+        let effects: i64 = rusqlite::Connection::open(&store_path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM effects WHERE run_id = ?1 AND state = 'completed'",
+                [&run.run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(effects, 13);
+        eprintln!("{mode} completed_effects={effects} {output}");
     }
 }

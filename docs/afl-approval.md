@@ -300,3 +300,23 @@ Seatbelt needs to open the root directory for dyld's `openat` lookup and read
 the OS cryptex's dyld cache. The profiles admit the cache and metadata for its
 ancestors. Executable identity and overlay tree and vendor access remain scoped
 to their declared paths.
+
+## Bundled review operations
+
+Signed runs admit the three `@af/review@1` operations as `pure` through their
+existing workflow and package policy. The runtime pins the bundled implementation
+and journals its calls with zero token and cost reservations. Provide host execution
+configuration for the run and admitted adapters for its Git, check and agent calls.
+
+`summarize_reviews` sums blockers reported by five required reviewers and an
+optional sixth reviewer. `evaluate_gate` returns the check status and both review
+summaries, and passes only when the check passes and both blocker counts are zero.
+
+`verify_goal` joins the selected round's completed gate, sealed cumulative
+difference, task-profile check and two read-only reviews to an independent
+read-only evaluation of that tree and difference. The signed Git publication
+policy determines the protected-path result. On acceptance, the verifier returns
+the canonical publication body and evidence digest and records the
+`afl/publication-gate@1` checkpoint. Publication code can resolve the checkpoint
+with `GateEvidence::review_frame` and still requires its own Git readback, signed
+decision and publisher authority.

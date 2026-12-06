@@ -165,6 +165,19 @@ impl Adapter for Connector {
     }
 }
 
+/// Declaration of the shipped, deterministic review operations.
+pub fn builtin_review(operation: &str) -> Option<OperationPin> {
+    super::review::registered(operation).then(|| OperationPin {
+        adapter_digest: hash(format!("afl/native-review@1\0{operation}").as_bytes()),
+        authority_instance_id: "afl-native-review".into(),
+        kind: DispatchKind::Local,
+        ceiling: Allowance {
+            cost_microusd: 0,
+            tokens: 0,
+        },
+    })
+}
+
 impl Program {
     /// Derive the exact identity to authenticate through the requester API.
     pub fn execution_context(
@@ -356,6 +369,11 @@ impl Execution<'_> {
             return Err(Error::Invalid(
                 "operation repository differs from signed scope",
             ));
+        }
+        if let Some(builtin) = builtin_review(call.operation)
+            && (&builtin != call.pin || call.provider.is_some())
+        {
+            return Err(Error::Invalid("pinned native review declaration"));
         }
         self.host.authorize(&self.run, call)
     }

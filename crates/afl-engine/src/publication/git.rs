@@ -48,7 +48,7 @@ impl Subject {
     }
 }
 
-pub(super) fn oid(value: &str) -> bool {
+pub(crate) fn oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64)
         && value
             .bytes()

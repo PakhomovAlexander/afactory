@@ -17,7 +17,7 @@ use afl_engine::{
         self,
         execution::{
             Adapter, Allowance, Call, ClockEvidence, DecisionResponse, DispatchKind,
-            ExecutionPolicy, Host, OperationPin,
+            ExecutionPolicy, Host, OperationPin, builtin_review,
         },
     },
     storage::DecisionKey,
@@ -192,7 +192,9 @@ impl BoundExecution {
             }) else {
                 continue;
             };
-            if let Some(connector) = config
+            if let Some(builtin) = builtin_review(operation) {
+                operations.insert(operation.to_owned(), builtin);
+            } else if let Some(connector) = config
                 .connectors
                 .get(operation)
                 .filter(|connector| connector.repositories.contains(&run.repository))
@@ -270,6 +272,7 @@ impl BoundExecution {
             .policy
             .operations
             .iter()
+            .filter(|(operation, _)| builtin_review(operation).is_none())
             .map(|(operation, pinned)| {
                 let declaration = config
                     .connectors
@@ -371,6 +374,9 @@ impl Host for Runtime<'_> {
                 .get(id)
                 .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?;
             return adapter.authorize(run, call);
+        }
+        if builtin_review(call.operation).as_ref() == Some(call.pin) {
+            return Ok(());
         }
         if call.pin.kind != DispatchKind::Local
             || call.provider.is_some()

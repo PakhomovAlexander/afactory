@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::{
     Control, Error, Journal, Reducer, Result, State, Step, array,
-    execution::{Call, DispatchKind, Execution, Observation, recorded_response},
+    execution::{Call, DispatchKind, Execution, Observation, builtin_review, recorded_response},
     string,
 };
 use crate::{
@@ -195,23 +195,19 @@ impl Reducer {
         let arguments = self.values(&step.operands["args"], &nested)?;
         let mut call = make_call(exec, step, &frame, &arguments)?;
         exec.authorize(&call)?;
-        let (adapter, declaration) = exec.host.adapter(&call)?;
-        if declaration != call.pin {
-            return Err(Error::Invalid(
-                "live adapter differs from pinned declaration",
-            ));
-        }
-        let effect_id = hash(&canonical(&json!([
-            "afl/effect@1",
-            exec.run.pin_digest,
-            exec.run.run_id,
-            frame.as_str(),
-            operation
-        ]))?);
-        let key = EffectKey {
-            authority_instance_id: call.pin.authority_instance_id.clone(),
-            effect_id: effect_id.clone(),
+        let adapter = if builtin_review(operation).is_some() {
+            None
+        } else {
+            let (adapter, declaration) = exec.host.adapter(&call)?;
+            if declaration != call.pin {
+                return Err(Error::Invalid(
+                    "live adapter differs from pinned declaration",
+                ));
+            }
+            Some(adapter)
         };
+        let key = operation_key(exec, &frame, operation, call.pin)?;
+        let effect_id = key.effect_id.clone();
         // A successful merge may itself have moved the live base. Once launch
         // was claimed, reconcile against the original signed subject.
         let subject = if approval::GIT_OPS.contains(&operation)
@@ -305,62 +301,75 @@ impl Reducer {
             }
             Ok(store.claim_launch(&effect.key)?)
         })?;
-        let (value, usage) = if launch {
-            exec.with_admission(|admission, remaining| {
-                exec.authorize(&call)?;
-                call.timeout = call.timeout.min(remaining);
-                if let Some((key, response)) = &endorsement {
-                    if let Some(subject) = &consumer.git
-                        && exec.host.git_subject(&call)? != *subject
-                    {
-                        return Err(Error::Invalid(
-                            "Git consumer subject changed before dispatch",
+        let (value, usage) = match (adapter, launch) {
+            (Some(adapter), true) => {
+                exec.with_admission(|admission, remaining| {
+                    exec.authorize(&call)?;
+                    call.timeout = call.timeout.min(remaining);
+                    if let Some((key, response)) = &endorsement {
+                        if let Some(subject) = &consumer.git
+                            && exec.host.git_subject(&call)? != *subject
+                        {
+                            return Err(Error::Invalid(
+                                "Git consumer subject changed before dispatch",
+                            ));
+                        }
+                        let (prepared, _) = approval::inspect(store, key)?;
+                        if !prepared.verify(
+                            &response.choice,
+                            &response.receipt,
+                            &exec.run,
+                            admission,
+                        )? {
+                            return Err(Error::Invalid("decision denied launch"));
+                        }
+                        call.timeout = call.timeout.min(Duration::from_millis(
+                            prepared.remaining_ms(admission.now_ms)?,
                         ));
                     }
-                    let (prepared, _) = approval::inspect(store, key)?;
-                    if !prepared.verify(
-                        &response.choice,
-                        &response.receipt,
-                        &exec.run,
-                        admission,
-                    )? {
-                        return Err(Error::Invalid("decision denied launch"));
+                    Ok(())
+                })?;
+                match adapter.dispatch_with_usage(&call, &effect) {
+                    Ok(value) => value,
+                    Err(source) => {
+                        store.note_unknown(&effect.key)?;
+                        return Err(Error::UncertainDispatch {
+                            frame: frame.as_str().into(),
+                            source: Box::new(source),
+                        });
                     }
-                    call.timeout = call.timeout.min(Duration::from_millis(
-                        prepared.remaining_ms(admission.now_ms)?,
-                    ));
-                }
-                Ok(())
-            })?;
-            match adapter.dispatch_with_usage(&call, &effect) {
-                Ok(value) => value,
-                Err(source) => {
-                    store.note_unknown(&effect.key)?;
-                    return Err(Error::UncertainDispatch {
-                        frame: frame.as_str().into(),
-                        source: Box::new(source),
-                    });
                 }
             }
-        } else {
-            if let Some((_, EffectState::Completed(bytes))) = store.effect(&effect.key)? {
-                return result(step, serde_json::from_slice(&bytes)?);
-            }
-            if let Some(timeout) = step.operands["timing"]["reconcile_timeout_ms"]
-                .as_u64()
-                .filter(|ms| *ms > 0)
-            {
-                call.timeout = call.timeout.min(Duration::from_millis(timeout));
-            }
-            match adapter.reconcile(&call, &effect)? {
-                Observation::Completed(value) => (value, None),
-                Observation::Unknown => {
-                    store.note_unknown(&effect.key)?;
-                    if let Some((_, EffectState::Completed(bytes))) = store.effect(&effect.key)? {
-                        return result(step, serde_json::from_slice(&bytes)?);
+            (Some(adapter), false) => {
+                if let Some((_, EffectState::Completed(bytes))) = store.effect(&effect.key)? {
+                    return result(step, serde_json::from_slice(&bytes)?);
+                }
+                if let Some(timeout) = step.operands["timing"]["reconcile_timeout_ms"]
+                    .as_u64()
+                    .filter(|ms| *ms > 0)
+                {
+                    call.timeout = call.timeout.min(Duration::from_millis(timeout));
+                }
+                match adapter.reconcile(&call, &effect)? {
+                    Observation::Completed(value) => (value, None),
+                    Observation::Unknown => {
+                        store.note_unknown(&effect.key)?;
+                        if let Some((_, EffectState::Completed(bytes))) =
+                            store.effect(&effect.key)?
+                        {
+                            return result(step, serde_json::from_slice(&bytes)?);
+                        }
+                        return Err(Error::UnknownOutcome(frame.as_str().into()));
                     }
-                    return Err(Error::UnknownOutcome(frame.as_str().into()));
                 }
+            }
+            (None, _) => {
+                // These deterministic reads can be recomputed after a crash
+                // between claiming the launch and recording completion.
+                let value = exec.with_admission(|_, _| {
+                    super::review::dispatch(ops, state, store, exec, &call)
+                })?;
+                (value, None)
             }
         };
         let bytes = canonical(&value)?;
@@ -375,6 +384,25 @@ impl Reducer {
             }
         }
     }
+}
+
+pub(super) fn operation_key(
+    exec: &Execution<'_>,
+    frame: &FrameKey,
+    operation: &str,
+    pin: &super::execution::OperationPin,
+) -> Result<EffectKey> {
+    let effect_id = hash(&canonical(&json!([
+        "afl/effect@1",
+        exec.run.pin_digest,
+        exec.run.run_id,
+        frame.as_str(),
+        operation
+    ]))?);
+    Ok(EffectKey {
+        authority_instance_id: pin.authority_instance_id.clone(),
+        effect_id,
+    })
 }
 
 fn make_call<'a>(
