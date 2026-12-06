@@ -96,7 +96,10 @@ impl<'a> Plan<'a> {
                 run.report.status = status;
                 run.report.reason = reason;
                 run.report.detail = detail;
-                run.report.error_code = code;
+                run.report.error_code = code.map(|code| match code {
+                    FailureCode::Diagnostic(code) | FailureCode::Connector(code) => code,
+                    FailureCode::Budget => "E0701".into(),
+                });
             }
             Err(Stop::Invalid(failure)) => {
                 run.report.status = Status::Failed;
@@ -188,11 +191,17 @@ enum Stop {
         status: Status,
         reason: Option<Reason>,
         detail: Option<String>,
-        code: Option<String>,
+        code: Option<FailureCode>,
     },
     Invalid(Failure),
     AmbiguousEffect(String),
     OptionalExpired(u64),
+}
+
+enum FailureCode {
+    Diagnostic(String),
+    Connector(String),
+    Budget,
 }
 
 type StepResult<T> = std::result::Result<T, Stop>;
@@ -213,11 +222,19 @@ fn terminal(status: Status, reason: Option<Reason>, detail: Option<String>) -> S
 }
 
 fn denied(code: &str, detail: impl Into<String>) -> Stop {
+    let code = match code {
+        "E0701" => FailureCode::Budget,
+        code => FailureCode::Diagnostic(code.into()),
+    };
+    failed(code, detail)
+}
+
+fn failed(code: FailureCode, detail: impl Into<String>) -> Stop {
     Stop::Terminal {
         status: Status::Failed,
         reason: None,
         detail: Some(detail.into()),
-        code: Some(code.into()),
+        code: Some(code),
     }
 }
 

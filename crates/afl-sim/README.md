@@ -99,6 +99,9 @@ cost ceiling.
 - Ordinary mock errors spend the attempt latency and declared backoff on each
   retry. AFL diagnostic codes and the explicit mock error `non_retryable`
   stop after one attempt. Exhausted retries preserve the mock error.
+  With `fail_fast: false`, an optional parallel arm yields `null` for an
+  ordinary connector failure. Authority, signature, budget, and other
+  simulator refusals retain their diagnostics with either fail-fast setting.
 - Fault injection selects lost acknowledgements for reconcilable mutations
   after the remote commits. It also lets selected timed-out requests commit
   at their fixture latency. The seed and step path determine the schedule.
