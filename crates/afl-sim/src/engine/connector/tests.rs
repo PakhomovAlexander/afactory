@@ -125,6 +125,53 @@ fn parallel_arms_propagate_inherited_expiry_and_ambiguous_effects() {
     }
 }
 
+#[test]
+fn parallel_arms_keep_the_higher_priority_error_in_either_order() {
+    type Outcome = (&'static str, fn() -> Stop);
+    let levels: &[&[Outcome]] = &[
+        &[
+            ("connector", || {
+                failed(FailureCode::Connector("transient".into()), "connector")
+            }),
+            ("inherited expiry", || Stop::OptionalExpired(10)),
+        ],
+        &[
+            ("diagnostic", || denied("E0804", "diagnostic")),
+            ("terminal", || {
+                super::super::terminal(crate::Status::Cancelled, None, Some("terminal".into()))
+            }),
+            ("invalid", || Stop::Invalid(fail("E0803", "invalid"))),
+        ],
+        &[("budget", || denied("E0701", "budget"))],
+        &[("ambiguous", || Stop::AmbiguousEffect("ambiguous".into()))],
+    ];
+    for (index, higher) in levels.iter().enumerate() {
+        for &(expected, make_higher) in *higher {
+            for &(lower, make_lower) in levels[..index].iter().flat_map(|level| *level) {
+                for order in [[make_lower, make_higher], [make_higher, make_lower]] {
+                    let mut results = ParallelResults::default();
+                    for (arm, make_error) in order.into_iter().enumerate() {
+                        // Feed both recorded outcomes directly, including when a budget
+                        // refusal would tell the scheduler to stop admitting arms.
+                        results.record(arm.to_string(), Err(make_error()), false, None, false);
+                    }
+                    let actual = match results.finish() {
+                        Err(Stop::Terminal {
+                            detail: Some(detail),
+                            ..
+                        })
+                        | Err(Stop::AmbiguousEffect(detail)) => detail,
+                        Err(Stop::Invalid(failure)) => failure.message,
+                        Err(Stop::OptionalExpired(10)) => "inherited expiry".into(),
+                        _ => panic!("expected a recorded error"),
+                    };
+                    assert_eq!(actual, expected, "combining {expected} and {lower}");
+                }
+            }
+        }
+    }
+}
+
 fn failed_agent(error: &str, wall: u64, active: u64, attempts: u64, expect: &str) -> CaseReport {
     // Supply the executor with a narrowed envelope to exercise runtime limits
     // independently of the compiler's worst-case admission check.

@@ -102,6 +102,11 @@ cost ceiling.
   With `fail_fast: false`, an optional parallel arm yields `null` for an
   ordinary connector failure. Authority, signature, budget, and other
   simulator refusals retain their diagnostics with either fail-fast setting.
+  When several parallel arms report errors, an ambiguous effect takes
+  precedence over a budget refusal, which takes precedence over other
+  terminal outcomes and invalid results. Those outcomes take precedence over
+  ordinary connector failures and inherited optional expiry. The first
+  recorded error wins when the outcomes have equal precedence.
 - Fault injection selects lost acknowledgements for reconcilable mutations
   after the remote commits. It also lets selected timed-out requests commit
   at their fixture latency. The seed and step path determine the schedule.

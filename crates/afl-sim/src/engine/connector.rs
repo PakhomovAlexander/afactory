@@ -462,38 +462,45 @@ impl ParallelResults {
         let value = match outcome {
             Ok(value) => value,
             Err(Stop::OptionalExpired(deadline)) if own_deadline == Some(deadline) => Value::Null,
-            Err(error @ Stop::OptionalExpired(_)) => {
-                self.error.get_or_insert(error);
-                return false;
-            }
-            Err(error @ Stop::AmbiguousEffect(_)) => {
-                if !matches!(self.error, Some(Stop::AmbiguousEffect(_))) {
-                    self.error = Some(error);
-                }
-                return fail_fast;
-            }
             Err(Stop::Terminal {
                 code: Some(FailureCode::Connector(_)),
                 ..
             }) if optional && !fail_fast => Value::Null,
-            Err(
-                error @ Stop::Terminal {
-                    code: Some(FailureCode::Budget),
-                    ..
-                },
-            ) => {
-                if !matches!(self.error, Some(Stop::AmbiguousEffect(_))) {
+            Err(error) => {
+                let stop_scheduling = match &error {
+                    Stop::OptionalExpired(_) => false,
+                    Stop::Terminal {
+                        code: Some(FailureCode::Budget),
+                        ..
+                    } => true,
+                    _ => fail_fast,
+                };
+                if self.error.as_ref().is_none_or(|previous| {
+                    Self::error_priority(&error) > Self::error_priority(previous)
+                }) {
                     self.error = Some(error);
                 }
-                return true;
-            }
-            Err(error) => {
-                self.error.get_or_insert(error);
-                return fail_fast;
+                return stop_scheduling;
             }
         };
         self.values.insert(name, value);
         false
+    }
+
+    fn error_priority(error: &Stop) -> u8 {
+        match error {
+            Stop::AmbiguousEffect(_) => 3,
+            Stop::Terminal {
+                code: Some(FailureCode::Budget),
+                ..
+            } => 2,
+            Stop::OptionalExpired(_)
+            | Stop::Terminal {
+                code: Some(FailureCode::Connector(_)),
+                ..
+            } => 0,
+            Stop::Terminal { .. } | Stop::Invalid(_) => 1,
+        }
     }
 
     fn finish(self) -> StepResult<Value> {
