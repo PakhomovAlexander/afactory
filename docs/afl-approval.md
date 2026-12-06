@@ -215,9 +215,10 @@ a profile name. The host selects its executable, arguments and mounts.
 
 Checkout reads a local branch by its full ref and records its commit, a run-owned tree reference
 and the canonical empty patch. Seal accepts a `text/x-patch` ArtifactRef and incrementally applies
-it to a tree from the same run. Put the patch bytes in the declared patch directory under the
-lowercase SHA-256 hex filename. The host verifies the reference's size and digest before applying
-it. The sealed diff is cumulative from the original checkout. Check reconstructs the exact sealed
+it to a tree from the same run. The Codex implementer saves its patch within the run. For an external
+patch, put the bytes in the declared patch directory under the lowercase SHA-256 hex filename. The
+host verifies the reference's size and digest before applying it. The sealed diff is cumulative from
+the original checkout. Check reconstructs the exact sealed
 tree and records whether the profile passed, its exit summary and a digest bound to the tree and
 profile. Each operation disposes of its writable overlay. Release confirms cleanup of the
 run-owned handle. The immutable tree and diff remain available on resume.
@@ -229,8 +230,8 @@ An interrupted launch with no receipt stays unresolved and resume issues no seco
 ### Inference profiles
 
 An `execution.providers.NAME` entry configures a read-only, tool-free inference
-harness with the same connector fields under `harness` and an inference
-operation descriptor. The signed broker uses a pinned HTTPS `endpoint` with
+harness by default, with the same connector fields under `harness` and an
+inference operation descriptor. The signed broker uses a pinned HTTPS `endpoint` with
 `hostname`, `address`, `port` and `path`. The entry also binds the
 `environment_digest`, `credential_ref`, `bearer_file`, `minisign_secret_key`,
 `minisign_public_key`, `max_request_bytes`, `max_response_bytes`,
@@ -270,6 +271,44 @@ applies to subsequent reservations. Codex in `hard` mode also requires a route
 that enforces the configured per-request cost cap upstream. The host checks the
 input and output token limits and prices a confirmed turn from the provider's
 observed usage. Interrupts and deadlines propagate to the broker watchdog.
+
+#### Codex issue implementer
+
+To admit the frozen development workflow's `env.codex_sol` implementer, add a
+separate opt-in to its Codex entry. Use the signed `gpt-6.2-sol` model and effort
+with `soft_per_attempt`, and pin a local repository mapping with the `task`
+profile and exact editable paths.
+
+```toml
+[execution.providers.codex_sol.codex_implementer]
+artifact_directory = "/srv/af/issue-requirements"
+```
+
+The canonical root-controlled directory holds the declared UTF-8 requirements
+under their bare SHA-256 names. The harness argument schema also admits `role`
+and `input`. Set the harness result schema to a closed object with one required
+string property, `patch_ref`, and bound `max_result_bytes` to accommodate the
+intermediate patch reply. The signed package ceilings must admit
+`git.apply_patch@1` as `cas_mutation` and `exec.run@1` as `sandbox_exec`.
+
+The first signed request receives the declared role, input, included text,
+requirements, prior diff, and the editable UTF-8 files from the verified
+`source_tree` mount. The model proposes an incremental diff. The host applies
+it inside an isolated overlay, then gives the model handles for the patch and
+patched tree. The second request must name that exact tree and the `task`
+profile. The host runs the predeclared profile in the overlay and includes its
+receipt in the third request. The final reply must return the exact patch handle
+for the workflow's `git.seal_snapshot@1`. That operation verifies the same-run
+patch and reconstructs the resulting tree from the named parent.
+
+All three requests share one Attempt deadline and reservation. The token
+ceiling must fund three copies of the context limit plus the output allowance
+for each request. The settled charge sums the observed usage of the confirmed
+requests using the pinned prices. An unresolved Attempt retains its reservation.
+Each request uses a fresh signed permit and the existing network-denied child.
+The separate read-only route still exchanges one tool-free request.
+
+#### Pi Kimi reviewer
 
 For `env.pi_kimi`, the signed environment selects `backend = "pi-personal"`
 and `model = "kimi-for-coding"`. Register a `binding` table under

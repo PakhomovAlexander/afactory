@@ -81,7 +81,7 @@ pub fn effect_class(id: &str) -> Option<EffectClass> {
         | "@af/review@1.summarize_reviews@1"
         | "@af/review@1.evaluate_gate@1"
         | "@af/review@1.verify_goal@1" => EffectClass::ReadOnly,
-        "@af/git@1.seal_snapshot@1" => EffectClass::CasMutation,
+        "@af/git@1.apply_patch@1" | "@af/git@1.seal_snapshot@1" => EffectClass::CasMutation,
         "@std/exec@1.run@1" | "@std/agent@1.run@1" => EffectClass::SandboxExec,
         "@std/notify@1.send@1" => EffectClass::IdempotentNotify,
         _ => return None,

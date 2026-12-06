@@ -1,0 +1,280 @@
+//! The issue implementer owns one patch, one check and one typed reply.
+
+use std::{fs, io::Read, path::PathBuf, time::Instant};
+
+use af_connector::Error;
+use afl_engine::{
+    approval::{RunContext, VerifiedTrust},
+    reducer::{
+        self,
+        execution::{Allowance, Call},
+    },
+    storage,
+};
+use afl_ir::value::ArtifactRef;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{ProviderAdapter, digest, refused};
+use crate::lang::{
+    config::{BudgetEnforcement, Provider},
+    lifecycle::{
+        local_git::{APPLY, CHECK, SourceBinding},
+        open_regular,
+    },
+};
+
+const ALIAS: &str = "codex_sol";
+const MODEL: &str = "gpt-6.2-sol";
+const ROLE: &str = "AF Rust implementer scoped to isolated issue worktree";
+const RESULT: &str = "@af/git@1/PatchCandidate";
+const TURNS: u64 = 3;
+const PROFILE: &str = "task";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Configuration {
+    artifact_directory: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input<'a> {
+    round: u64,
+    base_sha: &'a str,
+    base_tree_ref: &'a str,
+    prior_sha: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mounts<'a> {
+    requirements: &'a str,
+    source_tree: &'a str,
+    prior_diff: &'a str,
+}
+
+impl Configuration {
+    pub(super) fn admit(
+        &self,
+        id: &str,
+        settings: &Provider,
+        config: &super::Configuration,
+    ) -> super::Result<()> {
+        if id != ALIAS
+            || config.codex.is_none()
+            || settings.model != MODEL
+            || !matches!(
+                settings.budget_enforcement,
+                BudgetEnforcement::SoftPerAttempt
+            )
+        {
+            return Err(refused("invalid AFL Codex implementer declaration"));
+        }
+        if !self.artifact_directory.is_absolute()
+            || fs::canonicalize(&self.artifact_directory).map_err(refused)?
+                != self.artifact_directory
+            || !self.artifact_directory.is_dir()
+        {
+            return Err(refused(
+                "AFL implementer requires a canonical artifact directory",
+            ));
+        }
+        #[cfg(not(test))]
+        crate::lang::lifecycle::host::check_root_directories(
+            &self.artifact_directory.join("artifact"),
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn authorize(
+        &self,
+        adapter: &ProviderAdapter<'_>,
+        trust: &VerifiedTrust,
+        run: &RunContext,
+        call: &Call<'_>,
+    ) -> reducer::Result<()> {
+        let (input, mounts) = bindings(call)?;
+        if call.read_only
+            || call.tools.len() != 2
+            || ![APPLY, CHECK]
+                .iter()
+                .all(|name| call.tools.iter().any(|tool| tool == *name))
+            || call.arguments["role"] != ROLE
+            || call.arguments["model"] != MODEL
+            || call.result_type["kind"] != "schema"
+            || call.result_type["value"][0] != RESULT
+            || input.base_tree_ref != mounts.source_tree
+            || !adapter
+                .local_git
+                .is_some_and(|git| git.admits_task_profile())
+            || !trust.allows_workflow_operation(&run.workflow, &run.repository, CHECK)?
+        {
+            return Err(reducer::Error::Invalid(
+                "AFL Codex implementer invocation scope",
+            ));
+        }
+        trust.check_execution_operation(APPLY)?;
+        trust.check_execution_operation(CHECK)?;
+        super::messages(call.arguments, false)?;
+        self.output_tokens(adapter, call)?;
+        Ok(())
+    }
+
+    fn output_tokens(
+        &self,
+        adapter: &ProviderAdapter<'_>,
+        call: &Call<'_>,
+    ) -> reducer::Result<u32> {
+        let input = call.arguments["context"]["max_tokens"]
+            .as_u64()
+            .filter(|&input| input > 0 && input <= 64_000)
+            .ok_or(storage::Error::Budget)?;
+        // The attempt reservation must cover all three signed requests at their
+        // declared input ceiling, even if an earlier one uses fewer tokens.
+        let output = (call.pin.ceiling.tokens / TURNS)
+            .checked_sub(input)
+            .filter(|&output| output > 0)
+            .ok_or(storage::Error::Budget)?
+            .min(u64::from(adapter.config.max_output_tokens));
+        let route = adapter
+            .config
+            .codex
+            .as_ref()
+            .ok_or(Error::InvalidDeclaration)?;
+        let maximum = route
+            .pricing
+            .maximum(input, output)
+            .and_then(|cost| cost.checked_mul(TURNS));
+        if maximum.is_none_or(|cost| cost > call.pin.ceiling.cost_microusd) {
+            return Err(storage::Error::Budget.into());
+        }
+        Ok(output as u32)
+    }
+
+    pub(super) fn dispatch(
+        &self,
+        adapter: &ProviderAdapter<'_>,
+        call: &Call<'_>,
+        mut arguments: Value,
+        deadline: Instant,
+    ) -> reducer::Result<(Value, Option<Allowance>)> {
+        let repository = adapter.local_git.ok_or(Error::InvalidDeclaration)?;
+        let (input, mounts) = bindings(call)?;
+        let limit = adapter.config.max_request_bytes;
+        let requirements = self.requirements(mounts.requirements, limit)?;
+        let source = repository.implementer_source(
+            SourceBinding {
+                tree: mounts.source_tree,
+                base: input.base_sha,
+                prior: input.prior_sha,
+                diff: mounts.prior_diff,
+            },
+            limit - requirements.len(),
+            deadline,
+            call,
+        )?;
+        let output = self.output_tokens(adapter, call)?;
+        arguments["max_output_tokens"] = json!(output);
+        let include = arguments["context"]["include"]
+            .as_array_mut()
+            .ok_or(Error::InvalidDeclaration)?;
+        include.extend([
+            json!(format!("Implementer role: {ROLE}")),
+            json!(format!("Implementation input for round {}: {}", input.round, call.arguments["input"])),
+            json!(format!("Context artifact requirements:\n{requirements}")),
+            json!(format!("Context artifacts source_tree and prior_diff:\n{source}")),
+            json!("Call git.apply_patch by returning a single incremental unified diff in patch. Use the supplied source_tree as the base and edit only the listed paths."),
+        ]);
+        let (proposal, patch_usage) = adapter.turn(
+            call,
+            arguments.clone(),
+            deadline,
+            output,
+            Some(&action_schema(&["patch"])),
+        )?;
+        let patch = proposal["patch"].as_str().ok_or(Error::InvalidResult)?;
+        let (tree_ref, patch_ref) =
+            repository.implementer_patch(input.base_tree_ref, patch.as_bytes(), deadline, call)?;
+
+        arguments["context"]["include"] = json!([format!(
+            "git.apply_patch returned {}. Call exec.run by returning that exact tree_ref and the task profile.",
+            json!({"tree_ref": tree_ref, "patch_ref": patch_ref})
+        )]);
+        let (check, check_usage) = adapter.turn(
+            call,
+            arguments.clone(),
+            deadline,
+            output,
+            Some(&action_schema(&["tree_ref", "profile"])),
+        )?;
+        if check != json!({"tree_ref": tree_ref, "profile": PROFILE}) {
+            return Err(Error::PermitDenied.into());
+        }
+        let result = repository.check(&tree_ref, PROFILE, deadline, call)?;
+
+        let candidate = json!({"patch_ref": patch_ref});
+        arguments["context"]["include"] = json!([format!(
+            "exec.run returned {result}. Return the PatchCandidate {candidate}."
+        )]);
+        let (reply, reply_usage) = adapter.turn(call, arguments, deadline, output, None)?;
+        if reply != candidate {
+            return Err(Error::InvalidResult.into());
+        }
+        let usage = [patch_usage, check_usage, reply_usage]
+            .into_iter()
+            .try_fold(
+                Allowance {
+                    cost_microusd: 0,
+                    tokens: 0,
+                },
+                |total, turn| {
+                    let turn = turn?;
+                    Some(Allowance {
+                        cost_microusd: total.cost_microusd.checked_add(turn.cost_microusd)?,
+                        tokens: total.tokens.checked_add(turn.tokens)?,
+                    })
+                },
+            )
+            .ok_or(storage::Error::Budget)?;
+        Ok((reply, Some(usage)))
+    }
+
+    fn requirements(&self, value: &str, limit: usize) -> Result<String, Error> {
+        let reference = ArtifactRef::parse(value)
+            .filter(|artifact| {
+                artifact.media_type.starts_with("text/") && artifact.size <= limit as u64
+            })
+            .ok_or(Error::MountUnavailable)?;
+        let filename = reference
+            .digest
+            .strip_prefix("sha256:")
+            .ok_or(Error::MountUnavailable)?;
+        let mut bytes = Vec::new();
+        open_regular(&self.artifact_directory.join(filename))
+            .map_err(|_| Error::MountUnavailable)?
+            .take(reference.size + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Error::MountUnavailable)?;
+        if bytes.len() as u64 != reference.size || digest(&bytes) != reference.digest {
+            return Err(Error::MountUnavailable);
+        }
+        String::from_utf8(bytes).map_err(|_| Error::MountUnavailable)
+    }
+}
+
+fn bindings<'a>(call: &Call<'a>) -> reducer::Result<(Input<'a>, Mounts<'a>)> {
+    Ok((
+        Input::deserialize(&call.arguments["input"]).map_err(|_| Error::InvalidDeclaration)?,
+        Mounts::deserialize(&call.arguments["context"]["mounts"])
+            .map_err(|_| Error::InvalidDeclaration)?,
+    ))
+}
+
+fn action_schema(fields: &[&str]) -> Value {
+    let properties: serde_json::Map<_, _> = fields
+        .iter()
+        .map(|&name| (name.to_owned(), json!({"type": "string"})))
+        .collect();
+    json!({"type": "object", "required": fields, "additionalProperties": false, "properties": properties})
+}

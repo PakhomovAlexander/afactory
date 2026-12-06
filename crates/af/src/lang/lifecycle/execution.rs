@@ -142,9 +142,12 @@ impl ConnectorConfiguration {
     }
 
     pub(super) fn connector(&self) -> Result<Connector> {
+        self.connector_with_result(&self.result_schema)
+    }
+
+    pub(super) fn connector_with_result(&self, result: &Value) -> Result<Connector> {
         self.verify_executable()?;
-        let operation =
-            Operation::new(self.operation.clone(), &self.result_schema).map_err(refused)?;
+        let operation = Operation::new(self.operation.clone(), result).map_err(refused)?;
         Connector::new(self.executable.clone(), self.protocol.clone(), [operation]).map_err(refused)
     }
 }
@@ -179,12 +182,19 @@ impl BoundExecution {
                         "AFL agent provider must reference a declared env alias",
                     ));
                 };
-                if let Some(config) = config
+                if let Some(provider) = config
                     .providers
                     .get(id)
                     .filter(|config| config.applies(&run.repository))
                 {
-                    providers.insert(id.to_owned(), config.declaration(id, pin)?);
+                    providers.insert(
+                        id.to_owned(),
+                        provider.declaration(
+                            id,
+                            pin,
+                            config.local_repositories.get(&run.repository),
+                        )?,
+                    );
                 }
             }
             let Some(operation) = op.operands["operation"].as_str().filter(|operation| {
@@ -328,7 +338,7 @@ impl BoundExecution {
                     .get(id)
                     .filter(|config| config.applies(&run.repository))
                     .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.clone())))?;
-                let live = config.declaration(id, pin)?;
+                let live = config.declaration(id, pin, local_git.map(|git| git.config))?;
                 if &live != pinned {
                     return Err(refused("AFL provider differs from the signed run"));
                 }
@@ -412,7 +422,7 @@ impl Host for Runtime<'_> {
                 .providers
                 .get(id)
                 .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?;
-            return adapter.authorize(run, call);
+            return adapter.authorize(self.trust, run, call);
         }
         if local_git::handles(call.operation) {
             return self

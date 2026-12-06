@@ -208,6 +208,42 @@ impl Overlay {
         repository.check(profile)
     }
 
+    /// Read the admitted paths from the verified snapshot's index without materializing links.
+    pub fn source_text(
+        &self,
+        pack: Vec<u8>,
+        tree: &OverlayTree,
+        diff: &[u8],
+        mut remaining: usize,
+        deadline: Instant,
+        cancellation: &AtomicBool,
+    ) -> Result<BTreeMap<String, String>, Error> {
+        let run = Run {
+            overlay: self,
+            deadline,
+            cancellation,
+        };
+        let repository = run.unpack(pack)?;
+        repository.restore(tree, diff)?;
+        let index = repository.git(&["ls-files", "--stage", "-z"], None)?;
+        let mut files = BTreeMap::new();
+        for entry in nul_fields(&index)? {
+            let (_, path) = std::str::from_utf8(entry)
+                .ok()
+                .and_then(|entry| entry.split_once('\t'))
+                .ok_or(Error::MountUnavailable)?;
+            if self.scope.changed_paths.contains(path) {
+                let bytes = repository.git(&["cat-file", "blob", &format!(":0:{path}")], None)?;
+                remaining = remaining
+                    .checked_sub(path.len() + bytes.len())
+                    .ok_or(Error::MountUnavailable)?;
+                let text = String::from_utf8(bytes).map_err(|_| Error::MountUnavailable)?;
+                files.insert(path.to_owned(), text);
+            }
+        }
+        Ok(files)
+    }
+
     pub(crate) fn invoke(
         &self,
         request: Invocation<'_>,

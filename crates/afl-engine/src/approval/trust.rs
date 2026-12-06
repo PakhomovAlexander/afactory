@@ -258,6 +258,19 @@ impl VerifiedTrust {
             .ok_or(Error::Trust("workflow or repository outside signed scope"))
     }
 
+    /// Check the workflow allowlist for an operation the host is about to run.
+    pub fn allows_workflow_operation(
+        &self,
+        workflow: &str,
+        repository: &str,
+        operation: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .workflow(workflow, repository)?
+            .allowed_ops
+            .contains(operation))
+    }
+
     pub(crate) fn groups(&self) -> &BTreeMap<String, BTreeSet<String>> {
         &self.body.owners
     }

@@ -428,6 +428,45 @@ fn stage_seal_and_check_real_bytes_through_public_dispatch() {
     exercise(&fixture, &fixture.connector(&fixture.git, false));
 }
 
+#[test]
+fn source_text_reads_only_admitted_files_at_the_verified_tree() {
+    let fixture = Fixture::new();
+    let mut overlay = Overlay::new(
+        OverlayScope {
+            base_sha: fixture.base.clone(),
+            base_tree_ref: digest(&fixture.pack),
+            changed_paths: BTreeSet::from(["answer".into()]),
+        },
+        fixture.git.clone(),
+        fixture.root.path().into(),
+        BTreeMap::new(),
+        [],
+    )
+    .unwrap();
+    overlay.fixture_execute = Some(execute_fixture);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let cancel = AtomicBool::new(false);
+    let (tree, diff) = overlay
+        .snapshot(
+            fixture.pack.clone(),
+            None,
+            Some(&fixture.patch),
+            deadline,
+            &cancel,
+        )
+        .unwrap();
+    let read = |diff: &[u8], limit| {
+        overlay.source_text(fixture.pack.clone(), &tree, diff, limit, deadline, &cancel)
+    };
+    assert_eq!(
+        read(&diff, 12).unwrap(),
+        BTreeMap::from([("answer".into(), "after\n".into())])
+    );
+    assert_eq!(read(&diff, 11), Err(Error::MountUnavailable));
+    assert_eq!(read(b"", 12), Err(Error::MountUnavailable));
+    fixture.clean();
+}
+
 fn confinement_refused() -> bool {
     if std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_some() {
         return false;

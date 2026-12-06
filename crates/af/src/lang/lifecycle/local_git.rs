@@ -25,6 +25,7 @@ pub(super) const CHECKOUT: &str = "@af/git@1.checkout_worktree@1";
 pub(super) const SEAL: &str = "@af/git@1.seal_snapshot@1";
 pub(super) const RELEASE: &str = "@af/git@1.release_worktree@1";
 pub(super) const CHECK: &str = "@std/exec@1.run@1";
+pub(super) const APPLY: &str = "@af/git@1.apply_patch@1";
 
 const TREE: &str = "application/vnd.afl.local-tree+json";
 const HANDLE: &str = "application/vnd.afl.worktree+json";
@@ -91,6 +92,13 @@ pub(super) struct LocalGit<'a> {
     pub(super) config: &'a Configuration,
     pub(super) state: &'a State,
     pub(super) run: &'a str,
+}
+
+pub(super) struct SourceBinding<'a> {
+    pub(super) tree: &'a str,
+    pub(super) base: &'a str,
+    pub(super) prior: &'a str,
+    pub(super) diff: &'a str,
 }
 
 impl LocalGit<'_> {
@@ -191,6 +199,12 @@ impl LocalGit<'_> {
 
     fn patch(&self, value: &str) -> Result<Vec<u8>> {
         let reference = parse(value, PATCH, MAX_DIFF)?;
+        let local = self.state.object(&self.kind("patch"), reference.digest)?;
+        match fs::symlink_metadata(local) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(refused(error)),
+            Ok(_) => return self.read_reference("patch", PATCH, value),
+        }
         let directory = self
             .config
             .patch_directory
@@ -217,6 +231,81 @@ impl LocalGit<'_> {
             self.reference("tree", TREE, &bytes)?,
             self.reference("diff", PATCH, diff)?,
         ))
+    }
+
+    pub(super) fn admits_task_profile(&self) -> bool {
+        self.config.profiles.contains_key("task")
+    }
+
+    pub(super) fn implementer_source(
+        &self,
+        binding: SourceBinding<'_>,
+        limit: usize,
+        deadline: Instant,
+        call: &Call<'_>,
+    ) -> reducer::Result<Value> {
+        let (tree, diff, pack) = self.load_tree(binding.tree).map_err(binding_error)?;
+        let prior_ref = parse(binding.diff, PATCH, MAX_DIFF).map_err(binding_error)?;
+        if tree.base_sha != binding.base
+            || tree.commit_sha != binding.prior
+            || tree.diff_ref != prior_ref.digest
+            || diff.len() as u64 != prior_ref.size
+        {
+            return Err(reducer::Error::Invalid("AFL implementer source bindings"));
+        }
+        let diff_text =
+            std::str::from_utf8(&diff).map_err(|_| af_connector::Error::MountUnavailable)?;
+        let remaining = limit
+            .checked_sub(diff.len())
+            .ok_or(af_connector::Error::MountUnavailable)?;
+        verify_program(&self.config.git).map_err(binding_error)?;
+        let overlay = self.config.overlay(
+            &self.state.0,
+            tree.base_sha.clone(),
+            tree.base_tree_ref.clone(),
+        )?;
+        let files =
+            overlay.source_text(pack, &tree, &diff, remaining, deadline, call.cancellation)?;
+        Ok(json!({
+            "source_tree": {"editable_paths": self.config.changed_paths, "files": files},
+            "prior_diff": diff_text,
+        }))
+    }
+
+    pub(super) fn implementer_patch(
+        &self,
+        tree_ref: &str,
+        patch: &[u8],
+        deadline: Instant,
+        call: &Call<'_>,
+    ) -> reducer::Result<(String, String)> {
+        if patch.is_empty() || patch.len() > MAX_DIFF {
+            return Err(reducer::Error::Invalid("AFL implementer patch size"));
+        }
+        let (parent, diff, pack) = self.load_tree(tree_ref).map_err(binding_error)?;
+        verify_program(&self.config.git).map_err(binding_error)?;
+        let overlay = self.config.overlay(
+            &self.state.0,
+            parent.base_sha.clone(),
+            parent.base_tree_ref.clone(),
+        )?;
+        let (tree, diff) = overlay.snapshot(
+            pack,
+            Some((&parent, &diff)),
+            Some(patch),
+            deadline,
+            call.cancellation,
+        )?;
+        if tree.git_tree_sha == parent.git_tree_sha {
+            return Err(reducer::Error::Invalid(
+                "AFL implementer patch changes no files",
+            ));
+        }
+        let (tree_ref, _) = self.save_tree(&tree, &diff).map_err(binding_error)?;
+        let patch_ref = self
+            .reference("patch", PATCH, patch)
+            .map_err(binding_error)?;
+        Ok((tree_ref, patch_ref))
     }
 
     fn checkout(&self, call: &Call<'_>, deadline: Instant) -> reducer::Result<Value> {
@@ -304,52 +393,12 @@ impl LocalGit<'_> {
                 Ok(json!({"commit_sha": tree.commit_sha, "tree_ref": tree_ref,
                     "diff_ref": diff_ref, "diff_digest": tree.diff_ref, "changed_paths": tree.changed_paths}))
             }
-            CHECK => {
-                let tree_ref = field(call, "tree_ref")?;
-                let (tree, diff, pack) = self.load_tree(tree_ref).map_err(binding_error)?;
-                let profile_name = field(call, "profile")?;
-                let profile = &self.config.profiles[profile_name];
-                verify_program(&self.config.git).map_err(binding_error)?;
-                verify_program(&profile.program).map_err(binding_error)?;
-                if let Some(vendor) = &profile.vendor_cargo_home {
-                    canonical(vendor).map_err(binding_error)?;
-                    #[cfg(not(test))]
-                    host::check_root_directories(&vendor.join("artifact"))
-                        .map_err(binding_error)?;
-                }
-                let overlay = self.config.overlay(
-                    &self.state.0,
-                    tree.base_sha.clone(),
-                    tree.base_tree_ref.clone(),
-                )?;
-                let check = overlay.check_snapshot(
-                    pack,
-                    &tree,
-                    &diff,
-                    profile,
-                    deadline,
-                    call.cancellation,
-                )?;
-                if !check.complete {
-                    return Err(reducer::Error::Invalid(
-                        "incomplete AFL local check evidence",
-                    ));
-                }
-                let checks_digest = digest(&serde_json::to_vec(&json!([
-                    "afl/local-check@1",
-                    call.pin.adapter_digest,
-                    tree_ref,
-                    profile_name,
-                    check
-                ]))?);
-                let summary = format!(
-                    "Profile {profile_name} exited with status {}",
-                    check.exit_code
-                );
-                Ok(
-                    json!({"passed": check.passed, "checks_digest": checks_digest, "summary": summary}),
-                )
-            }
+            CHECK => self.check(
+                field(call, "tree_ref")?,
+                field(call, "profile")?,
+                deadline,
+                call,
+            ),
             RELEASE => {
                 let bytes = self
                     .read_reference("worktree", HANDLE, field(call, "worktree_ref")?)
@@ -362,11 +411,58 @@ impl LocalGit<'_> {
                 }
                 self.read_reference("tree", TREE, descriptor.tree_ref)
                     .map_err(binding_error)?;
-                // Each check and seal owns and disposes of its own private overlay.
                 Ok(json!({}))
             }
             _ => Err(reducer::Error::AdapterUnavailable(call.operation.into())),
         }
+    }
+
+    pub(super) fn check(
+        &self,
+        tree_ref: &str,
+        profile_name: &str,
+        deadline: Instant,
+        call: &Call<'_>,
+    ) -> reducer::Result<Value> {
+        let (tree, diff, pack) = self.load_tree(tree_ref).map_err(binding_error)?;
+        let profile = self
+            .config
+            .profiles
+            .get(profile_name)
+            .ok_or(reducer::Error::Invalid(
+                "local Git check profile is not admitted",
+            ))?;
+        verify_program(&self.config.git).map_err(binding_error)?;
+        verify_program(&profile.program).map_err(binding_error)?;
+        if let Some(vendor) = &profile.vendor_cargo_home {
+            canonical(vendor).map_err(binding_error)?;
+            #[cfg(not(test))]
+            host::check_root_directories(&vendor.join("artifact")).map_err(binding_error)?;
+        }
+        let overlay = self.config.overlay(
+            &self.state.0,
+            tree.base_sha.clone(),
+            tree.base_tree_ref.clone(),
+        )?;
+        let check =
+            overlay.check_snapshot(pack, &tree, &diff, profile, deadline, call.cancellation)?;
+        if !check.complete {
+            return Err(reducer::Error::Invalid(
+                "incomplete AFL local check evidence",
+            ));
+        }
+        let checks_digest = digest(&serde_json::to_vec(&json!([
+            "afl/local-check@1",
+            call.pin.adapter_digest,
+            tree_ref,
+            profile_name,
+            check
+        ]))?);
+        let summary = format!(
+            "Profile {profile_name} exited with status {}",
+            check.exit_code
+        );
+        Ok(json!({"passed": check.passed, "checks_digest": checks_digest, "summary": summary}))
     }
 
     fn receipt(&self, effect: &EffectRequest) -> Result<PathBuf> {

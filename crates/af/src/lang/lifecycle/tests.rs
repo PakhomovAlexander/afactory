@@ -1248,12 +1248,24 @@ workflow unavailable {
     }
 
     fn configure(f: &Fixture, backend: &str) -> UnixListener {
+        configure_with_requirements(f, backend, None)
+    }
+
+    fn configure_with_requirements(
+        f: &Fixture,
+        backend: &str,
+        requirements: Option<&str>,
+    ) -> UnixListener {
         let source = f.dir.path().join("connector.c");
-        fs::write(
-            &source,
-            include_bytes!("../../../tests/fixtures/afl-connector.c"),
-        )
-        .unwrap();
+        let fixture = include_str!("../../../tests/fixtures/afl-connector.c");
+        let body = match requirements {
+            Some(reference) => fixture.replace(
+                "artifact:sha256:9f4673dd2a46453eaa1b52b53c2ac2b52c9e6b654488a99f2af33b124d1367d4@text/markdown:4200",
+                reference,
+            ),
+            None => fixture.into(),
+        };
+        fs::write(&source, body).unwrap();
         assert!(
             Command::new("cc")
                 .arg(&source)
@@ -2393,12 +2405,19 @@ workflow review_fixture {
     }
 
     fn codex_completion() -> String {
+        codex_completion_with(
+            "fixture-model",
+            json!({"blockers": 7, "summary": "Codex fixture"}),
+        )
+    }
+
+    fn codex_completion_with(model: &str, result: Value) -> String {
         let event = json!({
             "type": "response.completed",
             "response": {
                 "status": "completed",
                 "service_tier": "default",
-                "model": "fixture-model",
+                "model": model,
                 "usage": {
                     "input_tokens": 36, "input_tokens_details": {"cached_tokens": 4},
                     "output_tokens": 16, "total_tokens": 52
@@ -2406,7 +2425,7 @@ workflow review_fixture {
                 "output": [
                     {"type": "reasoning"},
                     {"type": "message", "role": "assistant", "status": "completed", "content": [
-                        {"type": "output_text", "text": json!({"blockers": 7, "summary": "Codex fixture"}).to_string()}
+                        {"type": "output_text", "text": result.to_string()}
                     ]}
                 ]
             }

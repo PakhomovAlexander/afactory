@@ -1,4 +1,4 @@
-//! A host-registered one-shot inference harness using the signed connector broker.
+//! Host-registered inference harnesses using the signed connector broker.
 
 use std::{
     io::{Read, Write},
@@ -17,7 +17,7 @@ use af_connector::{
 };
 use af_runner_pi::kimi;
 use afl_engine::{
-    approval::RunContext,
+    approval::{RunContext, VerifiedTrust},
     reducer::{
         self,
         execution::{Adapter, Allowance, Call, DispatchKind, OperationPin},
@@ -33,6 +33,7 @@ use super::{
 use crate::lang::config::{BudgetEnforcement, Provider};
 
 mod codex;
+mod implementer;
 mod pi;
 #[cfg(test)]
 pub(super) use codex::protocol as codex_protocol;
@@ -63,6 +64,8 @@ pub(super) struct Configuration {
     hard_cost_cap_microusd: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex: Option<Route>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_implementer: Option<implementer::Configuration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pi: Option<pi::Route>,
     #[cfg(test)]
@@ -125,7 +128,12 @@ impl Configuration {
         self.harness.repositories.contains(repository)
     }
 
-    pub(super) fn declaration(&self, id: &str, pin: &LoadedPin) -> Result<OperationPin> {
+    pub(super) fn declaration(
+        &self,
+        id: &str,
+        pin: &LoadedPin,
+        repository: Option<&super::local_git::Configuration>,
+    ) -> Result<OperationPin> {
         let provider = pin
             .environment
             .provider(id)
@@ -198,8 +206,16 @@ impl Configuration {
                 "AFL provider route or ceiling differs from the pinned environment",
             ));
         }
+        let bytes = if let Some(implementer) = &self.codex_implementer {
+            implementer.admit(id, provider, self)?;
+            let repository =
+                repository.ok_or_else(|| refused("missing AFL implementer repository"))?;
+            serde_json::to_vec(&("afl/codex-implementer@1", self, repository)).map_err(refused)?
+        } else {
+            serde_json::to_vec(self).map_err(refused)?
+        };
         Ok(OperationPin {
-            adapter_digest: digest(&serde_json::to_vec(self).map_err(refused)?),
+            adapter_digest: digest(&bytes),
             authority_instance_id: self.harness.authority_instance_id.clone(),
             kind: DispatchKind::Provider,
             ceiling: self.harness.ceiling,
@@ -285,20 +301,31 @@ pub(super) struct ProviderAdapter<'a> {
 }
 
 impl ProviderAdapter<'_> {
-    pub(super) fn authorize(&self, run: &RunContext, call: &Call<'_>) -> reducer::Result<()> {
+    pub(super) fn authorize(
+        &self,
+        trust: &VerifiedTrust,
+        run: &RunContext,
+        call: &Call<'_>,
+    ) -> reducer::Result<()> {
         if call.operation != AGENT
             || call.provider != Some(self.id)
             || call.pin.kind != DispatchKind::Provider
             || !self.config.applies(&run.repository)
-            || !call.read_only
-            || !call.tools.is_empty()
-            || !call.arguments["context"]["mounts"]
-                .as_object()
-                .is_some_and(|mounts| mounts.is_empty() || self.config.pi.is_some())
             || call
                 .arguments
                 .get("model")
                 .is_some_and(|model| model.as_str() != Some(self.settings.model.as_str()))
+        {
+            return Err(reducer::Error::Invalid("AFL provider invocation scope"));
+        }
+        if let Some(implementer) = &self.config.codex_implementer {
+            return implementer.authorize(self, trust, run, call);
+        }
+        if !call.read_only
+            || !call.tools.is_empty()
+            || !call.arguments["context"]["mounts"]
+                .as_object()
+                .is_some_and(|mounts| mounts.is_empty() || self.config.pi.is_some())
         {
             return Err(reducer::Error::Invalid("AFL provider invocation scope"));
         }
@@ -362,7 +389,15 @@ impl Adapter for ProviderAdapter<'_> {
         let start = Instant::now();
         let mut arguments = call.arguments.clone();
         arguments["model"] = Value::String(self.settings.model.clone());
-        let max_output_tokens = self.output_tokens(call)?;
+        let deadline = start
+            .checked_add(call.timeout)
+            .ok_or(reducer::Error::Deadline)?;
+        if self.config.model_route().is_some() {
+            arguments["effort"] = Value::String(self.settings.reasoning_effort.clone());
+        }
+        if let Some(implementer) = &self.config.codex_implementer {
+            return implementer.dispatch(self, call, arguments, deadline);
+        }
         if let Some(route) = &self.config.pi {
             route.prepare_context(
                 &mut arguments,
@@ -370,18 +405,37 @@ impl Adapter for ProviderAdapter<'_> {
                 self.local_git.as_ref(),
             )?;
         }
+        let output = self.output_tokens(call)?;
         if self.config.model_route().is_some() {
-            arguments["effort"] = Value::String(self.settings.reasoning_effort.clone());
-            arguments["max_output_tokens"] = Value::from(max_output_tokens);
+            arguments["max_output_tokens"] = Value::from(output);
         }
-        let deadline = start
-            .checked_add(call.timeout)
-            .ok_or(reducer::Error::Deadline)?;
+        self.turn(call, arguments, deadline, output, None)
+    }
+}
+
+impl ProviderAdapter<'_> {
+    fn turn(
+        &self,
+        call: &Call<'_>,
+        arguments: Value,
+        deadline: Instant,
+        max_output_tokens: u32,
+        result_schema: Option<&Value>,
+    ) -> reducer::Result<(Value, Option<Allowance>)> {
         let deadline_unix_ms = super::now()
             .ok()
             .and_then(|ms| u64::try_from(ms).ok())
-            .and_then(|ms| ms.checked_add(u64::try_from(call.timeout.as_millis()).ok()?))
+            .and_then(|ms| {
+                ms.checked_add(
+                    u64::try_from(deadline.checked_duration_since(Instant::now())?.as_millis())
+                        .ok()?,
+                )
+            })
             .ok_or(reducer::Error::Deadline)?;
+        let scoped_connector = result_schema
+            .map(|schema| self.config.harness.connector_with_result(schema))
+            .transpose()
+            .map_err(|error| reducer::Error::Reference(error.message))?;
         let challenge = InferenceChallenge::new(InferenceBinding {
             operation: AGENT.into(),
             resource: self.id.into(),
@@ -427,14 +481,16 @@ impl Adapter for ProviderAdapter<'_> {
                 adapter: self,
                 https,
                 pricing: &route.pricing,
+                schema: result_schema.unwrap_or(&self.config.harness.result_schema),
                 input_limit: call.arguments["context"]["max_tokens"]
                     .as_u64()
                     .ok_or(afl_engine::storage::Error::Budget)?,
                 usage: None,
             };
-            let value =
-                self.connector
-                    .invoke_inference(invocation, vec![], permit, &mut transport)?;
+            let value = scoped_connector
+                .as_ref()
+                .unwrap_or(&self.connector)
+                .invoke_inference(invocation, vec![], permit, &mut transport)?;
             return Ok((value, transport.usage));
         }
         #[cfg(test)]
@@ -458,6 +514,7 @@ struct ModelTransport<'a> {
     adapter: &'a ProviderAdapter<'a>,
     https: HttpsInference,
     pricing: &'a Pricing,
+    schema: &'a Value,
     input_limit: u64,
     usage: Option<Allowance>,
 }
@@ -469,7 +526,7 @@ impl InferenceTransport for ModelTransport<'_> {
         request: &InferenceRequest,
     ) -> std::result::Result<InferenceResponse, InferenceTransportError> {
         let pi = self.adapter.config.pi.is_some();
-        let schema = &self.adapter.config.harness.result_schema;
+        let schema = self.schema;
         let body = if pi {
             kimi::request(
                 &request.effort,

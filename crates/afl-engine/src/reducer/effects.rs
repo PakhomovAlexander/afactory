@@ -461,6 +461,7 @@ fn make_call<'a>(
         cancellation: exec.host.cancellation(),
         tools: step.operands["tools"].as_array().map_or(&[], Vec::as_slice),
         read_only: step.operands["read_only"].as_bool().unwrap_or(false),
+        result_type: &step.operands["result_type"],
     })
 }
 

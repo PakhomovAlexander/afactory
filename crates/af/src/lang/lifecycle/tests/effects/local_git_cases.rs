@@ -628,3 +628,199 @@ fn signed_frozen_issue_reaches_development_only_for_trusted_author_and_editor() 
     }
     repo.assert_intact(&f);
 }
+
+#[test]
+fn signed_codex_implementer_applies_checks_and_replays_the_model_patch() {
+    if !require_confinement() {
+        return;
+    }
+    let f = Fixture::new();
+    let repo = Repository::new(&f);
+    let requirements = b"Make the tracked answer read pass.\n";
+    let requirements_digest = digest(requirements);
+    let requirements_ref = format!(
+        "artifact:{requirements_digest}@text/markdown:{}",
+        requirements.len()
+    );
+    let listener = configure_with_requirements(&f, "codex-personal", Some(&requirements_ref));
+    sign_local_trust(&f, GIT_EXECUTION_EFFECTS);
+    f.write(
+        "inputs.json",
+        r#"{"repo":"local/example","issue_number":1}"#,
+    );
+
+    let env = ENVIRONMENT.replace("https://api.openai.com/v1", "https://fixture.invalid/v1");
+    f.write("env.toml", &env);
+    let artifacts = f.dir.path().join("requirements");
+    fs::create_dir(&artifacts).unwrap();
+    fs::write(
+        artifacts.join(digest_name(&requirements_digest).unwrap()),
+        requirements,
+    )
+    .unwrap();
+
+    let mut host: Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    let execution = &mut host["execution"];
+    execution["local_repositories"] = repository_mapping(&repo);
+    execution["local_repositories"]["local/example"]
+        .as_object_mut()
+        .unwrap()
+        .remove("patch_directory");
+    execution["run_ceiling"] = json!({"cost_microusd": 2500000, "tokens": 200000});
+    let mut route = execution["providers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("fixture")
+        .unwrap();
+    route["environment_digest"] = json!(digest(env.as_bytes()));
+    route["credential_ref"] = json!("keychain://af/codex-personal");
+    route["codex"]["model"] = json!("gpt-6.2-sol");
+    route["codex"]["effort"] = json!("high");
+    route["harness"]["ceiling"] = execution["run_ceiling"].clone();
+    route["harness"]["result_schema"] = json!({"type":"object","additionalProperties":false,"required":["patch_ref"],
+            "properties":{"patch_ref":{"type":"string"}}});
+    let operation = &mut route["harness"]["operation"];
+    let schema = &mut operation["args_schema"];
+    schema["properties"] = json!({
+        "provider":{"const":"codex_sol"}, "context":{"type":"object"},
+        "model":{"const":"gpt-6.2-sol"}, "effort":{"const":"high"},
+        "max_output_tokens":{"const":20}, "role":{"type":"string"}, "input":{"type":"object"}
+    });
+    operation["args_schema_digest"] = json!(af_connector::schema_digest(schema).unwrap());
+    execution["providers"]["codex_sol"] = route;
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+    let reference_pin = f.pin(REFERENCE, true);
+    let (refused_run, refused) = signed_start(&f, &reference_pin, 1);
+    assert_eq!(
+        refused.unwrap()["reason"],
+        "invalid AFL provider invocation scope in AFL execution"
+    );
+    assert_eq!(counts(&f, &refused_run), (3, 0, 0, 3));
+    assert!(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+
+    host["execution"]["providers"]["codex_sol"]["codex_implementer"] =
+        json!({"artifact_directory": artifacts.canonicalize().unwrap()});
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+    // Run the frozen role, context, tool declarations, seal and check through the normal
+    // signed lifecycle. End at the local check so this fixture cannot publish anything.
+    let (prefix, _) = REFERENCE.split_once("    context rev_ctx").unwrap();
+    let workflow = format!(
+        r#"{prefix}
+    break {{
+      round: state.round + 1
+      gate_passed: checks.passed
+      best_sha: snap.commit_sha
+      best_tree_ref: snap.tree_ref
+      best_diff_ref: snap.diff_ref
+      diff_digest: snap.diff_digest
+      changed_paths: snap.changed_paths
+      checks_digest: checks.checks_digest
+      last_feedback: checks.summary
+    }}
+  }}
+  outputs {{ result: dev_loop }}
+}}
+"#
+    );
+    // Only codex_sol is referenced by the executed portion of this fixture.
+    let env = env.split_once("[providers.codex_astra]").unwrap().0;
+    f.write("env.toml", env);
+    host["execution"]["providers"]["codex_sol"]["environment_digest"] =
+        json!(digest(env.as_bytes()));
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+    let workflow = workflow.replace(
+        &REFERENCE[REFERENCE.find("  agent bugs_reviewer").unwrap()
+            ..REFERENCE.find("  step issue").unwrap()],
+        "",
+    );
+    let pin = f.pin(&workflow, true);
+    let socket = listener.try_clone().unwrap();
+    let patch = String::from_utf8(repo.pass_patch.clone()).unwrap();
+    let expected_patch_ref = format!(
+        "artifact:{}@text/x-patch:{}",
+        digest(patch.as_bytes()),
+        patch.len()
+    );
+    let service = std::thread::spawn(move || {
+        let model = "gpt-6.2-sol";
+        let first = fixture_exchange(&socket, |request| {
+            let prompt = &request["input"];
+            assert!(
+                prompt
+                    .to_string()
+                    .contains("Make the tracked answer read pass.")
+            );
+            assert!(prompt.to_string().contains("Read-only connector answered"));
+            assert!(prompt.to_string().contains("before"));
+            assert!(prompt.to_string().contains("prior_diff"));
+            assert!(
+                prompt
+                    .to_string()
+                    .contains("Implementation input for round 0")
+            );
+            codex_completion_with(model, json!({"patch": patch}))
+        })
+        .unwrap();
+        let second = fixture_exchange(&socket, |request| {
+            let content = request["input"][0]["content"].as_str().unwrap();
+            let (handles, _) = content
+                .strip_prefix("git.apply_patch returned ")
+                .unwrap()
+                .split_once(". Call exec.run")
+                .unwrap();
+            let handles: Value = serde_json::from_str(handles).unwrap();
+            assert_eq!(handles["patch_ref"], expected_patch_ref);
+            codex_completion_with(
+                model,
+                json!({"profile": "task", "tree_ref": handles["tree_ref"]}),
+            )
+        })
+        .unwrap();
+        let third = fixture_exchange(&socket, |request| {
+            let content = request["input"][0]["content"].as_str().unwrap();
+            assert!(content.contains("Profile task exited with status 0"));
+            assert!(content.contains("\"passed\":true"));
+            codex_completion_with(model, json!({"patch_ref": expected_patch_ref}))
+        })
+        .unwrap();
+        for request in [first, second, third] {
+            assert_eq!(request["model"], model);
+            assert_eq!(request["reasoning"]["effort"], "high");
+            assert_eq!(request["max_output_tokens"], 20);
+            assert!(!request.to_string().contains("fixture-bearer"));
+        }
+    });
+    let (run, status) = signed_start(&f, &pin, 0);
+    service.join().unwrap();
+    let status = status.unwrap();
+    let result = &status["outputs"]["result"];
+    let independent_diff = repo.git(&[
+        "diff",
+        "--no-color",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-indent-heuristic",
+        "--diff-algorithm=myers",
+        "--binary",
+        "--full-index",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        &repo.base_tree,
+        &repo.pass_tree,
+        "--",
+    ]);
+    assert_eq!(result["diff_digest"], digest(&independent_diff));
+    assert_eq!(
+        artifact(&f, &run, "diff", &result["best_diff_ref"]),
+        independent_diff
+    );
+    assert_eq!(result["changed_paths"], json!(["answer"]));
+    assert_eq!(result["gate_passed"], true);
+    assert_eq!(counts(&f, &run), (6, 444, 156, 6));
+    assert_eq!(f.json(&["resume", &run], 0, None), status);
+    assert_eq!(counts(&f, &run), (6, 444, 156, 6));
+    assert!(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+    repo.assert_intact(&f);
+}

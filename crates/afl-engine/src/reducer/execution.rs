@@ -92,6 +92,7 @@ pub struct Call<'a> {
     /// Compiler-declared tool allowlist and mode for an admitted provider adapter.
     pub tools: &'a [Value],
     pub read_only: bool,
+    pub result_type: &'a Value,
     pub cancellation: &'a AtomicBool,
 }
 
@@ -353,11 +354,11 @@ impl Execution<'_> {
 
     pub(super) fn authorize(&self, call: &Call<'_>) -> Result<()> {
         let trust = self.host.trust();
-        if !trust
-            .workflow(&self.run.workflow, &self.run.repository)?
-            .allowed_ops
-            .contains(call.operation)
-        {
+        if !trust.allows_workflow_operation(
+            &self.run.workflow,
+            &self.run.repository,
+            call.operation,
+        )? {
             return Err(Error::Invalid("operation outside signed workflow"));
         }
         trust.check_execution_operation(call.operation)?;
