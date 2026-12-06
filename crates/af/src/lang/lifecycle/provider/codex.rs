@@ -6,7 +6,8 @@ use af_connector::{
     Error, InferenceTransportError,
     protocol::{
         AgentMessage, HostMessage, InferenceCall, InferenceMessage, InferenceRequest,
-        InferenceResult, InferenceRole, Protocol, read_frame, write_frame,
+        InferenceResponse, InferenceResult, InferenceRole, InferenceUsage, Protocol, read_frame,
+        write_frame,
     },
 };
 use afl_engine::reducer::execution::Allowance;
@@ -108,6 +109,28 @@ impl Usage {
             )?,
             tokens: self.total_tokens,
         })
+    }
+}
+
+/// Forward only the confirmed result. The broker carries usage separately from the
+/// SSE bytes it screens for credentials, where `input_tokens` looks like a secret assignment.
+pub(super) fn broker_response(value: &Value, usage: &Usage) -> InferenceResponse {
+    let terminal = json!({
+        "type": "response.completed",
+        "response": {
+            "status": "completed",
+            "output": [{
+                "type": "message", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": value.to_string()}]
+            }]
+        }
+    });
+    InferenceResponse {
+        bytes: format!("event: response.completed\ndata: {terminal}\n\n").into_bytes(),
+        usage: InferenceUsage::Observed {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+        },
     }
 }
 
@@ -228,4 +251,38 @@ pub(super) fn messages(arguments: &Value) -> Result<Vec<InferenceMessage>, Error
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use af_telemetry::redact::{carries_auth_material, looks_like_credential};
+
+    #[test]
+    fn broker_response_separates_usage_from_screened_result() {
+        let usage = json!({
+            "input_tokens": 36, "output_tokens": 16, "total_tokens": 52,
+            "input_tokens_details": {"cached_tokens": 4}
+        });
+        assert!(looks_like_credential(&usage.to_string()));
+        let usage = serde_json::from_value(usage).unwrap();
+        let value = json!({"blockers": 7, "summary": "Codex fixture"});
+        let response = broker_response(&value, &usage);
+        let text = std::str::from_utf8(&response.bytes).unwrap();
+        assert!(!carries_auth_material(&response.bytes));
+        assert!(!text.lines().any(looks_like_credential));
+        assert_eq!(result(&completed(&response.bytes).unwrap()), Some(value));
+        assert_eq!(
+            response.usage,
+            InferenceUsage::Observed {
+                input_tokens: 36,
+                output_tokens: 16,
+            }
+        );
+
+        let value = json!({"blockers": 7, "summary": "API_KEY=fixture-secret"});
+        let response = broker_response(&value, &usage);
+        let text = std::str::from_utf8(&response.bytes).unwrap();
+        assert!(text.lines().any(looks_like_credential));
+    }
 }

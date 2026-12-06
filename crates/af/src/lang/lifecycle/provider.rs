@@ -8,7 +8,7 @@ use std::{
 use af_connector::{
     Connector, Error, HttpsInference, InferenceBinding, InferenceChallenge, InferenceContext,
     InferenceEndpoint, InferenceTransport, InferenceTransportError, Invocation,
-    protocol::{EffectClass, InferenceRequest, InferenceResponse, InferenceUsage},
+    protocol::{EffectClass, InferenceRequest, InferenceResponse},
     schema_digest,
 };
 use afl_engine::{
@@ -414,14 +414,7 @@ impl InferenceTransport for CodexTransport<'_> {
                 .allowance(self.pricing)
                 .ok_or(InferenceTransportError)?,
         );
-        let terminal = serde_json::json!({"type": "response.completed", "response": response});
-        Ok(InferenceResponse {
-            bytes: format!("event: response.completed\ndata: {terminal}\n\n").into_bytes(),
-            usage: InferenceUsage::Observed {
-                input_tokens: usage.input_tokens,
-                output_tokens: usage.output_tokens,
-            },
-        })
+        Ok(codex::broker_response(&value, &usage))
     }
 }
 
@@ -441,7 +434,7 @@ impl InferenceTransport for FixtureTransport {
         let body = serde_json::to_string(request).map_err(|_| InferenceTransportError)?;
         Ok(InferenceResponse {
             bytes: Self::post(&self.0, context, &body)?,
-            usage: InferenceUsage::Unknown {},
+            usage: af_connector::protocol::InferenceUsage::Unknown {},
         })
     }
 }
