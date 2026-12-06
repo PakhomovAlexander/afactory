@@ -113,11 +113,11 @@ impl GateEvidence {
         Ok(())
     }
 
-    pub(crate) fn evidence_digest(&self) -> Result<String> {
+    pub fn evidence_digest(&self) -> Result<String> {
         Ok(digest(&canonical(self)?))
     }
 
-    pub(crate) fn body(&self, issue: i64) -> Result<String> {
+    pub fn body(&self, issue: i64) -> Result<String> {
         Ok(format!(
             "Implements issue #{issue}.\n\nCommit: `{}`\n\nDiff: `{}`\n\nChecks: `{}`\n\nEvidence: `{}`\n",
             self.commit_sha,
@@ -416,10 +416,37 @@ impl Publication<'_> {
     pub fn prepare(
         &self,
         store: &mut Store,
-        mut spec: DecisionSpec,
+        spec: DecisionSpec,
         admission: &Admission<'_>,
         remote: &mut impl Remote,
     ) -> Result<PreparedDecision> {
+        let spec = self.bind_decision(store, spec, admission, remote)?;
+        Ok(approval::prepare(store, &spec, admission)?)
+    }
+
+    /// Prepare a lifecycle decision, preserving its original expiry on resume.
+    pub fn prepare_relative(
+        &self,
+        store: &mut Store,
+        spec: DecisionSpec,
+        admission: &Admission<'_>,
+        remote: &mut impl Remote,
+        ttl_ms: i64,
+        record: bool,
+    ) -> Result<PreparedDecision> {
+        let spec = self.bind_decision(store, spec, admission, remote)?;
+        Ok(approval::prepare_relative(
+            store, spec, admission, ttl_ms, record,
+        )?)
+    }
+
+    fn bind_decision(
+        &self,
+        store: &Store,
+        mut spec: DecisionSpec,
+        admission: &Admission<'_>,
+        remote: &mut impl Remote,
+    ) -> Result<DecisionSpec> {
         let run = approval::requester::read_run(store, &spec.run_id, admission.trust)?;
         let current = self.current(store, &run, admission, remote)?;
         self.check_base(remote)?;
@@ -445,7 +472,7 @@ impl Publication<'_> {
                 .filter(|p| policy.sole_operator.as_ref() != Some(p)),
         );
         spec.consumer = current.consumer;
-        Ok(approval::prepare(store, &spec, admission)?)
+        Ok(spec)
     }
 
     fn check_base(&self, remote: &mut impl Remote) -> Result<()> {

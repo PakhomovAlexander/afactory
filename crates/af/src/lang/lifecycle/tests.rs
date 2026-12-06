@@ -1785,7 +1785,7 @@ workflow unavailable {{
             .unwrap();
         let mut invalid: Value = serde_json::from_str(&saved).unwrap();
         invalid["policy"]["providers"]["fixture"]["kind"] = json!("local");
-        assert!(!validator("cli-execution-v1").is_valid(&invalid));
+        assert!(!validator("cli-execution-v2").is_valid(&invalid));
         let bytes = serde_json::to_vec(&invalid).unwrap();
         let id = digest(&bytes);
         state.put("execution", &id, &bytes).ok().unwrap();
@@ -1793,7 +1793,7 @@ workflow unavailable {{
         let Err(error) = execution::BoundExecution::open(&state, &run) else {
             panic!("reader accepted a provider declared as a local operation");
         };
-        assert_eq!(error.message, "invalid afl/cli-execution@1 declaration");
+        assert_eq!(error.message, "invalid afl/cli-execution@2 declaration");
     }
 
     fn can_confine() -> bool {
@@ -2343,7 +2343,7 @@ workflow unavailable {
                 .ok()
                 .unwrap();
             validate(
-                "cli-execution-v1",
+                "cli-execution-v2",
                 &serde_json::from_str(&saved_plan).unwrap(),
             );
             let start = Fixture::signed_args(&pin, &challenge, &proof);

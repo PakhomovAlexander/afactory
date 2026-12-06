@@ -25,6 +25,7 @@ mod execution;
 mod host;
 mod local_git;
 mod provider;
+mod publication;
 pub(crate) use provider::inference_harness;
 #[cfg(test)]
 mod tests;
@@ -285,7 +286,13 @@ impl State {
         let path = self.object(kind, id)?;
         match host::write_new(&path, bytes) {
             Ok(()) => Ok(()),
-            Err(_) if read_text(&path).is_ok_and(|saved| saved.as_bytes() == bytes) => Ok(()),
+            Err(_)
+                if self
+                    .verified_object(kind, id)
+                    .is_ok_and(|saved| saved == bytes) =>
+            {
+                Ok(())
+            }
             Err(error) => Err(error),
         }
     }
@@ -433,8 +440,30 @@ impl LoadedPin {
         })
     }
 
+    fn publication_pin(&self, locator_digest: String) -> Result<afl_engine::publication::Pin> {
+        let ir = self.publication_ir()?;
+        Ok(afl_engine::publication::Pin {
+            source_digest: self.pin.source_digest.clone(),
+            ir_digest: digest(&ir),
+            env_digest: self.pin.environment_digest.clone(),
+            lock_digest: locator_digest,
+            trust_digest: self.pin.trust_digest.clone(),
+            trust_serial: self.trust.serial(),
+        })
+    }
+
+    fn publication_ir(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(self.program.ir()).map_err(refused)
+    }
+
     fn reopen(state: &State, id: &str, host: &host::Host, allow_unsafe: bool) -> Result<Self> {
-        let pin: Pin = serde_json::from_str(&state.get("pin", id)?).map_err(refused)?;
+        let bytes = state.get("pin", id)?;
+        let public: Option<afl_engine::publication::Pin> = serde_json::from_str(&bytes).ok();
+        let locator = match &public {
+            Some(pin) => state.get("pin-locator", &pin.lock_digest)?,
+            None => bytes,
+        };
+        let pin: Pin = serde_json::from_str(&locator).map_err(refused)?;
         let loaded = Self::load(
             pin.source.clone(),
             pin.env.clone(),
@@ -448,6 +477,14 @@ impl LoadedPin {
         if loaded.pin != pin {
             return Err(refused(
                 "source, closure, environment, trust or policy differs from the pin",
+            ));
+        }
+        if let Some(public) = public
+            && (public.digest().map_err(refused)? != id
+                || loaded.publication_pin(public.lock_digest.clone())? != public)
+        {
+            return Err(refused(
+                "publication Pin differs from the compiled workflow",
             ));
         }
         Ok(loaded)
@@ -519,6 +556,26 @@ pub(super) fn pin(args: &PinArgs) -> i32 {
         let state = State::locate(true)?;
         let encoded = serde_json::to_vec(&pin.pin).map_err(invalid)?;
         let id = digest(&encoded);
+        if !pin.unsafe_local
+            && pin.program.ir().opcodes.iter().any(|op| {
+                op.op == "call" && op.operands["operation"] == afl_engine::publication::OPEN
+            })
+        {
+            let public = pin.publication_pin(id.clone())?;
+            let public_id = public.digest().map_err(refused)?;
+            let encoded_public = af_contracts::canonical_json::canonicalize(
+                &serde_json::to_value(&public).map_err(refused)?,
+            )
+            .map_err(refused)?;
+            state.put("publication-ir", &public.ir_digest, &pin.publication_ir()?)?;
+            state.put("pin-locator", &id, &encoded)?;
+            state.put("pin", &public_id, &encoded_public)?;
+            return emit(
+                args.json,
+                &json!({"pin_digest": public_id, "pin": pin.pin, "publication_pin": public}),
+                &public_id,
+            );
+        }
         state.put("pin", &id, &encoded)?;
         emit(args.json, &json!({"pin_digest": id, "pin": pin.pin}), &id)
     };

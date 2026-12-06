@@ -7,6 +7,9 @@ const REFERENCE: &str =
     include_str!("../../../../../../../docs/design/afl-v1/scenarios/af-dev-issue.afl");
 const ENVIRONMENT: &str =
     include_str!("../../../../../../../docs/design/afl-v1/scenarios/afl.env.example.toml");
+const REVIEW_WORKFLOW: &str =
+    include_str!("../../../../../../../docs/design/afl-v1/scenarios/review-pipeline.afl");
+const FETCH_PR: &str = "@af/git@1.fetch_pr@1";
 const FROZEN_TRUST: &str =
     include_str!("../../../../../../../docs/design/afl-v1/scenarios/afl-trust.example.toml");
 const GIT_EXECUTION_EFFECTS: &str = r#"["read_only", "reconcilable_mutation", "cas_mutation"]"#;
@@ -631,20 +634,41 @@ fn signed_frozen_issue_reaches_development_only_for_trusted_author_and_editor() 
 
 #[test]
 fn signed_codex_implementer_applies_checks_and_replays_the_model_patch() {
-    signed_codex_issue(false, false);
+    signed_codex_issue(false, false, None);
 }
 
 #[test]
 fn frozen_issue_codex_reviewers_receive_the_sealed_candidate() {
-    signed_codex_issue(true, false);
+    signed_codex_issue(true, false, None);
 }
 
 #[test]
 fn frozen_issue_protected_quorum_escalates_without_notification() {
-    signed_codex_issue(true, true);
+    signed_codex_issue(true, true, None);
 }
 
-fn signed_codex_issue(review: bool, protected: bool) {
+#[test]
+fn frozen_issue_opens_one_pr_after_signed_approval() {
+    signed_codex_issue(true, false, Some("open_pr"));
+}
+
+#[test]
+fn frozen_issue_discard_withholds_publication() {
+    signed_codex_issue(true, false, Some("discard"));
+}
+
+#[test]
+fn frozen_issue_rejected_evaluation_withholds_publication() {
+    signed_codex_issue(true, false, Some("reject-evaluation"));
+}
+
+#[test]
+fn frozen_issue_with_publisher_still_requires_protected_quorum() {
+    signed_codex_issue(true, true, Some("open_pr"));
+}
+
+fn signed_codex_issue(review: bool, protected: bool, publication: Option<&str>) {
+    let rejected = publication == Some("reject-evaluation");
     let confined = require_confinement();
     let f = Fixture::new();
     let repo = Repository::new(&f);
@@ -783,6 +807,7 @@ fn signed_codex_issue(review: bool, protected: bool) {
             "",
         )
     };
+    let publication_state = publication.map(|_| register_publication(&f, &repo, &mut host));
     let pin = f.pin(&workflow, true);
     let Some(listener) = listener else {
         return;
@@ -845,9 +870,9 @@ fn signed_codex_issue(review: bool, protected: bool) {
             assert_eq!(request["max_output_tokens"], 20);
             assert!(!request.to_string().contains("fixture-bearer"));
         }
-        review.then(|| issue_review_turns(&socket, requirements))
+        review.then(|| issue_review_turns(&socket, requirements, !rejected))
     });
-    let exit = i32::from(review && !protected);
+    let exit = i32::from(review && !protected && publication.is_none());
     let (run, status) = signed_start(&f, &pin, exit);
     let reviews = service.join().unwrap();
     let status = status.unwrap();
@@ -855,6 +880,17 @@ fn signed_codex_issue(review: bool, protected: bool) {
         if protected {
             assert_eq!(status["status"], "escalated");
             assert_eq!(status["reason"], "decide_unsatisfiable_escalated");
+        } else if rejected {
+            assert_eq!(status["status"], "cancelled");
+            assert!(
+                status["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("evaluator rejected")
+            );
+        } else if publication.is_some() {
+            assert_eq!(status["status"], "waiting_decision");
+            assert_eq!(status["pending_decisions"].as_array().unwrap().len(), 1);
         } else {
             assert_eq!(status["status"], "failed");
             assert_eq!(
@@ -862,11 +898,13 @@ fn signed_codex_issue(review: bool, protected: bool) {
                 "required AFL adapter unavailable for @af/git@1.open_pr@1"
             );
         }
-        assert_eq!(status["pending_decisions"], json!([]));
+        if protected || rejected || publication.is_none() {
+            assert_eq!(status["pending_decisions"], json!([]));
+        }
         let seal = recorded_result(&f, &run, "fk1:dev_loop@0/snap");
         let check = recorded_result(&f, &run, "fk1:dev_loop@0/checks");
         let evaluation = recorded_result(&f, &run, "fk1:eval_gate");
-        assert_eq!(evaluation["accepted"], true);
+        assert_eq!(evaluation["accepted"], !rejected);
         assert_eq!(evaluation["touches_protected_paths"], protected);
         json!({
             "best_diff_ref": seal["diff_ref"],
@@ -915,6 +953,7 @@ fn signed_codex_issue(review: bool, protected: bool) {
             bindings,
             json!({"commit_sha":result["best_sha"], "diff_digest":result["diff_digest"]})
         );
+        // Pending publication runs the notification and defers the cleanup.
         (11, 888, 312, 11)
     } else {
         (6, 444, 156, 6)
@@ -924,7 +963,336 @@ fn signed_codex_issue(review: bool, protected: bool) {
     assert_eq!(f.json(&["resume", &run], exit, None), status);
     assert_eq!(counts(&f, &run), expected);
     assert!(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+    if let Some(gh_state) = publication_state {
+        let notifications: i64 = store(&f).query_row(
+            "SELECT count(*) FROM effects WHERE run_id = ?1 AND op_id = '@std/notify@1.send@1' AND result IS NOT NULL",
+            [&run], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(notifications, i64::from(!protected && !rejected));
+        if protected || rejected {
+            assert!(!gh_state.join("pr.json").exists());
+            assert!(!gh_state.join("pushes").exists());
+        } else {
+            let step = status["pending_decisions"][0]["step_path"]
+                .as_str()
+                .unwrap();
+            let choice = publication.unwrap();
+            decide_publication(&f, &run, &pin, step, &result, &gh_state, choice);
+            if choice == "open_pr" {
+                review_handoff(&f, &mut host, &gh_state, &result);
+            }
+        }
+    }
     repo.assert_intact(&f);
+}
+
+fn register_publication(f: &Fixture, repo: &Repository, host: &mut Value) -> PathBuf {
+    const MAINTAINER: &str = "principal:maintainer";
+    let root = f.dir.path();
+    let bin = root.join("publication-bin");
+    let credentials = root.join("publication-state");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&credentials).unwrap();
+    fs::set_permissions(&credentials, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(bin.join("real-git"), "/usr/bin/git").unwrap();
+    for (name, source) in [
+        (
+            "gh",
+            include_str!("../../../../../tests/fixtures/afl-publication/gh"),
+        ),
+        (
+            "git",
+            include_str!("../../../../../tests/fixtures/afl-publication/git"),
+        ),
+    ] {
+        let path = bin.join(name);
+        let fixture = source
+            .replace("fixture/afl", "local/example")
+            .replace("head=fixture%3A", "head=local%3A")
+            .replace("\"owner\": \"fixture\"", "\"owner\": \"local\"")
+            .replace("\"name\": \"afl\"", "\"name\": \"example\"")
+            .replace("19", "1");
+        fs::write(&path, fixture).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(credentials.join("editor"), "requester").unwrap();
+    let remote = credentials.join("remote");
+    repo.git(&["init", "-q", "--bare", remote.to_str().unwrap()]);
+    repo.git(&["push", "-q", remote.to_str().unwrap(), "main"]);
+
+    let keys = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let secret = root.join("publication.key");
+    fs::write(&secret, keys.sk.to_box(None).unwrap().into_string()).unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut trust: toml::Table =
+        toml::from_str(&fs::read_to_string(root.join("trust.toml")).unwrap()).unwrap();
+    trust.remove("root_signatures");
+    trust.remove("policy_admin_signatures");
+    trust["principals"].as_table_mut().unwrap().insert(
+        "principal:publisher".into(),
+        toml::Value::try_from(json!({"pubkey": format!("minisign:{}", keys.pk.to_base64())}))
+            .unwrap(),
+    );
+    trust.insert(
+        "identity_directory".into(),
+        toml::Value::try_from(json!({
+            "github:publisher": "principal:publisher",
+            "github:requester": APPROVER,
+        }))
+        .unwrap(),
+    );
+    trust["workflows"].as_table_mut().unwrap().insert(
+        "diverse_code_review_and_merge".into(),
+        toml::Value::try_from(json!({
+            "repositories":["local/example"],
+            "allowed_ops":[FETCH_PR, PROVIDER, LOCAL, "@af/review@1.summarize_reviews@1", "@af/git@1.merge@1"],
+            "allow_self_approval":false,
+            "quorum_group":"maintainers",
+            "minimum_quorum":2,
+            "required_groups":[],
+            "protected_paths":[],
+        })).unwrap(),
+    );
+    f.sign_trust(&toml::to_string(&trust).unwrap());
+
+    // Keep the same issue connector and instrument the frozen notification's exact arguments.
+    let source = root.join("connector.c");
+    let old = fs::read_to_string(&source).unwrap();
+    let message = "Issue #1 verified and ready for PR decision";
+    let notified = old
+        .replace(
+            r#"message\":\"fixture"#,
+            &format!(r#"message\":\"{message}"#),
+        )
+        .replace(
+            r#"recipient\":[\"principal:approver\"]"#,
+            r#"recipient\":[\"principal:approver\",\"principal:maintainer\"]"#,
+        );
+    assert_ne!(old, notified);
+    fs::write(&source, notified).unwrap();
+    let worker = root.join("worker");
+    assert!(
+        Command::new("cc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&worker)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let execution = &mut host["execution"];
+    execution["connectors"][LOCAL] = descriptor(
+        f,
+        LOCAL,
+        "pure",
+        &json!({
+            "type":"object", "required":["recipient","message"], "additionalProperties":false,
+            "properties": {"recipient":{"const":[APPROVER, MAINTAINER]},"message":{"const":message}},
+        }),
+        json!({"type":"object","additionalProperties":false}),
+        json!({"cost_microusd":0,"tokens":0}),
+    );
+    execution["connectors"][READ]["executable_digest"] = json!(digest(&fs::read(worker).unwrap()));
+    execution["github_publication"]["local/example"] = json!({
+        "branches":["main"],
+        "gh":bin.join("gh"),
+        "git":bin.join("git"),
+        "publisher_login":"publisher",
+        "publisher_key":format!("minisign:{}", keys.pk.to_base64()),
+        "open":{"gh_config_dir":credentials,"signing_key":secret},
+    });
+    f.write("host.toml", &toml::to_string(host).unwrap());
+    credentials
+}
+
+fn decide_publication(
+    f: &Fixture,
+    run: &str,
+    pin: &str,
+    step: &str,
+    candidate: &Value,
+    gh_state: &Path,
+    choice: &str,
+) {
+    let document = f.json(
+        &["decide", run, "--step", step, "--inspect", "--show-diff"],
+        0,
+        None,
+    );
+    assert_eq!(
+        document["diff_ref"],
+        candidate["best_diff_ref"]
+            .as_str()
+            .map(|value| { afl_ir::value::ArtifactRef::parse(value).unwrap().digest })
+            .unwrap()
+    );
+    assert!(!gh_state.join("pr.json").exists());
+    let preimage = fixture_jcs(&document["choice_preimages"][choice]["canonical_jcs_object"]);
+    let object: Value = serde_json::from_str(&preimage).unwrap();
+    assert_eq!(object["pin_digest"], pin);
+    let binding: Value =
+        serde_json::from_str(object["consumer_binding"]["args_jcs"].as_str().unwrap()).unwrap();
+    assert_eq!(binding["git"]["head"], candidate["best_sha"]);
+    let receipt = |principal, key: &SigningKey| {
+        json!({
+            "schema":"afl/signed-decision@3",
+            "canonical_preimage_jcs":preimage,
+            "signatures":[{"signer":principal,"signature":sign(key, preimage.as_bytes())}],
+        })
+    };
+    let args = ["decide", run, "--step", step, "--choice", choice];
+    f.json(&args, 3, Some(&receipt(APPROVER, &f.approver)));
+    assert!(!gh_state.join("pushes").exists());
+    let settled = f.json(
+        &args,
+        0,
+        Some(&receipt(
+            "principal:maintainer",
+            &SigningKey::from_bytes(&[10; 32]),
+        )),
+    );
+    if choice == "open_pr" {
+        assert_eq!(settled["status"], "succeeded");
+        assert_eq!(
+            settled["outputs"]["pr_url"],
+            "https://github.com/local/example/pull/42"
+        );
+        let pr: Value =
+            serde_json::from_slice(&fs::read(gh_state.join("pr.json")).unwrap()).unwrap();
+        assert_eq!(pr["head"]["sha"], candidate["best_sha"]);
+        assert!(
+            afl_engine::publication::RunReport::from_body(pr["body"].as_str().unwrap()).is_ok()
+        );
+    } else {
+        assert_eq!(settled["status"], "cancelled");
+        assert!(!gh_state.join("pr.json").exists());
+    }
+    assert_eq!(f.json(&["status", run], 0, None), settled);
+    assert_eq!(f.json(&["resume", run], 0, None), settled);
+    for file in ["pushes", "post-attempts"] {
+        let log = fs::read_to_string(gh_state.join(file)).unwrap_or_default();
+        assert_eq!(log.lines().count(), usize::from(choice == "open_pr"));
+    }
+}
+
+fn review_handoff(f: &Fixture, host: &mut Value, service: &Path, candidate: &Value) {
+    let pr: Value = serde_json::from_slice(&fs::read(service.join("pr.json")).unwrap()).unwrap();
+    let report =
+        afl_engine::publication::RunReport::from_body(pr["body"].as_str().unwrap()).unwrap();
+    let state = State(f.dir.path().join("state/afl"));
+    let patch = state
+        .verified_object("patch", candidate["diff_digest"].as_str().unwrap())
+        .unwrap_or_else(|error| panic!("{}", error.message));
+    let reference = format!("artifact:{}@text/x-patch:{}", digest(&patch), patch.len());
+
+    let base = pr["base"]["sha"].as_str().unwrap();
+    let head = pr["head"]["sha"].as_str().unwrap();
+    let observed = json!({
+        "title":"Implement issue #1",
+        "changed_files_summary":"answer",
+        "diff_ref":reference,
+        "base_branch":"main",
+        "base_sha":base,
+        "diff_digest":candidate["diff_digest"],
+        "contributors":["principal:publisher"],
+        "touches_protected_paths":false,
+    });
+    // Serve the actual fixture PR as a scoped read operation, with no write methods.
+    let reader = f.dir.path().join("fetch-pr");
+    let body = serde_json::to_string(&json!({"method":"result", "params":observed})).unwrap();
+    let command = format!(
+        r#"#!/usr/bin/python3
+import os
+import struct
+import sys
+def read_exact(size):
+    data = b""
+    while len(data) < size:
+        chunk = os.read(0, size - len(data))
+        if not chunk:
+            raise EOFError()
+        data += chunk
+    return data
+def read_frame():
+    return read_exact(struct.unpack(">I", read_exact(4))[0])
+def send_frame(data):
+    os.write(0, struct.pack(">I", len(data)) + data)
+assert sys.argv[1:] == ["--rpc-fd", "0"]
+send_frame(read_frame())
+assert b'@af/git@1.fetch_pr@1' in read_frame()
+send_frame({body:?}.encode())
+"#
+    );
+    fs::write(&reader, command.as_bytes()).unwrap();
+    fs::set_permissions(&reader, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut connector = descriptor(
+        f,
+        FETCH_PR,
+        "read_only",
+        &json!({
+            "type":"object","required":["repo", "pr_number", "head_sha"],"additionalProperties":false,
+            "properties":{"repo":{"const":"local/example"},"pr_number":{"const":42},"head_sha":{"const":head}},
+        }),
+        json!({"const":observed}),
+        json!({"cost_microusd":0,"tokens":0}),
+    );
+    connector["executable"] = json!(reader);
+    connector["executable_digest"] = json!(digest(command.as_bytes()));
+    host["execution"]["connectors"][FETCH_PR] = connector;
+    host["execution"]["github_publication"]["local/example"]["merge"] = json!({
+        "gh_config_dir":service,
+        "login":"publisher",
+        "git_repository":service.join("remote"),
+    });
+    let sol = &mut host["execution"]["providers"]["codex_sol"];
+    sol.as_object_mut().unwrap().remove("codex_implementer");
+    sol["codex_artifact_directory"] = json!(f.dir.path().join("requirements"));
+    fs::write(
+        f.dir.path().join("requirements").join(&digest(&patch)[7..]),
+        &patch,
+    )
+    .unwrap();
+    f.write("host.toml", &toml::to_string(host).unwrap());
+
+    fs::create_dir(f.dir.path().join("review")).unwrap();
+    f.write("review/review.afl", REVIEW_WORKFLOW);
+    f.write(
+        "review/policy.toml",
+        "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\n",
+    );
+    f.json(&["pkg", "lock", "review/review.afl"], 0, None);
+    let pin = f.json(
+        &[
+            "pin",
+            "review/review.afl",
+            "--env",
+            "env.toml",
+            "--trust",
+            "trust.toml",
+            "--policy",
+            "review/policy.toml",
+        ],
+        0,
+        None,
+    );
+    let review_pin = pin["pin_digest"].as_str().unwrap();
+    assert_ne!(review_pin, report.pin_digest());
+    f.write(
+        "inputs.json",
+        &json!({"repo":"local/example", "pr_number":pr["number"], "head_sha":head}).to_string(),
+    );
+    let (run, status) = signed_start(f, review_pin, 1);
+    let status = status.unwrap();
+    assert_eq!(status["status"], "failed");
+    assert_eq!(
+        status["reason"],
+        "required AFL adapter unavailable for @std/agent@1.run@1"
+    );
+    assert_eq!(status["pending_decisions"], json!([]));
+    assert_eq!(recorded_result(f, &run, "fk1:snap"), observed);
+    assert_eq!(f.json(&["status", &run], 0, None), status);
+    assert_eq!(f.json(&["resume", &run], 1, None), status);
 }
 
 fn recorded_result(f: &Fixture, run: &str, frame: &str) -> Value {
@@ -988,7 +1356,11 @@ fn register_issue_reviewers(providers: &mut Value, env: &str, artifacts: &Path) 
     }
 }
 
-fn issue_review_turns(socket: &UnixListener, requirements: &[u8]) -> (String, String, Vec<String>) {
+fn issue_review_turns(
+    socket: &UnixListener,
+    requirements: &[u8],
+    accepted: bool,
+) -> (String, String, Vec<String>) {
     let mut reviews = BTreeMap::new();
     for _ in 0..3 {
         let request =
@@ -1000,7 +1372,7 @@ fn issue_review_turns(socket: &UnixListener, requirements: &[u8]) -> (String, St
                 ),
                 "gpt-6.1-terra" => codex_completion_with(
                     "gpt-6.1-terra",
-                    json!({"accepted":true,"reason":"fixture acceptance"}),
+                    json!({"accepted":accepted,"reason":"fixture evaluation"}),
                 ),
                 model => panic!("unexpected issue review model {model}"),
             })

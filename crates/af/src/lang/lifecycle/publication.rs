@@ -1,0 +1,445 @@
+//! Repository-scoped host registrations for the signed Git publication sink.
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use afl_engine::{
+    approval::{self, Admission, DecisionSpec, PreparedDecision},
+    publication::{
+        self, Approval, Error, GateEvidence, GitHub, GitHubIo, MERGE, OPEN, Pin, Publication,
+        Receipt, RunReport, Subject, Target, Verification, inspect_diff,
+    },
+    reducer::{
+        self,
+        execution::{
+            Allowance, Call, DispatchKind, OperationPin, PublicationAdapter, PublicationCall,
+        },
+    },
+    storage::{DecisionStatus, Store},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{
+    LoadedPin, Result, State, digest, host,
+    local_git::{LocalGit, verify_program},
+    open_regular, read_text, refused,
+};
+use crate::lang::{
+    github::{CredentialScope, HostGitHub},
+    run_report::{check_report_key, sign_report},
+};
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Configuration {
+    branches: BTreeSet<String>,
+    gh: PathBuf,
+    git: PathBuf,
+    publisher_login: String,
+    publisher_key: String,
+    open: Option<Open>,
+    merge: Option<Merge>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Open {
+    gh_config_dir: PathBuf,
+    signing_key: PathBuf,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Merge {
+    gh_config_dir: PathBuf,
+    login: String,
+    git_repository: PathBuf,
+}
+
+impl Configuration {
+    pub(super) fn handles(&self, operation: &str) -> bool {
+        match operation {
+            OPEN => self.open.is_some(),
+            MERGE => self.merge.is_some(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn declaration(&self, repository: &str, operation: &str) -> Result<OperationPin> {
+        if !self.handles(operation) || self.branches.is_empty() || self.publisher_login.is_empty() {
+            return Err(refused("incomplete AFL GitHub publication registration"));
+        }
+        let bytes = serde_json::to_vec(&json!([
+            "afl/github-publication-adapter@1",
+            repository,
+            operation,
+            self
+        ]))
+        .map_err(refused)?;
+        Ok(OperationPin {
+            adapter_digest: digest(&bytes),
+            authority_instance_id: format!("github-publication:{repository}"),
+            kind: DispatchKind::RemoteMutation,
+            ceiling: Allowance {
+                cost_microusd: 0,
+                tokens: 0,
+            },
+        })
+    }
+
+    fn account(&self, operation: &str) -> reducer::Result<(&str, &Path)> {
+        match operation {
+            OPEN => self
+                .open
+                .as_ref()
+                .map(|open| (self.publisher_login.as_str(), open.gh_config_dir.as_path())),
+            MERGE => self
+                .merge
+                .as_ref()
+                .map(|merge| (merge.login.as_str(), merge.gh_config_dir.as_path())),
+            _ => None,
+        }
+        .filter(|(login, _)| !login.is_empty())
+        .ok_or_else(|| reducer::Error::AdapterUnavailable(operation.into()))
+    }
+}
+
+pub(super) struct GitHubPublication<'a> {
+    pub(super) config: &'a Configuration,
+    pub(super) repository: &'a str,
+    pub(super) local_git: Option<LocalGit<'a>>,
+    pub(super) state: &'a State,
+    pub(super) host: &'a host::Host,
+}
+
+impl GitHubPublication<'_> {
+    pub(super) fn authorize(&self, call: &Call<'_>) -> reducer::Result<()> {
+        self.config.account(call.operation)?;
+        if call.pin.kind != DispatchKind::RemoteMutation
+            || call.provider.is_some()
+            || call.arguments["repo"] != self.repository
+            || !self.config.branches.contains(field(call, "base_branch")?)
+        {
+            return Err(reducer::Error::Invalid("GitHub publication host scope"));
+        }
+        Ok(())
+    }
+
+    fn with_target<T>(
+        &self,
+        call: &PublicationCall<'_>,
+        store: &mut Store,
+        admission: &Admission<'_>,
+        deadline: Instant,
+        action: impl FnOnce(
+            &mut Store,
+            &Publication<'_>,
+            &mut GitHub<'_, HostGitHub<'_>>,
+        ) -> reducer::Result<T>,
+    ) -> reducer::Result<T> {
+        let invocation = call.call;
+        self.authorize(invocation)?;
+        let subject = Subject {
+            repository: self.repository.into(),
+            base_branch: field(invocation, "base_branch")?.into(),
+            base_sha: field(invocation, "base_sha")?.into(),
+            head_sha: field(invocation, "head_sha")?.into(),
+        };
+        let (login, directory) = self.config.account(invocation.operation)?;
+        if deadline <= Instant::now() {
+            return Err(reducer::Error::Deadline);
+        }
+        private_path(directory, true)?;
+        for program in [&self.config.gh, &self.config.git] {
+            verify_program(program).map_err(host_error)?;
+        }
+        if self.config.gh.file_name().is_none_or(|name| name != "gh") {
+            return Err(reducer::Error::Invalid("publication gh executable name"));
+        }
+        let scope = Some(CredentialScope {
+            directory,
+            gh: &self.config.gh,
+            git: &self.config.git,
+            deadline,
+            cancellation: invocation.cancellation,
+        });
+        if invocation.operation == OPEN {
+            let gate_frame = call
+                .gate
+                .ok_or(reducer::Error::Invalid("publication gate frame"))?;
+            let issue = number(invocation, "issue_number")?;
+            let bytes = store
+                .checkpoint(self.local_git()?.run, gate_frame)?
+                .ok_or(reducer::Error::Invalid("publication gate checkpoint"))?;
+            let evidence: GateEvidence = serde_json::from_slice(&bytes)?;
+            if evidence.evidence_digest().map_err(publication_error)?
+                != field(invocation, "evidence_digest")?
+                || evidence.body(issue).map_err(publication_error)? != field(invocation, "summary")?
+            {
+                return Err(reducer::Error::Invalid("compiled publication evidence"));
+            }
+            let snapshot = self
+                .local_git()?
+                .publication_repository(invocation, deadline)?;
+            let (git, patch) =
+                inspect_diff(snapshot.path(), &subject).map_err(publication_error)?;
+            if git.diff_digest != field(invocation, "diff_digest")?
+                || invocation.arguments["changed_paths"] != json!(git.changed_paths)
+            {
+                return Err(reducer::Error::Invalid("compiled publication Git subject"));
+            }
+            self.state
+                .put("patch", &git.diff_digest, &patch)
+                .map_err(host_error)?;
+            let mut io = HostGitHub {
+                login,
+                push_repo: Some(snapshot.path()),
+                scope,
+            };
+            if io.publisher_login().map_err(publication_error)? != login {
+                return Err(reducer::Error::Invalid("GitHub publication account"));
+            }
+            let mut remote = GitHub::new(self.repository, &mut io);
+            return action(
+                store,
+                &Publication {
+                    repo: snapshot.path(),
+                    subject: &subject,
+                    frame: invocation.frame,
+                    target: Target::Open { issue, gate_frame },
+                },
+                &mut remote,
+            );
+        }
+
+        let merge = self
+            .config
+            .merge
+            .as_ref()
+            .ok_or(reducer::Error::Invalid("merge registration"))?;
+        let repo = &merge.git_repository;
+        if !repo.is_absolute() || fs::canonicalize(repo).ok().as_ref() != Some(repo) {
+            return Err(reducer::Error::Invalid("publication Git object repository"));
+        }
+        let pr_number = number(invocation, "pr_number")?;
+        if !invocation.arguments["review_summary"].is_null() {
+            return Err(reducer::Error::Invalid(
+                "unsupported merge review summary binding",
+            ));
+        }
+        let (git, _) = inspect_diff(repo, &subject).map_err(publication_error)?;
+        if git.diff_digest != field(invocation, "diff_digest")? {
+            return Err(reducer::Error::Invalid("compiled merge Git subject"));
+        }
+        let mut io = HostGitHub {
+            login,
+            push_repo: None,
+            scope,
+        };
+        io.merge_actor().map_err(publication_error)?;
+        // Read the signed opening envelope before invoking the sink. Its exact live
+        // PR identity and sponsor linkage are checked by Publication itself.
+        let pr = io
+            .get(&format!("repos/{}/pulls/{pr_number}", self.repository))
+            .map_err(publication_error)?;
+        let body = pr["body"]
+            .as_str()
+            .ok_or(reducer::Error::Invalid("GitHub PR body"))?;
+        let envelope = RunReport::from_body(body).map_err(publication_error)?;
+        let opening_pin = LoadedPin::reopen(self.state, envelope.pin_digest(), self.host, false)
+            .map_err(host_error)?;
+        let source = read_text(&opening_pin.pin.source).map_err(host_error)?;
+        let ir = opening_pin.publication_ir().map_err(host_error)?;
+        let report = envelope
+            .verify(&Verification {
+                git: repo,
+                source: source.as_bytes(),
+                ir: &ir,
+                pin_digest: envelope.pin_digest(),
+                subject: &subject,
+                trust: &opening_pin.trust,
+                revoked: admission.revoked,
+                publisher_key: &self.config.publisher_key,
+                publisher_login: &self.config.publisher_login,
+                now_ms: admission.now_ms,
+            })
+            .map_err(publication_error)?;
+        let mut remote = GitHub::new(self.repository, &mut io);
+        action(
+            store,
+            &Publication {
+                repo,
+                subject: &subject,
+                frame: invocation.frame,
+                target: Target::Merge {
+                    number: pr_number,
+                    report: &report,
+                },
+            },
+            &mut remote,
+        )
+    }
+
+    fn local_git(&self) -> reducer::Result<LocalGit<'_>> {
+        self.local_git
+            .ok_or(reducer::Error::Invalid("publication local Git repository"))
+    }
+}
+
+impl PublicationAdapter for GitHubPublication<'_> {
+    fn prepare(
+        &self,
+        store: &mut Store,
+        call: &PublicationCall<'_>,
+        mut spec: DecisionSpec,
+        admission: &Admission<'_>,
+        ttl_ms: i64,
+        record: bool,
+    ) -> reducer::Result<PreparedDecision> {
+        let (login, _) = self.config.account(call.call.operation)?;
+        spec.exclude_principals
+            .insert(admission.trust.resolve_github(login)?.into());
+        if let Some(open) = &self.config.open
+            && call.call.operation == OPEN
+        {
+            private_path(&open.signing_key, false)?;
+            check_report_key(&open.signing_key, &self.config.publisher_key)
+                .map_err(publication_error)?;
+        }
+        self.with_target(
+            call,
+            store,
+            admission,
+            call.deadline,
+            |store, target, remote| {
+                target
+                    .prepare_relative(store, spec, admission, remote, ttl_ms, record)
+                    .map_err(publication_error)
+            },
+        )
+    }
+
+    fn publish(
+        &self,
+        store: &mut Store,
+        call: &PublicationCall<'_>,
+        approval: Approval<'_>,
+        admission: &Admission<'_>,
+    ) -> reducer::Result<Value> {
+        use afl_engine::publication::Publisher;
+
+        let (prepared, status) = approval::inspect(store, approval.key)?;
+        let deadline = if status == DecisionStatus::Pending {
+            call.deadline.min(
+                Instant::now() + Duration::from_millis(prepared.remaining_ms(admission.now_ms)?),
+            )
+        } else {
+            call.deadline
+        };
+        let open_pin = if call.call.operation == OPEN {
+            let run = approval::read_run(store, &approval.key.run_id, admission.trust)?;
+            let bytes = self.state.get("pin", &run.pin_digest).map_err(host_error)?;
+            Some(serde_json::from_str::<Pin>(&bytes)?)
+        } else {
+            None
+        };
+        let open = self.config.open.as_ref().zip(open_pin.as_ref());
+        let sign = |bytes: &[u8]| {
+            let (config, _) = open.ok_or(Error::Report)?;
+            private_path(&config.signing_key, false).map_err(|_| Error::Report)?;
+            sign_report(&config.signing_key, bytes)
+        };
+        let publisher = open.map(|(_, pin)| Publisher {
+            pin,
+            login: &self.config.publisher_login,
+            public_key: &self.config.publisher_key,
+            sign: &sign,
+        });
+        let receipt = self
+            .with_target(call, store, admission, deadline, |store, target, remote| {
+                target
+                    .publish(store, approval, admission, publisher.as_ref(), remote)
+                    .map_err(publication_error)
+            })
+            .map_err(|error| {
+                if matches!(error, reducer::Error::UnknownOutcome(_)) {
+                    reducer::Error::UnknownOutcome(call.call.frame.as_str().to_owned())
+                } else {
+                    error
+                }
+            })?;
+        Ok(match receipt {
+            Receipt::Open { number } => json!({
+                "pr_url": format!("https://github.com/{}/pull/{number}", self.repository)
+            }),
+            Receipt::Merge { commit_sha } => json!({"commit_sha": commit_sha}),
+        })
+    }
+}
+
+fn private_path(path: &Path, directory: bool) -> reducer::Result<()> {
+    let invalid = || reducer::Error::Invalid("private AFL publication credentials");
+    if !path.is_absolute() || fs::canonicalize(path).map_err(|_| invalid())? != path {
+        return Err(invalid());
+    }
+    #[cfg(not(test))]
+    {
+        let parent = path.parent().ok_or_else(invalid)?;
+        // Signing keys and gh configuration may share one private directory.
+        if let Ok(metadata) = fs::symlink_metadata(parent)
+            && metadata.uid() == nix::unistd::geteuid().as_raw()
+            && metadata.mode() & 0o077 == 0
+        {
+            host::check_root_directories(parent).map_err(host_error)?;
+        } else {
+            host::check_root_directories(path).map_err(host_error)?;
+        }
+    }
+    let metadata = if directory {
+        fs::symlink_metadata(path).map_err(|_| invalid())?
+    } else {
+        open_regular(path)
+            .map_err(host_error)?
+            .metadata()
+            .map_err(|_| invalid())?
+    };
+    if (directory && !metadata.is_dir())
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn field<'a>(call: &Call<'a>, key: &str) -> reducer::Result<&'a str> {
+    call.arguments[key]
+        .as_str()
+        .ok_or(reducer::Error::Invalid("GitHub publication argument"))
+}
+
+fn number(call: &Call<'_>, key: &str) -> reducer::Result<i64> {
+    call.arguments[key]
+        .as_i64()
+        .filter(|n| *n > 0)
+        .ok_or(reducer::Error::Invalid("GitHub publication number"))
+}
+
+fn host_error(error: super::Failure) -> reducer::Error {
+    reducer::Error::Reference(error.message)
+}
+
+fn publication_error(error: Error) -> reducer::Error {
+    match error {
+        Error::Approval(error) => reducer::Error::Approval(error),
+        Error::Store(error) => reducer::Error::Store(error),
+        Error::AmbiguousEffect => reducer::Error::UnknownOutcome("GitHub publication".into()),
+        error => reducer::Error::Reference(error.to_string()),
+    }
+}

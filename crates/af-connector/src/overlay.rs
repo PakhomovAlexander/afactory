@@ -68,7 +68,7 @@ struct PatchArgs {
     patch_ref: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct OverlayTree {
     pub schema: String,
@@ -186,6 +186,29 @@ impl Overlay {
         }
         let candidate = repository.seal(parent.is_none() && patch.is_none())?;
         Ok((candidate.tree, candidate.diff))
+    }
+
+    /// Reconstruct the exact sealed Git objects in a disposable repository.
+    pub fn snapshot_repository(
+        &self,
+        pack: Vec<u8>,
+        tree: &OverlayTree,
+        diff: &[u8],
+        deadline: Instant,
+        cancellation: &AtomicBool,
+    ) -> Result<TempDir, Error> {
+        let run = Run {
+            overlay: self,
+            deadline,
+            cancellation,
+        };
+        let repository = run.unpack(pack)?;
+        repository.restore(tree, diff)?;
+        let candidate = repository.seal(false)?;
+        if &candidate.tree != tree || candidate.diff != diff {
+            return Err(Error::InvalidResult);
+        }
+        Ok(repository.directory)
     }
 
     /// Run a fixed host profile against bytes reconstructed and verified from the sealed tree.

@@ -3,22 +3,77 @@
 use af_process::{ExitPolicy, run_supervised_captured_bounded, sanitized_path};
 use afl_engine::publication::{Error, GitHubIo, Subject};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, fs, path::Path, process::Command, time::Duration};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::Path,
+    process::Command,
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
 
 pub(super) struct HostGitHub<'a> {
     pub(super) login: &'a str,
     pub(super) push_repo: Option<&'a Path>,
+    pub(super) scope: Option<CredentialScope<'a>>,
+}
+
+pub(super) struct CredentialScope<'a> {
+    pub(super) directory: &'a Path,
+    pub(super) gh: &'a Path,
+    pub(super) git: &'a Path,
+    pub(super) deadline: Instant,
+    pub(super) cancellation: &'a AtomicBool,
+}
+
+impl HostGitHub<'_> {
+    fn credentials(&self, command: &mut Command) -> Result<(), Error> {
+        if let Some(scope) = &self.scope {
+            command.env("GH_CONFIG_DIR", scope.directory);
+            let bin = scope
+                .gh
+                .parent()
+                .ok_or(Error::Invalid("GitHub executable path"))?;
+            let path = std::env::join_paths([bin, Path::new("/usr/bin"), Path::new("/bin")])
+                .map_err(|_| Error::Invalid("GitHub executable directory"))?;
+            command.env("PATH", path);
+        } else {
+            credential_environment(command);
+        }
+        Ok(())
+    }
+
+    fn timeout(&self) -> Result<Duration, Error> {
+        if let Some(scope) = &self.scope {
+            let remaining = scope.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero()
+                || scope
+                    .cancellation
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(Error::AmbiguousEffect);
+            }
+            Ok(remaining.min(Duration::from_secs(30)))
+        } else {
+            Ok(Duration::from_secs(30))
+        }
+    }
 }
 
 impl HostGitHub<'_> {
     fn api(&self, method: &str, endpoint: &str, body: Option<&Value>) -> Result<Value, Error> {
-        let mut command = api_command(method, endpoint, body.is_some());
+        let gh = self
+            .scope
+            .as_ref()
+            .map_or(Path::new("gh"), |scope| scope.gh);
+        let mut command = api_command(gh, method, endpoint, body.is_some());
+        self.credentials(&mut command)?;
         let output = run_supervised_captured_bounded(
             &mut command,
             body.map(Value::to_string).map(String::into_bytes),
-            Duration::from_secs(30),
+            self.timeout()?,
             ExitPolicy::KillProcessGroup,
-            None,
+            self.scope.as_ref().map(|scope| scope.cancellation),
             4 * 1024 * 1024,
         );
         if output.stderr_held || output.truncation.is_truncated() {
@@ -47,8 +102,8 @@ impl HostGitHub<'_> {
     }
 }
 
-fn api_command(method: &str, endpoint: &str, has_body: bool) -> Command {
-    let mut command = Command::new("gh");
+fn api_command(gh: &Path, method: &str, endpoint: &str, has_body: bool) -> Command {
+    let mut command = Command::new(gh);
     command
         .current_dir("/")
         .env_clear()
@@ -64,7 +119,6 @@ fn api_command(method: &str, endpoint: &str, has_body: bool) -> Command {
             method,
             endpoint,
         ]);
-    credential_environment(&mut command);
     if has_body {
         command.args(["--input", "-"]);
     }
@@ -144,7 +198,11 @@ impl GitHubIo for HostGitHub<'_> {
         // Resolve only the object directory in the source checkout. Networked Git
         // must never read the checkout's config, remotes, hooks or credential helpers.
         let repo = fs::canonicalize(repo).map_err(|_| Error::Git)?;
-        let objects = git_output(git_command().arg("-C").arg(repo).args([
+        let git = self
+            .scope
+            .as_ref()
+            .map_or(Path::new("git"), |scope| scope.git);
+        let objects = git_output(git_command(git).arg("-C").arg(repo).args([
             "rev-parse",
             "--path-format=absolute",
             "--git-path",
@@ -156,7 +214,7 @@ impl GitHubIo for HostGitHub<'_> {
         }
         let scratch = tempfile::tempdir().map_err(|_| Error::Git)?;
         git_output(
-            git_command()
+            git_command(git)
                 .args(["init", "--bare", "--template="])
                 .arg(scratch.path()),
         )?;
@@ -166,9 +224,9 @@ impl GitHubIo for HostGitHub<'_> {
         )
         .map_err(|_| Error::Git)?;
         let url = format!("https://github.com/{}.git", subject.repository);
-        let mut command = git_command();
-        credential_environment(&mut command);
-        let output = git_output(
+        let mut command = git_command(git);
+        self.credentials(&mut command)?;
+        let output = git_output_with_timeout(
             command
                 .current_dir(scratch.path())
                 .env("GIT_ALLOW_PROTOCOL", "https")
@@ -188,6 +246,8 @@ impl GitHubIo for HostGitHub<'_> {
                     &url,
                     &format!("{}:{full_ref}", subject.head_sha),
                 ]),
+            self.timeout()?,
+            self.scope.as_ref().map(|scope| scope.cancellation),
         )
         .map_err(|_| Error::AmbiguousEffect)?;
         // Git can report success when the existing ref already has this OID.
@@ -240,8 +300,8 @@ fn issue_actors(response: &Value, repository: &str, issue: i64) -> Result<BTreeS
     Ok(actors)
 }
 
-fn git_command() -> Command {
-    let mut command = Command::new("git");
+fn git_command(git: &Path) -> Command {
+    let mut command = Command::new(git);
     command
         .current_dir("/")
         .env_clear()
@@ -257,12 +317,20 @@ fn git_command() -> Command {
 }
 
 fn git_output(command: &mut Command) -> Result<String, Error> {
+    git_output_with_timeout(command, Duration::from_secs(30), None)
+}
+
+fn git_output_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+    cancellation: Option<&AtomicBool>,
+) -> Result<String, Error> {
     let output = run_supervised_captured_bounded(
         command,
         None,
-        Duration::from_secs(30),
+        timeout,
         ExitPolicy::KillProcessGroup,
-        None,
+        cancellation,
         4 * 1024 * 1024,
     );
     if output.stderr_held
@@ -280,7 +348,7 @@ mod tests {
 
     #[test]
     fn host_command_pins_origin_and_passes_body_on_stdin() {
-        let command = api_command("POST", "graphql", true);
+        let command = api_command(Path::new("gh"), "POST", "graphql", true);
         assert_eq!(command.get_program(), "gh");
         assert_eq!(command.get_current_dir(), Some(std::path::Path::new("/")));
         assert_eq!(

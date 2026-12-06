@@ -88,7 +88,9 @@ impl Reducer {
                 git: None,
             },
         };
-        let Some(prepared) = self.request_decision(ops, &spec, duration, journal)? else {
+        let Some(prepared) =
+            self.request_decision(ops, &spec, duration, journal, |_, _, _| None)?
+        else {
             return Ok(unsatisfiable());
         };
         let Journal {
@@ -112,41 +114,38 @@ impl Reducer {
         spec: &DecisionSpec,
         duration: i64,
         journal: &mut Option<Journal<'_, '_>>,
+        prepare_publication: impl Fn(
+            &mut Store,
+            &approval::Admission<'_>,
+            bool,
+        ) -> Option<Result<approval::PreparedDecision>>,
     ) -> Result<Option<approval::PreparedDecision>> {
-        fn prepare(
-            entry: &mut Journal<'_, '_>,
-            spec: &DecisionSpec,
-            duration: i64,
-            record: bool,
-        ) -> Result<approval::PreparedDecision> {
-            if let Some(exec) = &entry.execution {
-                return exec.with_admission(|admission, _| {
+        let prepare = |entry: &mut Journal<'_, '_>, record| {
+            let prepare = |store: &mut Store, admission: &approval::Admission<'_>| {
+                prepare_publication(store, admission, record).unwrap_or_else(|| {
                     Ok(approval::prepare_relative(
-                        entry.store,
+                        store,
                         spec.clone(),
                         admission,
                         duration,
                         record,
                     )?)
-                });
+                })
+            };
+            if let Some(exec) = &entry.execution {
+                return exec.with_admission(|admission, _| prepare(entry.store, admission));
             }
             let admission = entry
                 .admission
                 .ok_or_else(|| Error::DecisionRequired(spec.step_id.clone()))?;
-            Ok(approval::prepare_relative(
-                entry.store,
-                spec.clone(),
-                admission,
-                duration,
-                record,
-            )?)
-        }
+            prepare(entry.store, admission)
+        };
 
         let entry = journal.as_mut().expect("decision journal");
         if !entry.decision_hooks.is_empty() {
             // Validate the exact subject and quorum before running hooks. Delay
             // writing the pending record so status cannot expose a partial request.
-            match prepare(entry, spec, duration, false) {
+            match prepare(entry, false) {
                 Ok(_) => {}
                 Err(Error::Approval(approval::Error::Unsatisfiable)) => return Ok(None),
                 Err(error) => return Err(error),
@@ -173,12 +172,7 @@ impl Reducer {
                 }
             }
         }
-        match prepare(
-            journal.as_mut().expect("decision journal"),
-            spec,
-            duration,
-            true,
-        ) {
+        match prepare(journal.as_mut().expect("decision journal"), true) {
             Ok(prepared) => Ok(Some(prepared)),
             Err(Error::Approval(approval::Error::Unsatisfiable)) => Ok(None),
             Err(error) => Err(error),

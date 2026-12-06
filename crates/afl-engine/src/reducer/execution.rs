@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::atomic::AtomicBool,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use af_connector::{Connector, Invocation};
@@ -15,7 +15,8 @@ use super::{Error, Program, Result};
 pub use crate::storage::Allowance;
 use crate::{
     approval::{
-        self, Admission, GitSubject, PreparedDecision, RunContext, SignedDecision, VerifiedTrust,
+        self, Admission, DecisionSpec, GitSubject, PreparedDecision, RunContext, SignedDecision,
+        VerifiedTrust,
         encoding::{canonical, hash},
         requester::{check_run, read_run},
     },
@@ -126,9 +127,40 @@ pub trait Host {
         Ok(None)
     }
 
+    /// A domain sink owns the reservation and recovery of its signed effects.
+    fn publication(&self, _call: &Call<'_>) -> Option<&dyn PublicationAdapter> {
+        None
+    }
+
     fn git_subject(&self, _call: &Call<'_>) -> Result<GitSubject> {
         Err(Error::Invalid("live cumulative Git subject"))
     }
+}
+
+pub struct PublicationCall<'a> {
+    pub call: &'a Call<'a>,
+    pub gate: Option<&'a FrameKey>,
+    pub deadline: Instant,
+}
+
+pub trait PublicationAdapter {
+    fn prepare(
+        &self,
+        store: &mut Store,
+        call: &PublicationCall<'_>,
+        spec: DecisionSpec,
+        admission: &Admission<'_>,
+        ttl_ms: i64,
+        record: bool,
+    ) -> Result<PreparedDecision>;
+
+    fn publish(
+        &self,
+        store: &mut Store,
+        call: &PublicationCall<'_>,
+        approval: crate::publication::Approval<'_>,
+        admission: &Admission<'_>,
+    ) -> Result<Value>;
 }
 
 pub trait Adapter {

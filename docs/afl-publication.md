@@ -29,7 +29,69 @@ The GitHub REST adapter opens a PR using a host-injected HTTPS transport and an
 exclusive Git head ref created with a zero-OID lease. It checks the base before
 and after ref creation and requires exact PR identity and body on reconciliation.
 
-## GitHub opening on the publication host
+## Signed workflow lifecycle
+
+Register a specific repository in the root-controlled host admission file.
+The following example enables both operations for one repository and branch.
+Supply the `open` and `merge` tables for the operations the host can perform.
+
+```toml
+[execution.github_publication."owner/repo"]
+branches = ["main"]
+gh = "/usr/bin/gh"
+git = "/usr/bin/git"
+publisher_login = "publication-bot"
+publisher_key = "minisign:PUBLIC_KEY_BASE64"
+
+[execution.github_publication."owner/repo".open]
+gh_config_dir = "/srv/af/publisher/gh"
+signing_key = "/srv/af/publisher/minisign.key"
+
+[execution.github_publication."owner/repo".merge]
+gh_config_dir = "/srv/af/merger/gh"
+login = "merge-bot"
+git_repository = "/srv/af/repositories/repo.git"
+```
+
+The executable paths are canonical and host-controlled. Credential directories
+and the signing key are private to the executing user. The transport uses the
+registered GitHub CLI configuration for github.com. The signed identity
+directory must map the authenticated publication accounts. Those principals
+are excluded from their respective approvals. The run's signed execution
+declaration binds the registration, and the workflow and package policy must
+admit each operation.
+
+Open uses the exact base and candidate reconstructed from the run's sealed
+local Git snapshot. It compares the cumulative diff and path set against the
+compiled call, and prepares approval from the native verification frame's
+passed checks, review and evaluation receipts. A missing registration
+refuses the ordinary publication step. An insufficient distinct quorum
+escalates. Both cases withhold the publication notification.
+
+For a workflow that can open a PR, `af lang pin --json` also emits
+`publication_pin`. Its `lock_digest` commits to the CLI Pin record, which
+includes the locked package closure and policy. The exact compiled IR bytes
+are in the private AFL state directory at `publication-ir-<ir_digest hex>`.
+Use the emitted `pin_digest` and those exact IR bytes for report verification.
+
+Start with the signed requester challenge as usual. Inspect the pending
+decision using `af lang decide RUN --step STEP --inspect --show-diff --json`.
+Sign the exact choice preimage and send the detached receipt on stdin with
+`af lang decide RUN --step STEP --choice open_pr --json`. A confirmed opening
+returns the PR URL. Status and resume return the same confirmed result.
+An ambiguous send is reconciled by the publication sink from its original
+recorded request.
+
+The review workflow consumes the opened PR's repository, number and head SHA
+through the admitted `fetch_pr` reader. Keep the opening Pin, exact source
+and IR, and Store available to the merge run. The host's merge Git repository
+must already contain the exact base and head objects. A signed `merge` choice
+at the review workflow's decision invokes the existing branch-protected CAS
+sink and returns its confirmed commit SHA. The frozen review panel also needs
+admitted routes for its required Gemini and Claude reviewers. PR-only branch
+rules still refuse an atomic-base merge.
+
+## Standalone GitHub opening on the publication host
 
 Use `af lang open-pr` with the private Store holding the admitted run,
 the gate checkpoint and the open decision prepared by `Publication::prepare`.
@@ -63,9 +125,7 @@ A settled opening returns JSON such as `{"operation":"open","number":42}`.
 The review workflow takes `repo`, `pr_number` and `head_sha`. Use the approved
 repository and head along with the returned number to construct those inputs.
 The report is embedded in the PR and recorded with sponsor linkage in the
-Store. The compiled issue workflow still requires a native `open_pr`
-connector to reach its publication step through `af lang start` and
-`resume`. The standalone receipt provides the data for a review handoff.
+Store. The standalone receipt provides the data for the same review handoff.
 
 After a lost reply, rerun the same command. The Store reconciles using the
 saved signed body and current base and head refs. The PR listing and the

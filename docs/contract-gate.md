@@ -22,7 +22,7 @@ incomplete negative fixtures have explicit exclusions. A newly declared port wit
 or an explicit reviewed exclusion fails discovery.
 
 The signed AFL CLI validates execution declarations against
-[`afl/cli-execution@1`](../schemas/afl-cli-execution-v1.json) when writing and reopening
+[`afl/cli-execution@2`](../schemas/afl-cli-execution-v2.json) when writing and reopening
 the document committed to by a signed Run ID. The simulator writes
 [`afl/sim-test-report@2`](../schemas/afl-sim-test-report-v2.json), including the case-level
 cost evidence. Schema parity retains and validates

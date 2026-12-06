@@ -17,7 +17,7 @@ use afl_engine::{
         self,
         execution::{
             Adapter, Allowance, Call, ClockEvidence, DecisionResponse, DispatchKind,
-            ExecutionPolicy, Host, OperationPin, builtin_review,
+            ExecutionPolicy, Host, OperationPin, PublicationAdapter, builtin_review,
         },
     },
     storage::DecisionKey,
@@ -26,14 +26,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::{LoadedPin, Result, State, digest, host, local_git, open_regular, provider, refused};
+use super::{
+    LoadedPin, Result, State, digest, host, local_git, open_regular, provider, publication, refused,
+};
 
 const NOTIFY: &str = "@std/notify@1.send@1";
 const RUN_PREFIX: &str = "run-exec-";
-const SCHEMA: &str = "afl/cli-execution@1";
+const SCHEMA: &str = "afl/cli-execution@2";
 static VALIDATOR: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
     let schema: Value = serde_json::from_str(include_str!(
-        "../../../../../schemas/afl-cli-execution-v1.json"
+        "../../../../../schemas/afl-cli-execution-v2.json"
     ))
     .expect("valid embedded AFL execution schema JSON");
     jsonschema::validator_for(&schema).expect("valid embedded AFL execution schema")
@@ -50,6 +52,8 @@ pub(super) struct Configuration {
     providers: BTreeMap<String, provider::Configuration>,
     #[serde(default)]
     local_repositories: BTreeMap<String, local_git::Configuration>,
+    #[serde(default)]
+    github_publication: BTreeMap<String, publication::Configuration>,
 }
 
 #[derive(Deserialize)]
@@ -234,14 +238,24 @@ impl BoundExecution {
                     );
                 }
             }
-            let Some(operation) = op.operands["operation"].as_str().filter(|operation| {
-                op.op == "call"
-                    && op.operands["harness"].is_null()
-                    && !afl_ir::is_remote_mutation(operation)
-            }) else {
+            let Some(operation) = op.operands["operation"]
+                .as_str()
+                .filter(|_| op.op == "call" && op.operands["harness"].is_null())
+            else {
                 continue;
             };
-            if let Some(builtin) = builtin_review(operation) {
+            if afl_ir::is_remote_mutation(operation) {
+                if let Some(registration) = config
+                    .github_publication
+                    .get(&run.repository)
+                    .filter(|registration| registration.handles(operation))
+                {
+                    operations.insert(
+                        operation.to_owned(),
+                        registration.declaration(&run.repository, operation)?,
+                    );
+                }
+            } else if let Some(builtin) = builtin_review(operation) {
                 operations.insert(operation.to_owned(), builtin);
             } else if local_git::handles(operation) {
                 if let Some(repository) = config.local_repositories.get(&run.repository) {
@@ -299,7 +313,7 @@ impl BoundExecution {
 
     fn validate(value: &Value) -> Result<()> {
         if !VALIDATOR.is_valid(value) {
-            return Err(refused("invalid afl/cli-execution@1 declaration"));
+            return Err(refused("invalid afl/cli-execution@2 declaration"));
         }
         Ok(())
     }
@@ -329,7 +343,9 @@ impl BoundExecution {
             .policy
             .operations
             .iter()
-            .filter(|(operation, _)| builtin_review(operation).is_none())
+            .filter(|(operation, pinned)| {
+                pinned.kind == DispatchKind::Local && builtin_review(operation).is_none()
+            })
             .map(|(id, pin)| (id.as_str(), pin))
             .partition(|(operation, _)| local_git::handles(operation));
         let local_git = if local_operations.is_empty() {
@@ -350,6 +366,34 @@ impl BoundExecution {
                 run: &run.run_id,
             })
         };
+        let mut publication = None;
+        for (operation, pinned) in &self.policy.operations {
+            if pinned.kind != DispatchKind::RemoteMutation {
+                continue;
+            }
+            let registration = config
+                .github_publication
+                .get(&run.repository)
+                .filter(|registration| registration.handles(operation))
+                .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(operation.clone())))?;
+            if registration.declaration(&run.repository, operation)? != *pinned {
+                return Err(refused(
+                    "AFL publication registration differs from the signed run",
+                ));
+            }
+            if operation == afl_engine::publication::OPEN && local_git.is_none() {
+                return Err(refused(
+                    "AFL opening requires an admitted local snapshot repository",
+                ));
+            }
+            publication = Some(publication::GitHubPublication {
+                config: registration,
+                repository: &run.repository,
+                local_git,
+                state,
+                host,
+            });
+        }
         let connectors = connector_operations
             .into_iter()
             .map(|(operation, pinned)| {
@@ -391,6 +435,7 @@ impl BoundExecution {
             local_git,
             local_operations,
             providers,
+            publication,
             response,
         };
         runtime.clock().map_err(refused)?;
@@ -407,6 +452,7 @@ pub(super) struct Runtime<'a> {
     local_git: Option<local_git::LocalGit<'a>>,
     local_operations: BTreeMap<&'a str, &'a OperationPin>,
     providers: BTreeMap<&'a str, (provider::ProviderAdapter<'a>, OperationPin)>,
+    publication: Option<publication::GitHubPublication<'a>>,
     response: Option<(&'a DecisionKey, DecisionResponse)>,
 }
 
@@ -461,6 +507,13 @@ impl Host for Runtime<'_> {
                 .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?;
             return adapter.authorize(self.trust, run, call);
         }
+        if call.pin.kind == DispatchKind::RemoteMutation {
+            return self
+                .publication
+                .as_ref()
+                .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?
+                .authorize(call);
+        }
         if local_git::handles(call.operation) {
             return self
                 .local_git
@@ -497,6 +550,14 @@ impl Host for Runtime<'_> {
             ));
         }
         Ok(())
+    }
+
+    fn publication(&self, call: &Call<'_>) -> Option<&dyn PublicationAdapter> {
+        self.publication
+            .as_ref()
+            .filter(|publication| publication.config.handles(call.operation))
+            .filter(|_| call.pin.kind == DispatchKind::RemoteMutation && call.provider.is_none())
+            .map(|publication| publication as &dyn PublicationAdapter)
     }
 
     fn decision(&self, prepared: &PreparedDecision) -> reducer::Result<Option<DecisionResponse>> {
@@ -544,4 +605,51 @@ fn read_clock(utc_error_ms: u32) -> reducer::Result<ClockEvidence> {
 #[cfg(not(target_os = "linux"))]
 fn read_clock(_utc_error_ms: u32) -> reducer::Result<ClockEvidence> {
     Err(reducer::Error::Deadline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use afl_engine::publication::{MERGE, OPEN};
+    use serde_json::json;
+
+    #[test]
+    fn publication_pins_match_the_execution_schema() {
+        let pin = OperationPin {
+            adapter_digest: digest(b"fixture declaration"),
+            authority_instance_id: "github-publication:local/example".into(),
+            kind: DispatchKind::RemoteMutation,
+            ceiling: Allowance {
+                cost_microusd: 0,
+                tokens: 0,
+            },
+        };
+        let binding = BoundExecution {
+            schema: SCHEMA.into(),
+            pin_digest: digest(b"fixture pin"),
+            random_id: format!("run-{}", "a".repeat(32)),
+            policy: ExecutionPolicy {
+                origin: ClockEvidence {
+                    boot_id: "fixture".into(),
+                    boot_ms: 10,
+                    utc_upper_ms: 20,
+                },
+                max_slew_ppm: 100,
+                run_ceiling: pin.ceiling,
+                operations: BTreeMap::from([(OPEN.into(), pin.clone()), (MERGE.into(), pin)]),
+                providers: BTreeMap::new(),
+            },
+        };
+        let mut document = serde_json::to_value(binding).unwrap();
+        BoundExecution::validate(&document).unwrap_or_else(|error| panic!("{}", error.message));
+        document["policy"]["operations"]["@af/git@1.tag@1"] =
+            document["policy"]["operations"][OPEN].clone();
+        assert!(BoundExecution::validate(&document).is_err());
+        document["policy"]["operations"]
+            .as_object_mut()
+            .unwrap()
+            .remove("@af/git@1.tag@1");
+        document["schema"] = json!("afl/cli-execution@1");
+        assert!(BoundExecution::validate(&document).is_err());
+    }
 }

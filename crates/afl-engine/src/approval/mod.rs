@@ -261,7 +261,7 @@ pub(crate) mod publication_decision {
 }
 
 impl PreparedDecision {
-    pub(crate) fn remaining_ms(&self, now_ms: i64) -> Result<u64> {
+    pub fn remaining_ms(&self, now_ms: i64) -> Result<u64> {
         self.preimage
             .expires_at_ms
             .0

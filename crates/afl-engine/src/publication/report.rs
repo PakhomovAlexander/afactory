@@ -111,6 +111,10 @@ pub struct VerifiedReport {
 }
 
 impl RunReport {
+    pub fn pin_digest(&self) -> &str {
+        &self.payload.run.pin_digest
+    }
+
     pub(super) fn issue(&self) -> i64 {
         self.payload.issue
     }

@@ -268,6 +268,7 @@ fn execute_merge(args: &Merge) -> Result<String> {
     let mut io = super::github::HostGitHub {
         login: &args.merge_login,
         push_repo: None,
+        scope: None,
     };
     let mut remote = GitHub::new(&evidence.subject.repository, &mut io);
     let receipt = Publication {
@@ -320,20 +321,12 @@ fn execute_open(args: &OpenPr) -> Result<String> {
     {
         return Err(Error::Invalid("GitHub publisher also signed the approval").into());
     }
-    let sign = |bytes: &[u8]| {
-        // Recovery uses the already signed body in the Store and never calls this.
-        let encoded = String::from_utf8(read(&args.publisher_secret).map_err(|_| Error::Report)?)
-            .map_err(|_| Error::Report)?;
-        let boxed = minisign::SecretKeyBox::from_string(&encoded).map_err(|_| Error::Report)?;
-        let secret = minisign::SecretKey::from_unencrypted_box(boxed).map_err(|_| Error::Report)?;
-        Ok(minisign::sign(None, &secret, bytes, None, None)
-            .map_err(|_| Error::Report)?
-            .into_string())
-    };
+    let sign = |bytes: &[u8]| sign_report(&args.publisher_secret, bytes);
     let mut store = Store::open(&args.store)?;
     let mut io = super::github::HostGitHub {
         login: &inputs.publisher_login,
         push_repo: Some(&inputs.repo),
+        scope: None,
     };
     let mut remote = GitHub::new(&evidence.subject.repository, &mut io);
     let receipt = Publication {
@@ -366,6 +359,44 @@ fn execute_open(args: &OpenPr) -> Result<String> {
         &mut remote,
     )?;
     Ok(serde_json::to_string(&receipt)?)
+}
+
+pub(super) fn check_report_key(
+    path: &Path,
+    public_key: &str,
+) -> std::result::Result<(), afl_engine::publication::Error> {
+    use afl_engine::publication::Error;
+
+    let key =
+        minisign::PublicKey::from_secret_key(&report_secret(path)?).map_err(|_| Error::Report)?;
+    if public_key.strip_prefix("minisign:") != Some(key.to_base64().as_str()) {
+        return Err(Error::Report);
+    }
+    Ok(())
+}
+
+pub(super) fn sign_report(
+    path: &Path,
+    bytes: &[u8],
+) -> std::result::Result<String, afl_engine::publication::Error> {
+    use afl_engine::publication::Error;
+
+    Ok(
+        minisign::sign(None, &report_secret(path)?, bytes, None, None)
+            .map_err(|_| Error::Report)?
+            .into_string(),
+    )
+}
+
+fn report_secret(
+    path: &Path,
+) -> std::result::Result<minisign::SecretKey, afl_engine::publication::Error> {
+    use afl_engine::publication::Error;
+
+    let encoded =
+        String::from_utf8(read(path).map_err(|_| Error::Report)?).map_err(|_| Error::Report)?;
+    let boxed = minisign::SecretKeyBox::from_string(&encoded).map_err(|_| Error::Report)?;
+    minisign::SecretKey::from_unencrypted_box(boxed).map_err(|_| Error::Report)
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {

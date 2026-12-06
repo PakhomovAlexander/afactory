@@ -467,6 +467,34 @@ impl LocalGit<'_> {
         Ok(json!({"passed": check.passed, "checks_digest": checks_digest, "summary": summary}))
     }
 
+    pub(super) fn publication_repository(
+        &self,
+        call: &Call<'_>,
+        deadline: Instant,
+    ) -> reducer::Result<tempfile::TempDir> {
+        let (tree, diff, pack) = self
+            .load_tree(field(call, "tree_ref")?)
+            .map_err(binding_error)?;
+        let patch = self
+            .read_reference("diff", PATCH, field(call, "diff_ref")?)
+            .map_err(binding_error)?;
+        if patch != diff
+            || call.arguments["base_sha"] != tree.base_sha
+            || call.arguments["head_sha"] != tree.commit_sha
+            || call.arguments["diff_digest"] != tree.diff_ref
+            || call.arguments["changed_paths"] != json!(tree.changed_paths)
+        {
+            return Err(reducer::Error::Invalid("publication snapshot binding"));
+        }
+        verify_program(&self.config.git).map_err(binding_error)?;
+        let overlay = self.config.overlay(
+            &self.state.0,
+            tree.base_sha.clone(),
+            tree.base_tree_ref.clone(),
+        )?;
+        Ok(overlay.snapshot_repository(pack, &tree, &diff, deadline, call.cancellation)?)
+    }
+
     fn receipt(&self, effect: &EffectRequest) -> Result<PathBuf> {
         self.state
             .object(&self.kind("receipt"), &effect.key.effect_id)
@@ -537,7 +565,7 @@ fn canonical(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify_program(program: &Path) -> Result<()> {
+pub(super) fn verify_program(program: &Path) -> Result<()> {
     canonical(program)?;
     #[cfg(not(test))]
     host::check_root_directories(program)?;

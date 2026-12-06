@@ -1,10 +1,16 @@
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 
 use serde_json::{Value, json};
 
 use super::{
     Control, Error, Journal, Reducer, Result, State, Step, array,
-    execution::{Call, DispatchKind, Execution, Observation, builtin_review, recorded_response},
+    execution::{
+        Call, DispatchKind, Execution, Observation, PublicationCall, builtin_review,
+        recorded_response,
+    },
     string,
 };
 use crate::{
@@ -136,9 +142,13 @@ impl Reducer {
             Err(error) => return Err(error),
         }
         let arguments = self.values(&binding["args"], state)?;
-        let call = make_call(exec, *target, &spec.consumer.frame, &arguments)?;
+        let consumer_frame = spec.consumer.frame.clone();
+        let mut call = make_call(exec, *target, &consumer_frame, &arguments)?;
+        let (_, remaining) = exec.time()?;
+        call.timeout = call.timeout.min(remaining);
         exec.authorize(&call)?;
-        if builtin_review(call.operation).is_none() {
+        let publication = exec.host.publication(&call);
+        if publication.is_none() && builtin_review(call.operation).is_none() {
             let (_, declaration) = exec.host.adapter(&call)?;
             if declaration != call.pin {
                 return Err(Error::Invalid(
@@ -146,15 +156,28 @@ impl Reducer {
                 ));
             }
         }
-        spec.consumer = consumer(&call, &binding["args"], exec, None)?;
-        let Some(prepared) = self.request_decision(
-            ops,
-            &spec,
-            args["expires_ms"]
-                .as_i64()
-                .ok_or(Error::Invalid("decision expiry"))?,
-            journal,
-        )?
+        let duration = args["expires_ms"]
+            .as_i64()
+            .ok_or(Error::Invalid("decision expiry"))?;
+        let gate = if publication.is_some() {
+            publication_gate(ops, state, &call)?
+        } else {
+            spec.consumer = consumer(&call, &binding["args"], exec, None)?;
+            None
+        };
+        let call = PublicationCall {
+            call: &call,
+            gate: gate.as_ref(),
+            deadline: Instant::now()
+                .checked_add(call.timeout)
+                .ok_or(Error::Deadline)?,
+        };
+        let Some(prepared) =
+            self.request_decision(ops, &spec, duration, journal, |store, admission, record| {
+                publication.map(|sink| {
+                    sink.prepare(store, &call, spec.clone(), admission, duration, record)
+                })
+            })?
         else {
             return Ok(super::decision::unsatisfiable());
         };
@@ -228,6 +251,62 @@ impl Reducer {
         let arguments = self.values(&step.operands["args"], &nested)?;
         let mut call = make_call(exec, step, &frame, &arguments)?;
         exec.authorize(&call)?;
+        let endorsed = &step.operands["endorse_with"];
+        let endorsement = if endorsed.is_null() {
+            if call.pin.kind == DispatchKind::RemoteMutation {
+                return Err(Error::Invalid("remote mutation requires signed approval"));
+            }
+            None
+        } else {
+            let path = string(&endorsed["ref"])?;
+            let value = self.eval(endorsed, &nested)?;
+            let key = DecisionKey {
+                run_id: exec.run.run_id.clone(),
+                frame: state.frame(path)?,
+                step_id: path
+                    .rsplit('/')
+                    .next()
+                    .ok_or(Error::Invalid("decision step"))?
+                    .into(),
+                nonce: string(&value["$nonce"])?.into(),
+            };
+            let (prepared, _) = approval::inspect(store, &key)?;
+            let response = match recorded_response(store, &key)? {
+                Some(response) => Some(response),
+                None => exec.host.decision(&prepared)?,
+            }
+            .ok_or_else(|| Error::DecisionRequired(path.into()))?;
+            if value["choice"] != response.choice {
+                return Err(Error::Invalid("decision choice changed"));
+            }
+            Some((key, response))
+        };
+        if let Some(sink) = exec.host.publication(&call) {
+            let (key, response) = endorsement
+                .as_ref()
+                .ok_or(Error::Invalid("publication requires signed approval"))?;
+            let gate = publication_gate(ops, state, &call)?;
+            let value = exec.with_admission(|admission, remaining| {
+                call.timeout = call.timeout.min(remaining);
+                sink.publish(
+                    store,
+                    &PublicationCall {
+                        call: &call,
+                        gate: gate.as_ref(),
+                        deadline: Instant::now()
+                            .checked_add(call.timeout)
+                            .ok_or(Error::Deadline)?,
+                    },
+                    crate::publication::Approval {
+                        key,
+                        choice: &response.choice,
+                        signed: &response.receipt,
+                    },
+                    admission,
+                )
+            })?;
+            return result(step, value);
+        }
         let adapter = if builtin_review(operation).is_some() {
             None
         } else {
@@ -262,36 +341,6 @@ impl Reducer {
         let budget = AttemptBudget {
             attempt: call.pin.ceiling,
             run: exec.run_ceiling,
-        };
-        let endorsed = &step.operands["endorse_with"];
-        let endorsement = if endorsed.is_null() {
-            if call.pin.kind == DispatchKind::RemoteMutation {
-                return Err(Error::Invalid("remote mutation requires signed approval"));
-            }
-            None
-        } else {
-            let path = string(&endorsed["ref"])?;
-            let value = self.eval(endorsed, &nested)?;
-            let key = DecisionKey {
-                run_id: exec.run.run_id.clone(),
-                frame: state.frame(path)?,
-                step_id: path
-                    .rsplit('/')
-                    .next()
-                    .ok_or(Error::Invalid("decision step"))?
-                    .into(),
-                nonce: string(&value["$nonce"])?.into(),
-            };
-            let (prepared, _) = approval::inspect(store, &key)?;
-            let response = match recorded_response(store, &key)? {
-                Some(response) => Some(response),
-                None => exec.host.decision(&prepared)?,
-            }
-            .ok_or_else(|| Error::DecisionRequired(path.into()))?;
-            if value["choice"] != response.choice {
-                return Err(Error::Invalid("decision choice changed"));
-            }
-            Some((key, response))
         };
         let reserve = exec.with_admission(|admission, _| {
             let Some((key, response)) = &endorsement else {
@@ -430,6 +479,30 @@ impl Reducer {
     }
 }
 
+// Resolve only a completed, visible native verification step for this digest.
+fn publication_gate(ops: &[Step<'_>], state: &State, call: &Call<'_>) -> Result<Option<FrameKey>> {
+    if call.operation != crate::publication::OPEN {
+        return Ok(None);
+    }
+    let mut sources = ops.iter().filter(|step| {
+        step.opcode == "call"
+            && step.operands["operation"] == "@af/review@1.verify_goal@1"
+            && state.values.get(step.path).is_some_and(|value| {
+                value["accepted"] == true
+                    && value["evidence_digest"] == call.arguments["evidence_digest"]
+            })
+    });
+    let source = sources
+        .next()
+        .ok_or(Error::Invalid("missing publication verification step"))?;
+    if sources.next().is_some() {
+        return Err(Error::Invalid("ambiguous publication verification step"));
+    }
+    let frame = crate::publication::GateEvidence::review_frame(&state.frame(source.path)?)
+        .map_err(|_| Error::Invalid("publication verification frame"))?;
+    Ok(Some(frame))
+}
+
 pub(super) fn operation_key(
     exec: &Execution<'_>,
     frame: &FrameKey,
@@ -450,7 +523,7 @@ pub(super) fn operation_key(
 }
 
 fn make_call<'a>(
-    exec: &'a Execution<'_>,
+    exec: &Execution<'a>,
     step: Step<'a>,
     frame: &'a FrameKey,
     arguments: &'a Value,

@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:afl-cli-execution:1",
+  "$id": "urn:af:schema:afl-cli-execution:2",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "pin_digest", "random_id", "policy"],
   "properties": {
-    "schema": { "const": "afl/cli-execution@1" },
+    "schema": { "const": "afl/cli-execution@2" },
     "pin_digest": { "$ref": "#/$defs/digest" },
     "random_id": { "type": "string", "pattern": "^run-[a-f0-9]{32}$" },
     "policy": {
@@ -27,6 +27,10 @@
         "run_ceiling": { "$ref": "#/$defs/allowance" },
         "operations": {
           "type": "object",
+          "properties": {
+            "@af/git@1.open_pr@1": { "$ref": "#/$defs/publication" },
+            "@af/git@1.merge@1": { "$ref": "#/$defs/publication" }
+          },
           "additionalProperties": {
             "allOf": [
               { "$ref": "#/$defs/operation" },
@@ -57,6 +61,12 @@
         "tokens": { "type": "integer", "minimum": 0 }
       }
     },
+    "publication": {
+      "allOf": [
+        { "$ref": "#/$defs/operation" },
+        { "properties": { "kind": { "const": "remote_mutation" } } }
+      ]
+    },
     "operation": {
       "type": "object",
       "additionalProperties": false,
@@ -64,7 +74,7 @@
       "properties": {
         "adapter_digest": { "$ref": "#/$defs/digest" },
         "authority_instance_id": { "type": "string", "minLength": 1 },
-        "kind": { "enum": ["local", "provider"] },
+        "kind": { "enum": ["local", "provider", "remote_mutation"] },
         "ceiling": { "$ref": "#/$defs/allowance" }
       }
     }
