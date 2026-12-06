@@ -304,7 +304,15 @@ impl ProviderAdapter<'_> {
         }
         let output = self.output_tokens(call)?;
         if let Some(route) = self.config.model_route() {
-            messages(call.arguments)?;
+            // Pi can build its messages from declared mounts, role and input alone.
+            let context = &call.arguments["context"];
+            let has_pi_context = self.config.pi.is_some()
+                && (call.arguments.get("role").is_some_and(Value::is_string)
+                    || call.arguments.get("input").is_some()
+                    || context["mounts"]
+                        .as_object()
+                        .is_some_and(|mounts| !mounts.is_empty()));
+            messages(call.arguments, has_pi_context)?;
             let input = call.arguments["context"]["max_tokens"]
                 .as_u64()
                 .ok_or(afl_engine::storage::Error::Budget)?;
@@ -561,7 +569,7 @@ pub(crate) fn inference_harness(
             .map(str::to_owned)
             .ok_or(Error::InvalidDeclaration)
     };
-    let messages = messages(&call.arguments)?;
+    let messages = messages(&call.arguments, false)?;
     let request = InferenceRequest {
         model: string("model")?,
         effort: string("effort")?,
@@ -599,10 +607,13 @@ pub(crate) fn inference_harness(
     write_frame(output, &AgentMessage::Result(value))
 }
 
-fn messages(arguments: &Value) -> std::result::Result<Vec<InferenceMessage>, Error> {
+fn messages(
+    arguments: &Value,
+    allow_empty: bool,
+) -> std::result::Result<Vec<InferenceMessage>, Error> {
     arguments["context"]["include"]
         .as_array()
-        .filter(|values| !values.is_empty())
+        .filter(|values| allow_empty || !values.is_empty())
         .ok_or(Error::InvalidDeclaration)?
         .iter()
         .map(|value| {

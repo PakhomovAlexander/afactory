@@ -220,7 +220,16 @@ root = "{}"
                 .write_all(&serde_json::to_vec(stdin).unwrap())
                 .unwrap();
         }
-        child.wait_with_output().unwrap()
+        let output = child.wait_with_output().unwrap();
+        if std::env::var_os("AF_TEST_AFL_TRACE").is_some() {
+            eprintln!(
+                "AFL_CLI args=lang {args:?} --json exit={:?}\nstdout:\n{}\nstderr:\n{}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        output
     }
 
     fn spawn(&self, args: &[&str], has_stdin: bool, stop_after_decision: bool) -> Child {
@@ -1606,7 +1615,10 @@ allowed_effect_classes = ["sandbox_exec"]
     fn signed_cli_refuses_missing_five_reports_under_original_review_ceiling() {
         let f = Fixture::new();
         sign_review_trust(&f, false);
-        f.write("inputs.json", "{}");
+        f.write(
+            "inputs.json",
+            r#"{"diff_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#,
+        );
         let mut host: Value =
             toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
         host["execution"] = json!({
@@ -1618,11 +1630,12 @@ allowed_effect_classes = ["sandbox_exec"]
             r#"afl 1
 import "@af/review@1" as rev
 workflow review_fixture {
+  inputs { diff_digest: Digest }
   limits { max_wall: 5m, max_active_wall: 4m }
   step panel = call rev.summarize_reviews@1(
     findings: []
     optional_findings: none
-    diff_digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    diff_digest: in.diff_digest
     timeout: 1m
   )
   outputs { panel: panel }
@@ -1636,8 +1649,13 @@ workflow review_fixture {
             status["reason"],
             "invalid five required review reports in AFL execution"
         );
+        let saved = attempt(&f, &run);
+        assert_eq!((saved.0, saved.1, saved.2), (1, 0, 0));
         assert_eq!(f.json(&["resume", &run], 1, None), status);
-        eprintln!("AFL_REVIEW missing-panel start_exit=1 resume_exit=1 {status}");
+        assert_eq!(attempt(&f, &run), saved);
+        eprintln!(
+            "AFL_REVIEW missing-panel start_exit=1 resume_exit=1 attempts=1 tokens=0 {status}"
+        );
         let trust = fs::read_to_string(f.dir.path().join("trust.toml")).unwrap();
         let mut trust: toml::Table = toml::from_str(&trust).unwrap();
         trust.remove("root_signatures");
@@ -1680,7 +1698,7 @@ workflow review_fixture {
         }
     }
 
-    fn signed_review_case(mode: &str) {
+    fn signed_review_case(mode: &'static str) {
         use afl_engine::publication::GateEvidence;
         use local_git_cases::{Repository, signed_start};
 
@@ -1785,7 +1803,13 @@ workflow review_fixture {
                         }
                     };
                     let value = if role == "evaluator" {
-                        if mode != "missing-mount" {
+                        if mode == "missing-mount" {
+                            assert!(messages.iter().all(|message| {
+                                !message["content"]
+                                    .as_str()
+                                    .is_some_and(|text| text.starts_with("Context artifact "))
+                            }));
+                        } else {
                             require_mount("candidate_tree");
                             require_mount("candidate_diff");
                         }
@@ -1804,8 +1828,11 @@ workflow review_fixture {
                     };
                     pi_completion_with(&value)
                 });
-                assert!(request.is_some(), "no fixture request for {role}");
+                let request = request.unwrap_or_else(|| panic!("no fixture request for {role}"));
                 eprintln!("AFL_REVIEW fixture role={role} cost_microusd=148 tokens=52");
+                if std::env::var_os("AF_TEST_AFL_TRACE").is_some() {
+                    eprintln!("AFL_REVIEW fixture role={role} request={request}");
+                }
             }
             mounts
         });
@@ -1833,6 +1860,13 @@ workflow review_fixture {
         assert_eq!(started["status"], "succeeded");
         let blockers = if mode == "blocking" { 2 } else { 0 };
         assert_eq!(outputs["gate"]["passed"], blockers == 0);
+        assert_eq!(
+            outputs["gate"]["feedback"],
+            format!(
+                "Checks passed: {}\nBugs ({blockers} blockers): bugs\nCorrectness (0 blockers): correctness",
+                outputs["check"]["summary"].as_str().unwrap()
+            )
+        );
         assert_eq!(outputs["summary"]["blocker_count"], blockers);
         assert_eq!(outputs["optional_summary"]["blocker_count"], blockers + 3);
         let goal = &outputs["goal"];
@@ -1848,12 +1882,15 @@ workflow review_fixture {
             let evidence: GateEvidence = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(evidence.commit_sha, outputs["snapshot"]["commit_sha"]);
             assert_eq!(evidence.diff_digest, outputs["snapshot"]["diff_digest"]);
+            assert!(af_contracts::is_digest(&evidence.review_digest));
+            assert!(af_contracts::is_digest(&evidence.evaluation_digest));
+            assert_ne!(evidence.review_digest, evidence.evaluation_digest);
             assert_eq!(
                 evidence.checks["task"].receipt_digest,
                 outputs["check"]["checks_digest"]
             );
             assert_eq!(goal["evidence_digest"], digest(&bytes));
-            let checks = serde_json::to_vec(&json!(evidence.checks)).unwrap();
+            let checks = serde_json::to_vec(&evidence.checks).unwrap();
             assert_eq!(
                 goal["pr_body"],
                 format!(
@@ -1887,14 +1924,30 @@ workflow review_fixture {
         assert_eq!(serde_json::from_slice::<Value>(&result).unwrap(), *goal);
         let saved = attempt(&f, &run);
         assert_eq!((saved.0, saved.1, saved.2), (14, 7 * 148, 7 * 52));
+        let mut bindings = db
+            .prepare("SELECT effect_id, args_jcs FROM effects WHERE run_id = ?1 ORDER BY effect_id")
+            .unwrap();
+        let mut read_bindings = || {
+            bindings
+                .query_map([&run], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let before_resume = read_bindings();
+        assert_eq!(before_resume.len(), 14);
         assert_eq!(f.json(&["resume", &run], 0, None), started);
         assert_eq!(attempt(&f, &run), saved);
+        assert_eq!(read_bindings(), before_resume);
+        repo.assert_intact(&f);
         assert!(
             matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
         eprintln!(
-            "AFL_REVIEW mode={mode} completed_effects={} verify_effect={effect_id} {outputs}",
-            saved.0
+            "AFL_REVIEW mode={mode} start_exit=0 resume_exit=0 attempts={} cost_microusd={} tokens={} fixture_requests=7 replay=identical verify_effect={effect_id} {started}",
+            saved.0, saved.1, saved.2
         );
     }
 
@@ -2120,6 +2173,15 @@ workflow review_fixture {
 
     #[test]
     fn signed_pi_route_settles_once_and_resumes() {
+        signed_pi_route_case(true);
+    }
+
+    #[test]
+    fn signed_pi_route_can_build_messages_from_mounts_alone() {
+        signed_pi_route_case(false);
+    }
+
+    fn signed_pi_route_case(include_text: bool) {
         let f = Fixture::new();
         let listener = configure(&f, "pi-personal");
         let patch = "fixture diff";
@@ -2138,14 +2200,19 @@ workflow review_fixture {
                 "workflow unavailable {\n  inputs { diff: ArtifactRef }",
             )
             .replace(
-                "read_only: true",
-                "read_only: true\n    role: \"Bug reviewer\"",
-            )
-            .replace(
                 "max_tokens: 100",
                 "mounts: { diff_patch: in.diff }, max_tokens: 100",
-            )
-            .replace("context: ctx)", "context: ctx, input: { focus: \"bugs\" })");
+            );
+        let source = if include_text {
+            source
+                .replace(
+                    "read_only: true",
+                    "read_only: true\n    role: \"Bug reviewer\"",
+                )
+                .replace("context: ctx)", "context: ctx, input: { focus: \"bugs\" })")
+        } else {
+            source.replace("include: [\"fixture prompt\"], ", "")
+        };
         let pin = f.pin(&source, true);
         let challenge = f.requester_challenge(&pin);
         let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
@@ -2197,6 +2264,17 @@ workflow review_fixture {
                     "properties":{"blockers":{"type":"integer"},"summary":{"type":"string"}}
                 })
             );
+            let mut messages = Vec::new();
+            if include_text {
+                messages.extend([
+                    json!({"role": "user", "content": "Reviewer role: Bug reviewer"}),
+                    json!({"role": "user", "content": "Review input: {\"focus\":\"bugs\"}"}),
+                    json!({"role": "user", "content": "fixture prompt"}),
+                ]);
+            }
+            messages.push(
+                json!({"role": "user", "content": "Context artifact diff_patch:\nfixture diff"}),
+            );
             assert_eq!(
                 request,
                 json!({
@@ -2205,12 +2283,7 @@ workflow review_fixture {
                     "max_tokens": 20,
                     "stream": true,
                     "stream_options": {"include_usage": true},
-                    "messages": [
-                        {"role": "user", "content": "Reviewer role: Bug reviewer"},
-                        {"role": "user", "content": "Review input: {\"focus\":\"bugs\"}"},
-                        {"role": "user", "content": "fixture prompt"},
-                        {"role": "user", "content": "Context artifact diff_patch:\nfixture diff"}
-                    ]
+                    "messages": messages
                 })
             );
             let saved = attempt(&f, run);

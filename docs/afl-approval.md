@@ -193,7 +193,8 @@ The development gate reads the sealed tree's check receipt and the distinct bugs
 receipts. Goal verification joins those receipts with the evaluator verdict and the exact
 candidate tree and diff mounts. The kernel journals this evidence for later publication admission.
 The signed Pi route resolves named tree and diff mounts from same-run local Git artifacts and
-checks the bytes against their ArtifactRefs before making a request.
+checks the bytes against their ArtifactRefs before making a request. Pi can build its prompt
+from the declared mounts, role or input when the context has no explicit text.
 
 ```toml
 [execution.local_repositories."local/example"]

@@ -106,7 +106,7 @@ impl Repository {
             "first": patch_ref(&self.pass_patch), "second": patch_ref(&self.fail_patch)})
     }
 
-    fn assert_intact(&self, f: &Fixture) {
+    pub(super) fn assert_intact(&self, f: &Fixture) {
         assert_eq!(
             self.line(&["show-ref"]),
             format!("{} refs/heads/main", self.base)
@@ -332,6 +332,10 @@ fn signed_checkout_and_release_observe_only_the_admitted_branch() {
     let repo = Repository::new(&f);
     configure_host(&f, Some(&repo), false);
     sign_local_trust(&f, GIT_EXECUTION_EFFECTS);
+    f.write(
+        "policy.toml",
+        "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\n",
+    );
     let source = r#"afl 1
 import "@af/git@1" as git
 workflow local_git_fixture {
@@ -380,6 +384,7 @@ workflow local_git_fixture {
     );
     assert_eq!(counts(&f, &run), (0, 0, 0, 0));
     repo.assert_intact(&f);
+    eprintln!("AFL_LOCAL_GIT unadmitted_branch start_exit=1 {refused}");
 }
 
 #[test]
