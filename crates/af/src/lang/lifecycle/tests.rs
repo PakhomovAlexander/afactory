@@ -85,13 +85,19 @@ fn validate(name: &str, value: &Value) {
 
 impl Fixture {
     fn new() -> Self {
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
         let key = || {
             let mut seed = [0; 32];
             getrandom::fill(&mut seed).unwrap();
             SigningKey::from_bytes(&seed)
         };
         let fixture = Self {
-            dir: tempfile::tempdir().unwrap(),
+            dir: builder.tempdir().unwrap(),
             starter: key(),
             approver: key(),
             root: key(),
@@ -1250,7 +1256,10 @@ mod effects {
     use std::{
         collections::BTreeMap,
         io::Read,
-        os::unix::{fs::PermissionsExt, net::UnixListener},
+        os::unix::{
+            fs::{MetadataExt, PermissionsExt},
+            net::UnixListener,
+        },
         time::{Duration, Instant},
     };
     mod local_git_cases;
@@ -1523,6 +1532,10 @@ credential_ref = "fixture://afl"
     #[test]
     fn installed_harness_refuses_group_writable_executable() {
         let f = Fixture::new();
+        let directory = fs::symlink_metadata(f.dir.path()).unwrap();
+        assert!(directory.is_dir());
+        assert_eq!(directory.uid(), nix::unistd::geteuid().as_raw());
+        assert_eq!(directory.mode() & 0o077, 0);
         write_fixture_host(&f, "codex-personal", None);
         let host: Value =
             toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();

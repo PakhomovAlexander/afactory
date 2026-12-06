@@ -994,6 +994,23 @@ fn signed_codex_issue(review: bool, protected: bool, publication: Option<&str>) 
         }
     }
     repo.assert_intact(&f);
+    match (protected, publication) {
+        (false, Some("open_pr")) => {
+            println!(
+                "AFL publication: signed approval opened one PR, verified the signed report, and completed review handoff"
+            );
+        }
+        (false, Some("discard")) => {
+            println!("AFL publication: signed discard cancelled the run without publishing");
+        }
+        (false, Some("reject-evaluation")) => {
+            println!("AFL publication: rejected evaluation cancelled the run without publishing");
+        }
+        (true, Some("open_pr")) => {
+            println!("AFL publication: unsatisfied protected quorum escalated without publishing");
+        }
+        _ => {}
+    }
 }
 
 fn register_publication(f: &Fixture, repo: &Repository, host: &mut Value) -> PathBuf {
