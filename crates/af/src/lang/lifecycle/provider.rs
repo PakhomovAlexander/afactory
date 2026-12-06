@@ -36,9 +36,9 @@ mod codex;
 mod context;
 mod implementer;
 mod pi;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) use codex::protocol as codex_protocol;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) use pi::protocol as pi_protocol;
 
 const AGENT: &str = "@std/agent@1.run@1";

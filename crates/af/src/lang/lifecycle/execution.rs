@@ -3,7 +3,7 @@ use std::{
     fs,
     io::Read,
     os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{LazyLock, atomic::AtomicBool},
 };
 
@@ -593,7 +593,7 @@ fn read_clock(utc_error_ms: u32) -> reducer::Result<ClockEvidence> {
         .ok()
         .and_then(|ms| ms.checked_add(i64::from(utc_error_ms)))
         .ok_or(reducer::Error::Deadline)?;
-    let boot_id = fs::read_to_string(Path::new("/proc/sys/kernel/random/boot_id"))
+    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map_err(|_| reducer::Error::Deadline)?;
     Ok(ClockEvidence {
         boot_id: boot_id.trim().into(),
