@@ -176,9 +176,11 @@ in admission, along with the Worker instructions. Packages that declare the stan
 note can also specify existing file edits. When selecting source, AF skips the note declaration,
 unchanged issue-template procedures and recognized references to classification guides in the
 template's test procedure. Descriptive lists attached to those references can use commas,
-parentheticals and alphanumeric class labels. A separate instruction to record or update an
-entry in a named file selects that file for editing, including in the same paragraph as test
-instructions. Nested object keys in these fields must be labels made of ASCII letters, digits,
+slashes, parentheticals and alphanumeric class labels. A document edit can appear in the same
+sentence as the guide reference, including inside a parenthetical. AF requires every named
+document in these edits and refuses ambiguous targets before launch. Quote a bare filename
+when referring to it with an article, as in “record the classes in the `register`.”
+Nested object keys in these fields must be labels made of ASCII letters, digits,
 underscores or hyphens. Other specification metadata supplies ranking hints. The generated
 read-first appendix supplies ranking hints when every line has the generated shape and its path
 and digest match the admitted Manifest.

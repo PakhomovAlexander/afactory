@@ -618,12 +618,17 @@ fn source_instructions(instructions: &str, bound_note: bool) -> Result<Vec<(bool
         }
         if paragraph.starts_with(TEST_PREAMBLE) {
             for clause in procedure_clauses(paragraph) {
-                if test_clauses.contains(&normalize_procedure(clause)) {
+                let normalized = normalize_procedure(clause);
+                // The coverage preamble can end before the template's usual complement.
+                if normalized.eq_ignore_ascii_case(TEST_PREAMBLE)
+                    || test_clauses.contains(&normalized)
+                {
                     continue;
                 }
-                if let Some(reference) =
+                if let Some((before, reference)) =
                     test_classification_reference(strip_directive_modifiers(clause, true))
                 {
+                    classification_supplements(before, &mut source)?;
                     classification_edits(reference, &mut source)?;
                 } else {
                     source.push((true, clause));
@@ -670,20 +675,25 @@ fn normalize_procedure(clause: &str) -> String {
         .join(" ")
 }
 
-fn test_classification_reference(clause: &str) -> Option<&str> {
+fn test_classification_reference(clause: &str) -> Option<(&str, &str)> {
     if let Some(tail) = strip_prefix_ci(clause, CLASSIFY_TESTS) {
         if tail.is_empty() || tail == "." {
-            return Some("");
+            return Some(("", ""));
         }
         let tail = tail.strip_prefix(char::is_whitespace)?.trim_start();
         let tail = strip_prefix_ci(tail, "by their behavior")
             .or_else(|| strip_prefix_ci(tail, "by behavior"))
             .filter(|rest| rest.is_empty() || *rest == "." || rest.starts_with(char::is_whitespace))
-            .unwrap_or(tail);
-        if tail.is_empty() || tail == "." {
-            return Some("");
+            .unwrap_or(tail)
+            .trim_start();
+        let mut guide = tail;
+        while guide.starts_with('(') {
+            guide = after_parenthetical(guide)?.trim_start();
         }
-        let tail = tail.trim_start();
+        let before = &tail[..tail.len() - guide.len()];
+        if guide.is_empty() || guide == "." {
+            return Some((before, ""));
+        }
         [
             "and follow ",
             "according to ",
@@ -693,7 +703,8 @@ fn test_classification_reference(clause: &str) -> Option<&str> {
             "in ",
         ]
         .iter()
-        .find_map(|prefix| strip_prefix_ci(tail, prefix).map(str::trim_start))
+        .find_map(|prefix| strip_prefix_ci(guide, prefix).map(str::trim_start))
+        .map(|reference| (before, reference))
     } else {
         [
             "Follow the test classification procedure in ",
@@ -701,6 +712,33 @@ fn test_classification_reference(clause: &str) -> Option<&str> {
         ]
         .iter()
         .find_map(|prefix| strip_prefix_ci(clause, prefix))
+        .map(|reference| ("", reference))
+    }
+}
+
+fn after_parenthetical(mut text: &str) -> Option<&str> {
+    let mut depth = 0;
+    let mut previous = None;
+    'scan: loop {
+        for (index, c) in text.char_indices() {
+            if opens_quote(c, previous) {
+                (_, text) = leading_quote(&text[index..])?;
+                previous = None;
+                continue 'scan;
+            }
+            previous = Some(c);
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&text[index + 1..]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        return None;
     }
 }
 
@@ -723,6 +761,13 @@ fn classification_edits<'a>(
         return Err(());
     }
 
+    classification_supplements(tail, edits)
+}
+
+fn classification_supplements<'a>(
+    tail: &'a str,
+    edits: &mut Vec<(bool, &'a str)>,
+) -> Result<(), ()> {
     let mut start = 0;
     let mut depth = 0_usize;
     let mut chars = tail.char_indices().peekable();
@@ -735,7 +780,7 @@ fn classification_edits<'a>(
                 chars.next();
             }
         } else if matches!(c, '(' | ')') {
-            classification_supplement(&tail[start..index], depth > 0, edits)?;
+            classification_supplement(&tail[start..index], edits)?;
             depth = if c == '(' {
                 depth + 1
             } else {
@@ -748,7 +793,7 @@ fn classification_edits<'a>(
     if depth != 0 {
         return Err(());
     }
-    classification_supplement(&tail[start..], false, edits)
+    classification_supplement(&tail[start..], edits)
 }
 
 fn trim_supplement(text: &str) -> &str {
@@ -764,23 +809,18 @@ fn description_body(text: &str) -> Option<&str> {
 
 fn classification_supplement<'a>(
     mut text: &'a str,
-    nested: bool,
     edits: &mut Vec<(bool, &'a str)>,
 ) -> Result<(), ()> {
     let mut continued = false;
     while !text.is_empty() {
         let (clause, rest) = split_sentence(text, true, true);
         let clause = trim_supplement(clause.trim_end_matches('.'));
-        let subject = strip_directive_modifiers(clause, true);
-        if continued
-            || directive_syntax(clause)
-            || nested && edit_verb_tail(subject, true).is_some()
-        {
+        if continued || directive_syntax(clause) {
             edits.push((true, clause));
         } else if !description_body(clause).unwrap_or(clause).chars().all(|c| {
             c.is_alphanumeric()
                 || c.is_whitespace()
-                || matches!(c, ',' | ':' | '-' | '—' | '–' | '\'' | '’')
+                || matches!(c, ',' | ':' | '/' | '-' | '—' | '–' | '\'' | '’')
         }) {
             return Err(());
         }
@@ -834,11 +874,12 @@ fn directive_syntax(text: &str) -> bool {
         || std::iter::once(first)
             .chain(words.clone())
             .zip(words.clone())
-            .any(|(relation, word)| {
+            .enumerate()
+            .any(|(index, (relation, word))| {
                 ["in", "of", "inside", "within", "on", "at", "to", "into"]
                     .iter()
                     .any(|marker| relation.eq_ignore_ascii_case(marker))
-                    && path(word)
+                    && (path(word) || direct && index > 0)
             })
         || words.any(explicit)
 }
@@ -1061,7 +1102,17 @@ fn location_path(text: &str, allow_bare_description: bool) -> Option<&str> {
         return None;
     }
     let path = path.trim_start();
-    Some(strip_prefix_ci(path, "the ").unwrap_or(path))
+    let Some(named) = strip_prefix_ci(path, "the ") else {
+        return Some(path);
+    };
+    // A natural-language definite description does not identify a bare file.
+    if allow_bare_description
+        && !named.starts_with(|c| opens_quote(c, None))
+        && !file_operand(named).is_ok_and(|(name, _)| looks_like_path(name))
+    {
+        return None;
+    }
+    Some(named)
 }
 
 fn non_target_guidance(line: &str) -> bool {
@@ -1461,7 +1512,7 @@ fn split_sentence(line: &str, incomplete: bool, classification: bool) -> (&str, 
     let guide_end = classification
         .then(|| test_classification_reference(strip_directive_modifiers(line, true)))
         .flatten()
-        .and_then(leading_quote)
+        .and_then(|(_, reference)| leading_quote(reference))
         .map_or(0, |(_, tail)| line.len() - tail.len());
     let mut rest = line;
     let mut previous = None;
