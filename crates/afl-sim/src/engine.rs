@@ -165,6 +165,29 @@ impl Clock {
     }
 }
 
+struct Lanes(Vec<Clock>);
+
+impl Lanes {
+    fn new(clock: Clock, capacity: u64, jobs: usize) -> Self {
+        let capacity = usize::try_from(capacity).unwrap_or(jobs).min(jobs);
+        Self(vec![clock; capacity])
+    }
+
+    fn next(&mut self) -> &mut Clock {
+        self.0
+            .iter_mut()
+            .min_by_key(|clock| clock.boot)
+            .expect("at least one lane")
+    }
+
+    fn join(self, clock: &mut Clock) {
+        if let Some(boot) = self.0.iter().map(|lane| lane.boot).max() {
+            clock.boot = boot;
+            clock.active = self.0.iter().map(|lane| lane.active).max().expect("lanes");
+        }
+    }
+}
+
 struct Execution<'a> {
     plan: &'a Plan<'a>,
     suite: &'a Suite,
@@ -654,15 +677,15 @@ impl<'a> Execution<'a> {
                 return Err(denied("E0701", format!("{path}: item bound exceeded")));
             }
         }
-        let mut collected = Vec::new();
+        if op.op == "for_each" {
+            return self.for_each(op, scope, items);
+        }
         let count = if revise { max } else { items.len() as u64 };
         for iteration in 0..count {
             let index =
                 usize::try_from(iteration).map_err(|_| fail("E0803", "iteration out of range"))?;
-            self.iterations.insert(
-                path.clone(),
-                selectors::Occurrence::new(index, items.get(index).filter(|_| op.op == "for_each")),
-            );
+            self.iterations
+                .insert(path.clone(), selectors::Occurrence::new(index, None));
             let mut nested = scope.clone();
             if revise {
                 nested.insert(format!("{path}/$state"), state.clone());
@@ -675,21 +698,19 @@ impl<'a> Execution<'a> {
             match result? {
                 Flow::Break(value) => return Ok(value),
                 Flow::Continue(value) => state = value,
-                Flow::Emit(value) if op.op == "for" => state = value,
-                Flow::Emit(value) if !revise => collected.push(value),
+                Flow::Emit(value) if !revise => state = value,
                 _ => return Err(fail("E0803", format!("{path}: invalid loop exit")).into()),
             }
         }
         if !revise {
-            return Ok(if op.op == "for" {
-                state
-            } else {
-                json!(collected)
-            });
+            return Ok(state);
+        }
+        if let Some(exit) = self.plan.ops.get(format!("{path}/$exhaust/$exit").as_str()) {
+            self.step(exit, &mut scope.clone())?;
         }
         match text(&args["on_exhaust"]) {
             "emit_state" => Ok(state),
-            action => Err(terminal(
+            action @ ("cancel" | "escalate") => Err(terminal(
                 if action == "cancel" {
                     Status::Cancelled
                 } else {
@@ -698,7 +719,34 @@ impl<'a> Execution<'a> {
                 None,
                 Some("revise exhausted".into()),
             )),
+            _ => Err(fail("E0803", format!("{path}: invalid exhaustion action")).into()),
         }
+    }
+
+    fn for_each(&mut self, op: &Opcode, scope: &Object, items: Vec<Value>) -> StepResult<Value> {
+        let path = &op.path;
+        let capacity = op.operands["parallel"].as_u64().unwrap_or(1);
+        let mut lanes = Lanes::new(self.clock, capacity, items.len());
+        let mut collected = Vec::new();
+        let result = items.into_iter().enumerate().try_for_each(|(index, item)| {
+            let lane = lanes.next();
+            self.clock = *lane;
+            self.iterations
+                .insert(path.clone(), selectors::Occurrence::new(index, Some(&item)));
+            let mut nested = scope.clone();
+            nested.insert(format!("{path}/$item"), item);
+            let outcome = self.block(path, &mut nested);
+            self.iterations.remove(path);
+            *lane = self.clock;
+            match outcome? {
+                Flow::Next => {}
+                Flow::Emit(value) => collected.push(value),
+                _ => return Err(fail("E0803", format!("{path}: invalid loop exit")).into()),
+            }
+            Ok(())
+        });
+        lanes.join(&mut self.clock);
+        result.map(|()| Value::Array(collected))
     }
 }
 

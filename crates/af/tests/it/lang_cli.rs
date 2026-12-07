@@ -4936,6 +4936,199 @@ workflow loop_trust {{
 }
 
 #[test]
+fn revise_exhaustion_distinguishes_actions_from_failures() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = r#"afl 1
+workflow exhaustion {
+  inputs { early: Bool, reason: Text }
+  step revised = revise(initial: { n: 0 }, max_iterations: 2, on_exhaust: ACTION) state {
+    branch in.early {
+      true => { break { n: 7 } }
+      else => { continue { n: state.n + 1 } }
+    }
+  }
+  outputs { result: revised.n }
+}
+"#;
+    for (action, status, detail) in [
+        ("emit_state", "succeeded", None),
+        ("cancel", "cancelled", Some("revise exhausted")),
+        ("escalate", "escalated", Some("revise exhausted")),
+        ("cancel(in.reason)", "cancelled", Some("fixture reason")),
+        ("escalate(in.reason)", "escalated", Some("fixture reason")),
+    ] {
+        std::fs::write(root.join("revise.afl"), source.replace("ACTION", action)).unwrap();
+        let compilation: Value =
+            serde_json::from_str(&success(lang(root, &["compile", "revise.afl"]))).unwrap();
+        valid(&validator("afl-compilation-v2.json"), &compilation);
+        for early in [false, true] {
+            let (status, outputs, detail) = if early {
+                ("succeeded", json!({"result": 7}), None)
+            } else if status == "succeeded" {
+                (status, json!({"result": 2}), None)
+            } else {
+                (status, json!({}), detail)
+            };
+            let mut suite = simulated_call_suite(
+                "revise.afl",
+                json!({}),
+                json!({"status": status, "outputs": outputs}),
+            );
+            suite["cases"][0]["inputs"] = json!({"early": early, "reason": "fixture reason"});
+            std::fs::write(root.join("revise.afl.sim.json"), suite.to_string()).unwrap();
+            let report: Value =
+                serde_json::from_str(&success(lang(root, &["test", "revise.afl", "--json"])))
+                    .unwrap();
+            let case = &report["suites"][0]["cases"][0];
+            assert_eq!(case["status"], status, "{action}");
+            assert_eq!(case["detail"], json!(detail), "{action}");
+            assert_eq!(case["outputs"], outputs, "{action}");
+        }
+    }
+    std::fs::write(root.join("revise.afl"), source.replace("ACTION", "retry")).unwrap();
+    refuses(lang(root, &["compile", "revise.afl"]), 1, "E0305");
+    let bare_require = source
+        .replace("ACTION", "emit_state")
+        .replace("  outputs", "  require in.early else cancel\n  outputs");
+    std::fs::write(root.join("revise.afl"), bare_require).unwrap();
+    let output = lang(root, &["compile", "revise.afl", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", out(&output));
+    assert!(out(&output).contains("expected '('"), "{}", out(&output));
+}
+
+#[test]
+fn for_each_without_yield_runs_steps_and_returns_empty_list() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+workflow optional_yield {
+  inputs { items: List<Text> }
+  limits { max_wall: 20ms, max_active_wall: 20ms }
+  step actions = for_each item in in.items with (max_items: 2) {
+    step ping = call notify.send@1(recipient: policy.owners, message: item, timeout: 10ms)
+  }
+  step mapped = for_each item in in.items with (max_items: 2) {
+    yield item
+  }
+  step counted = for item in in.items acc count: Int = 0 with (max_items: 2) {
+    emit count + 1
+  }
+  outputs { actions: actions, mapped: mapped, counted: counted }
+}
+"#;
+    std::fs::write(root.join("items.afl"), source).unwrap();
+    let compilation: Value =
+        serde_json::from_str(&success(lang(root, &["compile", "items.afl"]))).unwrap();
+    valid(&validator("afl-compilation-v2.json"), &compilation);
+    assert_eq!(
+        compilation["ir"]["outputs"][0]["value"]["ty"],
+        json!({"kind": "list", "value": {"kind": "empty"}})
+    );
+    for (items, mocks, count) in [
+        (json!([]), json!({}), 0),
+        (
+            json!(["second", "first"]),
+            json!({
+                "actions@0#second/ping": {"latency_ms": 3, "expect_input": {"message": "second"}},
+                "actions@1#first/ping": {"latency_ms": 4, "expect_input": {"message": "first"}}
+            }),
+            2,
+        ),
+    ] {
+        let outputs = json!({"actions": [], "mapped": items, "counted": count});
+        let mut suite = simulated_call_suite(
+            "items.afl",
+            mocks,
+            json!({"status": "succeeded", "outputs": outputs}),
+        );
+        suite["trust"]["owners"]["owners"] = json!(["principal:tester"]);
+        suite["cases"][0]["inputs"] = json!({"items": items});
+        std::fs::write(root.join("items.afl.sim.json"), suite.to_string()).unwrap();
+        let report: Value =
+            serde_json::from_str(&success(lang(root, &["test", "items.afl", "--json"]))).unwrap();
+        let case = &report["suites"][0]["cases"][0];
+        assert_eq!(case["outputs"], outputs);
+        assert_eq!(case["counts"]["effect_calls"], count);
+        assert_eq!(case["boot_ms"], if count == 0 { 0 } else { 7 });
+    }
+}
+
+#[test]
+fn for_each_parallel_honors_capacity_and_joins_before_followup() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (capacity, starts, finishes, join) in [
+        (1, [0, 8, 11], [8, 11, 15], 15),
+        (2, [0, 0, 3], [8, 3, 7], 8),
+    ] {
+        let source = format!(
+            r#"afl 1
+import "@std/notify@1" as notify
+workflow bounded_parallel {{
+  limits {{ max_wall: 40ms, max_active_wall: 40ms }}
+  let items = ["slow", "fast", "third"]
+  step actions = for_each item in items with (max_items: 3, parallel: {capacity}) {{
+    step ping = call notify.send@1(recipient: policy.owners, message: item, timeout: 10ms)
+    yield item
+  }}
+  step done = call notify.send@1(recipient: policy.owners, message: "done", timeout: 10ms)
+  outputs {{ ordered: actions }}
+}}
+"#,
+        );
+        std::fs::write(root.join("parallel.afl"), source.replace("40ms", "39ms")).unwrap();
+        refuses(lang(root, &["compile", "parallel.afl"]), 1, "E0701");
+        std::fs::write(root.join("parallel.afl"), source).unwrap();
+        let outputs = json!({"ordered": ["slow", "fast", "third"]});
+        let mut suite = simulated_call_suite(
+            "parallel.afl",
+            json!({
+                "actions@0#slow/ping": {"latency_ms": 8},
+                "actions@1#fast/ping": {"latency_ms": 3},
+                "actions@2#third/ping": {"latency_ms": 4},
+                "done": {"latency_ms": 2}
+            }),
+            json!({"status": "succeeded", "outputs": outputs}),
+        );
+        suite["trust"]["owners"]["owners"] = json!(["principal:tester"]);
+        std::fs::write(root.join("parallel.afl.sim.json"), suite.to_string()).unwrap();
+        let args = ["test", "parallel.afl", "--json", "--seed", "3..3"];
+        let raw = success(lang(root, &args));
+        assert_eq!(raw, success(lang(root, &args)));
+        let report: Value = serde_json::from_str(&raw).unwrap();
+        let case = &report["suites"][0]["cases"][0];
+        assert_eq!(case["outputs"], outputs);
+        assert_eq!(case["counts"]["effect_calls"], 4);
+        assert_eq!(case["boot_ms"], join + 2);
+        assert_eq!(case["active_ms"], join + 2);
+        let events = case["events"].as_array().unwrap();
+        let event_time = |step: &str, kind: &str| {
+            events
+                .iter()
+                .find(|event| event["step"] == step && event["kind"] == kind)
+                .unwrap()["boot_ms"]
+                .as_u64()
+                .unwrap()
+        };
+        for (index, item) in ["slow", "fast", "third"].iter().enumerate() {
+            let step = format!("actions@{index}#{item}/ping");
+            assert_eq!(event_time(&step, "call_started"), starts[index]);
+            assert_eq!(event_time(&step, "call_completed"), finishes[index]);
+        }
+        assert_eq!(event_time("done", "call_started"), join);
+        assert_eq!(event_time("done", "call_completed"), join + 2);
+    }
+}
+
+#[test]
 fn decision_requested_hook_spends_its_bound_each_iteration() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();

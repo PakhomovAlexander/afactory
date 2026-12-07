@@ -676,12 +676,19 @@ impl<'s> Compiler<'s> {
         let (count, max) =
             self.counter(scope, required(&props, "max_iterations", span, "E0701")?)?;
         let on_exhaust = required(&props, "on_exhaust", span, "E0305")?;
-        let action = match &on_exhaust.kind {
+        let (action, failure) = match &on_exhaust.kind {
             ExpressionKind::Name(name)
                 if matches!(name.kind, "emit_state" | "cancel" | "escalate") =>
             {
-                name.kind
+                (name.kind, None)
             }
+            ExpressionKind::Failure(failure) => (
+                match failure.kind.action {
+                    FailureAction::Cancel => "cancel",
+                    FailureAction::Escalate => "escalate",
+                },
+                Some(&failure.kind.reason),
+            ),
             _ => {
                 return Err(error(
                     "E0305",
@@ -691,6 +698,20 @@ impl<'s> Compiler<'s> {
             }
         };
         self.emit(path, "revise", json!({"initial": initial, "max_iterations": count, "upper_bound": max, "on_exhaust": action}), span)?;
+        if let Some(reason) = failure {
+            // The reason is evaluated only on exhaustion, in the enclosing scope.
+            let reason = self.expected_expr(&mut scope.clone(), reason, &Type::scalar("Text"))?;
+            self.emit(
+                &join(path, "$exhaust/$exit"),
+                if action == "cancel" {
+                    "abort"
+                } else {
+                    "escalate"
+                },
+                json!(reason),
+                on_exhaust.span,
+            )?;
+        }
         let (nested, (value, bound, terminal)) = self.loop_body(
             loop_scope(scope, count.trust),
             max,
@@ -827,18 +848,19 @@ impl<'s> Compiler<'s> {
                 }
                 Ok(result)
             })?;
-        let mut value =
-            value.ok_or_else(|| error("E0301", body.span, "loop must yield or emit a value"))?;
-        if let Some((_, ty, initial)) = initial {
+        let value = if let Some((_, ty, initial)) = initial {
+            let value = value
+                .ok_or_else(|| error("E0301", body.span, "loop must yield or emit a value"))?;
             expect(&value, &ty, body.span)?;
-            value = if max == 0 {
+            if max == 0 {
                 initial
             } else {
                 merge_values(Some(initial), value, body.span)?
-            };
+            }
         } else {
-            value = Value::new(Type::list(value.ty), value.trust, Json::Null);
-        }
+            let (item_type, trust) = value.map_or((Type::Empty, Trust::Top), |v| (v.ty, v.trust));
+            Value::new(Type::list(item_type), trust, Json::Null)
+        };
         scope.depend_on(if max == 0 { selector } else { nested.pc });
         Ok((
             under_pc(value, scope.pc).reference(path),

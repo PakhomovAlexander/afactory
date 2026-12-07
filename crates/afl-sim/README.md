@@ -96,6 +96,15 @@ cost ceiling.
   type. Explicit alternatives remain distinct when their values have the same
   spelling. A package `Url` input constrained by a URI allowlist uses the same
   origin and path-segment containment as the `within` expression.
+- A bounded `revise` that exhausts its iterations returns the final state with
+  `on_exhaust: emit_state`. The `cancel` and `escalate` actions end the case with
+  their respective status and use the supplied reason when written with one.
+  A `break` returns its state before the exhaustion action runs.
+- A `for_each` runs every item within its declared bound. A body without
+  `yield` produces an empty list. With `yield`, the output list follows input
+  order. The `parallel` setting defaults to one and limits the number of
+  simulated items in flight. The loop joins the lanes before the next step.
+  Static budget checks still multiply the body bound by `max_items`.
 - Ordinary mock errors spend the attempt latency and declared backoff on each
   retry. AFL diagnostic codes and the explicit mock error `non_retryable`
   stop after one attempt. Exhausted retries preserve the mock error.

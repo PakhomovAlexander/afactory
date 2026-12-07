@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::{Mock, Mode, Object, Result, fail, values};
 
 use super::{
-    Clock, Execution, FailureCode, StepResult, Stop, denied, failed, list, number, object,
+    Execution, FailureCode, Lanes, StepResult, Stop, denied, failed, list, number, object,
     select_result, text,
 };
 
@@ -394,20 +394,15 @@ impl Execution<'_> {
     pub(super) fn parallel(&mut self, op: &Opcode, scope: &Object) -> StepResult<Value> {
         let operands = &op.operands;
         let arms = list(&operands["arms"]);
-        let capacity = usize::try_from(number(&operands["max_concurrency"]))
-            .unwrap_or(arms.len())
-            .min(arms.len());
+        let capacity = number(&operands["max_concurrency"]);
         if capacity == 0 {
             return Ok(json!({}));
         }
-        let mut lanes = vec![self.clock; capacity];
+        let mut lanes = Lanes::new(self.clock, capacity, arms.len());
         let mut results = ParallelResults::default();
         let fail_fast = operands["fail_fast"] == true;
         for arm in arms {
-            let lane = lanes
-                .iter_mut()
-                .min_by_key(|clock| clock.boot)
-                .expect("at least one lane");
+            let lane = lanes.next();
             self.clock = *lane;
             let path = text(&arm["path"]);
             let name = path.rsplit('/').next().expect("compiled arm").to_owned();
@@ -434,12 +429,7 @@ impl Execution<'_> {
                 break;
             }
         }
-        self.clock.boot = lanes.iter().map(|clock| clock.boot).max().expect("lanes");
-        self.clock.active = lanes
-            .iter()
-            .map(|clock: &Clock| clock.active)
-            .max()
-            .expect("lanes");
+        lanes.join(&mut self.clock);
         results.finish()
     }
 }

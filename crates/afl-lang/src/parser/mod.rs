@@ -317,10 +317,17 @@ impl<'s> Parser<'s> {
     }
 
     fn property(&mut self) -> Result<Property<'s>> {
+        self.property_with(|parser, _| parser.property_value())
+    }
+
+    fn property_with(
+        &mut self,
+        value: impl FnOnce(&mut Self, &Name<'s>) -> Result<Expression<'s>>,
+    ) -> Result<Property<'s>> {
         let start = self.start();
         let name = self.member()?;
         self.expect(Colon, "':'")?;
-        let value = self.property_value()?;
+        let value = value(self, &name)?;
         Ok(self.node(start, PropertyKind { name, value }))
     }
 
