@@ -2102,12 +2102,13 @@ appear in the order given, numbered as rounds. Active time is the sum of the Tas
 writer leases that started an Attempt or recorded a gate retry (`af task run --retry-gate`), so \
 waiting between runs is not counted; wall time runs \
 from its first to its last recorded event. A figure the Store does not record is shown as \
-unknown.\n\n--pr-body prints the whole pull request description instead, which `gh pr create \
---body-file` takes unchanged: the template (--template, or the checkout's \
+unknown.\n\n--pr-body prints a draft description for `gh pr create --body-file`: the template \
+(--template, or the checkout's \
 .github/PULL_REQUEST_TEMPLATE.md) with this block between its markers, and the lines added \
 block, between `<!-- af-pr-lines:v1 -->` and `<!-- /af-pr-lines -->`, that the checkout's \
 scripts/pr-lines.py prints when it has one (counted from --base REF, origin/main by default); \
-without a template, the two blocks under their headings. scripts/check-pr-report.py accepts it. \
+without a template, the two blocks under their headings. Fill in What and Why before publishing \
+an Afactory pull request so scripts/check-pr-report.py accepts it. \
 When the checkout has scripts/pr-lines.py and it cannot print its block, nothing is printed and \
 the command exits 1; so does a block scripts/check-pr-report.py would refuse, naming what is \
 missing. A whole block is the begin marker, then the title `**Lines added: <figure>**`, the header `| \

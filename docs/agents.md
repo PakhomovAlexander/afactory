@@ -243,12 +243,13 @@ delivered without being made again. A candidate no Task verified is refused here
 
 ## 8. Describe it in a pull request
 
-`af task report TASK_ID... --pr-body > body.md` prints the whole pull request description the
+`af task report TASK_ID... --pr-body > body.md` drafts the pull request description the
 repository's template asks for: the template with the `af task report` block between its
 `<!-- af-task-report:v1 -->` markers, and the lines added block that the checkout's
 `scripts/pr-lines.py` prints, when it has one, counted from `--base REF` (origin/main by
 default). When the script cannot print its block, nothing is printed and the command exits 1,
 naming `--base REF`; a block it prints incomplete, without its end marker or its title, is
-refused the same way, naming what is missing. `gh pr create --body-file body.md` takes it
-unchanged. `af task report TASK_ID... --json` prints the same figures as one
+refused the same way, naming what is missing. For Afactory pull requests, fill in both
+`## What` and `## Why` in the draft before passing it to `gh pr create --body-file body.md`.
+`af task report TASK_ID... --json` prints the same figures as one
 `af/task-report@4` document.

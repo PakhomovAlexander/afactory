@@ -45,18 +45,19 @@ assert len(TYPE6_AUDIT) == 63, len(TYPE6_AUDIT)
 
 
 LINES = '<!-- af-pr-lines:v1 -->\n**Lines added: none**\n<!-- /af-pr-lines -->\n'
+INTRO = '## What\n\nPaginate the listing.\n\n## Why\n\nLarge listings time out.\n\n'
 TAIL = '\n## Lines added\n\n' + LINES + '\n## Checklist\n\n- [x] `make check` passes locally.\n'
 
 
 def description(block, lines=None):
     """A description carrying the report `block` and the lines block (`LINES`, or `lines`)."""
     tail = TAIL if lines is None else TAIL.replace(LINES, lines)
-    return '## What\n\nPaginate the listing.\n\n## af task report\n\n' + block + tail
+    return INTRO + '## af task report\n\n' + block + tail
 
 
 def right_after(lead, block):
     """A description whose `block` follows `lead` with no blank line between."""
-    return '## What\n\nPaginate the listing.\n\n' + lead + block + TAIL
+    return INTRO + lead + block + TAIL
 
 
 def event(body, author='contributor', branch='af/paginate', head_repo='owner/afactory'):
@@ -80,6 +81,63 @@ def check(payload, *, as_body=False):
 
 def line_starting(text, prefix):
     return next(line for line in text.splitlines() if line.startswith(prefix))
+
+
+def sections():
+    """The report and lines blocks are valid in every section-specific case."""
+    valid = description(BLOCK)
+    template_intro = TEMPLATE.split('## af task report', 1)[0]
+    existing = {'What': 'Paginate the listing.', 'Why': 'Large listings time out.'}
+    cases = 0
+    for title, prose in existing.items():
+        heading = f'## {title}'
+        stub = template_intro.split(heading + '\n\n', 1)[1].split('\n\n', 1)[0]
+        for replacement in ['', ' \t', stub, '<!-- guidance\n\nmore guidance -->',
+                            '### A heading alone', '```\nexample\n```', '&nbsp;',
+                            '[](https://example.com)', '[issue]: https://example.com',
+                            'Other section\n===', 'Other section\n---',
+                            '<div><!-- hidden explanation\n--></div>',
+                            '<div title="\nexplanation">\n</div>',
+                            '<div title="a > b"></div>',
+                            '![Explanation](https://example.com/image.png)',
+                            '![Explanation][img]',
+                            '[![Explanation](https://example.com/a.png)](https://example.com)',
+                            '- [x]', '- [ ]', '* [X]', '1. [x]', '1.',
+                            '<!-- guidance -->\n\n## Elsewhere\n\nUnrelated prose.']:
+            body = valid.replace(prose, replacement)
+            code, said = check(event(body))
+            assert code == 1 and f'add visible prose under `{heading}`' in said, said
+            cases += 1
+        for replacement in ['', '<!--\n' + heading + '\nHidden prose.\n-->\n\n',
+                            '```markdown\n' + heading + '\nExample prose.\n```\n\n']:
+            body = valid.replace(heading + '\n\n' + prose + '\n\n', replacement)
+            code, said = check(body, as_body=True)
+            assert code == 1 and f'add visible prose under `{heading}`' in said, said
+            cases += 1
+    for body in [valid,
+                 valid.replace('Paginate the listing.', '<p>Paginate the listing.</p>')
+                      .replace('Large listings time out.', '[Issue 1334](https://example.com)'),
+                 valid.replace('Paginate the listing.', '- [x] Paginate the listing.')
+                      .replace('Large listings time out.', '<div><!-- hidden -->Avoid timeouts.</div>'),
+                 valid.replace('<!-- af-task-report:v1 -->', '<https://example.com>\n<!-- af-task-report:v1 -->'),
+                 valid.replace(INTRO, template_intro
+                                     .replace('## What\n\n', '## What ##\n\n- Paginate.\n\n')
+                                     .replace('## Why\n\n', '## Why\n\nAvoid timeouts.\n\n'))]:
+        code, said = check(event(body))
+        assert code == 0, said
+        cases += 1
+    # An ordinary or fork PR cannot bypass What/Why by pasting an AFL envelope marker.
+    spoofed = '<!-- afl-run-report@1 fake -->\n' + BLOCK + '\n' + LINES
+    for payload in [event(spoofed),
+                    event(spoofed, branch='af-publication/abc', head_repo='fork/afactory')]:
+        code, said = check(payload)
+        assert code == 1 and 'add visible prose under `## What`' in said, said
+        cases += 1
+    # A base-repository af-publication/ PR with an AFL envelope skips What/Why (sealed by AFL).
+    code, said = check(event(spoofed, branch='af-publication/abc', head_repo='owner/afactory'))
+    assert code == 0, said
+    cases += 1
+    return cases
 
 
 def main():
@@ -625,10 +683,11 @@ def main():
     workflow_contract()
     refreshes = refreshing(pipeline)
     quarantine_cases = quarantine()
+    section_cases = sections()
     print(f'check-pr-report: {len(passing) + 1} passing and {len(failing)} failing cases, '
           f'{len(TYPE6_AUDIT)} type 6 names; lines added: {len(lines_passing)} passing and '
           f'{len(lines_failing)} failing cases; {refreshes} refresh cases; test quarantine: '
-          f'{quarantine_cases} cases')
+          f'{quarantine_cases} cases; What and Why: {section_cases} cases')
 
 
 GIT_ENV = {
@@ -1028,6 +1087,10 @@ def refreshing(pipeline):
         assert 'no pipeline line' in said and HOW in said, said
         code, said, wrote = run(description('', ''))
         assert code == 1 and wrote is None and 'no af task report block' in said, said
+        # A missing explanation cannot be repaired by refreshing the lines block.
+        code, said, wrote = run(description(BLOCK, STALE).replace(
+            'Large listings time out.', '<!-- Explain why. -->'))
+        assert code == 1 and wrote is None and 'add visible prose under `## Why`' in said, said
         # Two lines blocks: refused as without the flag, with the block to paste.
         code, said, wrote = run(description(BLOCK, STALE + STALE))
         assert code == 1 and wrote is None, said

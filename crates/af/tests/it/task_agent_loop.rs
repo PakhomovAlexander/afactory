@@ -4247,8 +4247,7 @@ fn an_unverified_candidate_is_refused_unless_allowed_and_deliver_names_the_way()
     );
 }
 
-/// Item 6: `--pr-body` prints the template with the report and the lines added block spliced
-/// in, and `scripts/check-pr-report.py` accepts it as it is.
+/// Item 6: `--pr-body` preserves the template's prose and slots in the report and lines blocks.
 #[test]
 fn the_pr_body_is_the_template_with_both_blocks_and_the_checker_accepts_it() {
     let root = tempfile::tempdir().unwrap();
@@ -4257,11 +4256,11 @@ fn the_pr_body_is_the_template_with_both_blocks_and_the_checker_accepts_it() {
     task_gc::start(&repo, &state, "gc-older.json");
     std::fs::create_dir_all(repo.join(".github")).unwrap();
     std::fs::create_dir_all(repo.join("scripts")).unwrap();
-    std::fs::copy(
-        workspace().join(".github/PULL_REQUEST_TEMPLATE.md"),
-        repo.join(".github/PULL_REQUEST_TEMPLATE.md"),
-    )
-    .unwrap();
+    let template = std::fs::read_to_string(workspace().join(".github/PULL_REQUEST_TEMPLATE.md"))
+        .unwrap()
+        .replace("## What\n", "## What\n\nPaginate the listing.\n")
+        .replace("## Why\n", "## Why\n\nLarge listings time out.\n");
+    std::fs::write(repo.join(".github/PULL_REQUEST_TEMPLATE.md"), template).unwrap();
     std::fs::copy(
         workspace().join("scripts/pr-lines.py"),
         repo.join("scripts/pr-lines.py"),
@@ -4327,7 +4326,14 @@ fn the_pr_body_is_the_template_with_both_blocks_and_the_checker_accepts_it() {
         ),
         0,
     );
-    assert!(body.starts_with("## What\n"), "{body}");
+    assert!(
+        body.starts_with("## What\n\nPaginate the listing.\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("## Why\n\nLarge listings time out.\n"),
+        "{body}"
+    );
     let receipt = body.find("#### Receipt").unwrap();
     let pipeline = body.find("**fixture/").unwrap();
     let rounds = body.find("| Round |").unwrap();
