@@ -103,8 +103,15 @@ cost ceiling.
 - A `for_each` runs every item within its declared bound. A body without
   `yield` produces an empty list. With `yield`, the output list follows input
   order. The `parallel` setting defaults to one and limits the number of
-  simulated items in flight. The loop joins the lanes before the next step.
-  Static budget checks still multiply the body bound by `max_items`.
+  simulated items in flight. Admitted items share a virtual timeline. Calls
+  dispatch and settle in simulated time, and ready items at the same instant
+  run in admission order. Shared budget hooks run on the lane that triggers
+  them. A terminal item result stops admission of queued items. Already
+  admitted items finish before the join. Among terminal item results the
+  highest priority wins, with the first result winning ties. The join precedes
+  the next workflow step or, on failure, workflow cleanup. Cleanup registrations
+  retain their item scope and run in reverse registration order. Static budget
+  checks still multiply the body bound by `max_items`.
 - Ordinary mock errors spend the attempt latency and declared backoff on each
   retry. AFL diagnostic codes and the explicit mock error `non_retryable`
   stop after one attempt. Exhausted retries preserve the mock error.

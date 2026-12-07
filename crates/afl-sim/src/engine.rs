@@ -1,5 +1,9 @@
 //! RC1 execution rules over compiled opcodes. The backend owns effect results and time inputs.
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
 
 use afl_ir::{Ir, Opcode, Type, trust::VerifiedTrust};
 use serde_json::{Value, json};
@@ -13,11 +17,13 @@ mod authority;
 mod connector;
 pub(crate) mod cost;
 pub(super) mod cumulative_diff;
+mod schedule;
 mod selectors;
 
 use authority::Receipt;
 use connector::Connector;
 use cost::{Ledger, ProviderCosts};
+use schedule::Timeline;
 
 pub(super) struct Plan<'a> {
     ir: &'a Ir,
@@ -46,19 +52,9 @@ impl<'a> Plan<'a> {
         costs: ProviderCosts<'_>,
         trust: Option<&VerifiedTrust>,
     ) -> CaseReport {
-        let mut run = Execution {
-            plan: self,
-            suite,
-            case,
-            trust,
+        let shared = Rc::new(RefCell::new(Shared {
             connector: Connector::new(seed, faults),
-            costs,
             ledger: Ledger::default(),
-            clock: Clock::default(),
-            arm_deadline: None,
-            iterations: BTreeMap::new(),
-            hooks: Vec::new(),
-            in_hook: false,
             fired_budget_hooks: BTreeSet::new(),
             budget_pauses: BTreeMap::new(),
             cleanups: Vec::new(),
@@ -83,8 +79,27 @@ impl<'a> Plan<'a> {
                 events: Vec::new(),
                 failures: Vec::new(),
             },
+        }));
+        let mut run = Execution {
+            plan: self,
+            suite,
+            case,
+            trust,
+            shared: shared.clone(),
+            costs,
+            clock: Clock::default(),
+            timeline: None,
+            arm_deadline: None,
+            iterations: BTreeMap::new(),
+            hooks: Vec::new(),
+            in_hook: false,
         };
-        let result = run.start();
+        let result = Timeline::new(0).drive(run.start());
+        let clock = run.clock;
+        drop(run);
+        let mut shared = Rc::into_inner(shared)
+            .expect("all lanes joined")
+            .into_inner();
         match result {
             Ok(()) => {}
             Err(Stop::Terminal {
@@ -93,51 +108,53 @@ impl<'a> Plan<'a> {
                 detail,
                 code,
             }) => {
-                run.report.status = status;
-                run.report.reason = reason;
-                run.report.detail = detail;
-                run.report.error_code = code.map(|code| match code {
+                shared.report.status = status;
+                shared.report.reason = reason;
+                shared.report.detail = detail;
+                shared.report.error_code = code.map(|code| match code {
                     FailureCode::Diagnostic(code) | FailureCode::Connector(code) => code,
                     FailureCode::Budget => "E0701".into(),
                 });
             }
             Err(Stop::Invalid(failure)) => {
-                run.report.status = Status::Failed;
-                run.report.error_code = Some(failure.code.into());
-                run.report.failures.push(failure);
+                shared.report.status = Status::Failed;
+                shared.report.error_code = Some(failure.code.into());
+                shared.report.failures.push(failure);
             }
             Err(Stop::AmbiguousEffect(frame)) => {
-                run.report.status = Status::Escalated;
-                run.report.detail = Some(format!("{frame}: AmbiguousEffect"));
+                shared.report.status = Status::Escalated;
+                shared.report.detail = Some(format!("{frame}: AmbiguousEffect"));
             }
             Err(Stop::OptionalExpired(_)) => unreachable!("parallel arm owns its deadline"),
         }
         for selector in case
             .mocks
             .keys()
-            .filter(|key| !run.used.contains(key.as_str()))
+            .filter(|key| !shared.used.contains(key.as_str()))
         {
-            run.report
+            shared
+                .report
                 .failures
                 .push(fail("E0802", format!("unused mock {selector}")));
         }
-        run.report.counts.remote_mutations = run.connector.commits(run.clock.boot);
-        run.report.boot_ms = run.clock.boot;
-        run.report.active_ms = run.clock.active;
-        run.report.utc_ms = run.clock.utc();
-        run.report
+        shared.report.counts.remote_mutations = shared.connector.commits(clock.boot);
+        shared.report.boot_ms = clock.boot;
+        shared.report.active_ms = clock.active;
+        shared.report.utc_ms = clock.utc();
+        shared
+            .report
             .events
             .sort_by_key(|event| (event.boot_ms, event.sequence));
-        for (sequence, event) in run.report.events.iter_mut().enumerate() {
+        for (sequence, event) in shared.report.events.iter_mut().enumerate() {
             event.sequence = sequence;
         }
-        run.report.assert(&case.expect);
-        run.report.cost = run.ledger.report(
+        shared.report.assert(&case.expect);
+        shared.report.cost = shared.ledger.report(
             matches!(costs, ProviderCosts::Pinned(_))
-                && run.report.passed
-                && run.report.status == Status::Succeeded,
+                && shared.report.passed
+                && shared.report.status == Status::Succeeded,
         );
-        run.report
+        shared.report
     }
 }
 
@@ -188,25 +205,40 @@ impl Lanes {
     }
 }
 
+// Each lane owns its clock and lexical state. The workflow shares effect
+// settlement, receipts, one-shot hooks, cleanup registration, and observations.
+#[derive(Clone)]
 struct Execution<'a> {
     plan: &'a Plan<'a>,
     suite: &'a Suite,
     case: &'a Case,
     trust: Option<&'a VerifiedTrust>,
-    connector: Connector,
+    shared: Rc<RefCell<Shared<'a>>>,
     costs: ProviderCosts<'a>,
-    ledger: Ledger,
     clock: Clock,
+    timeline: Option<Rc<Timeline>>,
     arm_deadline: Option<u64>,
     iterations: BTreeMap<String, selectors::Occurrence>,
     hooks: Vec<(&'a Opcode, Object)>,
     in_hook: bool,
+}
+
+struct Shared<'a> {
+    connector: Connector,
+    ledger: Ledger,
     fired_budget_hooks: BTreeSet<&'a str>,
     budget_pauses: BTreeMap<String, u64>,
-    cleanups: Vec<(&'a Opcode, Object, bool)>,
+    cleanups: Vec<Cleanup<'a>>,
     receipts: BTreeMap<String, Receipt>,
     used: BTreeSet<&'a str>,
     report: CaseReport,
+}
+
+struct Cleanup<'a> {
+    op: &'a Opcode,
+    scope: Object,
+    iterations: BTreeMap<String, selectors::Occurrence>,
+    in_hook: bool,
 }
 
 enum Stop {
@@ -313,7 +345,7 @@ impl<'a> Execution<'a> {
             .map_or(&self.suite.trust.owners, VerifiedTrust::owners)
     }
 
-    fn start(&mut self) -> StepResult<()> {
+    async fn start(&mut self) -> StepResult<()> {
         selectors::validate(self.plan, self.case)?;
         if self.case.cumulative_diff_proofs.is_some() && self.trust.is_none() {
             return Err(fail(
@@ -377,14 +409,19 @@ impl<'a> Execution<'a> {
             policy_decls,
         )?;
         scope.insert("in".into(), json!(inputs));
-        let mut result = self.block("", &mut scope);
-        while let Some((op, mut captured, from_hook)) = self.cleanups.pop() {
-            self.in_hook = from_hook;
-            result = select_result(result, self.block(&op.path, &mut captured).map(|_| ()));
+        let mut result = self.block("", &mut scope).await;
+        loop {
+            let cleanup = self.shared.borrow_mut().cleanups.pop();
+            let Some(mut cleanup) = cleanup else { break };
+            self.in_hook = cleanup.in_hook;
+            self.iterations = cleanup.iterations;
+            let outcome = self.block(&cleanup.op.path, &mut cleanup.scope).await;
+            result = select_result(result, outcome.map(|_| ()));
         }
         self.in_hook = false;
         select_result(result, self.check_limits())?;
-        self.report.outputs = scope.remove("$outputs").map_or_else(Object::new, object);
+        self.shared.borrow_mut().report.outputs =
+            scope.remove("$outputs").map_or_else(Object::new, object);
         Ok(())
     }
 
@@ -412,7 +449,7 @@ impl<'a> Execution<'a> {
                 return Err(denied("E0701", format!("{key} exceeded")));
             }
         }
-        if self.report.counts.agent_attempts > self.agent_attempt_limit() {
+        if self.shared.borrow().report.counts.agent_attempts > self.agent_attempt_limit() {
             return Err(denied("E0701", "agent attempt bound exceeded"));
         }
         Ok(())
@@ -423,8 +460,10 @@ impl<'a> Execution<'a> {
     }
 
     fn event_at(&mut self, step: &str, kind: &'static str, boot_ms: u64) {
-        self.report.events.push(Event {
-            sequence: self.report.events.len(),
+        let mut shared = self.shared.borrow_mut();
+        let sequence = shared.report.events.len();
+        shared.report.events.push(Event {
+            sequence,
             boot_ms,
             step: step.into(),
             kind,
@@ -452,20 +491,20 @@ impl<'a> Execution<'a> {
         let Some((key, mock)) = selectors::select(&self.case.mocks, path)? else {
             return Err(fail("E0803", format!("missing mock {path}")));
         };
-        self.used.insert(key);
+        self.shared.borrow_mut().used.insert(key);
         Ok(mock)
     }
 
-    fn block(&mut self, path: &str, scope: &mut Object) -> StepResult<Flow> {
+    async fn block(&mut self, path: &str, scope: &mut Object) -> StepResult<Flow> {
         let registered = self.hooks.len();
-        let result = self.block_inner(path, scope);
+        let result = self.block_inner(path, scope).await;
         self.hooks.truncate(registered);
         result
     }
 
-    fn block_inner(&mut self, path: &str, scope: &mut Object) -> StepResult<Flow> {
+    async fn block_inner(&mut self, path: &str, scope: &mut Object) -> StepResult<Flow> {
         for op in self.plan.blocks.get(path).into_iter().flatten().copied() {
-            match self.step(op, scope)? {
+            match self.step(op, scope).await? {
                 Flow::Next => {}
                 exit => return Ok(exit),
             }
@@ -473,16 +512,26 @@ impl<'a> Execution<'a> {
         Ok(Flow::Next)
     }
 
-    fn fire_hooks(&mut self, event: &str, target: &str, percent: Option<u64>) -> StepResult<()> {
+    async fn fire_hooks(
+        &mut self,
+        event: &str,
+        target: &str,
+        percent: Option<u64>,
+    ) -> StepResult<()> {
         if self.in_hook {
             return Ok(());
         }
         for index in 0..self.hooks.len() {
             let (hook, captured) = &self.hooks[index];
+            let hook = *hook;
             let args = &hook.operands;
             if args["event"] != event
                 || args["target"].as_str().is_some_and(|name| target != name)
-                || self.fired_budget_hooks.contains(hook.path.as_str())
+                || self
+                    .shared
+                    .borrow()
+                    .fired_budget_hooks
+                    .contains(hook.path.as_str())
             {
                 continue;
             }
@@ -502,60 +551,73 @@ impl<'a> Execution<'a> {
                 continue;
             }
             if percent.is_some() {
-                self.fired_budget_hooks.insert(&hook.path);
+                self.shared
+                    .borrow_mut()
+                    .fired_budget_hooks
+                    .insert(&hook.path);
             }
             self.in_hook = true;
-            let result = self.block(&hook.path, &mut scope);
+            let result = self.block(&hook.path, &mut scope).await;
             self.in_hook = false;
             result?;
         }
         Ok(())
     }
 
-    fn step(&mut self, op: &'a Opcode, scope: &mut Object) -> StepResult<Flow> {
-        if op.op == "call"
-            && let Some(approval) = self.plan.ops.get(format!("{}/approval", op.path).as_str())
-            && approval.op == "decide"
-        {
-            self.step(approval, scope)?;
-            if let Some(require) = self
-                .plan
-                .ops
-                .get(format!("{}/require", approval.path).as_str())
+    fn step<'b>(
+        &'b mut self,
+        op: &'a Opcode,
+        scope: &'b mut Object,
+    ) -> Pin<Box<dyn Future<Output = StepResult<Flow>> + 'b>> {
+        Box::pin(async move {
+            if op.op == "call"
+                && let Some(approval) = self.plan.ops.get(format!("{}/approval", op.path).as_str())
+                && approval.op == "decide"
             {
-                self.step(require, scope)?;
+                self.step(approval, scope).await?;
+                if let Some(require) = self
+                    .plan
+                    .ops
+                    .get(format!("{}/require", approval.path).as_str())
+                {
+                    self.step(require, scope).await?;
+                }
             }
-        }
-        if !op.is_step() || self.hooks.is_empty() || self.in_hook {
-            return self.step_inner(op, scope);
-        }
-        let name = op.path.rsplit('/').next().expect("step has a name");
-        self.fire_hooks("on_step_start", name, None)?;
-        let primary = match self.step_inner(op, scope) {
-            Ok(flow) => {
-                self.fire_hooks("on_step_complete", name, None)?;
-                return Ok(flow);
+            if !op.is_step() || self.hooks.is_empty() || self.in_hook {
+                return self.step_inner(op, scope).await;
             }
-            Err(expiry @ Stop::OptionalExpired(_)) => return Err(expiry),
-            Err(error) => error,
-        };
-        if let Err(hook_error) = self.fire_hooks("on_error", name, None) {
-            if hook_error.outranks(&primary) {
-                return Err(hook_error);
+            let name = op.path.rsplit('/').next().expect("step has a name");
+            self.fire_hooks("on_step_start", name, None).await?;
+            let primary = match self.step_inner(op, scope).await {
+                Ok(flow) => {
+                    self.fire_hooks("on_step_complete", name, None).await?;
+                    return Ok(flow);
+                }
+                Err(expiry @ Stop::OptionalExpired(_)) => return Err(expiry),
+                Err(error) => error,
+            };
+            if let Err(hook_error) = self.fire_hooks("on_error", name, None).await {
+                if hook_error.outranks(&primary) {
+                    return Err(hook_error);
+                }
+                match hook_error {
+                    Stop::Invalid(failure) => {
+                        self.shared.borrow_mut().report.failures.push(failure)
+                    }
+                    Stop::Terminal { detail, .. } => {
+                        self.shared.borrow_mut().report.failures.push(fail(
+                            "E0804",
+                            format!("{name}: error hook stopped: {}", detail.unwrap_or_default()),
+                        ))
+                    }
+                    _ => {}
+                }
             }
-            match hook_error {
-                Stop::Invalid(failure) => self.report.failures.push(failure),
-                Stop::Terminal { detail, .. } => self.report.failures.push(fail(
-                    "E0804",
-                    format!("{name}: error hook stopped: {}", detail.unwrap_or_default()),
-                )),
-                _ => {}
-            }
-        }
-        Err(primary)
+            Err(primary)
+        })
     }
 
-    fn step_inner(&mut self, op: &'a Opcode, scope: &mut Object) -> StepResult<Flow> {
+    async fn step_inner(&mut self, op: &'a Opcode, scope: &mut Object) -> StepResult<Flow> {
         let path = op.path.as_str();
         let args = &op.operands;
         let frame = selectors::path(path, &self.iterations);
@@ -566,7 +628,12 @@ impl<'a> Execution<'a> {
                 return Ok(Flow::Next);
             }
             "cleanup" => {
-                self.cleanups.push((op, scope.clone(), self.in_hook));
+                self.shared.borrow_mut().cleanups.push(Cleanup {
+                    op,
+                    scope: scope.clone(),
+                    iterations: self.iterations.clone(),
+                    in_hook: self.in_hook,
+                });
                 return Ok(Flow::Next);
             }
             "outputs" => json!(
@@ -613,42 +680,44 @@ impl<'a> Execution<'a> {
                 };
                 return Err(terminal(status, None, detail.as_str().map(str::to_owned)));
             }
-            "branch" | "match" => match self.dispatch(op, scope, &frame)? {
+            "branch" | "match" => match self.dispatch(op, scope, &frame).await? {
                 Flow::Emit(value) if !path.ends_with("/$exit") => value,
                 flow => return Ok(flow),
             },
-            "revise" | "for" | "for_each" => self.iterate(op, scope)?,
+            "revise" | "for" | "for_each" => self.iterate(op, scope).await?,
             "subflow" => {
                 let arguments = self.values(&args["args"], scope, path)?;
                 let mut nested = Object::from([(format!("{path}/$args"), json!(arguments))]);
                 for key in ["run", "policy", "$owners"] {
                     nested.insert(key.into(), scope[key].clone());
                 }
-                self.block(path, &mut nested)?.emitted()?
+                self.block(path, &mut nested).await?.emitted()?
             }
-            "parallel" => self.parallel(op, scope)?,
+            "parallel" => self.parallel(op, scope).await?,
             "decide" if path.rsplit('/').next() == Some("$budget_pause") => return Ok(Flow::Next),
-            "decide" => self.decide(op, scope, &frame)?,
-            "call" => self.call(op, scope, &frame)?,
+            "decide" => self.decide(op, scope, &frame).await?,
+            "call" => self.call(op, scope, &frame).await?,
             unknown => return Err(fail("E0803", format!("unsupported opcode {unknown}")).into()),
         };
         scope.insert(path.into(), value);
         Ok(Flow::Next)
     }
 
-    fn dispatch(&mut self, op: &Opcode, scope: &Object, frame: &str) -> StepResult<Flow> {
+    async fn dispatch(&mut self, op: &Opcode, scope: &Object, frame: &str) -> StepResult<Flow> {
         let subject = self.value(&op.operands["subject"], scope, &op.path)?;
         for arm in list(&op.operands["arms"]) {
             let guard = &arm["guard"];
             let body = text(&arm["body"]);
             if arm_matches(guard, &subject, &op.operands["subject"]["ty"], scope, frame)? {
-                return self.block(body, &mut arm_scope(guard, &subject, body, scope));
+                return self
+                    .block(body, &mut arm_scope(guard, &subject, body, scope))
+                    .await;
             }
         }
         Ok(Flow::Next)
     }
 
-    fn iterate(&mut self, op: &Opcode, scope: &Object) -> StepResult<Value> {
+    async fn iterate(&mut self, op: &Opcode, scope: &Object) -> StepResult<Value> {
         let path = &op.path;
         let args = &op.operands;
         let revise = op.op == "revise";
@@ -678,7 +747,7 @@ impl<'a> Execution<'a> {
             }
         }
         if op.op == "for_each" {
-            return self.for_each(op, scope, items);
+            return self.for_each(op, scope, items).await;
         }
         let count = if revise { max } else { items.len() as u64 };
         for iteration in 0..count {
@@ -693,7 +762,7 @@ impl<'a> Execution<'a> {
                 nested.insert(format!("{path}/$item"), items[index].clone());
                 nested.insert(format!("{path}/$acc"), state.clone());
             }
-            let result = self.block(path, &mut nested);
+            let result = self.block(path, &mut nested).await;
             self.iterations.remove(path);
             match result? {
                 Flow::Break(value) => return Ok(value),
@@ -706,7 +775,7 @@ impl<'a> Execution<'a> {
             return Ok(state);
         }
         if let Some(exit) = self.plan.ops.get(format!("{path}/$exhaust/$exit").as_str()) {
-            self.step(exit, &mut scope.clone())?;
+            self.step(exit, &mut scope.clone()).await?;
         }
         match text(&args["on_exhaust"]) {
             "emit_state" => Ok(state),
@@ -723,30 +792,73 @@ impl<'a> Execution<'a> {
         }
     }
 
-    fn for_each(&mut self, op: &Opcode, scope: &Object, items: Vec<Value>) -> StepResult<Value> {
+    async fn for_each(
+        &mut self,
+        op: &Opcode,
+        scope: &Object,
+        items: Vec<Value>,
+    ) -> StepResult<Value> {
         let path = &op.path;
         let capacity = op.operands["parallel"].as_u64().unwrap_or(1);
-        let mut lanes = Lanes::new(self.clock, capacity, items.len());
+        let timeline = self
+            .timeline
+            .clone()
+            .unwrap_or_else(|| Rc::new(Timeline::new(self.clock.boot)));
         let mut collected = Vec::new();
-        let result = items.into_iter().enumerate().try_for_each(|(index, item)| {
-            let lane = lanes.next();
-            self.clock = *lane;
-            self.iterations
-                .insert(path.clone(), selectors::Occurrence::new(index, Some(&item)));
-            let mut nested = scope.clone();
-            nested.insert(format!("{path}/$item"), item);
-            let outcome = self.block(path, &mut nested);
-            self.iterations.remove(path);
-            *lane = self.clock;
-            match outcome? {
-                Flow::Next => {}
-                Flow::Emit(value) => collected.push(value),
-                _ => return Err(fail("E0803", format!("{path}: invalid loop exit")).into()),
-            }
-            Ok(())
-        });
-        lanes.join(&mut self.clock);
-        result.map(|()| Value::Array(collected))
+        let mut result = Ok(());
+        let jobs = timeline.jobs(
+            self.clock,
+            capacity,
+            items.into_iter().enumerate(),
+            |clock, (index, item)| {
+                let mut lane = self.clone();
+                lane.clock = clock;
+                lane.timeline = Some(timeline.clone());
+                async move {
+                    lane.iterations
+                        .insert(path.clone(), selectors::Occurrence::new(index, Some(&item)));
+                    let mut nested = scope.clone();
+                    nested.insert(format!("{path}/$item"), item);
+                    let outcome = match lane.block(path, &mut nested).await {
+                        Ok(Flow::Next) => Ok(None),
+                        Ok(Flow::Emit(value)) => Ok(Some(value)),
+                        Ok(_) => Err(fail("E0803", format!("{path}: invalid loop exit")).into()),
+                        Err(error) => Err(error),
+                    };
+                    (lane.clock, (index, outcome))
+                }
+            },
+            |(index, outcome)| {
+                match outcome {
+                    Ok(Some(value)) => collected.push((index, value)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        result = select_result(std::mem::replace(&mut result, Ok(())), Err(error))
+                    }
+                }
+                result.is_err()
+            },
+        );
+        self.clock = if self.timeline.is_some() {
+            jobs.await
+        } else {
+            timeline.drive(jobs)
+        };
+        result?;
+        collected.sort_unstable_by_key(|(index, _)| *index);
+        Ok(Value::Array(
+            collected.into_iter().map(|(_, value)| value).collect(),
+        ))
+    }
+
+    async fn advance(&mut self, elapsed: u64, active: bool) -> StepResult<()> {
+        let mut clock = self.clock;
+        clock.advance(elapsed, active)?;
+        if let Some(timeline) = &self.timeline {
+            timeline.wait(clock.boot).await;
+        }
+        self.clock = clock;
+        Ok(())
     }
 }
 

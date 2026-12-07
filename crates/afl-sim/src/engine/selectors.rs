@@ -4,6 +4,7 @@ use crate::{Case, Mock, Result, fail};
 
 use super::Plan;
 
+#[derive(Clone)]
 pub(super) struct Occurrence {
     epoch: usize,
     item: Option<String>,

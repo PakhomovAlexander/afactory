@@ -5129,6 +5129,229 @@ workflow bounded_parallel {{
 }
 
 #[test]
+fn for_each_sibling_completes_before_an_earlier_item_fails() {
+    for_each_failure_trace(
+        &["first", "second"],
+        8,
+        3,
+        &[
+            ("actions@0#first/ping", "call_started", 0),
+            ("actions@1#second/ping", "call_started", 0),
+            ("actions@1#second/ping", "call_completed", 3),
+            ("actions@0#first/ping", "call_failed", 8),
+        ],
+    );
+}
+
+#[test]
+fn for_each_failure_joins_in_flight_sibling_and_skips_queued_item() {
+    for_each_failure_trace(
+        &["first", "second", "queued"],
+        3,
+        8,
+        &[
+            ("actions@0#first/ping", "call_started", 0),
+            ("actions@1#second/ping", "call_started", 0),
+            ("actions@0#first/ping", "call_failed", 3),
+            ("actions@1#second/ping", "call_completed", 8),
+        ],
+    );
+    for_each_failure_trace(
+        &["first", "second", "queued"],
+        8,
+        8,
+        &[
+            ("actions@0#first/ping", "call_started", 0),
+            ("actions@1#second/ping", "call_started", 0),
+            ("actions@0#first/ping", "call_failed", 8),
+            ("actions@1#second/ping", "call_completed", 8),
+        ],
+    );
+}
+
+type CallEvent<'a> = (&'a str, &'a str, u64);
+
+fn call_events(case: &Value) -> Vec<CallEvent<'_>> {
+    case["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| {
+            (
+                event["step"].as_str().unwrap(),
+                event["kind"].as_str().unwrap(),
+                event["boot_ms"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn for_each_failure_trace(items: &[&str], failure: u64, sibling: u64, trace: &[CallEvent<'_>]) {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+workflow item_failure {
+  inputs { items: List<Text> }
+  limits { max_wall: 60ms, max_active_wall: 60ms }
+  step actions = for_each item in in.items with (max_items: 3, parallel: 2) {
+    cleanup(on: always) {
+      step done = call notify.send@1(recipient: policy.owners, message: item, timeout: 10ms)
+    }
+    step ping = call notify.send@1(recipient: policy.owners, message: item, timeout: 10ms)
+    yield item
+  }
+  outputs { ordered: actions }
+}
+"#;
+    std::fs::write(root.join("failure.afl"), source).unwrap();
+    let mut suite = simulated_call_suite(
+        "failure.afl",
+        json!({
+            "actions@0#first/ping": {"latency_ms": failure, "error": "non_retryable"},
+            "actions@1#second/ping": {"latency_ms": sibling},
+            "actions@0#first/done": {"latency_ms": 1, "expect_input": {"message": "first"}},
+            "actions@1#second/done": {"latency_ms": 1, "expect_input": {"message": "second"}}
+        }),
+        json!({"status": "failed", "error_code": "non_retryable"}),
+    );
+    suite["cases"][0]["inputs"]["items"] = json!(items);
+    suite["trust"]["owners"]["owners"] = json!(["principal:tester"]);
+    std::fs::write(root.join("failure.afl.sim.json"), suite.to_string()).unwrap();
+    let args = ["test", "failure.afl", "--json", "--seed", "3..3"];
+    let report: Value = serde_json::from_str(&success(lang(root, &args))).unwrap();
+    valid(&validator("afl-sim-test-report-v2.json"), &report);
+    let case = &report["suites"][0]["cases"][0];
+    assert_eq!(
+        case["detail"],
+        "actions@0#first/ping: mock returned an error"
+    );
+    assert_eq!(case["outputs"], json!({}));
+    assert_eq!(case["failures"], json!([]));
+    assert_eq!(case["counts"]["effect_calls"], 4);
+    assert_eq!(case["boot_ms"], 10);
+    assert_eq!(case["active_ms"], 10);
+    let mut expected = trace.to_vec();
+    expected.extend([
+        ("actions@1#second/done", "call_started", 8),
+        ("actions@1#second/done", "call_completed", 9),
+        ("actions@0#first/done", "call_started", 9),
+        ("actions@0#first/done", "call_completed", 10),
+    ]);
+    assert_eq!(call_events(case), expected);
+}
+
+#[test]
+fn for_each_budget_hook_fires_when_the_later_item_settles_first() {
+    for_each_budget_trace(
+        [8, 3],
+        "actions@1#second/charged",
+        "actions@0#first/charged",
+    );
+}
+
+#[test]
+fn for_each_budget_hook_fires_when_the_earlier_item_settles_first_or_ties() {
+    for_each_budget_trace(
+        [3, 8],
+        "actions@0#first/charged",
+        "actions@1#second/charged",
+    );
+    for_each_budget_trace(
+        [3, 3],
+        "actions@0#first/charged",
+        "actions@1#second/charged",
+    );
+}
+
+fn for_each_budget_trace(latencies: [u64; 2], first: &str, second: &str) {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+workflow paid_items {
+  limits { max_wall: 21ms, max_active_wall: 21ms, max_cost_usd: 6 }
+  hook spend on_budget_threshold(percent >= 40) for paid_items {
+    step log = call notify.send@1(recipient: policy.owners, message: "threshold", timeout: 1ms)
+  }
+  agent worker {
+    provider: env.synthetic
+    timeout: 10ms
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    max_tokens: 100
+    on_overflow: fail
+  }
+  let items = ["first", "second"]
+  step actions = for_each item in items with (max_items: 2, parallel: 2) {
+    step charged = agent.run(agent: worker, context: ctx)
+    yield item
+  }
+  outputs { ordered: actions }
+}
+"#;
+    std::fs::write(root.join("paid.afl"), source).unwrap();
+    std::fs::write(
+        root.join("env.toml"),
+        format!("{OFFLINE_ENV}{}", provider_pin("synthetic", "3")),
+    )
+    .unwrap();
+    let mut suite = simulated_call_suite(
+        "paid.afl",
+        json!({
+            "actions@0#first/charged": {"blockers": 0, "summary": "fixture", "latency_ms": latencies[0]},
+            "actions@1#second/charged": {"blockers": 0, "summary": "fixture", "latency_ms": latencies[1]},
+            "spend/log": {"latency_ms": 1}
+        }),
+        json!({"status": "succeeded", "outputs": {"ordered": ["first", "second"]}}),
+    );
+    suite["trust"]["owners"]["owners"] = json!(["principal:tester"]);
+    std::fs::write(root.join("paid.afl.sim.json"), suite.to_string()).unwrap();
+    let args = [
+        "test",
+        "paid.afl",
+        "--json",
+        "--env",
+        "env.toml",
+        "--require-verified-budget",
+    ];
+    let output = success(lang(root, &args));
+    assert_eq!(output, success(lang(root, &args)));
+    let report: Value = serde_json::from_str(&output).unwrap();
+    valid(&validator("afl-sim-test-report-v2.json"), &report);
+    let case = &report["suites"][0]["cases"][0];
+    assert_eq!(
+        case["cost"],
+        json!({
+            "paid_budget_verified": true,
+            "settled_ceiling_usd": "6",
+            "outstanding_ceiling_usd": "0"
+        })
+    );
+    assert_eq!(case["counts"]["agent_attempts"], 2);
+    assert_eq!(case["counts"]["effect_calls"], 3);
+    let mut expected = vec![
+        ("actions@0#first/charged", "call_started", 0),
+        ("actions@1#second/charged", "call_started", 0),
+        ("spend/log", "call_started", 3),
+        ("spend/log", "call_completed", 4),
+        (first, "call_completed", 4),
+        (second, "call_completed", latencies[0].max(latencies[1])),
+    ];
+    // The tied sibling finishes while the threshold hook is still in flight.
+    if latencies[0] == latencies[1] {
+        expected[3..].rotate_right(1);
+    }
+    assert_eq!(call_events(case), expected);
+    assert_eq!(case["boot_ms"], latencies[0].max(latencies[1]).max(4));
+}
+
+#[test]
 fn decision_requested_hook_spends_its_bound_each_iteration() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
