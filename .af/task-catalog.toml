@@ -123,7 +123,7 @@
 
 ["packages"."issue-internal/kimi"]
 "version" = "1.0.0"
-"digest" = "sha256:3240bc75117d201bfabd8a96ca68fec321936b179894f6aa09d90950d195f143"
+"digest" = "sha256:67913b49ff939c09524cf549a98c0605ec7be0f7f2d793859f4f057c8a87837a"
 "path" = ".af/task-packages/issue-internal/kimi"
 
 ["packages"."issue-internal/kimi-challenger"]
@@ -133,7 +133,7 @@
 
 ["packages"."issue-internal/kimi-implementer"]
 "version" = "1.0.1"
-"digest" = "sha256:94424c22c5a272115e1cdead0977153985adf16e3c3f688b1d9137eb66902b21"
+"digest" = "sha256:0f3cccb356c66580fc819c2d5d8bbab7378eb2f2d8e246ad19c2dafc247aa64f"
 "path" = ".af/task-packages/issue-internal/kimi-implementer"
 
 ["packages"."issue-internal/kimi-report"]
