@@ -972,6 +972,7 @@ fn ordinary_test_class_qualifiers_distinguish_prose_from_document_edits() {
     );
     const NOTICE: &str = "notices/timetable.md";
     const REGISTER: &str = "register";
+    const QUALIFIED_REGISTER: &str = "notices/register.md";
     const OLD: &str = "The reading room opens at nine.\n";
     const NEW: &str = "The reading room opens at ten.\n";
     const ENTRY: &str = "Reading room: pending.\n";
@@ -999,7 +1000,7 @@ fn ordinary_test_class_qualifiers_distinguish_prose_from_document_edits() {
         assert_eq!(package.matches(marker).count(), 1);
         let guide = marker.strip_suffix('.').unwrap();
         let guide = guide.split_once(',').map_or(guide, |(guide, _)| guide);
-        for (qualifier, expected) in [
+        let cases = [
             (
                 "including unit/integration tests and functional tests",
                 NoticeOnly,
@@ -1032,6 +1033,10 @@ fn ordinary_test_class_qualifiers_distinguish_prose_from_document_edits() {
                 Refusal,
             ),
             (
+                "including functional tests and update file register to fix the heading in roster",
+                Refusal,
+            ),
+            (
                 "including functional tests and record test classes in register",
                 BothDocuments,
             ),
@@ -1051,8 +1056,20 @@ fn ordinary_test_class_qualifiers_distinguish_prose_from_document_edits() {
                 "including level-3 tests, then archive class outcomes in register",
                 Refusal,
             ),
-        ] {
-            let record = matches!(expected, BothDocuments);
+        ]
+        .map(|(qualifier, expected)| (qualifier, expected, REGISTER));
+        let labeled = [
+            ("including functional tests and update file register to fix typos", REGISTER),
+            ("including functional tests and update file register to reflect the new hours", REGISTER),
+            ("including functional tests (record the file register)", REGISTER),
+            ("including functional tests (tier 2 (record the file ‘register’ to clarify wording))", REGISTER),
+            ("including functional tests and amend files register to correct spelling AND notices/timetable.md", REGISTER),
+            ("including functional tests (record the file notices/register.md to reflect the new hours)", QUALIFIED_REGISTER),
+            ("including functional tests and revise files `notices/register.md` to fix typos, and notices/timetable.md", QUALIFIED_REGISTER),
+        ]
+        .map(|(qualifier, register)| (qualifier, BothDocuments, register));
+        for (qualifier, expected, register) in cases.into_iter().chain(labeled) {
+            let edit_register = matches!(expected, BothDocuments);
             let instructions = package.replacen(marker, &format!("{guide}, {qualifier}."), 1);
             let WorkerAccess::WriteSourceWithChangelog(destination) =
                 WorkerAccess::WriteSource.for_model("kimi", "fixture", "implement", &instructions)
@@ -1068,26 +1085,26 @@ fn ordinary_test_class_qualifiers_distinguish_prose_from_document_edits() {
                         files.push(("appendix.txt", oversized.as_str()));
                     }
                     if present {
-                        files.push((REGISTER, ENTRY));
+                        files.push((register, ENTRY));
                     }
                     let fixture = Fixture::new(&files);
                     let mut changes = vec![
                         replace_file(NOTICE, OLD, NEW),
                         json!({"path": note, "before": null, "text": NOTE}),
                     ];
-                    if record && present {
-                        changes.push(replace_file(REGISTER, ENTRY, UPDATED));
+                    if edit_register && present {
+                        changes.push(replace_file(register, ENTRY, UPDATED));
                     }
                     let result = fixture.invoke_request(&instructions, request.clone(), changes);
                     let refusal = if matches!(expected, Refusal) {
-                        Some("unsupported edit directive")
-                    } else if record && !present {
-                        Some("cannot present requested file register")
+                        Some("unsupported edit directive".to_owned())
+                    } else if edit_register && !present {
+                        Some(format!("cannot present requested file {register}"))
                     } else {
                         None
                     };
                     if let Some(reason) = refusal {
-                        fixture.assert_unstarted(result, reason);
+                        fixture.assert_unstarted(result, &reason);
                         fixture.assert_contents(NOTICE, OLD);
                         assert!(!fixture.tree.join(&note).exists());
                     } else {
@@ -1095,14 +1112,15 @@ fn ordinary_test_class_qualifiers_distinguish_prose_from_document_edits() {
                         assert_eq!(fixture.calls(), 1);
                         fixture.assert_contents(NOTICE, NEW);
                         fixture.assert_contents(&note, NOTE);
-                        if record {
+                        if edit_register {
                             let presented = fixture.presented();
                             assert!(presented.iter().any(|file| file["path"] == NOTICE));
-                            assert!(presented.iter().any(|file| file["path"] == REGISTER));
+                            assert!(presented.iter().any(|file| file["path"] == register));
                         }
                     }
                     if present {
-                        fixture.assert_contents(REGISTER, if record { UPDATED } else { ENTRY });
+                        fixture
+                            .assert_contents(register, if edit_register { UPDATED } else { ENTRY });
                     }
                 }
             }

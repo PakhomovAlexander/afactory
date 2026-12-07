@@ -159,6 +159,10 @@ selectors from the Task requirements and Worker instructions.
   `Also` or `Please`. Separate operands with commas or `and`. An operand may instead name an
   editable unit and its location, as in `Update both notes.md and the heading in roster.`
   Location descriptions can use mixed case. Use the exact repository-relative spelling for paths.
+- Use a file label for a lowercase filename such as `register`. For example,
+  `Update file register to fix typos` and `Record the file register` both name `register`
+  directly, including when a scan limit leaves other files unsearched. Use
+  `Record test classes in register` to name the same file as the destination of an entry.
 - Use `Replace "The reading room opens on Tuesday." with "The reading room opens on Thursday."`,
   `Change "old text…" to "new text…"`, or `Current text:` (also `Old text:`) and `Replacement:`
   with quoted values on the same or adjacent lines. A current-state clause such as

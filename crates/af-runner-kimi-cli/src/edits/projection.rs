@@ -389,11 +389,13 @@ impl Query {
                             if line.is_empty() {
                                 return None;
                             }
-                            let (sentence, rest) = split_sentence(
-                                strip_directive_modifiers(line, incomplete),
-                                incomplete,
-                                false,
-                            );
+                            let directive = strip_directive_modifiers(line, true);
+                            let subject = if incomplete || labeled_operands(directive).is_some() {
+                                directive
+                            } else {
+                                strip_directive_modifiers(line, incomplete)
+                            };
+                            let (sentence, rest) = split_sentence(subject, incomplete, false);
                             line = rest;
                             Some((procedure, sentence))
                         })
@@ -425,19 +427,25 @@ impl Query {
                     continue;
                 }
 
-                let operands = admitted_paths(sentence).or_else(|()| {
-                    if incomplete {
-                        Err(())
-                    } else {
-                        edit_paths(sentence).and_then(|paths| {
-                            if procedure && paths.is_empty() {
-                                Err(())
-                            } else {
-                                Ok(paths)
-                            }
-                        })
-                    }
-                });
+                let clause = sentence.strip_suffix('.').unwrap_or(sentence);
+                let labeled = labeled_operands(clause);
+                let operands = if let Some(operands) = labeled {
+                    path_operands(clause, operands, true)
+                } else {
+                    admitted_paths(clause).or_else(|()| {
+                        if incomplete {
+                            Err(())
+                        } else {
+                            edit_paths(clause).and_then(|paths| {
+                                if procedure && paths.is_empty() {
+                                    Err(())
+                                } else {
+                                    Ok(paths)
+                                }
+                            })
+                        }
+                    })
+                };
                 let operands = match operands {
                     Ok(operands) => operands,
                     // A description immediately after a single Worker-instructed file
@@ -446,7 +454,7 @@ impl Query {
                         continue;
                     }
                     Err(()) => {
-                        unsupported |= incomplete || procedure;
+                        unsupported |= labeled.is_some() || incomplete || procedure;
                         continue;
                     }
                 };
@@ -851,7 +859,7 @@ fn directive_syntax(text: &str) -> bool {
         .map_or(subject.len(), |(index, _)| index);
     let clause = &subject[..end];
     let verb_tail = edit_verb_tail(subject, true);
-    if verb_tail.is_some_and(|rest| explicit_file_operands(subject, rest).is_some()) {
+    if labeled_operands(subject).is_some() {
         return true;
     }
     let Some((_, object)) = clause.split_once(char::is_whitespace) else {
@@ -1003,22 +1011,23 @@ fn editable_unit(word: &str) -> bool {
     .any(|unit| word.eq_ignore_ascii_case(unit))
 }
 
-// Unlike ranking, admission must account for the entire clause. Parse each
-// operand independently, including a location operand anywhere in the list.
+// Admission accounts for the whole clause before complete-scan ranking is considered.
 fn admitted_paths(line: &str) -> Result<Vec<&str>, ()> {
-    let line = line.strip_suffix('.').unwrap_or(line);
-    let rest = edit_verb_tail(line, true);
-    let file_label = rest.and_then(|rest| explicit_file_operands(line, rest));
-    if (file_label.is_none() && non_target_guidance(line))
-        || admitted_replacement(line, "").is_some()
-    {
+    if non_target_guidance(line) || admitted_replacement(line, "").is_some() {
         return Ok(Vec::new());
     }
-    let rest = file_label.or(rest.map(str::trim_start)).ok_or(())?;
+    let rest = edit_verb_tail(line, true).ok_or(())?.trim_start();
+    path_operands(line, rest, false)
+}
+
+// A label directly identifies the first operand, even for a record directive.
+// Without a label, recording an entry must name its location.
+fn path_operands<'a>(line: &str, rest: &'a str, labeled: bool) -> Result<Vec<&'a str>, ()> {
     let both = strip_prefix_ci(rest, "both ");
     let mut rest = both.unwrap_or(rest);
-    let record = strip_prefix_ci(line, "record ").is_some();
-    if strip_prefix_ci(line, "append ").is_some()
+    let record_entry = !labeled && strip_prefix_ci(line, "record ").is_some();
+    if !labeled
+        && strip_prefix_ci(line, "append ").is_some()
         && let Some((description, location)) = rest.split_once(" to ")
         && description.starts_with("the ")
         && plain_description(&description.split_whitespace().collect::<Vec<_>>())
@@ -1027,18 +1036,24 @@ fn admitted_paths(line: &str) -> Result<Vec<&str>, ()> {
     }
     let mut paths = Vec::new();
     loop {
-        let recording_entry = record && paths.is_empty();
-        let location = location_path(rest, recording_entry);
-        if recording_entry && location.is_none() {
+        let first = paths.is_empty();
+        let requires_location = record_entry && first;
+        let location = if labeled && first {
+            None
+        } else {
+            location_path(rest, requires_location)
+        };
+        if requires_location && location.is_none() {
             return Err(());
         }
         let operand = location.unwrap_or(rest);
         let (path, tail) = file_operand(operand)?;
         let mut tail = tail.trim_start();
-        if location.is_some()
+        if labeled
+            || location.is_some()
             || looks_like_path(path)
             || operand.starts_with(|c| opens_quote(c, None))
-            || !paths.is_empty()
+            || !first
         {
             tail = after_purpose(tail);
         }
@@ -1062,7 +1077,8 @@ fn after_purpose(tail: &str) -> &str {
     let end = purpose
         .match_indices([',', ' '])
         .find(|&(index, _)| {
-            purpose[index..].starts_with(',') || purpose[index..].starts_with(" and ")
+            purpose[index..].starts_with(',')
+                || strip_prefix_ci(&purpose[index..], " and ").is_some()
         })
         .map_or(purpose.len(), |(index, _)| index);
     let mut words = purpose[..end].split_whitespace();
@@ -1352,7 +1368,6 @@ fn edit_verb_tail(line: &str, incomplete: bool) -> Option<&str> {
 // A file list must consume the clause. Descriptive edits can name a file directly or as
 // the location of the edit, but an unrecognized suffix cannot silently discard an operand.
 fn edit_paths(line: &str) -> Result<Vec<&str>, ()> {
-    let line = line.strip_suffix('.').unwrap_or(line);
     let Some(rest) = edit_verb_tail(line, false) else {
         return Ok(Vec::new());
     };
@@ -1360,9 +1375,7 @@ fn edit_paths(line: &str) -> Result<Vec<&str>, ()> {
         return Ok(Vec::new());
     }
 
-    let operands = explicit_file_operands(line, rest);
-    let explicit = operands.is_some();
-    let rest = operands.unwrap_or(rest).trim();
+    let rest = rest.trim();
     if rest.is_empty() {
         return Err(());
     }
@@ -1378,7 +1391,7 @@ fn edit_paths(line: &str) -> Result<Vec<&str>, ()> {
         let word = word.trim_matches(['\'', '"', '`', '‘', '’', '“', '”', ',', '.', ';']);
         !word.ends_with('/') && qualified_path(word)
     });
-    if !explicit && !single_operand && !list {
+    if !single_operand && !list {
         if let Ok((path, tail)) = file_operand(rest) {
             if looks_like_path(path) || rest.starts_with(|c| opens_quote(c, None)) {
                 return if has_edit_description(tail.trim_start())
@@ -1394,8 +1407,7 @@ fn edit_paths(line: &str) -> Result<Vec<&str>, ()> {
             return paths;
         }
     }
-    if !explicit
-        && !single_operand
+    if !single_operand
         && !list
         && !looks_like_path(first)
         && !path_hint
@@ -1409,7 +1421,8 @@ fn edit_paths(line: &str) -> Result<Vec<&str>, ()> {
     file_list(rest)
 }
 
-fn explicit_file_operands<'a>(line: &str, tail: &'a str) -> Option<&'a str> {
+fn labeled_operands(line: &str) -> Option<&str> {
+    let tail = edit_verb_tail(line, true)?;
     let colon = tail.strip_prefix(':');
     let text = colon.unwrap_or(tail).trim_start();
     ["the files ", "files ", "the file ", "file "]
@@ -1566,8 +1579,9 @@ fn split_sentence(line: &str, incomplete: bool, classification: bool) -> (&str, 
                 let is_directive = if classification {
                     directive_syntax(next)
                 } else {
-                    edit_verb_tail(strip_directive_modifiers(next, incomplete), incomplete)
-                        .is_some_and(|operand| !operand.trim().is_empty())
+                    labeled_operands(strip_directive_modifiers(next, true)).is_some()
+                        || edit_verb_tail(strip_directive_modifiers(next, incomplete), incomplete)
+                            .is_some_and(|operand| !operand.trim().is_empty())
                 };
                 if is_directive {
                     return (line[..start].trim_end(), next);
@@ -1764,6 +1778,52 @@ mod tests {
     use super::*;
     use af_runner::task::WorkerValue;
     use serde_json::json;
+
+    #[test]
+    fn labeled_operands_share_classification_and_admission_grammar() {
+        for (clause, expected) in [
+            ("update file register to fix typos", Ok(vec!["register"])),
+            ("record the file register", Ok(vec!["register"])),
+            (
+                "Record files ‘register’ to correct spelling",
+                Ok(vec!["register"]),
+            ),
+            ("File:register to clarify wording", Ok(vec!["register"])),
+            (
+                "format: \"reading room\" to clarify instructions",
+                Ok(vec!["reading room"]),
+            ),
+            (
+                "amend the files both register and notices/hours.md",
+                Ok(vec!["register", "notices/hours.md"]),
+            ),
+            (
+                "append files register to reflect the new hours, \"notices/desk.md\", and hours",
+                Ok(vec!["register", "notices/desk.md", "hours"]),
+            ),
+            ("update file register or roster", Err(())),
+            (
+                "edit the file register to fix the heading in roster",
+                Err(()),
+            ),
+            ("record file register and", Err(())),
+            ("rename file register to roster", Err(())),
+        ] {
+            assert!(directive_syntax(clause), "{clause}");
+            let operands = labeled_operands(clause).unwrap();
+            assert_eq!(path_operands(clause, operands, true), expected, "{clause}");
+        }
+        for (clause, expected) in [
+            ("record new test classes in register", Ok(vec!["register"])),
+            ("append the new hours to register", Ok(vec!["register"])),
+            ("record results in the register", Err(())),
+            ("record class outcomes", Err(())),
+        ] {
+            assert!(labeled_operands(clause).is_none(), "{clause}");
+            assert_eq!(admitted_paths(clause), expected, "{clause}");
+        }
+        assert!(!directive_syntax("update tests"));
+    }
 
     #[test]
     fn quoted_selectors_follow_replacement_syntax_and_quote_boundaries() {
