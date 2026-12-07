@@ -199,6 +199,10 @@ enum Stop {
 }
 
 impl Stop {
+    fn outranks(&self, earlier: &Self) -> bool {
+        self.priority() > earlier.priority()
+    }
+
     fn priority(&self) -> u8 {
         match self {
             Self::AmbiguousEffect(_) => 3,
@@ -224,11 +228,11 @@ enum FailureCode {
 
 type StepResult<T> = std::result::Result<T, Stop>;
 
-fn finish_cleanup(primary: StepResult<()>, cleanup: StepResult<()>) -> StepResult<()> {
-    match (primary, cleanup) {
-        (Err(primary), Err(cleanup)) if cleanup.priority() > primary.priority() => Err(cleanup),
-        (Err(primary), _) => Err(primary),
-        (Ok(()), cleanup) => cleanup,
+fn select_result<T>(first: StepResult<T>, later: StepResult<()>) -> StepResult<T> {
+    match (first, later) {
+        (Err(first), Err(later)) if later.outranks(&first) => Err(later),
+        (Err(first), _) => Err(first),
+        (Ok(value), later) => later.map(|()| value),
     }
 }
 
@@ -350,21 +354,13 @@ impl<'a> Execution<'a> {
             policy_decls,
         )?;
         scope.insert("in".into(), json!(inputs));
-        let result = self.block("", &mut scope);
-        let mut cleanup_error = None;
+        let mut result = self.block("", &mut scope);
         while let Some((op, mut captured, from_hook)) = self.cleanups.pop() {
             self.in_hook = from_hook;
-            if let Err(error) = self.block(&op.path, &mut captured) {
-                if matches!(error, Stop::AmbiguousEffect(_)) {
-                    cleanup_error = Some(error);
-                } else {
-                    cleanup_error.get_or_insert(error);
-                }
-            }
+            result = select_result(result, self.block(&op.path, &mut captured).map(|_| ()));
         }
         self.in_hook = false;
-        let cleanup_result = cleanup_error.map_or_else(|| self.check_limits(), Err);
-        finish_cleanup(result.map(|_| ()), cleanup_result)?;
+        select_result(result, self.check_limits())?;
         self.report.outputs = scope.remove("$outputs").map_or_else(Object::new, object);
         Ok(())
     }
@@ -512,25 +508,28 @@ impl<'a> Execution<'a> {
         }
         let name = op.path.rsplit('/').next().expect("step has a name");
         self.fire_hooks("on_step_start", name, None)?;
-        let result = self.step_inner(op, scope);
-        if result.is_ok() {
-            self.fire_hooks("on_step_complete", name, None)?;
-        } else if !matches!(result, Err(Stop::OptionalExpired(_))) {
-            match self.fire_hooks("on_error", name, None) {
-                Err(Stop::Invalid(failure)) => self.report.failures.push(failure),
-                Err(Stop::Terminal { detail, .. }) => self.report.failures.push(fail(
+        let primary = match self.step_inner(op, scope) {
+            Ok(flow) => {
+                self.fire_hooks("on_step_complete", name, None)?;
+                return Ok(flow);
+            }
+            Err(expiry @ Stop::OptionalExpired(_)) => return Err(expiry),
+            Err(error) => error,
+        };
+        if let Err(hook_error) = self.fire_hooks("on_error", name, None) {
+            if hook_error.outranks(&primary) {
+                return Err(hook_error);
+            }
+            match hook_error {
+                Stop::Invalid(failure) => self.report.failures.push(failure),
+                Stop::Terminal { detail, .. } => self.report.failures.push(fail(
                     "E0804",
                     format!("{name}: error hook stopped: {}", detail.unwrap_or_default()),
                 )),
-                Err(error @ (Stop::OptionalExpired(_) | Stop::AmbiguousEffect(_)))
-                    if !matches!(result, Err(Stop::AmbiguousEffect(_))) =>
-                {
-                    return Err(error);
-                }
                 _ => {}
             }
         }
-        result
+        Err(primary)
     }
 
     fn step_inner(&mut self, op: &'a Opcode, scope: &mut Object) -> StepResult<Flow> {
@@ -826,14 +825,15 @@ mod tests {
 
     #[test]
     fn cleanup_result_preserves_the_first_error_at_the_highest_priority() {
+        let select_result = super::select_result::<()>;
         let connector = || failed(FailureCode::Connector("transient".into()), "connector");
         let diagnostic = || denied("E0804", "primary diagnostic");
         let ambiguity = || Stop::AmbiguousEffect("cleanup frame".into());
 
-        assert!(finish_cleanup(Ok(()), Ok(())).is_ok());
+        assert!(select_result(Ok(()), Ok(())).is_ok());
         for (primary, cleanup) in [(Ok(()), Err(connector())), (Err(connector()), Ok(()))] {
             assert!(matches!(
-                finish_cleanup(primary, cleanup),
+                select_result(primary, cleanup),
                 Err(Stop::Terminal {
                     code: Some(FailureCode::Connector(code)),
                     ..
@@ -846,7 +846,7 @@ mod tests {
             Stop::Invalid(fail("E0803", "cleanup error")),
         ] {
             assert!(matches!(
-                finish_cleanup(Err(diagnostic()), Err(cleanup)),
+                select_result(Err(diagnostic()), Err(cleanup)),
                 Err(Stop::Terminal {
                     code: Some(FailureCode::Diagnostic(code)),
                     detail: Some(detail),
@@ -855,25 +855,47 @@ mod tests {
             ));
         }
         assert!(matches!(
-            finish_cleanup(Err(connector()), Err(diagnostic())),
+            select_result(Err(connector()), Err(diagnostic())),
             Err(Stop::Terminal {
                 code: Some(FailureCode::Diagnostic(code)),
                 ..
             }) if code == "E0804"
         ));
         assert!(matches!(
-            finish_cleanup(Err(diagnostic()), Err(denied("E0701", "budget"))),
+            select_result(Err(Stop::OptionalExpired(10)), Err(diagnostic())),
+            Err(Stop::Terminal {
+                code: Some(FailureCode::Diagnostic(code)),
+                ..
+            }) if code == "E0804"
+        ));
+        assert!(matches!(
+            select_result(Err(connector()), Err(Stop::OptionalExpired(10))),
+            Err(Stop::Terminal {
+                code: Some(FailureCode::Connector(code)),
+                ..
+            }) if code == "transient"
+        ));
+        assert!(matches!(
+            select_result(Err(Stop::OptionalExpired(10)), Err(connector())),
+            Err(Stop::OptionalExpired(10))
+        ));
+        assert!(matches!(
+            select_result(Err(diagnostic()), Err(denied("E0701", "budget"))),
             Err(Stop::Terminal {
                 code: Some(FailureCode::Budget),
                 ..
             })
         ));
         assert!(matches!(
-            finish_cleanup(Err(denied("E0701", "budget")), Err(ambiguity())),
+            select_result(Err(denied("E0701", "budget")), Err(ambiguity())),
             Err(Stop::AmbiguousEffect(frame)) if frame == "cleanup frame"
         ));
         assert!(matches!(
-            finish_cleanup(
+            select_result(Err(ambiguity()), Err(denied("E0701", "budget"))),
+            Err(Stop::AmbiguousEffect(frame)) if frame == "cleanup frame"
+        ));
+        assert!(matches!(
+            select_result(
                 Err(Stop::AmbiguousEffect("primary frame".into())),
                 Err(ambiguity())
             ),

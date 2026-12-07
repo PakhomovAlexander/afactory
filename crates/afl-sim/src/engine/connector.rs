@@ -7,7 +7,8 @@ use sha2::{Digest, Sha256};
 use crate::{Mock, Mode, Object, Result, fail, values};
 
 use super::{
-    Clock, Execution, FailureCode, StepResult, Stop, denied, failed, list, number, object, text,
+    Clock, Execution, FailureCode, StepResult, Stop, denied, failed, list, number, object,
+    select_result, text,
 };
 
 /// The remote schedules effects at dispatch, independently of the caller's receipt.
@@ -316,9 +317,9 @@ impl Execution<'_> {
                     }
                     Reconciliation::AmbiguousEffect => {
                         self.event(frame, "reconcile_timed_out");
-                        self.call_time(cancel_grace)?;
+                        let cancellation = self.call_time(cancel_grace);
                         self.event(frame, "remote_ambiguous");
-                        return Err(ambiguous(frame));
+                        return select_result(Err(ambiguous(frame)), cancellation);
                     }
                 }
             }
@@ -478,7 +479,7 @@ impl ParallelResults {
                 if self
                     .error
                     .as_ref()
-                    .is_none_or(|previous| error.priority() > previous.priority())
+                    .is_none_or(|previous| error.outranks(previous))
                 {
                     self.error = Some(error);
                 }

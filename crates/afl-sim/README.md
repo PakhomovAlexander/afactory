@@ -107,9 +107,12 @@ cost ceiling.
   terminal outcomes and invalid results. Those outcomes take precedence over
   ordinary connector failures and inherited optional expiry. The first
   recorded error wins when the outcomes have equal precedence.
-  The same priority applies when comparing the workflow result with the
-  cleanup result. If both have equal precedence, the workflow error wins.
-  A successful workflow reports any cleanup error.
+  An error hook that reaches an optional arm's deadline cannot replace
+  a higher-priority step error. Each registered cleanup runs in reverse
+  registration order. The workflow result, each cleanup result, and the
+  final limit check are compared in that order using the same precedence.
+  A successful workflow reports the highest-priority error from cleanup
+  or the final limit check, if either fails.
 - Fault injection selects lost acknowledgements for reconcilable mutations
   after the remote commits. It also lets selected timed-out requests commit
   at their fixture latency. The seed and step path determine the schedule.

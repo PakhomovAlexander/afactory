@@ -117,9 +117,10 @@ with a required closure digest from authenticated Pin data.
 
 `check`, `validate`, and `compile` use the same static verifier. They
 leave workflow references symbolic and accept optional configuration for
-offline validation. Stage 1 reports recognized deferred syntax as `E0901`
-before opening local package descriptors. Supported workflows still require
-their local packages and a matching lock.
+offline validation. For recognized Stage 1 deferrals, the commands skip
+local package lookup when no lock exists. After validating any existing
+lock and supplied configuration, the static verifier reports `E0901`.
+Supported workflows with local imports require their packages and a matching lock.
 
 ```sh
 af lang check quick_pr_check.afl \

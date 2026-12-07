@@ -68,6 +68,88 @@ fn frozen_workflows_reach_the_public_stage_one_boundary() {
 }
 
 #[test]
+fn stage_one_deferral_preserves_lock_and_environment_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = r#"afl 1
+import "@ext/sample@1" as sample
+workflow stage_one {
+  hook later on_timeout() for stage_one { let x = 1 }
+}
+"#;
+    let file = root.join("stage.afl");
+    let lock = root.join("afl.lock");
+    let env = root.join("env.toml");
+    let verbs = ["check", "validate", "compile"];
+    let verify = |verb, extra: &[&str]| {
+        let mut args = vec![verb, "stage.afl", "--json"];
+        args.extend_from_slice(extra);
+        lang(root, &args)
+    };
+    let deferred = |output: std::process::Output| {
+        assert_eq!(output.status.code(), Some(1), "{}", out(&output));
+        let diagnostics: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(diagnostics["schema"], "afl/diagnostics@1");
+        assert_eq!(diagnostics["diagnostics"][0]["code"], "E0901");
+        diagnostics
+    };
+    let refused = |output: std::process::Output, message: &str| {
+        assert_eq!(output.status.code(), Some(3), "{}", out(&output));
+        let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(error["schema"], "af/error@2");
+        assert!(out(&output).contains(message), "{}", out(&output));
+    };
+
+    std::fs::write(
+        &file,
+        "afl 1\nimport \"@ext/sample@1\" as sample\nworkflow stage_one {}\n",
+    )
+    .unwrap();
+    for verb in verbs {
+        refused(verify(verb, &[]), "packages/sample/1/afl-package.toml");
+    }
+
+    std::fs::write(&file, source).unwrap();
+    std::fs::write(&env, "schema = \"unknown\"\n[runtime]\nmax_slew_ppm = 1\n").unwrap();
+    let expected = deferred(verify("check", &[]));
+    for verb in verbs {
+        assert_eq!(deferred(verify(verb, &[])), expected);
+        refused(
+            verify(verb, &["--env", "env.toml"]),
+            "expected environment schema afl-env/1",
+        );
+    }
+
+    let descriptor = root.join("packages/sample/1");
+    std::fs::create_dir_all(&descriptor).unwrap();
+    std::fs::write(
+        descriptor.join("afl-package.toml"),
+        "schema = \"afl-package/1\"\npackage = \"@ext/sample@1\"\n",
+    )
+    .unwrap();
+    success(lang(root, &["pkg", "lock", "stage.afl"]));
+    for verb in verbs {
+        assert_eq!(deferred(verify(verb, &[])), expected);
+        refused(
+            verify(verb, &["--env", "env.toml"]),
+            "expected environment schema afl-env/1",
+        );
+    }
+
+    std::fs::write(&file, format!("{source}\n// changed since locking\n")).unwrap();
+    for verb in verbs {
+        refused(
+            verify(verb, &[]),
+            "afl.lock does not match the resolved closure",
+        );
+    }
+    std::fs::write(lock, "{}").unwrap();
+    for verb in verbs {
+        refused(verify(verb, &[]), "invalid afl.lock");
+    }
+}
+
+#[test]
 fn frozen_arrow_maps_still_validate_under_the_v1_suite_schema() {
     // These are both nonempty bytestore_fixtures maps projected unchanged from
     // parquet-etl.afl.sim.json at 1c524b83fc49ad6826712cbfd7ca17035003292a.
@@ -3133,6 +3215,136 @@ workflow guide {{
             compile(explanation["minimal_counterexample"].as_str().unwrap()),
             code,
         );
+    }
+}
+
+#[test]
+fn simulation_selects_the_highest_priority_result_across_all_cleanups() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+workflow cleanup_order {
+  inputs { application_failed: Bool = false }
+  limits { max_active_wall: 30ms, max_wall: 30ms }
+  cleanup(on: always) {
+    step older = call notify.send@1(recipient: policy.owners, message: "older", timeout: 10ms)
+  }
+  cleanup(on: always) {
+    step newer = call notify.send@1(recipient: policy.owners, message: "newer", timeout: 10ms)
+  }
+  step main = call notify.send@1(recipient: policy.owners, message: "main", timeout: 10ms)
+  require !in.application_failed else escalate("application error")
+}
+"#;
+    let mock = |code: Option<&str>| match code {
+        Some(code) => json!({"error": code, "latency_ms": 1}),
+        None => json!({"latency_ms": 1}),
+    };
+    std::fs::write(root.join("cleanup.afl"), source).unwrap();
+    for (main, newer, older, expected_error) in [
+        (
+            Some("E0804"),
+            Some("transient"),
+            None,
+            Some(("E0804", "main")),
+        ),
+        (None, Some("transient"), None, Some(("transient", "newer"))),
+        (
+            None,
+            Some("transient"),
+            Some("E0804"),
+            Some(("E0804", "older")),
+        ),
+        (
+            Some("transient"),
+            Some("E0804"),
+            None,
+            Some(("E0804", "newer")),
+        ),
+        (None, Some("E0804"), Some("E0803"), Some(("E0804", "newer"))),
+        (Some("E0804"), Some("E0803"), None, Some(("E0804", "main"))),
+        (None, Some("transient"), None, None),
+    ] {
+        let (expect, detail) = match expected_error {
+            Some((code, winner)) => (
+                json!({"status": "failed", "error_code": code}),
+                format!("{winner}: mock returned an error"),
+            ),
+            None => (json!({"status": "escalated"}), "application error".into()),
+        };
+        let mut suite = simulated_call_suite(
+            "cleanup.afl",
+            json!({"main": mock(main), "newer": mock(newer), "older": mock(older)}),
+            expect,
+        );
+        suite["cases"][0]["inputs"]["application_failed"] = json!(expected_error.is_none());
+        suite["trust"]["owners"]["owners"] = json!(["principal:fixture"]);
+        std::fs::write(root.join("cleanup.afl.sim.json"), suite.to_string()).unwrap();
+        let report: Value =
+            serde_json::from_str(&success(lang(root, &["test", "cleanup.afl", "--json"]))).unwrap();
+        let case = &report["suites"][0]["cases"][0];
+        assert_eq!(case["detail"], detail);
+        assert_eq!(case["counts"]["effect_calls"], 3);
+        let calls: Vec<_> = case["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["kind"] == "call_started")
+            .map(|event| event["step"].as_str().unwrap())
+            .collect();
+        assert_eq!(calls, ["main", "newer", "older"]);
+    }
+}
+
+#[test]
+fn optional_error_hook_deadline_preserves_a_terminal_result() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+workflow hook_deadline {
+  limits { max_active_wall: 40ms, max_wall: 40ms }
+  hook catch on_error(target: send) for hook_deadline {
+    step alert = call notify.send@1(recipient: policy.owners, message: "alert", timeout: 10ms)
+  }
+  step panel = parallel(max_concurrency: 1, fail_fast: false) {
+    send: optional(grace: 5ms) call notify.send@1(recipient: policy.owners, message: "work", timeout: 10ms)
+  }
+  outputs { sent: panel.send }
+}
+"#;
+    std::fs::write(root.join("hook.afl"), source).unwrap();
+    for (code, mut expect) in [
+        ("E0804", json!({"status": "failed", "error_code": "E0804"})),
+        (
+            "transient",
+            json!({"status": "succeeded", "outputs": {"sent": null}}),
+        ),
+    ] {
+        expect["events_observed"] = json!(["optional_absent"]);
+        let mut suite = simulated_call_suite(
+            "hook.afl",
+            json!({
+                "panel/send": {"error": code, "latency_ms": 2},
+                "catch/alert": {"latency_ms": 8}
+            }),
+            expect,
+        );
+        suite["trust"]["owners"]["owners"] = json!(["principal:fixture"]);
+        std::fs::write(root.join("hook.afl.sim.json"), suite.to_string()).unwrap();
+        let report: Value =
+            serde_json::from_str(&success(lang(root, &["test", "hook.afl", "--json"]))).unwrap();
+        let case = &report["suites"][0]["cases"][0];
+        assert_eq!(case["boot_ms"], 5);
+        assert_eq!(case["counts"]["effect_calls"], 2);
+        if code == "E0804" {
+            assert_eq!(case["detail"], "panel/send: mock returned an error");
+        }
     }
 }
 

@@ -228,17 +228,20 @@ pub fn load(file: &Path, mode: LockMode<'_>) -> Result<LoadedSource> {
     } else {
         Files::Directory(&root)
     };
+    let lock = (!matches!(mode, LockMode::Generate)).then(|| root.text(&Relative::name(LOCK)));
     let file = file.to_string_lossy();
     let source_mode = match mode {
-        LockMode::Compile | LockMode::Check => SourceMode::Verify { file: &file },
+        LockMode::Compile | LockMode::Check => SourceMode::Verify {
+            file: &file,
+            lock_absent: matches!(&lock, Some(Err(error)) if error.kind() == io::ErrorKind::NotFound),
+        },
         LockMode::Generate => SourceMode::Generate,
         LockMode::Pinned(_) => SourceMode::Closure,
     };
     let loaded = resolve(files, source, source_mode)?;
-    if !matches!(mode, LockMode::Generate) {
-        let lock_path = Relative::name(LOCK);
+    if let Some(lock) = lock {
         let required = !loaded.resolved_imports.is_empty() || matches!(mode, LockMode::Pinned(_));
-        match root.text(&lock_path) {
+        match lock {
             Ok(bytes) => {
                 let lock: Lock = serde_json::from_str(&bytes)
                     .map_err(|error| package_error(format!("invalid {LOCK}: {error}")))?;
@@ -328,7 +331,7 @@ enum Files<'a> {
 #[derive(Clone, Copy)]
 enum SourceMode<'a> {
     Generate,
-    Verify { file: &'a str },
+    Verify { file: &'a str, lock_absent: bool },
     Closure,
 }
 
@@ -359,13 +362,16 @@ fn resolve(files: Files<'_>, source: String, mode: SourceMode<'_>) -> Result<Loa
     let mut resolved_imports = BTreeMap::new();
     match afl_lang::parse(&source) {
         Ok(program) => {
-            // A deferred workflow can refer to local packages that Stage 1
-            // cannot use. Keep lock and configuration admission in front of
-            // lowering when no local descriptor needs to be opened.
-            let mut verify_before_local_import = match mode {
-                SourceMode::Verify { file } => Some(file),
-                _ => None,
-            };
+            // Without a lock to verify, a deferred workflow needs no local
+            // package descriptors. Configuration admission and compilation
+            // still run, and compilation emits the Stage 1 diagnostic.
+            let skip_local_imports = matches!(
+                mode,
+                SourceMode::Verify {
+                    lock_absent: true,
+                    ..
+                }
+            ) && matches!(crate::compiler::check_rc1(&program), Err(error) if error.code == "E0901");
             for decl in &program.declarations {
                 let DeclarationKind::Import { specifier, .. } = &decl.kind else {
                     continue;
@@ -373,9 +379,8 @@ fn resolve(files: Files<'_>, source: String, mode: SourceMode<'_>) -> Result<Loa
                 let spec: String = serde_json::from_str(specifier.kind)
                     .map_err(|error| package_error(format!("invalid import: {error}")))?;
                 if spec.starts_with("./") || spec.starts_with("@ext/") {
-                    if let Some(file) = verify_before_local_import.take() {
-                        crate::compiler::check_rc1(&program)
-                            .map_err(|error| diagnose(file, error))?;
+                    if skip_local_imports {
+                        continue;
                     }
                     let selector = if spec.starts_with("./") {
                         resolver.local(&Relative::import(&spec)?)?
@@ -395,7 +400,7 @@ fn resolve(files: Files<'_>, source: String, mode: SourceMode<'_>) -> Result<Loa
         }
         Err(error) if generating => return Err(package_error(error.message)),
         Err(error) => {
-            if let SourceMode::Verify { file } = mode {
+            if let SourceMode::Verify { file, .. } = mode {
                 return Err(diagnose(file, crate::parse_error(error)));
             }
         }
