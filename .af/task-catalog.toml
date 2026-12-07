@@ -123,7 +123,7 @@
 
 ["packages"."issue-internal/kimi"]
 "version" = "1.0.0"
-"digest" = "sha256:67913b49ff939c09524cf549a98c0605ec7be0f7f2d793859f4f057c8a87837a"
+"digest" = "sha256:3240bc75117d201bfabd8a96ca68fec321936b179894f6aa09d90950d195f143"
 "path" = ".af/task-packages/issue-internal/kimi"
 
 ["packages"."issue-internal/kimi-challenger"]
@@ -132,8 +132,8 @@
 "path" = ".af/task-packages/issue-internal/kimi-challenger"
 
 ["packages"."issue-internal/kimi-implementer"]
-"version" = "1.0.0"
-"digest" = "sha256:c6969971d842897a346f893771920546dc1a04362bd6de9d2a814f287534590f"
+"version" = "1.0.1"
+"digest" = "sha256:94424c22c5a272115e1cdead0977153985adf16e3c3f688b1d9137eb66902b21"
 "path" = ".af/task-packages/issue-internal/kimi-implementer"
 
 ["packages"."issue-internal/kimi-report"]
@@ -220,7 +220,7 @@
 "issue-internal/investigator" = "codex-personal"
 "issue-internal/kimi" = "pi-personal"
 "issue-internal/kimi-challenger" = "pi-personal"
-"issue-internal/kimi-implementer" = "pi-personal"
+"issue-internal/kimi-implementer" = "kimi-personal"
 "issue-internal/kimi-researcher" = "pi-personal"
 "issue-internal/light-evaluator" = "codex-personal"
 "issue-internal/report-verifier" = "codex-personal"
