@@ -302,8 +302,9 @@ reconciliation before comment intent), definite auxiliary prewrite aborts with p
 authority and fresh-intent recovery, existing-comment adoption with journal round-trip and zero
 API writes, owner conflicts, sweep evidence and
 reminder deduplication. Captured-source sweep tests also prove zero writes for completion
-questions (including abbreviated explanations), disavowed colon claims and following sentences,
-and attributed list/status assertions, and one label/comment followed by
+questions (including abbreviated explanations), disavowed colon claims and following sentences
+(including the exact `wrong` and `untrue` examples from #602), and attributed list/status
+assertions, and one label/comment followed by
 zero replay writes for bare, bulleted and wrapped `Status:` completion entries. The
 [sweep syntax](design/issue-triage.md#6-the-triage-pipeline) accepts only complete explicit
 completion clauses or colon explanations after a whole-paragraph context veto, with conservative
@@ -318,11 +319,10 @@ than ten lines before and after a completion, both bound edges, overflows on eit
 multibyte text, blank-line separation and unavailable captured bytes. They change the live file
 to affirmative prose to prove that only the pinned blob supplies authority.
 
-The owner explicitly deferred major vocabulary defects
-[#602](https://github.com/PakhomovAlexander/afactory/issues/602) (`wrong`/`untrue` disavowals)
-and [#603](https://github.com/PakhomovAlexander/afactory/issues/603) (`The reviewer notes:`
-attribution). These can still publish completion labels/comments; #604 repairs paragraph
-truncation only. Their severity and follow-up scope remain unchanged. This is no claim that the
+The owner explicitly deferred the major vocabulary defect
+[#603](https://github.com/PakhomovAlexander/afactory/issues/603) (`The reviewer notes:`
+attribution). It can still publish completion labels/comments; #604 repairs paragraph
+truncation only. Its severity and follow-up scope remain unchanged. This is no claim that the
 complete sweep has no known defects. Scenario/deployment #583 remains separate and unauthorized.
 
 A fake nightly host covers the staged shared-lease adapter without running

@@ -1713,7 +1713,7 @@ def sweep_context_refused(paragraph):
     if '?' in paragraph or re.search(r'["“”]|(?:^|\s)>', paragraph):
         return True
     if re.search(
-            r'(?i)\b(?:claims?|assertions?|statements?|incorrect|inaccurate|false|mistaken|'
+            r'(?i)\b(?:claims?|assertions?|statements?|incorrect|inaccurate|false|mistaken|wrong|untrue|'
             r'erroneous|misleading|allegedly|report(?:s|ed|ing)?|quot(?:e[ds]?|ing|ation))\b|'
             r'\b(?:according\s+to|says?|said|states?|stated|wrote|written|previously|historically)\b',
             paragraph):

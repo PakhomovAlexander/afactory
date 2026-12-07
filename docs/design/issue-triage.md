@@ -432,7 +432,7 @@ evidence and cannot authorize a label or comment. The Task's general source exce
 ten surrounding lines and do not supply sweep publication authority.
 A question mark anywhere in the complete paragraph refuses it:
 this includes one after an abbreviation such as `e.g.`. Disavowal words
-(`incorrect`, `inaccurate`, `false`, `mistaken`, `erroneous`,
+(`incorrect`, `inaccurate`, `false`, `mistaken`, `wrong`, `untrue`, `erroneous`,
 `misleading`) and metalinguistic `claim`, `assertion` or `statement` wording, including plural
 forms, also refuse it. This applies inside colon explanations and in following sentences;
 `Fixed #N: correct grouping.` remains affirmative. Clauses are separated by
@@ -452,12 +452,11 @@ markers also refuse the paragraph. These are finite syntax checks, not general i
 of attribution. Semicolons, sentence breaks and bullet boundaries do not remove these vetoes;
 a blank line starts a separate paragraph. Independent affirmative sentences and ordinary
 changelog bullets without such context keep their existing meaning.
-Known vocabulary limitations remain owner-deferred: [#602](https://github.com/PakhomovAlexander/afactory/issues/602)
-tracks ordinary `wrong`/`untrue` disavowals, and
+A known vocabulary limitation remains owner-deferred:
 [#603](https://github.com/PakhomovAlexander/afactory/issues/603) tracks attribution introduced
-by `The reviewer notes:`. Those formulations can still admit a completion claim and public
-label/comment writes. The bounded paragraph repair for #604 does not fix those major findings
-or establish a defect-free sweep; the owner explicitly kept them as separate follow-up work.
+by `The reviewer notes:`. That formulation can still admit a completion claim and public
+label/comment writes. The sweep's finite disavowal and attribution syntax does not establish a
+defect-free classifier.
 The sweep preserves `needs-info`, `disputed` and
 `held`, deduplicates its comments by issue and evidence identity, and never closes an issue. A
 `triage/needs-info` issue with no reply for 30 days gets one reminder comment. Closing is the
