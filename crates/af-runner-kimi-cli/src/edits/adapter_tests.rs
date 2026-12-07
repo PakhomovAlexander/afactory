@@ -1005,6 +1005,32 @@ fn ordinary_test_class_qualifiers_distinguish_prose_from_document_edits() {
                 NoticeOnly,
             ),
             ("including functional tests (update tests)", NoticeOnly),
+            ("including functional and update tests", NoticeOnly),
+            (
+                "including functional tests, update tests (tier 2), and change detection tests",
+                NoticeOnly,
+            ),
+            (
+                "including functional tests and update file register",
+                BothDocuments,
+            ),
+            (
+                "including functional tests (update files register)",
+                BothDocuments,
+            ),
+            (
+                "including functional tests (Update the file register)",
+                BothDocuments,
+            ),
+            (
+                "including functional tests and Update the files register",
+                BothDocuments,
+            ),
+            ("including functional tests (File:register)", BothDocuments),
+            (
+                "including functional tests and update file register or roster",
+                Refusal,
+            ),
             (
                 "including functional tests and record test classes in register",
                 BothDocuments,
@@ -1070,12 +1096,9 @@ fn ordinary_test_class_qualifiers_distinguish_prose_from_document_edits() {
                         fixture.assert_contents(NOTICE, NEW);
                         fixture.assert_contents(&note, NOTE);
                         if record {
-                            assert!(
-                                fixture
-                                    .presented()
-                                    .iter()
-                                    .any(|file| file["path"] == REGISTER)
-                            );
+                            let presented = fixture.presented();
+                            assert!(presented.iter().any(|file| file["path"] == NOTICE));
+                            assert!(presented.iter().any(|file| file["path"] == REGISTER));
                         }
                     }
                     if present {

@@ -178,8 +178,9 @@ unchanged issue-template procedures and recognized references to classification 
 template's test procedure. Descriptive lists attached to those references can use commas,
 slashes, parentheticals and alphanumeric class labels. A document edit can appear in the same
 sentence as the guide reference, including inside a parenthetical. AF requires every named
-document in these edits and refuses ambiguous targets before launch. Quote a bare filename
-when referring to it with an article, as in “record the classes in the `register`.”
+document in these edits and refuses ambiguous targets before launch. An explicit file label
+can name a lowercase filename, as in `Update file register` or `Update the file register`.
+Quote a bare filename in a location such as “record the classes in the `register`.”
 Nested object keys in these fields must be labels made of ASCII letters, digits,
 underscores or hyphens. Other specification metadata supplies ranking hints. The generated
 read-first appendix supplies ranking hints when every line has the generated shape and its path

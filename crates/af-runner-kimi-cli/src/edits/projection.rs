@@ -850,7 +850,11 @@ fn directive_syntax(text: &str) -> bool {
         })
         .map_or(subject.len(), |(index, _)| index);
     let clause = &subject[..end];
-    let Some((verb, object)) = clause.split_once(char::is_whitespace) else {
+    let verb_tail = edit_verb_tail(subject, true);
+    if verb_tail.is_some_and(|rest| explicit_file_operands(subject, rest).is_some()) {
+        return true;
+    }
+    let Some((_, object)) = clause.split_once(char::is_whitespace) else {
         return false;
     };
     let object = object.trim_start();
@@ -864,8 +868,8 @@ fn directive_syntax(text: &str) -> bool {
     let explicit = |word: &str| {
         qualified_path(word.trim_end_matches('.')) || word.starts_with(|c| opens_quote(c, None))
     };
-    let direct = edit_verb_tail(subject, true).is_some();
-    (direct && (verb.ends_with(':') || path(first) && words.clone().next().is_none()))
+    let direct = verb_tail.is_some();
+    (direct && path(first) && words.clone().next().is_none())
         || explicit(first)
         || (direct
             && ["the", "a", "an"]
@@ -1003,12 +1007,14 @@ fn editable_unit(word: &str) -> bool {
 // operand independently, including a location operand anywhere in the list.
 fn admitted_paths(line: &str) -> Result<Vec<&str>, ()> {
     let line = line.strip_suffix('.').unwrap_or(line);
-    if non_target_guidance(line) || admitted_replacement(line, "").is_some() {
+    let rest = edit_verb_tail(line, true);
+    let file_label = rest.and_then(|rest| explicit_file_operands(line, rest));
+    if (file_label.is_none() && non_target_guidance(line))
+        || admitted_replacement(line, "").is_some()
+    {
         return Ok(Vec::new());
     }
-    let rest = edit_verb_tail(line, true).ok_or(())?;
-    let rest = rest.strip_prefix(':').unwrap_or(rest).trim_start();
-    let rest = strip_file_label(rest).unwrap_or(rest);
+    let rest = file_label.or(rest.map(str::trim_start)).ok_or(())?;
     let both = strip_prefix_ci(rest, "both ");
     let mut rest = both.unwrap_or(rest);
     let record = strip_prefix_ci(line, "record ").is_some();
@@ -1354,15 +1360,12 @@ fn edit_paths(line: &str) -> Result<Vec<&str>, ()> {
         return Ok(Vec::new());
     }
 
-    let colon = rest.starts_with(':');
-    let rest = rest.strip_prefix(':').unwrap_or(rest).trim();
+    let operands = explicit_file_operands(line, rest);
+    let explicit = operands.is_some();
+    let rest = operands.unwrap_or(rest).trim();
     if rest.is_empty() {
         return Err(());
     }
-    let prefix = strip_file_label(rest);
-    let explicit = colon || strip_prefix_ci(line, "file:").is_some() || prefix.is_some();
-    let rest = prefix.unwrap_or(rest);
-
     let mut words = rest.split_whitespace();
     let first = words.next().unwrap_or_default();
     let next = words.clone().next();
@@ -1406,10 +1409,13 @@ fn edit_paths(line: &str) -> Result<Vec<&str>, ()> {
     file_list(rest)
 }
 
-fn strip_file_label(text: &str) -> Option<&str> {
+fn explicit_file_operands<'a>(line: &str, tail: &'a str) -> Option<&'a str> {
+    let colon = tail.strip_prefix(':');
+    let text = colon.unwrap_or(tail).trim_start();
     ["the files ", "files ", "the file ", "file "]
         .iter()
         .find_map(|prefix| strip_prefix_ci(text, prefix))
+        .or_else(|| (colon.is_some() || strip_prefix_ci(line, "file:").is_some()).then_some(text))
 }
 
 fn looks_like_path(word: &str) -> bool {
