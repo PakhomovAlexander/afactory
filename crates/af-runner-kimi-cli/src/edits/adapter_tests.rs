@@ -1129,6 +1129,168 @@ fn ordinary_test_class_qualifiers_distinguish_prose_from_document_edits() {
 }
 
 #[test]
+fn labeled_directives_project_the_same_preimages_in_both_scan_modes() {
+    const CAPTURED: &str = include_str!("fixtures/captured-test-package.txt");
+    const BUNDLED: &str = include_str!(
+        "../../../../.af/task-packages/issue-internal/kimi-implementer/instructions.md"
+    );
+    const NOTICE: &str = "notices/timetable.md";
+    const NOTICE_OLD: &str = "The reading room opens at nine.\n";
+    const NOTICE_NEW: &str = "The reading room opens at ten.\n";
+    const OLD: &str = "Reading room: pending.\n";
+    const NEW: &str = "Reading room: checked.\n";
+    const NOTE: &str = "- Update the reading-room timetable.\n";
+    let oversized = "z".repeat(MAX_BLOB_BYTES + 1);
+    let notice_edit = format!(
+        "Edit {NOTICE}. Replace “{}” with “{}”.",
+        NOTICE_OLD.trim_end(),
+        NOTICE_NEW.trim_end()
+    );
+    for package in [
+        None,
+        Some((CAPTURED, ", including every ignored test's reason.")),
+        Some((
+            BUNDLED,
+            "and follow `docs/test-classes.md#authoring-classification-records`.",
+        )),
+    ] {
+        for (directive, paths, omitted, unsupported) in [
+            (
+                "Update files register and record to fix typos.",
+                &["register", "record"][..],
+                None,
+                false,
+            ),
+            (
+                "Amend file register and update file roster.",
+                &["register", "roster"],
+                None,
+                false,
+            ),
+            ("Update file register!", &["register"], None, false),
+            (
+                "Record the file register to clarify wording?",
+                &["register"],
+                None,
+                false,
+            ),
+            (
+                "Update file register to reflect the new hours.",
+                &["register"],
+                None,
+                false,
+            ),
+            (
+                "Amend file register, and update file roster.",
+                &["register", "roster"],
+                Some("roster"),
+                false,
+            ),
+            (
+                "Update file register or roster.",
+                &["register", "roster"],
+                None,
+                true,
+            ),
+        ] {
+            let (instructions, requirements) = if let Some((package, marker)) = package {
+                assert_eq!(package.matches(marker).count(), 1);
+                let guide = marker.strip_suffix('.').unwrap();
+                let guide = guide.split_once(',').map_or(guide, |(guide, _)| guide);
+                (
+                    package.replacen(
+                        marker,
+                        &format!("{guide}, including functional tests and {directive}"),
+                        1,
+                    ),
+                    notice_edit.clone(),
+                )
+            } else {
+                (
+                    "Return a typed report.".to_owned(),
+                    format!("{notice_edit} {directive}"),
+                )
+            };
+            let note = match WorkerAccess::WriteSource.for_model(
+                "kimi",
+                "fixture",
+                "implement",
+                &instructions,
+            ) {
+                WorkerAccess::WriteSourceWithChangelog(destination) => Some(destination.path()),
+                _ => None,
+            };
+            assert_eq!(note.is_some(), package.is_some());
+            for partial in [false, true] {
+                let present: Vec<_> = paths
+                    .iter()
+                    .copied()
+                    .filter(|path| Some(*path) != omitted)
+                    .collect();
+                let mut files = vec![
+                    (NOTICE, NOTICE_OLD),
+                    ("changelog.d/README.md", "Change notes.\n"),
+                ];
+                files.extend(present.iter().map(|&path| (path, OLD)));
+                if partial {
+                    files.push(("appendix.txt", oversized.as_str()));
+                }
+                let fixture = Fixture::new(&files);
+                let mut changes = vec![replace_file(NOTICE, NOTICE_OLD, NOTICE_NEW)];
+                changes.extend(present.iter().map(|path| replace_file(path, OLD, NEW)));
+                if let Some(note) = &note {
+                    changes.push(json!({"path": note, "before": null, "text": NOTE}));
+                }
+                let result =
+                    fixture.invoke_request(&instructions, json!({"text": requirements}), changes);
+                let refusal = if unsupported {
+                    Some("unsupported edit directive".to_owned())
+                } else {
+                    omitted
+                        .filter(|_| partial || note.is_some())
+                        .map(|path| format!("cannot present requested file {path}"))
+                };
+                if let Some(reason) = refusal {
+                    fixture.assert_unstarted(result, &reason);
+                    fixture.assert_contents(NOTICE, NOTICE_OLD);
+                    for path in &present {
+                        fixture.assert_contents(path, OLD);
+                    }
+                    if let Some(note) = &note {
+                        assert!(!fixture.tree.join(note).exists());
+                    }
+                } else {
+                    assert!(
+                        matches!(result, Ok(Ok(_))),
+                        "{directive}, partial={partial}, package={}: {result:?}",
+                        package.is_some()
+                    );
+                    assert_eq!(fixture.calls(), 1);
+                    let presented = fixture.presented();
+                    for (path, before, after) in std::iter::once((NOTICE, NOTICE_OLD, NOTICE_NEW))
+                        .chain(present.iter().map(|&path| (path, OLD, NEW)))
+                    {
+                        assert!(
+                            presented.iter().any(|file| file["path"] == path
+                                && file["before"] == digest_bytes(before.as_bytes())
+                                && file["text"] == before),
+                            "{path}: {presented:?}"
+                        );
+                        fixture.assert_contents(path, after);
+                    }
+                    if let Some(note) = &note {
+                        fixture.assert_contents(note, NOTE);
+                    }
+                }
+                if let Some(path) = omitted {
+                    assert!(!fixture.tree.join(path).exists());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn captured_test_procedure_preserves_requested_register_writes() {
     const PACKAGE: &str = include_str!(
         "../../../../.af/task-packages/issue-internal/kimi-implementer/instructions.md"

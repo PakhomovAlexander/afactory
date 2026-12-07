@@ -371,42 +371,32 @@ impl Query {
         }
         let instructions = source_instructions(&request.instructions, bound_note)
             .map_err(|()| format!("{NO_CONTEXT}: ambiguous or unsupported edit directive"))?;
-        let mut paths = BTreeSet::new();
+        let mut requested_paths = BTreeSet::new();
         let mut selectors = Vec::new();
         let mut excess_selectors = false;
         let mut replacements = BTreeSet::new();
-        let requirements = prose.iter().map(|text| vec![(false, text.as_str())]);
+        let requirements = prose.iter().map(|text| {
+            vec![Instruction::Text {
+                procedure: false,
+                text,
+            }]
+        });
         for (requirement, fragments) in requirements
             .map(|text| (true, text))
             .chain(std::iter::once((false, instructions)))
         {
             let mut sentences = fragments
                 .into_iter()
-                .flat_map(|(procedure, text)| {
-                    text.lines().flat_map(move |line| {
-                        let mut line = directive_line(line);
-                        std::iter::from_fn(move || {
-                            if line.is_empty() {
-                                return None;
-                            }
-                            let directive = strip_directive_modifiers(line, true);
-                            let subject = if incomplete || labeled_operands(directive).is_some() {
-                                directive
-                            } else {
-                                strip_directive_modifiers(line, incomplete)
-                            };
-                            let (sentence, rest) = split_sentence(subject, incomplete, false);
-                            line = rest;
-                            Some((procedure, sentence))
-                        })
-                    })
-                })
+                .flat_map(|instruction| instruction.clauses(incomplete))
                 .peekable();
             let mut instructed_path = false;
-            while let Some((procedure, sentence)) = sentences.next() {
+            while let Some((procedure, clause)) = sentences.next() {
                 let follows_instructed_path = std::mem::take(&mut instructed_path);
-                let next = sentences.peek().map_or("", |(_, sentence)| *sentence);
-                let pair = if incomplete {
+                let sentence = clause.text;
+                let next = sentences.peek().map_or("", |(_, clause)| clause.text);
+                let pair = if clause.paths.is_some() {
+                    None
+                } else if incomplete {
                     admitted_replacement(sentence, next)
                 } else {
                     replacement_pair(sentence, next, false)
@@ -427,11 +417,11 @@ impl Query {
                     continue;
                 }
 
-                let clause = sentence.strip_suffix('.').unwrap_or(sentence);
-                let labeled = labeled_operands(clause);
-                let operands = if let Some(operands) = labeled {
-                    path_operands(clause, operands, true)
+                let labeled = clause.paths.is_some();
+                let operands = if let Some(paths) = clause.paths {
+                    paths
                 } else {
+                    let clause = sentence.strip_suffix('.').unwrap_or(sentence);
                     admitted_paths(clause).or_else(|()| {
                         if incomplete {
                             Err(())
@@ -450,31 +440,39 @@ impl Query {
                     Ok(operands) => operands,
                     // A description immediately after a single Worker-instructed file
                     // can specify the change within that file.
-                    Err(()) if follows_instructed_path && describes_instructed_change(sentence) => {
+                    Err(())
+                        if !labeled
+                            && follows_instructed_path
+                            && describes_instructed_change(sentence) =>
+                    {
                         continue;
                     }
                     Err(()) => {
-                        unsupported |= labeled.is_some() || incomplete || procedure;
+                        unsupported |= labeled || incomplete || procedure;
                         continue;
                     }
                 };
                 instructed_path = incomplete && !requirement && operands.len() == 1;
-                for operand in operands {
-                    let literal = encode_path(operand.as_bytes());
-                    let encoded = decode_path(operand);
-                    let exists = |path: &str| {
-                        manifest
-                            .entries
-                            .binary_search_by(|entry| entry.path.as_str().cmp(path))
-                            .is_ok()
-                    };
-                    if literal != operand && encode_path(&encoded) == operand && exists(operand) {
-                        unsupported |= incomplete && exists(&literal);
-                        paths.insert(operand.to_owned());
-                    } else {
-                        paths.insert(literal);
-                    }
-                }
+                requested_paths.extend(operands);
+            }
+        }
+
+        // Resolve path spelling only after collecting the operands from the request.
+        let mut paths = BTreeSet::new();
+        let exists = |path: &str| {
+            manifest
+                .entries
+                .binary_search_by(|entry| entry.path.as_str().cmp(path))
+                .is_ok()
+        };
+        for operand in requested_paths {
+            let literal = encode_path(operand.as_bytes());
+            let encoded = decode_path(operand);
+            if literal != operand && encode_path(&encoded) == operand && exists(operand) {
+                unsupported |= incomplete && exists(&literal);
+                paths.insert(operand.to_owned());
+            } else {
+                paths.insert(literal);
             }
         }
         if incomplete && paths.is_empty() && selectors.is_empty() {
@@ -603,9 +601,55 @@ impl Query {
     }
 }
 
-fn source_instructions(instructions: &str, bound_note: bool) -> Result<Vec<(bool, &str)>, ()> {
+struct Clause<'a> {
+    text: &'a str,
+    paths: Option<Result<Vec<&'a str>, ()>>,
+}
+
+enum Instruction<'a> {
+    Text { procedure: bool, text: &'a str },
+    Labeled(Clause<'a>),
+}
+
+impl<'a> Instruction<'a> {
+    fn procedure(clause: Clause<'a>) -> Self {
+        if clause.paths.is_some() {
+            Self::Labeled(clause)
+        } else {
+            Self::Text {
+                procedure: true,
+                text: clause.text,
+            }
+        }
+    }
+
+    fn clauses(self, incomplete: bool) -> impl Iterator<Item = (bool, Clause<'a>)> {
+        let (procedure, text, labeled) = match self {
+            Self::Text { procedure, text } => (procedure, text, None),
+            Self::Labeled(clause) => (true, "", Some((true, clause))),
+        };
+        labeled
+            .into_iter()
+            .chain(text.lines().flat_map(move |line| {
+                let mut line = directive_line(line);
+                std::iter::from_fn(move || {
+                    if line.is_empty() {
+                        return None;
+                    }
+                    let (clause, rest) = split_sentence(line, incomplete, false, true);
+                    line = rest;
+                    Some((procedure, clause))
+                })
+            }))
+    }
+}
+
+fn source_instructions(instructions: &str, bound_note: bool) -> Result<Vec<Instruction<'_>>, ()> {
     if !bound_note {
-        return Ok(vec![(false, instructions)]);
+        return Ok(vec![Instruction::Text {
+            procedure: false,
+            text: instructions,
+        }]);
     }
     // Keep the issue template's general procedure out of edit admission.
     const PROCEDURE: &str = include_str!(
@@ -617,7 +661,7 @@ fn source_instructions(instructions: &str, bound_note: bool) -> Result<Vec<(bool
         .iter()
         .filter(|paragraph| paragraph.starts_with(TEST_PREAMBLE))
         .flat_map(|paragraph| procedure_clauses(paragraph))
-        .map(normalize_procedure)
+        .map(|clause| normalize_procedure(clause.text))
         .collect();
     let mut source = Vec::new();
     for paragraph in instructions.split("\n\n").map(str::trim) {
@@ -626,7 +670,7 @@ fn source_instructions(instructions: &str, bound_note: bool) -> Result<Vec<(bool
         }
         if paragraph.starts_with(TEST_PREAMBLE) {
             for clause in procedure_clauses(paragraph) {
-                let normalized = normalize_procedure(clause);
+                let normalized = normalize_procedure(clause.text);
                 // The coverage preamble can end before the template's usual complement.
                 if normalized.eq_ignore_ascii_case(TEST_PREAMBLE)
                     || test_clauses.contains(&normalized)
@@ -634,12 +678,12 @@ fn source_instructions(instructions: &str, bound_note: bool) -> Result<Vec<(bool
                     continue;
                 }
                 if let Some((before, reference)) =
-                    test_classification_reference(strip_directive_modifiers(clause, true))
+                    test_classification_reference(strip_directive_modifiers(clause.text, true))
                 {
                     classification_supplements(before, &mut source)?;
                     classification_edits(reference, &mut source)?;
                 } else {
-                    source.push((true, clause));
+                    source.push(Instruction::procedure(clause));
                 }
             }
         } else {
@@ -651,7 +695,10 @@ fn source_instructions(instructions: &str, bound_note: bool) -> Result<Vec<(bool
                         .unwrap_or(suffix)
                         .trim_start_matches([' ', '.', ';'])
                 });
-                (false, line)
+                Instruction::Text {
+                    procedure: false,
+                    text: line,
+                }
             }));
         }
     }
@@ -660,7 +707,7 @@ fn source_instructions(instructions: &str, bound_note: bool) -> Result<Vec<(bool
 
 const CLASSIFY_TESTS: &str = "Classify new tests";
 
-fn procedure_clauses(mut paragraph: &str) -> impl Iterator<Item = &str> {
+fn procedure_clauses(mut paragraph: &str) -> impl Iterator<Item = Clause<'_>> {
     std::iter::from_fn(move || {
         if paragraph.is_empty() {
             return None;
@@ -668,7 +715,7 @@ fn procedure_clauses(mut paragraph: &str) -> impl Iterator<Item = &str> {
         let subject = strip_directive_modifiers(paragraph, true);
         let classification = strip_prefix_ci(subject, CLASSIFY_TESTS).is_some()
             || test_classification_reference(subject).is_some();
-        let (clause, rest) = split_sentence(paragraph, true, classification);
+        let (clause, rest) = split_sentence(paragraph, true, classification, false);
         paragraph = rest;
         Some(clause)
     })
@@ -754,7 +801,7 @@ fn after_parenthetical(mut text: &str) -> Option<&str> {
 // instructions, including instructions inside a balanced parenthetical.
 fn classification_edits<'a>(
     reference: &'a str,
-    edits: &mut Vec<(bool, &'a str)>,
+    edits: &mut Vec<Instruction<'a>>,
 ) -> Result<(), ()> {
     let reference = reference.trim_end_matches('.');
     if reference.is_empty() {
@@ -774,7 +821,7 @@ fn classification_edits<'a>(
 
 fn classification_supplements<'a>(
     tail: &'a str,
-    edits: &mut Vec<(bool, &'a str)>,
+    edits: &mut Vec<Instruction<'a>>,
 ) -> Result<(), ()> {
     let mut start = 0;
     let mut depth = 0_usize;
@@ -817,19 +864,23 @@ fn description_body(text: &str) -> Option<&str> {
 
 fn classification_supplement<'a>(
     mut text: &'a str,
-    edits: &mut Vec<(bool, &'a str)>,
+    edits: &mut Vec<Instruction<'a>>,
 ) -> Result<(), ()> {
     let mut continued = false;
     while !text.is_empty() {
-        let (clause, rest) = split_sentence(text, true, true);
-        let clause = trim_supplement(clause.trim_end_matches('.'));
-        if continued || directive_syntax(clause) {
-            edits.push((true, clause));
-        } else if !description_body(clause).unwrap_or(clause).chars().all(|c| {
-            c.is_alphanumeric()
-                || c.is_whitespace()
-                || matches!(c, ',' | ':' | '/' | '-' | '—' | '–' | '\'' | '’')
-        }) {
+        let (mut clause, rest) = split_sentence(text, true, true, false);
+        clause.text = trim_supplement(clause.text.trim_end_matches('.'));
+        if clause.paths.is_some() || continued || directive_syntax(clause.text) {
+            edits.push(Instruction::procedure(clause));
+        } else if !description_body(clause.text)
+            .unwrap_or(clause.text)
+            .chars()
+            .all(|c| {
+                c.is_alphanumeric()
+                    || c.is_whitespace()
+                    || matches!(c, ',' | ':' | '/' | '-' | '—' | '–' | '\'' | '’')
+            })
+        {
             return Err(());
         }
         text = rest;
@@ -859,9 +910,6 @@ fn directive_syntax(text: &str) -> bool {
         .map_or(subject.len(), |(index, _)| index);
     let clause = &subject[..end];
     let verb_tail = edit_verb_tail(subject, true);
-    if labeled_operands(subject).is_some() {
-        return true;
-    }
     let Some((_, object)) = clause.split_once(char::is_whitespace) else {
         return false;
     };
@@ -1075,10 +1123,9 @@ fn after_purpose(tail: &str) -> &str {
         return tail;
     };
     let end = purpose
-        .match_indices([',', ' '])
-        .find(|&(index, _)| {
-            purpose[index..].starts_with(',')
-                || strip_prefix_ci(&purpose[index..], " and ").is_some()
+        .char_indices()
+        .find(|&(index, c)| {
+            c == ',' || c.is_whitespace() && after_and(&purpose[index + c.len_utf8()..]).is_some()
         })
         .map_or(purpose.len(), |(index, _)| index);
     let mut words = purpose[..end].split_whitespace();
@@ -1512,22 +1559,61 @@ fn file_list(mut rest: &str) -> Result<Vec<&str>, ()> {
     }
 }
 
+fn after_and(text: &str) -> Option<&str> {
+    strip_prefix_ci(text.trim_start(), "and")?
+        .strip_prefix(char::is_whitespace)
+        .map(str::trim_start)
+}
+
 fn after_file_join(tail: &str) -> Option<&str> {
     if let Some(rest) = tail.strip_prefix(',') {
         let rest = rest.trim_start();
-        return Some(strip_prefix_ci(rest, "and ").unwrap_or(rest).trim_start());
+        return Some(after_and(rest).unwrap_or(rest));
     }
-    strip_prefix_ci(tail, "and ").map(str::trim_start)
+    after_and(tail)
 }
 
-fn split_sentence(line: &str, incomplete: bool, classification: bool) -> (&str, &str) {
-    fn after_and(text: &str) -> Option<&str> {
-        strip_prefix_ci(text, "and")?
-            .strip_prefix(char::is_whitespace)
-            .map(str::trim_start)
+fn split_sentence(
+    line: &str,
+    incomplete: bool,
+    classification: bool,
+    strip_modifiers: bool,
+) -> (Clause<'_>, &str) {
+    // Parse labeled clauses before using the scan mode's heuristics for prose.
+    let directive = strip_directive_modifiers(line.trim_start(), true);
+    if let Some(operands) = labeled_operands(directive) {
+        let (text, rest) = sentence_boundary(operands, true, false, true);
+        let text = text.trim_end();
+        let end = directive.len() - operands.len() + text.len();
+        let paths = path_operands(
+            directive,
+            text.strip_suffix('.').unwrap_or(text).trim_end(),
+            true,
+        );
+        return (
+            Clause {
+                text: &directive[..end],
+                paths: Some(paths),
+            },
+            rest,
+        );
     }
+    let subject = if strip_modifiers {
+        strip_directive_modifiers(line, incomplete)
+    } else {
+        line
+    };
+    let (text, rest) = sentence_boundary(subject, incomplete, classification, false);
+    (Clause { text, paths: None }, rest)
+}
 
-    let edit_clause = classification || edit_verb_tail(line, incomplete).is_some();
+fn sentence_boundary(
+    line: &str,
+    incomplete: bool,
+    classification: bool,
+    labeled: bool,
+) -> (&str, &str) {
+    let edit_clause = labeled || classification || edit_verb_tail(line, incomplete).is_some();
     let guide_end = classification
         .then(|| test_classification_reference(strip_directive_modifiers(line, true)))
         .flatten()
@@ -1564,25 +1650,34 @@ fn split_sentence(line: &str, incomplete: bool, classification: bool) -> (&str, 
             }
             if c == ';'
                 || (matches!(c, '!' | '?')
-                    && (tail.starts_with(char::is_whitespace) || incomplete && tail.is_empty()))
+                    && (tail.starts_with(char::is_whitespace)
+                        || (labeled || incomplete) && tail.is_empty()))
             {
                 return (line[..start].trim_end(), tail.trim_start());
             }
             let coordinated = match c {
-                ',' if edit_clause => Some(tail.trim_start()),
-                ':' | '—' | '–' if classification => Some(tail.trim_start()),
+                ',' if edit_clause => after_file_join(&line[start..]),
+                ':' | '—' | '–' if classification => {
+                    let next = tail.trim_start();
+                    Some(after_and(next).unwrap_or(next))
+                }
                 c if c.is_whitespace() && edit_clause => after_and(tail),
                 _ => None,
             };
             if let Some(next) = coordinated.filter(|_| start >= guide_end) {
-                let next = after_and(next).unwrap_or(next);
-                let is_directive = if classification {
-                    directive_syntax(next)
-                } else {
-                    labeled_operands(strip_directive_modifiers(next, true)).is_some()
-                        || edit_verb_tail(strip_directive_modifiers(next, incomplete), incomplete)
+                // A verb alone can be a filename. Only another label starts
+                // a coordinated directive inside a labeled clause.
+                let is_directive =
+                    if labeled_operands(strip_directive_modifiers(next, true)).is_some() {
+                        true
+                    } else if labeled {
+                        false
+                    } else if classification {
+                        directive_syntax(next)
+                    } else {
+                        edit_verb_tail(strip_directive_modifiers(next, incomplete), incomplete)
                             .is_some_and(|operand| !operand.trim().is_empty())
-                };
+                    };
                 if is_directive {
                     return (line[..start].trim_end(), next);
                 }
@@ -1809,9 +1904,11 @@ mod tests {
             ("record file register and", Err(())),
             ("rename file register to roster", Err(())),
         ] {
-            assert!(directive_syntax(clause), "{clause}");
-            let operands = labeled_operands(clause).unwrap();
-            assert_eq!(path_operands(clause, operands, true), expected, "{clause}");
+            for incomplete in [false, true] {
+                let (parsed, rest) = split_sentence(clause, incomplete, false, true);
+                assert!(rest.is_empty(), "{clause}");
+                assert_eq!(parsed.paths.unwrap(), expected, "{clause}");
+            }
         }
         for (clause, expected) in [
             ("record new test classes in register", Ok(vec!["register"])),
