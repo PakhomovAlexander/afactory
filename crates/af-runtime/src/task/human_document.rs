@@ -1206,41 +1206,38 @@ pub fn port_not_found(task_id: &str, port: &str, result: &TaskResultV1) -> Strin
     )
 }
 
-/// How a line's first character is judged. The human presentation escapes it only where it
-/// opens a block; the canonical `af.document/2` rendering keeps the rule its recorded bytes were
-/// written with, every ASCII punctuation but [`CANONICAL_BLOCK_SAFE`], since a Document is
-/// accepted only when its draft renders to exactly those bytes again.
+/// Escaping rules for canonical Document bytes and the human presentation.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LineStart {
+enum EscapeStyle {
     Human,
     Canonical,
 }
 
-/// Line-start characters the canonical `af.document/2` rendering leaves unescaped.
+/// ASCII punctuation the canonical renderer leaves unescaped at the start of a line.
 const CANONICAL_BLOCK_SAFE: &str = "()\"',./?;";
 
 /// Authored text as inline Markdown that renders exactly that text. `start` marks text at the
 /// start of a line, where a block could begin; only what is markup where it stands is escaped.
 pub(crate) fn inline(text: &str, start: bool) -> String {
-    escape(text, start, false, LineStart::Human)
+    escape(text, start, false, EscapeStyle::Human)
 }
 
-/// [`inline`] as the canonical `af.document/2` rendering writes it.
+/// [`inline`] as the canonical `af.document/3` rendering writes it.
 pub(crate) fn canonical_inline(text: &str, start: bool) -> String {
-    escape(text, start, false, LineStart::Canonical)
+    escape(text, start, false, EscapeStyle::Canonical)
 }
 
 /// A generated heading's authored text; `#` is escaped so no closing sequence is dropped.
 pub(crate) fn heading(text: &str) -> String {
-    escape(text.trim_matches(PAD), false, true, LineStart::Human)
+    escape(text.trim_matches(PAD), false, true, EscapeStyle::Human)
 }
 
-/// [`heading`] as the canonical `af.document/2` rendering writes it.
+/// [`heading`] as the canonical `af.document/3` rendering writes it.
 pub(crate) fn canonical_heading(text: &str) -> String {
-    escape(text.trim_matches(PAD), false, true, LineStart::Canonical)
+    escape(text.trim_matches(PAD), false, true, EscapeStyle::Canonical)
 }
 
-fn escape(text: &str, start: bool, heading: bool, rule: LineStart) -> String {
+fn escape(text: &str, start: bool, heading: bool, style: EscapeStyle) -> String {
     // Leading padding at a line start would move where the block begins. Other whitespace is
     // text, and the first word after it is still escaped as a line's first.
     let text = if start { text.trim_matches(PAD) } else { text };
@@ -1257,9 +1254,15 @@ fn escape(text: &str, start: bool, heading: bool, rule: LineStart) -> String {
         if space {
             out.push_str(run);
         } else if linkable(run) {
-            out.push_str(&inert_code(run));
+            let word = if style == EscapeStyle::Canonical {
+                run.trim_end_matches(['.', ','])
+            } else {
+                run
+            };
+            out.push_str(&inert_code(word));
+            out.push_str(&run[word.len()..]);
         } else {
-            escape_word(run, first, heading, rule, &mut out);
+            escape_word(run, first, heading, style, &mut out);
         }
         first &= space;
     }
@@ -1304,7 +1307,7 @@ fn inert_code(text: &str) -> String {
     out
 }
 
-fn escape_word(word: &str, first: bool, heading: bool, rule: LineStart, out: &mut String) {
+fn escape_word(word: &str, first: bool, heading: bool, style: EscapeStyle, out: &mut String) {
     let chars: Vec<char> = word.chars().collect();
     let digits = chars.iter().take_while(|c| c.is_ascii_digit()).count();
     let numbered = first
@@ -1324,7 +1327,7 @@ fn escape_word(word: &str, first: bool, heading: bool, rule: LineStart, out: &mu
             '#' if heading => true,
             '.' | ')' if numbered && i == digits => true,
             _ if !first || i > 0 => false,
-            _ if rule == LineStart::Canonical => {
+            _ if style == EscapeStyle::Canonical => {
                 c.is_ascii_punctuation() && !CANONICAL_BLOCK_SAFE.contains(c)
             }
             _ => opens_block(&chars),

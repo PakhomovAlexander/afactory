@@ -174,14 +174,17 @@ fn sources() -> ReportSourcesV1 {
 
 #[test]
 fn the_shared_draft_renders_exactly_as_the_document_renderer_without_repository_citations() {
-    let draft = draft(&[]);
+    let mut draft = draft(&[]);
+    draft.sections[0].body = "The exact type is af/KnowledgeQuery@1.".into();
     let report = sources();
     let document = DocumentSourcesV1 {
         schema: report.schema.clone(),
         sources: report.sources.clone(),
     };
+    let rendered = render_report(&draft, &report).unwrap();
+    assert!(rendered.contains("The exact type is `af/KnowledgeQuery@1`."));
     assert_eq!(
-        render_report(&draft.clone(), &report).unwrap(),
+        rendered,
         super::super::document::render_document(&draft, &document).unwrap()
     );
 }
