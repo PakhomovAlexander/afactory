@@ -71,6 +71,11 @@ NONASSERTED_FIXES = (
     'Status: #432 has been completed was an incorrect claim.',
 )
 
+WRONG_UNTRUE_DISAVOWALS = (
+    'Fixed #432: this is wrong.',
+    'Fixed #432. This is untrue.',
+)
+
 # Each paragraph is captured from Git, then exercised through Runner.sweep twice.
 CONTEXT_REFUSALS = (
     'Fixed #432: this was an incorrect claim.',
@@ -119,10 +124,13 @@ PARAGRAPH_CASES = {
     'blank-boundaries': ('Is this fixed?\n\n- Fixed #432.\n \t\nThe report says.', True),
 }
 
+REVIEWER_NOTES_ATTRIBUTION = 'The reviewer notes:\n- Status: #432 has been completed.'
+
 STATUS_FIXES = (
     'Status: #432 has been completed.',
     '- Status: #432 has been completed.',
     '- Status:\n  #432 has been completed.',
+    '- Status: #432 has been completed: updated reviewer notes.',
 )
 
 
@@ -420,8 +428,10 @@ class GitFixture(Fixture):
         (cls.repo / 'changelog.d/historical.md').write_text('\n\n'.join(HISTORICAL_FIXES) + '\n')
         if getattr(cls, 'completion_clauses', False):
             (cls.repo / 'changelog.d/nonasserted.md').write_text('\n\n'.join(NONASSERTED_FIXES) + '\n')
+            (cls.repo / 'changelog.d/disavowals.md').write_text('\n\n'.join(WRONG_UNTRUE_DISAVOWALS) + '\n')
             (cls.repo / 'changelog.d/context-refusals.md').write_text('\n\n'.join(CONTEXT_REFUSALS) + '\n')
             (cls.repo / 'changelog.d/context-positives.md').write_text('\n\n'.join(CONTEXT_POSITIVES) + '\n')
+            (cls.repo / 'changelog.d/reviewer-notes.md').write_text(REVIEWER_NOTES_ATTRIBUTION + '\n')
             (cls.repo / 'changelog.d/status.md').write_text('\n\n'.join(STATUS_FIXES) + '\n')
             for index, text in enumerate(DISTANT_CONTEXT):
                 (cls.repo / ('changelog.d/distant-%d.md' % index)).write_text(text)
@@ -503,6 +513,15 @@ class CompleteClauses(GitFixture):
             self.assertEqual(self.api.rows[432]['state'], 'open')
             self.assertEqual(self.tasks.calls, 0)
 
+    def test_captured_reviewer_notes_attribution_is_private_on_replay(self):
+        path = 'changelog.d/reviewer-notes.md'
+        citations = [c for c in self.manifest.citations(432) if c['path'] == path]
+        self.assertEqual(len(citations), 1)
+        positive, review = R.sweep_evidence(citations, [], 432)
+        self.assertEqual(positive, [])
+        self.assertEqual(len(review), 1)
+        self.assert_captured_paragraph_replay(path, False, REVIEWER_NOTES_ATTRIBUTION)
+
     def test_captured_distant_attribution_before_completion_is_private_on_replay(self):
         self.assert_captured_paragraph_replay('changelog.d/distant-0.md', False, DISTANT_CONTEXT[0])
 
@@ -551,6 +570,26 @@ class CompleteClauses(GitFixture):
         self.assertEqual(len(retained), len(NONASSERTED_FIXES))
         for text in NONASSERTED_FIXES:
             self.assertTrue(any(' '.join(text.splitlines()) in entry['citation'] for entry in retained))
+        self.assertEqual(self.api.writes, [])
+        self.assertEqual(self.api.rows[432]['comments'], [])
+        self.assertEqual(self.api.rows[432]['labels'], issue(432)['labels'])
+        self.assertEqual(self.api.rows[432]['state'], 'open')
+        self.assertEqual(self.tasks.calls, 0)
+
+    def test_captured_wrong_and_untrue_disavowals_have_zero_sweep_effects_on_replay(self):
+        citations = [c for c in self.manifest.citations(432)
+                     if c['path'] == 'changelog.d/disavowals.md']
+        self.assertEqual(len(citations), len(WRONG_UNTRUE_DISAVOWALS))
+        positive, review = R.sweep_evidence(citations, [], 432)
+        self.assertEqual(positive, [])
+        self.assertEqual(len(review), len(WRONG_UNTRUE_DISAVOWALS))
+        with mock.patch.object(self.manifest, 'citations', side_effect=lambda n: citations if n == 432 else []):
+            self.runner.sweep()
+            self.runner.sweep()
+        retained = list(self.journal.data['owner_review'].values())
+        self.assertEqual(len(retained), len(WRONG_UNTRUE_DISAVOWALS))
+        for text in WRONG_UNTRUE_DISAVOWALS:
+            self.assertTrue(any(text in entry['citation'] for entry in retained))
         self.assertEqual(self.api.writes, [])
         self.assertEqual(self.api.rows[432]['comments'], [])
         self.assertEqual(self.api.rows[432]['labels'], issue(432)['labels'])
@@ -645,6 +684,9 @@ class CompleteClauses(GitFixture):
 
     def test_captured_wrapped_status_completion_publishes_once(self):
         self.assert_captured_status_published_once(2)
+
+    def test_captured_status_reviewer_notes_explanation_publishes_once(self):
+        self.assert_captured_status_published_once(3)
 
 
 class Sources(GitFixture):
@@ -1757,7 +1799,7 @@ class RealAdapter(Fixture):
             self.assertEqual(self.journal.data, R.strict_json(before))
         self.assertEqual(self.tasks.calls, 0)
 
-    def adapter(self):
+    def adapter(self, document_schema=R.af_wire.current_const('document')):
         row = R.evidence_issue(issue(), 'runner', None)
         bundle = self.bundle(row)
         identity = R.generation_identity(432, bundle, self.main, 'adapter')
@@ -1774,7 +1816,7 @@ class RealAdapter(Fixture):
         sources = envelope('af/ReportSources@1', bundle)
         author = HELPERS.doc(body_sha256=R.text_hash(row['body']))
         report = HELPERS.rendered(author)
-        document = envelope('af/Document@1', dict(schema='af.document/1', text=report, sources_id=sources),
+        document = envelope('af/Document@1', dict(schema=document_schema, text=report, sources_id=sources),
                             subject_snapshot_id=source)
         receipt = dict(outcome='passed', document_id=document, sources_id=sources, source_snapshot_id=source,
                        policy_id='sha256:' + '3' * 64, plan_id='sha256:' + 'a' * 64)
@@ -1870,6 +1912,11 @@ else:
         calls = [json.loads(line) for line in (self.root / 'argv.log').read_text().splitlines()]
         self.assertEqual([args[1] for args in calls], ['plan'])
         self.assertEqual(self.api.writes, [])
+
+    def test_task_adapter_refuses_the_retired_document_rendering(self):
+        key, gen, task, _, _ = self.adapter(document_schema='af.document/2')
+        with self.assertRaisesRegex(R.Refused, 'report rendering version refused'):
+            task.execute(gen, self.journal, key, NOW)
 
     def test_changed_cas_bytes_and_invalid_artifact_paths_are_refused(self):
         key, gen, task, _, evaluation_id = self.adapter()

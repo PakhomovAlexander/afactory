@@ -81,6 +81,7 @@ pub(crate) fn run_backlog_action(
     let document_id = output(receipt, "report", DOCUMENT_V1)?;
     let verification_id = output(receipt, "verification", REPORT_VERIFICATION_V1)?;
     let document: DocumentV1 = read(&opened.cas, document_id, DOCUMENT_V1)?;
+    document.validate()?;
     let verification: ReportVerificationV1 =
         read(&opened.cas, verification_id, REPORT_VERIFICATION_V1)?;
     let draft: DocumentDraft = read(&opened.cas, &document.draft_id, DOCUMENT_DRAFT_V3)?;

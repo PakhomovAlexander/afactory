@@ -72,12 +72,13 @@ repository variants are refused because a Document Task has no repository Snapsh
 share this representation and additionally resolve repository variants against their exact source.
 Retired draft formats are refused. The renderer
 creates `af/Document@1`, which records the exact draft and sources artifact IDs and the canonical
-Markdown they render to (payload `af.document/2`). It escapes only what is Markdown markup where it
+Markdown they render to (payload `af.document/3`). It escapes only what is Markdown markup where it
 stands: `*`, a backtick, `[`, `]`, `<`, `|`, `~`, `$`, `\`, `_` outside a word, `&` before an
 entity, `#` in a heading and a block marker such as `#`, `>`, `-` or `1.` at a line's start; a
-word an autolink would claim becomes an inert code span. Ordinary punctuation, paths and
-non-ASCII text are written as authored, so `crates/af/src/cli.rs:1163` reads as itself. A
-Document of the earlier rendering, `af.document/1`, is not read. It emits links only for supported, syntactically safe captured HTTPS
+word an autolink would claim becomes an inert code span, with trailing commas and periods
+outside it. Ordinary punctuation, paths and non-ASCII text are written as authored, so
+`crates/af/src/cli.rs:1163` reads as itself. Readers require the current rendering version.
+The renderer emits links only for supported, syntactically safe captured HTTPS
 locations. Other locations remain inert text. Checks require the configured sections and size,
 citations where requested, and supported source-location syntax. They do not claim that a remote
 URL was fetched or that an HTTP server is currently available.

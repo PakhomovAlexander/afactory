@@ -166,7 +166,7 @@ af task output starter-report --port verification --format json --output verific
 | Format | What it writes | For |
 |---|---|---|
 | `markdown` | a readable presentation: the sections with lists and examples, sources, repository citations, the result in words and the reviewer's summary (`human-markdown` writes the same) | a person |
-| `canonical-markdown` | the canonical Document text the checks and the verifier judged, escaping only what is Markdown markup where it stands (`af.document/2`) | audit, exact bytes |
+| `canonical-markdown` | the canonical Document text the checks and the verifier judged, escaping only what is Markdown markup where it stands (`af.document/3`) | audit, exact bytes |
 | `json` | the recorded artifact envelope | machines and audit |
 
 The canonical report renders as the Document profile renders it, followed by a `Repository

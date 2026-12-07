@@ -1043,6 +1043,7 @@ class Task:
             raise TaskFailure('terminal Task has no report output')
         document_envelope = self.cas(document_id)
         document = self.envelope(document_id, 'af/Document@1')
+        require(document.get('schema') == af_wire.current_const('document'), 'report rendering version refused')
         source = generation['source_snapshot_id']
         require(document_envelope['subject_snapshot_id'] == source
                 and document['sources_id'] == generation['sources_id'], 'report source identity refused')
@@ -1713,9 +1714,10 @@ def sweep_context_refused(paragraph):
     if '?' in paragraph or re.search(r'["“”]|(?:^|\s)>', paragraph):
         return True
     if re.search(
-            r'(?i)\b(?:claims?|assertions?|statements?|incorrect|inaccurate|false|mistaken|'
+            r'(?i)\b(?:claims?|assertions?|statements?|incorrect|inaccurate|false|mistaken|wrong|untrue|'
             r'erroneous|misleading|allegedly|report(?:s|ed|ing)?|quot(?:e[ds]?|ing|ation))\b|'
-            r'\b(?:according\s+to|says?|said|states?|stated|wrote|written|previously|historically)\b',
+            r'\b(?:according\s+to|says?|said|states?|stated|wrote|written|previously|historically)\b|'
+            r'\breviewer\s+notes\s*:',
             paragraph):
         return True
     return bool(re.search(

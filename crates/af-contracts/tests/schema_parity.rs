@@ -204,7 +204,7 @@ const SCHEMAS: [&str; 293] = [
     "task-source-capture-v1.json",
     "issue-input-v1.json",
     "document-sources-v1.json",
-    "document-v2.json",
+    "document-v3.json",
     "document-check-receipt-v1.json",
     "document-evaluation-v1.json",
     "document-verification-v1.json",

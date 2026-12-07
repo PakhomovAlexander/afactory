@@ -12,10 +12,10 @@ pub const MAX_REPOSITORY_CITATIONS: usize = 64;
 pub const DOCUMENT_DRAFT_V3: &str = "af/DocumentDraft@3";
 pub const DOCUMENT_V1: &str = "af/Document@1";
 /// The payload version of a rendered Document: its text is the canonical Markdown of its draft
-/// under the rendering this version names. `af.document/2` escapes only what is Markdown markup
-/// where it stands; a Document of `af.document/1`, every ASCII punctuation character escaped,
-/// fails closed (ADR-0145). The artifact type keeps its name, which committed pipelines bind.
-pub const DOCUMENT_SCHEMA: &str = "af.document/2";
+/// under the rendering this version names. Version 3 leaves trailing commas and periods outside
+/// autolink-suppression code spans. Earlier versions fail closed (ADR-0145). The artifact type
+/// keeps its name, which committed pipelines bind.
+pub use crate::schema_versions::DOCUMENT_SCHEMA;
 pub const DOCUMENT_CHECK_RECEIPT_V1: &str = "af/DocumentCheckReceipt@1";
 pub const DOCUMENT_EVALUATION_V1: &str = "af/DocumentEvaluation@1";
 pub const DOCUMENT_VERIFICATION_V1: &str = "af/DocumentVerification@1";
