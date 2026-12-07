@@ -1043,6 +1043,7 @@ class Task:
             raise TaskFailure('terminal Task has no report output')
         document_envelope = self.cas(document_id)
         document = self.envelope(document_id, 'af/Document@1')
+        require(document.get('schema') == af_wire.current_const('document'), 'report rendering version refused')
         source = generation['source_snapshot_id']
         require(document_envelope['subject_snapshot_id'] == source
                 and document['sources_id'] == generation['sources_id'], 'report source identity refused')

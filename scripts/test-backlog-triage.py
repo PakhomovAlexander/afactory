@@ -1799,7 +1799,7 @@ class RealAdapter(Fixture):
             self.assertEqual(self.journal.data, R.strict_json(before))
         self.assertEqual(self.tasks.calls, 0)
 
-    def adapter(self):
+    def adapter(self, document_schema=R.af_wire.current_const('document')):
         row = R.evidence_issue(issue(), 'runner', None)
         bundle = self.bundle(row)
         identity = R.generation_identity(432, bundle, self.main, 'adapter')
@@ -1816,7 +1816,7 @@ class RealAdapter(Fixture):
         sources = envelope('af/ReportSources@1', bundle)
         author = HELPERS.doc(body_sha256=R.text_hash(row['body']))
         report = HELPERS.rendered(author)
-        document = envelope('af/Document@1', dict(schema='af.document/1', text=report, sources_id=sources),
+        document = envelope('af/Document@1', dict(schema=document_schema, text=report, sources_id=sources),
                             subject_snapshot_id=source)
         receipt = dict(outcome='passed', document_id=document, sources_id=sources, source_snapshot_id=source,
                        policy_id='sha256:' + '3' * 64, plan_id='sha256:' + 'a' * 64)
@@ -1912,6 +1912,11 @@ else:
         calls = [json.loads(line) for line in (self.root / 'argv.log').read_text().splitlines()]
         self.assertEqual([args[1] for args in calls], ['plan'])
         self.assertEqual(self.api.writes, [])
+
+    def test_task_adapter_refuses_the_retired_document_rendering(self):
+        key, gen, task, _, _ = self.adapter(document_schema='af.document/2')
+        with self.assertRaisesRegex(R.Refused, 'report rendering version refused'):
+            task.execute(gen, self.journal, key, NOW)
 
     def test_changed_cas_bytes_and_invalid_artifact_paths_are_refused(self):
         key, gen, task, _, evaluation_id = self.adapter()

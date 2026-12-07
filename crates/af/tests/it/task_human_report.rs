@@ -365,7 +365,7 @@ fn a_report_exports_one_readable_file_and_keeps_its_canonical_outputs_and_state(
         format!("{ABOUT} The automated checks and the independent reviewer judged {CANONICAL}")
     );
     // Ordinary punctuation reads as written in the file itself, and in the canonical report too:
-    // it escapes only what is markup where it stands (`af.document/2`).
+    // it escapes only what is markup where it stands (`af.document/3`).
     let plain = "prints paths like crates/af/src/cli.rs:1163 - plainly.";
     assert!(presentation.contains(plain), "{presentation}");
     assert!(canonical.contains(plain), "{canonical}");

@@ -172,7 +172,7 @@ pub fn document_signatures(
 /// line's start every ASCII punctuation but `()"',./?;`, the rule these bytes were recorded
 /// with), and a word a GFM autolink could claim is an inert code
 /// span. Ordinary punctuation, paths and non-ASCII text are written as authored
-/// (`af.document/2`). Only this renderer emits Markdown link syntax, from captured source
+/// (`af.document/3`). Only this renderer emits Markdown link syntax, from captured source
 /// locations that pass the fixed grammar below. Rendering never fetches a URL.
 fn markdown_text(text: &str) -> String {
     text.split('\n')
@@ -1146,6 +1146,30 @@ mod tests {
     }
 
     #[test]
+    fn trailing_punctuation_stays_outside_autolink_code_spans() {
+        let body = "The exact type is af/KnowledgeQuery@1. Compare af/Foo@2, \
+                    https://example.com/a.b,c, mail@example.com. Ask @maintainer.";
+        let rendered = render_document(
+            &draft("Notes", "Findings", body, &[]),
+            &sources(&[("unused", "u", "repo:a.md", "r")]),
+        )
+        .unwrap();
+        assert_eq!(
+            rendered,
+            "# Notes\n\n## Findings\n\nThe exact type is `af/KnowledgeQuery@1`. Compare `af/Foo@2`, \
+             `https://example.com/a.b,c`, `mail@example.com`. Ask `@maintainer`.\n"
+        );
+        assert_eq!(
+            blocks(&rendered, &[]),
+            [
+                block("h1", "Notes"),
+                block("h2", "Findings"),
+                block("p", body)
+            ]
+        );
+    }
+
+    #[test]
     fn every_punctuation_character_reads_back_as_its_text_wherever_it_stands() {
         let lines = [
             PUNCTUATION.to_string(),
@@ -1224,11 +1248,11 @@ mod tests {
         assert_eq!(first, render_document(&document, &captured).unwrap());
         assert_eq!(
             first, "# Title.\n\n## Heading (one)\n\nBody - text.\n",
-            "af.document/2 escapes no plain punctuation"
+            "af.document/3 escapes no plain punctuation"
         );
         assert_eq!(
             af_contracts::task::document::DOCUMENT_SCHEMA,
-            "af.document/2"
+            "af.document/3"
         );
     }
 }
