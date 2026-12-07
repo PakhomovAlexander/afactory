@@ -174,9 +174,11 @@ For a source-only Kimi CLI Worker, a captured package declaration beginning
 `- One change note as a new file under` and naming `changelog.d/<topic>.md` binds one required
 note. The kernel names it from the Task and Worker node before dispatch. Kimi checks the
 complete Snapshot manifest and the sandbox directory for that destination and supplies the
-exact path in the prompt. The Task requirements identify the existing edits. The captured
-package instructions remain procedural guidance. Kimi validates the note and all proposed
-edits together before applying them, including when the text projection is partial.
+exact path in the prompt. The adapter uses the Task requirements and explicit package edit
+instructions to identify existing edits. Test-classification guide citations and descriptive
+lists are procedural guidance. A separate instruction to edit a document, including inside
+parentheses, requires its target in the projection before dispatch. The adapter validates the
+note and all proposed edits together before applying them, including when the projection is partial.
 
 What `execute-checks` grants a review Worker:
 

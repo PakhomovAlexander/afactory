@@ -844,6 +844,11 @@ fn ordinary_notice_and_assigned_note_work_with_both_package_versions() {
         ORIGINAL,
         "including these classes: fast-path, E2E (tier 2), and UIX — with each class’s name",
     );
+    let edit_noun = CAPTURED.replace(ORIGINAL, "including functional and update tests");
+    let edit_nouns_at_boundaries = CAPTURED.replace(
+        ORIGINAL,
+        "including functional, record review tests, and change detection (tier 2) tests",
+    );
     // Each variant is the complete captured package with only its qualifier changed.
     assert!(CAPTURED.contains(ORIGINAL));
     let oversized = "z".repeat(MAX_BLOB_BYTES + 1);
@@ -858,6 +863,11 @@ fn ordinary_notice_and_assigned_note_work_with_both_package_versions() {
         ("descriptive-list", descriptive_list.as_str()),
         ("oxford-comma", oxford_comma.as_str()),
         ("punctuated", punctuated.as_str()),
+        ("edit-noun", edit_noun.as_str()),
+        (
+            "edit-nouns-at-boundaries",
+            edit_nouns_at_boundaries.as_str(),
+        ),
     ] {
         let WorkerAccess::WriteSourceWithChangelog(destination) =
             WorkerAccess::WriteSource.for_model("kimi", "fixture", "implement", package)
@@ -905,16 +915,39 @@ fn captured_test_procedure_preserves_requested_register_writes() {
         ("changelog.d/README.md", "Change notes.\n"),
         ("appendix.txt", oversized.as_str()),
     ];
-    for write in [
+    const CAPTURED: &str = include_str!("fixtures/captured-test-package.txt");
+    const HISTORICAL: &str = "including every ignored test's reason";
+    let writes = [
         "Record new test classifications in `notices/register.md`.",
         "Classify new tests by their behavior and record their classes in `notices/register.md`.",
         "Update the record in `notices/register.md`.",
         "Classify new tests under `checks/catalog.json`, including smoke-test, E2E, and fixture tests, and\nrecord their classes in `notices/register.md`.",
-    ] {
-        let instructions = PACKAGE.replace(
+    ];
+    let parentheticals = [
+        "including functional tests (record test classes in REGISTER)",
+        "including functional and update tests (tier 2 (record test classes in `notices/register.md`))",
+        "including functional and update tests, then record test classes in `notices/register.md`",
+    ];
+    let cases = writes.into_iter().map(|write| {
+        (write, PACKAGE.replace(
             "Use `tests-exact` for a single-test override.",
             &format!("Use `tests-exact` for a single-test override. {write}"),
-        );
+        ))
+    }).chain(parentheticals.into_iter().flat_map(|supplement| {
+        [
+            (supplement, CAPTURED.replace(HISTORICAL, supplement)),
+            (supplement, PACKAGE.replace(
+                "and follow `docs/test-classes.md#authoring-classification-records`.",
+                &format!("and follow `docs/test-classes.md#authoring-classification-records`, {supplement}."),
+            )),
+        ]
+    }));
+    for (write, instructions) in cases {
+        let register = if write.contains("in REGISTER") {
+            "REGISTER"
+        } else {
+            REGISTER
+        };
         assert_ne!(instructions, PACKAGE);
         let WorkerAccess::WriteSourceWithChangelog(destination) =
             WorkerAccess::WriteSource.for_model("kimi", "fixture", "implement", &instructions)
@@ -922,15 +955,17 @@ fn captured_test_procedure_preserves_requested_register_writes() {
             panic!("expected a bound change note");
         };
         let note = destination.path();
-        let missing = Fixture::new(&base);
-        missing.assert_unstarted(
-            missing.invoke_request(&instructions, requirements.clone(), vec![]),
-            &format!("cannot present requested file {REGISTER}"),
-        );
-        missing.assert_contents(NOTICE, OLD);
-        assert!(!missing.tree.join(&note).exists());
+        for view in [&base[..2], &base[..]] {
+            let missing = Fixture::new(view);
+            missing.assert_unstarted(
+                missing.invoke_request(&instructions, requirements.clone(), vec![]),
+                &format!("cannot present requested file {register}"),
+            );
+            missing.assert_contents(NOTICE, OLD);
+            assert!(!missing.tree.join(&note).exists());
+        }
 
-        let files = [base[0], base[1], (REGISTER, OLD_REGISTER), base[2]];
+        let files = [base[0], base[1], (register, OLD_REGISTER), base[2]];
         for view in [&files[..3], &files[..]] {
             let fixture = Fixture::new(view);
             let result = fixture.invoke_request(
@@ -938,7 +973,7 @@ fn captured_test_procedure_preserves_requested_register_writes() {
                 requirements.clone(),
                 vec![
                     replace_file(NOTICE, OLD, NEW),
-                    replace_file(REGISTER, OLD_REGISTER, NEW_REGISTER),
+                    replace_file(register, OLD_REGISTER, NEW_REGISTER),
                     json!({"path": note, "before": null, "text": NOTE}),
                 ],
             );
@@ -946,13 +981,30 @@ fn captured_test_procedure_preserves_requested_register_writes() {
             assert_eq!(fixture.calls(), 1);
             let presented = fixture.presented();
             assert!(presented.iter().any(|file| file["path"] == NOTICE));
-            assert!(presented.iter().any(|file| file["path"] == REGISTER));
+            assert!(presented.iter().any(|file| file["path"] == register));
             if view.len() == files.len() {
                 assert_eq!(presented.len(), 2);
             }
             fixture.assert_contents(NOTICE, NEW);
-            fixture.assert_contents(REGISTER, NEW_REGISTER);
+            fixture.assert_contents(register, NEW_REGISTER);
             fixture.assert_contents(&note, NOTE);
+        }
+    }
+
+    for suffix in [
+        "(archive test classes in REGISTER)",
+        "(record the result somewhere)",
+        ", and archive test classes in REGISTER",
+    ] {
+        let instructions =
+            CAPTURED.replace(HISTORICAL, &format!("including functional tests {suffix}"));
+        let files = [base[0], base[1], ("REGISTER", OLD_REGISTER), base[2]];
+        for view in [&files[..3], &files[..]] {
+            let fixture = Fixture::new(view);
+            fixture.assert_unstarted(
+                fixture.invoke_request(&instructions, requirements.clone(), vec![]),
+                "unsupported edit directive",
+            );
         }
     }
 }

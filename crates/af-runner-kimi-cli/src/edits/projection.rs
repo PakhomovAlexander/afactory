@@ -369,38 +369,41 @@ impl Query {
                 }
             }
         }
-        let instructions = source_instructions(&request.instructions, bound_note);
-        let directives = prose
-            .iter()
-            .map(|text| (true, text.as_str()))
-            .chain(std::iter::once((false, instructions.as_ref())));
+        let instructions = source_instructions(&request.instructions, bound_note)
+            .map_err(|()| format!("{NO_CONTEXT}: ambiguous or unsupported edit directive"))?;
         let mut paths = BTreeSet::new();
         let mut selectors = Vec::new();
         let mut excess_selectors = false;
         let mut replacements = BTreeSet::new();
-        for (requirement, text) in directives {
-            let mut sentences = text
-                .lines()
-                .flat_map(|line| {
-                    let mut line = directive_line(line);
-                    std::iter::from_fn(move || {
-                        if line.is_empty() {
-                            return None;
-                        }
-                        let (sentence, rest) = split_sentence(
-                            strip_directive_modifiers(line, incomplete),
-                            incomplete,
-                            false,
-                        );
-                        line = rest;
-                        Some(sentence)
+        let requirements = prose.iter().map(|text| vec![(false, text.as_str())]);
+        for (requirement, fragments) in requirements
+            .map(|text| (true, text))
+            .chain(std::iter::once((false, instructions)))
+        {
+            let mut sentences = fragments
+                .into_iter()
+                .flat_map(|(procedure, text)| {
+                    text.lines().flat_map(move |line| {
+                        let mut line = directive_line(line);
+                        std::iter::from_fn(move || {
+                            if line.is_empty() {
+                                return None;
+                            }
+                            let (sentence, rest) = split_sentence(
+                                strip_directive_modifiers(line, incomplete),
+                                incomplete,
+                                false,
+                            );
+                            line = rest;
+                            Some((procedure, sentence))
+                        })
                     })
                 })
                 .peekable();
             let mut instructed_path = false;
-            while let Some(sentence) = sentences.next() {
+            while let Some((procedure, sentence)) = sentences.next() {
                 let follows_instructed_path = std::mem::take(&mut instructed_path);
-                let next = sentences.peek().copied().unwrap_or_default();
+                let next = sentences.peek().map_or("", |(_, sentence)| *sentence);
                 let pair = if incomplete {
                     admitted_replacement(sentence, next)
                 } else {
@@ -426,7 +429,13 @@ impl Query {
                     if incomplete {
                         Err(())
                     } else {
-                        edit_paths(sentence)
+                        edit_paths(sentence).and_then(|paths| {
+                            if procedure && paths.is_empty() {
+                                Err(())
+                            } else {
+                                Ok(paths)
+                            }
+                        })
                     }
                 });
                 let operands = match operands {
@@ -437,7 +446,7 @@ impl Query {
                         continue;
                     }
                     Err(()) => {
-                        unsupported |= incomplete;
+                        unsupported |= incomplete || procedure;
                         continue;
                     }
                 };
@@ -586,9 +595,9 @@ impl Query {
     }
 }
 
-fn source_instructions(instructions: &str, bound_note: bool) -> std::borrow::Cow<'_, str> {
+fn source_instructions(instructions: &str, bound_note: bool) -> Result<Vec<(bool, &str)>, ()> {
     if !bound_note {
-        return instructions.into();
+        return Ok(vec![(false, instructions)]);
     }
     // Keep the issue template's general procedure out of edit admission.
     const PROCEDURE: &str = include_str!(
@@ -602,36 +611,38 @@ fn source_instructions(instructions: &str, bound_note: bool) -> std::borrow::Cow
         .flat_map(|paragraph| procedure_clauses(paragraph))
         .map(normalize_procedure)
         .collect();
-    instructions
-        .split("\n\n")
-        .filter(|paragraph| !procedure.contains(paragraph.trim()))
-        .flat_map(|paragraph| {
-            let paragraph = paragraph.trim_start();
-            if !paragraph.starts_with(TEST_PREAMBLE) {
-                return vec![paragraph];
+    let mut source = Vec::new();
+    for paragraph in instructions.split("\n\n").map(str::trim) {
+        if procedure.contains(paragraph) {
+            continue;
+        }
+        if paragraph.starts_with(TEST_PREAMBLE) {
+            for clause in procedure_clauses(paragraph) {
+                if test_clauses.contains(&normalize_procedure(clause)) {
+                    continue;
+                }
+                if let Some(reference) =
+                    test_classification_reference(strip_directive_modifiers(clause, true))
+                {
+                    classification_edits(reference, &mut source)?;
+                } else {
+                    source.push((true, clause));
+                }
             }
-            // Captured packages can cite different classification guides.
-            // Keep writes and unrecognized clauses for ordinary edit admission.
-            procedure_clauses(paragraph)
-                .filter(|clause| {
-                    let normalized = normalize_procedure(clause);
-                    !test_clauses.contains(&normalized) && !test_classification(&normalized)
-                })
-                .collect()
-        })
-        .flat_map(str::lines)
-        .map(|line| {
-            ChangelogDestination::declaration_suffix(line).map_or(line, |suffix| {
-                let suffix = suffix.trim_start();
-                let suffix = suffix
-                    .strip_prefix("(its README gives the shape)")
-                    .unwrap_or(suffix);
-                suffix.trim_start_matches([' ', '.', ';'])
-            })
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        .into()
+        } else {
+            source.extend(paragraph.lines().map(|line| {
+                let line = ChangelogDestination::declaration_suffix(line).map_or(line, |suffix| {
+                    let suffix = suffix.trim_start();
+                    suffix
+                        .strip_prefix("(its README gives the shape)")
+                        .unwrap_or(suffix)
+                        .trim_start_matches([' ', '.', ';'])
+                });
+                (false, line)
+            }));
+        }
+    }
+    Ok(source)
 }
 
 const CLASSIFY_TESTS: &str = "Classify new tests";
@@ -693,53 +704,143 @@ fn test_classification_reference(clause: &str) -> Option<&str> {
     }
 }
 
-fn test_classification(clause: &str) -> bool {
-    test_classification_reference(strip_directive_modifiers(clause, true)).is_some_and(
-        |reference| {
-            if reference.is_empty() {
-                return true;
+// Class introductions are guidance. Their supplements may contain separate
+// instructions, including instructions inside a balanced parenthetical.
+fn classification_edits<'a>(
+    reference: &'a str,
+    edits: &mut Vec<(bool, &'a str)>,
+) -> Result<(), ()> {
+    let reference = reference.trim_end_matches('.');
+    if reference.is_empty() {
+        return Ok(());
+    }
+    let (guide, tail) = leading_quote(reference).ok_or(())?;
+    if guide.is_empty() || guide.contains(char::is_whitespace) {
+        return Err(());
+    }
+    let tail = trim_supplement(tail);
+    if !tail.is_empty() && !tail.starts_with('(') && description_body(tail).is_none() {
+        return Err(());
+    }
+
+    let mut start = 0;
+    let mut depth = 0_usize;
+    let mut chars = tail.char_indices().peekable();
+    let mut previous = None;
+    while let Some((index, c)) = chars.next() {
+        if opens_quote(c, previous) {
+            let (_, rest) = leading_quote(&tail[index..]).ok_or(())?;
+            let end = tail.len() - rest.len();
+            while chars.peek().is_some_and(|(offset, _)| *offset < end) {
+                chars.next();
             }
-            leading_quote(reference).is_some_and(|(reference, tail)| {
-                !reference.is_empty()
-                    && !reference.contains(char::is_whitespace)
-                    && (tail.is_empty() || test_classification_qualifier(tail))
-            })
-        },
-    )
+        } else if matches!(c, '(' | ')') {
+            classification_supplement(&tail[start..index], depth > 0, edits)?;
+            depth = if c == '(' {
+                depth + 1
+            } else {
+                depth.checked_sub(1).ok_or(())?
+            };
+            start = index + 1;
+        }
+        previous = Some(c);
+    }
+    if depth != 0 {
+        return Err(());
+    }
+    classification_supplement(&tail[start..], false, edits)
 }
 
-fn test_classification_qualifier(tail: &str) -> bool {
-    let tail = tail.trim_start();
-    let tail = tail
-        .strip_prefix([',', '—', '–'])
-        .unwrap_or(tail)
-        .trim_start();
-    let tail = tail
-        .strip_prefix('(')
-        .and_then(|inner| inner.strip_suffix(')'))
-        .unwrap_or(tail)
-        .trim();
-    let Some(description) = ["including ", "with ", "covering ", "and include "]
+fn trim_supplement(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | '—' | '–'))
+}
+
+fn description_body(text: &str) -> Option<&str> {
+    ["including", "with", "covering", "and include"]
         .iter()
-        .find_map(|prefix| strip_prefix_ci(tail, prefix))
-    else {
+        .find_map(|prefix| strip_prefix_ci(text, prefix)?.strip_prefix(char::is_whitespace))
+        .map(str::trim_start)
+}
+
+fn classification_supplement<'a>(
+    mut text: &'a str,
+    nested: bool,
+    edits: &mut Vec<(bool, &'a str)>,
+) -> Result<(), ()> {
+    let mut continued = false;
+    while !text.is_empty() {
+        let (clause, rest) = split_sentence(text, true, true);
+        let clause = trim_supplement(clause.trim_end_matches('.'));
+        let subject = strip_directive_modifiers(clause, true);
+        if continued
+            || directive_syntax(clause)
+            || nested && edit_verb_tail(subject, true).is_some()
+        {
+            edits.push((true, clause));
+        } else if !description_body(clause).unwrap_or(clause).chars().all(|c| {
+            c.is_alphanumeric()
+                || c.is_whitespace()
+                || matches!(c, ',' | ':' | '-' | '—' | '–' | '\'' | '’')
+        }) {
+            return Err(());
+        }
+        text = rest;
+        continued = true;
+    }
+    Ok(())
+}
+
+// A known verb at the start of a list item can be a noun modifier.
+// An explicit operand or sequencing modifier marks a coordinated instruction.
+fn directive_syntax(text: &str) -> bool {
+    let subject = strip_directive_modifiers(text, true);
+    if subject != text {
+        return true;
+    }
+    if description_body(subject).is_some() {
+        return false;
+    }
+    // Look only at this list item. An operand in a later sentence or list
+    // item cannot turn the current item into an instruction.
+    let end = subject
+        .char_indices()
+        .find(|&(index, c)| {
+            matches!(c, ',' | ';' | '(' | ')' | '—' | '–')
+                || c == '.' && subject[index + 1..].starts_with(char::is_whitespace)
+        })
+        .map_or(subject.len(), |(index, _)| index);
+    let clause = &subject[..end];
+    let Some((verb, object)) = clause.split_once(char::is_whitespace) else {
         return false;
     };
-    // The clause splitter has already separated coordinated edit directives.
-    // Allow prose list punctuation here, while leaving file operands and
-    // unparsed edit verbs for ordinary directive admission.
-    let mut words = description
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | '(' | ')' | '—' | '–'))
-        .filter(|word| !word.is_empty())
-        .peekable();
-    words.peek().is_some()
-        && words.all(|word| {
-            word.chars().any(char::is_alphanumeric)
-                && word
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '\'' | '’'))
-                && edit_verb_tail(word, true).is_none()
-        })
+    let object = object.trim_start();
+    let mut words = object
+        .split_whitespace()
+        .take_while(|word| !word.eq_ignore_ascii_case("and") && !word.eq_ignore_ascii_case("or"));
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let path = |word: &str| looks_like_path(word.trim_end_matches('.'));
+    let explicit = |word: &str| {
+        qualified_path(word.trim_end_matches('.')) || word.starts_with(|c| opens_quote(c, None))
+    };
+    let direct = edit_verb_tail(subject, true).is_some();
+    (direct && (verb.ends_with(':') || path(first) && words.clone().next().is_none()))
+        || explicit(first)
+        || (direct
+            && ["the", "a", "an"]
+                .iter()
+                .any(|article| first.eq_ignore_ascii_case(article)))
+        || std::iter::once(first)
+            .chain(words.clone())
+            .zip(words.clone())
+            .any(|(relation, word)| {
+                ["in", "of", "inside", "within", "on", "at", "to", "into"]
+                    .iter()
+                    .any(|marker| relation.eq_ignore_ascii_case(marker))
+                    && path(word)
+            })
+        || words.any(explicit)
 }
 
 fn directive_line(line: &str) -> &str {
@@ -1357,12 +1458,37 @@ fn split_sentence(line: &str, incomplete: bool, classification: bool) -> (&str, 
     }
 
     let edit_clause = classification || edit_verb_tail(line, incomplete).is_some();
+    let guide_end = classification
+        .then(|| test_classification_reference(strip_directive_modifiers(line, true)))
+        .flatten()
+        .and_then(leading_quote)
+        .map_or(0, |(_, tail)| line.len() - tail.len());
     let mut rest = line;
     let mut previous = None;
+    let mut depth = 0_usize;
     'scan: loop {
         for (index, c) in rest.char_indices() {
             let start = line.len() - rest.len() + index;
             let tail = &rest[index + c.len_utf8()..];
+            if opens_quote(c, previous) {
+                if let Some((_, tail)) = leading_quote(&rest[index..]) {
+                    rest = tail;
+                    previous = None;
+                    continue 'scan;
+                }
+                break;
+            }
+            previous = Some(c);
+            if classification {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                if depth != 0 || c == ')' {
+                    continue;
+                }
+            }
             if c == '.' && tail.starts_with(char::is_whitespace) {
                 return (&line[..start + 1], tail.trim_start());
             }
@@ -1378,23 +1504,18 @@ fn split_sentence(line: &str, incomplete: bool, classification: bool) -> (&str, 
                 c if c.is_whitespace() && edit_clause => after_and(tail),
                 _ => None,
             };
-            if let Some(next) = coordinated {
+            if let Some(next) = coordinated.filter(|_| start >= guide_end) {
                 let next = after_and(next).unwrap_or(next);
-                if edit_verb_tail(strip_directive_modifiers(next, incomplete), incomplete)
-                    .is_some_and(|operand| !operand.trim().is_empty())
-                {
+                let is_directive = if classification {
+                    directive_syntax(next)
+                } else {
+                    edit_verb_tail(strip_directive_modifiers(next, incomplete), incomplete)
+                        .is_some_and(|operand| !operand.trim().is_empty())
+                };
+                if is_directive {
                     return (line[..start].trim_end(), next);
                 }
             }
-            if opens_quote(c, previous) {
-                if let Some((_, tail)) = leading_quote(&rest[index..]) {
-                    rest = tail;
-                    previous = None;
-                    continue 'scan;
-                }
-                break;
-            }
-            previous = Some(c);
         }
         return (line, "");
     }
