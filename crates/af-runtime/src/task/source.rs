@@ -635,6 +635,7 @@ impl TaskEnvironment for SnapshotTaskEnvironment {
             WorkerAccess::ReadOnly => Mode::ReadOnly,
             WorkerAccess::ExecuteChecks
             | WorkerAccess::WriteSource
+            | WorkerAccess::WriteSourceWithChangelog(_)
             | WorkerAccess::WriteSourceWithShell => Mode::EphemeralWrite,
         };
         // A Worker that judges the source without writing it gets the tree before the change

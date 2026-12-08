@@ -151,33 +151,65 @@ usage as unknown. A format refusal ends recovery when there is no certified per-
 A source-only Worker receives a bounded text projection of its admitted Snapshot and can
 propose changes to regular UTF-8 files. AF presents complete small files or excerpts of larger
 files. Word overlap, path mentions and contextual quotations help rank files during projection.
-If a scan limit leaves blobs unsearched, each presented file needs an explicit edit target
-in the Worker instructions or the Task requirements. Start a sentence or line with an
-edit directive, optionally after a Markdown list dash.
+If a scan limit leaves blobs unsearched, AF uses explicit edit paths and exact existing-text
+selectors from the Task requirements and Worker instructions.
 
 - Use `Edit handbook.md` or `File: "notes/reading room.md"` to name an exact repository-relative
-  path. The edit verbs are Edit, Update, Change, Revise, Modify and Fix, with an optional
-  `file` or `the file` before the path. Quote paths with spaces or bare names without a slash
-  or extension.
+  path. Quote paths with spaces. Edit clauses can follow a list marker or a connector such as
+  `Also` or `Please`. Separate operands with commas or `and`. An operand may instead name an
+  editable unit and its location, as in `Update both notes.md and the heading in roster.`
+  Location descriptions can use mixed case. Use the exact repository-relative spelling for paths.
+- Use a file label for a lowercase filename such as `register`. For example,
+  `Update file register to fix typos` and `Record the file register` both name `register`
+  directly, including when a scan limit leaves other files unsearched. Use
+  `Record test classes in register` to name the same file as the destination of an entry.
+  In `Update files register and record to fix typos`, both words name files.
+  `Carefully update file register.` still names `register`. You can coordinate directives with
+  labeled paths and unlabeled targets such as `docs/index.md` or `README`. For example,
+  `Update file register and edit README.` names both files in complete and partial scans.
 - Use `Replace "The reading room opens on Tuesday." with "The reading room opens on Thursday."`,
   `Change "old text…" to "new text…"`, or `Current text:` (also `Old text:`) and `Replacement:`
-  with quoted values on the same or adjacent lines. Issue text can also describe a current
-  value and immediately ask to replace it, as in `The current inscription reads ‘Door closed’.
-  Replace it with ‘Door open’.` The old text must contain at least two whitespace-separated
-  words and match exact bytes at word boundaries once in the eligible scanned source.
-  Use a single-line quote with backticks, straight single or double quotes, or paired curly
-  quotes. Apostrophes inside words do not delimit source text.
-- When both kinds of selector are present, the explicit paths limit where the old text can
-  select a file in an incomplete scan. The projection must fit every explicit path and
-  every selected preimage within its bounds or AF refuses before launching the Worker.
+  with quoted values on the same or adjacent lines. A current-state clause such as
+  `The current entrance notice reads ‘Door closed’.` can be followed by
+  `Replace it with ‘Door open’.`
+  The old text must contain at least two whitespace-separated words and match exact bytes at
+  word boundaries once in the eligible scanned source. Quote values with backticks, straight
+  single or double quotes, or paired curly quotes. Apostrophes inside words do not delimit text.
+- When both selector forms are present, explicit paths limit the existing-text search.
+  AF must present every explicit path and every selected preimage within the existing bounds.
 
-Requirements text and top-level `goal`, `description`, `instructions`, `requirements`,
-`acceptance` and `issue_text` specification prose can supply selectors. Generated read-first lists and
-structural metadata supply ranking hints only. A bounded scan with no identified target
-that fits the prompt is refused before the source Worker starts. During such a scan
-the model can edit only the presented files and cannot create a new file. Complete scans
-retain ordinary small-file editing and creation. Existing-text selectors and contextual
-quotations rank files while keeping related small files eligible for editing.
+Requirements text and specification prose under `goal`, `description`, `instructions`,
+`requirements`, `fixed_requirements`, `deliverables`, `acceptance` and `issue_text` participate
+in admission, along with the Worker instructions. Packages that declare the standard change
+note can also specify existing file edits. When selecting source, AF skips the note declaration,
+unchanged issue-template procedures and recognized references to classification guides in the
+template's test procedure. Descriptive lists attached to those references can use commas,
+slashes, parentheticals and alphanumeric class labels. A document edit can appear in the same
+sentence as the guide reference, including inside a parenthetical. AF requires every named
+document in these edits and refuses ambiguous targets before launch. An explicit file label
+can name a lowercase filename, as in `Update file register` or `Update the file register`.
+Quote a bare filename in a location such as “record the classes in the `register`.”
+Nested object keys in these fields must be labels made of ASCII letters, digits,
+underscores or hyphens. Other specification metadata supplies ranking hints. The generated
+read-first appendix supplies ranking hints when every line has the generated shape and its path
+and digest match the admitted Manifest.
+Section anchors use the same syntax as labels.
+
+For incomplete scans, each clause must match an edit form or a narrowly defined guidance form.
+These guidance forms include `Return a typed report`, delegation to the Task requirements,
+a single quoted `Background:` value, and an explicit `Read` path with an optional quoted
+passage to review. Guidance does not authorize an edit. Free-form introductions, conditions,
+purpose clauses, unknown verbs, and any unparsed remainder cause refusal before launch, even
+when another clause names a usable file. This includes existing broad Worker instruction
+packets on a partial scan. A bounded scan with no identified target that fits the prompt also
+refuses before launch. Exact lookup reports missing or ambiguous selectors and excerpts that
+cannot contain all requested preimages. Incomplete scans allow changes only to the presented
+files. Complete scans continue to rank files with contextual quotations and selectors while
+keeping related small files eligible for editing and allowing file creation.
+
+When the kernel assigns a change note, that path is the only file the Worker can create.
+Start each bullet with a hyphen (`-`) followed by a space. Write one or more bullets, indent
+wrapped lines, and omit headings.
 
 For an excerpt, the Worker supplies the shown offset and exact old text. That text must
 match once at token boundaries in the full file and lie entirely inside the shown excerpt

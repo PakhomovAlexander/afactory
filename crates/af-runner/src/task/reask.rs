@@ -295,14 +295,9 @@ fn invoke_with_reask_preparer(
         &mut Vec<String>,
     ) -> Result<(Vec<u8>, String), String>,
 ) -> WorkerReturn {
-    let certified = (policy == super::ModelCallPolicy::RecoverWithinAttempt)
-        .then(|| commit_capped_reask.zip(adapter.certified_invocation_ceiling()))
-        .flatten();
-    let first_tokens = certified.map_or(reserved_tokens, |(_, ceiling)| {
-        reserved_tokens.min(ceiling.get())
-    });
-    let allowance = match super::RemainingTokenAllowance::new(first_tokens) {
-        Ok(allowance) => allowance,
+    let ceiling = adapter.certified_invocation_ceiling();
+    let allowance = match super::RemainingTokenAllowance::new(reserved_tokens) {
+        Ok(allowance) => allowance.bounded_by(ceiling),
         Err(error) => {
             return WorkerReturn {
                 reply: Err(error),
@@ -349,6 +344,7 @@ fn invoke_with_reask_preparer(
         )
         .unwrap_or_else(|unstarted| *unstarted.0);
     first.notes.capped_format_charge = 0;
+    first.enforce_certified_allowance(ceiling, allowance);
     let message = match &first.message {
         Ok(message) => message.clone(),
         Err(error) => {
@@ -380,6 +376,7 @@ fn invoke_with_reask_preparer(
     let incomplete_first = first.usage_observation.is_some() || first.usage.is_none();
     if incomplete_first
         && (strict_framing
+            || ceiling.is_some()
             || (policy == super::ModelCallPolicy::RecoverWithinAttempt
                 && commit_capped_reask.is_some()))
     {
@@ -421,7 +418,7 @@ fn invoke_with_reask_preparer(
         return failed(raw, first, format!("{kept}; not re-asked: {why}"));
     }
     let capped = if incomplete_first {
-        let Some((commit, ceiling)) = certified else {
+        let Some(ceiling) = ceiling else {
             return failed(
                 raw,
                 first,
@@ -430,9 +427,23 @@ fn invoke_with_reask_preparer(
                 ),
             );
         };
+        let Some(commit) = commit_capped_reask else {
+            if first.usage_observation.is_none() {
+                first.usage_observation = Some(TaskUsageObservationV1 {
+                    reported_usage: None,
+                    charge_complete: false,
+                });
+            }
+            return failed(
+                raw,
+                first,
+                format!(
+                    "{kept}; not re-asked: usage was not completely reported and durable capped repair is unavailable for this call"
+                ),
+            );
+        };
         let ceiling = ceiling.get();
-        let reported = reported_usage(&first).map_or(0, |usage| usage.chargeable_tokens.get());
-        if ceiling > reserved_tokens / 2 || reported > u128::from(ceiling) {
+        if ceiling > reserved_tokens / 2 {
             return failed(
                 raw,
                 first,
@@ -507,7 +518,10 @@ fn invoke_with_reask_preparer(
             format!("{kept}; not re-asked: the Attempt was cancelled"),
         );
     }
-    let second = adapter
+    let allowance = super::RemainingTokenAllowance::new(second_tokens)
+        .expect("positive remaining reservation")
+        .bounded_by(ceiling);
+    let mut second = adapter
         .invoke_with_activity(
             cas,
             workdir,
@@ -516,12 +530,12 @@ fn invoke_with_reask_preparer(
             access,
             cancellation,
             environment,
-            super::RemainingTokenAllowance::new(second_tokens)
-                .expect("positive remaining reservation"),
+            allowance,
             super::reply_schema::ReplyContract::Request,
             activity.clone(),
         )
         .unwrap_or_else(|unstarted| *unstarted.0);
+    second.enforce_certified_allowance(ceiling, allowance);
     for id in &second.raw_artifact_ids {
         if !raw.contains(id) {
             raw.push(id.clone());
@@ -533,10 +547,6 @@ fn invoke_with_reask_preparer(
         reported_usage(&first).cloned(),
         reported_usage(&second).cloned(),
     );
-    let exceeded_ceiling = capped.is_some_and(|(_, ceiling)| {
-        reported_usage(&second)
-            .is_some_and(|usage| usage.chargeable_tokens.get() > u128::from(ceiling))
-    });
     let complete = capped.is_none()
         && (second.usage_observation.is_none() && second.usage.is_some()
             || second
@@ -560,12 +570,7 @@ fn invoke_with_reask_preparer(
         notes.transient = None;
         notes.unbounded_format_failure = true;
     }
-    let second_message = if exceeded_ceiling {
-        Err("Worker exceeded the certified invocation ceiling".into())
-    } else {
-        second.message
-    };
-    let (reply, feedback_code) = match second_message {
+    let (reply, feedback_code) = match second.message {
         Ok(message) => match admit(contract, &message, strict_framing) {
             Ok(reply) => (Ok(reply), None),
             Err(again) => {

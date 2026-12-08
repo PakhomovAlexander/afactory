@@ -1692,6 +1692,9 @@ class PerformancePublicationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--native-performance-fixture":
-        performance_integration(json.loads(Path(sys.argv[2]).read_text()))
+        fixture = Path(sys.argv[2]).resolve()
+        if Path(tempfile.gettempdir()).resolve() != fixture.parent:
+            raise AssertionError("native performance fixture must use its private temporary root")
+        performance_integration(json.loads(fixture.read_text()))
     else:
         unittest.main()

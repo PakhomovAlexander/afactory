@@ -1736,6 +1736,7 @@ fn performance_publication_proof_and_installed_adapter(
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &p.f.machine)
+        .env("TMPDIR", &p.f.machine)
         .output()
         .unwrap();
     assert!(

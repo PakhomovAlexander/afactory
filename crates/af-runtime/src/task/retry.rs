@@ -44,14 +44,14 @@ pub(super) struct Retries {
 }
 
 impl Retries {
-    /// The wait before the next call after `transient`, or why there is none.
+    /// The wait and remaining allowance for the next call, or why there is none.
     pub(super) fn next_wait(
         &self,
         transient: Transient,
         result: &TaskWorkOutput,
         attempt: &PreparedTaskAttempt,
         reconciliation: bool,
-    ) -> Result<Duration, String> {
+    ) -> Result<(Duration, u64), String> {
         if reconciliation {
             return Err("the dispatch requires Provider usage reconciliation".into());
         }
@@ -87,7 +87,11 @@ impl Retries {
         if Duration::from_millis(left) <= wait {
             return Err("its wall would be spent before the next call".into());
         }
-        Ok(wait)
+        Ok((
+            wait,
+            attempt.reservation().tokens
+                - u64::try_from(charged).expect("charge below reservation"),
+        ))
     }
 
     /// The event recorded before the wait for the next call.

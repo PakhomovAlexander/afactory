@@ -32,7 +32,7 @@ use crate::{ANTIGRAVITY_INVOCATION, antigravity_command, antigravity_model_flags
 /// packages cannot widen authority beyond what the kernel granted.
 pub fn task_settings(access: WorkerAccess) -> Value {
     let (allow, deny): (Vec<&str>, Vec<&str>) = match access {
-        WorkerAccess::ReadOnly => (
+        WorkerAccess::ReadOnly | WorkerAccess::WriteSourceWithChangelog(_) => (
             vec![],
             vec![
                 "command(*)",

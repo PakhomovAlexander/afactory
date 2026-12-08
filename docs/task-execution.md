@@ -170,6 +170,16 @@ the native adapter picks its tool and sandbox flags from it. The two cannot disa
 | `write-source` with a kernel-captured `candidate` port | `WriteSource` | ephemeral-write clone, captured as the candidate | `Read,Glob,Grep,Edit,Write` | `workspace-write` |
 | `write-source` and `execute-checks` with a kernel-captured `candidate` port | `WriteSourceWithShell` | ephemeral-write clone, captured as the candidate minus shell scratch ([ADR-0120](adr/0120-give-a-source-writing-worker-a-shell.md)) | `Read,Glob,Grep,Edit,Write,Bash` | `workspace-write` |
 
+For a source-only Kimi CLI Worker, a captured package declaration beginning
+`- One change note as a new file under` and naming `changelog.d/<topic>.md` binds one required
+note. The kernel names it from the Task and Worker node before dispatch. Kimi checks the
+complete Snapshot manifest and the sandbox directory for that destination and supplies the
+exact path in the prompt. The adapter uses the Task requirements and explicit package edit
+instructions to identify existing edits. Test-classification guide citations and descriptive
+lists are procedural guidance. A separate instruction to edit a document, including inside
+parentheses, requires its target in the projection before dispatch. The adapter validates the
+note and all proposed edits together before applying them, including when the projection is partial.
+
 What `execute-checks` grants a review Worker:
 
 - A writable clone of the exact source Snapshot. It is the same `Mode::EphemeralWrite` clone that
