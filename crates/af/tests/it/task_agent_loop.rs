@@ -4388,11 +4388,35 @@ fn the_pr_body_is_the_template_with_both_blocks_and_the_checker_accepts_it() {
         .arg("HEAD")
         .output()
         .unwrap();
+    // This multi-Task fixture includes an unresolved major finding, so the checker refuses it (#1347).
     assert!(
-        check.status.success(),
+        !check.status.success() && err(&check).contains("unresolved blocking/major findings"),
         "{}\n{}\n{body}",
         out(&check),
         err(&check)
+    );
+    let resolved = body.replace(
+        "Unresolved findings: 0 blocker, 1 major, 1 minor",
+        "Unresolved findings: 0 blocker, 0 major, 1 minor",
+    );
+    std::fs::write(&file, &resolved).unwrap();
+    let check_resolved = Command::new("python3")
+        .arg("-IS")
+        .arg(workspace().join("scripts/check-pr-report.py"))
+        .arg("--body")
+        .arg(&file)
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--diff")
+        .arg("origin/main")
+        .arg("HEAD")
+        .output()
+        .unwrap();
+    assert!(
+        check_resolved.status.success(),
+        "{}\n{}\n{resolved}",
+        out(&check_resolved),
+        err(&check_resolved)
     );
 
     // GA second fix item 1: a script that prints the title without its table gets no body, and
@@ -4453,11 +4477,15 @@ fn the_pr_body_is_the_template_with_both_blocks_and_the_checker_accepts_it() {
         none.contains("<!-- af-pr-lines:v1 -->\n**Lines added: none**\n<!-- /af-pr-lines -->\n"),
         "{none}"
     );
-    std::fs::write(&file, &none).unwrap();
+    let none_resolved = none.replace(
+        "Unresolved findings: 0 blocker, 1 major, 1 minor",
+        "Unresolved findings: 0 blocker, 0 major, 1 minor",
+    );
+    std::fs::write(&file, &none_resolved).unwrap();
     let checked = checker(&file, &repo, Some(("origin/main", "HEAD")));
     assert!(
         checked.status.success(),
-        "{}\n{}\n{none}",
+        "{}\n{}\n{none_resolved}",
         out(&checked),
         err(&checked)
     );

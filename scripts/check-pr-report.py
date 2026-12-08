@@ -665,6 +665,63 @@ def problems(body):
     return found
 
 
+# Passing terminal outcomes under `finished/<outcome>` and non-passing standalone phases.
+PASSING_FINISHED_OUTCOMES = frozenset({'verified', 'completed', 'accepted', 'passed'})
+NON_PASSING_PHASES = frozenset({
+    'planned', 'pending', 'running', 'waiting', 'abandoned', 'stopped', 'failed', 'error',
+    'aborted', 'cancelled', 'canceled', 'expired', 'exhausted', 'interrupted', 'blocked',
+    'refused', 'unsatisfied', 'needs_approval', 'gate_failed', 'check_failed',
+    'changes_requested', 'reviewer_findings', 'provider_failed', 'execution_failed',
+    'timed_out', 'timeout', 'budget_exhausted',
+})
+RECEIPT_FAILED_CHECKS = re.compile(r'^Checks:\s*.*\b([1-9]\d*)\s+failed\b', re.IGNORECASE)
+BLOCKING_FINDINGS = re.compile(r'\b([1-9]\d*)\s+(?:blocker|major)\b', re.IGNORECASE)
+
+
+def failing_outcome(text):
+    """Return the first non-passing native Task state label in `text`, else None."""
+    for part in text.split(','):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        status = cleaned.lower().split(':', 1)[0].strip()
+        segments = [seg.strip() for seg in status.split('/') if seg.strip()]
+        if not segments:
+            continue
+        if segments[0] == 'finished':
+            if len(segments) < 2 or segments[1] not in PASSING_FINISHED_OUTCOMES:
+                return cleaned
+        elif any(seg in NON_PASSING_PHASES for seg in segments):
+            return cleaned
+    return None
+
+
+def receipt_problems(preamble):
+    """Refuse a `#### Receipt` summary whose Outcome, Checks, or Unresolved findings failed."""
+    found = []
+    in_receipt = False
+    for raw_line in preamble:
+        stripped = raw_line.strip()
+        if stripped.startswith('#'):
+            in_receipt = stripped.lstrip('#').strip().lower() == 'receipt'
+            continue
+        if not in_receipt or not stripped:
+            continue
+        if stripped.startswith('Outcome:'):
+            outcome = visible(stripped.split(':', 1)[1])
+            if failing_outcome(outcome):
+                found.append(f'the af task report Receipt reports a non-passing outcome '
+                             f'(`{outcome}`)')
+        elif RECEIPT_FAILED_CHECKS.match(stripped):
+            found.append(f'the af task report Receipt reports failed checks (`{stripped}`)')
+        elif stripped.startswith('Unresolved findings:'):
+            findings = visible(stripped.split(':', 1)[1])
+            if BLOCKING_FINDINGS.search(findings):
+                found.append(f'the af task report Receipt reports unresolved blocking/major '
+                             f'findings (`{findings}`)')
+    return found
+
+
 def block_problems(block):
     """What is missing from the lines between the markers, as GitHub shows them, as messages;
     an empty list passes."""
@@ -677,6 +734,7 @@ def block_problems(block):
     if not any(is_pipeline_line(line) for line in block[:header]):
         found.append('the af task report block has no pipeline line before its round table: '
                      'expected a line like `**name@version**: implement (...) → gate (...)`')
+    found.extend(receipt_problems(block))
     if header is None:
         found.append('the af task report block has no round table: expected a header row with '
                      + ', '.join(COLUMNS))
@@ -737,6 +795,16 @@ def block_problems(block):
                 found.append(f'round row {number} of the round table has an empty '
                              + ', '.join(empty) + (' cell' if len(empty) == 1 else ' cells')
                              + ' (an HTML comment shows nothing)')
+    if rounds and len(rounds[-1][1]) == width:
+        last_row = rounds[-1][1]
+        last_outcome = visible(last_row[COLUMNS.index('Outcome')])
+        if failing_outcome(last_outcome):
+            found.append(f'the final round of the af task report did not pass (`{last_outcome}`): '
+                         'resolve the failing gate or review findings and re-run verification')
+        last_findings = visible(last_row[COLUMNS.index('Findings')])
+        if 'gate failed' in last_findings.lower():
+            found.append(f'the final round of the af task report reports a failed gate '
+                         f'(`{last_findings}`)')
     return found
 
 

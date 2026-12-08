@@ -100,6 +100,25 @@ fn description(block: &str) -> String {
 fn assert_block_is_checked(markdown: &str) {
     let (passed, said) = check_pr_report(&description(markdown));
     assert!(passed, "{said}\n{markdown}");
+    assert_block_shape(markdown);
+}
+
+/// A failed Task's rendered block is well-shaped, and the PR report check refuses its failing
+/// final outcome (#1347).
+fn assert_failed_block_is_refused(markdown: &str) {
+    let (passed, said) = check_pr_report(&description(markdown));
+    assert!(
+        !passed,
+        "expected PR report check to refuse failed task:\n{markdown}"
+    );
+    assert!(
+        said.contains("final round of the af task report did not pass"),
+        "{said}\n{markdown}"
+    );
+    assert_block_shape(markdown);
+}
+
+fn assert_block_shape(markdown: &str) {
     let header = markdown
         .lines()
         .find(|line| line.starts_with("| Round |"))
@@ -571,7 +590,7 @@ fn a_provider_failure_is_counted_with_its_class_and_charge_and_the_provider_stay
         line.contains("author (codex codex-fixture-1/high)") && !line.contains("provider"),
         "{line}"
     );
-    assert_block_is_checked(&markdown);
+    assert_failed_block_is_refused(&markdown);
     assert_private(
         &[&markdown, &value.to_string()],
         &[
@@ -727,7 +746,7 @@ fn a_capacity_failure_without_usage_is_charged_zero_and_reported_as_unknown() {
         markdown.contains("| root.nodes.author | author | codex codex-fixture-1/high | 1 (1 failed) | 0 (+1 unknown) |"),
         "{markdown}"
     );
-    assert_block_is_checked(&markdown);
+    assert_failed_block_is_refused(&markdown);
     assert_private(
         &[&markdown, &value.to_string()],
         &["Selected model", "codex-personal", f.home.to_str().unwrap()],
@@ -832,7 +851,7 @@ fn a_collected_task_keeps_its_unknown_usage_count() {
         markdown.contains(", 1 Attempt's usage unknown</summary>"),
         "{markdown}"
     );
-    assert_block_is_checked(&markdown);
+    assert_failed_block_is_refused(&markdown);
     assert_private(
         &[&markdown, &value.to_string()],
         &["Selected model", "codex-personal", f.home.to_str().unwrap()],
