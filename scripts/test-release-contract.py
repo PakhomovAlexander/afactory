@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline release preflight regressions, with no binary, benchmark or GitHub access."""
+import fcntl
 import hashlib
 import json
 import os
@@ -18,7 +19,9 @@ from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(0, str(ROOT / 'scripts/performance'))
+from release_fixture import fixture_umask  # noqa: E402
 from perflab import contracts, telemetry_lab  # noqa: E402
 from tests import test_workflow as workflow_text  # noqa: E402
 
@@ -29,7 +32,6 @@ I686 = 'i686-unknown-linux-musl'
 
 
 def reviewed_policy():
-    sys.path.insert(0, str(ROOT / 'scripts'))
     import release_policy
     resolver = telemetry_lab.script_module(str(ROOT / 'scripts/test-classes.py'))
     return release_policy.declaration(ROOT, resolver.catalog_bytes)
@@ -68,6 +70,61 @@ def copy_inputs(source, destination):
 
 
 class HostedReleaseDependencies(unittest.TestCase):
+    def test_release_contract_fixtures_with_inherited_umasks(self):
+        cases = (
+            'HostedReleaseDependencies.test_nobuild_release_pr_runs_only_metadata_and_named_summaries',
+            'HarnessRecords.test_preflight_evidence_driver_compares_all_required_features',
+        )
+        # Set the mask before exec and run only the named cases, so this test never recurses.
+        child = """
+import os
+import runpy
+import sys
+import unittest
+
+script, mask, *names = sys.argv[1:]
+inherited = int(mask, 8)
+actual = os.umask(inherited)
+if actual != inherited:
+    raise AssertionError(f'Expected child umask {mask}, got {actual:04o}')
+module = runpy.run_path(script)
+suite = unittest.TestSuite()
+for name in names:
+    case_class, method = name.split('.')
+    case = module[case_class](method)
+
+    def check_restored(case=case):
+        actual = os.umask(inherited)
+        case.assertEqual(actual, inherited, f'{case.id()} leaked umask {actual:04o}')
+
+    case.addCleanup(check_restored)
+    suite.addTest(case)
+sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())
+"""
+        for mask in ('0002', '0077'):
+            with self.subTest(mask=mask):
+                result = subprocess.run(
+                    ['bash', '-c', 'umask "$1" && shift && exec "$@"', 'fixture-umask',
+                     mask, sys.executable, '-I', '-c', child, __file__, mask, *cases],
+                    cwd=ROOT, capture_output=True, text=True, timeout=600)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_disposable_checkout_umask_preserves_stricter_masks_and_restores_on_error(self):
+        for inherited, expected in ((0o002, 0o644), (0o077, 0o600)):
+            with self.subTest(inherited=oct(inherited)), tempfile.TemporaryDirectory() as directory:
+                previous = os.umask(inherited)
+                try:
+                    with self.assertRaisesRegex(RuntimeError, 'fixture failure'), fixture_umask():
+                        path = Path(directory) / 'child-file'
+                        subprocess.run([sys.executable, '-I', '-c',
+                                        'import sys; open(sys.argv[1], "w").close()', str(path)],
+                                       check=True)
+                        self.assertEqual(stat.S_IMODE(path.stat().st_mode), expected)
+                        raise RuntimeError('fixture failure')
+                    self.assertEqual(os.umask(inherited), inherited)
+                finally:
+                    os.umask(previous)
+
     def test_only_resolved_releases_request_exact_harness_validation(self):
         workflows = ROOT / '.github/workflows'
         validate = (workflows / 'validate.yml').read_text()
@@ -148,6 +205,7 @@ class HostedReleaseDependencies(unittest.TestCase):
         self.assertIn('labeled, unlabeled', (workflows / 'ci.yml').read_text())
         self.assertNotIn('nobuild', (workflows / 'pr-report.yml').read_text())
 
+    @fixture_umask()
     def check_nobuild_recipe(self, recipe, scratch, summary):
         records = PREFLIGHT.devrec_records
         root = scratch / 'checkout'
@@ -168,7 +226,6 @@ class HostedReleaseDependencies(unittest.TestCase):
         lock = root / '.af/af.lock'
         lock.parent.mkdir()
         # Use the exact published digests for the fixture's starting pin.
-        sys.path.insert(0, str(ROOT / 'scripts'))
         import release_policy
         shipped_digests = release_policy.PUBLISHED_DIGESTS['0.15.3-rc.3']
         lock.write_text('version = 1\n\n[af]\nversion = "0.15.3-rc.3"\n\n[af.digests]\n'
@@ -416,13 +473,39 @@ else:
         rc4 = '0.15.3-rc.4'
         sign_release(rc4, release_policy.PUBLISHED_DIGESTS[rc4])
         refresh = ['bash', 'scripts/pin-release.sh']
+        version = '0.15.3-rc.5'
+        run([*pin[:-1], '--check-next', version], 1, 'it must pin the newest release')
+        before = lock.read_bytes()
+        git_dir = root / '.git'
+        mode = stat.S_IMODE(git_dir.stat().st_mode)
+        self.assertEqual(mode & 0o022, 0)
+        git_dir.chmod(mode | 0o020)
+        try:
+            run([*refresh, rc4], 1, 'cannot acquire the private checkout lease', environment=signed_env)
+        finally:
+            git_dir.chmod(mode)
+        directory = os.open(git_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            run([*refresh, rc4], 1, 'cannot acquire the private checkout lease', environment=signed_env)
+        finally:
+            os.close(directory)
+        moved = root / 'git-metadata'
+        git_dir.rename(moved)
+        git_dir.symlink_to(moved, target_is_directory=True)
+        try:
+            run([*refresh, rc4], 1, 'cannot acquire the private checkout lease', environment=signed_env)
+        finally:
+            git_dir.unlink()
+            moved.rename(git_dir)
+        self.assertEqual(lock.read_bytes(), before)
+        self.assertFalse((root / '.af/release-checksums' / f'v{rc4}').exists())
         run([*refresh, rc4], environment=signed_env)
         git('add', '.af/af.lock')
         git('commit', '-qm', 'verified outstanding release pin')
         run(pin)
         run([*refresh, rc4], diagnostic=f'already pins af {rc4}', environment=signed_env)
         self.assertEqual(git('status', '--porcelain'), '')
-        version = '0.15.3-rc.5'
         run([*pin[:-1], '--check-next', version])
         before = git('rev-parse', 'HEAD')
         recording_base = before
@@ -1299,7 +1382,32 @@ class HarnessRecords(unittest.TestCase):
 
     def test_preflight_evidence_driver_compares_all_required_features(self):
         driver = ROOT / 'docs/performance-evidence/release-preflight-batch.py'
-        result = subprocess.run([sys.executable, '-I', str(driver), str(ROOT), str(ROOT)],
+        # The driver owns a separate process. Check its mask after each real fixture,
+        # before the next sample can inherit a leaked mask.
+        child = """
+import os
+import runpy
+import sys
+from unittest.mock import patch
+
+sys.argv = sys.argv[1:]
+main = runpy.run_path(sys.argv[0])['main']
+run_case = main.__globals__['run_case']
+inherited = os.umask(0o777)
+os.umask(inherited)
+
+def check_restored(*args, **kwargs):
+    try:
+        return run_case(*args, **kwargs)
+    finally:
+        actual = os.umask(inherited)
+        if actual != inherited:
+            raise AssertionError(f'Evidence driver leaked umask {actual:04o}, expected {inherited:04o}')
+
+with patch.dict(main.__globals__, run_case=check_restored):
+    main()
+"""
+        result = subprocess.run([sys.executable, '-I', '-c', child, str(driver), str(ROOT), str(ROOT)],
                                 capture_output=True, text=True, timeout=180)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         _, *rows = map(json.loads, result.stdout.splitlines())
@@ -1311,6 +1419,9 @@ class HarnessRecords(unittest.TestCase):
         phase = f"isolated_{len(reviewed_policy()['required_features'])}"
         for row in runs:
             self.assertEqual(row[phase]['exit'], 0)
+        for row in runs[:2]:
+            self.assertEqual([(case['case'], case['exit']) for case in row['refusals']],
+                             [('malformed', 1), ('missing', 1)])
         for row in medians:
             self.assertEqual(set(row['median_seconds']), {'plan', phase})
 
