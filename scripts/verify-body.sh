@@ -38,6 +38,7 @@ fi
 usage='usage: scripts/verify.sh [--profile task|fast|full | --gate-config CONFIG.json | --test-plan PLAN.json] [--label LABEL]... [--exclude-release-step STEP]... [--include-release-step STEP]...'
 check_args=(check)
 skip_file=""
+skip_rust=0
 if [[ "$#" -gt 0 ]]; then
   if [[ "$#" -eq 2 && "$1" == --test-plan && -f "$2" ]]; then
     check_args=(check-classes "TEST_PLAN=$2")
@@ -49,9 +50,12 @@ if [[ "$#" -gt 0 ]]; then
   elif [[ "$#" -eq 2 && "$1" == --profile && "$2" == full ]]; then
     check_args=(check)
   elif [[ "$#" -ge 2 && ( ( "$1" == --profile && "$2" == task ) || ( "$1" == --gate-config && -f "$2" ) ) ]]; then
+    is_task_profile=0
     gate_args=()
     if [[ "$1" == --gate-config ]]; then
       gate_args+=(--config "$2")
+    else
+      is_task_profile=1
     fi
     shift 2
     while [[ "$#" -gt 0 ]]; do
@@ -82,7 +86,22 @@ if [[ "$#" -gt 0 ]]; then
     skip_file="$run_dir/skip-release-steps.txt"
     AF_DEVREC_TARGET_DIR="${AF_DEVREC_TARGET_DIR:-$target_dir}" \
       python3 scripts/test-classes.py task-gate ${gate_args[@]+"${gate_args[@]}"} --output "$plan" --skip-steps-output "$skip_file"
-    check_args=(test-build task-gate-check "TEST_PLAN=$plan")
+    non_rust_check=()
+    if [[ -n "${AF_CHECK_CHANGED_FILES_LIST:-}" ]]; then
+      non_rust_check=(--changed-files-env AF_CHECK_CHANGED_FILES_LIST)
+    elif [[ -n "${AF_CHECK_CHANGED_FILES:-}" ]]; then
+      non_rust_check=(--changed-files "$AF_CHECK_CHANGED_FILES")
+    fi
+    if [[ "$is_task_profile" -eq 1 && "${#non_rust_check[@]}" -gt 0 ]] && \
+      python3 scripts/test-classes.py non-rust-only "${non_rust_check[@]}"; then
+      skip_rust=1
+      # Close the warm-check build phase explicitly (ADR-2026-12-10-diff-aware-local-task-gate)
+      # so subsequent Python checks receive the tests deadline while recording NOT RUN.
+      python3 scripts/ci-step.py --stage build rust-build-not-run true
+      check_args=(task-gate-check "TEST_PLAN=$plan")
+    else
+      check_args=(test-build task-gate-check "TEST_PLAN=$plan")
+    fi
   else
     echo "$usage" >&2
     exit 2
@@ -90,10 +109,11 @@ if [[ "$#" -gt 0 ]]; then
 fi
 # Clear inherited Make flag/override channels so ambient MAKEFLAGS cannot override the
 # profile's resolved release-step selection or TEST_PLAN.
-unset MAKEFLAGS GNUMAKEFLAGS MFLAGS MAKEOVERRIDES MAKELEVEL MAKEFILES AF_GATE_SKIP_RELEASE_STEPS
+unset MAKEFLAGS GNUMAKEFLAGS MFLAGS MAKEOVERRIDES MAKELEVEL MAKEFILES AF_GATE_SKIP_RELEASE_STEPS AF_TASK_GATE_SKIP_RUST
 status=0
 AF_WORKSPACE_ROOT="$PWD" CARGO_TARGET_DIR="$target_dir" AF_GATE_NEXTEST_TARGET="$target_dir" \
-  AF_GATE_NEXTEST_RUN="$run_dir" AF_TASK_GATE_SKIP_STEPS_FILE="$skip_file" make "${check_args[@]}" || status=$?
+  AF_GATE_NEXTEST_RUN="$run_dir" AF_TASK_GATE_SKIP_STEPS_FILE="$skip_file" \
+  AF_TASK_GATE_SKIP_RUST="$skip_rust" make "${check_args[@]}" || status=$?
 if [[ -n "${AF_CHECK_REPORT:-}" ]]; then
   report_status=0
   python3 scripts/ci-step.py --finish-tests "$AF_GATE_TEST_REPORT" || report_status=$?

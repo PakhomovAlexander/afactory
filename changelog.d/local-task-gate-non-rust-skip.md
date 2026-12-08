@@ -1,0 +1,1 @@
+- Pass `AF_CHECK_CHANGED_FILES` from `af-runtime` local check dispatch and skip Rust build/fmt/clippy/nextest in `scripts/verify-body.sh --profile task` when all changed files are non-Rust (fail-closed) (#1351).
