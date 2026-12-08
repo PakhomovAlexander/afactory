@@ -1680,7 +1680,7 @@ fn sentence_boundary(
                 c if c.is_whitespace() && edit_clause => after_and(tail),
                 _ => None,
             };
-            if let Some(next) = coordinated.filter(|_| start >= guide_end) {
+            if let Some(mut next) = coordinated.filter(|_| start >= guide_end) {
                 let directive = directive_subject(next);
                 // In a labeled list, a verb can be a filename. Require an
                 // explicit path operand to start an unlabeled clause there.
@@ -1691,14 +1691,25 @@ fn sentence_boundary(
                         edit_verb_tail(directive, true)
                             .map(str::trim_start)
                             .is_some_and(|operand| {
-                                if labeled {
-                                    file_operand(operand).is_ok_and(|(path, _)| {
-                                        looks_like_path(path)
-                                            || operand.starts_with(|c| opens_quote(c, None))
-                                    })
-                                } else {
-                                    !operand.is_empty()
+                                if !labeled {
+                                    return !operand.is_empty();
                                 }
+                                if operand.starts_with(|c| opens_quote(c, None)) {
+                                    return file_operand(operand).is_ok();
+                                }
+                                let token = operand
+                                    .split(|c: char| c.is_whitespace() || c == ',')
+                                    .next()
+                                    .unwrap_or_default();
+                                let explicit = file_operand(token.trim_end_matches(['!', '?']))
+                                    .is_ok_and(|(path, _)| {
+                                        looks_like_path(path.trim_end_matches('.'))
+                                    });
+                                if explicit && token == operand {
+                                    // Strip terminal punctuation only from the coordinated target.
+                                    next = next.trim_end_matches(['!', '?']);
+                                }
+                                explicit
                             })
                     };
                 if is_directive {

@@ -165,9 +165,8 @@ selectors from the Task requirements and Worker instructions.
   `Record test classes in register` to name the same file as the destination of an entry.
   In `Update files register and record to fix typos`, both words name files.
   `Carefully update file register.` still names `register`. You can coordinate directives with
-  labeled and qualified paths, as in `Update file register and edit docs/index.md.` AF parses
-  these coordinated directives and punctuation on labeled clauses in both complete and partial
-  scans.
+  labeled paths and unlabeled targets such as `docs/index.md` or `README`. For example,
+  `Update file register and edit README.` names both files in complete and partial scans.
 - Use `Replace "The reading room opens on Tuesday." with "The reading room opens on Thursday."`,
   `Change "old text…" to "new text…"`, or `Current text:` (also `Old text:`) and `Replacement:`
   with quoted values on the same or adjacent lines. A current-state clause such as

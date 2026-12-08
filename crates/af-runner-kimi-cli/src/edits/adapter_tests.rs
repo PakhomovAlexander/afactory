@@ -1186,6 +1186,24 @@ fn labeled_directives_project_the_same_preimages_in_both_scan_modes() {
                 false,
             ),
             (
+                "Update file register and edit README.",
+                &["register", "README"],
+                None,
+                false,
+            ),
+            (
+                "Update file register and edit README!",
+                &["register", "README"],
+                None,
+                false,
+            ),
+            (
+                "Update file register and edit README?",
+                &["register", "README"],
+                None,
+                false,
+            ),
+            (
                 "Update file register and carefully edit docs/index.md.",
                 &["register", "docs/index.md"],
                 None,

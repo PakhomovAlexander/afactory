@@ -9,7 +9,7 @@ instructions. Successful calls check the digest and text of each requested preim
 on-disk edits and the assigned change note for package calls. Refusal cases check that the
 CLI stays unstarted and the on-disk source stays intact.
 
-## Linux checks
+## Initial Linux checks
 
 - `cargo fmt --all` exited 0.
 - `cargo clippy --workspace --all-targets -- -D warnings` exited 0.
@@ -36,4 +36,37 @@ Markdownlint ran from the local npm cache and exited 0 with zero errors.
 ```sh
 npx --yes markdownlint-cli2@0.22.1 docs/providers.md \
   docs/design/kimi-labeled-directive-verification.md changelog.d/kimi-labeled-document-clauses.md
+```
+
+## Coordinated README regression
+
+The adapter fixture includes `Update file register and edit README.` and the same directive
+ending in `!` or `?`. In both scan modes, it checks that `register` and `README` are presented
+with their expected digest and text and that both edits reach disk.
+
+The targeted nextest command exited 0.
+
+```sh
+cargo nextest run --workspace --locked --profile ci \
+  -E 'binary_id(af-runner-kimi-cli) & test(labeled_directives_project_the_same_preimages_in_both_scan_modes)'
+```
+
+```text
+    Starting 1 test across 1 binary (51 tests and 69 binaries skipped)
+        PASS [   0.730s] (1/1) af-runner-kimi-cli edits::adapter_tests::labeled_directives_project_the_same_preimages_in_both_scan_modes
+     Summary [   0.730s] 1 test run: 1 passed, 51 skipped
+```
+
+The Kimi binary selection also exited 0, including both 5,050-file fixtures.
+
+```sh
+cargo nextest run --workspace --locked --profile ci -E 'binary_id(af-runner-kimi-cli)'
+```
+
+```text
+    Starting 51 tests across 1 binary (1 test and 69 binaries skipped)
+        PASS [   0.640s] (19/51) af-runner-kimi-cli edits::adapter_tests::captured_kimi_request_applies_existing_edit_and_bound_note_in_one_reply
+        PASS [   0.368s] (27/51) af-runner-kimi-cli edits::adapter_tests::report_help_calibration_on_5050_files_changes_one_line_with_an_offline_reply
+        PASS [   0.871s] (29/51) af-runner-kimi-cli edits::adapter_tests::labeled_directives_project_the_same_preimages_in_both_scan_modes
+     Summary [   3.650s] 51 tests run: 51 passed, 1 skipped
 ```
