@@ -56,9 +56,13 @@ absent, is not refused: when the Task report block is well formed, the descripti
 FILE with the text between the lines markers replaced by the rendered block (the markers and every
 other byte kept), or, without the markers, with the block inserted after a blank line right after
 the report's end marker (at the end of a description without one), and the check passes. A block
-that matches writes nothing. A bad Task report block or quarantine block, more than one lines
-block, or a marker without its pair still fails as without the flag, and writes nothing. The workflow writes FILE
-back as the description; this script calls no API itself.
+that matches writes nothing. Missing What or Why prose, a bad Task report block or quarantine
+block, more than one lines block, or a marker without its pair still fails as without the flag,
+and writes nothing. The workflow writes FILE back as the description; this script calls no API
+itself.
+
+Non-exempt descriptions also need visible prose under both `## What` and `## Why`.
+An empty section or one containing only the template's HTML guidance does not pass.
 
 The workflow runs this script as the base branch holds it, on `pull_request_target`, so a pull
 request can change neither the check nor the workflow that runs it (ADR-0142).
@@ -72,6 +76,8 @@ request can change neither the check nor the workflow that runs it (ADR-0142).
 """
 import argparse
 from collections import Counter
+from html import unescape
+from html.parser import HTMLParser
 import importlib.util
 import json
 import os
@@ -99,7 +105,7 @@ COMMENT = re.compile(r'<!--.*?(?:-->|$)', re.DOTALL)
 FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
 # The blocks that end a paragraph (CommonMark 0.31): an ATX heading, a setext heading's
 # underline, a thematic break and a list item; fences and HTML blocks are matched apart.
-ATX = re.compile(r'^ {0,3}#{1,6}(?:[ \t]|$)')
+ATX = re.compile(r'^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)')
 SETEXT = re.compile(r'^ {0,3}(?:=+|-+)[ \t]*$')
 THEMATIC = re.compile(r'^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$')
 LIST_ITEM = re.compile(r'^ {0,3}([-+*]|(\d{1,9})[.)])(?:[ \t]+(\S?)|$)')
@@ -142,6 +148,8 @@ QUARANTINE_BEGIN = '<!-- af-pr-quarantine:v1 -->'
 QUARANTINE_END = '<!-- /af-pr-quarantine -->'
 EXEMPT_AUTHORS = {'dependabot[bot]'}
 EXEMPT_BRANCH_PREFIX = 'release/'
+AFL_PUBLICATION_BRANCH_PREFIX = 'af-publication/'
+AFL_REPORT_MARKER = '<!-- afl-run-report@1 '
 HOW = ('Run `af task report TASK_ID...` for the af Tasks that made this change (from the '
        'repository, with the same --state if you used one) and paste its whole output, both '
        'markers included, into the "af task report" section of the description.')
@@ -521,6 +529,91 @@ def is_pipeline_line(line):
     return bool(PIPELINE.match(line.strip())) or line.strip() == UNKNOWN_PIPELINE
 
 
+LINK_DEF = re.compile(r'^[ \t]{0,3}\[[^\]]+\]:[ \t]*\S')
+INLINE_IMAGE = re.compile(r'!\[[^\]]*\](?:\([^)]*\)|\[[^\]]*\])')
+INLINE_LINK = re.compile(r'\[([^\]]*)\](?:\([^)]*\)|\[[^\]]*\])')
+SETEXT_UNDERLINE = re.compile(r'^[ \t]{0,3}(=+|-+)[ \t]*$')
+LIST_MARKER = re.compile(r'^(?:[ \t]*>[ \t]?)*[ \t]*(?:[-+*]|\d{1,9}[.)])(?:[ \t]+\[[ xX]\])?(?:[ \t]+|$)')
+
+
+class _HtmlProseParser(HTMLParser):
+    """Collect visible text nodes from HTML block lines across multi-line tags and comments."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.has_prose = False
+
+    def handle_data(self, data):
+        if any(char.isalnum() for char in data):
+            self.has_prose = True
+
+
+def _visible_prose(text):
+    """Return whether rendered Markdown inline text contains visible alphanumeric prose."""
+    if LINK_DEF.match(text):
+        return False
+    # Strip leading list / GitHub task-list markers (e.g. `- [x]`, `1. [X]`, `1.`).
+    text = LIST_MARKER.sub('', text)
+    # Strip inline HTML tags and comments, then images (excluding alt text) and link destinations.
+    for kind, start, end in reversed(list(inline(text))):
+        if kind == 'html':
+            text = text[:start] + text[end:]
+    text = INLINE_IMAGE.sub('', text)
+    text = INLINE_LINK.sub(r'\1', text)
+    return any(char.isalnum() for char in unescape(text))
+
+
+def section_problems(body):
+    """Require visible prose in the level-two What and Why sections."""
+    lines = body.splitlines()
+    commented = set()
+    code, raw, spanned, shown = unrendered(lines, commented)
+    required = {'What': False, 'Why': False}
+    section = None
+    skip_next = False
+    html_parser = None
+    for n, (original, line) in enumerate(zip(lines, shown)):
+        if skip_next:
+            skip_next = False
+            continue
+        if n in code or n in raw or n in spanned:
+            html_parser = None
+            continue
+        if original.strip() in (BEGIN, LINES_BEGIN, QUARANTINE_BEGIN):
+            section = None
+            html_parser = None
+        elif ATX.match(original) and (heading := ATX.match(line)):
+            html_parser = None
+            if len(heading[1]) <= 2:
+                title = re.sub(r'(?:^|[ \t]+)#+[ \t]*$', '', heading[2] or '').strip()
+                section = title if heading[1] == '##' and title in required else None
+        elif (line.strip() and n + 1 < len(lines)
+              and (n + 1) not in (code | raw | spanned)
+              and (underline := SETEXT_UNDERLINE.match(shown[n + 1]))):
+            # Setext heading: `===` is level 1, `---` is level 2; do not count its title as prose.
+            html_parser = None
+            level = 1 if underline[1][0] == '=' else 2
+            title = line.strip()
+            section = title if level == 2 and title in required else None
+            skip_next = True
+        elif section and not required[section]:
+            if line:
+                html_parser = None
+                required[section] = _visible_prose(line)
+            elif not original.strip():
+                html_parser = None
+            elif n not in commented:
+                # Rendered HTML block: parse statefully across lines for multi-line tags/comments.
+                if html_parser is None:
+                    html_parser = _HtmlProseParser()
+                html_parser.feed(original + '\n')
+                required[section] = html_parser.has_prose
+        else:
+            html_parser = None
+    return [f'add visible prose under `## {title}`' for title, present in required.items()
+            if not present]
+
+
 def problems(body):
     """What is missing from `body`, as messages; an empty list passes."""
     lines = (body or '').splitlines()
@@ -827,6 +920,19 @@ def exemption(event):
     return None
 
 
+def afl_publication_section_exempt(event, body):
+    """Signed AFL publication PRs carry a publisher-signed body prefix and cannot add What/Why
+    sections without invalidating the signed envelope (checked by check-afl-pr-report.py)."""
+    pull = (event or {}).get('pull_request') or {}
+    head = pull.get('head') or {}
+    branch = head.get('ref') or ''
+    head_repo = (head.get('repo') or {}).get('full_name') or ''
+    base_repo = ((pull.get('base') or {}).get('repo') or {}).get('full_name') or ''
+    return (branch.startswith(AFL_PUBLICATION_BRANCH_PREFIX)
+            and bool(head_repo) and head_repo == base_repo
+            and AFL_REPORT_MARKER in (body or ''))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     source = parser.add_mutually_exclusive_group()
@@ -848,7 +954,7 @@ def main(argv=None):
         parser.error('--refresh-into renders the block from the commits: drop --no-diff')
     if args.refresh_into and args.body is not None and not args.diff:
         parser.error('--refresh-into with --body needs the commits: give --diff BASE HEAD')
-    base = head = None
+    base = head = event = None
     if args.body is not None:
         # Read as written, `\r\n` included: a refreshed description keeps its line endings.
         with open(args.body, encoding='utf-8', newline='') as file:
@@ -874,6 +980,10 @@ def main(argv=None):
         print(f'af task report: {problem}', file=sys.stderr)
     if found:
         print(f'af task report: {HOW}', file=sys.stderr)
+    skip_sections = afl_publication_section_exempt(event, body)
+    sections_found = [] if skip_sections else section_problems(body)
+    for problem in sections_found:
+        print(f'PR description: {problem}', file=sys.stderr)
     expected, lines_found = None, []
     if base and head and not args.no_diff:
         tool = pr_lines()
@@ -897,10 +1007,11 @@ def main(argv=None):
     if not quarantine_found:
         quarantine_found = quarantine_problems(body, compared, wanted)
     if args.refresh_into and lines_found and expected is not None and not found \
-            and not quarantine_found:
+            and not quarantine_found and not sections_found:
         refreshed = refresh(body, expected)
-        # The refreshed description passes both checks before it is written, or it is not.
+        # The replacement must keep the prose and report visible and render the new block.
         if refreshed is not None and not problems(refreshed) \
+                and (skip_sections or not section_problems(refreshed)) \
                 and not lines_problems(refreshed, expected):
             absent = markers(body.splitlines(), LINES_BEGIN, LINES_END) == ([], [])
             with open(args.refresh_into, 'w', encoding='utf-8', newline='') as file:
@@ -915,7 +1026,7 @@ def main(argv=None):
                            + ('the check replaces only the text between one pair of lines added '
                               'markers, or inserts the block where the description has none'
                               if refreshed is None else
-                              'the block written into it would not render as text there'))
+                              'the resulting description would not pass the checks'))
     if not lines_found:
         print('lines added: the description carries one well-formed block'
               + ('; the figures match the pull request\'s commits' if expected is not None
@@ -947,7 +1058,7 @@ def main(argv=None):
         print(f'test quarantine: {problem}', file=sys.stderr)
     if quarantine_found:
         print(f'test quarantine: {quarantine.HOW}', file=sys.stderr)
-    return 1 if found or lines_found or quarantine_found else 0
+    return 1 if found or lines_found or quarantine_found or sections_found else 0
 
 
 if __name__ == '__main__':

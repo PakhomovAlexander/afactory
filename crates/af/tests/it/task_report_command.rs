@@ -91,7 +91,8 @@ fn check_pr_report(body: &str) -> (bool, String) {
 /// A pull request description around `block`, as the template lays it out.
 fn description(block: &str) -> String {
     format!(
-        "## What\n\nPaginate.\n\n## af task report\n\n{block}\n## Checklist\n\n- [x] `make check` passes locally.\n"
+        "## What\n\nPaginate.\n\n## Why\n\nLarge listings time out.\n\n## af task report\n\n\
+         {block}\n## Checklist\n\n- [x] `make check` passes locally.\n"
     )
 }
 

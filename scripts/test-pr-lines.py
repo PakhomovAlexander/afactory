@@ -14,6 +14,7 @@ SCRIPTS = Path(__file__).resolve().parent
 TOOL = SCRIPTS / 'pr-lines.py'
 CHECK = SCRIPTS / 'check-pr-report.py'
 REPORT = (SCRIPTS.parent / 'fixtures' / 'task-report' / 'report.md').read_text(encoding='utf-8')
+INTRO = '## What\n\nUpdate the files.\n\n## Why\n\nExercise line counts.\n\n## af task report\n\n'
 
 
 def load():
@@ -377,7 +378,7 @@ class Repository(unittest.TestCase):
                 body = self.run_tool('--base', base).stdout
                 self.assertIn(lines.escape(name + ' (file2)'), body)
                 self.assertIsNone(lines.parse(body.splitlines()[1:-1])[1])
-                code, said = self.check(REPORT + '\n' + body, '--diff', base, 'HEAD')
+                code, said = self.check(INTRO + REPORT + '\n' + body, '--diff', base, 'HEAD')
                 self.assertEqual(code, 0, said)
 
     def test_crate_rename_binary_inline_tests_and_escaped_names_through_git(self):
@@ -399,7 +400,7 @@ class Repository(unittest.TestCase):
         rendered = self.run_tool('--base', 'main').stdout
         self.assertIn('&#8627;&#32;雪a&#124;b&#38;&#60;x&#62;&#96;&#42;&#95;&#91;q&#93;&#92;&#9;&#10;', rendered)
         self.assertIsNone(lines.parse(rendered.splitlines()[1:-1])[1])
-        code, said = self.check(REPORT + '\n' + rendered, '--diff', 'main', 'HEAD')
+        code, said = self.check(INTRO + REPORT + '\n' + rendered, '--diff', 'main', 'HEAD')
         self.assertEqual(code, 0, said)
 
     def test_the_tool_prints_the_block_and_json(self):
@@ -445,7 +446,7 @@ class Repository(unittest.TestCase):
         reordered = '\n'.join(rows[:9] + rows[9:12][::-1] + rows[12:]) + '\n'
         self.assertNotEqual(reordered, right)
         stale = right.replace('main | +121/−1', 'main | +120/−1')
-        body = lambda block: ('## What\n\nX.\n\n## af task report\n\n' + REPORT
+        body = lambda block: (INTRO + REPORT
                               + '\n## Lines added\n\n' + block + '\n')
         code, said = self.check(body(right), '--diff', 'main', 'feature')
         self.assertEqual(code, 0, said)
