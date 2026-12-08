@@ -144,6 +144,7 @@ pub(crate) fn worker(args: WorkerArgs) -> std::result::Result<i32, String> {
             );
         }
     };
+    crate::umask_guard::ensure_non_group_writable_umask()?;
     let profile = profile(&context)?;
     let presence = WorkerPresence {
         schema: WorkerVersion::V1,

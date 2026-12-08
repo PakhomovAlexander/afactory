@@ -670,6 +670,7 @@ pub(super) fn run(
         Identity, execute_stage, read_candidate, read_gate,
     };
 
+    crate::umask_guard::ensure_non_group_writable_umask()?;
     let profile = profile(context)?;
     let call_error = |failure| diagnostic(context, failure);
     let (presence, mut status) = Client::with(&profile, None, |client| {
