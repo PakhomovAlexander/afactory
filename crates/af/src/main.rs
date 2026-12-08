@@ -1304,7 +1304,9 @@ fn collects_after_run(command: &cli::Command) -> bool {
             cli::TaskCommand::Start { execute: true, .. }
                 | cli::TaskCommand::Run { detach: false, .. }
         ),
-        cli::Command::Scenario { .. } | cli::Command::Ant { .. } => runs_task_work(command),
+        cli::Command::Scenario { .. } | cli::Command::Ant { .. } | cli::Command::Cluster(_) => {
+            runs_task_work(command)
+        }
         _ => false,
     }
 }

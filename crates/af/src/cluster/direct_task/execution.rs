@@ -673,6 +673,7 @@ pub(super) fn run(
     crate::umask_guard::ensure_non_group_writable_umask()?;
     let profile = profile(context)?;
     let call_error = |failure| diagnostic(context, failure);
+    crate::storage::ensure_worker_disk_floor()?;
     let (presence, mut status) = Client::with(&profile, None, |client| {
         let presence = client.registered_direct_worker(worker, epoch)?;
         let status = client

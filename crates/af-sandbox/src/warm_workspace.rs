@@ -125,6 +125,9 @@ impl WorkspaceInUse {
             .open(root.join(WORKSPACE_LOCK))?;
         let lock = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockShared)
             .map_err(|(_, errno)| WorkspaceError::new(WorkspaceErrorKind::Io, errno.to_string()))?;
+        // Record a durable last-use timestamp on workspace acquisition so read-only reuse
+        // refreshes the recency shield checked under the exclusive removal lock (#1340).
+        let _ = lock.set_modified(std::time::SystemTime::now());
         Ok(Self { _lock: lock })
     }
 }

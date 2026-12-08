@@ -2728,3 +2728,168 @@ fn a_held_warm_key_is_refused_at_eviction_and_an_evicted_one_leaves_its_cause() 
     let after = inventory(&layout.roots, Detail::Tasks);
     assert!(after.entries.iter().all(|entry| entry.path != key));
 }
+
+#[test]
+fn floor_warm_recovery_selects_only_eligible_warm_caches_on_deficient_volumes() {
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+    let now_ms = 10 * DAY_MS;
+    let old = now_ms - 2 * DAY_MS;
+    let older = now_ms - 5 * DAY_MS;
+    let recent = now_ms - 10 * 60 * 1000;
+    let make = |kind: Kind, path: &str, bytes: u64, used: u64, in_use: Option<&str>| Entry {
+        kind,
+        path: PathBuf::from(path),
+        task_id: None,
+        bytes,
+        last_use_unix_ms: used,
+        in_use: in_use.map(str::to_owned),
+        reason: None,
+        directory: None,
+        segment_id: None,
+        state: None,
+        identity: None,
+        found: None,
+        too_deep: false,
+        unmeasurable: None,
+    };
+    let entries = vec![
+        make(Kind::Task, "/tight/task-1", 500, older, None),
+        make(Kind::Campaign, "/tight/campaign-1", 500, older, None),
+        make(Kind::Version, "/tight/v0.15.3", 500, older, None),
+        make(Kind::WarmKey, "/healthy/warm-old", 900, older, None),
+        make(
+            Kind::WarmKey,
+            "/tight/warm-locked",
+            900,
+            older,
+            Some("active"),
+        ),
+        make(Kind::WarmKey, "/tight/warm-recent", 900, recent, None),
+        make(Kind::Workspace, "/tight/ws-old", 300, old, None),
+        make(Kind::WarmKey, "/tight/warm-oldest", 400, older, None),
+        make(
+            Kind::WarmKey,
+            "/tight/warm-newest-idle",
+            600,
+            old,
+            Some(NEWEST_WARM_KEY),
+        ),
+    ];
+    let deficient = BTreeSet::from([2u64]);
+    let dev_of = |p: &Path| {
+        if p.starts_with("/tight") {
+            Some(2)
+        } else {
+            Some(1)
+        }
+    };
+    let selected = select_floor_warm_candidates(&entries, now_ms, Some(&deficient), dev_of);
+    let paths: Vec<&str> = selected
+        .iter()
+        .map(|entry| entry.path.to_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "/tight/warm-oldest",
+            "/tight/ws-old",
+            "/tight/warm-newest-idle",
+        ]
+    );
+}
+
+#[test]
+fn floor_warm_eviction_uses_registered_warm_root_from_entry_path() {
+    let layout = layout();
+    let registered_warm_root = layout.root.join("registered/task-build-cache");
+    private_dir(&registered_warm_root);
+    let project_name = hex('a');
+    let toolchain_name = hex('1');
+    let project_dir = registered_warm_root.join(&project_name);
+    private_dir(&project_dir);
+    let key_dir = project_dir.join(&toolchain_name);
+    private_dir(&key_dir);
+    private_dir(&key_dir.join("cargo_target"));
+    std::fs::write(key_dir.join("cargo_target/blob"), vec![1_u8; 4096]).unwrap();
+    std::fs::write(key_dir.join(af_sandbox::KEY_LOCK), b"").unwrap();
+    age(&key_dir, Duration::from_secs(7200));
+
+    let identity = af_sandbox::Identity::of(&key_dir).unwrap();
+    let entry = Entry {
+        kind: Kind::WarmKey,
+        path: key_dir.clone(),
+        task_id: None,
+        bytes: 4096,
+        last_use_unix_ms: 0,
+        in_use: None,
+        reason: None,
+        directory: None,
+        segment_id: None,
+        state: None,
+        identity: Some(identity),
+        found: None,
+        too_deep: false,
+        unmeasurable: None,
+    };
+    let stock = Inventory::default();
+    let policy = policy(1 << 30);
+
+    // `roots.warm` does not contain `key_dir`; eviction must derive the registered root
+    // from `entry.path`, remove the key, and record the eviction under that root.
+    let result = evict_with_recency(&layout.roots, &policy, &stock, &entry, true);
+    assert!(result.is_ok(), "eviction failed: {result:?}");
+    assert!(!key_dir.exists(), "registered warm key should be removed");
+    assert!(
+        !layout.roots.warm.join(&project_name).exists(),
+        "current roots.warm must remain untouched"
+    );
+}
+
+#[test]
+fn floor_workspace_eviction_uses_registered_workspace_root_from_entry_path() {
+    let layout = layout();
+    let registered_ws_root = layout.root.join("registered/workspaces");
+    private_dir(&registered_ws_root);
+    let ws_name = format!("ws-{}", hex('b'));
+    let ws_dir = registered_ws_root.join(&ws_name);
+    private_dir(&ws_dir);
+    std::fs::write(ws_dir.join("tree.bin"), vec![2_u8; 4096]).unwrap();
+    std::fs::write(ws_dir.join("workspace.lock"), b"").unwrap();
+    age(&ws_dir, Duration::from_secs(7200));
+
+    let identity = af_sandbox::Identity::of(&ws_dir).unwrap();
+    let entry = Entry {
+        kind: Kind::Workspace,
+        path: ws_dir.clone(),
+        task_id: None,
+        bytes: 4096,
+        last_use_unix_ms: 0,
+        in_use: None,
+        reason: None,
+        directory: None,
+        segment_id: None,
+        state: None,
+        identity: Some(identity),
+        found: None,
+        too_deep: false,
+        unmeasurable: None,
+    };
+    let stock = Inventory::default();
+    let policy = policy(1 << 30);
+
+    // `roots.workspaces` does not contain `ws_dir`; eviction must anchor removal at the
+    // registered workspace root instead of treating it as an external Task Store.
+    let result = evict_with_recency(&layout.roots, &policy, &stock, &entry, true);
+    assert!(result.is_ok(), "eviction failed: {result:?}");
+    let (freed, started, left) = result.unwrap();
+    assert!(freed > 0, "registered workspace removal should free bytes");
+    assert!(
+        started.is_some(),
+        "removal should report measured start size"
+    );
+    assert!(
+        left.is_empty(),
+        "registered workspace should leave no files"
+    );
+    assert!(!ws_dir.exists(), "registered workspace should be removed");
+}
