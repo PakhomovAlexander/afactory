@@ -1,0 +1,676 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use afl_ir::Opcode;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{Mock, Mode, Object, Result, fail, values};
+
+use super::{
+    Execution, FailureCode, Lanes, StepResult, Stop, denied, failed, list, number, object,
+    select_result, text,
+};
+
+/// The remote schedules effects at dispatch, independently of the caller's receipt.
+pub(super) struct Connector {
+    seed: u64,
+    faults: bool,
+    mutations: BTreeMap<String, Vec<Mutation>>,
+}
+
+struct Mutation {
+    operation: String,
+    args: Object,
+    response: Option<Value>,
+    commit_at: u64,
+}
+
+enum Reconciliation {
+    Committed { response: Option<Value>, at: u64 },
+    Absent,
+    AmbiguousEffect,
+}
+
+impl Connector {
+    pub(super) fn new(seed: u64, faults: bool) -> Self {
+        Self {
+            seed,
+            faults,
+            mutations: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn commits(&self, now: u64) -> u64 {
+        self.mutations
+            .values()
+            .flatten()
+            .filter(|mutation| mutation.commit_at <= now)
+            .count() as u64
+    }
+
+    fn dispatch(&mut self, frame: &str, mutation: Mutation, timed_out: bool) {
+        if timed_out && !self.allow_late_completion(frame) {
+            // This remote schedule confirms cancellation before commit.
+            return;
+        }
+        // Deliberately do not deduplicate here. A scheduler that dispatches again
+        // while the first request can still commit must be visible to the oracle.
+        self.mutations
+            .entry(frame.into())
+            .or_default()
+            .push(mutation);
+    }
+
+    fn allow_late_completion(&self, frame: &str) -> bool {
+        if !self.faults {
+            return false;
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"afl/sim-ambiguous-completion@1");
+        hash.update(self.seed.to_be_bytes());
+        hash.update(frame);
+        hash.finalize()[0] < 128
+    }
+
+    fn reconcile(&self, frame: &str, operation: &str, args: &Object, now: u64) -> Reconciliation {
+        match self.mutations.get(frame).map(Vec::as_slice) {
+            None => Reconciliation::Absent,
+            Some([mutation])
+                if mutation.operation == operation
+                    && mutation.args == *args
+                    && mutation.commit_at <= now =>
+            {
+                Reconciliation::Committed {
+                    response: mutation.response.clone(),
+                    at: mutation.commit_at,
+                }
+            }
+            Some(_) => Reconciliation::AmbiguousEffect,
+        }
+    }
+}
+
+impl Execution<'_> {
+    pub(super) async fn call(
+        &mut self,
+        op: &Opcode,
+        scope: &Object,
+        frame: &str,
+    ) -> StepResult<Value> {
+        let grace = self.arm_time_left()?;
+        let operands = &op.operands;
+        let operation = text(&operands["operation"]);
+        let args = self.values(&operands["args"], scope, &op.path)?;
+        let mock = self.mock(frame)?;
+        validate_call(mock, frame, &args, grace.is_some())?;
+        let agent = operands["harness"] == "afl-harness@1";
+        let mutable = afl_ir::is_remote_mutation(operation);
+        let timing = &operands["timing"];
+        let timeout = number(&timing["timeout_ms"]);
+        let latency = mock.latency_ms.unwrap_or(0);
+        let capped = grace.map_or(timeout, |grace| grace.min(timeout));
+        // An absent mutation mock with a latency models a dispatched request
+        // whose response was not observed. Without a schedule it never dispatches.
+        let missing = grace.is_some() && mock.present == Some(false);
+        if mutable && missing && mock.latency_ms.is_none() && mock.error.is_none() {
+            return Err(self.optional_absent(frame));
+        }
+        let optional_read = !mutable && grace.is_some();
+        let reconcile_timeout = number(&timing["reconcile_timeout_ms"]);
+        let reconcilable = mutable && reconcile_timeout > 0;
+        let cancel_grace = number(&timing["cancel_grace_ms"]);
+        let lose_completion =
+            reconcilable && self.shared.borrow().connector.allow_late_completion(frame);
+        let retries = number(&timing["retries"]);
+
+        // Keep the raw fixture response until the caller actually observes it.
+        let response = (!missing).then(|| mock.value.clone().unwrap_or_else(|| json!(mock.fields)));
+        self.check_call_start(agent, latency.min(capped))?;
+        let endorsed = &operands["endorse_with"];
+        let verified_paths = if let Some(trust) = self.trust
+            && matches!(operation, "@af/git@1.open_pr@1" | "@af/git@1.merge@1")
+        {
+            if endorsed.is_null() {
+                return Err(denied(
+                    "E0401",
+                    "signed mutation requires authenticated approval",
+                ));
+            }
+            Some(super::cumulative_diff::checked_paths(
+                trust,
+                self.case.cumulative_diff_proofs.as_ref(),
+                &args,
+            )?)
+        } else if !operands["protected_path_policy"].is_null() {
+            return Err(denied(
+                "E0401",
+                "signed path policy requires authenticated approval",
+            ));
+        } else {
+            None
+        };
+        if !endorsed.is_null() {
+            let receipt = super::eval(endorsed, scope, frame)?;
+            let receipt_id = receipt["$receipt"]
+                .as_str()
+                .ok_or_else(|| denied("E0506", "invalid decision receipt"))?;
+            let mut shared = self.shared.borrow_mut();
+            let Some(receipt) = shared.receipts.get_mut(receipt_id) else {
+                return Err(denied("E0506", "unknown decision receipt"));
+            };
+            if !optional_read || (!missing && latency <= capped) {
+                afl_ir::trust::check_protected_paths(
+                    op,
+                    &receipt.authority,
+                    verified_paths.as_deref(),
+                )
+                .map_err(|error| denied("E0401", error))?;
+                if let Some(paths) = &verified_paths
+                    && let Some(claimed) = args.get("changed_paths").and_then(Value::as_array)
+                {
+                    let claimed = claimed
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<BTreeSet<_>>();
+                    if claimed.into_iter().ne(paths.iter().map(String::as_str)) {
+                        return Err(denied(
+                            "E0401",
+                            "consumer paths differ from verified cumulative paths",
+                        ));
+                    }
+                }
+                receipt.consume(
+                    operation,
+                    &super::authority::consumer_arguments(&operands["args"], "ty", &args)?,
+                )?;
+                shared.report.counts.receipts_consumed += 1;
+                drop(shared);
+                self.event(frame, "receipt_consumed");
+            }
+        }
+        for attempt in 0..=retries {
+            let remaining = self.arm_time_left()?;
+            let capped = remaining.map_or(timeout, |grace| grace.min(timeout));
+            let timed_out = latency > capped;
+            let wait = latency.min(capped);
+            let optional_absent = optional_read
+                && (missing || timed_out && (attempt == retries || remaining == Some(capped)));
+            self.check_call_start(agent, wait)?;
+            let cost = if agent {
+                let cost = self
+                    .costs
+                    .ceiling(args.get("provider").and_then(Value::as_str))?;
+                self.shared
+                    .borrow_mut()
+                    .ledger
+                    .reserve(self.limits()["max_cost_usd"].as_u64(), cost)?;
+                Some(cost)
+            } else {
+                None
+            };
+            {
+                let mut shared = self.shared.borrow_mut();
+                shared.report.counts.effect_calls += 1;
+                shared.report.counts.agent_attempts += u64::from(agent);
+            }
+            self.event(frame, "call_started");
+
+            if mutable && !optional_absent && mock.error.is_none() {
+                let commit_at = self
+                    .clock
+                    .boot
+                    .checked_add(latency)
+                    .ok_or_else(|| fail("E0803", "remote commit time overflow"))?;
+                self.shared.borrow_mut().connector.dispatch(
+                    frame,
+                    Mutation {
+                        operation: operation.into(),
+                        args: args.clone(),
+                        response: response.clone(),
+                        commit_at,
+                    },
+                    timed_out,
+                );
+            }
+
+            self.call_time(wait).await?;
+            if let Some(cost) = cost
+                && !timed_out
+                && !optional_absent
+            {
+                self.shared.borrow_mut().ledger.settle(cost);
+            }
+            if cost.is_some()
+                && let Some(limit) = self.limits()["max_cost_usd"].as_u64()
+            {
+                let percent = self.shared.borrow().ledger.percent(limit);
+                self.pause_for_budget(&op.path, scope).await?;
+                self.fire_hooks("on_budget_threshold", "", Some(percent))
+                    .await?;
+            }
+            if optional_absent {
+                return Err(self.optional_absent(frame));
+            }
+
+            let (error, needs_reconciliation) = if timed_out {
+                self.event(frame, "call_timed_out");
+                let cancellation = self.call_time(cancel_grace).await;
+                if mutable && !reconcilable {
+                    return Err(ambiguous(frame));
+                }
+                cancellation?;
+                (
+                    failed(
+                        FailureCode::Connector("E0702".into()),
+                        format!("{frame}: call timed out"),
+                    ),
+                    reconcilable,
+                )
+            } else if mutable && missing && mock.error.is_none() {
+                self.event(frame, "remote_committed");
+                self.event(frame, "completion_lost");
+                if !reconcilable {
+                    return Err(ambiguous(frame));
+                }
+                (ambiguous(frame), true)
+            } else if let Some(code) = &mock.error {
+                self.event(frame, "call_failed");
+                let detail = format!("{frame}: mock returned an error");
+                if is_diagnostic_code(code) {
+                    return Err(denied(code, detail));
+                }
+                let error = failed(FailureCode::Connector(code.clone()), detail);
+                if code == "non_retryable" {
+                    return Err(error);
+                }
+                (error, reconcilable && attempt < retries)
+            } else {
+                if mutable {
+                    self.event(frame, "remote_committed");
+                }
+                if !lose_completion {
+                    let result = output(
+                        response.expect("observed response"),
+                        operands,
+                        frame,
+                        self.suite.mocks_mode,
+                    )?;
+                    self.event(frame, "call_completed");
+                    return Ok(result);
+                }
+                self.event(frame, "completion_lost");
+                (ambiguous(frame), true)
+            };
+
+            if needs_reconciliation {
+                self.check_call_start(false, reconcile_timeout)?;
+                self.event(frame, "reconcile_started");
+                self.call_time(reconcile_timeout).await?;
+                let reconciliation = self.shared.borrow().connector.reconcile(
+                    frame,
+                    operation,
+                    &args,
+                    self.clock.boot,
+                );
+                match reconciliation {
+                    Reconciliation::Committed { response, at } => {
+                        if timed_out {
+                            self.event_at(frame, "remote_committed", at);
+                        }
+                        let Some(response) = response else {
+                            self.event(frame, "remote_ambiguous");
+                            return Err(ambiguous(frame));
+                        };
+                        let result = output(response, operands, frame, self.suite.mocks_mode)?;
+                        self.shared.borrow_mut().report.counts.fault_reconciliations += 1;
+                        self.event(frame, "remote_reconciled");
+                        return Ok(result);
+                    }
+                    Reconciliation::Absent => {
+                        self.event(frame, "remote_absent");
+                        if missing {
+                            return Err(self.optional_absent(frame));
+                        }
+                    }
+                    Reconciliation::AmbiguousEffect => {
+                        self.event(frame, "reconcile_timed_out");
+                        let cancellation = self.call_time(cancel_grace).await;
+                        self.event(frame, "remote_ambiguous");
+                        return select_result(Err(ambiguous(frame)), cancellation);
+                    }
+                }
+            }
+            if attempt == retries {
+                return Err(error);
+            }
+            let remaining = self.arm_time_left()?;
+            self.check_call_start(agent, wait)?;
+            self.event(frame, "retry_backoff");
+            let backoff = number(&timing["retry_backoff_ms"]);
+            let elapsed = remaining.map_or(backoff, |grace| grace.min(backoff));
+            self.call_time(elapsed).await?;
+            if remaining == Some(elapsed) {
+                return Err(self.optional_absent(frame));
+            }
+        }
+        unreachable!("at least one call attempt")
+    }
+
+    fn check_call_start(&self, agent: bool, elapsed: u64) -> StepResult<()> {
+        self.check_limits()?;
+        if agent && self.shared.borrow().report.counts.agent_attempts >= self.agent_attempt_limit()
+        {
+            return Err(denied("E0701", "agent attempt bound exceeded"));
+        }
+        if elapsed > 0
+            && let Some((0, key)) = self.call_budget()
+        {
+            return Err(denied("E0701", format!("{key} exceeded")));
+        }
+        Ok(())
+    }
+
+    fn call_budget(&self) -> Option<(u64, &'static str)> {
+        let limits = self.limits();
+        [
+            ("max_wall_ms", self.clock.boot),
+            ("max_active_wall_ms", self.clock.active),
+        ]
+        .into_iter()
+        .map(|(key, used)| (limits[key].as_u64().unwrap_or(0).saturating_sub(used), key))
+        .min_by_key(|(remaining, _)| *remaining)
+    }
+
+    async fn call_time(&mut self, elapsed: u64) -> StepResult<()> {
+        self.check_limits()?;
+        if let Some((remaining, key)) = self.call_budget()
+            && elapsed > remaining
+        {
+            self.advance(remaining, true).await?;
+            return Err(denied("E0701", format!("{key} exceeded")));
+        }
+        self.advance(elapsed, true).await?;
+        Ok(())
+    }
+
+    pub(super) fn arm_time_left(&self) -> StepResult<Option<u64>> {
+        self.arm_deadline
+            .map(|deadline| {
+                deadline
+                    .checked_sub(self.clock.boot)
+                    .filter(|remaining| *remaining > 0)
+                    .ok_or(Stop::OptionalExpired(deadline))
+            })
+            .transpose()
+    }
+
+    fn optional_absent(&mut self, frame: &str) -> Stop {
+        self.event(frame, "optional_absent");
+        Stop::OptionalExpired(self.arm_deadline.expect("optional arm"))
+    }
+
+    pub(super) async fn parallel(&mut self, op: &Opcode, scope: &Object) -> StepResult<Value> {
+        let operands = &op.operands;
+        let arms = list(&operands["arms"]);
+        let capacity = number(&operands["max_concurrency"]);
+        if capacity == 0 {
+            return Ok(json!({}));
+        }
+        let mut results = ParallelResults::default();
+        let fail_fast = operands["fail_fast"] == true;
+        if let Some(timeline) = self.timeline.clone() {
+            let joined = timeline
+                .jobs(
+                    self.clock,
+                    capacity,
+                    arms,
+                    |clock, arm| {
+                        let mut lane = self.clone();
+                        lane.clock = clock;
+                        async move {
+                            let outcome = lane.parallel_arm(arm, scope).await;
+                            (lane.clock, outcome)
+                        }
+                    },
+                    |outcome| results.record_arm(outcome, fail_fast),
+                )
+                .await;
+            self.clock = joined;
+        } else {
+            let mut lanes = Lanes::new(self.clock, capacity, arms.len());
+            for arm in arms {
+                let lane = lanes.next();
+                self.clock = *lane;
+                let outcome = self.parallel_arm(arm, scope).await?;
+                *lane = self.clock;
+                if results.record_arm(Ok(outcome), fail_fast) {
+                    break;
+                }
+            }
+            lanes.join(&mut self.clock);
+        }
+        results.finish()
+    }
+
+    async fn parallel_arm(&mut self, arm: &Value, scope: &Object) -> StepResult<ArmResult> {
+        let path = text(&arm["path"]);
+        let name = path.rsplit('/').next().expect("compiled arm").to_owned();
+        let step = self.plan.ops[path];
+        let grace = arm["grace_ms"].as_u64();
+        let inherited = self.arm_deadline;
+        let own_deadline = grace
+            .map(|grace| {
+                self.clock
+                    .boot
+                    .checked_add(grace)
+                    .ok_or_else(|| fail("E0803", "optional arm deadline overflow"))
+            })
+            .transpose()?
+            .filter(|deadline| inherited.is_none_or(|outer| *deadline < outer));
+        self.arm_deadline = own_deadline.or(inherited);
+        let mut nested = scope.clone();
+        let outcome = self
+            .step(step, &mut nested)
+            .await
+            .map(|_| nested.remove(path).unwrap_or(Value::Null));
+        self.arm_deadline = inherited;
+        Ok(ArmResult {
+            name,
+            outcome,
+            optional: grace.is_some(),
+            own_deadline,
+        })
+    }
+}
+
+struct ArmResult {
+    name: String,
+    outcome: StepResult<Value>,
+    optional: bool,
+    own_deadline: Option<u64>,
+}
+
+#[derive(Default)]
+struct ParallelResults {
+    values: Object,
+    error: Option<Stop>,
+}
+
+impl ParallelResults {
+    fn record_arm(&mut self, arm: StepResult<ArmResult>, fail_fast: bool) -> bool {
+        match arm {
+            Ok(arm) => self.record(
+                arm.name,
+                arm.outcome,
+                arm.optional,
+                arm.own_deadline,
+                fail_fast,
+            ),
+            Err(error) => self.record(String::new(), Err(error), false, None, true),
+        }
+    }
+
+    /// Returns whether to stop scheduling arms.
+    fn record(
+        &mut self,
+        name: String,
+        outcome: StepResult<Value>,
+        optional: bool,
+        own_deadline: Option<u64>,
+        fail_fast: bool,
+    ) -> bool {
+        let value = match outcome {
+            Ok(value) => value,
+            Err(Stop::OptionalExpired(deadline)) if own_deadline == Some(deadline) => Value::Null,
+            Err(Stop::Terminal {
+                code: Some(FailureCode::Connector(_)),
+                ..
+            }) if optional && !fail_fast => Value::Null,
+            Err(error) => {
+                let stop_scheduling = match &error {
+                    Stop::OptionalExpired(_) => false,
+                    Stop::Terminal {
+                        code: Some(FailureCode::Budget),
+                        ..
+                    } => true,
+                    _ => fail_fast,
+                };
+                if self
+                    .error
+                    .as_ref()
+                    .is_none_or(|previous| error.outranks(previous))
+                {
+                    self.error = Some(error);
+                }
+                return stop_scheduling;
+            }
+        };
+        self.values.insert(name, value);
+        false
+    }
+
+    fn finish(self) -> StepResult<Value> {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(json!(self.values)),
+        }
+    }
+}
+
+fn ambiguous(frame: &str) -> Stop {
+    Stop::AmbiguousEffect(frame.into())
+}
+
+fn is_diagnostic_code(code: &str) -> bool {
+    // Classify the mock's untyped code at the connector boundary.
+    code.strip_prefix("E0")
+        .is_some_and(|digits| digits.len() == 3 && digits.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn validate_call(mock: &Mock, frame: &str, args: &Object, optional: bool) -> Result<()> {
+    if mock.decision.is_some()
+        || mock.signers.is_some()
+        || mock.bound_payload_digest.is_some()
+        || mock.decision_proof.is_some()
+        || !optional && (mock.present.is_some() || mock.value.is_some())
+        || mock.present == Some(false) && (mock.value.is_some() || !mock.fields.is_empty())
+        || mock.value.is_some() && !mock.fields.is_empty()
+        || mock.error.is_some() && (mock.value.is_some() || !mock.fields.is_empty())
+    {
+        return Err(fail(
+            "E0803",
+            format!("{frame}: incompatible call mock fields"),
+        ));
+    }
+    if mock
+        .expect_input
+        .as_ref()
+        .is_some_and(|expected| !values::subset(expected, args))
+    {
+        return Err(fail(
+            "E0805",
+            format!("{frame}: expect_input differs from evaluated arguments"),
+        ));
+    }
+    if let Some(expected) = &mock.expect_mounts {
+        let actual = args
+            .get("context")
+            .and_then(|context| context["mounts"].as_object());
+        if !actual.is_some_and(|actual| {
+            expected
+                .iter()
+                .all(|(key, value)| actual.get(key) == Some(value))
+        }) {
+            return Err(fail(
+                "E0805",
+                format!("{frame}: expect_mounts differs from evaluated mounts"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn output(response: Value, operands: &Value, frame: &str, mode: Mode) -> Result<Value> {
+    let ty = &operands["result_type"];
+    let operation = text(&operands["operation"]);
+    if !response.is_object() {
+        return Err(fail(
+            "E0803",
+            format!("{frame}: optional value must be a record"),
+        ));
+    }
+    let mut fields = object(response);
+    // Wire observations in the normative fixtures include these connector
+    // acknowledgments. Their projections are intentionally absent from the IR result.
+    let extra = match operation {
+        "@std/notify@1.send@1" => Some(("sent", "Bool")),
+        "@af/git@1.release_worktree@1" => Some(("released", "Bool")),
+        "@af/git@1.fetch_pr@1" => Some(("sponsor_receipt_ref", "Digest")),
+        _ => None,
+    };
+    if let Some((name, scalar)) = extra
+        && let Some(value) = fields.remove(name)
+        && !values::typed(&value, &json!({"kind": "scalar", "value": scalar}), true)
+    {
+        return Err(fail(
+            "E0803",
+            format!("{frame}: invalid {name} observation"),
+        ));
+    }
+    // The supplied harness fixture uses its wire verdict, which the compiler
+    // exposes as the typed EvalVerdict record.
+    if ty["kind"] == "schema"
+        && ty["value"][0] == "@std/agent@1/EvalVerdict"
+        && let Some(verdict) = fields.remove("verdict")
+    {
+        let Some(accepted) = verdict.as_str().and_then(|verdict| match verdict {
+            "pass" => Some(true),
+            "fail" => Some(false),
+            _ => None,
+        }) else {
+            return Err(fail("E0803", format!("{frame}: invalid evaluator verdict")));
+        };
+        let notes = fields
+            .remove("notes")
+            .ok_or_else(|| fail("E0803", format!("{frame}: missing evaluator notes")))?;
+        if fields.insert("accepted".into(), json!(accepted)).is_some()
+            || fields.insert("reason".into(), notes).is_some()
+        {
+            return Err(fail(
+                "E0803",
+                format!("{frame}: duplicate evaluator result"),
+            ));
+        }
+    }
+    let output = json!(fields);
+    if !values::typed(&output, ty, mode == Mode::Strict) {
+        return Err(fail(
+            "E0803",
+            format!("{frame}: missing, unknown or invalid mock output field"),
+        ));
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests;

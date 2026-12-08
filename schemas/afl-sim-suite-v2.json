@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-sim-suite:2",
+  "$ref": "urn:af:schema:afl-sim-suite:1#/$defs/SuiteFields",
+  "unevaluatedProperties": false,
+  "properties": {
+    "schema": { "const": "afl/sim-suite@2" },
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "urn:af:schema:afl-sim-suite:1#/$defs/CaseFields",
+        "unevaluatedProperties": false,
+        "properties": {
+          "cumulative_diff_proofs": {
+            "type": "object",
+            "propertyNames": {
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
+            "additionalProperties": {
+              "$ref": "#/$defs/CumulativeDiff"
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "CumulativeDiff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "repo", "base_sha", "head_sha", "objects"],
+      "properties": {
+        "schema": { "const": "afl/sim-cumulative-diff@2" },
+        "repo": { "type": "string" },
+        "base_sha": { "$ref": "#/$defs/GitObjectId" },
+        "head_sha": { "$ref": "#/$defs/GitObjectId" },
+        "objects": {
+          "type": "object",
+          "maxProperties": 10000,
+          "propertyNames": { "$ref": "#/$defs/GitObjectId" },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "data"],
+            "properties": {
+              "kind": { "enum": ["commit", "tree", "blob"] },
+              "data": { "type": "string", "pattern": "^[A-Za-z0-9_-]*$" }
+            }
+          }
+        }
+      }
+    },
+    "GitObjectId": {
+      "type": "string",
+      "pattern": "^(sha1:[0-9a-f]{40}|sha256:[0-9a-f]{64})$"
+    }
+  }
+}

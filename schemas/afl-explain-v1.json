@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-explain:1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "code",
+    "title",
+    "summary",
+    "minimal_counterexample",
+    "remediation_steps"
+  ],
+  "properties": {
+    "schema": {
+      "const": "afl/explain@1"
+    },
+    "code": {
+      "type": "string",
+      "pattern": "^E[0-9]{4}$"
+    },
+    "title": {
+      "type": "string"
+    },
+    "summary": {
+      "type": "string"
+    },
+    "minimal_counterexample": {
+      "type": "string"
+    },
+    "remediation_steps": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

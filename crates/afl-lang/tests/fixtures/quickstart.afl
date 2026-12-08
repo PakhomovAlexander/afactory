@@ -1,0 +1,69 @@
+afl 1
+
+import "@af/git@1" as git
+
+defaults @af/git@1 {
+  timeout: 2m
+  retries: 2
+}
+
+agent template reviewer {
+  read_only: true
+  timeout: 15m
+}
+
+workflow quick_pr_check {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    pr_number: Int<1..999999>
+    head_sha: git.Sha
+  }
+
+  policy {
+    max_dev_rounds: Int<1..3>
+    max_research_experiments: Int<1..6>
+  }
+
+  limits {
+    max_active_wall: 1h
+    max_wall: 26h
+    max_cost_usd: 10
+  }
+
+  agent auditor from reviewer {
+    provider: env.codex_sol
+    model: "gpt-6.2-sol"
+    role: "Quick PR safety reviewer"
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+
+  step diff = call git.fetch_pr@1(repo: in.repo, pr_number: in.pr_number, head_sha: in.head_sha)
+
+  context ctx {
+    include: [diff.title, diff.changed_files_summary]
+    mounts: { patch: diff.diff_ref }
+    max_tokens: 32000
+    on_overflow: fail
+  }
+
+  step report = agent.run(agent: auditor, context: ctx, timeout: 15m)
+
+  require report.blockers == 0 else cancel("Safety review blocked merge: " + report.summary)
+
+  // `with approval(...)` attaches to `call` only, binding authorized_choices=["approve"],
+  // excluding run.started_by + diff.contributors, and requiring atomic base/head CAS.
+  step merged = call git.merge@1(
+    repo: in.repo
+    pr_number: in.pr_number
+    base_branch: diff.base_branch
+    base_sha: diff.base_sha
+    head_sha: in.head_sha
+    diff_digest: diff.diff_digest
+    review_summary: report.summary
+  ) with approval(policy.maintainers, quorum: 1, exclude: [diff.contributors], expires: 24h)
+
+  outputs {
+    merge_sha: merged.commit_sha
+    report_summary: report.summary
+  }
+}

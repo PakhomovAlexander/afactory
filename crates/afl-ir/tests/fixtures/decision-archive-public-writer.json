@@ -1,0 +1,26 @@
+{
+  "archive": {
+    "anchor": {
+      "minimum_serial": 1,
+      "policy_admins": {
+        "keys": {"policy": "ed25519:73c9693a7d694012fbeade6c3da5aec17389046c131df585a4e19df64c49876e"},
+        "threshold": 1
+      },
+      "roots": {
+        "keys": {"root": "ed25519:159213ad17fccbbbff84091b29837a5e8816d201e9b21f0e48025a3de577b682"},
+        "threshold": 1
+      }
+    },
+    "decision_outcome": "succeeded",
+    "digest": "sha256:1add6edfd49d7e3f7fab8cc42851d1e87bc9d1bd984a20b2218ec2306d0ea0b1",
+    "pin": "{\"schema\":\"afl/pin@1\",\"source\":\"/tmp/tmp5zq9gtb4/gated.afl\",\"env\":\"/tmp/tmp5zq9gtb4/env.toml\",\"trust\":\"/tmp/tmp5zq9gtb4/trust.toml\",\"policy\":\"/tmp/tmp5zq9gtb4/policy.toml\",\"source_digest\":\"sha256:5632483f605ad44c25ca9f8b54fd2fcef9a981453215fbb1e219e58bf36d98cf\",\"ir_digest\":\"sha256:27af0f4a809eb431a1d17b19870b6e303785c4393a397dee2ebf3e4d3c5f0477\",\"closure_digest\":\"sha256:2b5a66a506cd18db18f495bcf1988c6ddf569aadb3e0fe41471e0736e0a18806\",\"environment_digest\":\"sha256:51a96b453cc4c3b87d7396ff5bdf69389e75d8423ee4ee0d4e737062b0dc9dc9\",\"trust_digest\":\"sha256:c4894c060225e5346cd0c7fbd532d7930ed7c470797a0c2ae68f3d3a395d74d9\",\"trust_document_digest\":\"sha256:b6526697660bb3bad19ed80b604023849e5c52452e2f5a5f697d2ce5c4c1ebed\",\"policy_digest\":\"sha256:9a97e217a5c2e059f28ed75521ee409c898c98ea133e9169d8c6215afc952449\"}",
+    "preimage": "{\"authority\":{\"all_of_groups\":[],\"allow_self_approval\":false,\"exclude_principals_digest\":\"sha256:b11fdf6a8c54edbb14dc0ce5c3519ddd4cd63792387e307b9ea74ada5267e2d4\",\"quorum\":{\"group\":\"reviewers\",\"k\":{\"$i64\":\"1\"}},\"require_groups\":[]},\"authorized_choices\":[\"yes\"],\"choice\":\"yes\",\"consumer_binding\":{\"args_jcs\":\"{\\\"business_args\\\":{\\\"bindings\\\":[]},\\\"consumer_frame\\\":\\\"fk1:allow\\\",\\\"git\\\":null,\\\"repository\\\":\\\"local/example\\\",\\\"workflow\\\":\\\"gated\\\"}\",\"op_id\":\"@std/control@1.decide@1\"},\"decide_step_id\":\"allow\",\"expires_at_ms\":{\"$i64\":\"1796515339537\"},\"frame_key\":\"fk1:allow\",\"nonce\":\"n__u2lif_ivyF3GLpQMNZO316ZmgQG_xy93wADOcOQ-DY\",\"pin_digest\":\"sha256:1add6edfd49d7e3f7fab8cc42851d1e87bc9d1bd984a20b2218ec2306d0ea0b1\",\"prompt_digest\":\"sha256:95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738\",\"run_id\":\"run-8c25d55e77519e6ea30d5e198443bf78\",\"schema\":\"afl/signed-decision@3\"}",
+    "run_id": "run-8c25d55e77519e6ea30d5e198443bf78",
+    "signature": "ed25519:nEiKn_HsXr--WZ3sbY09I3dZI_7X83W3GdN5E2sjESlwCui1NONlplnZ1-IOMJUdk6hOf8bVqZKUjl_ohLa3BQ",
+    "signer": "principal:fixture-approver",
+    "trust": "\nroot_signatures = [{ signer = \"root\", signature = \"ed25519:RNOSnkgH21G12z_NJ9Nv8A3nmfmquiBwZFyUiE5EvdITPGaf_ELcf5V78HfsL9fU4YYCa97_3NRJnsFJw5i7Dw\" }]\npolicy_admin_signatures = [{ signer = \"policy\", signature = \"ed25519:JFae-UdsL06foRGWeULpKRqjwoVr4_NrUEH6aYeLWehgW23gwJVjbWCEXYKe9OonS3ZiklkMyn_RisK5K0SwDg\" }]\nschema = \"afl-trust/1\"\nserial = 1\nexpires_at = \"2099-01-01T00:00:00Z\"\n[principals.\"principal:fixture-starter\"]\npubkey = \"ed25519:17a867a6211e4b70a5a7f92f32050057ec1adb6159f4c414e8f0d55c7ab752e2\"\n[principals.\"principal:fixture-approver\"]\npubkey = \"ed25519:78580b19f9c2db41c09d890dac12482855c438663654f617b63a0aecdb69bfb7\"\n[owners]\nreviewers = [\"principal:fixture-approver\"]\n[workflows.gated]\nrepositories = [\"local/example\"]\nallowed_ops = [\"@std/control@1.decide@1\"]\nallow_self_approval = false\nquorum_group = \"reviewers\"\nminimum_quorum = 1\nrequired_groups = []\nprotected_paths = []\n[packages.\"@std/control@1\"]\nallowed_ops = [\"decide\"]\nallowed_effect_classes = [\"pure\"]\n"
+  },
+  "binary": "28961bc72ab8de0c35ff7d3232d7fd3c7a5acd8054a9a2f7ae407ef1ddfc88e1",
+  "fixture_sha256": "5e470657e95a6fa25d18f1c3b1688e0334fe6c703661e3b0ebbe881a43f29e51",
+  "writer": "7cc9a0e6ece7e2dc606ca5c59e500f1685c9ad84"
+}

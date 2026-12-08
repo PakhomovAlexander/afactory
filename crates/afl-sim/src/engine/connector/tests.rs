@@ -1,0 +1,302 @@
+use super::*;
+use crate::{CaseReport, Suite};
+use afl_ir::Ir;
+
+#[test]
+fn optional_parallel_arms_preserve_refusal_diagnostics() {
+    for fail_fast in [false, true] {
+        for code in ["E0401", "E0506", "E0507", "E0702", "E0804"] {
+            let mut results = ParallelResults::default();
+            assert_eq!(
+                results.record(
+                    "optional".into(),
+                    Err(denied(code, "synthetic refusal")),
+                    true,
+                    Some(10),
+                    fail_fast,
+                ),
+                fail_fast
+            );
+            let Err(Stop::Terminal {
+                status: crate::Status::Failed,
+                code: Some(FailureCode::Diagnostic(actual)),
+                detail,
+                ..
+            }) = results.finish()
+            else {
+                panic!("expected refusal {code}");
+            };
+            assert_eq!(actual, code);
+            assert_eq!(detail.as_deref(), Some("synthetic refusal"));
+        }
+
+        let mut results = ParallelResults::default();
+        assert!(results.record(
+            "budget".into(),
+            Err(denied("E0701", "synthetic budget refusal")),
+            true,
+            Some(10),
+            fail_fast,
+        ));
+        assert!(matches!(
+            results.finish(),
+            Err(Stop::Terminal { code: Some(FailureCode::Budget), detail, .. })
+                if detail.as_deref() == Some("synthetic budget refusal")
+        ));
+    }
+}
+
+#[test]
+fn parallel_arms_keep_success_and_apply_optional_connector_rules() {
+    for fail_fast in [false, true] {
+        let mut results = ParallelResults::default();
+        assert!(!results.record("ready".into(), Ok(json!(7)), true, Some(10), fail_fast));
+        assert!(!results.record(
+            "expired".into(),
+            Err(Stop::OptionalExpired(10)),
+            true,
+            Some(10),
+            fail_fast,
+        ));
+        assert_eq!(
+            results.finish().ok(),
+            Some(json!({"ready": 7, "expired": null}))
+        );
+
+        for optional in [false, true] {
+            for code in ["transient", "non_retryable", "E0702"] {
+                let mut results = ParallelResults::default();
+                assert_eq!(
+                    results.record(
+                        "call".into(),
+                        Err(failed(
+                            FailureCode::Connector(code.into()),
+                            "synthetic call failure"
+                        )),
+                        optional,
+                        optional.then_some(10),
+                        fail_fast,
+                    ),
+                    fail_fast
+                );
+                if optional && !fail_fast {
+                    assert_eq!(results.finish().ok(), Some(json!({"call": null})));
+                } else {
+                    assert!(matches!(
+                        results.finish(),
+                        Err(Stop::Terminal {
+                            code: Some(FailureCode::Connector(actual)), detail, ..
+                        }) if actual == code && detail.as_deref() == Some("synthetic call failure")
+                    ));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn parallel_arms_propagate_inherited_expiry_and_ambiguous_effects() {
+    for fail_fast in [false, true] {
+        let mut results = ParallelResults::default();
+        assert!(!results.record(
+            "inner".into(),
+            Err(Stop::OptionalExpired(10)),
+            true,
+            None,
+            fail_fast,
+        ));
+        assert!(matches!(results.finish(), Err(Stop::OptionalExpired(10))));
+
+        let mut results = ParallelResults::default();
+        assert_eq!(
+            results.record(
+                "ambiguous".into(),
+                Err(Stop::AmbiguousEffect("synthetic frame".into())),
+                true,
+                Some(10),
+                fail_fast,
+            ),
+            fail_fast
+        );
+        assert!(matches!(
+            results.finish(),
+            Err(Stop::AmbiguousEffect(frame)) if frame == "synthetic frame"
+        ));
+    }
+}
+
+#[test]
+fn parallel_arms_keep_the_higher_priority_error_in_either_order() {
+    type Outcome = (&'static str, fn() -> Stop);
+    let levels: &[&[Outcome]] = &[
+        &[
+            ("connector", || {
+                failed(FailureCode::Connector("transient".into()), "connector")
+            }),
+            ("inherited expiry", || Stop::OptionalExpired(10)),
+        ],
+        &[
+            ("diagnostic", || denied("E0804", "diagnostic")),
+            ("terminal", || {
+                super::super::terminal(crate::Status::Cancelled, None, Some("terminal".into()))
+            }),
+            ("invalid", || Stop::Invalid(fail("E0803", "invalid"))),
+        ],
+        &[("budget", || denied("E0701", "budget"))],
+        &[("ambiguous", || Stop::AmbiguousEffect("ambiguous".into()))],
+    ];
+    for (index, higher) in levels.iter().enumerate() {
+        for &(expected, make_higher) in *higher {
+            for &(lower, make_lower) in levels[..index].iter().flat_map(|level| *level) {
+                for order in [[make_lower, make_higher], [make_higher, make_lower]] {
+                    let mut results = ParallelResults::default();
+                    for (arm, make_error) in order.into_iter().enumerate() {
+                        // Feed both recorded outcomes directly, including when a budget
+                        // refusal would tell the scheduler to stop admitting arms.
+                        results.record(arm.to_string(), Err(make_error()), false, None, false);
+                    }
+                    let actual = match results.finish() {
+                        Err(Stop::Terminal {
+                            detail: Some(detail),
+                            ..
+                        })
+                        | Err(Stop::AmbiguousEffect(detail)) => detail,
+                        Err(Stop::Invalid(failure)) => failure.message,
+                        Err(Stop::OptionalExpired(10)) => "inherited expiry".into(),
+                        _ => panic!("expected a recorded error"),
+                    };
+                    assert_eq!(actual, expected, "combining {expected} and {lower}");
+                }
+            }
+        }
+    }
+}
+
+fn failed_agent(error: &str, wall: u64, active: u64, attempts: u64, expect: &str) -> CaseReport {
+    // Supply the executor with a narrowed envelope to exercise runtime limits
+    // independently of the compiler's worst-case admission check.
+    let ir: Ir = serde_json::from_value(json!({
+        "schema": "afl/ir@1", "afl_version": 1, "workflow_id": "retry",
+        "ir_digest": "", "inputs": [], "outputs": [], "edges": [], "opt_mode": "none",
+        "opcodes": [
+            {"path":"$limits", "op":"limits", "operands": {
+                "max_wall_ms": wall, "max_active_wall_ms": active,
+                "bound": {"agent_attempts": attempts}
+            }},
+            {"path":"run_agent", "op":"call", "operands": {
+                "args": {}, "operation": "@std/agent@1.run@1", "harness": "afl-harness@1",
+                "timing": {"timeout_ms": 10, "cancel_grace_ms": 0, "reconcile_timeout_ms": 0,
+                           "retry_backoff_ms": 5, "retries": 2}
+            }}
+        ]
+    }))
+    .unwrap();
+    let suite = Suite::parse(&json!({
+        "schema": "afl/sim-suite@1", "scenario": "retry", "mocks_mode": "strict",
+        "policy": {}, "trust": {"owners": {}},
+        "cases": [{
+            "name": "agent failure",
+            "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
+            "inputs": {}, "mocks": {"run_agent": {"latency_ms": 3, "error": error}},
+            "expect": {"status": "failed", "error_code": expect}
+        }]
+    }).to_string()).unwrap();
+    suite.run(&ir, 1, false).pop().unwrap()
+}
+
+#[test]
+fn retries_mock_failures_and_charges_each_latency_and_backoff() {
+    let report = failed_agent("transient", 100, 100, 3, "transient");
+    assert!(report.passed, "{}", report.failure_summary());
+    assert_eq!(report.counts.effect_calls, 3);
+    assert_eq!(report.counts.agent_attempts, 3);
+    assert_eq!((report.boot_ms, report.active_ms), (19, 19));
+    let events: Vec<_> = report
+        .events
+        .iter()
+        .map(|event| (event.kind, event.boot_ms))
+        .collect();
+    assert_eq!(
+        events,
+        [
+            ("call_started", 0),
+            ("call_failed", 3),
+            ("retry_backoff", 3),
+            ("call_started", 8),
+            ("call_failed", 11),
+            ("retry_backoff", 11),
+            ("call_started", 16),
+            ("call_failed", 19),
+        ]
+    );
+
+    for code in ["E0506", "non_retryable"] {
+        let report = failed_agent(code, 100, 100, 3, code);
+        assert!(report.passed, "{}", report.failure_summary());
+        assert_eq!(report.counts.agent_attempts, 1);
+        assert_eq!((report.boot_ms, report.active_ms), (3, 3));
+    }
+}
+
+#[test]
+fn exhausts_wall_active_and_invocation_caps_without_an_extra_dispatch() {
+    for (wall, active, attempts, calls, elapsed, detail) in [
+        (7, 100, 3, 1, 7, "max_wall_ms exceeded"),
+        (100, 9, 3, 2, 9, "max_active_wall_ms exceeded"),
+        (100, 100, 1, 1, 3, "agent attempt bound exceeded"),
+    ] {
+        let report = failed_agent("transient", wall, active, attempts, "E0701");
+        assert!(report.passed, "{}", report.failure_summary());
+        assert_eq!(report.counts.effect_calls, calls);
+        assert_eq!(report.counts.agent_attempts, calls);
+        assert_eq!((report.boot_ms, report.active_ms), (elapsed, elapsed));
+        assert_eq!(report.detail.as_deref(), Some(detail));
+    }
+}
+
+#[test]
+fn fake_remote_exposes_duplicate_dispatch_and_cannot_confirm_a_pending_effect() {
+    let mut remote = Connector::new(8, true);
+    let frame = "pr_pub/opened_pr";
+    let operation = "@af/git@1.open_pr@1";
+    let args = object(json!({"repo": "fixture/repo"}));
+    for commit_at in [14, 34] {
+        remote.dispatch(
+            frame,
+            Mutation {
+                operation: operation.into(),
+                args: args.clone(),
+                response: Some(json!("opened")),
+                commit_at,
+            },
+            true,
+        );
+        if commit_at == 14 {
+            assert!(matches!(
+                remote.reconcile(frame, operation, &args, 12),
+                Reconciliation::AmbiguousEffect
+            ));
+            assert!(matches!(
+                remote.reconcile(frame, operation, &args, 17),
+                Reconciliation::Committed { at: 14, .. }
+            ));
+            assert!(matches!(
+                remote.reconcile("other_frame", operation, &args, 17),
+                Reconciliation::Absent
+            ));
+            assert!(matches!(
+                remote.reconcile(frame, "@af/git@1.merge@1", &args, 17),
+                Reconciliation::AmbiguousEffect
+            ));
+            assert!(matches!(
+                remote.reconcile(frame, operation, &Object::new(), 17),
+                Reconciliation::AmbiguousEffect
+            ));
+        }
+    }
+    assert_eq!(remote.commits(35), 2);
+    assert!(matches!(
+        remote.reconcile(frame, operation, &args, 35),
+        Reconciliation::AmbiguousEffect
+    ));
+}

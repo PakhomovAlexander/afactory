@@ -1,0 +1,48 @@
+{
+  "schema": "afl/sim-suite@1",
+  "scenario": "quick_pr_check.afl",
+  "mocks_mode": "strict",
+  "policy": {
+    "allowed_repos": ["afactory/af"],
+    "max_dev_rounds": 3,
+    "max_research_experiments": 6
+  },
+  "trust": {
+    "owners": {
+      "maintainers": ["principal:owner@afactory.example"]
+    }
+  },
+  "cases": [
+    {
+      "name": "review blocks merge",
+      "run_meta": {
+        "started_by": "principal:contrib@afactory.example",
+        "start_time": "2026-12-01T00:00:00Z"
+      },
+      "inputs": {
+        "repo": "afactory/af",
+        "pr_number": 1,
+        "head_sha": "sha1:0123456789abcdef0123456789abcdef01234567"
+      },
+      "mocks": {
+        "diff": {
+          "title": "Example change",
+          "changed_files_summary": "src/main.rs",
+          "diff_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:42",
+          "base_branch": "main",
+          "base_sha": "sha1:0123456789abcdef0123456789abcdef01234567",
+          "diff_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "contributors": ["principal:contrib@afactory.example"],
+          "touches_protected_paths": false
+        },
+        "report": {
+          "blockers": 1,
+          "summary": "A check is missing"
+        }
+      },
+      "expect": {
+        "status": "cancelled"
+      }
+    }
+  ]
+}
