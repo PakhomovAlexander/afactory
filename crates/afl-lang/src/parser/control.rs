@@ -274,7 +274,22 @@ impl<'s> Parser<'s> {
             }
             "revise" => {
                 self.bump();
-                let properties = self.properties(LParen, RParen, true)?;
+                self.expect(LParen, "'('")?;
+                let properties = self.entries(RParen, true, |parser| {
+                    parser.property_with(|parser, name| {
+                        if name.kind == "on_exhaust"
+                            && matches!(parser.current().text, "cancel" | "escalate")
+                            && matches!(parser.peek(1).kind, RParen | Comma | Newline)
+                        {
+                            let action = parser.take_name();
+                            return Ok(Node {
+                                span: action.span,
+                                kind: ExpressionKind::Name(action),
+                            });
+                        }
+                        parser.property_value()
+                    })
+                })?;
                 self.expect_word("state")?;
                 let body = self.block(BlockMode::Revise)?;
                 StepKind::Revise { properties, body }

@@ -1,5 +1,6 @@
 //! Kimi Code CLI framing, invocation, discovery metadata and private profile staging.
 
+mod edits;
 mod profile;
 mod stream;
 mod worker;
@@ -93,6 +94,13 @@ pub fn command(program: &str, request: &str, model: Option<&str>) -> Result<Comm
     } else {
         request.to_owned()
     };
+    prompt_command(program, prompt, model)
+}
+
+fn prompt_command(program: &str, prompt: String, model: Option<&str>) -> Result<Command, String> {
+    if prompt.len() > MAX_REQUEST_BYTES + TYPED_REPLY_INSTRUCTIONS.len() || prompt.contains('\0') {
+        return Err("Kimi prompt cannot be passed as a single CLI argument".into());
+    }
     let mut args = vec![
         Arg::literal("-p"),
         Arg::literal(prompt),

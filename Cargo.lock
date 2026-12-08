@@ -14,7 +14,6 @@ version = "0.15.3"
 dependencies = [
  "af-attempt",
  "af-check",
- "af-connector",
  "af-contracts",
  "af-graph",
  "af-pipeline-config",
@@ -33,7 +32,6 @@ dependencies = [
  "af-source-issue",
  "af-store",
  "af-telemetry",
- "afl-engine",
  "afl-ir",
  "afl-sim",
  "base64",
@@ -44,7 +42,6 @@ dependencies = [
  "devrec",
  "ed25519-dalek",
  "fs2",
- "getrandom 0.3.4",
  "jsonschema",
  "minisign",
  "minisign-verify",
@@ -91,16 +88,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "af-connector"
-version = "0.15.3"
-dependencies = [
- "af-extension",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "af-contracts"
 version = "0.15.3"
 dependencies = [
@@ -112,23 +99,6 @@ dependencies = [
  "num-traits",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "af-extension"
-version = "0.15.3"
-dependencies = [
- "af-process",
- "af-redact",
- "getrandom 0.4.3",
- "jsonschema",
- "minisign",
- "minisign-verify",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "tempfile",
 ]
 
 [[package]]
@@ -282,8 +252,10 @@ dependencies = [
  "af-contracts",
  "af-provider-api",
  "af-runner",
+ "af-source-git",
  "af-store",
  "rustix",
+ "serde",
  "serde_json",
  "tempfile",
  "toml",
@@ -451,30 +423,10 @@ dependencies = [
 name = "afl-engine"
 version = "0.15.3"
 dependencies = [
- "af-connector",
- "af-contracts",
- "af-process",
- "afl-ir",
- "base64",
- "cc",
- "chrono",
- "ed25519-dalek",
- "fluent-uri",
- "getrandom 0.3.4",
- "globset",
- "jsonschema",
- "libsqlite3-sys",
- "minisign",
- "minisign-verify",
  "nix 0.31.3",
  "rusqlite",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.20",
- "toml",
 ]
 
 [[package]]

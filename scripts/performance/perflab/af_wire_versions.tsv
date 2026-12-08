@@ -2,7 +2,7 @@ PROVIDER_STATUS	provider-status	schema	af/provider-status@8
 PROVIDER_DETECT	provider-detect	schema	af/provider-detect@6
 PROVIDER_MODELS	provider-models	schema	af/provider-models@6
 PROVIDER_SETUP	provider-setup	schema	af/provider-setup@4
-TASK_INSPECTION	task-inspection	schema	af/task-inspection@24
+TASK_INSPECTION	task-inspection	schema	af/task-inspection@25
 TASK_PLAN_INSPECTION	task-plan-inspection	schema	af/task-plan-inspection@8
 PROVIDER_REGISTRY_VERSION	provider-registry	version	6
 COMPILED_TASK_SCHEMA_V7	compiled-task	schema	af.compiled-task/7
@@ -20,3 +20,4 @@ TASK_PROVIDER_CONTRACTS	task-provider-contracts	resource	1
 TASK_PLAN_CONTRACTS	task-plan-contracts	resource	1
 TASK_RESULT_CONTRACTS	task-result-contracts	resource	1
 TASK_REVIEW_CONTRACTS	task-review-contracts	resource	1
+DOCUMENT_SCHEMA	document	schema	af.document/3

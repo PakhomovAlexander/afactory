@@ -1,0 +1,219 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:task-provider-event:2",
+  "title": "af/TaskProviderEvent@2",
+  "description": "Provider actions of a started Attempt. Capped reply re-ask admission commits two certified invocation ceilings against the Attempt reservation before dispatch.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "writer",
+    "epoch",
+    "now_unix_ms",
+    "attempt_id",
+    "node",
+    "event"
+  ],
+  "properties": {
+    "schema": {
+      "const": "af/TaskProviderEvent@2"
+    },
+    "writer": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+      "maxLength": 128
+    },
+    "epoch": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "now_unix_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "attempt_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9]{26}$"
+    },
+    "node": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*(\\.[A-Za-z0-9][A-Za-z0-9_-]*)*$"
+    },
+    "event": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "class",
+            "retry",
+            "max_retries",
+            "wait_ms",
+            "retry_after"
+          ],
+          "properties": {
+            "kind": {
+              "const": "retry_wait"
+            },
+            "class": {
+              "enum": [
+                "network",
+                "capacity",
+                "timeout",
+                "exited_without_output"
+              ]
+            },
+            "retry": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3
+            },
+            "max_retries": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3
+            },
+            "wait_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "retry_after": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "raw_reply_id",
+            "reask_id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "reply_reasked"
+            },
+            "raw_reply_id": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
+            "reask_id": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "ceiling_tokens",
+            "raw_reply_id",
+            "reask_id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "capped_reply_reask"
+            },
+            "ceiling_tokens": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "raw_reply_id": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
+            "reask_id": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "cause",
+            "probe"
+          ],
+          "properties": {
+            "kind": {
+              "const": "identity_reprobed"
+            },
+            "cause": {
+              "enum": [
+                "timed_out",
+                "malformed"
+              ]
+            },
+            "probe": {
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 3
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "provider",
+            "previous_version",
+            "current_version"
+          ],
+          "properties": {
+            "kind": {
+              "const": "identity_refreshed"
+            },
+            "provider": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+              "maxLength": 128
+            },
+            "previous_version": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[\\x20-\\x7e]+$"
+            },
+            "current_version": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[\\x20-\\x7e]+$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "admission_reprobed"
+            },
+            "category": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[\\x20-\\x7e]+$"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

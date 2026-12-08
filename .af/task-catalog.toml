@@ -132,8 +132,8 @@
 "path" = ".af/task-packages/issue-internal/kimi-challenger"
 
 ["packages"."issue-internal/kimi-implementer"]
-"version" = "1.0.0"
-"digest" = "sha256:c6969971d842897a346f893771920546dc1a04362bd6de9d2a814f287534590f"
+"version" = "1.0.1"
+"digest" = "sha256:0f3cccb356c66580fc819c2d5d8bbab7378eb2f2d8e246ad19c2dafc247aa64f"
 "path" = ".af/task-packages/issue-internal/kimi-implementer"
 
 ["packages"."issue-internal/kimi-report"]
@@ -220,7 +220,7 @@
 "issue-internal/investigator" = "codex-personal"
 "issue-internal/kimi" = "pi-personal"
 "issue-internal/kimi-challenger" = "pi-personal"
-"issue-internal/kimi-implementer" = "pi-personal"
+"issue-internal/kimi-implementer" = "kimi-personal"
 "issue-internal/kimi-researcher" = "pi-personal"
 "issue-internal/light-evaluator" = "codex-personal"
 "issue-internal/report-verifier" = "codex-personal"

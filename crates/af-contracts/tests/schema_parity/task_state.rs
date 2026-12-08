@@ -1,7 +1,7 @@
 //! The one Task state every rendering prints (`schemas/task-state-v3.json`) and the documents
 //! that carry it: `af/task-list@5` with its `af/task-list-entry@5`, `af/task-attention@2`,
 //! `af/task-checks@4`, `af/task-collected-inspection@4` and the `state` of
-//! `af/task-inspection@24`. The Rust validator and the schema accept exactly the same states,
+//! `af/task-inspection@25`. The Rust validator and the schema accept exactly the same states,
 //! and the previous versions fail closed.
 use super::{assert_invalid, assert_valid, validator};
 use af_contracts::schema_versions::{TASK_INSPECTION_FILE, TASK_PRIMITIVES_FILE};
@@ -434,7 +434,7 @@ fn an_inspection_carries_the_state_its_failures_and_its_gate() {
     );
 }
 
-/// `af/task-inspection@24` (ADR-0257): an implementer its Attempt wall ended reads
+/// `af/task-inspection@25` (ADR-0257): an implementer its Attempt wall ended reads
 /// `exhausted/attempt_wall`, lists its wall end with the partial tree it kept, a plan lists each
 /// Worker slot's Attempt wall beside its model, and a Task that continues a partial tree names
 /// it; a wall end that names its partial tree by anything but a digest, a slot without its wall

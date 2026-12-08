@@ -235,25 +235,21 @@ pub fn load(file: &Path, mode: LockMode<'_>) -> Result<LoadedSource> {
     } else {
         Files::Directory(&root)
     };
+    let lock = (!matches!(mode, LockMode::Generate)).then(|| root.text(&Relative::name(LOCK)));
     let file = file.to_string_lossy();
     let source_mode = match mode {
-        LockMode::Compile => SourceMode::Verify {
+        LockMode::Compile | LockMode::Check => SourceMode::Verify {
             file: &file,
-            stage_boundary: true,
-        },
-        LockMode::Check => SourceMode::Verify {
-            file: &file,
-            stage_boundary: false,
+            lock_absent: matches!(&lock, Some(Err(error)) if error.kind() == io::ErrorKind::NotFound),
         },
         LockMode::Generate => SourceMode::Generate,
         LockMode::Require | LockMode::Pinned(_) => SourceMode::Closure,
     };
     let loaded = resolve(files, source, source_mode)?;
-    if !matches!(mode, LockMode::Generate) {
-        let lock_path = Relative::name(LOCK);
+    if let Some(lock) = lock {
         let required = !loaded.resolved_imports.is_empty()
             || matches!(mode, LockMode::Require | LockMode::Pinned(_));
-        match root.text(&lock_path) {
+        match lock {
             Ok(bytes) => {
                 let lock: Lock = serde_json::from_str(&bytes)
                     .map_err(|error| package_error(format!("invalid {LOCK}: {error}")))?;
@@ -343,7 +339,7 @@ enum Files<'a> {
 #[derive(Clone, Copy)]
 enum SourceMode<'a> {
     Generate,
-    Verify { file: &'a str, stage_boundary: bool },
+    Verify { file: &'a str, lock_absent: bool },
     Closure,
 }
 
@@ -374,27 +370,31 @@ fn resolve(files: Files<'_>, source: String, mode: SourceMode<'_>) -> Result<Loa
     let mut resolved_imports = BTreeMap::new();
     match afl_lang::parse(&source) {
         Ok(program) => {
-            if let SourceMode::Verify {
-                file,
-                stage_boundary: true,
-            } = mode
-            {
-                // Package locks still gate every supported source. Stage 1 can
-                // reject recognized deferred syntax without loading its packages.
-                crate::compiler::check_rc1(&program).map_err(|error| diagnose(file, error))?;
-            }
-            for decl in program.declarations {
-                let DeclarationKind::Import { specifier, .. } = decl.kind else {
+            // Without a lock to verify, a deferred workflow needs no local
+            // package descriptors. Configuration admission and compilation
+            // still run, and compilation emits the Stage 1 diagnostic.
+            let skip_local_imports = matches!(
+                mode,
+                SourceMode::Verify {
+                    lock_absent: true,
+                    ..
+                }
+            ) && matches!(crate::compiler::check_rc1(&program), Err(error) if error.code == "E0901");
+            for decl in &program.declarations {
+                let DeclarationKind::Import { specifier, .. } = &decl.kind else {
                     continue;
                 };
                 let spec: String = serde_json::from_str(specifier.kind)
                     .map_err(|error| package_error(format!("invalid import: {error}")))?;
-                if spec.starts_with("./") {
-                    let selector = resolver.local(&Relative::import(&spec)?)?;
-                    imports.insert(spec.clone(), selector.clone());
-                    resolved_imports.insert(spec, selector);
-                } else if spec.starts_with("@ext/") {
-                    let selector = resolver.by_selector(&spec)?;
+                if spec.starts_with("./") || spec.starts_with("@ext/") {
+                    if skip_local_imports {
+                        continue;
+                    }
+                    let selector = if spec.starts_with("./") {
+                        resolver.local(&Relative::import(&spec)?)?
+                    } else {
+                        resolver.by_selector(&spec)?
+                    };
                     imports.insert(spec.clone(), selector.clone());
                     resolved_imports.insert(spec, selector);
                 } else if catalog::known_package(&spec) {

@@ -4,9 +4,12 @@ use afl_ir::Opcode;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{Mock, Mode, Object, Result, Status, fail, values};
+use crate::{Mock, Mode, Object, Result, fail, values};
 
-use super::{Clock, Execution, StepResult, Stop, denied, list, number, object, text};
+use super::{
+    Execution, FailureCode, Lanes, StepResult, Stop, denied, failed, list, number, object,
+    select_result, text,
+};
 
 /// The remote schedules effects at dispatch, independently of the caller's receipt.
 pub(super) struct Connector {
@@ -88,7 +91,12 @@ impl Connector {
 }
 
 impl Execution<'_> {
-    pub(super) fn call(&mut self, op: &Opcode, scope: &Object, frame: &str) -> StepResult<Value> {
+    pub(super) async fn call(
+        &mut self,
+        op: &Opcode,
+        scope: &Object,
+        frame: &str,
+    ) -> StepResult<Value> {
         let grace = self.arm_time_left()?;
         let operands = &op.operands;
         let operation = text(&operands["operation"]);
@@ -111,7 +119,8 @@ impl Execution<'_> {
         let reconcile_timeout = number(&timing["reconcile_timeout_ms"]);
         let reconcilable = mutable && reconcile_timeout > 0;
         let cancel_grace = number(&timing["cancel_grace_ms"]);
-        let lose_completion = reconcilable && self.connector.allow_late_completion(frame);
+        let lose_completion =
+            reconcilable && self.shared.borrow().connector.allow_late_completion(frame);
         let retries = number(&timing["retries"]);
 
         // Keep the raw fixture response until the caller actually observes it.
@@ -145,7 +154,8 @@ impl Execution<'_> {
             let receipt_id = receipt["$receipt"]
                 .as_str()
                 .ok_or_else(|| denied("E0506", "invalid decision receipt"))?;
-            let Some(receipt) = self.receipts.get_mut(receipt_id) else {
+            let mut shared = self.shared.borrow_mut();
+            let Some(receipt) = shared.receipts.get_mut(receipt_id) else {
                 return Err(denied("E0506", "unknown decision receipt"));
             };
             if !optional_read || (!missing && latency <= capped) {
@@ -173,7 +183,8 @@ impl Execution<'_> {
                     operation,
                     &super::authority::consumer_arguments(&operands["args"], "ty", &args)?,
                 )?;
-                self.report.counts.receipts_consumed += 1;
+                shared.report.counts.receipts_consumed += 1;
+                drop(shared);
                 self.event(frame, "receipt_consumed");
             }
         }
@@ -189,14 +200,19 @@ impl Execution<'_> {
                 let cost = self
                     .costs
                     .ceiling(args.get("provider").and_then(Value::as_str))?;
-                self.ledger
+                self.shared
+                    .borrow_mut()
+                    .ledger
                     .reserve(self.limits()["max_cost_usd"].as_u64(), cost)?;
                 Some(cost)
             } else {
                 None
             };
-            self.report.counts.effect_calls += 1;
-            self.report.counts.agent_attempts += u64::from(agent);
+            {
+                let mut shared = self.shared.borrow_mut();
+                shared.report.counts.effect_calls += 1;
+                shared.report.counts.agent_attempts += u64::from(agent);
+            }
             self.event(frame, "call_started");
 
             if mutable && !optional_absent && mock.error.is_none() {
@@ -205,7 +221,7 @@ impl Execution<'_> {
                     .boot
                     .checked_add(latency)
                     .ok_or_else(|| fail("E0803", "remote commit time overflow"))?;
-                self.connector.dispatch(
+                self.shared.borrow_mut().connector.dispatch(
                     frame,
                     Mutation {
                         operation: operation.into(),
@@ -217,19 +233,20 @@ impl Execution<'_> {
                 );
             }
 
-            self.call_time(wait)?;
+            self.call_time(wait).await?;
             if let Some(cost) = cost
                 && !timed_out
                 && !optional_absent
             {
-                self.ledger.settle(cost);
+                self.shared.borrow_mut().ledger.settle(cost);
             }
             if cost.is_some()
                 && let Some(limit) = self.limits()["max_cost_usd"].as_u64()
             {
-                let percent = self.ledger.percent(limit);
-                self.pause_for_budget(&op.path, scope)?;
-                self.fire_hooks("on_budget_threshold", "", Some(percent))?;
+                let percent = self.shared.borrow().ledger.percent(limit);
+                self.pause_for_budget(&op.path, scope).await?;
+                self.fire_hooks("on_budget_threshold", "", Some(percent))
+                    .await?;
             }
             if optional_absent {
                 return Err(self.optional_absent(frame));
@@ -237,13 +254,16 @@ impl Execution<'_> {
 
             let (error, needs_reconciliation) = if timed_out {
                 self.event(frame, "call_timed_out");
-                let cancellation = self.call_time(cancel_grace);
+                let cancellation = self.call_time(cancel_grace).await;
                 if mutable && !reconcilable {
                     return Err(ambiguous(frame));
                 }
                 cancellation?;
                 (
-                    denied("E0702", format!("{frame}: call timed out")),
+                    failed(
+                        FailureCode::Connector("E0702".into()),
+                        format!("{frame}: call timed out"),
+                    ),
                     reconcilable,
                 )
             } else if mutable && missing && mock.error.is_none() {
@@ -255,8 +275,12 @@ impl Execution<'_> {
                 (ambiguous(frame), true)
             } else if let Some(code) = &mock.error {
                 self.event(frame, "call_failed");
-                let error = denied(code, format!("{frame}: mock returned an error"));
-                if !retryable_error(code) {
+                let detail = format!("{frame}: mock returned an error");
+                if is_diagnostic_code(code) {
+                    return Err(denied(code, detail));
+                }
+                let error = failed(FailureCode::Connector(code.clone()), detail);
+                if code == "non_retryable" {
                     return Err(error);
                 }
                 (error, reconcilable && attempt < retries)
@@ -281,11 +305,14 @@ impl Execution<'_> {
             if needs_reconciliation {
                 self.check_call_start(false, reconcile_timeout)?;
                 self.event(frame, "reconcile_started");
-                self.call_time(reconcile_timeout)?;
-                match self
-                    .connector
-                    .reconcile(frame, operation, &args, self.clock.boot)
-                {
+                self.call_time(reconcile_timeout).await?;
+                let reconciliation = self.shared.borrow().connector.reconcile(
+                    frame,
+                    operation,
+                    &args,
+                    self.clock.boot,
+                );
+                match reconciliation {
                     Reconciliation::Committed { response, at } => {
                         if timed_out {
                             self.event_at(frame, "remote_committed", at);
@@ -295,7 +322,7 @@ impl Execution<'_> {
                             return Err(ambiguous(frame));
                         };
                         let result = output(response, operands, frame, self.suite.mocks_mode)?;
-                        self.report.counts.fault_reconciliations += 1;
+                        self.shared.borrow_mut().report.counts.fault_reconciliations += 1;
                         self.event(frame, "remote_reconciled");
                         return Ok(result);
                     }
@@ -307,9 +334,9 @@ impl Execution<'_> {
                     }
                     Reconciliation::AmbiguousEffect => {
                         self.event(frame, "reconcile_timed_out");
-                        self.call_time(cancel_grace)?;
+                        let cancellation = self.call_time(cancel_grace).await;
                         self.event(frame, "remote_ambiguous");
-                        return Err(ambiguous(frame));
+                        return select_result(Err(ambiguous(frame)), cancellation);
                     }
                 }
             }
@@ -321,7 +348,7 @@ impl Execution<'_> {
             self.event(frame, "retry_backoff");
             let backoff = number(&timing["retry_backoff_ms"]);
             let elapsed = remaining.map_or(backoff, |grace| grace.min(backoff));
-            self.call_time(elapsed)?;
+            self.call_time(elapsed).await?;
             if remaining == Some(elapsed) {
                 return Err(self.optional_absent(frame));
             }
@@ -331,7 +358,8 @@ impl Execution<'_> {
 
     fn check_call_start(&self, agent: bool, elapsed: u64) -> StepResult<()> {
         self.check_limits()?;
-        if agent && self.report.counts.agent_attempts >= self.agent_attempt_limit() {
+        if agent && self.shared.borrow().report.counts.agent_attempts >= self.agent_attempt_limit()
+        {
             return Err(denied("E0701", "agent attempt bound exceeded"));
         }
         if elapsed > 0
@@ -353,15 +381,15 @@ impl Execution<'_> {
         .min_by_key(|(remaining, _)| *remaining)
     }
 
-    fn call_time(&mut self, elapsed: u64) -> StepResult<()> {
+    async fn call_time(&mut self, elapsed: u64) -> StepResult<()> {
         self.check_limits()?;
         if let Some((remaining, key)) = self.call_budget()
             && elapsed > remaining
         {
-            self.clock.advance(remaining, true)?;
+            self.advance(remaining, true).await?;
             return Err(denied("E0701", format!("{key} exceeded")));
         }
-        self.clock.advance(elapsed, true)?;
+        self.advance(elapsed, true).await?;
         Ok(())
     }
 
@@ -381,98 +409,151 @@ impl Execution<'_> {
         Stop::OptionalExpired(self.arm_deadline.expect("optional arm"))
     }
 
-    pub(super) fn parallel(&mut self, op: &Opcode, scope: &Object) -> StepResult<Value> {
+    pub(super) async fn parallel(&mut self, op: &Opcode, scope: &Object) -> StepResult<Value> {
         let operands = &op.operands;
         let arms = list(&operands["arms"]);
-        let capacity = usize::try_from(number(&operands["max_concurrency"]))
-            .unwrap_or(arms.len())
-            .min(arms.len());
+        let capacity = number(&operands["max_concurrency"]);
         if capacity == 0 {
             return Ok(json!({}));
         }
-        let mut lanes = vec![self.clock; capacity];
-        let mut first_error = None;
-        let mut result = Object::new();
-        for arm in arms {
-            let lane = lanes
-                .iter_mut()
-                .min_by_key(|clock| clock.boot)
-                .expect("at least one lane");
-            self.clock = *lane;
-            let path = text(&arm["path"]);
-            let name = path.rsplit('/').next().expect("compiled arm").to_owned();
-            let step = self.plan.ops[path];
-            let grace = arm["grace_ms"].as_u64();
-            let inherited = self.arm_deadline;
-            let own_deadline = grace
-                .map(|grace| {
-                    self.clock
-                        .boot
-                        .checked_add(grace)
-                        .ok_or_else(|| fail("E0803", "optional arm deadline overflow"))
-                })
-                .transpose()?
-                .filter(|deadline| inherited.is_none_or(|outer| *deadline < outer));
-            self.arm_deadline = own_deadline.or(inherited);
-            let mut nested = scope.clone();
-            let outcome = self
-                .step(step, &mut nested)
-                .map(|_| nested.remove(path).unwrap_or(Value::Null));
-            self.arm_deadline = inherited;
-            *lane = self.clock;
-            match outcome {
-                Ok(value) => {
-                    result.insert(name, value);
-                }
-                Err(Stop::OptionalExpired(deadline)) if own_deadline == Some(deadline) => {
-                    result.insert(name, Value::Null);
-                }
-                Err(error @ Stop::OptionalExpired(_)) => {
-                    first_error.get_or_insert(error);
-                }
-                Err(error @ Stop::AmbiguousEffect(_)) => {
-                    if !matches!(first_error, Some(Stop::AmbiguousEffect(_))) {
-                        first_error = Some(error);
-                    }
-                    if operands["fail_fast"] == true {
-                        break;
-                    }
-                }
-                Err(Stop::Terminal {
-                    status: Status::Failed,
-                    ref code,
-                    ..
-                }) if operands["fail_fast"] == false
-                    && grace.is_some()
-                    && code.as_deref() != Some("E0701") =>
-                {
-                    result.insert(name, Value::Null);
-                }
-                Err(error) if matches!(&error, Stop::Terminal { code, .. } if code.as_deref() == Some("E0701")) =>
-                {
-                    if !matches!(first_error, Some(Stop::AmbiguousEffect(_))) {
-                        first_error = Some(error);
-                    }
+        let mut results = ParallelResults::default();
+        let fail_fast = operands["fail_fast"] == true;
+        if let Some(timeline) = self.timeline.clone() {
+            let joined = timeline
+                .jobs(
+                    self.clock,
+                    capacity,
+                    arms,
+                    |clock, arm| {
+                        let mut lane = self.clone();
+                        lane.clock = clock;
+                        async move {
+                            let outcome = lane.parallel_arm(arm, scope).await;
+                            (lane.clock, outcome)
+                        }
+                    },
+                    |outcome| results.record_arm(outcome, fail_fast),
+                )
+                .await;
+            self.clock = joined;
+        } else {
+            let mut lanes = Lanes::new(self.clock, capacity, arms.len());
+            for arm in arms {
+                let lane = lanes.next();
+                self.clock = *lane;
+                let outcome = self.parallel_arm(arm, scope).await?;
+                *lane = self.clock;
+                if results.record_arm(Ok(outcome), fail_fast) {
                     break;
                 }
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                    if operands["fail_fast"] == true {
-                        break;
-                    }
-                }
             }
+            lanes.join(&mut self.clock);
         }
-        self.clock.boot = lanes.iter().map(|clock| clock.boot).max().expect("lanes");
-        self.clock.active = lanes
-            .iter()
-            .map(|clock: &Clock| clock.active)
-            .max()
-            .expect("lanes");
-        if let Some(error) = first_error {
-            return Err(error);
+        results.finish()
+    }
+
+    async fn parallel_arm(&mut self, arm: &Value, scope: &Object) -> StepResult<ArmResult> {
+        let path = text(&arm["path"]);
+        let name = path.rsplit('/').next().expect("compiled arm").to_owned();
+        let step = self.plan.ops[path];
+        let grace = arm["grace_ms"].as_u64();
+        let inherited = self.arm_deadline;
+        let own_deadline = grace
+            .map(|grace| {
+                self.clock
+                    .boot
+                    .checked_add(grace)
+                    .ok_or_else(|| fail("E0803", "optional arm deadline overflow"))
+            })
+            .transpose()?
+            .filter(|deadline| inherited.is_none_or(|outer| *deadline < outer));
+        self.arm_deadline = own_deadline.or(inherited);
+        let mut nested = scope.clone();
+        let outcome = self
+            .step(step, &mut nested)
+            .await
+            .map(|_| nested.remove(path).unwrap_or(Value::Null));
+        self.arm_deadline = inherited;
+        Ok(ArmResult {
+            name,
+            outcome,
+            optional: grace.is_some(),
+            own_deadline,
+        })
+    }
+}
+
+struct ArmResult {
+    name: String,
+    outcome: StepResult<Value>,
+    optional: bool,
+    own_deadline: Option<u64>,
+}
+
+#[derive(Default)]
+struct ParallelResults {
+    values: Object,
+    error: Option<Stop>,
+}
+
+impl ParallelResults {
+    fn record_arm(&mut self, arm: StepResult<ArmResult>, fail_fast: bool) -> bool {
+        match arm {
+            Ok(arm) => self.record(
+                arm.name,
+                arm.outcome,
+                arm.optional,
+                arm.own_deadline,
+                fail_fast,
+            ),
+            Err(error) => self.record(String::new(), Err(error), false, None, true),
         }
-        Ok(json!(result))
+    }
+
+    /// Returns whether to stop scheduling arms.
+    fn record(
+        &mut self,
+        name: String,
+        outcome: StepResult<Value>,
+        optional: bool,
+        own_deadline: Option<u64>,
+        fail_fast: bool,
+    ) -> bool {
+        let value = match outcome {
+            Ok(value) => value,
+            Err(Stop::OptionalExpired(deadline)) if own_deadline == Some(deadline) => Value::Null,
+            Err(Stop::Terminal {
+                code: Some(FailureCode::Connector(_)),
+                ..
+            }) if optional && !fail_fast => Value::Null,
+            Err(error) => {
+                let stop_scheduling = match &error {
+                    Stop::OptionalExpired(_) => false,
+                    Stop::Terminal {
+                        code: Some(FailureCode::Budget),
+                        ..
+                    } => true,
+                    _ => fail_fast,
+                };
+                if self
+                    .error
+                    .as_ref()
+                    .is_none_or(|previous| error.outranks(previous))
+                {
+                    self.error = Some(error);
+                }
+                return stop_scheduling;
+            }
+        };
+        self.values.insert(name, value);
+        false
+    }
+
+    fn finish(self) -> StepResult<Value> {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(json!(self.values)),
+        }
     }
 }
 
@@ -480,13 +561,10 @@ fn ambiguous(frame: &str) -> Stop {
     Stop::AmbiguousEffect(frame.into())
 }
 
-fn retryable_error(code: &str) -> bool {
-    // AFL diagnostics are terminal refusals. Other connector errors are
-    // retryable unless the mock marks the error as non-retryable.
-    code != "non_retryable"
-        && !code.strip_prefix("E0").is_some_and(|digits| {
-            digits.len() == 3 && digits.bytes().all(|byte| byte.is_ascii_digit())
-        })
+fn is_diagnostic_code(code: &str) -> bool {
+    // Classify the mock's untyped code at the connector boundary.
+    code.strip_prefix("E0")
+        .is_some_and(|digits| digits.len() == 3 && digits.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn validate_call(mock: &Mock, frame: &str, args: &Object, optional: bool) -> Result<()> {

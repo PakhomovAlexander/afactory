@@ -1,6 +1,6 @@
 //! ADR-0208, issue #295, end to end: a fake `claude` whose business call fails with a model at
 //! capacity. `af review run` waits inside the Attempt and calls again; the wait is a recorded
-//! `TaskProviderEvent@1`, so `af task show` names it while it lasts and `af task show --json`
+//! `TaskProviderEvent@2`, so `af task show` names it while it lasts and `af task show --json`
 //! lists it; a failure that outlasts three retries fails the node with its class, and `af task
 //! show` prints that class and the diagnostic's first line.
 use af_contracts::schema_versions::PROVIDER_REGISTRY_VERSION;
@@ -257,7 +257,7 @@ fn a_model_at_capacity_is_waited_out_in_its_attempt_and_show_names_the_wait() {
     let events = shown["provider_events"].as_array().unwrap();
     assert_eq!(events.len(), 1, "{shown}");
     let record = &events[0]["record"];
-    assert_eq!(record["schema"], "af/TaskProviderEvent@1");
+    assert_eq!(record["schema"], "af/TaskProviderEvent@2");
     assert_eq!(
         record["event"],
         serde_json::json!({"kind":"retry_wait","class":"capacity","retry":1,"max_retries":3,"wait_ms":5000,"retry_after":false})
@@ -266,6 +266,39 @@ fn a_model_at_capacity_is_waited_out_in_its_attempt_and_show_names_the_wait() {
         line.starts_with(&format!("{}:", record["node"].as_str().unwrap())),
         "{line}"
     );
+    // A fresh CLI process reopens the settled Task and follows the whole journal.
+    let output = fixture
+        .af(1)
+        .args(["task", "events", "review-cli", "--state"])
+        .arg(&fixture.state)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let schema = crate::schemas::validator("task-event-v6.json");
+    let mut saw_provider = false;
+    let mut records = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .peekable();
+    while let Some(line) = records.next() {
+        let entry: Value = serde_json::from_str(line).unwrap();
+        crate::schemas::valid(&schema, &entry);
+        assert_eq!(entry["schema"], "af/task-event@6");
+        if records.peek().is_none() {
+            assert_eq!(entry["record"], "terminal");
+            assert_eq!(entry["state"], shown["state"]);
+        } else {
+            assert_eq!(entry["record"], "event");
+            assert!(entry.get("state").is_none());
+            if entry["event_type"] == "TaskProviderEvent@2" {
+                assert_eq!(entry["sequence"], events[0]["sequence"]);
+                assert_eq!(entry["detail"], "retry_wait");
+                saw_provider = true;
+            }
+        }
+    }
+    assert!(saw_provider);
+
     // Once the Attempt settled, nothing waits.
     let after = fixture.show(false);
     assert!(

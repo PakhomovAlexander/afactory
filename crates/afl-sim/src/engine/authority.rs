@@ -37,7 +37,7 @@ impl Receipt {
 }
 
 impl Execution<'_> {
-    pub(super) fn pause_for_budget(&mut self, path: &str, scope: &Object) -> StepResult<()> {
+    pub(super) async fn pause_for_budget(&mut self, path: &str, scope: &Object) -> StepResult<()> {
         let mut parent = path;
         loop {
             let prefix = parent.rsplit_once('/').map_or("", |(prefix, _)| prefix);
@@ -50,16 +50,26 @@ impl Execution<'_> {
             };
             if let Some(&pause) = pause {
                 let operands = &pause.operands;
-                let percent = self.ledger.percent(number(&operands["max_cost_usd"]));
+                let percent = self
+                    .shared
+                    .borrow()
+                    .ledger
+                    .percent(number(&operands["max_cost_usd"]));
                 if percent >= number(&operands["percent"]) {
                     let selector = super::selectors::path(&pause.path, &self.iterations);
-                    let used = self.budget_pauses.entry(selector.clone()).or_default();
-                    if *used < number(&operands["max_pauses"]) {
-                        let frame = format!("{selector}@{used}");
-                        *used += 1;
-                        match self.decide(pause, scope, &frame) {
+                    let frame = {
+                        let mut shared = self.shared.borrow_mut();
+                        let used = shared.budget_pauses.entry(selector.clone()).or_default();
+                        (*used < number(&operands["max_pauses"])).then(|| {
+                            let frame = format!("{selector}@{used}");
+                            *used += 1;
+                            frame
+                        })
+                    };
+                    if let Some(frame) = frame {
+                        match self.decide(pause, scope, &frame).await {
                             Ok(_) => {
-                                self.receipts.remove(&frame);
+                                self.shared.borrow_mut().receipts.remove(&frame);
                             }
                             Err(Stop::OptionalExpired(_)) => {
                                 return Err(terminal(
@@ -80,7 +90,12 @@ impl Execution<'_> {
         }
     }
 
-    pub(super) fn decide(&mut self, op: &Opcode, scope: &Object, frame: &str) -> StepResult<Value> {
+    pub(super) async fn decide(
+        &mut self,
+        op: &Opcode,
+        scope: &Object,
+        frame: &str,
+    ) -> StepResult<Value> {
         self.arm_time_left()?;
         let args = &op.operands;
         let authority = &args["authority"];
@@ -128,7 +143,8 @@ impl Execution<'_> {
             "on_decision_requested",
             op.path.rsplit('/').next().expect("decision has a name"),
             None,
-        )?;
+        )
+        .await?;
 
         let mock = self.mock(frame)?;
         if !mock.fields.is_empty()
@@ -199,7 +215,7 @@ impl Execution<'_> {
                     "scenario": self.suite.scenario, "case": self.case.name,
                     "started_by": meta.started_by, "requested_by": meta.requested_by,
                     "start_time": meta.start_time, "inputs": self.case.inputs,
-                    "seed": self.report.seed,
+                    "seed": self.shared.borrow().report.seed,
                 }))?;
                 let run_id = format!("run_{}", &run_digest["sha256:".len()..]);
                 let frame_key = format!("fk1:{frame}");
@@ -285,18 +301,21 @@ impl Execution<'_> {
         }
         let dropped: Vec<_> = signers.intersection(&excluded).cloned().collect();
         if !dropped.is_empty() {
-            self.report
+            self.shared
+                .borrow_mut()
+                .report
                 .audited_dropped_signers
                 .insert(frame.into(), dropped.clone());
         }
         let voting = filtered(&eligible, |p| signers.contains(p));
         let count = voting[quorum_name].len() as u64;
-        self.report.valid_quorum_count = count;
+        self.shared.borrow_mut().report.valid_quorum_count = count;
         let expires = number(&args["expires_ms"]);
         let latency = mock.latency_ms.unwrap_or(0);
         let expired = latency >= expires || self.clock.boot - requested >= expires;
         if expired || choice.is_none() || !satisfies(authority, groups, &voting)? {
-            self.wait_for_decision(expires.saturating_sub(self.clock.boot - requested))?;
+            self.wait_for_decision(expires.saturating_sub(self.clock.boot - requested))
+                .await?;
             let reason = if !dropped.is_empty() && count == 0 {
                 Reason::DecideExcludedAndExpired
             } else if !signers.is_empty()
@@ -316,12 +335,13 @@ impl Execution<'_> {
             );
             return Err(terminal(Status::Cancelled, Some(reason), None));
         }
-        self.wait_for_decision(latency.saturating_sub(self.clock.boot - requested))?;
+        self.wait_for_decision(latency.saturating_sub(self.clock.boot - requested))
+            .await?;
         let choice = choice.expect("choice checked before admission");
         let authorized = list(&args["authorized_choices"])
             .iter()
             .any(|v| v == choice);
-        self.receipts.insert(
+        self.shared.borrow_mut().receipts.insert(
             frame.into(),
             Receipt {
                 authorized,
@@ -342,16 +362,16 @@ impl Execution<'_> {
         Ok(json!({"choice": choice, "$receipt": frame}))
     }
 
-    fn wait_for_decision(&mut self, elapsed: u64) -> StepResult<()> {
+    async fn wait_for_decision(&mut self, elapsed: u64) -> StepResult<()> {
         if let Some(remaining) = self.arm_time_left()?
             && elapsed >= remaining
         {
-            self.clock.advance(remaining, false)?;
+            self.advance(remaining, false).await?;
             return Err(Stop::OptionalExpired(
                 self.arm_deadline.expect("optional arm"),
             ));
         }
-        self.clock.advance(elapsed, false)?;
+        self.advance(elapsed, false).await?;
         Ok(())
     }
 }

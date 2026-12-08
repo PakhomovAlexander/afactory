@@ -99,30 +99,26 @@ fn store_reopens_via_plain_unix_paths() {
 fn store_reopens_across_macos_system_aliases() {
     // Production paths are never canonicalized this way. The test uses an
     // OS-provided directory to establish both spellings of the same fixture.
-    let default = tempdir().unwrap();
-    let physical = default.path().canonicalize().unwrap();
-    let var = if physical.starts_with("/private/var") {
-        None
-    } else {
-        // A gate can supply a writable scratch directory under /private/var
-        // when the system user temp directory is outside its writable roots.
-        let scratch = std::env::var_os("AF_CHECK_SCRATCH")
-            .and_then(|path| fs::canonicalize(path).ok())
-            .filter(|path| path.starts_with("/private/var"));
-        let path = scratch.unwrap_or_else(|| {
-            let output = std::process::Command::new("/usr/bin/getconf")
-                .arg("DARWIN_USER_TEMP_DIR")
-                .output()
+    let output = std::process::Command::new("/usr/bin/getconf")
+        .arg("DARWIN_USER_TEMP_DIR")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let default = std::str::from_utf8(&output.stdout).unwrap().trim();
+    let var = match tempfile::tempdir_in(default) {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            // A sealed gate can place writable scratch under the same system alias.
+            let scratch = std::env::var_os("AF_CHECK_SCRATCH")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .canonicalize()
                 .unwrap();
-            assert!(output.status.success());
-            std::str::from_utf8(&output.stdout).unwrap().trim().into()
-        });
-        Some(tempfile::tempdir_in(path).unwrap())
+            assert!(scratch.starts_with("/private/var"), "{error}");
+            tempfile::tempdir_in(scratch).unwrap()
+        }
+        result => result.unwrap(),
     };
-    let var_path = match var.as_ref() {
-        Some(dir) => dir.path().canonicalize().unwrap(),
-        None => physical,
-    };
+    let var_path = var.path().canonicalize().unwrap();
     let tmp = tempfile::tempdir_in("/private/tmp").unwrap();
     for (physical_dir, physical_root, alias_root) in [
         (var_path.as_path(), "/private/var", "/var"),
@@ -139,6 +135,12 @@ fn store_reopens_across_macos_system_aliases() {
             &physical_dir.join("physical.sqlite"),
             &alias_dir.join("physical.sqlite"),
         );
+        if alias_root == "/var" {
+            for spelling in [&alias_dir, physical_dir] {
+                let rename = tempfile::tempdir_in(spelling).unwrap();
+                verify_live_store_rename(rename.path());
+            }
+        }
     }
 }
 
@@ -438,6 +440,69 @@ fn schema_changed_in_uncheckpointed_wal_is_refused_without_changes() {
         fingerprint(dir.path()) == before,
         "refusal changed fixture files"
     );
+}
+
+#[test]
+fn refused_cold_wal_does_not_create_shared_memory() {
+    let source = tempdir().unwrap();
+    let path = source.path().join("store.sqlite");
+    drop(Store::create(&path).unwrap());
+    let writer = Connection::open(&path).unwrap();
+    writer
+        .execute("CREATE TABLE unexpected (value TEXT)", [])
+        .unwrap();
+
+    let cold = tempdir().unwrap();
+    let reopened_path = cold.path().join("store.sqlite");
+    let source_files = fingerprint(source.path());
+    for name in ["store.sqlite", "store.sqlite-wal"] {
+        write_private(
+            &cold.path().join(name),
+            &source_files[std::ffi::OsStr::new(name)].bytes,
+        );
+    }
+    let before = fingerprint(cold.path());
+    assert!(matches!(
+        Store::open(&reopened_path),
+        Err(Error::Unrecognized)
+    ));
+    assert_eq!(fingerprint(cold.path()), before);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn live_store_commits_across_an_ordinary_directory_rename() {
+    let dir = tempdir().unwrap();
+    verify_live_store_rename(dir.path());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn verify_live_store_rename(dir: &Path) {
+    let original = dir.join("original");
+    let moved = dir.join("moved");
+    fs::create_dir(&original).unwrap();
+    let mut store = Store::create(original.join("store.sqlite")).unwrap();
+    store.record_run("before", &header()).unwrap();
+    assert_eq!(store.run("before").unwrap(), Some(header()));
+
+    fs::rename(&original, &moved).unwrap();
+    store.record_run("after", &header()).unwrap();
+    drop(store);
+
+    let path = moved.join("store.sqlite");
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(reopened.run("before").unwrap(), Some(header()));
+    assert_eq!(reopened.run("after").unwrap(), Some(header()));
+    drop(reopened);
+    assert!(!original.exists());
+
+    let sqlite = Connection::open(&path).unwrap();
+    for (pragma, expected) in [("journal_mode", "wal"), ("integrity_check", "ok")] {
+        let value: String = sqlite
+            .pragma_query_value(None, pragma, |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, expected);
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

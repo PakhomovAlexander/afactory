@@ -2,6 +2,176 @@ use super::*;
 use crate::{CaseReport, Suite};
 use afl_ir::Ir;
 
+#[test]
+fn optional_parallel_arms_preserve_refusal_diagnostics() {
+    for fail_fast in [false, true] {
+        for code in ["E0401", "E0506", "E0507", "E0702", "E0804"] {
+            let mut results = ParallelResults::default();
+            assert_eq!(
+                results.record(
+                    "optional".into(),
+                    Err(denied(code, "synthetic refusal")),
+                    true,
+                    Some(10),
+                    fail_fast,
+                ),
+                fail_fast
+            );
+            let Err(Stop::Terminal {
+                status: crate::Status::Failed,
+                code: Some(FailureCode::Diagnostic(actual)),
+                detail,
+                ..
+            }) = results.finish()
+            else {
+                panic!("expected refusal {code}");
+            };
+            assert_eq!(actual, code);
+            assert_eq!(detail.as_deref(), Some("synthetic refusal"));
+        }
+
+        let mut results = ParallelResults::default();
+        assert!(results.record(
+            "budget".into(),
+            Err(denied("E0701", "synthetic budget refusal")),
+            true,
+            Some(10),
+            fail_fast,
+        ));
+        assert!(matches!(
+            results.finish(),
+            Err(Stop::Terminal { code: Some(FailureCode::Budget), detail, .. })
+                if detail.as_deref() == Some("synthetic budget refusal")
+        ));
+    }
+}
+
+#[test]
+fn parallel_arms_keep_success_and_apply_optional_connector_rules() {
+    for fail_fast in [false, true] {
+        let mut results = ParallelResults::default();
+        assert!(!results.record("ready".into(), Ok(json!(7)), true, Some(10), fail_fast));
+        assert!(!results.record(
+            "expired".into(),
+            Err(Stop::OptionalExpired(10)),
+            true,
+            Some(10),
+            fail_fast,
+        ));
+        assert_eq!(
+            results.finish().ok(),
+            Some(json!({"ready": 7, "expired": null}))
+        );
+
+        for optional in [false, true] {
+            for code in ["transient", "non_retryable", "E0702"] {
+                let mut results = ParallelResults::default();
+                assert_eq!(
+                    results.record(
+                        "call".into(),
+                        Err(failed(
+                            FailureCode::Connector(code.into()),
+                            "synthetic call failure"
+                        )),
+                        optional,
+                        optional.then_some(10),
+                        fail_fast,
+                    ),
+                    fail_fast
+                );
+                if optional && !fail_fast {
+                    assert_eq!(results.finish().ok(), Some(json!({"call": null})));
+                } else {
+                    assert!(matches!(
+                        results.finish(),
+                        Err(Stop::Terminal {
+                            code: Some(FailureCode::Connector(actual)), detail, ..
+                        }) if actual == code && detail.as_deref() == Some("synthetic call failure")
+                    ));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn parallel_arms_propagate_inherited_expiry_and_ambiguous_effects() {
+    for fail_fast in [false, true] {
+        let mut results = ParallelResults::default();
+        assert!(!results.record(
+            "inner".into(),
+            Err(Stop::OptionalExpired(10)),
+            true,
+            None,
+            fail_fast,
+        ));
+        assert!(matches!(results.finish(), Err(Stop::OptionalExpired(10))));
+
+        let mut results = ParallelResults::default();
+        assert_eq!(
+            results.record(
+                "ambiguous".into(),
+                Err(Stop::AmbiguousEffect("synthetic frame".into())),
+                true,
+                Some(10),
+                fail_fast,
+            ),
+            fail_fast
+        );
+        assert!(matches!(
+            results.finish(),
+            Err(Stop::AmbiguousEffect(frame)) if frame == "synthetic frame"
+        ));
+    }
+}
+
+#[test]
+fn parallel_arms_keep_the_higher_priority_error_in_either_order() {
+    type Outcome = (&'static str, fn() -> Stop);
+    let levels: &[&[Outcome]] = &[
+        &[
+            ("connector", || {
+                failed(FailureCode::Connector("transient".into()), "connector")
+            }),
+            ("inherited expiry", || Stop::OptionalExpired(10)),
+        ],
+        &[
+            ("diagnostic", || denied("E0804", "diagnostic")),
+            ("terminal", || {
+                super::super::terminal(crate::Status::Cancelled, None, Some("terminal".into()))
+            }),
+            ("invalid", || Stop::Invalid(fail("E0803", "invalid"))),
+        ],
+        &[("budget", || denied("E0701", "budget"))],
+        &[("ambiguous", || Stop::AmbiguousEffect("ambiguous".into()))],
+    ];
+    for (index, higher) in levels.iter().enumerate() {
+        for &(expected, make_higher) in *higher {
+            for &(lower, make_lower) in levels[..index].iter().flat_map(|level| *level) {
+                for order in [[make_lower, make_higher], [make_higher, make_lower]] {
+                    let mut results = ParallelResults::default();
+                    for (arm, make_error) in order.into_iter().enumerate() {
+                        // Feed both recorded outcomes directly, including when a budget
+                        // refusal would tell the scheduler to stop admitting arms.
+                        results.record(arm.to_string(), Err(make_error()), false, None, false);
+                    }
+                    let actual = match results.finish() {
+                        Err(Stop::Terminal {
+                            detail: Some(detail),
+                            ..
+                        })
+                        | Err(Stop::AmbiguousEffect(detail)) => detail,
+                        Err(Stop::Invalid(failure)) => failure.message,
+                        Err(Stop::OptionalExpired(10)) => "inherited expiry".into(),
+                        _ => panic!("expected a recorded error"),
+                    };
+                    assert_eq!(actual, expected, "combining {expected} and {lower}");
+                }
+            }
+        }
+    }
+}
+
 fn failed_agent(error: &str, wall: u64, active: u64, attempts: u64, expect: &str) -> CaseReport {
     // Supply the executor with a narrowed envelope to exercise runtime limits
     // independently of the compiler's worst-case admission check.

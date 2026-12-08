@@ -20,6 +20,13 @@ failed, or that required budget verification was unavailable. Use
 `af lang test WORKFLOW.afl --scaffold-mocks` to print the
 compiler's mock selectors and result-field placeholders.
 
+Pass `--policy FILE` with an `afl/policy@9` document to supply values to each
+suite. File values fill missing suite keys. A key supplied in both places must
+have the same JSON value, including list order. A suite's `allowed_repos`
+may instead select a subset of the file's repository allowlist. Conflicting
+values cause an exit 3 policy error before the affected suite runs any cases.
+Suite-only values and workflow defaults still apply where present.
+
 The zero-configuration quickstart uses symbolic local mocks. Only these mocks
 have zero-cost authority, and their report always leaves the paid budget
 unverified. Pass `--env FILE` with an `afl-env/1` document to simulate paid
@@ -91,9 +98,39 @@ cost ceiling.
   type. Explicit alternatives remain distinct when their values have the same
   spelling. A package `Url` input constrained by a URI allowlist uses the same
   origin and path-segment containment as the `within` expression.
+- A bounded `revise` that exhausts its iterations returns the final state with
+  `on_exhaust: emit_state`. The `cancel` and `escalate` actions end the case with
+  their respective status and use the supplied reason when written with one.
+  A `break` returns its state before the exhaustion action runs.
+- A `for_each` runs every item within its declared bound. A body without
+  `yield` produces an empty list. With `yield`, the output list follows input
+  order. The `parallel` setting defaults to one and limits the number of
+  simulated items in flight. Admitted items share a virtual timeline. Calls
+  dispatch and settle in simulated time, and ready items at the same instant
+  run in admission order. Shared budget hooks run on the lane that triggers
+  them. A terminal item result stops admission of queued items. Already
+  admitted items finish before the join. Among terminal item results the
+  highest priority wins, with the first result winning ties. The join precedes
+  the next workflow step or, on failure, workflow cleanup. Cleanup registrations
+  retain their item scope and run in reverse registration order. Static budget
+  checks still multiply the body bound by `max_items`.
 - Ordinary mock errors spend the attempt latency and declared backoff on each
   retry. AFL diagnostic codes and the explicit mock error `non_retryable`
   stop after one attempt. Exhausted retries preserve the mock error.
+  With `fail_fast: false`, an optional parallel arm yields `null` for an
+  ordinary connector failure. Authority, signature, budget, and other
+  simulator refusals retain their diagnostics with either fail-fast setting.
+  When several parallel arms report errors, an ambiguous effect takes
+  precedence over a budget refusal, which takes precedence over other
+  terminal outcomes and invalid results. Those outcomes take precedence over
+  ordinary connector failures and inherited optional expiry. The first
+  recorded error wins when the outcomes have equal precedence.
+  An error hook that reaches an optional arm's deadline cannot replace
+  a higher-priority step error. Each registered cleanup runs in reverse
+  registration order. The workflow result, each cleanup result, and the
+  final limit check are compared in that order using the same precedence.
+  A successful workflow reports the highest-priority error from cleanup
+  or the final limit check, if either fails.
 - Fault injection selects lost acknowledgements for reconcilable mutations
   after the remote commits. It also lets selected timed-out requests commit
   at their fixture latency. The seed and step path determine the schedule.

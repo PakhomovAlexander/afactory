@@ -18,7 +18,7 @@ pub(crate) struct TestArgs {
     /// Check pinned attempt ceilings offline instead of using symbolic zero-cost mocks
     #[arg(long)]
     env: Option<PathBuf>,
-    /// Read an offline policy file
+    /// Supply offline policy values for the simulation
     #[arg(long)]
     policy: Option<PathBuf>,
     #[command(flatten)]
@@ -85,7 +85,7 @@ fn load(
         args.to_path_buf()
     };
     let text = read_regular(&suite_path, 2)?;
-    let suite = Suite::parse(&text).map_err(|error| LoadError {
+    let mut suite = Suite::parse(&text).map_err(|error| LoadError {
         exit: 2,
         message: error.to_string(),
     })?;
@@ -125,7 +125,7 @@ fn load(
             });
         }
     }
-    let ir = compile(&source, Some(&suite), trust, policy)?;
+    let ir = compile(&source, Some(&mut suite), trust, policy)?;
     Ok((suite, ir))
 }
 
@@ -143,7 +143,7 @@ fn read_regular(path: &Path, exit: i32) -> Result<String, LoadError> {
 
 fn compile(
     path: &Path,
-    suite: Option<&Suite>,
+    suite: Option<&mut Suite>,
     trust: Option<&VerifiedTrust>,
     policy: Option<&Path>,
 ) -> Result<afl_ir::Ir, LoadError> {
@@ -151,7 +151,7 @@ fn compile(
         exit: super::load_exit(&error),
         message: error.to_string(),
     })?;
-    if let Some(suite) = suite {
+    if let Some(suite) = suite.as_deref() {
         suite.check_policy(&loaded).map_err(|error| LoadError {
             exit: 3,
             message: error.to_string(),
@@ -173,16 +173,19 @@ fn compile(
             .join("\n"),
     })?
     .ir;
-    let allowed = policy
+    let policy = policy
         .map(|path| {
             super::config::policy(path, |key, value| {
                 loaded.check_declared_policy_integer(key, value)
             })
         })
         .transpose()
-        .map_err(|message| LoadError { exit: 3, message })?
-        .flatten();
+        .map_err(|message| LoadError { exit: 3, message })?;
+    let allowed = policy
+        .as_ref()
+        .and_then(|policy| policy.allowed_repos.as_deref());
     let suite_allowed = suite
+        .as_deref()
         .map(Suite::allowed_repositories)
         .transpose()
         .map_err(|error| LoadError {
@@ -191,24 +194,32 @@ fn compile(
         })?
         .flatten();
     if let Some(trust) = trust {
-        if let Some(allowed) = &allowed {
+        if let Some(allowed) = allowed {
             trust
                 .check_program(&ir, Some(allowed))
                 .map_err(|message| LoadError { exit: 3, message })?;
-        }
-        if let (Some(allowed), Some(simulated)) = (&allowed, &suite_allowed)
-            && !simulated.iter().all(|repo| allowed.contains(repo))
-        {
-            return Err(LoadError {
-                exit: 3,
-                message: "simulated repository outside offline policy allowlist".into(),
-            });
         }
         if suite.is_none() && allowed.is_none() {
             trust
                 .check_program(&ir, None)
                 .map_err(|message| LoadError { exit: 3, message })?;
         }
+    }
+    if let (Some(allowed), Some(simulated)) = (allowed, suite_allowed)
+        && !simulated.iter().all(|repo| allowed.contains(repo))
+    {
+        return Err(LoadError {
+            exit: 3,
+            message: "simulated repository outside offline policy allowlist".into(),
+        });
+    }
+    if let (Some(suite), Some(policy)) = (suite, policy) {
+        suite
+            .apply_offline_policy(policy.into_values())
+            .map_err(|error| LoadError {
+                exit: 3,
+                message: error.to_string(),
+            })?;
     }
     Ok(ir)
 }

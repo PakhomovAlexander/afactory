@@ -346,7 +346,7 @@ fn validate_files(
         if !same_contents(wal_stat, &stat) {
             return Ok(None);
         }
-        wal::validate(wal, stat.st_size, page_size, deadline)?;
+        wal::validate(&wal, stat.st_size, page_size, deadline)?;
     } else {
         return validate_snapshot(&mut main, true).map(Some);
     }

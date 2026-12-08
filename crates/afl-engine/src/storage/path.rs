@@ -5,14 +5,9 @@ use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-#[cfg(target_os = "linux")]
-use std::{
-    collections::HashMap,
-    sync::{Mutex, OnceLock, Weak},
-};
 
 pub(super) const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 const DIRECTORY: OFlag = OFlag::O_RDONLY
@@ -24,8 +19,6 @@ const DIRECTORY: OFlag = OFlag::O_RDONLY
 pub(super) struct Location {
     pub(super) directory: Arc<File>,
     name: OsString,
-    #[cfg(target_os = "linux")]
-    _anchors: Arc<MountAnchors>,
 }
 
 impl Location {
@@ -65,16 +58,70 @@ impl Location {
         }
         let stat = fstat(&directory).map_err(io::Error::from)?;
         check_directory(&stat, true)?;
-        let directory = File::from(directory);
         #[cfg(target_os = "linux")]
-        let (directory, _anchors) = share_directory(directory, &stat)?;
-        #[cfg(not(target_os = "linux"))]
-        let directory = Arc::new(directory);
+        {
+            use nix::sys::statvfs::{FsFlags, fstatvfs};
+
+            if fstatvfs(&directory)
+                .map_err(io::Error::from)?
+                .flags()
+                .contains(FsFlags::ST_RDONLY)
+            {
+                return Err(io::Error::from(Errno::EROFS).into());
+            }
+        }
         Ok(Self {
-            directory,
+            directory: Arc::new(File::from(directory)),
             name: name.into(),
-            #[cfg(target_os = "linux")]
-            _anchors,
+        })
+    }
+
+    pub(super) fn database_path(&self) -> Result<PathBuf> {
+        let path = self.physical_directory()?.join(&self.name);
+        check_length(&path)?;
+        Ok(path)
+    }
+
+    pub(super) fn physical_directory(&self) -> Result<PathBuf> {
+        let path = self.directory_path()?;
+        let held = fstat(self.directory.as_ref()).map_err(io::Error::from)?;
+        let named = std::fs::symlink_metadata(&path)?;
+        #[cfg(target_os = "macos")]
+        let device = held.st_dev as u64;
+        #[cfg(not(target_os = "macos"))]
+        let device = held.st_dev;
+        if !named.is_dir() || named.ino() != held.st_ino || named.dev() != device {
+            return Err(Error::Invalid("Store directory identity"));
+        }
+        Ok(path)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn directory_path(&self) -> Result<PathBuf> {
+        Ok(std::fs::read_link(self.anchored_directory()?)?)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn directory_path(&self) -> Result<PathBuf> {
+        use nix::fcntl::{FcntlArg, fcntl};
+
+        let mut path = PathBuf::new();
+        fcntl(self.directory.as_ref(), FcntlArg::F_GETPATH(&mut path)).map_err(io::Error::from)?;
+        Ok(path)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn directory_path(&self) -> Result<PathBuf> {
+        self.anchored_directory()
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn fixture_parent(path: &Path, name: &str) -> Result<Self> {
+        let directory = open(path, DIRECTORY, Mode::empty()).map_err(io::Error::from)?;
+        check_directory(&fstat(&directory).map_err(io::Error::from)?, true)?;
+        Ok(Self {
+            directory: Arc::new(File::from(directory)),
+            name: name.into(),
         })
     }
 
@@ -134,8 +181,6 @@ impl Location {
 
     #[cfg(target_os = "macos")]
     pub(super) fn anchored_directory(&self) -> Result<PathBuf> {
-        use std::os::unix::fs::MetadataExt;
-
         let stat = fstat(self.directory.as_ref()).map_err(io::Error::from)?;
         let path = PathBuf::from(format!("/.vol/{}/{}", stat.st_dev, stat.st_ino));
         let metadata = std::fs::symlink_metadata(&path)?;
@@ -164,56 +209,6 @@ impl Location {
             "directory-relative Store access on this platform",
         ))
     }
-}
-
-#[cfg(target_os = "linux")]
-type MountAnchors = Mutex<HashMap<u64, Arc<File>>>;
-
-#[cfg(target_os = "linux")]
-fn share_directory(directory: File, stat: &FileStat) -> Result<(Arc<File>, Arc<MountAnchors>)> {
-    use nix::sys::statvfs::{FsFlags, fstatvfs};
-    use std::os::fd::AsRawFd;
-
-    if fstatvfs(&directory)
-        .map_err(io::Error::from)?
-        .flags()
-        .contains(FsFlags::ST_RDONLY)
-    {
-        return Err(io::Error::from(Errno::EROFS).into());
-    }
-    // fdinfo identifies the mount of the held descriptor, even if the
-    // pathname used to open it has since moved.
-    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", directory.as_raw_fd()))?;
-    let mount = fdinfo
-        .lines()
-        .find_map(|line| line.strip_prefix("mnt_id:"))
-        .and_then(|value| value.trim().parse().ok())
-        .ok_or(Error::Invalid("Store directory mount ID"))?;
-    type DirectoryKey = (nix::libc::dev_t, nix::libc::ino_t);
-    static DIRECTORIES: OnceLock<Mutex<HashMap<DirectoryKey, Weak<MountAnchors>>>> =
-        OnceLock::new();
-    let mut directories = DIRECTORIES
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    directories.retain(|_, anchors| anchors.strong_count() != 0);
-    let key = (stat.st_dev, stat.st_ino);
-    let entry = directories.entry(key).or_default();
-    let anchors = entry.upgrade().unwrap_or_else(|| {
-        let anchors = Arc::new(MountAnchors::default());
-        *entry = Arc::downgrade(&anchors);
-        anchors
-    });
-    drop(directories);
-    // SQLite's inode-shared WAL index can keep the first handle's SHM
-    // pathname until the last handle closes, even across writable mounts.
-    let directory = anchors
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(mount)
-        .or_insert_with(|| Arc::new(directory))
-        .clone();
-    Ok((directory, anchors))
 }
 
 fn check_length(path: &Path) -> Result<()> {

@@ -1267,7 +1267,7 @@ class NativeAdmission(unittest.TestCase):
         fetched = success(trial.artifact("fetch", final_package["version"], str(final_file)))
         self.assertEqual(fetched["object"], final_package)
         final_bundle = json.loads(final_file.read_bytes())
-        self.assertEqual(final_bundle["schema"], "af/cluster-direct-bundle@4")
+        self.assertEqual(final_bundle["schema"], "af/cluster-direct-bundle@5")
         self.assertEqual(final_bundle["binding"]["answer"], reply)
         self.assertEqual(final_bundle["binding"]["gate"], result)
         self.assertEqual(final_bundle["events"][:len(bundle["events"])], bundle["events"])
@@ -1278,7 +1278,7 @@ class NativeAdmission(unittest.TestCase):
         self.assertNotIn({"kind": "resumed"}, changes)
         native_decision, = (event for event in final_bundle["events"]
                             if event["type"] == "TaskGateDecided@1")
-        self.assertEqual(native_decision["schema"], "review.kernel/RunEvent@6")
+        self.assertEqual(native_decision["schema"], "review.kernel/RunEvent@7")
         self.assertEqual(native_decision["payload"]["decision_id"], decision["id"])
         self.assertEqual(native_decision["payload"]["receipt_id"], result["receipt"])
         self.assertEqual(native_decision["artifact_refs"], [result["receipt"]])

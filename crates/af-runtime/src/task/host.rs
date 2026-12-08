@@ -917,6 +917,7 @@ impl<'a> CapturedTaskHost<'a> {
         worker: &CapturedWorker<'_>,
         policy: af_runner::task::ModelCallPolicy,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
+        commit_capped_reask: Option<af_runner::task::CommitCappedReask<'_>>,
     ) -> TaskWorkOutput {
         use af_contracts::task::feedback::*;
         let mut raw_artifact_ids = Vec::new();
@@ -1087,7 +1088,7 @@ impl<'a> CapturedTaskHost<'a> {
                         // Recompute after staging model environment and activity sink so setup
                         // cannot push invocation past `attempt.host_deadline_unix_ms()`.
                         let remaining = remaining_ms()?;
-                        af_runner::task::invoke_model_with_activity(
+                        af_runner::task::invoke_model_with_reask_accounting(
                             cas,
                             sandbox.root(),
                             *adapter,
@@ -1101,6 +1102,7 @@ impl<'a> CapturedTaskHost<'a> {
                             &environment,
                             policy,
                             activity,
+                            commit_capped_reask,
                         )
                     }
                 };
@@ -1425,6 +1427,18 @@ impl TaskOperatorHost for CapturedTaskHost<'_> {
         attempt: Option<&PreparedTaskAttempt>,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
     ) -> TaskWorkOutput {
+        self.execute_with_reask_accounting(cas, input, definition, attempt, cancellation, None)
+    }
+
+    fn execute_with_reask_accounting(
+        &self,
+        cas: &Cas,
+        input: &TaskInvocationV1,
+        definition: &af_graph::task::CompiledNode,
+        attempt: Option<&PreparedTaskAttempt>,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+        commit_capped_reask: Option<af_runner::task::CommitCappedReask<'_>>,
+    ) -> TaskWorkOutput {
         if let Err(error) = crate::task::control::check(cancellation) {
             return crate::task::control::refused(error);
         }
@@ -1440,6 +1454,7 @@ impl TaskOperatorHost for CapturedTaskHost<'_> {
                 &worker,
                 self.domain.model_call_policy(definition),
                 cancellation,
+                commit_capped_reask,
             ),
             (Some(_), None) => TaskWorkOutput {
                 notes: Default::default(),

@@ -15,6 +15,8 @@ import time
 from unittest import mock
 
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
+from release_fixture import fixture_umask  # noqa: E402
 
 
 def load(root, name):
@@ -38,6 +40,7 @@ def measure(trace, action):
     return result, {'seconds': round(elapsed, 6), 'git_processes': len(starts)}
 
 
+@fixture_umask()
 def run_case(root, refusals):
     tests = load(root, 'test-dev-release')
     controller = load(root, 'dev-release')

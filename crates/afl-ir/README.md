@@ -117,7 +117,10 @@ with a required closure digest from authenticated Pin data.
 
 `check`, `validate`, and `compile` use the same static verifier. They
 leave workflow references symbolic and accept optional configuration for
-offline validation.
+offline validation. For recognized Stage 1 deferrals, the commands skip
+local package lookup when no lock exists. After validating any existing
+lock and supplied configuration, the static verifier reports `E0901`.
+Supported workflows with local imports require their packages and a matching lock.
 
 ```sh
 af lang check quick_pr_check.afl \
@@ -155,7 +158,12 @@ language features. The same declaration can be checked in portable IR when
 used in an RC1 workflow.
 
 The [environment](../../schemas/afl-env-v1.json) describes operational
-bindings without resolving credentials. Owners and package constraints
+bindings without resolving credentials. Clock slew and pool lane limits are
+unsigned 32-bit integers, and the pool shared-memory limit is an unsigned
+64-bit integer. Pool fingerprints, individual placement labels, and supplied
+target overrides must be nonempty. CAS roots use slash-separated relative
+paths with nonempty components and disallow `.`, `..`, backslashes, colons,
+and NUL characters. Owners and package constraints
 remain symbolic until supplied through an authenticated `afl-trust/1`
 document.
 
