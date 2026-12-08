@@ -847,7 +847,11 @@ fn signed_wrapper_passes_certified_allowances_to_both_repair_calls() {
     use std::collections::BTreeMap;
     use std::num::NonZeroU64;
 
-    struct CountedAdapter(Mutex<Vec<u64>>);
+    struct CountedAdapter {
+        calls: Mutex<Vec<u64>>,
+        charges: [Option<u64>; 2],
+        ceiling: Option<NonZeroU64>,
+    }
 
     impl WorkerModelAdapter for CountedAdapter {
         fn provider_kind(&self) -> &'static str {
@@ -858,8 +862,12 @@ fn signed_wrapper_passes_certified_allowances_to_both_repair_calls() {
             None
         }
 
+        fn strict_reply_framing(&self) -> bool {
+            true
+        }
+
         fn certified_invocation_ceiling(&self) -> Option<NonZeroU64> {
-            NonZeroU64::new(100)
+            self.ceiling
         }
 
         fn invoke(
@@ -887,8 +895,11 @@ fn signed_wrapper_passes_certified_allowances_to_both_repair_calls() {
             allowance: RemainingTokenAllowance,
             _: ReplyContract,
         ) -> Result<ModelWorkerReturn, Unstarted> {
-            let mut calls = self.0.lock().unwrap();
-            assert!(allowance.tokens() <= self.certified_invocation_ceiling().unwrap().get());
+            let mut calls = self.calls.lock().unwrap();
+            if let Some(ceiling) = self.ceiling {
+                assert!(allowance.tokens() <= ceiling.get());
+            }
+            let charge = self.charges[calls.len()];
             calls.push(allowance.tokens());
             let message = if calls.len() == 1 {
                 b"malformed first reply".to_vec()
@@ -898,7 +909,9 @@ fn signed_wrapper_passes_certified_allowances_to_both_repair_calls() {
             Ok(ModelWorkerReturn {
                 notes: Default::default(),
                 message: Ok(message),
-                usage: None,
+                usage: charge.map(|tokens| {
+                    af_contracts::task::usage::TaskTokenUsageV3::charge_only(tokens.into())
+                }),
                 usage_observation: None,
                 raw_artifact_ids: vec![],
                 native_failure: None,
@@ -970,8 +983,72 @@ fn signed_wrapper_passes_certified_allowances_to_both_repair_calls() {
             "Return a report.",
         )
         .unwrap();
-    for reserved in [199, 200] {
-        let native = Arc::new(CountedAdapter(Mutex::new(Vec::new())));
+    let certified_cases = [
+        (
+            39,
+            [None, None],
+            &[20][..],
+            false,
+            Some("do not fit the Attempt budget"),
+        ),
+        (40, [None, None], &[20, 20], true, None),
+        (
+            40,
+            [None, Some(21)],
+            &[20, 20],
+            true,
+            Some("exceeded the certified invocation allowance"),
+        ),
+        (100, [Some(5), Some(7)], &[20, 20], false, None),
+        (24, [Some(5), Some(7)], &[20, 19], false, None),
+        (
+            100,
+            [Some(5), Some(21)],
+            &[20, 20],
+            false,
+            Some("exceeded the certified invocation allowance"),
+        ),
+        (
+            100,
+            [Some(21), None],
+            &[20],
+            false,
+            Some("exceeded the certified invocation allowance"),
+        ),
+        (
+            15,
+            [Some(16), None],
+            &[15],
+            false,
+            Some("exceeded the certified invocation allowance"),
+        ),
+    ];
+    let cases = certified_cases
+        .into_iter()
+        .map(|case| {
+            (
+                ModelCallPolicy::RecoverWithinAttempt,
+                NonZeroU64::new(20),
+                case,
+            )
+        })
+        .chain([(
+            ModelCallPolicy::SingleCall,
+            None,
+            (
+                100,
+                [Some(5), None],
+                &[100][..],
+                false,
+                Some("permits one model call"),
+            ),
+        )]);
+    for (policy, ceiling, (reserved, charges, allowances, capped, error)) in cases {
+        let native = Arc::new(CountedAdapter {
+            calls: Mutex::new(Vec::new()),
+            charges,
+            ceiling,
+        });
         let adapter = CurrentTaskProviderAdapter {
             model: "fixture".into(),
             effort: "default".into(),
@@ -980,11 +1057,11 @@ fn signed_wrapper_passes_certified_allowances_to_both_repair_calls() {
         };
         let committed = std::cell::Cell::new(false);
         let commit = |event| {
-            assert_eq!(*native.0.lock().unwrap(), [100]);
+            assert_eq!(*native.calls.lock().unwrap(), [20]);
             assert!(matches!(
                 event,
                 ProviderEventV2::CappedReplyReask {
-                    ceiling_tokens: 100,
+                    ceiling_tokens: 20,
                     ..
                 }
             ));
@@ -1002,20 +1079,32 @@ fn signed_wrapper_passes_certified_allowances_to_both_repair_calls() {
             None,
             reserved,
             &[],
-            ModelCallPolicy::RecoverWithinAttempt,
+            policy,
             None,
             Some(&commit),
         );
-        if reserved == 200 {
-            assert!(result.reply.is_ok(), "{:?}", result.reply);
-            assert_eq!(*native.0.lock().unwrap(), [100, 100]);
-            assert!(committed.get());
+        assert_eq!(*native.calls.lock().unwrap(), allowances);
+        assert_eq!(committed.get(), capped);
+        let measured: Vec<_> = charges[..allowances.len()]
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(
+            result.usage.map(|usage| usage.chargeable_tokens.get()),
+            (!measured.is_empty()).then(|| measured.into_iter().map(u128::from).sum())
+        );
+        if capped {
             assert!(!result.usage_observation.unwrap().charge_complete);
+            assert_eq!(result.notes.capped_format_charge, 40);
         } else {
+            assert_eq!(result.notes.capped_format_charge, 0);
+        }
+        if let Some(expected) = error {
             let error = result.reply.unwrap_err();
-            assert!(error.contains("do not fit the Attempt budget"), "{error}");
-            assert_eq!(*native.0.lock().unwrap(), [100]);
-            assert!(!committed.get());
+            assert!(error.contains(expected), "{error}");
+        } else {
+            assert!(result.reply.is_ok(), "{:?}", result.reply);
         }
     }
 }

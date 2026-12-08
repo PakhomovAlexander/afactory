@@ -43,6 +43,7 @@ struct Scripted {
     business: Mutex<Vec<Answer>>,
     calls: AtomicUsize,
     inputs: Mutex<Vec<Vec<u8>>>,
+    allowances: Mutex<Vec<u64>>,
     certified_ceiling: Option<std::num::NonZeroU64>,
 }
 
@@ -53,6 +54,7 @@ impl Scripted {
             business: Mutex::new(business.iter().rev().cloned().collect()),
             calls: AtomicUsize::new(0),
             inputs: Mutex::new(Vec::new()),
+            allowances: Mutex::new(Vec::new()),
             certified_ceiling: None,
         }
     }
@@ -80,11 +82,9 @@ impl WorkerModelAdapter for Scripted {
         allowance: af_runner::task::RemainingTokenAllowance,
         _contract: af_runner::task::reply_schema::ReplyContract,
     ) -> Result<ModelWorkerReturn, af_runner::task::Unstarted> {
-        if let Some(ceiling) = self.certified_ceiling
-            && input != PROBE_INPUT
-            && input != PROBE_INPUT_ALTERNATE
-        {
-            assert_eq!(allowance.tokens(), ceiling.get());
+        if let Some(ceiling) = self.certified_ceiling {
+            assert!(allowance.tokens() <= ceiling.get());
+            self.allowances.lock().unwrap().push(allowance.tokens());
         }
         Ok(self.invoke(
             cas,
@@ -540,6 +540,83 @@ fn certified_format_repair_honors_the_exact_reservation_and_remains_unknown_on_r
 }
 
 #[test]
+fn certified_transient_retry_respects_remaining_tokens_and_preserves_usage() {
+    let f = super::wide_usage::configured_fixture();
+    let reservation = f.graph.allowances["root.nodes.write"].tokens_per_attempt;
+    // One case is limited by certification, the other by the 7-token transient charge.
+    for (ceiling, answer, valid, observed) in [
+        (reservation / 2, Answer::Reply(VALID), true, 14),
+        (reservation, Answer::Reply(VALID), true, 14),
+        (
+            reservation / 2,
+            Answer::UnreportedReply("malformed retry"),
+            false,
+            7,
+        ),
+    ] {
+        let mut model = Scripted::new(
+            Answer::Reply("OK"),
+            &[Answer::Transient(TransientClassV1::Network), answer],
+        );
+        model.certified_ceiling = std::num::NonZeroU64::new(ceiling);
+        let mut ran = run(&model);
+        assert_eq!(ran.report.complete(), valid, "{:?}", ran.report);
+        assert_eq!(
+            model.calls.load(Ordering::SeqCst),
+            3,
+            "one probe and two calls"
+        );
+        assert_eq!(
+            model.allowances.lock().unwrap()[1..],
+            [ceiling, ceiling.min(reservation - 7)]
+        );
+        let projection = ran.projection();
+        let [event] = projection.provider_events.as_slice() else {
+            panic!("{:?}", projection.provider_events)
+        };
+        assert!(matches!(
+            event.event,
+            ProviderEventV2::RetryWait { retry: 1, .. }
+        ));
+        let attempt = projection
+            .execution
+            .unwrap()
+            .attempt_accounting()
+            .into_iter()
+            .find(|row| row.reservation.node == "root.nodes.write")
+            .unwrap();
+        assert_eq!(attempt.billing_complete(&ran.f.cas, false).unwrap(), valid);
+        if valid {
+            assert_eq!(attempt.charged_tokens, observed);
+        } else {
+            assert_eq!(attempt.charged_tokens, u128::from(reservation));
+            let observation = attempt
+                .raw_artifact_ids
+                .iter()
+                .filter_map(|id| ran.f.cas.get_optional_artifact(id).unwrap())
+                .find(|artifact| artifact.artifact_type == "af/TaskUsageObservation@1")
+                .unwrap();
+            let usage: af_contracts::task::usage::TaskUsageObservationV1 =
+                serde_json::from_value(observation.payload).unwrap();
+            assert!(!usage.charge_complete);
+            assert_eq!(
+                usage.reported_usage.unwrap().chargeable_tokens.get(),
+                observed
+            );
+            let Some(TaskAttemptResultV1::Failed { diagnostic_id, .. }) = attempt.result else {
+                panic!("{:?}", attempt.result)
+            };
+            assert!(
+                ran.f.cas.get_json(&diagnostic_id).unwrap()["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("durable capped repair is unavailable")
+            );
+        }
+    }
+}
+
+#[test]
 fn a_failed_repair_dispatch_fence_stops_before_the_second_call() {
     let mut model = Scripted::new(
         Answer::Reply("OK"),
@@ -548,7 +625,7 @@ fn a_failed_repair_dispatch_fence_stops_before_the_second_call() {
             Answer::UnreportedReply(VALID),
         ],
     );
-    model.certified_ceiling = std::num::NonZeroU64::new(1);
+    model.certified_ceiling = std::num::NonZeroU64::new(20);
     let fence = || {
         if model.calls.load(Ordering::SeqCst) >= 2 {
             Err("fixture repair dispatch refused".into())
@@ -626,12 +703,14 @@ fn a_reply_that_does_not_parse_twice_fails_the_attempt_and_names_both_kept_repli
 /// and the refusal's category is the recorded event's.
 #[test]
 fn a_refused_admission_probe_is_sent_once_more_in_its_alternate_wording() {
-    let model = Scripted::new(Answer::Refused("cyber"), &[Answer::Reply(VALID)]);
+    let mut model = Scripted::new(Answer::Refused("cyber"), &[Answer::Reply(VALID)]);
+    model.certified_ceiling = std::num::NonZeroU64::new(20);
     let mut ran = run(&model);
     assert!(ran.report.complete(), "{:?}", ran.report);
     let inputs = model.inputs.lock().unwrap().clone();
     assert_eq!(inputs[0], PROBE_INPUT);
     assert_eq!(inputs[1], PROBE_INPUT_ALTERNATE);
+    assert_eq!(*model.allowances.lock().unwrap(), [20, 20, 20]);
     let projection = ran.projection();
     let [event] = projection.provider_events.as_slice() else {
         panic!("{:?}", projection.provider_events);

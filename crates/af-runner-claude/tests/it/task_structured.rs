@@ -97,7 +97,7 @@ fn typed_native_command_preserves_input_schema_and_role_permissions() {
             assert!(flags.contains(&flag));
         }
         let tools = match access {
-            WorkerAccess::ReadOnly => "Read,Glob,Grep",
+            WorkerAccess::ReadOnly | WorkerAccess::WriteSourceWithChangelog(_) => "Read,Glob,Grep",
             WorkerAccess::ExecuteChecks => "Read,Glob,Grep,Bash",
             WorkerAccess::WriteSource => "Read,Glob,Grep,Edit,Write",
             WorkerAccess::WriteSourceWithShell => "Read,Glob,Grep,Edit,Write,Bash",

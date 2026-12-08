@@ -72,6 +72,7 @@ impl ProviderTaskDomain<'_> {
         input: &TaskInvocationV1,
         attempt: Option<&PreparedTaskAttempt>,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
+        retry_tokens: Option<u64>,
     ) -> TaskWorkOutput {
         let prepared = (|| {
             let receipt = self.receipt(cas, input)?;
@@ -98,7 +99,7 @@ impl ProviderTaskDomain<'_> {
                 model,
                 directory,
                 Duration::from_millis(remaining),
-                RemainingTokenAllowance::new(attempt.reservation().tokens)?,
+                RemainingTokenAllowance::new(retry_tokens.unwrap_or(attempt.reservation().tokens))?,
             ))
         })();
         let (receipt, context, model, directory, timeout, allowance) = match prepared {
@@ -118,7 +119,9 @@ impl ProviderTaskDomain<'_> {
                 };
             }
         };
+        let ceiling = model.adapter.certified_invocation_ceiling();
         let started = std::time::Instant::now();
+        let first_allowance = allowance.bounded_by(ceiling);
         let mut returned = model
             .adapter
             .invoke_with_allowance(
@@ -129,10 +132,11 @@ impl ProviderTaskDomain<'_> {
                 af_runner::task::WorkerAccess::ReadOnly,
                 cancellation,
                 &[],
-                allowance,
+                first_allowance,
                 ReplyContract::Request,
             )
             .unwrap_or_else(|unstarted| *unstarted.0);
+        returned.enforce_certified_allowance(ceiling, first_allowance);
         // The classifier refused the probe itself: that says nothing about the account, so the
         // alternate wording is sent once in the same Attempt, its usage added to the first's
         // (ADR-0208). A second refusal fails the admission with both refusals named.
@@ -239,7 +243,9 @@ impl ProviderTaskDomain<'_> {
         first: af_runner::task::ModelWorkerReturn,
         allowance: RemainingTokenAllowance,
     ) -> af_runner::task::ModelWorkerReturn {
-        let second = model
+        let ceiling = model.adapter.certified_invocation_ceiling();
+        let allowance = allowance.bounded_by(ceiling);
+        let mut second = model
             .adapter
             .invoke_with_allowance(
                 cas,
@@ -253,6 +259,7 @@ impl ProviderTaskDomain<'_> {
                 ReplyContract::Request,
             )
             .unwrap_or_else(|unstarted| *unstarted.0);
+        second.enforce_certified_allowance(ceiling, allowance);
         let mut raw = first.raw_artifact_ids;
         // The exact alternate text is the Attempt's evidence beside its native captures.
         if let Ok(id) = cas.put(PROBE_INPUT_ALTERNATE)
@@ -416,15 +423,43 @@ impl TaskOperatorHost for ProviderTaskDomain<'_> {
         attempt: Option<&PreparedTaskAttempt>,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
     ) -> TaskWorkOutput {
+        self.execute_with_reask_accounting(
+            cas,
+            input,
+            definition,
+            attempt,
+            cancellation,
+            None,
+            None,
+        )
+    }
+
+    fn execute_with_reask_accounting(
+        &self,
+        cas: &Cas,
+        input: &TaskInvocationV1,
+        definition: &af_graph::task::CompiledNode,
+        attempt: Option<&PreparedTaskAttempt>,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+        retry_tokens: Option<u64>,
+        commit_capped_reask: Option<af_runner::task::CommitCappedReask<'_>>,
+    ) -> TaskWorkOutput {
         if let Err(error) = crate::task::control::check(cancellation) {
             return crate::task::control::refused(error);
         }
 
         if self.slots(input).is_some() {
-            self.probe(cas, input, attempt, cancellation)
+            self.probe(cas, input, attempt, cancellation, retry_tokens)
         } else {
-            self.inner
-                .execute(cas, input, definition, attempt, cancellation)
+            self.inner.execute_with_reask_accounting(
+                cas,
+                input,
+                definition,
+                attempt,
+                cancellation,
+                retry_tokens,
+                commit_capped_reask,
+            )
         }
     }
 }

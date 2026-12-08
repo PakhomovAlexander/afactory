@@ -917,6 +917,7 @@ impl<'a> CapturedTaskHost<'a> {
         worker: &CapturedWorker<'_>,
         policy: af_runner::task::ModelCallPolicy,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
+        retry_tokens: Option<u64>,
         commit_capped_reask: Option<af_runner::task::CommitCappedReask<'_>>,
     ) -> TaskWorkOutput {
         use af_contracts::task::feedback::*;
@@ -1087,6 +1088,12 @@ impl<'a> CapturedTaskHost<'a> {
                         });
                         // Recompute after staging model environment and activity sink so setup
                         // cannot push invocation past `attempt.host_deadline_unix_ms()`.
+                        let access = super::source::worker_access(&worker.signature).for_model(
+                            adapter.provider_kind(),
+                            &self.run_id,
+                            &input.node,
+                            &worker.instructions,
+                        );
                         let remaining = remaining_ms()?;
                         af_runner::task::invoke_model_with_reask_accounting(
                             cas,
@@ -1095,10 +1102,9 @@ impl<'a> CapturedTaskHost<'a> {
                             &worker.contract,
                             attempt.context_id(),
                             Duration::from_millis(remaining),
-                            // The adapter's tools follow the same captured effects as the sandbox mode.
-                            super::source::worker_access(&worker.signature),
+                            access,
                             cancellation,
-                            attempt.reservation().tokens,
+                            retry_tokens.unwrap_or(attempt.reservation().tokens),
                             &environment,
                             policy,
                             activity,
@@ -1427,7 +1433,15 @@ impl TaskOperatorHost for CapturedTaskHost<'_> {
         attempt: Option<&PreparedTaskAttempt>,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
     ) -> TaskWorkOutput {
-        self.execute_with_reask_accounting(cas, input, definition, attempt, cancellation, None)
+        self.execute_with_reask_accounting(
+            cas,
+            input,
+            definition,
+            attempt,
+            cancellation,
+            None,
+            None,
+        )
     }
 
     fn execute_with_reask_accounting(
@@ -1437,6 +1451,7 @@ impl TaskOperatorHost for CapturedTaskHost<'_> {
         definition: &af_graph::task::CompiledNode,
         attempt: Option<&PreparedTaskAttempt>,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
+        retry_tokens: Option<u64>,
         commit_capped_reask: Option<af_runner::task::CommitCappedReask<'_>>,
     ) -> TaskWorkOutput {
         if let Err(error) = crate::task::control::check(cancellation) {
@@ -1454,6 +1469,7 @@ impl TaskOperatorHost for CapturedTaskHost<'_> {
                 &worker,
                 self.domain.model_call_policy(definition),
                 cancellation,
+                retry_tokens,
                 commit_capped_reask,
             ),
             (Some(_), None) => TaskWorkOutput {
@@ -1468,9 +1484,15 @@ impl TaskOperatorHost for CapturedTaskHost<'_> {
                 unknown_usage_cause: None,
                 refused_input: false,
             },
-            (None, _) => self
-                .domain
-                .execute(cas, input, definition, attempt, cancellation),
+            (None, _) => self.domain.execute_with_reask_accounting(
+                cas,
+                input,
+                definition,
+                attempt,
+                cancellation,
+                retry_tokens,
+                commit_capped_reask,
+            ),
         }
     }
     fn prepare_experiment(

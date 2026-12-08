@@ -105,7 +105,11 @@ impl WorkerModelAdapter for KimiWorker {
                 "Kimi Worker was cancelled before process start".into(),
             ));
         }
-        let (edits, input) = if access == WorkerAccess::WriteSource {
+        let (edits, input) = if access.writes_sandbox() {
+            let changelog = match access {
+                WorkerAccess::WriteSourceWithChangelog(destination) => Some(destination),
+                _ => None,
+            };
             let live = || {
                 if cancellation.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     return Err(RunnerError::Refused(
@@ -119,8 +123,9 @@ impl WorkerModelAdapter for KimiWorker {
                 }
                 Ok(())
             };
-            let projected =
-                SourceEdits::prepare(cas, workdir, &input, || live().map_err(|e| e.to_string()));
+            let projected = SourceEdits::prepare(cas, workdir, &input, changelog, || {
+                live().map_err(|e| e.to_string())
+            });
             live().map_err(unstarted)?;
             let (edits, prompt) = projected.map_err(refuse)?;
             (Some(edits), prompt)
