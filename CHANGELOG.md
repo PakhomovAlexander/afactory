@@ -19,6 +19,423 @@ publish step — so everything it carried shipped in `0.9.0-rc.6`.
 Changes since the last release are notes under [`changelog.d/`](changelog.d/), one file per
 pull request; the release pull request collects them here.
 
+## [0.15.4-rc.1] - 2026-12-08
+
+<!-- af-release-targets:v1 aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl -->
+
+### Authority compatibility
+
+Breaking combined Scenario/Ant and publication shapes: Scenario definitions/bundles 12, policy 8, pins/runs/list 12, Store 18 with retained driver 2 and typed bounded preflight waits; Ant definition 12, pin/tick 13, state/list 14, inspection 9; adapter request 8/response 3, workspace config 3/state 6 and GitHub journal 9, native Git candidate request/export 2. Nightly config/publish 2 and native nightly service/job/completion 1 retain separate release scope and external signing permission. Implementation startup scope 2 retains exact native scoped publication, finite progress and bounded repairs. Builtin backlog Actions settle native verified Documents and dispatch to receiver-owned native, GitHub, Markdown or Jira destinations. Markdown configuration and configured publication observations use version 2. Generic signed and performance authority stay separate. Direct cluster Task confirmations use version 3 and execution status uses version 7, execution version 3 and bundles version 4. Cluster Scenario Runs and child bindings use version 1. The RunEvent version 6 journal records the exact Gate Decision. Finish or discard prior-release state; no migration or replay of retired shapes. Review and commit authority and refresh its lock before adoption. Performance executor 5, history 2, equivalence 2 and schedule 3 remain required. Native Task kernel failures are execution_failed/kernel_execution (exit 8); Task state/status/findings 3, inspection 24 and report/checks 4 replace their earlier public formats. Scenario terminal outcome 2 carries that failure without repair or publication authority. CI Health Phase 1 retains typed accepted/refused diagnosis, exact-head evidence and report-only remedies. Its watchdog remains inactive. Mac host offer receipts use version 2. Mac lifecycle, journal and worker contracts use version 1. Mac supervisor requests use version 2 and bind native Task execution to guest boot proof. Placed Tasks capture separate run authority version 2.
+
+### Changes
+
+- Release of reviewed source `c6a72a05db3d976c5c23e152c09649fd5e3890b0`; collected change notes follow.
+
+- Add the public `afl/store@20` SQLite Store for AFL run headers, checkpoints, effect replay,
+  reconciliation, and atomic single-use decision receipt consumption.
+- Admit the original Stage 0 layout and attach signed runtime state atomically in place.
+
+- Open and create private AFL Stores through the standard macOS `/var` and `/tmp` aliases.
+
+- Add the local AFL connector library with bounded agent frames, protocol
+  negotiation, network-denied launch and one-use host HTTPS read permits.
+
+- Add durable signed AFL decisions and requester challenges to the single-host Rust API.
+  The `afl/store@20` Store records signature evidence and reserves an approved effect
+  once after checking the exact consumer and current signed workflow authority.
+
+- Validate file ownership, privacy and identity before admitting an AFL Store or opening its
+  SQLite companion files. Keep Store access bound to the admitted directory across a rename on
+  Linux and macOS.
+
+- Checkpoint structural AFL IR evaluation and bind replay to the same compiled program,
+  package closure and input values.
+- Share the canonical JSON encoder between the Review Kernel Store and AFL approvals
+  without pulling telemetry into the AFL engine.
+
+- Add the public `af-connector` library with a private `--rpc-fd` Unix socket for confined AFL
+  calls and read-only mounts via `SCM_RIGHTS`. Resolve extension fixtures from
+  `AF_WORKSPACE_ROOT` when a warm Task gate reuses relocated test binaries.
+
+- Add host-side AFL Git publication reservation and recovery, plus offline
+  tooling for verifying signed PR reports against the approved Git diff and Pin.
+
+- Admit AFL Stores through directory-anchored SQLite opens on macOS and Linux. Validate existing
+  WAL framing and recover committed rows for admission without copying the Store or WAL to disk.
+
+- Add signed pins, requester challenges, structural run replay and signed
+  decisions to `af lang`. The CLI checks current machine admission and revocations
+  and uses the public `afl/store@20` format.
+- Emit `afl/status@1` and `afl/decision@3` for signed lifecycle commands,
+  including choice-specific preimages and durable cancellation after a signed denial.
+- Admit the macOS dyld cache for confined AFL workers and overlay tools. Run overlay
+  subprocesses through the bounded extension transport.
+
+- Run compiled AFL calls and signed decisions through the structural reducer. The
+  `afl/store@20` Store reserves attempt ceilings and records an exclusive launch
+  claim so resumed runs can reconcile the original effect identity.
+
+- List the offline AFL commands in `af help --json`, including which commands write files
+  ([ADR-0247](../docs/adr/0247-generate-a-machine-readable-command-catalog.md)).
+- Integrate offline AFL package resolution and strict simulation. Add `af lang dev`,
+  `help`, and `explain`, identity IR inspection, and digest-bound decision binding fixes.
+- Keep the first-run commands at the top of `af --help` and document the AFL arguments in
+  command help and the generated reference.
+
+- Add the AFL 1 lexer and parser library with byte-spanned syntax, diagnostics, and conformance
+  coverage for the quickstart and all five workflow blueprints.
+
+- Add offline AFL source checks and deterministic IR compilation with `af lang check`
+  and `af lang compile`.
+
+- Add the offline AFL review quickstart and reproducible package locks. The source verifier checks
+  package and artifact digests through a descriptor-relative loader on macOS and Linux.
+
+- Add offline `af lang test` for compiled AFL workflows, with strict simulation fixtures,
+  deterministic fault seeds, and a structured report. Ship both RC1 blueprint suites.
+
+- Reject AFL `@std/agent.run@1` at the local connector boundary with a diagnostic about the
+  required pinned harness and signed inference broker.
+
+- Add confined AFL connector tools for checking disposable trees, staging Git patches
+  and sealing cumulative changes against a pinned base with approval-ready path and diff evidence.
+
+- Scope AFL Store directory handles to their Linux mounts and refuse writable Store opens
+  through read-only bind aliases.
+
+- Keep weekly-sweep completion claims disavowed as wrong or untrue in private owner review,
+  with no public label or comment, while preserving affirmative completion evidence.
+
+- Kimi Code CLI Workers with the source-only effect can propose confined text edits that AF
+  applies and seals in the Task workspace. Kimi accepts a single JSON-fenced Worker reply and
+  stops format recovery when usage is unknown.
+  [ADR](../docs/adr/2026-12-05-mediate-kimi-prompt-source-edits.md)
+
+- Source-only Kimi Workers can make small edits deep inside larger UTF-8 files
+  using bounded excerpts selected from the Task requirements. AF verifies the
+  full preimage and preserves the bytes surrounding the edit.
+  [ADR](../docs/adr/2026-12-05-project-bounded-kimi-source-spans.md)
+
+- AFL offline checks now accept the compiler's complete JSON output and verify
+  it by recompiling the bound source and resolving the package closure. The
+  portable compilation schema is included in the compiler contract inventory.
+- AFL offline commands authenticate explicit signed trust and enforce its
+  distinct-owner and package limits. Concrete policy integers follow their
+  workflow declarations.
+
+- Kimi source Workers require an explicit path or a quoted source match in the
+  presented context when the source scan is incomplete. AF rejects proposals
+  containing only identical replacements before writing the candidate.
+
+- Honor AFL simulator retries and virtual time limits, and reconcile uncertain mutation outcomes
+  against the simulated remote ledger before dispatching again.
+- Apply bounded reconciliation to simulated PR merges. Validate successful mock responses
+  when observed and preserve timeout errors after confirmed cancellation exhausts retries.
+
+- Kimi source Workers use explicit file directives or distinctive existing text to select
+  edit targets when the source scan reaches a limit. Either Worker instructions or Task
+  requirements can supply the selector. Read-first guidance and contextual quotes alone
+  leave the source Worker unstarted.
+
+- Kimi source Workers can locate existing wording from a current-state observation followed by a
+  replacement instruction in issue text. Incomplete scans honor explicit file scope and count
+  only complete text matches. With a complete scan, replacement instructions can prioritize the
+  target while keeping related files available for paired changes.
+
+- Require unique, presentable preimages for every explicit replacement when a Kimi source scan
+  reaches its limits. The adapter checks the eligible Snapshot files before sending any prompt.
+- Keep related small files eligible when contextual quotes rank a complete Kimi source scan.
+  On incomplete scans, present every explicitly requested file or refuse before launch. Count
+  exact token-boundary matches consistently when projecting and applying excerpt edits.
+- Allow one format repair under the common recovery policy when a trusted adapter certifies a
+  per-invocation ceiling and the Task Store can charge both ceilings in advance. Provider usage
+  remains unknown or incomplete as reported. See the
+  [format repair decision](../docs/adr/2026-12-05-charge-certified-ceilings-before-format-repair.md).
+- Parse complete Kimi edit target lists, including quoted paths with spaces or literal percent
+  signs, and follow-up directives such as `Also edit`. Refuse ambiguous targets, including
+  wrapped file lists, from incomplete projections before starting the Worker.
+- Bound certified Provider calls by the smaller of the invocation ceiling and remaining
+  reservation, including transient retries and metered format repairs. Keep exact known charges.
+- Enforce single-envelope Kimi replies through the signed Provider wrapper. Certified repair
+  records use the current Task event, inspection and journal contracts.
+- Start fresh Stores for the current journal format. Earlier layouts are refused without
+  migration. Read retained history with the release that wrote it.
+- Use one JSON Lines schema for Task events and their terminal record, and identify the terminal
+  record as the one that carries Task state in `af help json`.
+
+- AFL compiler artifacts embed the verified transitive package closure for detached checks.
+  Signed trust constrains observation attestations and repository scope. Standalone policy
+  integers follow workflow declarations.
+- AFL simulations reserve configured provider costs before every paid attempt and escalate
+  unknown mutation outcomes when reconciliation is unavailable.
+
+- Add one-shot, signed inference to the AFL Unix descriptor broker, with bounded model requests,
+  host-owned authentication and a public transport interface for Provider adapters.
+
+- Apply or reconcile signed AFL GitHub merges with `af lang merge`. The host compares the full
+  approved base and head OIDs in one GitHub ref transaction and confirms the exact PR outcome
+  before recording a merge receipt.
+
+- Verify detached signed AFL run reports in hosted PR validation with the
+  author Store offline. The separate read-only check uses public trust from
+  the exact reviewed base and preserves native PR report checks.
+  [ADR](../docs/adr/2026-12-05-verify-signed-afl-reports-in-hosted-pr-checks.md)
+
+- Integrate signed AFL inference over the private connector socket with the native launcher
+  and local Git overlay. Fix native Git overlay initialization on macOS and use a kernel
+  access check compatible with musl for private AFL Stores on Linux.
+
+- Distinguish symbolic AFL mocks from offline verification of explicit provider
+  ceilings. Report exact settled and outstanding ceilings in
+  `afl/sim-test-report@2` and expose `--require-verified-budget`.
+- Preserve timeout recovery for dispatched mutations in optional AFL arms
+  and document how to scope the initial `afl/policy@9` starter per workflow.
+
+- Require a completed read-only AFL verdict in the existing required PR report
+  check. The hosted verifier and GitHub merge command share signed report
+  verification, including the optional exact head ref supplied by the host.
+
+- Integrate the signed AFL lifecycle with portable hosted report verification and run
+  declared native checks in a separate worktree with the configured read-only vendor input.
+
+- Use the reviewed AFL compiler, policy v9 validation and simulator v2 from the same
+  `af lang` CLI as signed runs and offline publication report verification.
+- Wrap the usage for `af lang merge` and `af lang run-report verify` and document
+  their evidence inputs.
+
+- Use bundled SQLite WAL connections for the single-host AFL Store and isolate WAL
+  admission checks from the original Store files.
+
+- Register both retained AFL simulator report schemas in the contract inventory.
+
+- Simulate zero-bound workflows without a limits block and account for RC1 hook invocations
+  in the workflow's active time and agent attempt bounds.
+- List RC1 hook events and filters in machine help, and compile the E0305 and E0702
+  counterexamples to their advertised diagnostics.
+- Bind signed workflow and package protected-path patterns to PR mutation calls. Verify
+  each mutation's required decision groups and require a verified cumulative diff at dispatch.
+- Preserve mutation receipts when an optional result goes missing after dispatch. Reconcile
+  against the fake remote or report ambiguity when a confirmed response is unavailable.
+
+- Resolve AFL Provider aliases from the pinned environment and owner groups from signed
+  trust. Run host-admitted local connectors and signed inference harnesses through the
+  public AFL lifecycle with durable attempt reservations and effect replay.
+
+- Verify AFL Store integrity after renaming its directory through either spelling of the macOS user
+  temporary path, and record the Linux bind-mount probe's live-container requirement.
+
+- Return values from pure AFL dispatch and parameterized subflows, and accept
+  integer byte inputs and literals through TiB for `Size`.
+- Apply optional parallel deadlines to approval and nested work while preserving
+  dispatched mutations, receipts and reconciliation.
+- Preserve union alternatives in canonical decision bindings and propagate
+  verified continuation trust across bounded loop back edges.
+
+- Validate signed AFL CLI execution plans against their published schema when saving and
+  reopening them. Retain both simulator report schemas and validate the v2 paid-budget evidence.
+- Give Linux AFL Git overlay operations access to the temporary-file entropy device inside
+  their existing network-denied sandbox.
+
+- AFL simulation handles full-range budget percentages and dispatches matching zero-percent hooks.
+- AFL preserves union arm identity in comparisons and signed decision arguments, evaluates nested
+  pure value expressions, and escalates dispatched mutations whose outcomes remain unknown.
+- Signed AFL simulation verifies cumulative diff fixtures and detached decision proofs before
+  applying ordinary or protected path policy.
+
+- AFL value-expression arms require a trailing `emit` preceded only by `let` bindings.
+  Statement branches and matches remain available in workflow statement blocks.
+- Offline compilation reports the Stage 1 boundary for the deferred Parquet workflow.
+  The simulator suite schema accepts the frozen Arrow fixture maps.
+- Signed offline decisions verify the canonical `afl/signed-decision@3` preimage.
+  Cumulative path policy verifies Git commit, tree and blob bytes before classifying changes.
+
+- Release preflight now checks for the current `review.kernel/RunEvent@7` identity and
+  continues to require `TaskGateDecided@1`.
+
+Signed AFL runs preserve canonical ArtifactRefs returned by read-only connectors
+and bind them separately from Digests in decisions and Git publication.
+
+- Bind signed AFL simulation mutations to an independently authenticated repository
+  capture and verify archived v2 and v3 decision signatures under their original Pins.
+
+- Fix Linux AFL checked overlays so Git can import the pinned base pack and check and seal
+  cumulative source edits. Register the Linux AFL Store bind-mount regression in the test catalog.
+
+- Verify detached AFL v3 decisions under the exact public Pin bytes and authenticated
+  original trust document, with regression coverage from a preserved public writer run.
+  Register the offline decision Pin and simulator repository capture schemas in the
+  contract inventory.
+
+- Run registered Codex Responses calls through the signed AFL lifecycle and
+  network-denied harness. Settle confirmed token usage and cost in the Store
+  while retaining the full reservation for uncertain calls.
+
+- Add `af lang open-pr` for signed GitHub publication and restart reconciliation.
+  The host resolves issue sponsors, creates the leased head and records the
+  verified PR identity for the existing merge path.
+
+- Fix confirmed Codex Responses turns in signed AFL workflows by forwarding the structured
+  result separately from token metadata, so the run settles usage once and can resume.
+
+- Restore the `af` build for signed GitHub PR opening and reconciliation.
+
+- Route signed AFL `env.pi_kimi` reviewers through the confined inference broker, with
+  typed review results, observed Kimi usage settlement and retained reservations on interruption.
+
+- Ship the standalone AFL compiler and fault simulator alongside signed Codex execution
+  and signed pull request opening and reconciliation in `af lang`.
+
+- AFL compilation and offline simulation agree on Git object ID defaults, tagged
+  membership and URI input refinements. Source accepts both signed Int extrema
+  and the four Appendix A Size units.
+- Gate 6 validates budget pause authority and charges the full allowed decision
+  wait. Optional parallel arms honor bounded retries and backoff within grace.
+- Signed repository tree proofs use `afl/sim-suite@2`. Ordinary and Arrow
+  fixtures retain the closed `afl/sim-suite@1` format.
+
+- The Rust contract inventory checks both active AFL simulation suite versions. The quickstart
+  uses v1, and suites with repository proofs require v2.
+
+- Restore AFL builds with mandatory package locks for signed workflow admission and
+  show the required `af lang open-pr` arguments in wrapped terminal help.
+
+- Run signed AFL checkout, seal, check and release operations against owner-mapped local
+  repositories. Replay settled operations from the run journal and retain immutable snapshots
+  across resume.
+
+- Run local Git checkout and release, panel summary, development gate, and goal verification
+  under the original signed AFL package ceilings. Limit snapshot sealing to content-addressed
+  outputs and retain verified publication evidence for the exact candidate and evaluator verdict.
+
+- Integrate AFL compiler and simulator schema ownership with signed local Git. Pinning checks
+  the signed package ceiling for local Git and repository checks, and dispatch still verifies it.
+
+- Allow signed AFL Pi reviewers to build their prompt from declared mounts, role or input when
+  the workflow supplies no explicit text.
+
+- Signed AFL hosts can explicitly admit the Codex issue implementer to apply a model patch and
+  run the registered task check in an isolated overlay before returning the patch for sealing.
+
+- Signed read-only AFL Codex calls now receive their declared role, input, text
+  and verified artifact mounts in one tool-free turn. Operators can register an
+  immutable external text artifact directory per reader.
+- The signed Codex issue implementer checks both tool operations against the
+  signed workflow and package permissions. Its staged writer fixture builds on Linux.
+
+- Run signed AFL decision-requested hooks with scoped notification connectors and retain
+  the same pending decision and notification receipts on resume.
+  [Decision notification authority](../docs/adr/2026-12-06-scope-afl-decision-notifications.md).
+- Escalate decisions with an insufficient distinct signer quorum before sending notifications.
+
+- Bind signed AFL issue and review workflows to explicitly registered GitHub
+  publication accounts and branches. Prepare human decisions from the exact
+  Git subject and admitted review evidence, and recover confirmed publication
+  through the existing Git sink.
+
+- Cover the signed AFL notification and issue-to-review handoff with a
+  confined native PR reader and local verification of the signed run report.
+
+- Enable signed AFL execution on configured macOS hosts with a sleep-aware clock and boot-session
+  UUID.
+
+- Allow confined Kimi Workers that require a change note to create one Task-bound note alongside
+  their existing-file edits, including when the source projection is partial.
+
+- Refuse incomplete Kimi source projections when any applicable request clause falls outside
+  the supported edit or guidance grammar. Account for each coordinated path or file location
+  before launching the Worker.
+
+- Kimi source projection finds explicit targets across Task requirements and Worker instructions,
+  including follow-up clauses and descriptive edits that name a file. A partial scan refuses the
+  request before launch if any explicit target cannot be presented.
+
+- Require incomplete Kimi source scans to present every requested file or refuse before launch,
+  including files named in location phrases and coordinated edit instructions.
+
+- Restore Kimi source edits when the Worker names an existing file and describes the edit,
+  and the Task supplies a generic goal and acceptance criteria.
+
+- Kimi source Workers can edit existing files named in a captured package and create its
+  assigned change note in the same reply. Location descriptions support mixed case.
+
+- Preserve authority, signature, budget, and other simulator refusal diagnostics when aggregating
+  optional AFL parallel arms.
+
+- Apply offline policy values in `af lang test` and report conflicting suite values before cases
+  run. Align AFL environment validation and its published schema on bounds and string constraints.
+
+- Preserve terminal AFL simulator diagnostics when parallel arms also report ordinary connector
+  failures or inherited optional expiry.
+
+- Kimi source Workers recognize quoted replacements alongside captured test-classification
+  instructions and report when requested text is missing, ambiguous, or cannot fit in an excerpt.
+
+- Kimi source edits accept captured package guidance that cites a test classification policy and
+  describes ignored-test reasons. Explicit edits in the same paragraph still select source files.
+
+- Preserve explicit file updates and register entries alongside Kimi package test instructions.
+  Kimi can still consult classification guides while preparing an ordinary source edit.
+
+- Align AFL `check`, `validate`, and `compile` diagnostics for deferred workflows
+  with local imports, and preserve simulator diagnostics when cleanup encounters
+  a lower-priority error.
+
+- Recognize descriptive test-class lists in Kimi package guidance while preserving explicit
+  edits to named documents.
+
+- Preserve the first highest-priority AFL simulator outcome across error hooks,
+  cleanup blocks, and final limit checks. Align Stage 1 diagnostics across
+  source verification commands while validating explicit locks and configuration.
+
+- Keep descriptive test-class lists out of Kimi source projection and require the files named by
+  separate edit instructions, including those inside parentheses.
+
+- Keep Kimi document edits in test guidance, including parenthetical and coordinated
+  instructions, while accepting ordinary descriptive test-class lists.
+
+- Keep completion bullets introduced by `The reviewer notes:` in private owner review instead
+  of publishing sweep labels or comments. Replay remains write-free, and independent status
+  completions with reviewer-notes explanations stay eligible (#603).
+
+- Preserve edits to explicitly labeled files in Kimi test guidance, including lowercase
+  filenames in coordinated or parenthetical instructions.
+
+- Keep trailing commas and periods outside identifier code spans in canonical reports.
+  Documents now use rendering version `af.document/3`. Task inspection rejects retired renderings.
+  See [the Document rendering decision](../docs/adr/2026-12-04-version-canonical-document-punctuation.md).
+
+- Fix AFL `revise` exhaustion so it can emit state, cancel, or escalate. Allow steps-only
+  `for_each` bodies and honor the declared concurrency limit in offline simulation while
+  preserving input order for yielded values.
+
+- Fix Kimi document edits with explicit file labels, including lowercase filenames followed by
+  a supported purpose and direct record instructions during a partial source scan.
+
+- Simulate bounded AFL `for_each` items in event-time order so in-flight siblings
+  join on failure and paid completions trigger budget hooks at the correct time.
+
+- Parse Kimi's labeled file lists, coordinated directives and sentence-ending punctuation
+  consistently across source scans. Verb-named files such as `record` stay in the requested list.
+  Labeled targets also work after modifiers such as `Carefully` and alongside unlabeled edit
+  directives.
+
+- Release-contract checks now pass with group-writable caller umasks by creating disposable
+  Git checkouts, preflight worktrees and retained signed pin evidence with private write
+  permissions.
+  The release-contract suite exercises both checkout paths in isolated processes under
+  umasks 0002 and 0077 and checks that fixture setup restores the caller's mask.
+- Installed Kimi implementers now direct new test classifications to DevRec fragments.
+  Catalog tests verify the exact Worker bindings for the product and operator profiles.
+
+- Recognize extensionless targets such as `README` before terminal punctuation in coordinated
+  Kimi edit directives in complete and partial source scans.
+
+- Keep the Performance publication integration fixture's temporary files in its private directory
+  when the Python child runs with a cleared environment.
+
+- Restore AFL Store opening and recovery with standard SQLite WAL admission while preserving
+  Stage 0 extension, signed decisions, requester challenges, and durable attempt accounting.
+
 ## [0.15.3] - 2026-12-04
 
 <!-- af-release-targets:v1 aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl -->

@@ -1,1 +1,0 @@
-- Open and create private AFL Stores through the standard macOS `/var` and `/tmp` aliases.
