@@ -163,9 +163,10 @@ selectors from the Task requirements and Worker instructions.
   `Update file register to fix typos` and `Record the file register` both name `register`
   directly, including when a scan limit leaves other files unsearched. Use
   `Record test classes in register` to name the same file as the destination of an entry.
-  In `Update files register and record to fix typos`, both words name files. Give each directive
-  its own label to coordinate edits, as in `Amend file register and update file roster.`
-  Labeled paths and sentence-ending punctuation are parsed the same way for complete and partial
+  In `Update files register and record to fix typos`, both words name files.
+  `Carefully update file register.` still names `register`. You can coordinate directives with
+  labeled and qualified paths, as in `Update file register and edit docs/index.md.` AF parses
+  these coordinated directives and punctuation on labeled clauses in both complete and partial
   scans.
 - Use `Replace "The reading room opens on Tuesday." with "The reading room opens on Thursday."`,
   `Change "old text…" to "new text…"`, or `Current text:` (also `Old text:`) and `Replacement:`

@@ -1338,25 +1338,37 @@ fn in_file_description(words: &[&str]) -> bool {
         })
 }
 
-fn strip_directive_modifiers(mut line: &str, incomplete: bool) -> &str {
-    if incomplete {
-        if let Some(rest) = strip_prefix_ci(line, "for ")
-            && let Some((purpose, clause)) = rest.split_once(',')
-            && plain_description(&purpose.split_whitespace().collect::<Vec<_>>())
-        {
-            line = clause.trim_start();
-        }
-        for prefix in [
-            "before the next release ",
-            "have the editor ",
-            "the editor needs to ",
-        ] {
-            if let Some(rest) = strip_prefix_ci(line, prefix) {
-                line = rest;
-                break;
-            }
-        }
+fn strip_directive_preamble(mut line: &str) -> &str {
+    if let Some(rest) = strip_prefix_ci(line, "for ")
+        && let Some((purpose, clause)) = rest.split_once(',')
+        && plain_description(&purpose.split_whitespace().collect::<Vec<_>>())
+    {
+        line = clause.trim_start();
     }
+    [
+        "before the next release ",
+        "have the editor ",
+        "the editor needs to ",
+    ]
+    .iter()
+    .find_map(|prefix| strip_prefix_ci(line, prefix))
+    .unwrap_or(line)
+}
+
+fn strip_directive_modifiers(line: &str, incomplete: bool) -> &str {
+    let subject = if incomplete {
+        strip_directive_preamble(line)
+    } else {
+        line
+    };
+    strip_directive_adverbs(subject, !incomplete)
+}
+
+fn directive_subject(line: &str) -> &str {
+    strip_directive_adverbs(strip_directive_preamble(line.trim_start()), true)
+}
+
+fn strip_directive_adverbs(mut line: &str, allow_adverbs: bool) -> &str {
     while let Some(end) = line.find(|c: char| c.is_whitespace() || matches!(c, ',' | ':')) {
         if let Some(rest) = strip_prefix_ci(line, "in addition") {
             if rest.starts_with(|c: char| c.is_whitespace() || matches!(c, ',' | ':')) {
@@ -1376,7 +1388,7 @@ fn strip_directive_modifiers(mut line: &str, incomplete: bool) -> &str {
         ]
         .iter()
         .any(|modifier| word.eq_ignore_ascii_case(modifier));
-        let adverb = !incomplete
+        let adverb = allow_adverbs
             && word.len() > 2
             && word.bytes().all(|byte| byte.is_ascii_alphabetic())
             && word[word.len() - 2..].eq_ignore_ascii_case("ly");
@@ -1580,7 +1592,7 @@ fn split_sentence(
     strip_modifiers: bool,
 ) -> (Clause<'_>, &str) {
     // Parse labeled clauses before using the scan mode's heuristics for prose.
-    let directive = strip_directive_modifiers(line.trim_start(), true);
+    let directive = directive_subject(line);
     if let Some(operands) = labeled_operands(directive) {
         let (text, rest) = sentence_boundary(operands, true, false, true);
         let text = text.trim_end();
@@ -1599,7 +1611,11 @@ fn split_sentence(
         );
     }
     let subject = if strip_modifiers {
-        strip_directive_modifiers(line, incomplete)
+        if edit_verb_tail(directive, true).is_some() {
+            directive
+        } else {
+            strip_directive_modifiers(line, incomplete)
+        }
     } else {
         line
     };
@@ -1613,7 +1629,7 @@ fn sentence_boundary(
     classification: bool,
     labeled: bool,
 ) -> (&str, &str) {
-    let edit_clause = labeled || classification || edit_verb_tail(line, incomplete).is_some();
+    let edit_clause = labeled || classification || edit_verb_tail(line, true).is_some();
     let guide_end = classification
         .then(|| test_classification_reference(strip_directive_modifiers(line, true)))
         .flatten()
@@ -1665,18 +1681,25 @@ fn sentence_boundary(
                 _ => None,
             };
             if let Some(next) = coordinated.filter(|_| start >= guide_end) {
-                // A verb alone can be a filename. Only another label starts
-                // a coordinated directive inside a labeled clause.
-                let is_directive =
-                    if labeled_operands(strip_directive_modifiers(next, true)).is_some() {
-                        true
-                    } else if labeled {
-                        false
-                    } else if classification {
+                let directive = directive_subject(next);
+                // In a labeled list, a verb can be a filename. Require an
+                // explicit path operand to start an unlabeled clause there.
+                let is_directive = labeled_operands(directive).is_some()
+                    || if classification {
                         directive_syntax(next)
                     } else {
-                        edit_verb_tail(strip_directive_modifiers(next, incomplete), incomplete)
-                            .is_some_and(|operand| !operand.trim().is_empty())
+                        edit_verb_tail(directive, true)
+                            .map(str::trim_start)
+                            .is_some_and(|operand| {
+                                if labeled {
+                                    file_operand(operand).is_ok_and(|(path, _)| {
+                                        looks_like_path(path)
+                                            || operand.starts_with(|c| opens_quote(c, None))
+                                    })
+                                } else {
+                                    !operand.is_empty()
+                                }
+                            })
                     };
                 if is_directive {
                     return (line[..start].trim_end(), next);
@@ -1873,6 +1896,32 @@ mod tests {
     use super::*;
     use af_runner::task::WorkerValue;
     use serde_json::json;
+
+    #[test]
+    fn modified_and_mixed_directives_admit_exactly_the_requested_paths() {
+        let snapshot_id = digest_bytes(b"snapshot");
+        let manifest = Manifest::new(vec![]).unwrap();
+        for (directive, expected) in [
+            ("Carefully update file register.", &["register"][..]),
+            (
+                "Amend docs/index.md and update file roster.",
+                &["docs/index.md", "roster"],
+            ),
+            (
+                "Update file register and edit docs/index.md.",
+                &["docs/index.md", "register"],
+            ),
+        ] {
+            let request = WorkerRequest::new(directive, BTreeMap::new(), vec![], BTreeMap::new());
+            for incomplete in [false, true] {
+                let query =
+                    Query::from_request(&request, &snapshot_id, &manifest, incomplete, false)
+                        .unwrap();
+                let paths: Vec<_> = query.paths.iter().map(String::as_str).collect();
+                assert_eq!(paths, expected, "{directive}, incomplete={incomplete}");
+            }
+        }
+    }
 
     #[test]
     fn labeled_operands_share_classification_and_admission_grammar() {

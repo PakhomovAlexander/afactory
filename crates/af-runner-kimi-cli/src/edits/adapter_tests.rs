@@ -1167,6 +1167,42 @@ fn labeled_directives_project_the_same_preimages_in_both_scan_modes() {
                 None,
                 false,
             ),
+            (
+                "Carefully update file register.",
+                &["register"],
+                None,
+                false,
+            ),
+            (
+                "Amend docs/index.md and update file roster.",
+                &["docs/index.md", "roster"],
+                None,
+                false,
+            ),
+            (
+                "Update file register and edit docs/index.md.",
+                &["register", "docs/index.md"],
+                None,
+                false,
+            ),
+            (
+                "Update file register and carefully edit docs/index.md.",
+                &["register", "docs/index.md"],
+                None,
+                false,
+            ),
+            (
+                "Update files register and edit.",
+                &["register", "edit"],
+                None,
+                false,
+            ),
+            (
+                "Update file register and record the results.",
+                &["register"],
+                None,
+                true,
+            ),
             ("Update file register!", &["register"], None, false),
             (
                 "Record the file register to clarify wording?",
