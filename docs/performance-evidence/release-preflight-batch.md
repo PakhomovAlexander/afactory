@@ -27,8 +27,10 @@ python3 -I docs/performance-evidence/release-preflight-batch.py "$scratch/parent
 The driver uses the existing `ReleaseCLI` test fixture, with a fresh source repo, bare local
 remote, state directory, GitHub fixture and private home for every successful plan. It calls
 the real `dev release plan --repo o/r --remote <remote.git> --state <state> --format json`.
-Git runs for real, including the fetch and temporary worktree. The fixture supplies tool and
-GitHub responses and a harness-check stand-in. Each plan's elapsed time starts after fixture
+For each disposable fixture, the driver adds group and other write bits to the inherited umask
+and restores the caller's mask afterward. Git inherits the mask during setup, fetch and temporary
+worktree creation. The fixture supplies tool and GitHub responses and a harness-check stand-in.
+Each plan's elapsed time starts after fixture
 setup. Git process counts are Trace2 `start` events, including Git children that inherit the
 trace. The isolated read uses that same plan's fetched commit and mirror. It times only
 retrieving and normalizing the required feature files, then verifies those contents and the plan

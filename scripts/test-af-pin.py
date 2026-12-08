@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Hermetic pin checks and preparation with local Git, fake GitHub and real signatures."""
-from contextlib import contextmanager
 from pathlib import Path
 import fcntl
 import hashlib
@@ -15,6 +14,10 @@ import tempfile
 import unittest
 
 SCRIPTS = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(SCRIPTS))
+from release_fixture import fixture_umask  # noqa: E402
+
 GIT = shutil.which('git')
 TARGETS = ['aarch64-apple-darwin', 'x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl']
 CHECKSUM_FILES = ('SHA256SUMS', 'SHA256SUMS.minisig')
@@ -30,17 +33,6 @@ def pin_diff(version):
 
 def pin_status(version):
     return '\n'.join(['M .af/af.lock', *('?? ' + path for path in evidence_paths(version))])
-
-
-@contextmanager
-def fixture_umask(required=0o022):
-    """Create owned fixtures without group/world write bits, restoring the caller's umask."""
-    previous = os.umask(0o077)
-    os.umask(previous | required)
-    try:
-        yield
-    finally:
-        os.umask(previous)
 
 
 def lock(version, worker='1.0.0', targets=TARGETS):
@@ -216,10 +208,11 @@ class Repository(unittest.TestCase):
                 }))
             self.changelog('0.2.0', '0.1.0')
             (self.repo / '.af/af.lock').write_text(lock('0.2.0'))
-            # Fake transport imports deterministic target digests from this fixture.
+            # Keep the fixture and its permission helper available to the fake transport.
             bin_dir = self.root / 'bin'
             bin_dir.mkdir()
             shutil.copy(Path(__file__), bin_dir / 'fixture_af_pin.py')
+            shutil.copy(SCRIPTS / 'release_fixture.py', bin_dir)
             self.env = {**os.environ, 'AF': str(bin_dir / 'af'), 'FAKE_AF_TESTS': str(bin_dir), 'PYTHONDONTWRITEBYTECODE': '1',
                         'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1',
                         'GIT_AUTHOR_NAME': 'Fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.invalid',
@@ -279,6 +272,7 @@ class Repository(unittest.TestCase):
     def pin_release(self, *args):
         return self.run_script('bash', 'scripts/pin-release.sh', *args)
 
+    @fixture_umask()
     def seed_evidence(self, version):
         result = self.run_script('gh', 'api', f'repos/fixture/repo/releases/tags/v{version}')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -888,6 +882,7 @@ with patch('os.replace', side_effect=OSError('fixture interrupted lock replaceme
         self.assertIn('on main already pins af 0.3.0', result.stdout)
         self.assertEqual((self.repo / '.af/af.lock').read_bytes(), before)
         self.assertEqual(self.git('status', '--porcelain'), '')
+        self.assertEqual(Path(self.env['FAKE_GIT_CALLS']).read_text().splitlines(), ['fetch'])
         self.assertEqual(self.remote_head('main'), self.base)
         self.assertEqual(self.git('ls-remote', '--heads', 'origin', self.branch), '')
         self.assertFalse(Path(self.env['FAKE_PR_STATE']).exists())
@@ -1264,30 +1259,26 @@ class InheritedUmask(unittest.TestCase):
         finally:
             os.umask(original)
 
-    def test_release_pin_fixtures_and_wrapper_pass_under_umask_002(self):
-        """A host with umask 0002 must pass fixture setup and pin-release.sh checkouts
-        without weakening prepare-release-pin.py's non-group-writable ownership checks."""
+    def test_release_pin_fixtures_and_wrapper_preserve_caller_masks(self):
         cases = (
             'Repository.test_exact_bytes_outside_af_tables_and_check_only',
+            'Repository.test_noncanonical_main_pin_pr_is_idempotent',
             'Repository.test_pr_is_pin_only_on_current_main_and_reuses_one_pr',
             'Repository.test_main_moved_during_refresh_rebuilds_on_new_tip',
             'Repository.test_invalid_identity_and_hostile_paths_never_write',
         )
-        child = (
-            'import os, runpy, sys\n'
-            'os.umask(0o002)\n'
-            'sys.argv = sys.argv[1:]\n'
-            'runpy.run_path(sys.argv[0], run_name="__main__")\n'
-        )
-        result = subprocess.run(
-            [sys.executable, '-IB', '-c', child, str(Path(__file__).resolve()), *cases],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(f'Ran {len(cases)} tests', result.stderr)
-        self.assertIn('OK', result.stderr)
+        for mask in (0o002, 0o077):
+            with self.subTest(mask=oct(mask)):
+                result = subprocess.run(
+                    [sys.executable, '-IB', str(Path(__file__).resolve()), *cases],
+                    umask=mask,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f'Ran {len(cases)} tests', result.stderr)
+                self.assertIn('OK', result.stderr)
 
 
 if __name__ == '__main__':

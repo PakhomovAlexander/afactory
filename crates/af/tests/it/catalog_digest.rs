@@ -546,10 +546,7 @@ fn installed_worker_model_expectations_follow_both_fixture_profiles() {
     use crate::issue_workflows::ModelProfile;
 
     let root = workspace();
-    let product = ModelProfile {
-        sol: "gpt-6.1-sol".into(),
-        astra: "gpt-6-astra".into(),
-    };
+    let product = product_profile();
     let operator = ModelProfile {
         sol: "gpt-6.2-sol".into(),
         astra: "gpt-6.2-astra".into(),
@@ -611,13 +608,27 @@ fn installed_worker_model_expectations_follow_both_fixture_profiles() {
     }
 }
 
-#[test]
-fn installed_worker_audit_accepts_product_profile() {
-    let root = workspace();
+const KIMI_IMPLEMENTER: &str = "issue-internal/kimi-implementer";
+// The reviewed native Kimi Code binding identifies a specific OAuth model route.
+const OPERATOR_KIMI_MODEL: &str =
+    "af-kimi-model-oauth-sha256:8de7f0b3fb3d5df38fc0c3c846f1dcaa40cd89cef03e662ddb8f38ff35804934";
+
+fn installed_catalog(root: &Path) -> toml::Value {
+    toml::from_str(&std::fs::read_to_string(root.join(".af/task-catalog.toml")).unwrap()).unwrap()
+}
+
+fn product_profile() -> crate::issue_workflows::ModelProfile {
+    crate::issue_workflows::ModelProfile {
+        sol: "gpt-6.1-sol".into(),
+        astra: "gpt-6-astra".into(),
+    }
+}
+
+/// Copy installed Workers into writable scratch. The product port restores the product's
+/// exact bindings independently of the audit's expected values.
+fn installed_worker_fixture(root: &Path, product_port: bool) -> (tempfile::TempDir, toml::Value) {
     let port = tempfile::tempdir().unwrap();
-    let mut catalog: toml::Value =
-        toml::from_str(&std::fs::read_to_string(root.join(".af/task-catalog.toml")).unwrap())
-            .unwrap();
+    let mut catalog = installed_catalog(root);
     for (name, pin) in catalog["packages"].as_table_mut().unwrap() {
         let relative = pin["path"].as_str().unwrap();
         let source = root.join(relative);
@@ -627,15 +638,22 @@ fn installed_worker_audit_accepts_product_profile() {
         }
         let package = port.path().join(relative);
         copy(&source, &package);
+        if !product_port {
+            continue;
+        }
         let mut worker: toml::Value =
-            toml::from_str(&std::fs::read_to_string(manifest).unwrap()).unwrap();
-        // Simulate the product port's installed bindings independently of audit expectations.
-        let model = match worker["runner"]["model"].as_str() {
-            Some("gpt-6.2-sol") => "gpt-6.1-sol",
-            Some("gpt-6.2-astra") => "gpt-6-astra",
+            toml::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+        let runner = &mut worker["runner"];
+        match runner["model"].as_str().unwrap() {
+            "gpt-6.2-sol" => runner["model"] = "gpt-6.1-sol".into(),
+            "gpt-6.2-astra" => runner["model"] = "gpt-6-astra".into(),
+            _ if name == KIMI_IMPLEMENTER => {
+                runner["provider_kind"] = "pi".into();
+                runner["model"] = "k3.1-pro".into();
+                runner["effort"] = "high".into();
+            }
             _ => continue,
-        };
-        worker["runner"]["model"] = model.into();
+        }
         std::fs::write(
             package.join("worker.toml"),
             toml::to_string(&worker).unwrap(),
@@ -645,29 +663,37 @@ fn installed_worker_audit_accepts_product_profile() {
             .unwrap()
             .into();
     }
-    std::fs::write(
-        port.path().join(".af/task-catalog.toml"),
-        toml::to_string(&catalog).unwrap(),
-    )
-    .unwrap();
-    let profile = crate::issue_workflows::ModelProfile {
-        sol: "gpt-6.1-sol".into(),
-        astra: "gpt-6-astra".into(),
-    };
-    audit_installed_workers(port.path(), &profile);
+    if product_port {
+        catalog["providers"][KIMI_IMPLEMENTER] = "pi-personal".into();
+    }
+    (port, catalog)
+}
+
+#[test]
+fn installed_worker_audit_accepts_product_profile() {
+    let (port, catalog) = installed_worker_fixture(&workspace(), true);
+    audit_installed_workers(port.path(), &catalog, &product_profile()).unwrap();
 }
 
 /// Exact approved replacement Workers, including personal accounts and independent roles.
 #[test]
 fn every_shipped_model_worker_uses_recorded_models_and_independent_judges() {
-    audit_installed_workers(&workspace(), &crate::issue_workflows::model_profile());
+    let root = workspace();
+    audit_installed_workers(
+        &root,
+        &installed_catalog(&root),
+        &crate::issue_workflows::model_profile(),
+    )
+    .unwrap();
 }
 
-fn audit_installed_workers(root: &Path, profile: &crate::issue_workflows::ModelProfile) {
+fn audit_installed_workers(
+    root: &Path,
+    catalog: &toml::Value,
+    profile: &crate::issue_workflows::ModelProfile,
+) -> Result<(), String> {
     use af_pipeline_config::task::catalog::{TaskWorkerManifest, TaskWorkerRunner};
-    let catalog: toml::Value =
-        toml::from_str(&std::fs::read_to_string(root.join(".af/task-catalog.toml")).unwrap())
-            .unwrap();
+
     let expected = BTreeMap::from([
         ("backlog/triage-author", ("gpt-6.2-sol", "medium", "author")),
         (
@@ -733,7 +759,7 @@ fn audit_installed_workers(root: &Path, profile: &crate::issue_workflows::ModelP
             ("gpt-6.1-terra", "high", "verify"),
         ),
     ]);
-    let models = recorded_worker_models(root, profile);
+    let models = recorded_worker_models(&workspace(), profile);
     let mut checked = std::collections::BTreeSet::new();
     for (name, pin) in catalog["packages"].as_table().unwrap() {
         let package = root.join(pin["path"].as_str().unwrap());
@@ -749,46 +775,58 @@ fn audit_installed_workers(root: &Path, profile: &crate::issue_workflows::ModelP
             Some(worker.version.as_str()),
             "{name}"
         );
-        assert_eq!(
-            pin["digest"].as_str().unwrap(),
-            af_pipeline_config::lock::package_digest(name, &package).unwrap(),
-            "{name}"
-        );
+        let digest = af_pipeline_config::lock::package_digest(name, &package).unwrap();
+        if pin["digest"].as_str() != Some(&digest) {
+            return Err(format!("{name}: package digest mismatch"));
+        }
         let &(table_model, effort, role) = expected
             .get(name.as_str())
             .unwrap_or_else(|| panic!("unapproved Worker {name}"));
-        let model = expected_worker_model(name, table_model, profile);
-        assert_eq!(
-            worker.signature.roles,
-            std::collections::BTreeSet::from([role.to_owned()]),
-            "{name}"
-        );
-        let pi = matches!(
-            name.as_str(),
+        if worker.signature.roles != std::collections::BTreeSet::from([role.to_owned()]) {
+            return Err(format!("{name}: expected role {role}"));
+        }
+        let (kind, alias, model, effort) = match name.as_str() {
+            KIMI_IMPLEMENTER if profile.sol == "gpt-6.2-sol" => {
+                ("kimi", "kimi-personal", OPERATOR_KIMI_MODEL, "default")
+            }
             "issue-internal/kimi"
-                | "issue-internal/kimi-implementer"
-                | "issue-internal/kimi-researcher"
-                | "issue-internal/kimi-challenger"
-        );
+            | KIMI_IMPLEMENTER
+            | "issue-internal/kimi-researcher"
+            | "issue-internal/kimi-challenger" => ("pi", "pi-personal", table_model, effort),
+            _ => (
+                "codex",
+                "codex-personal",
+                expected_worker_model(name, table_model, profile),
+                effort,
+            ),
+        };
         let TaskWorkerRunner::Model {
             provider_kind,
             model: bound_model,
             effort: bound_effort,
         } = worker.runner
         else {
-            panic!("{name}: expected a model runner");
+            return Err(format!("{name}: expected a model runner"));
         };
-        assert_eq!(provider_kind, if pi { "pi" } else { "codex" }, "{name}");
-        assert_eq!(bound_model, model, "{name}");
-        assert_eq!(bound_effort, effort, "{name}");
-        assert_eq!(
-            catalog["providers"][name].as_str(),
-            Some(if pi { "pi-personal" } else { "codex-personal" }),
-            "{name}"
-        );
-        if !pi {
+        for (field, actual, expected) in [
+            ("Provider kind", Some(provider_kind.as_str()), kind),
+            (
+                "Provider alias",
+                catalog["providers"].get(name).and_then(toml::Value::as_str),
+                alias,
+            ),
+            ("model", Some(bound_model.as_str()), model),
+            ("effort", Some(bound_effort.as_str()), effort),
+        ] {
+            if actual != Some(expected) {
+                return Err(format!(
+                    "{name}: expected {field} {expected}, got {actual:?}"
+                ));
+            }
+        }
+        if kind == "codex" {
             recorded_codex_support(&models, &bound_model, &bound_effort)
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
+                .map_err(|error| format!("{name}: {error}"))?;
         }
         checked.insert(name.as_str());
     }
@@ -802,10 +840,89 @@ fn audit_installed_workers(root: &Path, profile: &crate::issue_workflows::ModelP
             .collect::<std::collections::BTreeSet<_>>(),
         checked
     );
-    assert_eq!(
-        catalog["independence"]["distinct_models"].as_bool(),
-        Some(true)
-    );
+    if catalog["independence"]["distinct_models"].as_bool() != Some(true) {
+        return Err("catalog must require distinct models".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn installed_worker_audit_rejects_profile_mutations() {
+    let root = workspace();
+    let active_profile = crate::issue_workflows::model_profile();
+    for (product_port, profile) in [(true, product_profile()), (false, active_profile)] {
+        let (port, catalog) = installed_worker_fixture(&root, product_port);
+        let name = KIMI_IMPLEMENTER;
+        let package = port
+            .path()
+            .join(catalog["packages"][name]["path"].as_str().unwrap());
+        let manifest = package.join("worker.toml");
+        let original = std::fs::read_to_string(&manifest).unwrap();
+        audit_installed_workers(port.path(), &catalog, &profile).unwrap();
+
+        let mut altered = catalog.clone();
+        altered["providers"][name] = if profile.sol == "gpt-6.2-sol" {
+            "pi-personal".into()
+        } else {
+            "kimi-personal".into()
+        };
+        let error = audit_installed_workers(port.path(), &altered, &profile).unwrap_err();
+        assert!(
+            error.starts_with(&format!("{name}: expected Provider alias ")),
+            "{error}"
+        );
+
+        altered = catalog.clone();
+        altered["independence"]["distinct_models"] = false.into();
+        assert_eq!(
+            audit_installed_workers(port.path(), &altered, &profile).unwrap_err(),
+            "catalog must require distinct models"
+        );
+
+        std::fs::write(&manifest, format!("{original}\n")).unwrap();
+        assert_eq!(
+            audit_installed_workers(port.path(), &catalog, &profile).unwrap_err(),
+            format!("{name}: package digest mismatch")
+        );
+
+        let worker: toml::Value = toml::from_str(&original).unwrap();
+        let other_kind = if profile.sol == "gpt-6.2-sol" {
+            "pi"
+        } else {
+            "kimi"
+        };
+        let other_model = if profile.sol == "gpt-6.2-sol" {
+            "af-kimi-model-oauth-sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        } else {
+            "k3.1"
+        };
+        for (table, field, replacement, check) in [
+            (
+                "runner",
+                "provider_kind",
+                other_kind.into(),
+                "Provider kind",
+            ),
+            ("runner", "model", other_model.into(), "model"),
+            ("runner", "effort", "medium".into(), "effort"),
+            ("signature", "roles", vec!["evaluate"].into(), "role"),
+        ] {
+            let mut worker = worker.clone();
+            worker[table][field] = replacement;
+            std::fs::write(&manifest, toml::to_string(&worker).unwrap()).unwrap();
+            // Re-pin the changed bytes so each binding check must refuse independently.
+            let mut altered = catalog.clone();
+            altered["packages"][name]["digest"] =
+                af_pipeline_config::lock::package_digest(name, &package)
+                    .unwrap()
+                    .into();
+            let error = audit_installed_workers(port.path(), &altered, &profile).unwrap_err();
+            assert!(
+                error.starts_with(&format!("{name}: expected {check} ")),
+                "{error}"
+            );
+        }
+    }
 }
 
 const LIGHT_ROLES: [(&str, &str, &str); 3] = [
@@ -1348,6 +1465,27 @@ fn every_package_declaring_diff_subject_tells_its_worker_to_read_the_input() {
     );
 }
 
+fn validate_devrec_classification_instructions(prompt: &str) -> Result<(), String> {
+    for required in [
+        "docs/test-classes.md#authoring-classification-records",
+        ".config/devrec/.devrec/fragments/",
+        "`tests-modules`",
+        "`tests-binaries`",
+        "`tests-scripts`",
+        "`tests-exact`",
+        "`tests-ignored`",
+        "`<binary-id> <full-test-name>`",
+    ] {
+        if !prompt.contains(required) {
+            return Err(format!("missing {required}"));
+        }
+    }
+    if prompt.contains(".config/test-classes.json") {
+        return Err("references the retired test class catalog".into());
+    }
+    Ok(())
+}
+
 #[test]
 fn implementer_packages_direct_test_classifications_to_devrec() {
     let root = workspace();
@@ -1355,19 +1493,8 @@ fn implementer_packages_direct_test_classifications_to_devrec() {
         std::fs::read_to_string(root.join(package).join("instructions.md")).unwrap()
     };
     let check = |package: &str, prompt: &str| {
-        for required in [
-            "docs/test-classes.md#authoring-classification-records",
-            ".config/devrec/.devrec/fragments/",
-            "`tests-modules`",
-            "`tests-binaries`",
-            "`tests-scripts`",
-            "`tests-exact`",
-            "`tests-ignored`",
-            "`<binary-id> <full-test-name>`",
-        ] {
-            assert!(prompt.contains(required), "{package} lacks {required}");
-        }
-        assert!(!prompt.contains(".config/test-classes.json"), "{package}");
+        validate_devrec_classification_instructions(prompt)
+            .unwrap_or_else(|error| panic!("{package}: {error}"));
     };
     for name in ["kimi", "kimi-implementer"] {
         let installed = format!(".af/task-packages/issue-internal/{name}");
@@ -1378,6 +1505,27 @@ fn implementer_packages_direct_test_classifications_to_devrec() {
     }
     let pi = "fixtures/native-catalog-contracts/.af/task-packages/pi-light/implementer";
     check(pi, &instructions(pi));
+}
+
+#[test]
+fn implementer_classification_audit_rejects_retired_catalog_and_missing_record() {
+    let prompt = std::fs::read_to_string(
+        workspace().join(".af/task-packages/issue-internal/kimi-implementer/instructions.md"),
+    )
+    .unwrap();
+    validate_devrec_classification_instructions(&prompt).unwrap();
+    assert_eq!(
+        validate_devrec_classification_instructions(&format!(
+            "{prompt}\n.config/test-classes.json"
+        ))
+        .unwrap_err(),
+        "references the retired test class catalog"
+    );
+    assert_eq!(
+        validate_devrec_classification_instructions(&prompt.replace("`tests-ignored`", "ignored"))
+            .unwrap_err(),
+        "missing `tests-ignored`"
+    );
 }
 
 /// Check the whole installed catalog, including every public and internal Pipeline, rather

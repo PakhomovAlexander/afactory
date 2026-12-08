@@ -1,6 +1,6 @@
 "schema" = "af.worker/1"
 "name" = "issue-internal/kimi-implementer"
-"version" = "1.0.0"
+"version" = "1.0.1"
 
 ["signature"]
 "effects" = ["write-source"]
@@ -73,6 +73,6 @@
 
 ["runner"]
 "kind" = "model"
-"provider_kind" = "pi"
-"model" = "k3.1-pro"
-"effort" = "high"
+"provider_kind" = "kimi"
+"model" = "af-kimi-model-oauth-sha256:8de7f0b3fb3d5df38fc0c3c846f1dcaa40cd89cef03e662ddb8f38ff35804934"
+"effort" = "default"

@@ -403,3 +403,9 @@ checks deliberately refuse old package closures; they do not reinterpret old rol
 bottleneck and existing measured reproduction before using them, and make a verification Task
 with that same complete goal/requirements/acceptance. No sample contains measured timings or
 claims success. The routing booleans attest eligibility; they never replace native Measurements.
+
+The installed `issue-internal/kimi-implementer` uses `pi-personal` with `k3.1-pro` at
+`high` effort on the product profile. The approved operator profile binds that package to
+`kimi-personal` with the pinned Kimi Code OAuth model selector at `default` effort.
+The other installed Kimi Workers and the staged issue-workflow packages retain their Pi bindings.
+Both profiles require distinct models for independent Workers and exact package digests.
