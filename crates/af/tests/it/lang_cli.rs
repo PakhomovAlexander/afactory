@@ -248,17 +248,59 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
         ("af lang dev", Some(json!([]))),
         ("af lang explain", Some(json!([]))),
         ("af lang help", Some(json!([]))),
+        (
+            "af lang trust-dev-init",
+            Some(json!([{"state": "files", "when": null}])),
+        ),
+        (
+            "af lang auth-challenge",
+            Some(json!([{"state": "store", "when": null}])),
+        ),
+        (
+            "af lang pin",
+            Some(json!([{"state": "store", "when": null}])),
+        ),
+        (
+            "af lang start",
+            Some(json!([{"state": "store", "when": null}])),
+        ),
+        ("af lang status", Some(json!([]))),
+        ("af lang wait", Some(json!([]))),
+        (
+            "af lang decide",
+            Some(json!([{"state": "store", "when": "--choice"}])),
+        ),
+        (
+            "af lang resume",
+            Some(json!([{"state": "store", "when": null}])),
+        ),
         ("af lang restart", Some(json!([]))),
+        (
+            "af lang open-pr",
+            Some(json!([{"state": "store", "when": null}, {"state": "remote", "when": null}])),
+        ),
+        (
+            "af lang merge",
+            Some(json!([{"state": "store", "when": null}, {"state": "remote", "when": null}])),
+        ),
+        ("af lang run-report", None),
+        ("af lang run-report preimage", Some(json!([]))),
+        ("af lang run-report attach", Some(json!([]))),
+        ("af lang run-report verify", Some(json!([]))),
     ];
     let commands = document["commands"].as_array().unwrap();
     assert_eq!(commands.len(), expected.len());
     for (command, (name, writes)) in commands.iter().zip(expected) {
         assert_eq!(command["command"], name);
         assert_eq!(command["runnable"], writes.is_some());
-        let effects = writes.map_or(
-            Value::Null,
-            |writes| json!({"tokens": "free", "charges_when": null, "writes": writes, "human": []}),
-        );
+        let human = if matches!(name, "af lang open-pr" | "af lang merge") {
+            json!([{"need": "approval", "when": null}])
+        } else {
+            json!([])
+        };
+        let effects = writes.map_or(Value::Null, |writes| {
+            json!({"tokens": "free", "charges_when": null, "writes": writes, "human": human})
+        });
         assert_eq!(command["effects"], effects, "{name}");
     }
 }
@@ -395,6 +437,28 @@ fn success(output: std::process::Output) -> String {
 fn refuses(output: std::process::Output, code: i32, message: &str) {
     assert_eq!(output.status.code(), Some(code), "{}", out(&output));
     assert!(err(&output).contains(message), "{}", err(&output));
+}
+
+#[test]
+fn publication_report_tooling_runs_offline_and_redacts_parse_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let help = success(lang(root, &["run-report", "--help"]));
+    for command in ["preimage", "attach", "verify"] {
+        assert!(help.contains(command), "{help}");
+    }
+    let verify_help = success(lang(root, &["run-report", "verify", "--help"]));
+    let merge_help = success(lang(root, &["merge", "--help"]));
+    for help in [&verify_help, &merge_help] {
+        assert!(help.contains("--head-ref"), "{help}");
+        assert!(help.contains("--trust-anchor"), "{help}");
+    }
+    assert!(merge_help.contains("--merge-login"), "{merge_help}");
+    let token = "sensitive-untrusted-input";
+    std::fs::write(root.join("payload.json"), token).unwrap();
+    let output = lang(root, &["run-report", "preimage", "payload.json"]);
+    assert!(!err(&output).contains(token));
+    refuses(output, 3, "AFL run report refused");
 }
 
 #[test]
@@ -2661,6 +2725,115 @@ fn decision_binding_fix_checks_exact_bytes_and_recompiles_through_cli() {
     source.replace_range(start..end, edit["replacement"].as_str().unwrap());
     std::fs::write(path, source).unwrap();
     success(lang(root, &["compile", "--json", "tag.afl"]));
+}
+
+#[test]
+fn installed_cli_requires_pin_inputs_and_rejects_bad_authority_before_state_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        af().current_dir(dir.path())
+            .env("AF_VERSION", "unavailable")
+            .env("XDG_STATE_HOME", dir.path().join("state"))
+            .args(["lang"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(
+        dir.path().join("workflow.afl"),
+        "afl 1\nworkflow example { outputs { n: 1 } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("env.toml"),
+        "schema = \"afl-env/1\"\n[runtime]\nmax_slew_ppm = 100\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("trust.toml"), "schema = \"afl-trust/1\"\n").unwrap();
+    success(run(&["compile", "workflow.afl", "--json"]));
+    success(run(&["pkg", "lock", "workflow.afl", "--json"]));
+    let missing = run(&["pin", "workflow.afl", "--env", "env.toml"]);
+    assert!(!missing.status.success());
+    assert!(err(&missing).contains("--trust"));
+    let rejected = run(&[
+        "pin",
+        "workflow.afl",
+        "--env",
+        "env.toml",
+        "--trust",
+        "trust.toml",
+        "--json",
+    ]);
+    assert_eq!(rejected.status.code(), Some(3), "{}", err(&rejected));
+    let malformed = run(&["start", "../outside", "--inputs", "inputs.json", "--json"]);
+    assert_eq!(malformed.status.code(), Some(3));
+    assert!(!dir.path().join("state").exists());
+    let help = success(run(&["decide", "--help"]));
+    for flag in ["--step", "--inspect", "--show-diff", "--choice"] {
+        assert!(help.contains(flag));
+    }
+}
+
+#[test]
+fn production_binary_keeps_host_admission_outside_the_test_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let command = |args: &[&str]| af().current_dir(root).args(args).output().unwrap();
+    let help = success(command(&["lang", "--help"]));
+    for verb in ["pkg", "trust-dev-init", "pin", "start", "decide", "resume"] {
+        assert!(help.contains(verb), "{verb}: {help}");
+    }
+
+    std::fs::write(root.join("workflow.afl"), QUICKSTART).unwrap();
+    std::fs::write(
+        root.join("env.toml"),
+        "schema = \"afl-env/1\"\n[runtime]\nmax_slew_ppm = 100\n",
+    )
+    .unwrap();
+    success(command(&["lang", "pkg", "lock", "workflow.afl"]));
+    assert!(root.join("afl.lock").is_file());
+    let init = [
+        "lang",
+        "trust-dev-init",
+        "--unsafe-local-dev",
+        "--out",
+        "trust.toml",
+    ];
+    success(command(&init));
+    let original = std::fs::read(root.join("trust.toml")).unwrap();
+    assert!(!command(&init).status.success());
+    assert_eq!(std::fs::read(root.join("trust.toml")).unwrap(), original);
+
+    let pin = [
+        "lang",
+        "pin",
+        "workflow.afl",
+        "--env",
+        "env.toml",
+        "--trust",
+        "trust.toml",
+        "--allow-unsafe-local-trust",
+        "--json",
+    ];
+    let baseline = af()
+        .current_dir(root)
+        .env_remove("AF_TEST_AFL_HOST_FILE")
+        .args(pin)
+        .output()
+        .unwrap();
+    let overridden = af()
+        .current_dir(root)
+        .env("AF_TEST_AFL_HOST_FILE", root.join("missing-host.toml"))
+        .args(pin)
+        .output()
+        .unwrap();
+    assert_eq!(overridden.status.code(), baseline.status.code());
+    assert_eq!(out(&overridden), out(&baseline));
+    assert_eq!(err(&overridden), err(&baseline));
+    if !std::path::Path::new("/etc/af/host-admission.toml").exists() {
+        assert_eq!(baseline.status.code(), Some(3), "{}", out(&baseline));
+        assert!(out(&baseline).contains("unsafe local trust requires host admission"));
+    }
 }
 
 fn simulated_call_suite(scenario: &str, mocks: Value, expect: Value) -> Value {
@@ -5660,3 +5833,7 @@ workflow spend {{
         assert_eq!(case["counts"]["agent_attempts"], active);
     }
 }
+
+#[cfg(unix)]
+#[path = "lang_publication.rs"]
+mod publication;

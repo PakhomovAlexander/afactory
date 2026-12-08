@@ -29,6 +29,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+pub mod kimi;
+
 pub const HOST: &str = include_str!("host.mjs");
 pub const PROTOCOL: &str = "af.pi-host/7";
 pub const SDK_VERSION: &str = "1.4.0";

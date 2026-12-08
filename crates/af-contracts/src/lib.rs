@@ -17,6 +17,7 @@ compile_error!("af supports Linux and macOS only");
 pub mod backlog;
 pub mod build_cache;
 pub mod cache;
+pub mod canonical_json;
 pub mod change_set;
 pub mod ci_health;
 pub mod credential;

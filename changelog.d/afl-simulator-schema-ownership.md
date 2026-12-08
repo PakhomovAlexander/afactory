@@ -1,0 +1,1 @@
+- Register both retained AFL simulator report schemas in the contract inventory.

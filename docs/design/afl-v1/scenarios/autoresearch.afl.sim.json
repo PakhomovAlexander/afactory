@@ -1,0 +1,550 @@
+{
+  "schema": "afl/sim-suite@1",
+  "scenario": "autoresearch.afl",
+  "mocks_mode": "strict",
+  "policy": {
+    "allowed_repos": [
+      "acme/af-engine"
+    ],
+    "org_ns": "org:acme",
+    "max_research_experiments": 2,
+    "allowed_metrics": [
+      "p99_dispatch_us"
+    ]
+  },
+  "trust": {
+    "owners": {
+      "research_owners": [
+        "principal:perf-owner@acme.example"
+      ],
+      "ci_owners": [
+        "principal:ci-owner@acme.example"
+      ]
+    }
+  },
+  "cases": [
+    {
+      "name": "trial_improves_latency_on_pinned_commit_and_worker_fp",
+      "run_meta": {
+        "started_by": "principal:research-bot@acme.example",
+        "start_time": "2026-12-03T10:00:00Z"
+      },
+      "inputs": {
+        "repo_ref": "acme/af-engine",
+        "target_branch": "main",
+        "objective_metric": "p99_dispatch_us",
+        "budget_usd": 40
+      },
+      "mocks": {
+        "baseline": {
+          "verified_repo": "acme/af-engine",
+          "verified_metric": "p99_dispatch_us",
+          "resolved_commit": "sha1:0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa",
+          "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000aaaa@application/vnd.af.tree:1024",
+          "empty_diff_ref": "artifact:sha256:f0e62b10b87c5e355f06728c7240d9282c59dd8b0dbab4474cc837e3a7ae1708@text/x-patch:0",
+          "empty_diff_digest": "sha256:4ac13ef0a52d8d990f516158601647e67aff142ac34c9e7fa03acf4363f0f224",
+          "score": 840,
+          "report_digest": "sha256:263baa9f3fe8c0200d66eb95b8ebfdf2eacb8b00ab3705ced35bfe51ecfd381b",
+          "worker_fingerprint": "hw:epyc-9354-linux-x86_64:rev4",
+          "profile_ref": "artifact:sha256:ad948fc48684bb9a52b3f2e6c95920870a58e9daa24d63ea5b685ead58170a5e@application/octet-stream:65536"
+        },
+        "search@0/recent_metrics": {
+          "summary": "baseline=840us"
+        },
+        "search@0/recent_notes": {
+          "summary": "Prior lock contention in slot allocator"
+        },
+        "search@0/proposal": {
+          "hypothesis": "Shard pending queue by owner hash",
+          "patch_ref": "artifact:sha256:86bfd403c385f01df54b6d5c4e5d9f907c38d8b3e3d83fdb617ef2977f0bd79e@text/x-patch:2048"
+        },
+        "search@0/record_note": {
+          "seq": 1
+        },
+        "search@0/trial": {
+          "patch_sha": "sha1:1111111111111111111111111111111111111111",
+          "tree_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@application/vnd.af.tree:1200",
+          "diff_ref": "artifact:sha256:fd75f3be3cecb8d77280f49cb797213203e4518dac5caf9302550d5cd74b841e@text/x-patch:2048",
+          "diff_digest": "sha256:7a8400cdb9a8c1d2295e9fe64855281c865bed5c4b7b01850583dbe420b0ce22",
+          "changed_paths": [
+            "crates/afl-engine/src/slot_queue.rs"
+          ],
+          "report_digest": "sha256:661a4a76b3deb8ecf12b345e523cc390807815ff50a120867083c9da8a10a905",
+          "worker_fingerprint": "hw:epyc-9354-linux-x86_64:rev4",
+          "harness_integrity_digest": "sha256:e229a589494801a9818b901c49bc6e193b2cc51a00879107258c7214cceb48b5",
+          "score": 690,
+          "touches_protected_paths": false
+        },
+        "search@0/eval": {
+          "is_improvement": true,
+          "measured_score": 690,
+          "report_digest": "sha256:e1b53d80e6ff6b3f2c78ce03592652800be90f8288a019c66a4bd362574aed21"
+        },
+        "search@0/record_metric": {
+          "seq": 1
+        },
+        "search@1/recent_metrics": {
+          "summary": "best=690us"
+        },
+        "search@1/recent_notes": {
+          "summary": "Shard slot queue by owner hash"
+        },
+        "search@1/proposal": {
+          "hypothesis": "Try cacheline padding on queue head",
+          "patch_ref": "artifact:sha256:604504b69d5f54fc8f66c96d3eb383b87c32e78900e8714721a5777e330be00c@text/x-patch:1800"
+        },
+        "search@1/record_note": {
+          "seq": 2
+        },
+        "search@1/trial": {
+          "patch_sha": "sha1:2222222222222222222222222222222222222222",
+          "tree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.af.tree:1200",
+          "diff_ref": "artifact:sha256:1adf369adc3619eb4aaf5e70d705b7903940dc58a85fc96063d281bd088cae35@text/x-patch:1800",
+          "diff_digest": "sha256:cfe6b24c9e81a796baea9d238512f74f4fd7df7684c0a144d600abf7a714fc83",
+          "changed_paths": [
+            "crates/afl-engine/src/slot_queue.rs"
+          ],
+          "report_digest": "sha256:bdd94de05cd7be12fc3be614275b76875b9a13b6ce7a3a0e4d3b7e089668b315",
+          "worker_fingerprint": "hw:epyc-9354-linux-x86_64:rev4",
+          "harness_integrity_digest": "sha256:e229a589494801a9818b901c49bc6e193b2cc51a00879107258c7214cceb48b5",
+          "score": 710,
+          "touches_protected_paths": false
+        },
+        "search@1/eval": {
+          "is_improvement": false,
+          "measured_score": 710,
+          "report_digest": "sha256:7ce97e1ffba44d4b5d3344abf03c2ecd929a4325bae79d80c6a2b791edb158e0"
+        },
+        "search@1/record_metric": {
+          "seq": 2
+        },
+        "pr_pub/approve_pr": {
+          "decision": "open_pr",
+          "signers": [
+            "principal:perf-owner@acme.example"
+          ],
+          "bound_payload_digest": "sha256:e1b53d80e6ff6b3f2c78ce03592652800be90f8288a019c66a4bd362574aed21"
+        },
+        "pr_pub/opened_pr": {
+          "pr_url": "https://git.acme.example/af-engine/pull/712"
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "baseline_score": 840,
+          "best_score": 690,
+          "best_report_digest": "sha256:e1b53d80e6ff6b3f2c78ce03592652800be90f8288a019c66a4bd362574aed21",
+          "pr_url": "https://git.acme.example/af-engine/pull/712"
+        }
+      }
+    },
+    {
+      "name": "worker_fingerprint_mismatch_rejected_before_best_update",
+      "run_meta": {
+        "started_by": "principal:research-bot@acme.example",
+        "start_time": "2026-12-03T10:00:00Z"
+      },
+      "inputs": {
+        "repo_ref": "acme/af-engine",
+        "target_branch": "main",
+        "objective_metric": "p99_dispatch_us",
+        "budget_usd": 40
+      },
+      "mocks": {
+        "baseline": {
+          "verified_repo": "acme/af-engine",
+          "verified_metric": "p99_dispatch_us",
+          "resolved_commit": "sha1:0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa",
+          "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000aaaa@application/vnd.af.tree:1024",
+          "empty_diff_ref": "artifact:sha256:f0e62b10b87c5e355f06728c7240d9282c59dd8b0dbab4474cc837e3a7ae1708@text/x-patch:0",
+          "empty_diff_digest": "sha256:4ac13ef0a52d8d990f516158601647e67aff142ac34c9e7fa03acf4363f0f224",
+          "score": 840,
+          "report_digest": "sha256:263baa9f3fe8c0200d66eb95b8ebfdf2eacb8b00ab3705ced35bfe51ecfd381b",
+          "worker_fingerprint": "hw:epyc-9354-linux-x86_64:rev4",
+          "profile_ref": "artifact:sha256:ad948fc48684bb9a52b3f2e6c95920870a58e9daa24d63ea5b685ead58170a5e@application/octet-stream:65536"
+        },
+        "search@0/recent_metrics": {
+          "summary": "baseline=840us"
+        },
+        "search@0/recent_notes": {
+          "summary": "ok"
+        },
+        "search@0/proposal": {
+          "hypothesis": "Tune batch flush",
+          "patch_ref": "artifact:sha256:a33935a0ab09a909f19e737e104a2202eb1e6bd561bc5c8620855b8c09de1f0f@text/x-patch:1024"
+        },
+        "search@0/trial": {
+          "error": "IncomparableWorkerFingerprint",
+          "worker_fingerprint": "hw:apple-m4-darwin-arm64:rev1"
+        }
+      },
+      "expect": {
+        "status": "failed",
+        "error_code": "E0605"
+      }
+    },
+    {
+      "name": "two_consecutive_improvements_preserve_cumulative_diff",
+      "run_meta": {
+        "started_by": "principal:research-bot@acme.example",
+        "start_time": "2026-12-03T11:00:00Z"
+      },
+      "inputs": {
+        "repo_ref": "acme/af-engine",
+        "target_branch": "main",
+        "objective_metric": "p99_dispatch_us",
+        "budget_usd": 40
+      },
+      "mocks": {
+        "baseline": {
+          "verified_repo": "acme/af-engine",
+          "verified_metric": "p99_dispatch_us",
+          "resolved_commit": "sha1:0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa",
+          "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000aaaa@application/vnd.af.tree:1024",
+          "empty_diff_ref": "artifact:sha256:f0e62b10b87c5e355f06728c7240d9282c59dd8b0dbab4474cc837e3a7ae1708@text/x-patch:0",
+          "empty_diff_digest": "sha256:4ac13ef0a52d8d990f516158601647e67aff142ac34c9e7fa03acf4363f0f224",
+          "score": 840,
+          "report_digest": "sha256:263baa9f3fe8c0200d66eb95b8ebfdf2eacb8b00ab3705ced35bfe51ecfd381b",
+          "worker_fingerprint": "hw:epyc-9354-linux-x86_64:rev4",
+          "profile_ref": "artifact:sha256:ad948fc48684bb9a52b3f2e6c95920870a58e9daa24d63ea5b685ead58170a5e@application/octet-stream:65536"
+        },
+        "search@0/recent_metrics": {
+          "summary": "baseline=840us"
+        },
+        "search@0/recent_notes": {
+          "summary": "none"
+        },
+        "search@0/proposal": {
+          "hypothesis": "Batch slot dequeue",
+          "patch_ref": "artifact:sha256:7ccb1b88c793664ae43878495b2ca16d4246e3db43c03432f8481847283448fb@text/x-patch:1500"
+        },
+        "search@0/trial": {
+          "expect_input": {
+            "repo_ref": "acme/af-engine",
+            "origin_base_sha": "sha1:0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa",
+            "base_ref": "sha1:0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa",
+            "patch_ref": "artifact:sha256:7ccb1b88c793664ae43878495b2ca16d4246e3db43c03432f8481847283448fb@text/x-patch:1500"
+          },
+          "patch_sha": "sha1:1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa",
+          "tree_ref": "artifact:sha256:1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa@application/vnd.af.tree:1200",
+          "diff_ref": "artifact:sha256:54071a2d4660f41eb026e597c22e6341247d28ecbd5516dc466b1545b5703572@text/x-patch:1500",
+          "diff_digest": "sha256:56bcba38a21bae487167e061b3e7609cad4d97e5712146be1e4fc1ddd9f0000c",
+          "changed_paths": [
+            "crates/afl-engine/src/slot_queue.rs"
+          ],
+          "report_digest": "sha256:56140f90446796e5b50a767fd9a0695dd0053fcedb04669cd3bed7b24e7c3200",
+          "worker_fingerprint": "hw:epyc-9354-linux-x86_64:rev4",
+          "harness_integrity_digest": "sha256:e229a589494801a9818b901c49bc6e193b2cc51a00879107258c7214cceb48b5",
+          "score": 690,
+          "touches_protected_paths": false
+        },
+        "search@0/eval": {
+          "is_improvement": true,
+          "measured_score": 690,
+          "report_digest": "sha256:8fc71b8adcabb9b753d50ae16954109ad31d16e1b975d1b490acc7e9899cc032"
+        },
+        "search@0/record_metric": {
+          "seq": 1
+        },
+        "search@0/record_note": {
+          "seq": 1
+        },
+        "search@1/recent_metrics": {
+          "summary": "best=690us"
+        },
+        "search@1/recent_notes": {
+          "summary": "Batch slot dequeue"
+        },
+        "search@1/proposal": {
+          "hypothesis": "Inline lease hash lookup",
+          "patch_ref": "artifact:sha256:9ccdf2ac2a25dc85cfee8867c5baaa8b21b26d4dcf3f6c86c545764fc9794ead@text/x-patch:1900"
+        },
+        "search@1/trial": {
+          "expect_input": {
+            "repo_ref": "acme/af-engine",
+            "origin_base_sha": "sha1:0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa",
+            "base_ref": "sha1:1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa",
+            "patch_ref": "artifact:sha256:9ccdf2ac2a25dc85cfee8867c5baaa8b21b26d4dcf3f6c86c545764fc9794ead@text/x-patch:1900"
+          },
+          "patch_sha": "sha1:2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb",
+          "tree_ref": "artifact:sha256:2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb@application/vnd.af.tree:1300",
+          "diff_ref": "artifact:sha256:90b098b1651bcc27afa356e972941d2d52faa359f268254a27a0503898a5f46f@text/x-patch:3400",
+          "diff_digest": "sha256:43b96dea810b84d4317aa15b028400e762885f38a6427640e24fe43d4de2abcc",
+          "changed_paths": [
+            "crates/afl-engine/src/slot_queue.rs",
+            "crates/afl-engine/src/lease.rs"
+          ],
+          "report_digest": "sha256:b9beb4667b0512836ad7bcb4c8c605f505149717ddb6cb266a388222d06b9f2d",
+          "worker_fingerprint": "hw:epyc-9354-linux-x86_64:rev4",
+          "harness_integrity_digest": "sha256:e229a589494801a9818b901c49bc6e193b2cc51a00879107258c7214cceb48b5",
+          "score": 610,
+          "touches_protected_paths": false
+        },
+        "search@1/eval": {
+          "is_improvement": true,
+          "measured_score": 610,
+          "report_digest": "sha256:2bf040845d4218500e9fd07277a8d2162f133c297a61a75fb5c1c6820bcdce83"
+        },
+        "search@1/record_metric": {
+          "seq": 2
+        },
+        "search@1/record_note": {
+          "seq": 2
+        },
+        "pr_pub/approve_pr": {
+          "decision": "open_pr",
+          "signers": [
+            "principal:perf-owner@acme.example"
+          ],
+          "bound_payload_digest": "sha256:2bf040845d4218500e9fd07277a8d2162f133c297a61a75fb5c1c6820bcdce83"
+        },
+        "pr_pub/opened_pr": {
+          "expect_input": {
+            "repo": "acme/af-engine",
+            "base_branch": "main",
+            "base_sha": "sha1:0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa",
+            "head_sha": "sha1:2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb",
+            "diff_digest": "sha256:43b96dea810b84d4317aa15b028400e762885f38a6427640e24fe43d4de2abcc",
+            "changed_paths": [
+              "crates/afl-engine/src/slot_queue.rs",
+              "crates/afl-engine/src/lease.rs"
+            ]
+          },
+          "pr_url": "https://git.acme.example/af-engine/pull/713"
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "baseline_score": 840,
+          "best_score": 610,
+          "best_report_digest": "sha256:2bf040845d4218500e9fd07277a8d2162f133c297a61a75fb5c1c6820bcdce83",
+          "pr_url": "https://git.acme.example/af-engine/pull/713"
+        }
+      }
+    },
+    {
+      "name": "protected_path_research_pr_approved_with_ci_owner",
+      "run_meta": {
+        "started_by": "principal:research-bot@acme.example",
+        "start_time": "2026-12-03T10:00:00Z"
+      },
+      "inputs": {
+        "repo_ref": "acme/af-engine",
+        "target_branch": "main",
+        "objective_metric": "p99_dispatch_us",
+        "budget_usd": 40
+      },
+      "mocks": {
+        "baseline": {
+          "verified_repo": "acme/af-engine",
+          "verified_metric": "p99_dispatch_us",
+          "resolved_commit": "sha1:0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa",
+          "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000aaaa@application/vnd.af.tree:1024",
+          "empty_diff_ref": "artifact:sha256:f0e62b10b87c5e355f06728c7240d9282c59dd8b0dbab4474cc837e3a7ae1708@text/x-patch:0",
+          "empty_diff_digest": "sha256:4ac13ef0a52d8d990f516158601647e67aff142ac34c9e7fa03acf4363f0f224",
+          "score": 840,
+          "report_digest": "sha256:263baa9f3fe8c0200d66eb95b8ebfdf2eacb8b00ab3705ced35bfe51ecfd381b",
+          "worker_fingerprint": "hw:epyc-9354-linux-x86_64:rev4",
+          "profile_ref": "artifact:sha256:ad948fc48684bb9a52b3f2e6c95920870a58e9daa24d63ea5b685ead58170a5e@application/octet-stream:65536"
+        },
+        "search@0/recent_metrics": {
+          "summary": "baseline=840us"
+        },
+        "search@0/recent_notes": {
+          "summary": "Prior lock contention in slot allocator"
+        },
+        "search@0/proposal": {
+          "hypothesis": "Shard pending queue by owner hash",
+          "patch_ref": "artifact:sha256:86bfd403c385f01df54b6d5c4e5d9f907c38d8b3e3d83fdb617ef2977f0bd79e@text/x-patch:2048"
+        },
+        "search@0/record_note": {
+          "seq": 1
+        },
+        "search@0/trial": {
+          "patch_sha": "sha1:1111111111111111111111111111111111111111",
+          "tree_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@application/vnd.af.tree:1200",
+          "diff_ref": "artifact:sha256:fd75f3be3cecb8d77280f49cb797213203e4518dac5caf9302550d5cd74b841e@text/x-patch:2048",
+          "diff_digest": "sha256:7a8400cdb9a8c1d2295e9fe64855281c865bed5c4b7b01850583dbe420b0ce22",
+          "changed_paths": [
+            "build.rs",
+            "crates/afl-engine/src/slot_queue.rs"
+          ],
+          "report_digest": "sha256:661a4a76b3deb8ecf12b345e523cc390807815ff50a120867083c9da8a10a905",
+          "worker_fingerprint": "hw:epyc-9354-linux-x86_64:rev4",
+          "harness_integrity_digest": "sha256:e229a589494801a9818b901c49bc6e193b2cc51a00879107258c7214cceb48b5",
+          "score": 690,
+          "touches_protected_paths": true
+        },
+        "search@0/eval": {
+          "is_improvement": true,
+          "measured_score": 690,
+          "report_digest": "sha256:e1b53d80e6ff6b3f2c78ce03592652800be90f8288a019c66a4bd362574aed21"
+        },
+        "search@0/record_metric": {
+          "seq": 1
+        },
+        "search@1/recent_metrics": {
+          "summary": "best=690us"
+        },
+        "search@1/recent_notes": {
+          "summary": "Shard slot queue by owner hash"
+        },
+        "search@1/proposal": {
+          "hypothesis": "Try cacheline padding on queue head",
+          "patch_ref": "artifact:sha256:604504b69d5f54fc8f66c96d3eb383b87c32e78900e8714721a5777e330be00c@text/x-patch:1800"
+        },
+        "search@1/record_note": {
+          "seq": 2
+        },
+        "search@1/trial": {
+          "patch_sha": "sha1:2222222222222222222222222222222222222222",
+          "tree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.af.tree:1200",
+          "diff_ref": "artifact:sha256:1adf369adc3619eb4aaf5e70d705b7903940dc58a85fc96063d281bd088cae35@text/x-patch:1800",
+          "diff_digest": "sha256:cfe6b24c9e81a796baea9d238512f74f4fd7df7684c0a144d600abf7a714fc83",
+          "changed_paths": [
+            "build.rs",
+            "crates/afl-engine/src/slot_queue.rs"
+          ],
+          "report_digest": "sha256:bdd94de05cd7be12fc3be614275b76875b9a13b6ce7a3a0e4d3b7e089668b315",
+          "worker_fingerprint": "hw:epyc-9354-linux-x86_64:rev4",
+          "harness_integrity_digest": "sha256:e229a589494801a9818b901c49bc6e193b2cc51a00879107258c7214cceb48b5",
+          "score": 710,
+          "touches_protected_paths": false
+        },
+        "search@1/eval": {
+          "is_improvement": false,
+          "measured_score": 710,
+          "report_digest": "sha256:7ce97e1ffba44d4b5d3344abf03c2ecd929a4325bae79d80c6a2b791edb158e0"
+        },
+        "search@1/record_metric": {
+          "seq": 2
+        },
+        "pr_pub/approve_protected_pr": {
+          "decision": "open_pr",
+          "signers": [
+            "principal:perf-owner@acme.example",
+            "principal:ci-owner@acme.example"
+          ],
+          "bound_payload_digest": "sha256:e1b53d80e6ff6b3f2c78ce03592652800be90f8288a019c66a4bd362574aed21"
+        },
+        "pr_pub/opened_protected_pr": {
+          "pr_url": "https://git.acme.example/af-engine/pull/712"
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "baseline_score": 840,
+          "best_score": 690,
+          "best_report_digest": "sha256:e1b53d80e6ff6b3f2c78ce03592652800be90f8288a019c66a4bd362574aed21",
+          "pr_url": "https://git.acme.example/af-engine/pull/712"
+        }
+      }
+    },
+    {
+      "name": "protected_path_research_pr_unsatisfiable_when_ci_owner_bot_excluded",
+      "run_meta": {
+        "started_by": "principal:ci-owner@acme.example",
+        "start_time": "2026-12-03T10:00:00Z"
+      },
+      "inputs": {
+        "repo_ref": "acme/af-engine",
+        "target_branch": "main",
+        "objective_metric": "p99_dispatch_us",
+        "budget_usd": 40
+      },
+      "mocks": {
+        "baseline": {
+          "verified_repo": "acme/af-engine",
+          "verified_metric": "p99_dispatch_us",
+          "resolved_commit": "sha1:0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa",
+          "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000aaaa@application/vnd.af.tree:1024",
+          "empty_diff_ref": "artifact:sha256:f0e62b10b87c5e355f06728c7240d9282c59dd8b0dbab4474cc837e3a7ae1708@text/x-patch:0",
+          "empty_diff_digest": "sha256:4ac13ef0a52d8d990f516158601647e67aff142ac34c9e7fa03acf4363f0f224",
+          "score": 840,
+          "report_digest": "sha256:263baa9f3fe8c0200d66eb95b8ebfdf2eacb8b00ab3705ced35bfe51ecfd381b",
+          "worker_fingerprint": "hw:epyc-9354-linux-x86_64:rev4",
+          "profile_ref": "artifact:sha256:ad948fc48684bb9a52b3f2e6c95920870a58e9daa24d63ea5b685ead58170a5e@application/octet-stream:65536"
+        },
+        "search@0/recent_metrics": {
+          "summary": "baseline=840us"
+        },
+        "search@0/recent_notes": {
+          "summary": "Prior lock contention in slot allocator"
+        },
+        "search@0/proposal": {
+          "hypothesis": "Shard pending queue by owner hash",
+          "patch_ref": "artifact:sha256:86bfd403c385f01df54b6d5c4e5d9f907c38d8b3e3d83fdb617ef2977f0bd79e@text/x-patch:2048"
+        },
+        "search@0/record_note": {
+          "seq": 1
+        },
+        "search@0/trial": {
+          "patch_sha": "sha1:1111111111111111111111111111111111111111",
+          "tree_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@application/vnd.af.tree:1200",
+          "diff_ref": "artifact:sha256:fd75f3be3cecb8d77280f49cb797213203e4518dac5caf9302550d5cd74b841e@text/x-patch:2048",
+          "diff_digest": "sha256:7a8400cdb9a8c1d2295e9fe64855281c865bed5c4b7b01850583dbe420b0ce22",
+          "changed_paths": [
+            "build.rs",
+            "crates/afl-engine/src/slot_queue.rs"
+          ],
+          "report_digest": "sha256:661a4a76b3deb8ecf12b345e523cc390807815ff50a120867083c9da8a10a905",
+          "worker_fingerprint": "hw:epyc-9354-linux-x86_64:rev4",
+          "harness_integrity_digest": "sha256:e229a589494801a9818b901c49bc6e193b2cc51a00879107258c7214cceb48b5",
+          "score": 690,
+          "touches_protected_paths": true
+        },
+        "search@0/eval": {
+          "is_improvement": true,
+          "measured_score": 690,
+          "report_digest": "sha256:e1b53d80e6ff6b3f2c78ce03592652800be90f8288a019c66a4bd362574aed21"
+        },
+        "search@0/record_metric": {
+          "seq": 1
+        },
+        "search@1/recent_metrics": {
+          "summary": "best=690us"
+        },
+        "search@1/recent_notes": {
+          "summary": "Shard slot queue by owner hash"
+        },
+        "search@1/proposal": {
+          "hypothesis": "Try cacheline padding on queue head",
+          "patch_ref": "artifact:sha256:604504b69d5f54fc8f66c96d3eb383b87c32e78900e8714721a5777e330be00c@text/x-patch:1800"
+        },
+        "search@1/record_note": {
+          "seq": 2
+        },
+        "search@1/trial": {
+          "patch_sha": "sha1:2222222222222222222222222222222222222222",
+          "tree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.af.tree:1200",
+          "diff_ref": "artifact:sha256:1adf369adc3619eb4aaf5e70d705b7903940dc58a85fc96063d281bd088cae35@text/x-patch:1800",
+          "diff_digest": "sha256:cfe6b24c9e81a796baea9d238512f74f4fd7df7684c0a144d600abf7a714fc83",
+          "changed_paths": [
+            "build.rs",
+            "crates/afl-engine/src/slot_queue.rs"
+          ],
+          "report_digest": "sha256:bdd94de05cd7be12fc3be614275b76875b9a13b6ce7a3a0e4d3b7e089668b315",
+          "worker_fingerprint": "hw:epyc-9354-linux-x86_64:rev4",
+          "harness_integrity_digest": "sha256:e229a589494801a9818b901c49bc6e193b2cc51a00879107258c7214cceb48b5",
+          "score": 710,
+          "touches_protected_paths": false
+        },
+        "search@1/eval": {
+          "is_improvement": false,
+          "measured_score": 710,
+          "report_digest": "sha256:7ce97e1ffba44d4b5d3344abf03c2ecd929a4325bae79d80c6a2b791edb158e0"
+        },
+        "search@1/record_metric": {
+          "seq": 2
+        }
+      },
+      "expect": {
+        "status": "escalated",
+        "reason": "decide_unsatisfiable_escalated"
+      }
+    }
+  ]
+}

@@ -10,7 +10,11 @@ use clap::{Args, Subcommand, ValueEnum};
 
 mod compiled;
 mod config;
+mod github;
 mod guide;
+mod lifecycle;
+pub(crate) use lifecycle::inference_harness;
+mod run_report;
 mod scaffold;
 mod simulation;
 mod trust;
@@ -56,6 +60,22 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Create a disposable development trust document
+    TrustDevInit(lifecycle::TrustDevInit),
+    /// Issue a single-use requester challenge for exact inputs
+    AuthChallenge(lifecycle::Challenge),
+    /// Verify and pin a workflow and its authority
+    Pin(lifecycle::PinArgs),
+    /// Admit and run an exact pinned workflow
+    Start(lifecycle::Start),
+    /// Report durable run state as afl/status@1 without advancing the run
+    Status(lifecycle::RunId),
+    /// Report afl/status@1 at the current completion or external wait boundary
+    Wait(lifecycle::RunId),
+    /// Inspect afl/decision@3 or submit its detached signed receipt on stdin
+    Decide(lifecycle::Decide),
+    /// Revalidate the pin and replay the run
+    Resume(lifecycle::Resume),
     /// Report availability of restarting a live run
     Restart {
         /// ID of the run requested for restart
@@ -69,6 +89,21 @@ pub(crate) enum Command {
         /// Print the availability diagnostic as JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Open or reconcile a prepared and signed GitHub pull request
+    #[command(
+        override_usage = "af lang open-pr [OPTIONS] --repo <REPO> --source <SOURCE> --ir <IR>\n       --pin-digest <PIN_DIGEST> --repository <REPOSITORY> --base-branch <BASE_BRANCH>\n       --base-sha <BASE_SHA> --head-sha <HEAD_SHA> --trust <TRUST> --trust-anchor <TRUST_ANCHOR>\n       --revoked <REVOKED> --publisher-key <PUBLISHER_KEY> --publisher-login <PUBLISHER_LOGIN>\n       --pin <PIN> --publisher-secret <PUBLISHER_SECRET> --store <STORE>\n       --consumer-frame <CONSUMER_FRAME> --gate-frame <GATE_FRAME> --issue <ISSUE>\n       --prepared <PREPARED> --signed <SIGNED>"
+    )]
+    OpenPr(Box<run_report::OpenPr>),
+    /// Apply or reconcile a prepared and signed GitHub merge on the publication host
+    #[command(
+        override_usage = "af lang merge [OPTIONS] --repo <REPO> --source <SOURCE> --ir <IR>\n       --pin-digest <PIN_DIGEST> --repository <REPOSITORY> --base-branch <BASE_BRANCH>\n       --base-sha <BASE_SHA> --head-sha <HEAD_SHA> --trust <TRUST> --trust-anchor <TRUST_ANCHOR>\n       --revoked <REVOKED> --publisher-key <PUBLISHER_KEY> --publisher-login <PUBLISHER_LOGIN>\n       --store <STORE> --consumer-frame <CONSUMER_FRAME> --pull-request <PULL_REQUEST>\n       --prepared <PREPARED> --signed <SIGNED> --merge-login <MERGE_LOGIN> <BODY>"
+    )]
+    Merge(Box<run_report::Merge>),
+    /// Create and verify portable signed AFL publication evidence
+    RunReport {
+        #[command(subcommand)]
+        command: run_report::Command,
     },
 }
 
@@ -158,6 +193,14 @@ enum Optimizer {
 
 pub(crate) fn run(command: &Command) -> i32 {
     match command {
+        Command::TrustDevInit(args) => lifecycle::trust_dev_init(args),
+        Command::AuthChallenge(args) => lifecycle::auth_challenge(args),
+        Command::Pin(args) => lifecycle::pin(args),
+        Command::Start(args) => lifecycle::start(args),
+        Command::Status(args) => lifecycle::observe(args, "status"),
+        Command::Wait(args) => lifecycle::observe(args, "wait"),
+        Command::Decide(args) => lifecycle::decide(args),
+        Command::Resume(args) => lifecycle::resume(args),
         Command::Init(args) => init(args),
         Command::Test(args) => simulation::run(args),
         Command::Pkg {
@@ -194,6 +237,9 @@ pub(crate) fn run(command: &Command) -> i32 {
             deferred(&args.arg, args.json, feature, "Stage 5")
         }
         Command::Compile(args) => verify(args, "compile"),
+        Command::OpenPr(args) => run_report::open_pr(args),
+        Command::Merge(args) => run_report::merge(args),
+        Command::RunReport { command } => run_report::run(command),
     }
 }
 

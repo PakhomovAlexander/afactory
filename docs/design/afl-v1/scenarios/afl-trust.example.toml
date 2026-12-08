@@ -1,0 +1,167 @@
+# Starter AFL V1 signed trust root & package capability ceiling registry (`afl-trust.toml`)
+# Schema: afl-trust/1
+# NOTE: Illustrative template only! Live `af lang pin --policy ... --trust ... --env ...`
+# rejects unsigned starter templates with exit 3 unless signed by M-of-N root & policy-admin quorums.
+schema = "afl-trust/1"
+serial = 1
+expires_at = "2027-06-01T00:00:00Z"
+
+[root_quorum]
+threshold = 2
+signers = [
+  "ed25519:root-owner-1:9f3a...",
+  "ed25519:root-sec-1:4c18...",
+  "ed25519:root-infra-1:7b21...",
+]
+root_signatures = ["sig:root-owner-1:...", "sig:root-sec-1:..."]
+
+[policy_admin_quorum]
+threshold = 2
+signers = [
+  "ed25519:policy-admin-1:11aa...",
+  "ed25519:policy-admin-2:22bb...",
+  "ed25519:policy-admin-3:33cc...",
+]
+signed_by_root = true
+
+# Owner quorum groups live exclusively in signed afl-trust.toml (never self-asserted in afl-policy.toml).
+[owners]
+maintainers = ["principal:owner@afactory.example", "principal:maintainer@afactory.example"]
+sec_lead = ["principal:sec-lead@afactory.example"]
+ci_owners = ["principal:ci-owner@afactory.example", "principal:sec-lead@afactory.example"]
+podcast_producers = ["principal:alice@podcast.example", "principal:claire@podcast.example", "principal:bob@podcast.example"]
+research_owners = ["principal:perf-owner@acme.example"]
+data_owners = ["principal:data-owner@acme.example"]
+
+[principals."principal:owner@afactory.example"]
+pubkey = "ed25519:8a44..."
+
+[principals."principal:maintainer@afactory.example"]
+pubkey = "ed25519:3d91..."
+
+[principals."principal:sec-lead@afactory.example"]
+pubkey = "ed25519:5e22..."
+
+[principals."principal:ci-owner@afactory.example"]
+pubkey = "ed25519:7c31..."
+
+[principals."principal:contrib@afactory.example"]
+pubkey = "ed25519:4b12..."
+
+[principals."principal:af-bot@afactory.example"]
+pubkey = "ed25519:9f08..."
+
+[principals."principal:alice@podcast.example"]
+pubkey = "ed25519:1a73..."
+
+[principals."principal:claire@podcast.example"]
+pubkey = "ed25519:6c54..."
+
+[principals."principal:bob@podcast.example"]
+pubkey = "ed25519:2b89..."
+
+[principals."principal:perf-owner@acme.example"]
+pubkey = "ed25519:3c19..."
+
+[principals."principal:research-bot@acme.example"]
+pubkey = "ed25519:5d42..."
+
+[principals."principal:data-owner@acme.example"]
+pubkey = "ed25519:7e81..."
+
+[principals."principal:etl-scheduler@acme.example"]
+pubkey = "ed25519:0f66..."
+
+[identity_directory]
+"github:alice-dev" = "principal:owner@afactory.example"
+"github:bob-contrib" = "principal:contrib@afactory.example"
+
+[payee_directory]
+"guest@podcast.example" = "principal:claire@podcast.example"
+"claire@podcast.example" = "principal:claire@podcast.example"
+
+# Signed package capability ceilings using closed domain-neutral effect mechanics + package-scoped allowed_ops[].
+# Exact package entries override wildcard patterns; Layer 3 @ext/* defaults to TaskOutput / [].
+[packages."@std/*"]
+max_output_trust = "VerifiedOp"
+allowed_attestations = []
+allowed_effect_classes = ["pure", "read_only", "sandbox_exec", "idempotent_notify", "cas_mutation"]
+
+[packages."@std/bytestore@1"]
+max_output_trust = "VerifiedOp"
+allowed_attestations = ["observation"]
+allowed_effect_classes = ["read_only", "cas_mutation"]
+allowed_ops = ["scan_parquet"]
+
+[packages."@af/git@1"]
+max_output_trust = "VerifiedOp"
+allowed_attestations = ["observation", "independent"]
+allowed_effect_classes = ["read_only", "reconcilable_mutation", "cas_mutation"]
+allowed_ops = ["fetch_pr", "checkout_worktree", "apply_patch", "seal_snapshot", "release_worktree", "merge", "open_pr"]
+protected_paths = [".github/**", "build.rs", ".cargo/**"]
+
+[packages."@af/github@2"]
+max_output_trust = "VerifiedOp"
+allowed_attestations = ["observation", "independent"]
+allowed_effect_classes = ["read_only", "reconcilable_mutation"]
+allowed_ops = ["fetch_issue"]
+
+[packages."@af/review@1"]
+max_output_trust = "VerifiedOp"
+allowed_attestations = ["independent"]
+allowed_effect_classes = ["read_only"]
+allowed_ops = ["summarize_reviews", "evaluate_gate", "verify_goal"]
+
+[packages."@af/bench@1"]
+max_output_trust = "VerifiedOp"
+allowed_attestations = ["observation", "measurement", "independent"]
+allowed_effect_classes = ["sandbox_exec"]
+allowed_ops = ["run_suite", "run_patch", "evaluate_delta"]
+
+[packages."@af/calendar@1"]
+max_output_trust = "VerifiedOp"
+allowed_attestations = ["observation"]
+allowed_effect_classes = ["read_only", "reconcilable_mutation"]
+allowed_ops = ["propose_slots", "event_status", "remind_guest"]
+
+[packages."@af/media@1"]
+max_output_trust = "VerifiedOp"
+allowed_attestations = ["observation"]
+allowed_effect_classes = ["reconcilable_mutation", "sandbox_exec", "read_only"]
+allowed_ops = ["record", "mix_and_master", "generate_art"]
+
+[packages."@af/ledger@1"]
+max_output_trust = "VerifiedOp"
+allowed_attestations = []
+allowed_effect_classes = ["reconcilable_mutation"]
+allowed_ops = ["disburse"]
+
+[packages."@af/podcast@1"]
+max_output_trust = "VerifiedOp"
+allowed_attestations = []
+allowed_effect_classes = ["reconcilable_mutation", "read_only"]
+allowed_ops = ["publish", "script_outline"]
+
+[grants.produce_podcast_episode.reminder_grant]
+authority_group = "policy.podcast_producers"
+allowed_ops = ["@af/calendar@1.remind_guest"]
+max_sends = 8
+scope_keys = ["event_id"]
+
+[packages."@af/warehouse@1"]
+max_output_trust = "VerifiedOp"
+allowed_attestations = []
+allowed_effect_classes = ["cas_mutation", "reconcilable_mutation"]
+allowed_ops = ["atomic_swap_partition"]
+
+[packages."@af/release@1"]
+max_output_trust = "VerifiedOp"
+allowed_attestations = ["observation"]
+allowed_effect_classes = ["read_only", "reconcilable_mutation"]
+allowed_ops = ["prepare", "publish"]
+
+[packages."@ext/geo_enricher@1"]
+max_output_trust = "TaskOutput"
+allowed_attestations = []
+allowed_effect_classes = ["read_only"]
+allowed_ops = ["lookup_region"]

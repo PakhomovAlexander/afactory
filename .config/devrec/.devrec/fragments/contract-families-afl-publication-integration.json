@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "contract-families-afl-publication-integration",
+  "name": "contract-families-afl-publication-integration",
+  "kind": "docs",
+  "title": "Own AFL publication and hosted verification contracts",
+  "body": "{\n  \"name\": \"afl-publication\",\n  \"reader_writer\": [\n    \"crates/afl-engine/src/publication/mod.rs\",\n    \"crates/afl-engine/src/publication/report.rs\",\n    \"crates/af/src/lang/run_report.rs\",\n    \"scripts/check-afl-pr-report.py\"\n  ],\n  \"semantic_owner\": [\n    \"crates/afl-engine/src/approval/trust.rs\",\n    \"crates/afl-engine/src/publication/git.rs\",\n    \"crates/afl-engine/src/publication/github.rs\",\n    \".github/workflows/pr-report.yml\"\n  ],\n  \"tests\": [\n    \"crates/afl-engine/tests/approval.rs\",\n    \"crates/afl-engine/tests/publication/mod.rs\",\n    \"crates/af/tests/it/afl_pr_report.rs\",\n    \"scripts/test-check-pr-report.py\"\n  ],\n  \"schemas\": [\n    \"schemas/afl-git-dispatch-v1.json\",\n    \"schemas/afl-publication-gate-v1.json\",\n    \"schemas/afl-run-report-v1.json\"\n  ]\n}",
+  "revision": 3,
+  "revises": "docs-7c915d0b67ccfb6d58c08a6a1a51ef24",
+  "retired": false,
+  "supersedes": [],
+  "depends_on": [],
+  "conflicts_with": [],
+  "metadata": {
+    "family": "contract-families",
+    "key": "afl-publication"
+  },
+  "sections": [],
+  "accepted": false,
+  "performance": null,
+  "provenance": null
+}

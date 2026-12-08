@@ -1,0 +1,961 @@
+use std::{
+    fs,
+    io::{self, Read},
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use afl_engine::{
+    approval::{self, Proof, RunContext, VerifiedTrust},
+    reducer::{
+        self, Program,
+        execution::{AdmittedExecution, DecisionResponse, builtin_review},
+    },
+    storage::{DecisionKey, FrameKey, Store},
+};
+use afl_ir::package::{self, LockMode};
+use clap::{ArgGroup, Args};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+mod decisions;
+mod execution;
+mod host;
+mod local_git;
+mod provider;
+mod publication;
+pub(crate) use provider::inference_harness;
+#[cfg(test)]
+mod tests;
+
+#[derive(Debug, Args)]
+pub(crate) struct TrustDevInit {
+    /// Acknowledge that generated trust is for local development only
+    #[arg(long, required = true)]
+    unsafe_local_dev: bool,
+    /// Path for the new development trust document
+    #[arg(long)]
+    out: PathBuf,
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct PinArgs {
+    /// AFL workflow source file to pin
+    file: PathBuf,
+    /// Path to the environment configuration
+    #[arg(long)]
+    env: PathBuf,
+    /// Path to the trust document to verify
+    #[arg(long)]
+    trust: PathBuf,
+    /// Path to the workflow policy configuration
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    /// Allow development trust when enabled by host policy
+    #[arg(long)]
+    allow_unsafe_local_trust: bool,
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct Challenge {
+    /// Digest of the admitted workflow pin
+    pin: String,
+    /// Path to the exact workflow inputs JSON file
+    #[arg(long)]
+    inputs: PathBuf,
+    /// Principal requesting the run
+    #[arg(long)]
+    on_behalf_of: String,
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct Start {
+    /// Digest of the admitted workflow pin
+    pin: String,
+    /// Path to the exact workflow inputs JSON file
+    #[arg(long)]
+    inputs: PathBuf,
+    /// Principal the signer requests the run on behalf of
+    #[arg(long, requires_all = ["requester_nonce", "requester_signature"])]
+    on_behalf_of: Option<String>,
+    /// Nonce from the requester authentication challenge
+    #[arg(long, requires = "on_behalf_of")]
+    requester_nonce: Option<String>,
+    /// Detached signature over the requester challenge preimage
+    #[arg(long, requires = "on_behalf_of")]
+    requester_signature: Option<String>,
+    /// Detached signature over the exact inputs file bytes
+    #[arg(long)]
+    inputs_signature: Option<String>,
+    /// Allow development trust when enabled by host policy
+    #[arg(long)]
+    allow_unsafe_local_trust: bool,
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct RunId {
+    /// Identifier of the admitted run
+    run_id: String,
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct Resume {
+    #[command(flatten)]
+    run: RunId,
+    /// Allow development trust when enabled by host policy
+    #[arg(long)]
+    allow_unsafe_local_trust: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("action").required(true).args(["inspect", "choice"])))]
+pub(crate) struct Decide {
+    #[command(flatten)]
+    run: RunId,
+    /// Decision step path or exact frame path
+    #[arg(long)]
+    step: String,
+    /// Print the afl/decision@3 document with preimages keyed by choice
+    #[arg(long)]
+    inspect: bool,
+    /// Write the exact verified patch to stderr
+    #[arg(long, requires = "inspect")]
+    show_diff: bool,
+    /// Submit this choice with its signed decision document on stdin
+    #[arg(long)]
+    choice: Option<String>,
+}
+
+type Result<T> = std::result::Result<T, Failure>;
+
+struct Failure {
+    exit: i32,
+    message: String,
+}
+
+fn refused(error: impl ToString) -> Failure {
+    Failure {
+        exit: 3,
+        message: error.to_string(),
+    }
+}
+
+fn invalid(error: impl ToString) -> Failure {
+    Failure {
+        exit: 1,
+        message: error.to_string(),
+    }
+}
+
+fn finish(verb: &str, subject: impl AsRef<Path>, json: bool, result: Result<()>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(error) if error.message.is_empty() => error.exit,
+        Err(error) => super::fail(verb, subject.as_ref(), json, &error.message, error.exit),
+    }
+}
+
+fn emit(machine: bool, document: &impl Serialize, human: &str) -> Result<()> {
+    if machine {
+        println!("{}", serde_json::to_string(document).map_err(invalid)?);
+    } else {
+        println!("{}", crate::terminal_text(human));
+    }
+    Ok(())
+}
+
+fn now() -> Result<i64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(refused)?
+        .as_millis()
+        .try_into()
+        .map_err(refused)
+}
+
+pub(super) fn digest(bytes: &[u8]) -> String {
+    format!(
+        "sha256:{}",
+        af_contracts::hex::encode(&Sha256::digest(bytes))
+    )
+}
+
+fn digest_name(value: &str) -> Result<&str> {
+    value
+        .strip_prefix("sha256:")
+        .filter(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+        .ok_or_else(|| refused("expected a sha256 digest"))
+}
+
+const DOCUMENT_LIMIT: u64 = 16 * 1024 * 1024;
+
+fn text(reader: impl Read) -> Result<String> {
+    let mut value = String::new();
+    reader
+        .take(DOCUMENT_LIMIT + 1)
+        .read_to_string(&mut value)
+        .map_err(refused)?;
+    if value.len() as u64 > DOCUMENT_LIMIT {
+        return Err(refused("AFL document exceeds the input size limit"));
+    }
+    Ok(value)
+}
+
+fn open_regular(path: &Path) -> Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
+        .open(path)
+        .map_err(refused)?;
+    if !file.metadata().map_err(refused)?.is_file() {
+        return Err(refused("expected a regular AFL file"));
+    }
+    Ok(file)
+}
+
+fn read_text(path: &Path) -> Result<String> {
+    text(open_regular(path)?)
+}
+
+struct State(PathBuf);
+
+impl State {
+    fn locate(create: bool) -> Result<Self> {
+        let path = crate::xdg_state_root().map_err(refused)?.join("afl");
+        if create {
+            let parent = path.parent().expect("AFL state has a parent");
+            fs::create_dir_all(parent).map_err(refused)?;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(refused(error)),
+            }
+        }
+        let metadata = fs::symlink_metadata(&path).map_err(refused)?;
+        if !metadata.is_dir()
+            || metadata.mode() & 0o077 != 0
+            || metadata.uid() != nix::unistd::geteuid().as_raw()
+        {
+            return Err(refused("AFL state must be a private user-owned directory"));
+        }
+        Ok(Self(path))
+    }
+
+    fn store(&self, create: bool) -> Result<Store> {
+        let path = self.0.join("runs.sqlite");
+        if create && !path.exists() {
+            match Store::create(&path) {
+                Ok(store) => return Ok(store),
+                Err(error) if !path.exists() => return Err(refused(error)),
+                Err(_) => {}
+            }
+        }
+        Store::open(path).map_err(refused)
+    }
+
+    fn object(&self, kind: &str, id: &str) -> Result<PathBuf> {
+        Ok(self.0.join(format!("{kind}-{}", digest_name(id)?)))
+    }
+
+    fn put(&self, kind: &str, id: &str, bytes: &[u8]) -> Result<()> {
+        let path = self.object(kind, id)?;
+        match host::write_new(&path, bytes) {
+            Ok(()) => Ok(()),
+            Err(_)
+                if self
+                    .verified_object(kind, id)
+                    .is_ok_and(|saved| saved == bytes) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn verified_object(&self, kind: &str, id: &str) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        open_regular(&self.object(kind, id)?)?
+            .take(DOCUMENT_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(refused)?;
+        if bytes.len() as u64 > DOCUMENT_LIMIT {
+            return Err(refused("AFL document exceeds the input size limit"));
+        }
+        if digest(&bytes) != id {
+            return Err(refused(format!("{kind} digest does not match")));
+        }
+        Ok(bytes)
+    }
+
+    fn get(&self, kind: &str, id: &str) -> Result<String> {
+        String::from_utf8(self.verified_object(kind, id)?).map_err(refused)
+    }
+}
+
+#[derive(PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Pin {
+    schema: String,
+    source: PathBuf,
+    env: PathBuf,
+    trust: PathBuf,
+    policy: Option<PathBuf>,
+    source_digest: String,
+    ir_digest: String,
+    closure_digest: String,
+    environment_digest: String,
+    trust_digest: String,
+    trust_document_digest: String,
+    policy_digest: Option<String>,
+}
+
+struct LoadedPin {
+    pin: Pin,
+    program: Program,
+    trust: VerifiedTrust,
+    policy: Value,
+    environment: super::config::Environment,
+    env: Value,
+    unsafe_local: bool,
+}
+
+impl LoadedPin {
+    fn load(
+        source: PathBuf,
+        env: PathBuf,
+        trust: PathBuf,
+        policy: Option<PathBuf>,
+        expected_closure: Option<&str>,
+        host: &host::Host,
+        allow_unsafe: bool,
+    ) -> Result<Self> {
+        if source
+            .extension()
+            .is_none_or(|extension| extension != "afl")
+        {
+            return Err(invalid("expected an .afl source file"));
+        }
+        let lock = expected_closure.map_or(LockMode::Require, LockMode::Pinned);
+        let loaded = package::load(&source, lock).map_err(|error| Failure {
+            exit: super::load_exit(&error),
+            message: error.to_string(),
+        })?;
+        let env_bytes = read_text(&env)?;
+        let trust_bytes = read_text(&trust)?;
+        let policy_bytes = policy.as_deref().map(read_text).transpose()?;
+        let (verified, unsafe_local) = host.verify(&trust_bytes, allow_unsafe, now()?)?;
+        let environment = super::config::parse_environment(&env_bytes).map_err(refused)?;
+        let bindings = environment.bindings();
+        let policy_values = policy_bytes
+            .as_deref()
+            .map(|bytes| {
+                super::config::policy_bytes(bytes, |key, value| {
+                    loaded.check_declared_policy_integer(key, value)
+                })
+            })
+            .transpose()
+            .map_err(refused)?
+            .unwrap_or_else(|| json!({}));
+        let program =
+            Program::compile_pinned(&loaded, &source.to_string_lossy(), verified.owners())
+                .map_err(invalid)?;
+        program
+            .validate_config(&policy_values, &bindings, policy.is_some())
+            .map_err(refused)?;
+        for op in &program.ir().opcodes {
+            if op.operands["harness"] != "afl-harness@1" {
+                continue;
+            }
+            let args = &op.operands["args"];
+            let provider = provider::alias(&args["provider"])
+                .and_then(|id| environment.provider(id))
+                .ok_or_else(|| refused("AFL agent provider must reference a declared env alias"))?;
+            if let Some(model) = args.get("model")
+                && model["expression"]["literal"].as_str() != Some(provider.model.as_str())
+            {
+                return Err(refused(
+                    "AFL agent model differs from its pinned provider model",
+                ));
+            }
+        }
+        verified
+            .check_workflow(&program.ir().workflow_id)
+            .map_err(refused)?;
+        for op in &program.ir().opcodes {
+            if let Some(operation) = op.operands["operation"].as_str().filter(|operation| {
+                local_git::handles(operation) || builtin_review(operation).is_some()
+            }) {
+                verified
+                    .check_execution_operation(operation)
+                    .map_err(|error| refused(format!("{operation}: {error}")))?;
+            }
+        }
+        let pin = Pin {
+            schema: "afl/pin@1".into(),
+            source,
+            env,
+            trust,
+            policy,
+            source_digest: loaded.source_digest(),
+            ir_digest: program.ir().ir_digest.clone(),
+            closure_digest: loaded.closure_digest().into(),
+            environment_digest: digest(env_bytes.as_bytes()),
+            trust_digest: verified.digest().into(),
+            trust_document_digest: digest(trust_bytes.as_bytes()),
+            policy_digest: policy_bytes.map(|bytes| digest(bytes.as_bytes())),
+        };
+        Ok(Self {
+            pin,
+            program,
+            trust: verified,
+            policy: policy_values,
+            environment,
+            env: bindings,
+            unsafe_local,
+        })
+    }
+
+    fn publication_pin(&self, locator_digest: String) -> Result<afl_engine::publication::Pin> {
+        let ir = self.publication_ir()?;
+        Ok(afl_engine::publication::Pin {
+            source_digest: self.pin.source_digest.clone(),
+            ir_digest: digest(&ir),
+            env_digest: self.pin.environment_digest.clone(),
+            lock_digest: locator_digest,
+            trust_digest: self.pin.trust_digest.clone(),
+            trust_serial: self.trust.serial(),
+        })
+    }
+
+    fn publication_ir(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(self.program.ir()).map_err(refused)
+    }
+
+    fn reopen(state: &State, id: &str, host: &host::Host, allow_unsafe: bool) -> Result<Self> {
+        let bytes = state.get("pin", id)?;
+        let public: Option<afl_engine::publication::Pin> = serde_json::from_str(&bytes).ok();
+        let locator = match &public {
+            Some(pin) => state.get("pin-locator", &pin.lock_digest)?,
+            None => bytes,
+        };
+        let pin: Pin = serde_json::from_str(&locator).map_err(refused)?;
+        let loaded = Self::load(
+            pin.source.clone(),
+            pin.env.clone(),
+            pin.trust.clone(),
+            pin.policy.clone(),
+            Some(&pin.closure_digest),
+            host,
+            allow_unsafe,
+        )
+        .map_err(|error| refused(error.message))?;
+        if loaded.pin != pin {
+            return Err(refused(
+                "source, closure, environment, trust or policy differs from the pin",
+            ));
+        }
+        if let Some(public) = public
+            && (public.digest().map_err(refused)? != id
+                || loaded.publication_pin(public.lock_digest.clone())? != public)
+        {
+            return Err(refused(
+                "publication Pin differs from the compiled workflow",
+            ));
+        }
+        Ok(loaded)
+    }
+
+    fn context(
+        &self,
+        id: &str,
+        inputs: &Inputs,
+        host: &host::Host,
+        requester: Option<&str>,
+    ) -> Result<RunContext> {
+        self.program
+            .validate_bindings(&inputs.values, &self.policy, &self.env)
+            .map_err(invalid)?;
+        let workflow = &self.program.ir().workflow_id;
+        let repository = self
+            .trust
+            .repository(workflow, inputs.values["repo"].as_str())
+            .map_err(refused)?;
+        let actor = host.actor(self.unsafe_local)?;
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(refused)?;
+        Ok(RunContext {
+            pin_digest: id.into(),
+            trust_digest: self.trust.digest().into(),
+            trust_serial: self.trust.serial(),
+            workflow: workflow.clone(),
+            run_id: format!("run-{}", af_contracts::hex::encode(&random)),
+            repository,
+            inputs_digest: inputs.id.clone(),
+            on_behalf_of: requester.unwrap_or(&actor).into(),
+            started_by: actor,
+        })
+    }
+}
+
+struct Inputs {
+    bytes: String,
+    values: Value,
+    id: String,
+}
+
+impl Inputs {
+    fn parse(bytes: String) -> Result<Self> {
+        let values = serde_json::from_str(&bytes).map_err(invalid)?;
+        let id = digest(bytes.as_bytes());
+        Ok(Self { bytes, values, id })
+    }
+}
+
+pub(super) fn trust_dev_init(args: &TrustDevInit) -> i32 {
+    finish("trust-dev-init", &args.out, args.json, host::init(args))
+}
+
+pub(super) fn pin(args: &PinArgs) -> i32 {
+    let run = || {
+        let absolute = |path: &Path| fs::canonicalize(path).map_err(refused);
+        let host = host::Host::load()?;
+        let pin = LoadedPin::load(
+            absolute(&args.file)?,
+            absolute(&args.env)?,
+            absolute(&args.trust)?,
+            args.policy.as_deref().map(absolute).transpose()?,
+            None,
+            &host,
+            args.allow_unsafe_local_trust,
+        )?;
+        let state = State::locate(true)?;
+        let encoded = serde_json::to_vec(&pin.pin).map_err(invalid)?;
+        let id = digest(&encoded);
+        if !pin.unsafe_local
+            && pin.program.ir().opcodes.iter().any(|op| {
+                op.op == "call" && op.operands["operation"] == afl_engine::publication::OPEN
+            })
+        {
+            let public = pin.publication_pin(id.clone())?;
+            let public_id = public.digest().map_err(refused)?;
+            let encoded_public = af_contracts::canonical_json::canonicalize(
+                &serde_json::to_value(&public).map_err(refused)?,
+            )
+            .map_err(refused)?;
+            state.put("publication-ir", &public.ir_digest, &pin.publication_ir()?)?;
+            state.put("pin-locator", &id, &encoded)?;
+            state.put("pin", &public_id, &encoded_public)?;
+            return emit(
+                args.json,
+                &json!({"pin_digest": public_id, "pin": pin.pin, "publication_pin": public}),
+                &public_id,
+            );
+        }
+        state.put("pin", &id, &encoded)?;
+        emit(args.json, &json!({"pin_digest": id, "pin": pin.pin}), &id)
+    };
+    finish("pin", &args.file, args.json, run())
+}
+
+#[derive(Serialize)]
+struct ChallengeDocument<'a> {
+    schema: &'static str,
+    pin_digest: &'a str,
+    inputs_digest: &'a str,
+    on_behalf_of: &'a str,
+    nonce: &'a str,
+    expires_at_ms: i64,
+    canonical_preimage_jcs: &'a str,
+    sha256: String,
+}
+
+pub(super) fn auth_challenge(args: &Challenge) -> i32 {
+    let run = || {
+        let host = host::Host::load()?;
+        let state = State::locate(false)?;
+        let pin = LoadedPin::reopen(&state, &args.pin, &host, false)?;
+        let inputs = Inputs::parse(read_text(&args.inputs)?)?;
+        let mut context = pin.context(&args.pin, &inputs, &host, Some(&args.on_behalf_of))?;
+        execution::BoundExecution::bind(&state, &mut context, &pin, &host)?;
+        let mut store = state.store(true)?;
+        let challenge = approval::issue_auth_challenge(
+            &mut store,
+            context,
+            &pin.trust,
+            &host.revoked_principals,
+            now()?,
+        )
+        .map_err(refused)?;
+        let bytes = challenge.signing_bytes().map_err(refused)?;
+        let preimage = std::str::from_utf8(&bytes).expect("canonical JSON is UTF-8");
+        let document = ChallengeDocument {
+            schema: "afl/auth-challenge@1",
+            pin_digest: &args.pin,
+            inputs_digest: &inputs.id,
+            on_behalf_of: &args.on_behalf_of,
+            nonce: challenge.nonce(),
+            expires_at_ms: challenge.expires_at_ms(),
+            canonical_preimage_jcs: preimage,
+            sha256: digest(&bytes),
+        };
+        emit(
+            args.json,
+            &document,
+            &format!(
+                "Nonce {}\nExpires at {} (Unix milliseconds)\n{}\n{}",
+                document.nonce, document.expires_at_ms, document.sha256, preimage
+            ),
+        )
+    };
+    finish("auth-challenge", &args.pin, args.json, run())
+}
+
+fn start_run(args: &Start, host: &host::Host, state: &State) -> Result<()> {
+    let pin = LoadedPin::reopen(state, &args.pin, host, args.allow_unsafe_local_trust)?;
+    let inputs = Inputs::parse(read_text(&args.inputs)?)?;
+    let mut context = pin.context(&args.pin, &inputs, host, args.on_behalf_of.as_deref())?;
+    if let Some(signature) = &args.inputs_signature {
+        if host.revoked_principals.contains(&context.on_behalf_of) {
+            return Err(refused("inputs signer is revoked"));
+        }
+        pin.trust
+            .verify_principal(
+                &Proof {
+                    signer: context.on_behalf_of.clone(),
+                    signature: signature.clone(),
+                },
+                inputs.bytes.as_bytes(),
+            )
+            .map_err(refused)?;
+    } else if host.require_inputs_signature {
+        return Err(refused("host policy requires --inputs-signature"));
+    }
+    let mut store = state.store(true)?;
+    approval::check_run(&context, &pin.trust, &host.revoked_principals, now()?).map_err(refused)?;
+    if let (Some(nonce), Some(signature)) = (&args.requester_nonce, &args.requester_signature) {
+        let challenge = approval::inspect_auth_challenge(&store, nonce).map_err(refused)?;
+        context.run_id.clone_from(&challenge.run().run_id);
+        let proof = Proof {
+            signer: context.on_behalf_of.clone(),
+            signature: signature.clone(),
+        };
+        challenge
+            .verify(
+                &context,
+                &proof,
+                &pin.trust,
+                &host.revoked_principals,
+                now()?,
+            )
+            .map_err(refused)?;
+        state.put("inputs", &inputs.id, inputs.bytes.as_bytes())?;
+        approval::admit_requester(
+            &mut store,
+            &context,
+            nonce,
+            &proof,
+            &pin.trust,
+            &host.revoked_principals,
+            now()?,
+        )
+        .map_err(refused)?;
+    } else {
+        execution::BoundExecution::bind(state, &mut context, &pin, host)?;
+        state.put("inputs", &inputs.id, inputs.bytes.as_bytes())?;
+        approval::admit_local_actor(
+            &mut store,
+            context.clone(),
+            &pin.trust,
+            &host.revoked_principals,
+            now()?,
+        )
+        .map_err(refused)?;
+    }
+    advance(state, &mut store, &context, &pin, &inputs, host, None)?.execution_result(args.json)
+}
+
+pub(super) fn start(args: &Start) -> i32 {
+    let run = || start_run(args, &host::Host::load()?, &State::locate(false)?);
+    finish("start", &args.pin, args.json, run())
+}
+
+#[derive(Serialize)]
+struct Status<'a> {
+    schema: &'static str,
+    run_id: &'a str,
+    workflow_id: &'a str,
+    pin_digest: &'a str,
+    status: &'static str,
+    active_frames: Vec<String>,
+    pending_decisions: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outputs: Option<Value>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum TerminalOutcome {
+    Succeeded { outputs: Value },
+    Cancelled { reason: String },
+    Escalated { reason: String },
+    Failed { reason: String },
+}
+
+impl<'a> Status<'a> {
+    fn new(context: &'a RunContext, status: &'static str) -> Self {
+        Self {
+            schema: "afl/status@1",
+            run_id: &context.run_id,
+            workflow_id: &context.workflow,
+            pin_digest: &context.pin_digest,
+            status,
+            active_frames: Vec::new(),
+            pending_decisions: Vec::new(),
+            reason: None,
+            outputs: None,
+        }
+    }
+
+    fn terminal(context: &'a RunContext, outcome: TerminalOutcome) -> Self {
+        let (status, reason, outputs) = match outcome {
+            TerminalOutcome::Succeeded { outputs } => ("succeeded", None, Some(outputs)),
+            TerminalOutcome::Cancelled { reason } => ("cancelled", Some(reason), None),
+            TerminalOutcome::Escalated { reason } => ("escalated", Some(reason), None),
+            TerminalOutcome::Failed { reason } => ("failed", Some(reason), None),
+        };
+        Self {
+            reason,
+            outputs,
+            ..Self::new(context, status)
+        }
+    }
+
+    fn execution_result(&self, machine: bool) -> Result<()> {
+        self.emit(machine)?;
+        if self.status == "failed" {
+            return Err(Failure {
+                exit: 1,
+                message: String::new(),
+            });
+        }
+        Ok(())
+    }
+
+    fn emit(&self, machine: bool) -> Result<()> {
+        let value = serde_json::to_value(self).map_err(invalid)?;
+        let status = value["status"].as_str().expect("run status tag");
+        emit(
+            machine,
+            self,
+            &format!(
+                "{} {status}\n{}",
+                self.run_id,
+                serde_json::to_string_pretty(&value).map_err(invalid)?
+            ),
+        )
+    }
+}
+
+fn terminal_frame() -> FrameKey {
+    FrameKey::new("fk1:$cli_terminal").expect("reserved structural frame")
+}
+
+const TERMINAL_SCHEMA: &str = "afl/cli-terminal@1";
+
+fn terminal<'a>(store: &Store, context: &'a RunContext) -> Result<Option<Status<'a>>> {
+    store
+        .checkpoint(&context.run_id, &terminal_frame())
+        .map_err(refused)?
+        .map(|bytes| {
+            let mut document: serde_json::Map<String, Value> =
+                serde_json::from_slice(&bytes).map_err(refused)?;
+            if document.remove("schema") != Some(json!(TERMINAL_SCHEMA))
+                || document.remove("run_id") != Some(json!(context.run_id))
+                || document.remove("pin_digest") != Some(json!(context.pin_digest))
+            {
+                return Err(refused("invalid run status binding"));
+            }
+            let outcome = serde_json::from_value(Value::Object(document)).map_err(refused)?;
+            Ok(Status::terminal(context, outcome))
+        })
+        .transpose()
+}
+
+fn advance<'a>(
+    state: &State,
+    store: &mut Store,
+    context: &'a RunContext,
+    pin: &LoadedPin,
+    inputs: &Inputs,
+    host: &host::Host,
+    response: Option<(&DecisionKey, DecisionResponse)>,
+) -> Result<Status<'a>> {
+    let run = &context.run_id;
+    if let Some(status) = terminal(store, context)? {
+        return Ok(status);
+    }
+    let admission = approval::Admission {
+        trust: &pin.trust,
+        revoked: &host.revoked_principals,
+        now_ms: now()?,
+    };
+    let result = if let Some(execution) = execution::BoundExecution::open(state, context)? {
+        let runtime = execution.runtime(state, host, pin, context, response)?;
+        crate::interrupt::forwarding(&runtime.cancellation, || {
+            pin.program.execute_admitted(
+                store,
+                AdmittedExecution {
+                    run: context,
+                    inputs: &inputs.values,
+                    policy: &pin.policy,
+                    env: &pin.env,
+                    execution: execution.policy(),
+                },
+                &runtime,
+            )
+        })
+    } else {
+        pin.program.replay_admitted(
+            store,
+            run,
+            &inputs.values,
+            &pin.policy,
+            &pin.env,
+            &admission,
+        )
+    };
+    let outcome = match result {
+        Ok(reducer::Outcome::Succeeded(outputs)) => TerminalOutcome::Succeeded { outputs },
+        Ok(reducer::Outcome::Cancelled(reason)) => TerminalOutcome::Cancelled { reason },
+        Ok(reducer::Outcome::Escalated(reason)) => TerminalOutcome::Escalated { reason },
+        Ok(reducer::Outcome::Waiting(key)) => {
+            return decisions::status(store, &key, context, host);
+        }
+        Err(reducer::Error::DecisionRequired(path)) => {
+            let key = approval::waiting_decision(store, run)
+                .map_err(refused)?
+                .ok_or_else(|| refused(reducer::Error::DecisionRequired(path)))?;
+            return decisions::status(store, &key, context, host);
+        }
+        Err(
+            error @ (reducer::Error::Store(_)
+            | reducer::Error::Json(_)
+            | reducer::Error::Approval(_)
+            | reducer::Error::UnknownOutcome(_)
+            | reducer::Error::UncertainDispatch { .. }
+            | reducer::Error::Deadline
+            | reducer::Error::PinMismatch),
+        ) => return Err(refused(error)),
+        Err(error) => TerminalOutcome::Failed {
+            reason: error.to_string(),
+        },
+    };
+    let mut document = serde_json::to_value(&outcome).map_err(invalid)?;
+    document["schema"] = json!(TERMINAL_SCHEMA);
+    document["run_id"] = json!(run);
+    document["pin_digest"] = json!(context.pin_digest);
+    store
+        .record_checkpoint(
+            run,
+            &terminal_frame(),
+            &serde_json::to_vec(&document).map_err(invalid)?,
+        )
+        .map_err(refused)?;
+    Ok(Status::terminal(context, outcome))
+}
+
+fn run_pin(
+    state: &State,
+    store: &Store,
+    id: &str,
+    host: &host::Host,
+    allow_unsafe: bool,
+) -> Result<(RunContext, LoadedPin, Inputs)> {
+    let header = store
+        .run(id)
+        .map_err(refused)?
+        .ok_or_else(|| refused("run was not found"))?;
+    let pin = LoadedPin::reopen(state, &header.pin_digest, host, allow_unsafe)?;
+    let context = approval::read_run(store, id, &pin.trust).map_err(refused)?;
+    if context.started_by != host.actor(pin.unsafe_local)? {
+        return Err(refused(
+            "the current host principal differs from the run starter",
+        ));
+    }
+    approval::check_run(&context, &pin.trust, &host.revoked_principals, now()?).map_err(refused)?;
+    let inputs = Inputs::parse(state.get("inputs", &context.inputs_digest)?)
+        .map_err(|error| refused(error.message))?;
+    Ok((context, pin, inputs))
+}
+
+pub(super) fn resume(args: &Resume) -> i32 {
+    let run = || {
+        let state = State::locate(false)?;
+        let mut store = state.store(false)?;
+        let host = host::Host::load()?;
+        let (context, pin, inputs) = run_pin(
+            &state,
+            &store,
+            &args.run.run_id,
+            &host,
+            args.allow_unsafe_local_trust,
+        )?;
+        advance(&state, &mut store, &context, &pin, &inputs, &host, None)?
+            .execution_result(args.run.json)
+    };
+    finish("resume", &args.run.run_id, args.run.json, run())
+}
+
+pub(super) fn observe(args: &RunId, verb: &str) -> i32 {
+    let run = || {
+        let store = State::locate(false)?.store(false)?;
+        let context = approval::recorded_run(&store, &args.run_id).map_err(refused)?;
+        let status = if let Some(status) = terminal(&store, &context)? {
+            status
+        } else if let Some(key) =
+            approval::waiting_decision(&store, &context.run_id).map_err(refused)?
+        {
+            decisions::status(&store, &key, &context, &host::Host::load()?)?
+        } else {
+            Status::new(&context, "running")
+        };
+        status.emit(args.json)
+    };
+    finish(verb, &args.run_id, args.json, run())
+}
+
+pub(super) fn decide(args: &Decide) -> i32 {
+    finish(
+        "decide",
+        &args.run.run_id,
+        args.run.json,
+        decisions::run(args),
+    )
+}

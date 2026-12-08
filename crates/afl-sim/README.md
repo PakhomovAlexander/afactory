@@ -72,7 +72,7 @@ cost ceiling.
   The closed suite expectation supports terminal state, outputs and other
   behavioral assertions. Regression tests check effect counts, attempts,
   and simulated time on the report.
-- The [report schema](../../schemas/afl-sim-test-report-v2.json) covers the
+- The [current report schema](../../schemas/afl-sim-test-report-v2.json) covers the
   matched and mismatched assertions, terminal state, outputs, effect counts,
   and ordered events for each case and seed. Boot time starts at zero and
   UTC starts at the fixture timestamp. Decision waits spend boot time.
@@ -81,6 +81,8 @@ cost ceiling.
   `git.Sha` input and connector values use lowercase `sha1:<hex>` or
   `sha256:<hex>`. A bare hex literal used as a source `git.Sha` is compiled
   to the corresponding algorithm-prefixed value.
+  The contract inventory also tracks the
+  [original report schema](../../schemas/afl-sim-test-report-v1.json).
 - Unsigned simulation takes signer identities from fixture data. The executor shares the compiler's
   distinct-principal matching and operation catalog. It evaluates the
   decision exclusions and consumer arguments before a fake mutation can

@@ -163,15 +163,17 @@ impl Location {
 
     #[cfg(target_os = "linux")]
     pub(super) fn require_writable_main(&self) -> Result<()> {
-        use nix::unistd::{AccessFlags, faccessat};
+        use rustix::fs::{Access, AtFlags, accessat};
 
         // SQLite can reuse an already opened writable descriptor by inode.
         // Check the named file's authority, including a file-level bind mount.
-        faccessat(
+        // Both flags require faccessat2 on the Linux raw backend. If the
+        // kernel cannot check them together, refuse admission.
+        accessat(
             self.directory.as_ref(),
             self.name.as_os_str(),
-            AccessFlags::R_OK | AccessFlags::W_OK,
-            AtFlags::AT_EACCESS | AtFlags::AT_SYMLINK_NOFOLLOW,
+            Access::READ_OK | Access::WRITE_OK,
+            AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW,
         )
         .map_err(io::Error::from)?;
         Ok(())

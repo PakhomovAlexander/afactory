@@ -21,12 +21,13 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use af_contracts::{ChangeSetV1, PathRenameV1};
 use af_process::{
-    ExitPolicy, SupervisedError, SupervisedStreamError, run_supervised_duplex,
-    run_supervised_streaming, run_supervised_with_policy,
+    ExitPolicy, SupervisedError, SupervisedStreamError, run_supervised_captured_bounded_until,
+    run_supervised_duplex, run_supervised_streaming, run_supervised_with_policy,
 };
 use af_store::Cas;
 
@@ -349,7 +350,11 @@ const RENAME_LIMIT_CONFIG: &str = "diff.renameLimit=1000";
 /// subcommand the caller appends. `home` must hold no git configuration; an empty directory
 /// this process owns, or `/dev/null`, under which no `.gitconfig` can ever exist.
 pub fn isolated_command(workdir: &Path, home: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    isolated_git_command(OsStr::new("git"), workdir, home)
+}
+
+fn isolated_git_command(program: &OsStr, workdir: &Path, home: &Path) -> Command {
+    let mut cmd = Command::new(program);
     // Nothing inherited. Not "most things filtered" — nothing.
     cmd.env_clear();
     for (key, value) in isolated_environment(home) {
@@ -407,6 +412,7 @@ impl ObjectRepository {
 /// A repository we may only read.
 pub struct Repo {
     workdir: PathBuf,
+    program: PathBuf,
     /// A private, empty HOME so a global config cannot be discovered even by accident.
     home: PathBuf,
     /// The root-commit walk is O(history) and its answer never changes for an open `Repo`,
@@ -441,6 +447,7 @@ impl Repo {
     pub fn open(workdir: impl AsRef<Path>, home: impl AsRef<Path>) -> Self {
         Self {
             workdir: workdir.as_ref().to_path_buf(),
+            program: "git".into(),
             home: home.as_ref().to_path_buf(),
             repository_id: std::sync::OnceLock::new(),
             timeout: DEFAULT_GIT_TIMEOUT,
@@ -493,7 +500,85 @@ impl Repo {
     }
 
     fn command(&self) -> Command {
-        isolated_command(&self.workdir, &self.home)
+        isolated_git_command(self.program.as_os_str(), &self.workdir, &self.home)
+    }
+
+    /// Capture an exact local branch into a bounded, self-contained object pack.
+    /// No checkout, refs, index or source objects are modified.
+    pub fn capture_branch_pack(
+        mut self,
+        git: &Path,
+        branch: &str,
+        limit: usize,
+        deadline: Instant,
+        cancellation: &AtomicBool,
+    ) -> Result<(String, String, Vec<u8>), GitError> {
+        self.program = git.to_owned();
+        self.deadline = Some(deadline);
+        let mut resolve = self.command();
+        resolve
+            .args(["show-ref", "--verify", "--hash", "--"])
+            .arg(format!("refs/heads/{branch}"));
+        let capture = |command: &mut Command, input, label: &str| {
+            let failure = |stderr| GitError::Failed {
+                args: vec![label.to_owned()],
+                stderr,
+            };
+            let output = run_supervised_captured_bounded_until(
+                command,
+                input,
+                deadline,
+                ExitPolicy::KillProcessGroup,
+                Some(cancellation),
+                limit,
+            )
+            .into_result()
+            .map_err(|error| self.supervision_error(vec![label.to_owned()], error))?;
+            if !output.status.success() {
+                return Err(failure(failure_text(&output.stderr, output.status)));
+            }
+            if output.truncation.stdout.is_some() {
+                return Err(failure("Git capture exceeded the pack size limit".into()));
+            }
+            Ok(output.stdout)
+        };
+        let base = parse_object_id(&capture(&mut resolve, None, "show-ref")?, "show-ref")?;
+        let objects = self.object_repository()?;
+        let mut tree = self.command();
+        tree.current_dir(objects.git_dir())
+            .arg("--git-dir")
+            .arg(objects.git_dir())
+            .envs(objects.environment())
+            .args([
+                "show",
+                "--no-patch",
+                "--no-notes",
+                "--no-show-signature",
+                "--format=%H%n%T",
+                &base,
+                "--",
+            ]);
+        let output = capture(&mut tree, None, "show")?;
+        let mut lines = output.split(|byte| *byte == b'\n');
+        let commit = parse_object_id(lines.next().unwrap_or_default(), "show")?;
+        if commit != base {
+            return Err(GitError::MalformedTreeDiff {
+                detail: "branch does not point directly to a commit".into(),
+            });
+        }
+        let tree = parse_object_id(lines.next().unwrap_or_default(), "show")?;
+        let mut pack = self.command();
+        pack.current_dir(objects.git_dir())
+            .arg("--git-dir")
+            .arg(objects.git_dir())
+            .envs(objects.environment())
+            .args(["pack-objects", "--stdout", "--revs"]);
+        let bytes = capture(
+            &mut pack,
+            Some(format!("{base}\n").into_bytes()),
+            "pack-objects",
+        )?;
+        Ok((base, tree, bytes))
     }
 
     /// Every inherited environment variable git is given. The list is exhaustive by

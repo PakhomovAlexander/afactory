@@ -16,6 +16,7 @@ mod model;
 pub mod package;
 mod steps;
 pub mod trust;
+pub mod value;
 
 pub use authority::{OwnerGroups, distinct_signers};
 pub use model::{Compilation, Ir, Opcode, SourceMap, Trust, Type, Value};

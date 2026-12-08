@@ -11,10 +11,38 @@ license.workspace = true
 doctest = false
 
 [dependencies]
+af-connector = { path = "../af-connector" }
+af-contracts = { path = "../af-contracts" }
+af-process = { path = "../af-process" }
+afl-ir = { path = "../afl-ir" }
+base64 = "0.23.1"
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["std"] }
+fluent-uri = "0.4.1"
+getrandom = "0.3.4"
+globset = "0.4.18"
+minisign-verify = "0.3.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11.0"
+toml = "1.1.6"
 nix = { version = "0.31.3", default-features = false, features = ["fs", "user"] }
 rusqlite = { version = "0.40.2", features = ["backup", "bundled", "hooks"] }
 tempfile = "3.27.0"
 thiserror = "2.0.20"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libsqlite3-sys = { version = "0.38.2", features = ["bundled"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.5", features = ["fs"] }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+minisign = "0.10.0"
+jsonschema = { version = "0.58.4", default-features = false }
 
 [lints]
 workspace = true

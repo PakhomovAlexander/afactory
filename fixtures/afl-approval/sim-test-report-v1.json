@@ -1,0 +1,43 @@
+{
+  "schema": "afl/sim-test-report@1",
+  "faults": false,
+  "seed_start": 1,
+  "seed_end": 1,
+  "passed": 1,
+  "failed": 0,
+  "suites": [
+    {
+      "file": "quick.afl.sim.json",
+      "ir_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "error": null,
+      "cases": [
+        {
+          "name": "quick check",
+          "seed": 1,
+          "passed": true,
+          "status": "succeeded",
+          "reason": null,
+          "error_code": null,
+          "detail": null,
+          "outputs": {
+            "passed": true
+          },
+          "counts": {
+            "effect_calls": 1,
+            "remote_mutations": 0,
+            "receipts_consumed": 0,
+            "agent_attempts": 0,
+            "fault_reconciliations": 0
+          },
+          "boot_ms": 0,
+          "utc_ms": 0,
+          "active_ms": 0,
+          "audited_dropped_signers": {},
+          "valid_quorum_count": 0,
+          "events": [],
+          "failures": []
+        }
+      ]
+    }
+  ]
+}

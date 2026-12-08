@@ -60,13 +60,32 @@ struct WorkflowPolicy {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum EffectClass {
+pub enum EffectClass {
     Pure,
     ReadOnly,
     SandboxExec,
     IdempotentNotify,
     CasMutation,
     ReconcilableMutation,
+}
+
+/// The effect class of a bundled operation at signed admission and dispatch.
+pub fn effect_class(id: &str) -> Option<EffectClass> {
+    Some(match id {
+        "@std/control@1.decide@1" => EffectClass::Pure,
+        op if is_remote_mutation(op) => EffectClass::ReconcilableMutation,
+        "@af/git@1.fetch_pr@1"
+        | "@af/github@2.fetch_issue@2"
+        | "@af/git@1.checkout_worktree@1"
+        | "@af/git@1.release_worktree@1"
+        | "@af/review@1.summarize_reviews@1"
+        | "@af/review@1.evaluate_gate@1"
+        | "@af/review@1.verify_goal@1" => EffectClass::ReadOnly,
+        "@af/git@1.apply_patch@1" | "@af/git@1.seal_snapshot@1" => EffectClass::CasMutation,
+        "@std/exec@1.run@1" | "@std/agent@1.run@1" => EffectClass::SandboxExec,
+        "@std/notify@1.send@1" => EffectClass::IdempotentNotify,
+        _ => return None,
+    })
 }
 
 #[derive(Deserialize, Serialize)]
@@ -488,26 +507,15 @@ impl VerifiedTrust {
     }
 
     fn operation_ceiling(&self, id: &str) -> Result<&PackagePolicy> {
-        let (package, operation) = id.rsplit_once('.').ok_or("operation lacks package")?;
-        let (name, version) = operation
+        let (_, operation) = id.rsplit_once('.').ok_or("operation lacks package")?;
+        let (name, _) = operation
             .rsplit_once('@')
             .ok_or("operation lacks version")?;
         let ceiling = self
             .package_policy(id)
             .ok_or_else(|| format!("{id} has no signed package ceiling"))?;
-        let effect = match (package, name) {
-            ("@std/control@1", "decide") | (catalog::REVIEW, _) => EffectClass::Pure,
-            (catalog::AGENT | catalog::EXEC, _)
-            | (catalog::GIT, "seal_snapshot" | "release_worktree" | "checkout_worktree") => {
-                EffectClass::SandboxExec
-            }
-            (catalog::NOTIFY, _) => EffectClass::IdempotentNotify,
-            (catalog::GIT, "merge" | "open_pr" | "tag") => EffectClass::ReconcilableMutation,
-            _ if catalog::operation(package, name, version).is_some_and(|op| op.observation) => {
-                EffectClass::ReadOnly
-            }
-            _ => return Err(format!("no signed effect classification for {id}")),
-        };
+        let effect =
+            effect_class(id).ok_or_else(|| format!("no signed effect classification for {id}"))?;
         if !ceiling.allowed_ops.contains(name) || !ceiling.allowed_effect_classes.contains(&effect)
         {
             return Err(format!("{id} outside signed package ceiling"));

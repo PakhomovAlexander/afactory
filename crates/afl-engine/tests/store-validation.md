@@ -29,37 +29,52 @@ leave a private `.afl-probe-*` directory containing the disposable snapshot.
 ## macOS and Linux regression commands
 
 Use the pinned Rust toolchain and the repository's nextest gate profile. On macOS, run the
-same filter with the default user temporary directory and its physical spelling. Inside a
-sealed gate, use writable scratch under `/private/var` and its matching `/var` spelling
-when the system user temporary directory is outside the writable roots.
+same filter with writable physical and ordinary alias spellings of the temporary directory.
+The latter example assumes the checkout is already in the physical macOS user temporary
+tree and was entered through its physical path.
 
 ```sh
-alias_tmp="$(getconf DARWIN_USER_TEMP_DIR)"
-physical_tmp="$(cd "$alias_tmp" && pwd -P)"
-TMPDIR="$alias_tmp" cargo nextest run --workspace --locked --profile ci \
-  -E 'binary_id(afl-engine::storage) | (package(afl-engine) & test(/^storage::/))'
-TMPDIR="$physical_tmp" cargo nextest run --workspace --locked --profile ci \
-  -E 'binary_id(afl-engine::storage) | (package(afl-engine) & test(/^storage::/))'
+mkdir -p target/afl-store-mac-tmp
+export AF_CHECK_SCRATCH="$PWD/target/afl-store-mac-tmp"
+TMPDIR="$AF_CHECK_SCRATCH" cargo nextest run --workspace --locked --profile ci \
+  -E 'package(afl-engine) & test(/^storage::/)'
+TMPDIR="${AF_CHECK_SCRATCH#/private}" cargo nextest run --workspace --locked --profile ci \
+  -E 'package(afl-engine) & test(/^storage::/)'
 ```
 
-On Linux use the same filter with a private temporary directory created under `/tmp`.
-The tests cover a live Store committing before and after an ordinary directory rename,
-reopening it at the new pathname, and checking WAL mode and SQLite integrity. Separate
-fixtures cover relocation before open, replacement of the original pathname after a
-move, concurrent access and preservation of process-owned locks. Disposable SQLite
-fixtures exercise untouched refusal of a cold WAL with a foreign schema, malformed WAL
-and recovery from a committed prefix followed by spilled and partial frames. A child process opens a live WAL greater than
+On Linux use the same filter with the writable temporary directory supplied by the runner.
+The tests cover directory relocation before open and after a live handle opens, refusal
+after a main-file replacement, concurrent access and preservation of process-owned locks.
+Disposable SQLite fixtures exercise malformed WAL and recovery from a committed prefix
+followed by spilled and partial frames. A child process opens a live WAL greater than
 5 MiB three times and verifies the WAL-only row while its temporary directory is unusable.
 
 To exercise bind aliases, expose one empty disposable fixture directory at `/rw` and `/peer`
 with write access and at `/ro` with read-only access inside the test container. Use a non-root
 runner with write access to the fixture through the writable mounts. Run the separate test
 selection in that container with the same pinned toolchain and nextest profile. The
-Linux-only test retains its functional classification and has a reviewed `live-container`
-reason in the inventory.
+DevRec catalog records this Linux library test as an ignored functional test with
+the `live-container` reason.
 
 ```sh
 AFL_TEST_STORE_RW=/rw AFL_TEST_STORE_RO=/ro AFL_TEST_STORE_PEER=/peer \
-  cargo nextest run --workspace --locked --profile ci --run-ignored only --no-tests fail \
-  -E 'binary_id(=afl-engine::storage) & test(=linux_bind_mounts_preserve_store_authority)'
+  cargo nextest run --workspace --locked --profile ci --run-ignored ignored-only \
+  -E 'binary_id(=afl-engine) & test(=storage::tests::linux_bind_mounts_preserve_store_authority)'
 ```
+
+## Stage 0 compatibility fixture
+
+`fixtures/afl-store/stage0.sql` uses the original Stage 0 declarations from
+`crates/afl-engine/src/storage/schema.rs` at
+`f5285fcd05ad667a6f821b972bb8861f69608922`, blob
+`b292301ae04082a86b0db50b6e3c1abe3298db81`. Take the SQL statements from
+`SCHEMA` in order, set the original application and user version PRAGMAs, and
+insert the original `afl/store@20` identity. The separate `stage0-data.sql`
+uses that layout to seed two runs, completed and ambiguous effects, and
+pending, revoked and consumed decisions.
+
+The compatibility tests create the fixture with SQLite, then open and update
+it through the public Store. The fresh-process execution test runs requester
+admission, signed decision consumption and durable call recovery against the
+populated fixture. Its remote adapter writes deterministic receipts to a
+temporary directory.

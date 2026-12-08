@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-afl-engine-approval-integration",
+  "name": "tests-binaries-afl-engine-approval-integration",
+  "kind": "docs",
+  "title": "Classify the integrated AFL approval and publication tests as functional",
+  "body": "\"functional\"",
+  "revision": 1,
+  "supersedes": [
+    "docs-classify-afl-engine-approval-91bcb6cb693d",
+    "tests-binaries-afl-engine-approval"
+  ],
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "afl-engine::approval"
+  }
+}

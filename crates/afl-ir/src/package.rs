@@ -22,11 +22,14 @@ const MAX_PACKAGE_BYTES: usize = 32 * 1024 * 1024;
 const LOCK: &str = "afl.lock";
 const LOCK_SCHEMA: &str = "afl-lock/1";
 
-/// Select whether to build a new lock, check a source file, or verify a Pin's lock identity.
+/// Select how to resolve source and enforce its lock.
 pub enum LockMode<'a> {
     Generate,
     Check,
     Compile,
+    /// Require a matching lock for signed admission before a Pin exists.
+    Require,
+    /// Require a matching lock and the closure digest recorded in the Pin.
     Pinned(&'a str),
 }
 
@@ -203,6 +206,10 @@ impl LoadedSource {
         &self.package_files
     }
 
+    pub fn source_digest(&self) -> String {
+        self.lock.closure.source_digest.clone()
+    }
+
     pub fn source(&self) -> &str {
         &self.source
     }
@@ -236,11 +243,12 @@ pub fn load(file: &Path, mode: LockMode<'_>) -> Result<LoadedSource> {
             lock_absent: matches!(&lock, Some(Err(error)) if error.kind() == io::ErrorKind::NotFound),
         },
         LockMode::Generate => SourceMode::Generate,
-        LockMode::Pinned(_) => SourceMode::Closure,
+        LockMode::Require | LockMode::Pinned(_) => SourceMode::Closure,
     };
     let loaded = resolve(files, source, source_mode)?;
     if let Some(lock) = lock {
-        let required = !loaded.resolved_imports.is_empty() || matches!(mode, LockMode::Pinned(_));
+        let required = !loaded.resolved_imports.is_empty()
+            || matches!(mode, LockMode::Require | LockMode::Pinned(_));
         match lock {
             Ok(bytes) => {
                 let lock: Lock = serde_json::from_str(&bytes)

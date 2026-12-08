@@ -1,0 +1,790 @@
+//! Synchronous structural evaluation of verified compiler IR.
+//!
+//! Effectful frames require an authenticated run and an independently admitted host.
+
+mod decision;
+mod effects;
+pub mod execution;
+mod expression;
+mod review;
+
+use std::collections::BTreeMap;
+
+use afl_ir::{Ir, package::LoadedSource};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    approval,
+    storage::{self, DecisionKey, FrameKey, RunHeader, Store},
+};
+use expression::{array, boolean};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("invalid {0} in AFL execution")]
+    Invalid(&'static str),
+    #[error("unresolved AFL reference: {0}")]
+    Reference(String),
+    #[error("required AFL adapter unavailable for {0}")]
+    AdapterUnavailable(String),
+    #[error("AFL signed decision required at {0}")]
+    DecisionRequired(String),
+    #[error("AFL run awaits a signed decision")]
+    Waiting(DecisionKey),
+    #[error(transparent)]
+    Approval(#[from] approval::Error),
+    #[error("E0901: AFL opcode {0} is unavailable in this reducer")]
+    Unavailable(String),
+    #[error("AFL program, closure or input differs from the stored run pin")]
+    PinMismatch,
+    #[error("AFL call outcome is unresolved at {0}")]
+    UnknownOutcome(String),
+    #[error("AFL dispatch at {frame} has no confirmed outcome: {source}")]
+    UncertainDispatch { frame: String, source: Box<Error> },
+    #[error("AFL deadline, cancellation or boot continuity check failed")]
+    Deadline,
+    #[error(transparent)]
+    Connector(#[from] af_connector::Error),
+    #[error("AFL compiler refused the source: {0}")]
+    Compile(String),
+    #[error(transparent)]
+    Store(#[from] storage::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Compiler-produced IR and the verified package closure digest used to build it.
+pub struct Program {
+    ir: Ir,
+    closure_digest: String,
+}
+
+impl Program {
+    pub fn compile(source: &LoadedSource, file: &str) -> Result<Self> {
+        Self::compile_with_owners(source, file, None)
+    }
+
+    fn compile_with_owners(
+        source: &LoadedSource,
+        file: &str,
+        owners: Option<&afl_ir::OwnerGroups>,
+    ) -> Result<Self> {
+        let compilation = source.compile(file, owners).map_err(|error| {
+            Error::Compile(
+                error
+                    .diagnostics
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        })?;
+        Ok(Self {
+            ir: compilation.ir,
+            closure_digest: source.closure_digest().into(),
+        })
+    }
+
+    /// Compile against the owner groups already authenticated by the host.
+    pub fn compile_pinned(
+        source: &LoadedSource,
+        file: &str,
+        owners: &afl_ir::OwnerGroups,
+    ) -> Result<Self> {
+        Self::compile_with_owners(source, file, Some(owners))
+    }
+
+    pub fn ir(&self) -> &Ir {
+        &self.ir
+    }
+
+    pub fn validate_bindings(&self, inputs: &Value, policy: &Value, env: &Value) -> Result<()> {
+        self.bind_with_env(inputs, policy, env).map(drop)
+    }
+
+    /// Evaluate using the same journal as the structural reducer, in an admitted run.
+    pub fn replay_admitted(
+        &self,
+        store: &mut Store,
+        run_id: &str,
+        inputs: &Value,
+        policy: &Value,
+        env: &Value,
+        admission: &approval::Admission<'_>,
+    ) -> Result<Outcome> {
+        let run = approval::read_run(store, run_id, admission.trust)?;
+        approval::check_run(&run, admission.trust, admission.revoked, admission.now_ms)?;
+        let mut state = self.bind_with_env(inputs, policy, env)?;
+        state.values.insert(
+            "run".into(),
+            json!({"started_by": run.started_by, "requested_by": run.on_behalf_of}),
+        );
+        state.values.insert(
+            "$owners".into(),
+            serde_json::to_value(admission.trust.groups())?,
+        );
+        self.reduce(store, run_id, state, Some(admission), None)
+    }
+
+    /// Persist the exact program and bindings identity before evaluating frames.
+    pub fn start(
+        &self,
+        store: &mut Store,
+        run_id: &str,
+        inputs: &Value,
+        policy: &Value,
+    ) -> Result<Outcome> {
+        let header = self.header(inputs, policy)?;
+        let state = self.bind(inputs, policy)?;
+        store.record_run(run_id, &header)?;
+        self.reduce(store, run_id, state, None, None)
+    }
+
+    /// Replay the recorded values against the same compiler-produced program.
+    pub fn resume(&self, store: &mut Store, run_id: &str) -> Result<Outcome> {
+        let recorded = store.run(run_id)?.ok_or(Error::PinMismatch)?;
+        let bindings: RunBindings = serde_json::from_slice(&recorded.bytes)?;
+        if recorded != self.header(&bindings.inputs, &bindings.policy)? {
+            return Err(Error::PinMismatch);
+        }
+        self.reduce(
+            store,
+            run_id,
+            self.bind(&bindings.inputs, &bindings.policy)?,
+            None,
+            None,
+        )
+    }
+
+    fn header(&self, inputs: &Value, policy: &Value) -> Result<RunHeader> {
+        let bytes = serde_json::to_vec(&RunBindings {
+            schema: "afl/structural-run@1".into(),
+            ir_digest: self.ir.ir_digest.clone(),
+            closure_digest: self.closure_digest.clone(),
+            inputs: inputs.clone(),
+            policy: policy.clone(),
+        })?;
+        Ok(RunHeader {
+            pin_digest: format!(
+                "sha256:{}",
+                af_contracts::hex::encode(&Sha256::digest(&bytes))
+            ),
+            bytes,
+        })
+    }
+
+    /// Validate that concrete config supplies the symbolic bindings referenced by the IR.
+    pub fn validate_config(
+        &self,
+        policy: &Value,
+        env: &Value,
+        policy_supplied: bool,
+    ) -> Result<()> {
+        fn visit(value: &Value, policy: &Value, env: &Value) -> Result<()> {
+            match value {
+                Value::Array(values) => {
+                    for value in values {
+                        visit(value, policy, env)?;
+                    }
+                }
+                Value::Object(fields) => {
+                    for (key, value) in fields {
+                        if matches!(key.as_str(), "ref" | "within")
+                            && let Some(path) = value.as_str()
+                            && let Some((root, field)) = path.split_once('.')
+                        {
+                            let config = match root {
+                                "policy" => Some(policy),
+                                "env" => Some(env),
+                                _ => None,
+                            };
+                            if let Some(config) = config
+                                && field
+                                    .split('.')
+                                    .try_fold(config, |value, part| value.get(part))
+                                    .is_none()
+                            {
+                                return Err(Error::Reference(path.into()));
+                            }
+                        }
+                        visit(value, policy, env)?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        for opcode in &self.ir.opcodes {
+            if opcode.op == "decide" && !policy_supplied {
+                return Err(Error::Invalid("--policy required for policy owner groups"));
+            }
+            visit(&opcode.operands, policy, env)?;
+        }
+        for input in &self.ir.inputs {
+            visit(input, policy, env)?;
+        }
+        Ok(())
+    }
+
+    fn bind(&self, inputs: &Value, policy: &Value) -> Result<State> {
+        self.bind_with_env(inputs, policy, &json!({}))
+    }
+
+    fn bind_with_env(&self, inputs: &Value, policy: &Value, env: &Value) -> Result<State> {
+        let mut state = State::default();
+        state.values.insert("env".into(), env.clone());
+        if !policy.is_object() {
+            return Err(Error::Invalid("policy bindings"));
+        }
+        state.values.insert("policy".into(), policy.clone());
+        let mut bound = serde_json::Map::new();
+        let inputs = inputs.as_object().ok_or(Error::Invalid("input bindings"))?;
+        for field in &self.ir.inputs {
+            let name = string(&field["name"])?;
+            let value = match inputs.get(name) {
+                Some(value) => decode_input(&field["type"], value)?,
+                None if !field["default"].is_null() => {
+                    Reducer.eval(&field["default"]["expression"], &state)?
+                }
+                None => return Err(Error::Reference(format!("in.{name}"))),
+            };
+            validate_binding(field, &value, &state)?;
+            bound.insert(name.into(), value);
+        }
+        if inputs.keys().any(|key| !bound.contains_key(key)) {
+            return Err(Error::Invalid("unknown input binding"));
+        }
+        state.values.insert("in".into(), Value::Object(bound));
+        Ok(state)
+    }
+
+    fn reduce(
+        &self,
+        store: &mut Store,
+        run_id: &str,
+        mut state: State,
+        admission: Option<&approval::Admission<'_>>,
+        execution: Option<execution::Execution<'_>>,
+    ) -> Result<Outcome> {
+        let ops: Vec<_> = self
+            .ir
+            .opcodes
+            .iter()
+            .map(|op| Step {
+                path: &op.path,
+                opcode: &op.op,
+                operands: &op.operands,
+            })
+            .collect();
+        let mut journal = Some(Journal {
+            store,
+            run_id,
+            execution,
+            admission,
+            cleanups: Vec::new(),
+            decision_hooks: Vec::new(),
+        });
+        let result = Reducer.block(&ops, "", &mut state, &mut journal);
+        let control = match result {
+            Err(Error::Waiting(key)) => return Ok(Outcome::Waiting(key)),
+            Err(
+                error @ (Error::DecisionRequired(_)
+                | Error::Store(_)
+                | Error::Json(_)
+                | Error::Approval(_)
+                | Error::UnknownOutcome(_)
+                | Error::UncertainDispatch { .. }
+                | Error::Deadline
+                | Error::PinMismatch),
+            ) => return Err(error),
+            terminal => {
+                let cleanups = std::mem::take(&mut journal.as_mut().expect("run journal").cleanups);
+                for (path, mut captured) in cleanups.into_iter().rev() {
+                    if !matches!(
+                        Reducer.block(&ops, &path, &mut captured, &mut journal)?,
+                        Control::Next
+                    ) {
+                        return Err(Error::Invalid("workflow cleanup exit"));
+                    }
+                }
+                terminal?
+            }
+        };
+        match control {
+            Control::Next => Ok(Outcome::Succeeded(
+                state.values.remove("$outputs").unwrap_or_else(|| json!({})),
+            )),
+            Control::Cancelled(reason) => Ok(Outcome::Cancelled(reason)),
+            Control::Escalated(reason) => Ok(Outcome::Escalated(reason)),
+            _ => Err(Error::Invalid("workflow terminal exit")),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunBindings {
+    schema: String,
+    ir_digest: String,
+    closure_digest: String,
+    inputs: Value,
+    policy: Value,
+}
+
+fn validate_binding(field: &Value, value: &Value, state: &State) -> Result<()> {
+    if let Some(range) = field["range"].as_array() {
+        let [min, max] = range.as_slice() else {
+            return Err(Error::Invalid("input range"));
+        };
+        let (min, max) = min
+            .as_i64()
+            .zip(max.as_i64())
+            .ok_or(Error::Invalid("input range"))?;
+        if !value
+            .as_i64()
+            .is_some_and(|number| (min..=max).contains(&number))
+        {
+            return Err(Error::Invalid("input outside range"));
+        }
+    }
+    if let Some(path) = field["within"].as_str() {
+        let allowed = Reducer.eval(&json!({"ref": path}), state)?;
+        if !array(&allowed)?.contains(value) {
+            return Err(Error::Invalid("input outside allowlist"));
+        }
+    }
+    Ok(())
+}
+
+fn decode_input(ty: &Value, value: &Value) -> Result<Value> {
+    let member = &ty["value"];
+    match string(&ty["kind"])? {
+        "scalar" => {
+            let valid = match string(member)? {
+                "Int" => value.is_i64(),
+                "Bool" => value.is_boolean(),
+                "Text" => value.is_string(),
+                _ => {
+                    effects::bindable(ty, value)?.signing_bytes()?;
+                    true
+                }
+            };
+            if !valid {
+                return Err(Error::Invalid("input type"));
+            }
+            Ok(value.clone())
+        }
+        "list" => array(value)?
+            .iter()
+            .map(|value| decode_input(member, value))
+            .collect::<Result<Vec<_>>>()
+            .map(Value::Array),
+        "optional" if value.is_null() => Ok(Value::Null),
+        "optional" => Ok(json!({"some": decode_input(member, value)?})),
+        _ => Err(Error::Invalid("unsupported input type")),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Waiting(DecisionKey),
+    Succeeded(Value),
+    Cancelled(String),
+    Escalated(String),
+}
+
+#[derive(Clone, Default)]
+struct State {
+    values: BTreeMap<String, Value>,
+    path: String,
+    epochs: Vec<(String, u64)>,
+    hook_trigger: Option<FrameKey>,
+}
+
+impl State {
+    fn frame(&self, path: &str) -> Result<FrameKey> {
+        let mut full = self.hook_trigger.as_ref().map_or_else(
+            || String::from("fk1:"),
+            |trigger| format!("{}/$hook/", trigger.as_str()),
+        );
+        let mut current = String::new();
+        for (index, component) in path.split('/').enumerate() {
+            if index > 0 {
+                full.push('/');
+                current.push('/');
+            }
+            full.push_str(component);
+            current.push_str(component);
+            if let Some((_, epoch)) = self.epochs.iter().find(|(prefix, _)| prefix == &current) {
+                full.push_str(&format!("@{epoch}"));
+            }
+        }
+        Ok(FrameKey::new(full)?)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(
+    rename_all = "snake_case",
+    tag = "transition",
+    content = "value",
+    deny_unknown_fields
+)]
+enum Control {
+    Next,
+    Bind(Value),
+    Emit(Value),
+    Continue(Value),
+    Break(Value),
+    Cancelled(String),
+    Escalated(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Checkpoint {
+    schema: String,
+    control: Control,
+}
+
+const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@1";
+
+struct Journal<'a, 'host> {
+    store: &'a mut Store,
+    run_id: &'a str,
+    admission: Option<&'a approval::Admission<'a>>,
+    execution: Option<execution::Execution<'host>>,
+    cleanups: Vec<(String, State)>,
+    decision_hooks: Vec<(String, State)>,
+}
+
+#[derive(Clone, Copy)]
+struct Step<'a> {
+    path: &'a str,
+    opcode: &'a str,
+    operands: &'a Value,
+}
+
+struct Reducer;
+
+impl Reducer {
+    fn block(
+        &self,
+        ops: &[Step<'_>],
+        prefix: &str,
+        state: &mut State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
+        let hook_count = journal
+            .as_ref()
+            .map_or(0, |entry| entry.decision_hooks.len());
+        let result = self.block_steps(ops, prefix, state, journal);
+        if let Some(entry) = journal {
+            entry.decision_hooks.truncate(hook_count);
+        }
+        result
+    }
+
+    fn block_steps(
+        &self,
+        ops: &[Step<'_>],
+        prefix: &str,
+        state: &mut State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
+        let nested = if prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{prefix}/")
+        };
+        for step in ops {
+            let Some(local) = step.path.strip_prefix(&nested) else {
+                continue;
+            };
+            if local.contains('/') {
+                continue;
+            }
+            if step.opcode == "hook" && step.operands["event"] == "on_decision_requested" {
+                if let Some(journal) = journal.as_mut()
+                    && state.hook_trigger.is_none()
+                {
+                    journal
+                        .decision_hooks
+                        .push((step.path.into(), state.clone()));
+                }
+                continue;
+            }
+            if prefix.is_empty()
+                && step.opcode == "cleanup"
+                && let Some(journal) = journal.as_mut().filter(|entry| entry.execution.is_some())
+            {
+                if step.operands["on"] != "always" {
+                    return Err(Error::Invalid("workflow cleanup mode"));
+                }
+                journal.cleanups.push((step.path.to_owned(), state.clone()));
+                continue;
+            }
+            match self.frame(ops, *step, state, journal)? {
+                Control::Next => {}
+                Control::Bind(value) => {
+                    state.values.insert(step.path.into(), value);
+                }
+                terminal => return Ok(terminal),
+            }
+        }
+        Ok(Control::Next)
+    }
+
+    fn frame(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
+        let key = state.frame(step.path)?;
+        if let Some(journal) = journal.as_ref()
+            && let Some(bytes) = journal.store.checkpoint(journal.run_id, &key)?
+        {
+            let checkpoint: Checkpoint = serde_json::from_slice(&bytes)?;
+            if checkpoint.schema != CHECKPOINT_SCHEMA {
+                return Err(Error::Invalid("checkpoint schema"));
+            }
+            return Ok(checkpoint.control);
+        }
+        let mut state = state.clone();
+        state.path = step.path.into();
+        let control = self.step(ops, step, &mut state, journal)?;
+        if let Some(journal) = journal {
+            let checkpoint = Checkpoint {
+                schema: CHECKPOINT_SCHEMA.into(),
+                control,
+            };
+            journal.store.record_checkpoint(
+                journal.run_id,
+                &key,
+                &serde_json::to_vec(&checkpoint)?,
+            )?;
+            return Ok(checkpoint.control);
+        }
+        Ok(control)
+    }
+
+    fn step(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &mut State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
+        let Step {
+            path,
+            opcode,
+            operands: args,
+        } = step;
+        let expression = || self.eval(&args["expression"], state);
+        Ok(match opcode {
+            "policy" | "limits" => Control::Next,
+            "let" => Control::Bind(expression()?),
+            "context" if journal.as_ref().is_some_and(|j| j.execution.is_some()) => {
+                Control::Bind(self.context(args, state)?)
+            }
+            "emit" | "yield" => Control::Emit(expression()?),
+            "continue" => Control::Continue(expression()?),
+            "break" => Control::Break(expression()?),
+            "abort" => Control::Cancelled(string(&expression()?)?.into()),
+            "escalate" => Control::Escalated(string(&expression()?)?.into()),
+            "require" if boolean(&self.eval(&args["condition"], state)?)? => Control::Next,
+            "require" => {
+                let failure = &args["failure"];
+                failure_exit(
+                    string(&failure["action"])?,
+                    string(&self.eval(&failure["reason"], state)?)?,
+                )?
+            }
+            "outputs" => {
+                let mut output = serde_json::Map::new();
+                for arg in array(args)? {
+                    output.insert(
+                        string(&arg["name"])?.into(),
+                        self.eval(&arg["value"]["expression"], state)?,
+                    );
+                }
+                Control::Bind(Value::Object(output))
+            }
+            "subflow" => {
+                let values = self.values(&args["args"], state)?;
+                state.values.insert(format!("{path}/$args"), values);
+                bind_emit(self.block(ops, path, state, journal)?)
+            }
+            "branch" | "match" => bind_emit(self.dispatch(ops, args, state, journal)?),
+            "parallel" => {
+                let mut results = serde_json::Map::new();
+                for arm in array(&args["arms"])? {
+                    let arm_path = string(&arm["path"])?;
+                    let arm_step = ops
+                        .iter()
+                        .find(|op| op.path == arm_path)
+                        .ok_or(Error::Invalid("parallel arm"))?;
+                    let outcome = self.frame(ops, *arm_step, state, journal)?;
+                    match outcome {
+                        Control::Bind(value) => {
+                            let name = arm_path
+                                .rsplit('/')
+                                .next()
+                                .ok_or(Error::Invalid("arm name"))?;
+                            let value = if arm["grace_ms"].is_null() {
+                                value
+                            } else {
+                                json!({"some": value})
+                            };
+                            results.insert(name.into(), value);
+                        }
+                        exit => return Ok(exit),
+                    }
+                }
+                Control::Bind(Value::Object(results))
+            }
+            "revise" => self.revise(ops, path, args, state, journal)?,
+            "call" => return self.effect(ops, step, state, journal),
+            "decide" if args["consumer_binding"].is_null() => {
+                self.structural_decision(ops, step, state, journal)?
+            }
+            "decide" => return self.decision(ops, step, state, journal),
+            _ => return Err(Error::Unavailable(opcode.into())),
+        })
+    }
+
+    fn dispatch(
+        &self,
+        ops: &[Step<'_>],
+        args: &Value,
+        state: &State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
+        let subject = self.eval(&args["subject"]["expression"], state)?;
+        for arm in array(&args["arms"])? {
+            let path = string(&arm["body"])?;
+            let guard = &arm["guard"];
+            let mut arm_state = state.clone();
+            let matched = if let Some(when) = guard.get("when") {
+                boolean(&self.eval(&when["expression"], state)?)?
+            } else {
+                match_pattern(guard, &subject, path, &mut arm_state)?
+            };
+            if matched {
+                return self.block(ops, path, &mut arm_state, journal);
+            }
+        }
+        Ok(Control::Next)
+    }
+
+    fn inline_dispatch(&self, ops: &Value, state: &State) -> Result<Value> {
+        let ops = array(ops)?
+            .iter()
+            .map(|op| {
+                Ok(Step {
+                    path: string(&op["path"])?,
+                    opcode: string(&op["op"])?,
+                    operands: &op["operands"],
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let entry = ops.first().ok_or(Error::Invalid("inline dispatch entry"))?;
+        match self.dispatch(&ops, entry.operands, state, &mut None)? {
+            Control::Emit(value) => Ok(value),
+            _ => Err(Error::Invalid("inline dispatch exit")),
+        }
+    }
+
+    fn revise(
+        &self,
+        ops: &[Step<'_>],
+        path: &str,
+        args: &Value,
+        state: &State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
+        let mut value = self.eval(&args["initial"]["expression"], state)?;
+        let count = self.eval(&args["max_iterations"]["expression"], state)?;
+        let count = count
+            .as_u64()
+            .filter(|count| {
+                args["upper_bound"]
+                    .as_u64()
+                    .is_some_and(|max| *count <= max)
+            })
+            .ok_or(Error::Invalid("revise bound"))?;
+        for epoch in 0..count {
+            let mut nested = state.clone();
+            nested.epochs.push((path.into(), epoch));
+            nested.values.insert(format!("{path}/$state"), value);
+            match self.block(ops, path, &mut nested, journal)? {
+                Control::Continue(next) => value = next,
+                Control::Break(done) => return Ok(Control::Bind(done)),
+                exit @ (Control::Cancelled(_) | Control::Escalated(_)) => return Ok(exit),
+                _ => return Err(Error::Invalid("revise exit")),
+            }
+        }
+        match string(&args["on_exhaust"])? {
+            "emit_state" => Ok(Control::Bind(value)),
+            action => failure_exit(action, "revise iteration bound exhausted"),
+        }
+    }
+}
+
+fn match_pattern(guard: &Value, subject: &Value, path: &str, state: &mut State) -> Result<bool> {
+    if let Some(literal) = guard.get("literal") {
+        return Ok(literal == subject);
+    }
+    if let Some(patterns) = guard.get("alternatives") {
+        for pattern in array(patterns)? {
+            if match_pattern(pattern, subject, path, state)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    if let Some(name) = guard.get("some") {
+        let Some(inner) = subject.get("some") else {
+            return Ok(false);
+        };
+        state
+            .values
+            .insert(format!("{path}/{}", string(name)?), inner.clone());
+        return Ok(true);
+    }
+    if let Some(name) = guard.get("bind") {
+        state
+            .values
+            .insert(format!("{path}/{}", string(name)?), subject.clone());
+        return Ok(true);
+    }
+    if guard.get("wildcard") == Some(&json!(true)) || guard.get("fallback") == Some(&json!(true)) {
+        return Ok(true);
+    }
+    Err(Error::Invalid("pattern"))
+}
+
+fn bind_emit(control: Control) -> Control {
+    match control {
+        Control::Emit(value) => Control::Bind(value),
+        exit => exit,
+    }
+}
+
+fn string(value: &Value) -> Result<&str> {
+    value.as_str().ok_or(Error::Invalid("text value"))
+}
+
+fn failure_exit(action: &str, reason: &str) -> Result<Control> {
+    match action {
+        "cancel" => Ok(Control::Cancelled(reason.into())),
+        "escalate" => Ok(Control::Escalated(reason.into())),
+        _ => Err(Error::Invalid("failure action")),
+    }
+}

@@ -1,0 +1,35 @@
+# Starter AFL V1 non-cryptographic domain allowlists and workflow bounds (`afl-policy.toml`)
+# Schema: afl/policy@9 (pinned via `af lang pin --policy afl-policy.toml`)
+# Rule: Cryptographic identities, principal public keys, `[owners.*]` RBAC sets, and verified
+# package/payee directories MUST live in `afl-trust.toml` (`afl-trust/1`), never in `afl-policy.toml`.
+schema = "afl/policy@9"
+
+# Scenario domain allowlists (`within policy.<key>`)
+allowed_repos = [
+  "afactory/af",
+  "afactory/docs",
+  "acme/af-engine",
+]
+
+allowed_metrics = [
+  "p99_dispatch_us",
+  "p99_latency_ms",
+  "throughput_rps",
+]
+
+etl_sources = [
+  "s3://lake/raw/events/",
+  "s3://acme-datalake/raw/",
+]
+
+trusted_issue_authors = [
+  "principal:owner@afactory.example",
+  "principal:maintainer@afactory.example",
+  "principal:contrib@afactory.example",
+]
+
+org_ns = "org:acme"
+
+# Explicit workflow iteration caps
+max_dev_rounds = 4
+max_research_experiments = 12

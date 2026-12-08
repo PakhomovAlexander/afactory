@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-cli-execution:2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "pin_digest", "random_id", "policy"],
+  "properties": {
+    "schema": { "const": "afl/cli-execution@2" },
+    "pin_digest": { "$ref": "#/$defs/digest" },
+    "random_id": { "type": "string", "pattern": "^run-[a-f0-9]{32}$" },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["origin", "max_slew_ppm", "run_ceiling", "operations", "providers"],
+      "properties": {
+        "origin": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["boot_id", "boot_ms", "utc_upper_ms"],
+          "properties": {
+            "boot_id": { "type": "string", "minLength": 1 },
+            "boot_ms": { "type": "integer", "minimum": 0 },
+            "utc_upper_ms": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "max_slew_ppm": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "run_ceiling": { "$ref": "#/$defs/allowance" },
+        "operations": {
+          "type": "object",
+          "properties": {
+            "@af/git@1.open_pr@1": { "$ref": "#/$defs/publication" },
+            "@af/git@1.merge@1": { "$ref": "#/$defs/publication" }
+          },
+          "additionalProperties": {
+            "allOf": [
+              { "$ref": "#/$defs/operation" },
+              { "properties": { "kind": { "const": "local" } } }
+            ]
+          }
+        },
+        "providers": {
+          "type": "object",
+          "additionalProperties": {
+            "allOf": [
+              { "$ref": "#/$defs/operation" },
+              { "properties": { "kind": { "const": "provider" } } }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "digest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+    "allowance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cost_microusd", "tokens"],
+      "properties": {
+        "cost_microusd": { "type": "integer", "minimum": 0 },
+        "tokens": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "publication": {
+      "allOf": [
+        { "$ref": "#/$defs/operation" },
+        { "properties": { "kind": { "const": "remote_mutation" } } }
+      ]
+    },
+    "operation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["adapter_digest", "authority_instance_id", "kind", "ceiling"],
+      "properties": {
+        "adapter_digest": { "$ref": "#/$defs/digest" },
+        "authority_instance_id": { "type": "string", "minLength": 1 },
+        "kind": { "enum": ["local", "provider", "remote_mutation"] },
+        "ceiling": { "$ref": "#/$defs/allowance" }
+      }
+    }
+  }
+}
