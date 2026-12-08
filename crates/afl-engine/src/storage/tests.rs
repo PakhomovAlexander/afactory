@@ -1163,13 +1163,17 @@ fn live_large_wal_opens_without_a_writable_temp_directory() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "live_large_wal_opens_without_a_writable_temp_directory",
+            "storage::tests::live_large_wal_opens_without_a_writable_temp_directory",
         ])
         .env(CHILD_STORE, &path)
         .env("TMPDIR", unusable)
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
 }
 
 #[test]

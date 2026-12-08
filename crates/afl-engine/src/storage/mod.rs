@@ -11,6 +11,7 @@ mod wal;
 #[cfg(test)]
 mod tests;
 
+use nix::sys::stat::FileStat;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{io, path::Path};
 
@@ -177,9 +178,18 @@ struct StoredEffect {
 }
 
 pub struct Store {
-    // SQLite must close before its directory descriptor is released.
-    conn: Connection,
-    _location: path::Location,
+    conn: Option<Connection>,
+    location: path::Location,
+    identity: FileStat,
+    lease: schema::LiveLease,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            self.lease.close(conn, &self.location, &self.identity);
+        }
+    }
 }
 
 impl Store {
@@ -220,7 +230,7 @@ impl Store {
     }
 
     pub fn run(&self, run_id: &str) -> Result<Option<RunHeader>> {
-        read_run(&self.conn, run_id)
+        read_run(self.connection(), run_id)
     }
 
     pub fn record_checkpoint(
@@ -241,7 +251,7 @@ impl Store {
     }
 
     pub fn checkpoint(&self, run_id: &str, frame: &FrameKey) -> Result<Option<Vec<u8>>> {
-        read_checkpoint(&self.conn, run_id, frame)
+        read_checkpoint(self.connection(), run_id, frame)
     }
 
     pub(crate) fn record_pending_decision(
@@ -279,11 +289,11 @@ impl Store {
 
     /// Read a decision and its disposition, including retained Stage 0 rows.
     pub fn decision(&self, key: &DecisionKey) -> Result<Option<(PendingDecision, DecisionStatus)>> {
-        read_decision(&self.conn, key)
+        read_decision(self.connection(), key)
     }
 
     pub(crate) fn decision_preimage(&self, key: &DecisionKey) -> Result<Option<Vec<u8>>> {
-        read_preimage(&self.conn, key)
+        read_preimage(self.connection(), key)
     }
 
     pub fn current_decision_key(
@@ -292,7 +302,7 @@ impl Store {
         frame: &FrameKey,
         step: &str,
     ) -> Result<Option<DecisionKey>> {
-        Ok(self.conn.query_row(
+        Ok(self.connection().query_row(
             "SELECT nonce FROM decisions WHERE run_id = ?1 AND frame_key = ?2 AND step_id = ?3 AND revoked <> 1",
             params![run_id, frame.as_str(), step],
             |row| Ok(DecisionKey {
@@ -302,7 +312,7 @@ impl Store {
     }
 
     pub(crate) fn waiting_decision(&self, run_id: &str) -> Result<Option<DecisionKey>> {
-        let mut query = self.conn.prepare(
+        let mut query = self.connection().prepare(
             "SELECT frame_key, step_id, nonce FROM decisions AS d
              WHERE run_id = ?1 AND revoked <> 1 AND NOT EXISTS (
                SELECT 1 FROM checkpoints AS c WHERE c.run_id = d.run_id
@@ -337,7 +347,7 @@ impl Store {
 
     pub(crate) fn challenge(&self, nonce: &str) -> Result<Option<Vec<u8>>> {
         Ok(self
-            .conn
+            .connection()
             .query_row(
                 "SELECT challenge FROM requester_challenges WHERE nonce = ?1 AND proof IS NULL",
                 [nonce],
@@ -347,7 +357,7 @@ impl Store {
     }
 
     pub(crate) fn requester_proof(&self, nonce: &str, challenge: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(self.conn.query_row(
+        Ok(self.connection().query_row(
             "SELECT proof FROM requester_challenges WHERE nonce = ?1 AND challenge = ?2 AND proof IS NOT NULL",
             params![nonce, challenge],
             |row| row.get::<_, Vec<u8>>(0),
@@ -435,7 +445,7 @@ impl Store {
 
     pub(crate) fn signed_decision(&self, key: &DecisionKey) -> Result<Option<Vec<u8>>> {
         Ok(self
-            .conn
+            .connection()
             .query_row(
                 "SELECT coalesce(u.signed_receipt, d.denial_receipt)
              FROM decisions d LEFT JOIN decision_uses u USING (run_id, frame_key, step_id, nonce)
@@ -580,7 +590,7 @@ impl Store {
     }
 
     pub(crate) fn launch_recorded(&self, key: &EffectKey) -> Result<bool> {
-        Ok(self.conn.query_row(
+        Ok(self.connection().query_row(
             "SELECT launched FROM operation_attempts WHERE authority_id = ?1 AND effect_id = ?2",
             params![key.authority_instance_id, key.effect_id],
             |row| row.get(0),
@@ -601,7 +611,7 @@ impl Store {
     }
 
     pub fn effect(&self, key: &EffectKey) -> Result<Option<(EffectRequest, EffectState)>> {
-        Ok(read_effect(&self.conn, key)?.map(|saved| (saved.request, saved.state)))
+        Ok(read_effect(self.connection(), key)?.map(|saved| (saved.request, saved.state)))
     }
 
     /// Records a remote observation without granting permission to send. Competing
@@ -673,9 +683,15 @@ impl Store {
         Ok(())
     }
 
+    fn connection(&self) -> &Connection {
+        self.conn.as_ref().expect("Store connection")
+    }
+
     fn writer(&mut self) -> Result<rusqlite::Transaction<'_>> {
         Ok(self
             .conn
+            .as_mut()
+            .expect("Store connection")
             .transaction_with_behavior(TransactionBehavior::Immediate)?)
     }
 }

@@ -16,6 +16,10 @@ and values. Stage 0 decisions lack signed preimages and remain readable through 
 without granting dispatch authority. Codes 21 and 22 identify private candidate layouts and are
 refused alongside legacy and unknown versions.
 
+The Store uses standard SQLite WAL recovery. Admission validates pending WAL data on a private
+copy in the Store directory before opening the live database. An ordinary directory rename
+keeps open handles usable. The last local handle attempts cleanup at the directory's current path.
+
 ## Host and trust
 
 The embedding host supplies the authenticated Pin and run context, a UTC clock,
