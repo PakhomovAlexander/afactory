@@ -27,8 +27,10 @@ pub const DEFAULT_EARLY_BUFFER_MS: u64 = 3_600_000;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayConfig {
-    /// Shared HMAC-SHA256 signing secret for ingress authentication.
+    /// Shared HMAC-SHA256 signing secret for external webhook/upload ingress authentication.
     pub signing_secret: String,
+    /// Separate HMAC-SHA256 signing secret for runtime-facing horizon/callback/consume endpoints.
+    pub runtime_secret: String,
     /// Maximum tolerated host UTC clock uncertainty width (`utc_hi_ms - utc_lo_ms`).
     #[serde(default = "default_max_clock_width_ms")]
     pub max_clock_width_ms: u64,
@@ -62,6 +64,7 @@ impl fmt::Debug for GatewayConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GatewayConfig")
             .field("signing_secret", &"[redacted]")
+            .field("runtime_secret", &"[redacted]")
             .field("max_clock_width_ms", &self.max_clock_width_ms)
             .field("max_skew_ms", &self.max_skew_ms)
             .field("max_slew_ppm", &self.max_slew_ppm)
@@ -76,10 +79,14 @@ impl fmt::Debug for GatewayConfig {
 }
 
 impl GatewayConfig {
-    /// Construct a configuration with the given signing secret and safe defaults.
-    pub fn new(signing_secret: impl Into<String>) -> Self {
+    /// Construct a configuration with distinct ingress and runtime signing secrets and safe defaults.
+    pub fn with_secrets(
+        signing_secret: impl Into<String>,
+        runtime_secret: impl Into<String>,
+    ) -> Self {
         Self {
             signing_secret: signing_secret.into(),
+            runtime_secret: runtime_secret.into(),
             max_clock_width_ms: DEFAULT_MAX_CLOCK_WIDTH_MS,
             max_skew_ms: DEFAULT_MAX_SKEW_MS,
             max_slew_ppm: DEFAULT_MAX_SLEW_PPM,
@@ -92,11 +99,34 @@ impl GatewayConfig {
         }
     }
 
+    /// Construct a configuration with the given ingress secret and a distinct derived default
+    /// runtime secret (tests/callers should prefer `with_secrets` in production).
+    pub fn new(signing_secret: impl Into<String>) -> Self {
+        let s = signing_secret.into();
+        let runtime = format!("runtime:{s}");
+        Self::with_secrets(s, runtime)
+    }
+
     /// Enforce invariants so the gateway fails closed on unsafe limits.
     pub fn validate(&self) -> Result<()> {
         if self.signing_secret.len() < 16 {
             return Err(GatewayError::InvalidConfig(
                 "signing_secret must be at least 16 bytes".to_string(),
+            ));
+        }
+        if self.runtime_secret.len() < 16 {
+            return Err(GatewayError::InvalidConfig(
+                "runtime_secret must be at least 16 bytes".to_string(),
+            ));
+        }
+        if self.runtime_secret == self.signing_secret {
+            return Err(GatewayError::InvalidConfig(
+                "runtime_secret must be distinct from signing_secret".to_string(),
+            ));
+        }
+        if self.max_slew_ppm >= 1_000_000 {
+            return Err(GatewayError::InvalidConfig(
+                "max_slew_ppm must be strictly less than 1_000_000".to_string(),
             ));
         }
         if self.max_skew_ms == 0 {

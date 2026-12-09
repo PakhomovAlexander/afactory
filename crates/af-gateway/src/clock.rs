@@ -236,16 +236,27 @@ impl SystemClock {
         Ok(UtcInterval::centered(now_ms, half_ms))
     }
 
-    fn probe_host_ntp(now_ms: u64) -> Result<UtcInterval> {
-        if let Some(half_ms) = probe_chronyc_half_uncertainty_ms()? {
-            return Ok(UtcInterval::centered(now_ms, half_ms));
-        }
-        if let Some(half_ms) = probe_timedatectl_half_uncertainty_ms()? {
-            return Ok(UtcInterval::centered(now_ms, half_ms));
-        }
-        Err(GatewayError::ClockUnsynchronized(
-            "no verified host NTP uncertainty source (chronyc/timedatectl or --clock-sync-file) is available".to_string(),
-        ))
+    fn probe_host_ntp() -> Result<UtcInterval> {
+        let started = std::time::Instant::now();
+        let half_opt = if let Some(h) = probe_chronyc_half_uncertainty_ms()? {
+            Some(h)
+        } else {
+            probe_timedatectl_half_uncertainty_ms()?
+        };
+        let Some(probe_half_ms) = half_opt else {
+            return Err(GatewayError::ClockUnsynchronized(
+                "no verified host NTP uncertainty source (chronyc/timedatectl or --clock-sync-file) is available".to_string(),
+            ));
+        };
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // Sample wall clock AFTER the probe and conservatively widen half-uncertainty by the full
+        // probe duration plus slew over that interval.
+        let now_ms = Self::current_unix_ms()?;
+        let elapsed_slew = err_local_ms(elapsed_ms, 100_500).unwrap_or(u64::MAX);
+        let total_half_ms = probe_half_ms
+            .saturating_add(elapsed_ms)
+            .saturating_add(elapsed_slew);
+        Ok(UtcInterval::centered(now_ms, total_half_ms))
     }
 }
 
@@ -361,11 +372,91 @@ fn probe_timedatectl_half_uncertainty_ms() -> Result<Option<u64>> {
 
 impl ClockSource for SystemClock {
     fn utc_interval(&self) -> Result<UtcInterval> {
-        let now_ms = Self::current_unix_ms()?;
         match &self.mode {
-            SystemClockMode::HostNtp => Self::probe_host_ntp(now_ms),
+            SystemClockMode::HostNtp => Self::probe_host_ntp(),
             SystemClockMode::SyncFile { path, max_age_ms } => {
-                Self::probe_sync_file(path, *max_age_ms, now_ms)
+                let started = std::time::Instant::now();
+                let now_ms = Self::current_unix_ms()?;
+                let mut interval = Self::probe_sync_file(path, *max_age_ms, now_ms)?;
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                interval.lo_ms = interval.lo_ms.saturating_sub(elapsed_ms);
+                interval.hi_ms = interval.hi_ms.saturating_add(elapsed_ms);
+                Ok(interval)
+            }
+        }
+    }
+}
+
+/// Non-blocking cached clock wrapper driven by a background refresher thread so the async
+/// HTTP reactor never blocks on synchronous OS clock probes.
+///
+/// Fails closed with `ClockUnsynchronized` when no fresh sample is available or when the
+/// last probe exceeded `max_age_ms`.
+pub struct CachedClock {
+    sample: std::sync::Arc<Mutex<std::result::Result<(UtcInterval, std::time::Instant), String>>>,
+    max_age_ms: u64,
+    max_slew_ppm: u64,
+}
+
+impl CachedClock {
+    /// Start a background refresher thread probing `inner` every `refresh_interval` until
+    /// `shutdown` becomes true.
+    pub fn spawn(
+        inner: std::sync::Arc<dyn ClockSource>,
+        refresh_interval: std::time::Duration,
+        max_age_ms: u64,
+        max_slew_ppm: u64,
+        shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::sync::Arc<Self> {
+        let initial = match inner.utc_interval() {
+            Ok(iv) => Ok((iv, std::time::Instant::now())),
+            Err(err) => Err(err.to_string()),
+        };
+        let sample = std::sync::Arc::new(Mutex::new(initial));
+        let bg_sample = std::sync::Arc::clone(&sample);
+        std::thread::spawn(move || {
+            while !shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(refresh_interval);
+                if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let next = match inner.utc_interval() {
+                    Ok(iv) => Ok((iv, std::time::Instant::now())),
+                    Err(err) => Err(err.to_string()),
+                };
+                if let Ok(mut guard) = bg_sample.lock() {
+                    *guard = next;
+                }
+            }
+        });
+        std::sync::Arc::new(Self {
+            sample,
+            max_age_ms,
+            max_slew_ppm,
+        })
+    }
+}
+
+impl ClockSource for CachedClock {
+    fn utc_interval(&self) -> Result<UtcInterval> {
+        let guard = self.sample.lock().map_err(|_| {
+            GatewayError::ClockUnsynchronized("cached clock lock poisoned".to_string())
+        })?;
+        match &*guard {
+            Err(reason) => Err(GatewayError::ClockUnsynchronized(reason.clone())),
+            Ok((interval, observed_at)) => {
+                let age_ms = u64::try_from(observed_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if age_ms > self.max_age_ms {
+                    return Err(GatewayError::ClockUnsynchronized(format!(
+                        "cached clock sample is stale ({age_ms} ms > {} ms)",
+                        self.max_age_ms
+                    )));
+                }
+                let slew = err_local_ms(age_ms, self.max_slew_ppm).unwrap_or(u64::MAX);
+                Ok(UtcInterval::new(
+                    interval.lo_ms.saturating_add(age_ms).saturating_sub(slew),
+                    interval.hi_ms.saturating_add(age_ms).saturating_add(slew),
+                ))
             }
         }
     }

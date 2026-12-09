@@ -1,6 +1,6 @@
 //! Standalone `af-gateway` isolated async HTTP upload & webhook ingress daemon.
 
-use af_gateway::clock::SystemClock;
+use af_gateway::clock::{CachedClock, ClockSource, SystemClock};
 use af_gateway::config::{
     DEFAULT_MAX_CLOCK_WIDTH_MS, DEFAULT_MAX_SKEW_MS, DEFAULT_MAX_UPLOAD_BYTES,
     DEFAULT_MAX_WEBHOOK_BYTES, GatewayConfig,
@@ -31,6 +31,12 @@ struct Cli {
     /// Environment variable containing the HMAC-SHA256 ingress signing secret.
     #[arg(long, default_value = "AF_GATEWAY_SIGNING_SECRET")]
     signing_secret_env: String,
+    /// Environment variable containing the separate HMAC-SHA256 runtime authority secret.
+    #[arg(long, default_value = "AF_GATEWAY_RUNTIME_SECRET")]
+    runtime_secret_env: String,
+    /// Periodic expired-record pruning interval in milliseconds.
+    #[arg(long, default_value_t = 60_000)]
+    prune_interval_ms: u64,
     /// Maximum tolerated host UTC clock uncertainty width in milliseconds.
     #[arg(long, default_value_t = DEFAULT_MAX_CLOCK_WIDTH_MS)]
     max_clock_width_ms: u64,
@@ -64,7 +70,9 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<(), String> {
     let signing_secret = std::env::var(&cli.signing_secret_env)
         .map_err(|_| format!("environment variable {} is not set", cli.signing_secret_env))?;
-    let mut config = GatewayConfig::new(signing_secret);
+    let runtime_secret = std::env::var(&cli.runtime_secret_env)
+        .map_err(|_| format!("environment variable {} is not set", cli.runtime_secret_env))?;
+    let mut config = GatewayConfig::with_secrets(signing_secret, runtime_secret);
     config.max_clock_width_ms = cli.max_clock_width_ms;
     config.max_skew_ms = cli.max_skew_ms;
     config.max_webhook_bytes = cli.max_webhook_bytes;
@@ -72,14 +80,36 @@ fn run(cli: Cli) -> Result<(), String> {
     config.validate().map_err(|e| e.to_string())?;
 
     let store = GatewayStore::open(&cli.db).map_err(|e| e.to_string())?;
-    let clock = match cli.clock_sync_file {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let raw_clock: Arc<dyn ClockSource> = match cli.clock_sync_file {
         Some(path) => Arc::new(SystemClock::from_sync_file(path, cli.clock_sync_max_age_ms)),
         None => Arc::new(SystemClock::host_ntp()),
     };
+    let clock = CachedClock::spawn(
+        raw_clock,
+        std::time::Duration::from_secs(1),
+        cli.clock_sync_max_age_ms,
+        config.max_slew_ppm,
+        Arc::clone(&shutdown),
+    );
     let service = GatewayService::new(config, clock, store).map_err(|e| e.to_string())?;
+
+    // Background bounded pruning using the synchronized clock checks.
+    let prune_service = service.clone();
+    let prune_shutdown = Arc::clone(&shutdown);
+    let prune_interval = std::time::Duration::from_millis(cli.prune_interval_ms.max(1_000));
+    std::thread::spawn(move || {
+        while !prune_shutdown.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(prune_interval);
+            if prune_shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            let _ = prune_service.prune_expired();
+        }
+    });
+
     let server = GatewayServer::bind(cli.bind, service).map_err(|e| e.to_string())?;
     eprintln!("af-gateway listening on {}", server.local_addr());
 
-    let shutdown = Arc::new(AtomicBool::new(false));
     server.run_until(shutdown).map_err(|e| e.to_string())
 }

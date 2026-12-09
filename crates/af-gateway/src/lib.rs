@@ -28,8 +28,8 @@ pub use auth::{
     sha256_hex, sign_request, verify_signature,
 };
 pub use clock::{
-    ClockSource, ContiguousWindow, RetentionHorizon, SystemClock, TestClock, UtcInterval,
-    err_local_ms,
+    CachedClock, ClockSource, ContiguousWindow, RetentionHorizon, SystemClock, TestClock,
+    UtcInterval, err_local_ms,
 };
 pub use config::GatewayConfig;
 pub use error::{ErrorBody, GatewayError, Result};

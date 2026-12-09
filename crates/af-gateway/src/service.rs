@@ -131,12 +131,27 @@ impl GatewayService {
     }
 
     /// Register a `host_wait_token` with its computed `LANGUAGE-SPEC.md` retention horizon.
+    ///
+    /// Rejects any request whose `max_clock_width_ms` or `max_slew_ppm` is below the gateway's
+    /// configured conservative bounds.
     pub fn register_wait_token(
         &self,
         host_wait_token: &str,
         horizon: RetentionHorizon,
     ) -> Result<u64> {
         validate_wait_token(host_wait_token)?;
+        if horizon.max_clock_width_ms < self.config.max_clock_width_ms {
+            return Err(GatewayError::BadRequest(format!(
+                "horizon max_clock_width_ms ({}) must be >= gateway max_clock_width_ms ({})",
+                horizon.max_clock_width_ms, self.config.max_clock_width_ms
+            )));
+        }
+        if horizon.max_slew_ppm < self.config.max_slew_ppm {
+            return Err(GatewayError::BadRequest(format!(
+                "horizon max_slew_ppm ({}) must be >= gateway max_slew_ppm ({})",
+                horizon.max_slew_ppm, self.config.max_slew_ppm
+            )));
+        }
         let retain_until = horizon.retain_until_utc_ms()?;
         let mut store = self.store.lock().expect("gateway store mutex");
         store.register_wait_token(
@@ -351,7 +366,7 @@ impl GatewayService {
         }
 
         let (interval, timestamp_ms, body_sha256) =
-            self.authenticate_signed_request(req, delivery_id)?;
+            self.authenticate_signed_request(req, delivery_id, &self.config.signing_secret)?;
 
         let h_redelivery = compute_h_redelivery(kind, host_wait_token, delivery_id, &body_sha256);
         let content_type = req
@@ -438,7 +453,7 @@ impl GatewayService {
         if let Some(id) = delivery_id {
             validate_delivery_id(id)?;
         }
-        let _ = self.authenticate_signed_request(req, delivery_id)?;
+        let _ = self.authenticate_signed_request(req, delivery_id, &self.config.runtime_secret)?;
 
         let callbacks = {
             let store = self.store.lock().expect("gateway store mutex");
@@ -490,7 +505,7 @@ impl GatewayService {
         if let Some(id) = delivery_id {
             validate_delivery_id(id)?;
         }
-        let _ = self.authenticate_signed_request(req, delivery_id)?;
+        let _ = self.authenticate_signed_request(req, delivery_id, &self.config.runtime_secret)?;
 
         let horizon: RetentionHorizon = serde_json::from_slice(&req.body).map_err(|err| {
             GatewayError::BadRequest(format!("invalid retention horizon JSON: {err}"))
@@ -531,7 +546,7 @@ impl GatewayService {
         if let Some(id) = delivery_id {
             validate_delivery_id(id)?;
         }
-        let _ = self.authenticate_signed_request(req, delivery_id)?;
+        let _ = self.authenticate_signed_request(req, delivery_id, &self.config.runtime_secret)?;
 
         let callback = {
             let store = self.store.lock().expect("gateway store mutex");
@@ -572,7 +587,7 @@ impl GatewayService {
         if let Some(id) = delivery_id {
             validate_delivery_id(id)?;
         }
-        let _ = self.authenticate_signed_request(req, delivery_id)?;
+        let _ = self.authenticate_signed_request(req, delivery_id, &self.config.runtime_secret)?;
 
         let consumed_state = {
             let mut store = self.store.lock().expect("gateway store mutex");
@@ -609,6 +624,7 @@ impl GatewayService {
         &self,
         req: &HttpRequest,
         delivery_id: Option<&str>,
+        secret: &str,
     ) -> Result<(crate::clock::UtcInterval, u64, String)> {
         let interval = self.clock.utc_interval()?;
         let window = ContiguousWindow::from_interval(
@@ -630,7 +646,7 @@ impl GatewayService {
         })?;
         let body_sha256 = sha256_hex(&req.body);
         verify_signature(
-            &self.config.signing_secret,
+            secret,
             &req.method,
             &req.path,
             timestamp_ms,

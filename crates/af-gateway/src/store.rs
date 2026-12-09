@@ -495,7 +495,11 @@ impl GatewayStore {
         Ok(out)
     }
 
-    /// Prune records whose conservative retention horizon has strictly elapsed (`< now_utc_lo_ms`).
+    /// Prune records whose registered retention horizon has strictly elapsed (`< now_utc_lo_ms`).
+    ///
+    /// Early callbacks and redelivery entries whose `host_wait_token` has not yet been registered
+    /// in `wait_tokens` are retained until their required reconciliation horizon is established,
+    /// preventing premature deletion before registration.
     pub fn prune_expired(&mut self, now_utc_lo_ms: u64) -> Result<usize> {
         let cutoff = u64_to_i64(now_utc_lo_ms);
         let tx = self
@@ -503,15 +507,21 @@ impl GatewayStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut removed = 0usize;
         removed += tx.execute(
-            "DELETE FROM buffered_callbacks WHERE retention_until_utc_ms < ?1",
+            "DELETE FROM buffered_callbacks
+             WHERE retention_until_utc_ms < ?1
+               AND host_wait_token IN (SELECT host_wait_token FROM wait_tokens)",
             params![cutoff],
         )?;
         removed += tx.execute(
-            "DELETE FROM uploads WHERE retention_until_utc_ms < ?1",
+            "DELETE FROM uploads
+             WHERE retention_until_utc_ms < ?1
+               AND host_wait_token IN (SELECT host_wait_token FROM wait_tokens)",
             params![cutoff],
         )?;
         removed += tx.execute(
-            "DELETE FROM redeliveries WHERE expires_utc_ms < ?1",
+            "DELETE FROM redeliveries
+             WHERE expires_utc_ms < ?1
+               AND host_wait_token IN (SELECT host_wait_token FROM wait_tokens)",
             params![cutoff],
         )?;
         removed += tx.execute(

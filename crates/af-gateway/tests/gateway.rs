@@ -20,9 +20,10 @@ use std::thread;
 use std::time::Duration;
 
 const TEST_SECRET: &str = "test-gateway-hmac-secret-0123456789";
+const TEST_RUNTIME_SECRET: &str = "test-gateway-runtime-secret-9876543210";
 
 fn test_config() -> GatewayConfig {
-    let mut cfg = GatewayConfig::new(TEST_SECRET);
+    let mut cfg = GatewayConfig::with_secrets(TEST_SECRET, TEST_RUNTIME_SECRET);
     cfg.max_clock_width_ms = 2_000;
     cfg.max_skew_ms = 30_000;
     cfg.max_header_bytes = 2_048;
@@ -60,7 +61,8 @@ fn send_raw_http(addr: SocketAddr, raw: &[u8]) -> (u16, String, Vec<u8>) {
     (status, head.to_string(), body)
 }
 
-fn build_signed_request_bytes(
+fn build_signed_request_bytes_with_secret(
+    secret: &str,
     method: &str,
     path: &str,
     ts_ms: u64,
@@ -68,7 +70,7 @@ fn build_signed_request_bytes(
     extra_headers: &[(&str, &str)],
     body: &[u8],
 ) -> Vec<u8> {
-    let sig = sign_request(TEST_SECRET, method, path, ts_ms, delivery_id, body);
+    let sig = sign_request(secret, method, path, ts_ms, delivery_id, body);
     let mut head = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{HEADER_TIMESTAMP_MS}: {ts_ms}\r\n{HEADER_SIGNATURE}: {sig}\r\n",
         body.len()
@@ -83,6 +85,44 @@ fn build_signed_request_bytes(
     let mut raw = head.into_bytes();
     raw.extend_from_slice(body);
     raw
+}
+
+fn build_signed_request_bytes(
+    method: &str,
+    path: &str,
+    ts_ms: u64,
+    delivery_id: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> Vec<u8> {
+    build_signed_request_bytes_with_secret(
+        TEST_SECRET,
+        method,
+        path,
+        ts_ms,
+        delivery_id,
+        extra_headers,
+        body,
+    )
+}
+
+fn build_signed_runtime_request_bytes(
+    method: &str,
+    path: &str,
+    ts_ms: u64,
+    delivery_id: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> Vec<u8> {
+    build_signed_request_bytes_with_secret(
+        TEST_RUNTIME_SECRET,
+        method,
+        path,
+        ts_ms,
+        delivery_id,
+        extra_headers,
+        body,
+    )
 }
 
 #[test]
@@ -368,10 +408,24 @@ fn early_callback_buffering_and_retention_horizon() {
         .expect("register wait token");
     assert_eq!(retain_until, expected_retain);
 
+    // Signed poll endpoint requires runtime credentials (webhook ingress secret is rejected).
+    let (poll_unauth, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "GET",
+            "/v1/tokens/early_tok_9/callbacks",
+            1_000_150,
+            None,
+            &[],
+            b"",
+        ),
+    );
+    assert_eq!(poll_unauth, 401);
+
     // Signed poll endpoint returns the early-buffered callback with extended retention.
     let (poll_st, _, poll_body) = send_raw_http(
         addr,
-        &build_signed_request_bytes(
+        &build_signed_runtime_request_bytes(
             "GET",
             "/v1/tokens/early_tok_9/callbacks",
             1_000_150,
@@ -762,6 +816,34 @@ fn daemon_horizon_registration_payload_delivery_consume_and_slew_pruning_boundar
     );
     assert_eq!(st_wh, 202);
 
+    // Unregistered early callback must NOT be prematurely pruned before horizon registration.
+    clock.set(UtcInterval::new(19_000_000, 19_000_100));
+    assert_eq!(service.prune_expired().expect("prune unregistered"), 0);
+    clock.set(UtcInterval::new(10_000_000, 10_000_100));
+
+    // Reject horizon request with margins below gateway policy (0 width / 0 slew).
+    let weak_horizon = serde_json::to_vec(&serde_json::json!({
+        "deadline_anchor_utc_hi_ms": 20_000_000u64,
+        "reconcile_timeout_ms": 600_000u64,
+        "cancel_grace_ms": 300_000u64,
+        "grace_g_ms": 100_000u64,
+        "max_slew_ppm": 0u64,
+        "max_clock_width_ms": 0u64
+    }))
+    .expect("json");
+    let (st_weak, _, _) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes(
+            "POST",
+            "/v1/tokens/wait_tok_rt/horizon",
+            10_000_050,
+            None,
+            &[("Content-Type", "application/json")],
+            &weak_horizon,
+        ),
+    );
+    assert_eq!(st_weak, 400);
+
     // 2. Runtime registers horizon via authenticated HTTP POST /v1/tokens/{token}/horizon.
     //    tail_ms = 600_000 + 300_000 + 100_000 = 1_000_000 ms; max_slew_ppm = 100_500 =>
     //    err_local = ceil(1_000_000 * 100_500 / 899_500) = 111_729 ms.
@@ -776,7 +858,7 @@ fn daemon_horizon_registration_payload_delivery_consume_and_slew_pruning_boundar
     let horizon_bytes = serde_json::to_vec(&horizon_body).expect("json");
     let (st_h, _, body_h) = send_raw_http(
         addr,
-        &build_signed_request_bytes(
+        &build_signed_runtime_request_bytes(
             "POST",
             "/v1/tokens/wait_tok_rt/horizon",
             10_000_050,
@@ -793,7 +875,7 @@ fn daemon_horizon_registration_payload_delivery_consume_and_slew_pruning_boundar
     // 3. List callbacks to discover callback_id, then fetch exact payload bytes via HTTP.
     let (st_list, _, body_list) = send_raw_http(
         addr,
-        &build_signed_request_bytes(
+        &build_signed_runtime_request_bytes(
             "GET",
             "/v1/tokens/wait_tok_rt/callbacks",
             10_000_050,
@@ -810,9 +892,16 @@ fn daemon_horizon_registration_payload_delivery_consume_and_slew_pruning_boundar
         .to_string();
 
     let payload_path = format!("/v1/tokens/wait_tok_rt/callbacks/{cb_id}");
-    let (st_get, _, body_get) = send_raw_http(
+    // Ingress credential must NOT be able to fetch runtime callback payload.
+    let (st_unauth_get, _, _) = send_raw_http(
         addr,
         &build_signed_request_bytes("GET", &payload_path, 10_000_050, None, &[], b""),
+    );
+    assert_eq!(st_unauth_get, 401);
+
+    let (st_get, _, body_get) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes("GET", &payload_path, 10_000_050, None, &[], b""),
     );
     assert_eq!(st_get, 200);
     assert_eq!(body_get, payload);
@@ -826,7 +915,14 @@ fn daemon_horizon_registration_payload_delivery_consume_and_slew_pruning_boundar
     let consume_path = format!("/v1/tokens/wait_tok_rt/callbacks/{cb_id}/consume");
     let (st_cons, _, body_cons) = send_raw_http(
         addr,
-        &build_signed_request_bytes("POST", &consume_path, expected_retain + 50, None, &[], b""),
+        &build_signed_runtime_request_bytes(
+            "POST",
+            &consume_path,
+            expected_retain + 50,
+            None,
+            &[],
+            b"",
+        ),
     );
     assert_eq!(st_cons, 200);
     let cons_json: serde_json::Value = serde_json::from_slice(&body_cons).expect("consume json");
