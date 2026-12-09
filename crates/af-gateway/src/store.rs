@@ -391,6 +391,40 @@ impl GatewayStore {
         Ok(out)
     }
 
+    /// Fetch a single buffered callback scoped to `(host_wait_token, callback_id)`.
+    pub fn get_buffered_callback(
+        &self,
+        host_wait_token: &str,
+        callback_id: &str,
+    ) -> Result<Option<BufferedCallback>> {
+        self.conn
+            .query_row(
+                "SELECT callback_id, host_wait_token, h_redelivery, delivery_id, content_type,
+                        payload, payload_sha256, signed_timestamp_ms, received_utc_ms,
+                        retention_until_utc_ms, consumed
+                 FROM buffered_callbacks
+                 WHERE host_wait_token = ?1 AND callback_id = ?2",
+                params![host_wait_token, callback_id],
+                |row| {
+                    Ok(BufferedCallback {
+                        callback_id: row.get(0)?,
+                        host_wait_token: row.get(1)?,
+                        h_redelivery: row.get(2)?,
+                        delivery_id: row.get(3)?,
+                        content_type: row.get(4)?,
+                        payload: row.get(5)?,
+                        payload_sha256: row.get(6)?,
+                        signed_timestamp_ms: i64_to_u64(row.get(7)?),
+                        received_utc_ms: i64_to_u64(row.get(8)?),
+                        retention_until_utc_ms: i64_to_u64(row.get(9)?),
+                        consumed: row.get::<_, i64>(10)? != 0,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     /// Mark a buffered callback as consumed by the AFL engine.
     pub fn mark_callback_consumed(&mut self, callback_id: &str) -> Result<bool> {
         let updated = self.conn.execute(
@@ -398,6 +432,35 @@ impl GatewayStore {
             params![callback_id],
         )?;
         Ok(updated > 0)
+    }
+
+    /// Mark a buffered callback as consumed, scoped strictly to `host_wait_token`.
+    /// Returns `Ok(Some(newly_consumed))` if the callback exists for this token, or `Ok(None)` if not found.
+    pub fn mark_token_callback_consumed(
+        &mut self,
+        host_wait_token: &str,
+        callback_id: &str,
+    ) -> Result<Option<bool>> {
+        let existing: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT consumed FROM buffered_callbacks WHERE host_wait_token = ?1 AND callback_id = ?2",
+                params![host_wait_token, callback_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(consumed_flag) = existing else {
+            return Ok(None);
+        };
+        if consumed_flag != 0 {
+            return Ok(Some(false));
+        }
+        let updated = self.conn.execute(
+            "UPDATE buffered_callbacks SET consumed = 1
+             WHERE host_wait_token = ?1 AND callback_id = ?2 AND consumed = 0",
+            params![host_wait_token, callback_id],
+        )?;
+        Ok(Some(updated > 0))
     }
 
     /// List durable HTTP uploads stored for a `host_wait_token`.

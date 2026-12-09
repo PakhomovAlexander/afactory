@@ -361,7 +361,8 @@ fn early_callback_buffering_and_retention_horizon() {
         max_clock_width_ms: 2_000,
     };
     let tail = 60_000 + 5_000 + 10_000;
-    let expected_retain = 2_000_000 + tail + err_local_ms(tail, 100_500) + 2_000;
+    let expected_retain =
+        2_000_000 + tail + err_local_ms(tail, 100_500).expect("err_local") + 2_000;
     let retain_until = service
         .register_wait_token("early_tok_9", horizon)
         .expect("register wait token");
@@ -730,4 +731,214 @@ fn workspace_dependency_isolation_for_afl_connector_and_gateway() {
         gw_closure.contains("af-redact"),
         "af-gateway must depend on af-redact for credential scrubbing"
     );
+}
+
+#[test]
+fn daemon_horizon_registration_payload_delivery_consume_and_slew_pruning_boundary() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("daemon-runtime.sqlite");
+    let clock = Arc::new(TestClock::new(UtcInterval::new(10_000_000, 10_000_100)));
+
+    let store = GatewayStore::open(&db_path).expect("open store");
+    let service = GatewayService::new(test_config(), clock.clone(), store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    // 1. Early webhook arrives before runtime registers the wait-token horizon.
+    let payload = br#"{"event":"pr_merged","sha":"deadbeef"}"#;
+    let (st_wh, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            "/v1/webhooks/wait_tok_rt",
+            10_000_050,
+            Some("wh-rt-1"),
+            &[("Content-Type", "application/json")],
+            payload,
+        ),
+    );
+    assert_eq!(st_wh, 202);
+
+    // 2. Runtime registers horizon via authenticated HTTP POST /v1/tokens/{token}/horizon.
+    //    tail_ms = 600_000 + 300_000 + 100_000 = 1_000_000 ms; max_slew_ppm = 100_500 =>
+    //    err_local = ceil(1_000_000 * 100_500 / 899_500) = 111_729 ms.
+    let horizon_body = serde_json::json!({
+        "deadline_anchor_utc_hi_ms": 20_000_000u64,
+        "reconcile_timeout_ms": 600_000u64,
+        "cancel_grace_ms": 300_000u64,
+        "grace_g_ms": 100_000u64,
+        "max_slew_ppm": 100_500u64,
+        "max_clock_width_ms": 2_000u64
+    });
+    let horizon_bytes = serde_json::to_vec(&horizon_body).expect("json");
+    let (st_h, _, body_h) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            "/v1/tokens/wait_tok_rt/horizon",
+            10_000_050,
+            None,
+            &[("Content-Type", "application/json")],
+            &horizon_bytes,
+        ),
+    );
+    assert_eq!(st_h, 200);
+    let h_json: serde_json::Value = serde_json::from_slice(&body_h).expect("horizon ack");
+    let expected_retain = 20_000_000u64 + 1_000_000 + 111_729 + 2_000;
+    assert_eq!(h_json["retention_until_utc_ms"], expected_retain);
+
+    // 3. List callbacks to discover callback_id, then fetch exact payload bytes via HTTP.
+    let (st_list, _, body_list) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "GET",
+            "/v1/tokens/wait_tok_rt/callbacks",
+            10_000_050,
+            None,
+            &[],
+            b"",
+        ),
+    );
+    assert_eq!(st_list, 200);
+    let list_json: serde_json::Value = serde_json::from_slice(&body_list).expect("list json");
+    let cb_id = list_json["callbacks"][0]["callback_id"]
+        .as_str()
+        .expect("callback_id")
+        .to_string();
+
+    let payload_path = format!("/v1/tokens/wait_tok_rt/callbacks/{cb_id}");
+    let (st_get, _, body_get) = send_raw_http(
+        addr,
+        &build_signed_request_bytes("GET", &payload_path, 10_000_050, None, &[], b""),
+    );
+    assert_eq!(st_get, 200);
+    assert_eq!(body_get, payload);
+
+    // 4. Prune just inside the 111_729 ms slew margin (would have been prematurely pruned under
+    //    the old 100_500 ms formula): callback MUST survive!
+    clock.set(UtcInterval::new(expected_retain, expected_retain + 100));
+    assert_eq!(service.prune_expired().expect("prune at boundary"), 0);
+
+    // 5. Consume callback via authenticated HTTP POST .../consume and verify durability across restart.
+    let consume_path = format!("/v1/tokens/wait_tok_rt/callbacks/{cb_id}/consume");
+    let (st_cons, _, body_cons) = send_raw_http(
+        addr,
+        &build_signed_request_bytes("POST", &consume_path, expected_retain + 50, None, &[], b""),
+    );
+    assert_eq!(st_cons, 200);
+    let cons_json: serde_json::Value = serde_json::from_slice(&body_cons).expect("consume json");
+    assert_eq!(cons_json["consumed"], true);
+    assert_eq!(cons_json["newly_consumed"], true);
+
+    handle.shutdown().expect("shutdown");
+
+    // Restart daemon on the same SQLite store: consumed callback is absent from unconsumed list,
+    // and pruning strictly past expected_retain removes it.
+    let store2 = GatewayStore::open(&db_path).expect("reopen store");
+    let service2 = GatewayService::new(test_config(), clock.clone(), store2).expect("service2");
+    assert!(
+        service2
+            .list_buffered_callbacks("wait_tok_rt", false)
+            .expect("list unconsumed")
+            .is_empty()
+    );
+    clock.set(UtcInterval::new(expected_retain + 1, expected_retain + 101));
+    assert!(service2.prune_expired().expect("prune past horizon") >= 1);
+}
+
+#[test]
+fn clock_sync_loss_and_recovery_fail_closed_across_healthz_ingress_and_pruning() {
+    use af_gateway::ClockSource;
+    use af_gateway::clock::SystemClock;
+
+    // 1. TestClock loss and recovery of synchronization.
+    let clock = Arc::new(TestClock::new(UtcInterval::new(500_000, 500_100)));
+    let store = GatewayStore::open_in_memory().expect("store");
+    let service = GatewayService::new(test_config(), clock.clone(), store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    let (st_ok, _, _) = send_raw_http(addr, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!(st_ok, 200);
+
+    // Lose clock sync -> /healthz, ingress, and prune_expired all fail closed.
+    clock.set_unsynchronized("ntp daemon lost upstream peers");
+    let (st_503, _, body_503) =
+        send_raw_http(addr, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!(st_503, 503);
+    let err_json: serde_json::Value = serde_json::from_slice(&body_503).expect("err json");
+    assert_eq!(err_json["code"], "clock_unsynchronized");
+
+    let (st_ing, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            "/v1/webhooks/sync_tok",
+            500_050,
+            Some("sync-1"),
+            &[],
+            b"{}",
+        ),
+    );
+    assert_eq!(st_ing, 503);
+    assert!(service.prune_expired().is_err());
+
+    // Recover clock sync -> /healthz and ingress succeed again.
+    clock.set(UtcInterval::new(500_200, 500_300));
+    let (st_rec, _, _) = send_raw_http(addr, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!(st_rec, 200);
+    let (st_ing_ok, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            "/v1/webhooks/sync_tok",
+            500_250,
+            Some("sync-1"),
+            &[],
+            b"{}",
+        ),
+    );
+    assert_eq!(st_ing_ok, 202);
+    handle.shutdown().expect("shutdown");
+
+    // 2. SystemClock::from_sync_file fails closed when missing/unsynchronized/stale and recovers.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sync_file = dir.path().join("clock-sync.json");
+    let sys_clock = SystemClock::from_sync_file(&sync_file, 10_000);
+    assert!(
+        sys_clock.utc_interval().is_err(),
+        "missing file must fail closed"
+    );
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("epoch")
+        .as_millis() as u64;
+    std::fs::write(
+        &sync_file,
+        format!(
+            r#"{{"synchronized":false,"utc_half_uncertainty_ms":50,"observed_unix_ms":{now_ms}}}"#
+        ),
+    )
+    .expect("write unsynced");
+    assert!(
+        sys_clock.utc_interval().is_err(),
+        "synchronized=false must fail closed"
+    );
+
+    std::fs::write(
+        &sync_file,
+        format!(
+            r#"{{"synchronized":true,"utc_half_uncertainty_ms":50,"observed_unix_ms":{now_ms}}}"#
+        ),
+    )
+    .expect("write synced");
+    let interval = sys_clock.utc_interval().expect("synced clock interval");
+    assert!(interval.width_ms().expect("width") >= 100);
 }

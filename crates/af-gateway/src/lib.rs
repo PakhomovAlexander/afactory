@@ -184,8 +184,10 @@ mod tests {
 
     #[test]
     fn err_local_rounds_up_conservatively() {
-        assert_eq!(err_local_ms(0, 100_500), 0);
-        assert_eq!(err_local_ms(1, 1), 1);
-        assert_eq!(err_local_ms(10_000, 100_500), 1_005);
+        assert_eq!(err_local_ms(0, 100_500).unwrap(), 0);
+        assert_eq!(err_local_ms(1, 1).unwrap(), 1);
+        assert_eq!(err_local_ms(1_000_000, 100_500).unwrap(), 111_729);
+        assert!(err_local_ms(1_000, 1_000_000).is_err());
+        assert!(err_local_ms(1_000, 1_500_000).is_err());
     }
 }

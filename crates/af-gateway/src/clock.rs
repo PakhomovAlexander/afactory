@@ -1,6 +1,9 @@
 //! Bounded clock width, contiguous timestamp window `W`, and callback retention horizon math.
 
 use crate::error::{GatewayError, Result};
+use serde::Deserialize;
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -91,18 +94,37 @@ impl ContiguousWindow {
     }
 }
 
-/// Conservative local clock slew error `err_local(duration_ms)` rounded up to milliseconds.
-pub fn err_local_ms(duration_ms: u64, max_slew_ppm: u64) -> u64 {
-    let numerator = u128::from(duration_ms)
-        .saturating_mul(u128::from(max_slew_ppm))
-        .saturating_add(999_999);
-    u64::try_from(numerator / 1_000_000).unwrap_or(u64::MAX)
+/// Conservative local clock slew error `err_local(duration_ms)` from `LANGUAGE-SPEC.md`:
+/// `ceil(duration_ms * rho_local / (1 - rho_local))`, where `rho_local = max_slew_ppm / 1_000_000`.
+///
+/// Fails closed if `max_slew_ppm >= 1_000_000` or if the result overflows `u64`.
+pub fn err_local_ms(duration_ms: u64, max_slew_ppm: u64) -> Result<u64> {
+    if max_slew_ppm >= 1_000_000 {
+        return Err(GatewayError::InvalidConfig(format!(
+            "max_slew_ppm {max_slew_ppm} must be strictly less than 1_000_000"
+        )));
+    }
+    if duration_ms == 0 || max_slew_ppm == 0 {
+        return Ok(0);
+    }
+    let denom = 1_000_000u128 - u128::from(max_slew_ppm);
+    let product = u128::from(duration_ms)
+        .checked_mul(u128::from(max_slew_ppm))
+        .ok_or_else(|| {
+            GatewayError::InvalidConfig("err_local_ms numerator overflow".to_string())
+        })?;
+    let rounded = product
+        .checked_add(denom - 1)
+        .ok_or_else(|| GatewayError::InvalidConfig("err_local_ms rounding overflow".to_string()))?;
+    u64::try_from(rounded / denom)
+        .map_err(|_| GatewayError::InvalidConfig("err_local_ms overflows u64".to_string()))
 }
 
 /// Parameters for buffering early callbacks through the full `suspend_wait` reconciliation horizon
 /// from `LANGUAGE-SPEC.md`:
 /// `deadline_anchor_utc_hi_ms + (reconcile_timeout_ms + cancel_grace_ms + grace_g_ms) + err_local(...) + max_clock_width_ms`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RetentionHorizon {
     pub deadline_anchor_utc_hi_ms: u64,
     pub reconcile_timeout_ms: u64,
@@ -114,80 +136,276 @@ pub struct RetentionHorizon {
 
 impl RetentionHorizon {
     /// Compute the conservative UTC millisecond timestamp until which callbacks MUST be retained.
-    pub fn retain_until_utc_ms(&self) -> u64 {
+    pub fn retain_until_utc_ms(&self) -> Result<u64> {
         let tail_ms = self
             .reconcile_timeout_ms
-            .saturating_add(self.cancel_grace_ms)
-            .saturating_add(self.grace_g_ms);
-        let slew_margin_ms = err_local_ms(tail_ms, self.max_slew_ppm);
+            .checked_add(self.cancel_grace_ms)
+            .and_then(|v| v.checked_add(self.grace_g_ms))
+            .ok_or_else(|| GatewayError::InvalidConfig("retention tail overflow".to_string()))?;
+        let slew_margin_ms = err_local_ms(tail_ms, self.max_slew_ppm)?;
         self.deadline_anchor_utc_hi_ms
-            .saturating_add(tail_ms)
-            .saturating_add(slew_margin_ms)
-            .saturating_add(self.max_clock_width_ms)
+            .checked_add(tail_ms)
+            .and_then(|v| v.checked_add(slew_margin_ms))
+            .and_then(|v| v.checked_add(self.max_clock_width_ms))
+            .ok_or_else(|| GatewayError::InvalidConfig("retention horizon overflow".to_string()))
     }
 }
 
 /// Clock source supplying bounded UTC intervals to the gateway.
+///
+/// Implementations MUST fail closed (`Err(GatewayError::ClockUnsynchronized(_))`) whenever a
+/// current, conservative UTC uncertainty bound cannot be established.
 pub trait ClockSource: Send + Sync {
-    fn utc_interval(&self) -> UtcInterval;
+    fn utc_interval(&self) -> Result<UtcInterval>;
 }
 
-/// System wall clock wrapped with a fixed symmetric uncertainty half-width.
-#[derive(Debug, Clone, Copy)]
+/// JSON document format for a host-maintained clock synchronization status file.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SyncStatusFile {
+    synchronized: bool,
+    utc_half_uncertainty_ms: u64,
+    observed_unix_ms: u64,
+}
+
+/// Production host UTC clock source that establishes a live conservative uncertainty bound
+/// from either a host-maintained sync status file or host NTP tooling (`chronyc` / `timedatectl`),
+/// failing closed whenever synchronization is lost or cannot be verified.
+#[derive(Debug, Clone)]
 pub struct SystemClock {
-    half_uncertainty_ms: u64,
+    mode: SystemClockMode,
+}
+
+#[derive(Debug, Clone)]
+enum SystemClockMode {
+    HostNtp,
+    SyncFile { path: PathBuf, max_age_ms: u64 },
 }
 
 impl SystemClock {
-    pub const fn new(half_uncertainty_ms: u64) -> Self {
+    /// Query live host NTP synchronization (`chronyc` / `timedatectl`), failing closed if
+    /// unsynchronized or unavailable.
+    pub fn host_ntp() -> Self {
         Self {
-            half_uncertainty_ms,
+            mode: SystemClockMode::HostNtp,
+        }
+    }
+
+    /// Read live UTC uncertainty bounds from a host-maintained JSON sync status file, failing
+    /// closed when the file is missing, unsynchronized, malformed, or older than `max_age_ms`.
+    pub fn from_sync_file(path: impl Into<PathBuf>, max_age_ms: u64) -> Self {
+        Self {
+            mode: SystemClockMode::SyncFile {
+                path: path.into(),
+                max_age_ms,
+            },
+        }
+    }
+
+    fn current_unix_ms() -> Result<u64> {
+        let dur = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| {
+            GatewayError::ClockUnsynchronized("system clock is before UNIX_EPOCH".to_string())
+        })?;
+        u64::try_from(dur.as_millis())
+            .map_err(|_| GatewayError::ClockUnsynchronized("system clock overflow".to_string()))
+    }
+
+    fn probe_sync_file(path: &PathBuf, max_age_ms: u64, now_ms: u64) -> Result<UtcInterval> {
+        let raw = std::fs::read_to_string(path).map_err(|err| {
+            GatewayError::ClockUnsynchronized(format!("cannot read clock sync status file: {err}"))
+        })?;
+        let status: SyncStatusFile = serde_json::from_str(&raw).map_err(|err| {
+            GatewayError::ClockUnsynchronized(format!("malformed clock sync status file: {err}"))
+        })?;
+        if !status.synchronized {
+            return Err(GatewayError::ClockUnsynchronized(
+                "host clock sync status reports synchronized=false".to_string(),
+            ));
+        }
+        let age_ms = now_ms.abs_diff(status.observed_unix_ms);
+        if age_ms > max_age_ms {
+            return Err(GatewayError::ClockUnsynchronized(format!(
+                "clock sync status is stale ({age_ms} ms > {max_age_ms} ms)"
+            )));
+        }
+        // Conservatively add elapsed slew (at 100_500 ppm default ceiling) since observation.
+        let drift_since_obs_ms = err_local_ms(age_ms, 100_500).unwrap_or(u64::MAX);
+        let half_ms = status
+            .utc_half_uncertainty_ms
+            .saturating_add(drift_since_obs_ms);
+        Ok(UtcInterval::centered(now_ms, half_ms))
+    }
+
+    fn probe_host_ntp(now_ms: u64) -> Result<UtcInterval> {
+        if let Some(half_ms) = probe_chronyc_half_uncertainty_ms()? {
+            return Ok(UtcInterval::centered(now_ms, half_ms));
+        }
+        if let Some(half_ms) = probe_timedatectl_half_uncertainty_ms()? {
+            return Ok(UtcInterval::centered(now_ms, half_ms));
+        }
+        Err(GatewayError::ClockUnsynchronized(
+            "no verified host NTP uncertainty source (chronyc/timedatectl or --clock-sync-file) is available".to_string(),
+        ))
+    }
+}
+
+/// Probe `chronyc -c tracking` (CSV) and return conservative half-uncertainty in milliseconds.
+/// Returns `Ok(None)` if `chronyc` is not installed; returns `Err(ClockUnsynchronized)` if
+/// `chronyc` reports an unsynchronized clock.
+fn probe_chronyc_half_uncertainty_ms() -> Result<Option<u64>> {
+    let output = match Command::new("chronyc").args(["-c", "tracking"]).output() {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(GatewayError::ClockUnsynchronized(format!(
+                "failed to execute chronyc: {err}"
+            )));
+        }
+    };
+    if !output.status.success() {
+        return Err(GatewayError::ClockUnsynchronized(
+            "chronyc tracking exited non-zero".to_string(),
+        ));
+    }
+    let line = String::from_utf8_lossy(&output.stdout);
+    let fields: Vec<&str> = line.trim().split(',').collect();
+    // chronyc -c tracking fields:
+    // 0:ref_id, 1:ref_ip, 2:stratum, 3:ref_time, 4:system_time_offset_s,
+    // 5:last_offset_s, 6:rms_offset_s, 7:freq_ppm, 8:residual_freq_ppm,
+    // 9:skew_ppm, 10:root_delay_s, 11:root_dispersion_s, 12:update_interval_s, 13:leap_status
+    if fields.len() < 14 {
+        return Err(GatewayError::ClockUnsynchronized(
+            "unexpected chronyc tracking CSV format".to_string(),
+        ));
+    }
+    let leap_status = fields[13].trim();
+    if leap_status.eq_ignore_ascii_case("Not synchronised") || leap_status.is_empty() {
+        return Err(GatewayError::ClockUnsynchronized(
+            "chronyc reports clock is not synchronised".to_string(),
+        ));
+    }
+    let parse_abs_s = |s: &str| -> Result<f64> {
+        let val: f64 = s.trim().parse().map_err(|_| {
+            GatewayError::ClockUnsynchronized("invalid numeric field in chronyc output".to_string())
+        })?;
+        if !val.is_finite() {
+            return Err(GatewayError::ClockUnsynchronized(
+                "non-finite numeric field in chronyc output".to_string(),
+            ));
+        }
+        Ok(val.abs())
+    };
+    let sys_offset_s = parse_abs_s(fields[4])?;
+    let root_delay_s = parse_abs_s(fields[10])?;
+    let root_disp_s = parse_abs_s(fields[11])?;
+    // Conservative half-width: |system_time_offset| + root_delay/2 + root_dispersion, rounded up.
+    let half_ms = ((sys_offset_s + root_delay_s * 0.5 + root_disp_s) * 1000.0).ceil();
+    if !half_ms.is_finite() || half_ms < 0.0 || half_ms > u64::MAX as f64 {
+        return Err(GatewayError::ClockUnsynchronized(
+            "chronyc uncertainty bound out of range".to_string(),
+        ));
+    }
+    Ok(Some(half_ms as u64))
+}
+
+/// Probe `timedatectl show -p NTPSynchronized -p RootDistanceMaxUSec` on systemd hosts.
+fn probe_timedatectl_half_uncertainty_ms() -> Result<Option<u64>> {
+    let output = match Command::new("timedatectl")
+        .args(["show", "-p", "NTPSynchronized", "-p", "RootDistanceMaxUSec"])
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(GatewayError::ClockUnsynchronized(format!(
+                "failed to execute timedatectl: {err}"
+            )));
+        }
+    };
+    if !output.status.success() {
+        return Err(GatewayError::ClockUnsynchronized(
+            "timedatectl show exited non-zero".to_string(),
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut synced = false;
+    let mut root_dist_ms: Option<u64> = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("NTPSynchronized=") {
+            synced = v.trim() == "yes";
+        } else if let Some(v) = line.strip_prefix("RootDistanceMaxUSec=") {
+            let trimmed = v.trim();
+            if let Some(secs_str) = trimmed.strip_suffix('s')
+                && let Ok(secs) = secs_str.parse::<f64>()
+                && secs.is_finite()
+                && secs >= 0.0
+            {
+                root_dist_ms = Some((secs * 1000.0).ceil() as u64);
+            } else if let Ok(us) = trimmed.parse::<u64>() {
+                root_dist_ms = Some(us.div_ceil(1000));
+            }
+        }
+    }
+    if !synced {
+        return Err(GatewayError::ClockUnsynchronized(
+            "timedatectl reports NTPSynchronized=no".to_string(),
+        ));
+    }
+    let half_ms = root_dist_ms.ok_or_else(|| {
+        GatewayError::ClockUnsynchronized(
+            "timedatectl did not report a numeric RootDistanceMaxUSec bound".to_string(),
+        )
+    })?;
+    Ok(Some(half_ms))
+}
+
+impl ClockSource for SystemClock {
+    fn utc_interval(&self) -> Result<UtcInterval> {
+        let now_ms = Self::current_unix_ms()?;
+        match &self.mode {
+            SystemClockMode::HostNtp => Self::probe_host_ntp(now_ms),
+            SystemClockMode::SyncFile { path, max_age_ms } => {
+                Self::probe_sync_file(path, *max_age_ms, now_ms)
+            }
         }
     }
 }
 
-impl Default for SystemClock {
-    fn default() -> Self {
-        Self::new(0)
-    }
-}
-
-impl ClockSource for SystemClock {
-    fn utc_interval(&self) -> UtcInterval {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0);
-        UtcInterval::centered(now_ms, self.half_uncertainty_ms)
-    }
-}
-
-/// Deterministic clock for tests and fault injection (clock skew / wide uncertainty intervals).
+/// Deterministic clock for tests and fault injection (clock skew, wide uncertainty, sync loss).
 #[derive(Debug)]
 pub struct TestClock {
-    interval: Mutex<UtcInterval>,
+    state: Mutex<std::result::Result<UtcInterval, String>>,
 }
 
 impl TestClock {
     pub fn new(interval: UtcInterval) -> Self {
         Self {
-            interval: Mutex::new(interval),
+            state: Mutex::new(Ok(interval)),
         }
     }
 
     pub fn set(&self, interval: UtcInterval) {
-        *self.interval.lock().expect("test clock mutex") = interval;
+        *self.state.lock().expect("test clock mutex") = Ok(interval);
+    }
+
+    pub fn set_unsynchronized(&self, reason: impl Into<String>) {
+        *self.state.lock().expect("test clock mutex") = Err(reason.into());
     }
 
     pub fn advance_ms(&self, delta_ms: u64) {
-        let mut guard = self.interval.lock().expect("test clock mutex");
-        guard.lo_ms = guard.lo_ms.saturating_add(delta_ms);
-        guard.hi_ms = guard.hi_ms.saturating_add(delta_ms);
+        let mut guard = self.state.lock().expect("test clock mutex");
+        if let Ok(interval) = guard.as_mut() {
+            interval.lo_ms = interval.lo_ms.saturating_add(delta_ms);
+            interval.hi_ms = interval.hi_ms.saturating_add(delta_ms);
+        }
     }
 }
 
 impl ClockSource for TestClock {
-    fn utc_interval(&self) -> UtcInterval {
-        *self.interval.lock().expect("test clock mutex")
+    fn utc_interval(&self) -> Result<UtcInterval> {
+        match &*self.state.lock().expect("test clock mutex") {
+            Ok(interval) => Ok(*interval),
+            Err(reason) => Err(GatewayError::ClockUnsynchronized(reason.clone())),
+        }
     }
 }

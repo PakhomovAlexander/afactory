@@ -53,6 +53,23 @@ struct IngressAckBody<'a> {
 }
 
 #[derive(Debug, Serialize)]
+struct HorizonAckBody {
+    schema: &'static str,
+    host_wait_token: String,
+    deadline_anchor_utc_hi_ms: u64,
+    retention_until_utc_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct CallbackConsumeBody {
+    schema: &'static str,
+    host_wait_token: String,
+    callback_id: String,
+    consumed: bool,
+    newly_consumed: bool,
+}
+
+#[derive(Debug, Serialize)]
 struct CallbacksListBody {
     schema: &'static str,
     host_wait_token: String,
@@ -120,7 +137,7 @@ impl GatewayService {
         horizon: RetentionHorizon,
     ) -> Result<u64> {
         validate_wait_token(host_wait_token)?;
-        let retain_until = horizon.retain_until_utc_ms();
+        let retain_until = horizon.retain_until_utc_ms()?;
         let mut store = self.store.lock().expect("gateway store mutex");
         store.register_wait_token(
             host_wait_token,
@@ -154,9 +171,15 @@ impl GatewayService {
         store.list_uploads(host_wait_token)
     }
 
-    /// Prune expired callbacks, uploads, and `H_redelivery` entries using conservative `utc_lo_ms`.
+    /// Prune expired callbacks, uploads, and `H_redelivery` entries using conservative `utc_lo_ms`
+    /// after verifying that the host clock is synchronized and within `max_clock_width_ms`.
     pub fn prune_expired(&self) -> Result<usize> {
-        let interval = self.clock.utc_interval();
+        let interval = self.clock.utc_interval()?;
+        let _ = ContiguousWindow::from_interval(
+            interval,
+            self.config.max_clock_width_ms,
+            self.config.max_skew_ms,
+        )?;
         let mut store = self.store.lock().expect("gateway store mutex");
         store.prune_expired(interval.lo_ms)
     }
@@ -244,20 +267,40 @@ impl GatewayService {
             return self.handle_ingress(IngressKind::Upload, token, req);
         }
 
-        if let Some(rest) = req.path.strip_prefix("/v1/tokens/")
-            && let Some(token) = rest.strip_suffix("/callbacks")
-        {
-            if req.method != "GET" {
-                return Err(GatewayError::MethodNotAllowed);
+        if let Some(rest) = req.path.strip_prefix("/v1/tokens/") {
+            if let Some(token) = rest.strip_suffix("/horizon") {
+                if req.method != "POST" {
+                    return Err(GatewayError::MethodNotAllowed);
+                }
+                return self.handle_register_horizon(token, req);
             }
-            return self.handle_list_callbacks(token, req);
+            if let Some(token) = rest.strip_suffix("/callbacks") {
+                if req.method != "GET" {
+                    return Err(GatewayError::MethodNotAllowed);
+                }
+                return self.handle_list_callbacks(token, req);
+            }
+            if let Some((token, tail)) = rest.split_once("/callbacks/") {
+                if let Some(callback_id) = tail.strip_suffix("/consume") {
+                    if req.method != "POST" {
+                        return Err(GatewayError::MethodNotAllowed);
+                    }
+                    return self.handle_consume_callback(token, callback_id, req);
+                }
+                if !tail.is_empty() && !tail.contains('/') {
+                    if req.method != "GET" {
+                        return Err(GatewayError::MethodNotAllowed);
+                    }
+                    return self.handle_get_callback_payload(token, tail, req);
+                }
+            }
         }
 
         Err(GatewayError::NotFound)
     }
 
     fn handle_healthz(&self, req: &HttpRequest) -> Result<(HttpResponse, AuditEvent)> {
-        let interval = self.clock.utc_interval();
+        let interval = self.clock.utc_interval()?;
         let window = ContiguousWindow::from_interval(
             interval,
             self.config.max_clock_width_ms,
@@ -437,12 +480,137 @@ impl GatewayService {
         Ok((resp, audit))
     }
 
+    fn handle_register_horizon(
+        &self,
+        host_wait_token: &str,
+        req: &HttpRequest,
+    ) -> Result<(HttpResponse, AuditEvent)> {
+        validate_wait_token(host_wait_token)?;
+        let delivery_id = req.header(HEADER_DELIVERY_ID);
+        if let Some(id) = delivery_id {
+            validate_delivery_id(id)?;
+        }
+        let _ = self.authenticate_signed_request(req, delivery_id)?;
+
+        let horizon: RetentionHorizon = serde_json::from_slice(&req.body).map_err(|err| {
+            GatewayError::BadRequest(format!("invalid retention horizon JSON: {err}"))
+        })?;
+        let retention_until_utc_ms = self.register_wait_token(host_wait_token, horizon)?;
+
+        let body = serde_json::to_vec(&HorizonAckBody {
+            schema: "af-gateway/horizon@1",
+            host_wait_token: host_wait_token.to_string(),
+            deadline_anchor_utc_hi_ms: horizon.deadline_anchor_utc_hi_ms,
+            retention_until_utc_ms,
+        })
+        .expect("HorizonAckBody serialization is infallible");
+
+        let resp = HttpResponse::json(200, "OK", body);
+        let audit = AuditEvent {
+            method: req.method.clone(),
+            path: redact_line(&req.path),
+            host_wait_token: Some(redact_token(host_wait_token)),
+            status: 200,
+            replayed: false,
+            h_redelivery: None,
+            headers: redact_headers(&req.headers),
+            detail: "registered wait token retention horizon".to_string(),
+        };
+        Ok((resp, audit))
+    }
+
+    fn handle_get_callback_payload(
+        &self,
+        host_wait_token: &str,
+        callback_id: &str,
+        req: &HttpRequest,
+    ) -> Result<(HttpResponse, AuditEvent)> {
+        validate_wait_token(host_wait_token)?;
+        validate_delivery_id(callback_id)?;
+        let delivery_id = req.header(HEADER_DELIVERY_ID);
+        if let Some(id) = delivery_id {
+            validate_delivery_id(id)?;
+        }
+        let _ = self.authenticate_signed_request(req, delivery_id)?;
+
+        let callback = {
+            let store = self.store.lock().expect("gateway store mutex");
+            store.get_buffered_callback(host_wait_token, callback_id)?
+        };
+        let Some(cb) = callback else {
+            return Err(GatewayError::NotFound);
+        };
+
+        let resp = HttpResponse {
+            status: 200,
+            reason: "OK",
+            content_type: cb.content_type,
+            body: cb.payload,
+        };
+        let audit = AuditEvent {
+            method: req.method.clone(),
+            path: redact_line(&req.path),
+            host_wait_token: Some(redact_token(host_wait_token)),
+            status: 200,
+            replayed: false,
+            h_redelivery: Some(format!("sha256:{}", cb.h_redelivery)),
+            headers: redact_headers(&req.headers),
+            detail: "delivered buffered callback payload".to_string(),
+        };
+        Ok((resp, audit))
+    }
+
+    fn handle_consume_callback(
+        &self,
+        host_wait_token: &str,
+        callback_id: &str,
+        req: &HttpRequest,
+    ) -> Result<(HttpResponse, AuditEvent)> {
+        validate_wait_token(host_wait_token)?;
+        validate_delivery_id(callback_id)?;
+        let delivery_id = req.header(HEADER_DELIVERY_ID);
+        if let Some(id) = delivery_id {
+            validate_delivery_id(id)?;
+        }
+        let _ = self.authenticate_signed_request(req, delivery_id)?;
+
+        let consumed_state = {
+            let mut store = self.store.lock().expect("gateway store mutex");
+            store.mark_token_callback_consumed(host_wait_token, callback_id)?
+        };
+        let Some(newly_consumed) = consumed_state else {
+            return Err(GatewayError::NotFound);
+        };
+
+        let body = serde_json::to_vec(&CallbackConsumeBody {
+            schema: "af-gateway/callback-consume@1",
+            host_wait_token: host_wait_token.to_string(),
+            callback_id: callback_id.to_string(),
+            consumed: true,
+            newly_consumed,
+        })
+        .expect("CallbackConsumeBody serialization is infallible");
+
+        let resp = HttpResponse::json(200, "OK", body);
+        let audit = AuditEvent {
+            method: req.method.clone(),
+            path: redact_line(&req.path),
+            host_wait_token: Some(redact_token(host_wait_token)),
+            status: 200,
+            replayed: !newly_consumed,
+            h_redelivery: None,
+            headers: redact_headers(&req.headers),
+            detail: "marked buffered callback consumed".to_string(),
+        };
+        Ok((resp, audit))
+    }
+
     fn authenticate_signed_request(
         &self,
         req: &HttpRequest,
         delivery_id: Option<&str>,
     ) -> Result<(crate::clock::UtcInterval, u64, String)> {
-        let interval = self.clock.utc_interval();
+        let interval = self.clock.utc_interval()?;
         let window = ContiguousWindow::from_interval(
             interval,
             self.config.max_clock_width_ms,

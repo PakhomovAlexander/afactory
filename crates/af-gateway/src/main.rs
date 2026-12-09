@@ -37,9 +37,13 @@ struct Cli {
     /// Maximum tolerated signed ingress timestamp skew in milliseconds.
     #[arg(long, default_value_t = DEFAULT_MAX_SKEW_MS)]
     max_skew_ms: u64,
-    /// Conservative symmetric half-width uncertainty (ms) for the system clock.
-    #[arg(long, default_value_t = 0)]
-    clock_half_uncertainty_ms: u64,
+    /// Optional path to a host-maintained JSON clock sync status file; when omitted, live host
+    /// NTP synchronization (`chronyc`/`timedatectl`) is queried and fails closed if unavailable.
+    #[arg(long)]
+    clock_sync_file: Option<PathBuf>,
+    /// Maximum age (ms) tolerated for `--clock-sync-file` observations before failing closed.
+    #[arg(long, default_value_t = 30_000)]
+    clock_sync_max_age_ms: u64,
     /// Maximum webhook request body size in bytes.
     #[arg(long, default_value_t = DEFAULT_MAX_WEBHOOK_BYTES)]
     max_webhook_bytes: usize,
@@ -68,7 +72,10 @@ fn run(cli: Cli) -> Result<(), String> {
     config.validate().map_err(|e| e.to_string())?;
 
     let store = GatewayStore::open(&cli.db).map_err(|e| e.to_string())?;
-    let clock = Arc::new(SystemClock::new(cli.clock_half_uncertainty_ms));
+    let clock = match cli.clock_sync_file {
+        Some(path) => Arc::new(SystemClock::from_sync_file(path, cli.clock_sync_max_age_ms)),
+        None => Arc::new(SystemClock::host_ntp()),
+    };
     let service = GatewayService::new(config, clock, store).map_err(|e| e.to_string())?;
     let server = GatewayServer::bind(cli.bind, service).map_err(|e| e.to_string())?;
     eprintln!("af-gateway listening on {}", server.local_addr());

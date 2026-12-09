@@ -26,6 +26,8 @@ pub enum GatewayError {
         width_ms: u64,
         max_clock_width_ms: u64,
     },
+    #[error("host clock is unsynchronized or uncertainty bound is unavailable: {0}")]
+    ClockUnsynchronized(String),
     #[error(
         "signed ingress timestamp {timestamp_ms} ms falls outside contiguous window [{window_lo_ms}, {window_hi_ms}]"
     )]
@@ -76,7 +78,9 @@ impl GatewayError {
             Self::RedeliveryConflict => (409, "Conflict"),
             Self::PayloadTooLarge { .. } => (413, "Payload Too Large"),
             Self::HeadersTooLarge { .. } => (431, "Request Header Fields Too Large"),
-            Self::ClockWidthExceeded { .. } => (503, "Service Unavailable"),
+            Self::ClockWidthExceeded { .. } | Self::ClockUnsynchronized(_) => {
+                (503, "Service Unavailable")
+            }
             Self::InvalidConfig(_) | Self::UnrecognizedStore | Self::Io(_) | Self::Sqlite(_) => {
                 (500, "Internal Server Error")
             }
@@ -92,6 +96,7 @@ impl GatewayError {
             Self::InvalidDeliveryId => "invalid_delivery_id",
             Self::Unauthorized(_) => "unauthorized",
             Self::ClockWidthExceeded { .. } => "clock_width_exceeded",
+            Self::ClockUnsynchronized(_) => "clock_unsynchronized",
             Self::TimestampOutOfWindow { .. } => "timestamp_out_of_window",
             Self::HeadersTooLarge { .. } => "headers_too_large",
             Self::PayloadTooLarge { .. } => "payload_too_large",
