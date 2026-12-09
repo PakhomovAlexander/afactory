@@ -387,15 +387,24 @@ impl ClockSource for SystemClock {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CachedSample {
+    interval: UtcInterval,
+    observed_mono: std::time::Instant,
+    observed_wall_ms: u64,
+}
+
 /// Non-blocking cached clock wrapper driven by a background refresher thread so the async
 /// HTTP reactor never blocks on synchronous OS clock probes.
 ///
-/// Fails closed with `ClockUnsynchronized` when no fresh sample is available or when the
-/// last probe exceeded `max_age_ms`.
+/// Fails closed with `ClockUnsynchronized` when no fresh sample is available, when the
+/// last probe exceeded `max_age_ms`, or when a host suspend / wall-clock discontinuity is
+/// detected between monotonic and wall-clock elapsed time.
 pub struct CachedClock {
-    sample: std::sync::Arc<Mutex<std::result::Result<(UtcInterval, std::time::Instant), String>>>,
+    sample: std::sync::Arc<Mutex<std::result::Result<CachedSample, String>>>,
     max_age_ms: u64,
     max_slew_ppm: u64,
+    max_discontinuity_ms: u64,
 }
 
 impl CachedClock {
@@ -408,11 +417,15 @@ impl CachedClock {
         max_slew_ppm: u64,
         shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> std::sync::Arc<Self> {
-        let initial = match inner.utc_interval() {
-            Ok(iv) => Ok((iv, std::time::Instant::now())),
-            Err(err) => Err(err.to_string()),
+        let capture = move || match (inner.utc_interval(), SystemClock::current_unix_ms()) {
+            (Ok(interval), Ok(observed_wall_ms)) => Ok(CachedSample {
+                interval,
+                observed_mono: std::time::Instant::now(),
+                observed_wall_ms,
+            }),
+            (Err(err), _) | (_, Err(err)) => Err(err.to_string()),
         };
-        let sample = std::sync::Arc::new(Mutex::new(initial));
+        let sample = std::sync::Arc::new(Mutex::new(capture()));
         let bg_sample = std::sync::Arc::clone(&sample);
         std::thread::spawn(move || {
             while !shutdown.load(std::sync::atomic::Ordering::Acquire) {
@@ -420,10 +433,7 @@ impl CachedClock {
                 if shutdown.load(std::sync::atomic::Ordering::Acquire) {
                     break;
                 }
-                let next = match inner.utc_interval() {
-                    Ok(iv) => Ok((iv, std::time::Instant::now())),
-                    Err(err) => Err(err.to_string()),
-                };
+                let next = capture();
                 if let Ok(mut guard) = bg_sample.lock() {
                     *guard = next;
                 }
@@ -433,7 +443,42 @@ impl CachedClock {
             sample,
             max_age_ms,
             max_slew_ppm,
+            max_discontinuity_ms: 1_000,
         })
+    }
+
+    /// Evaluate a cached sample against explicit monotonic and wall-clock observations,
+    /// failing closed on staleness, backward wall jumps, or suspend discontinuities.
+    pub fn evaluate_sample(
+        interval: UtcInterval,
+        observed_wall_ms: u64,
+        mono_age_ms: u64,
+        now_wall_ms: u64,
+        max_age_ms: u64,
+        max_slew_ppm: u64,
+        max_discontinuity_ms: u64,
+    ) -> Result<UtcInterval> {
+        let Some(wall_age_ms) = now_wall_ms.checked_sub(observed_wall_ms) else {
+            return Err(GatewayError::ClockUnsynchronized(
+                "wall clock moved backward since last synchronization sample".to_string(),
+            ));
+        };
+        if wall_age_ms.abs_diff(mono_age_ms) > max_discontinuity_ms {
+            return Err(GatewayError::ClockUnsynchronized(format!(
+                "clock discontinuity or host suspend detected (wall_age_ms={wall_age_ms}, mono_age_ms={mono_age_ms})"
+            )));
+        }
+        let age_ms = mono_age_ms.max(wall_age_ms);
+        if age_ms > max_age_ms {
+            return Err(GatewayError::ClockUnsynchronized(format!(
+                "cached clock sample is stale ({age_ms} ms > {max_age_ms} ms)"
+            )));
+        }
+        let slew = err_local_ms(age_ms, max_slew_ppm).unwrap_or(u64::MAX);
+        Ok(UtcInterval::new(
+            interval.lo_ms.saturating_add(age_ms).saturating_sub(slew),
+            interval.hi_ms.saturating_add(age_ms).saturating_add(slew),
+        ))
     }
 }
 
@@ -444,19 +489,19 @@ impl ClockSource for CachedClock {
         })?;
         match &*guard {
             Err(reason) => Err(GatewayError::ClockUnsynchronized(reason.clone())),
-            Ok((interval, observed_at)) => {
-                let age_ms = u64::try_from(observed_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-                if age_ms > self.max_age_ms {
-                    return Err(GatewayError::ClockUnsynchronized(format!(
-                        "cached clock sample is stale ({age_ms} ms > {} ms)",
-                        self.max_age_ms
-                    )));
-                }
-                let slew = err_local_ms(age_ms, self.max_slew_ppm).unwrap_or(u64::MAX);
-                Ok(UtcInterval::new(
-                    interval.lo_ms.saturating_add(age_ms).saturating_sub(slew),
-                    interval.hi_ms.saturating_add(age_ms).saturating_add(slew),
-                ))
+            Ok(sample) => {
+                let mono_age_ms =
+                    u64::try_from(sample.observed_mono.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let now_wall_ms = SystemClock::current_unix_ms()?;
+                Self::evaluate_sample(
+                    sample.interval,
+                    sample.observed_wall_ms,
+                    mono_age_ms,
+                    now_wall_ms,
+                    self.max_age_ms,
+                    self.max_slew_ppm,
+                    self.max_discontinuity_ms,
+                )
             }
         }
     }

@@ -525,7 +525,15 @@ impl GatewayStore {
             params![cutoff],
         )?;
         removed += tx.execute(
-            "DELETE FROM wait_tokens WHERE retention_until_utc_ms < ?1",
+            "DELETE FROM wait_tokens
+             WHERE retention_until_utc_ms < ?1
+               AND host_wait_token NOT IN (
+                   SELECT host_wait_token FROM buffered_callbacks
+                   UNION
+                   SELECT host_wait_token FROM uploads
+                   UNION
+                   SELECT host_wait_token FROM redeliveries
+               )",
             params![cutoff],
         )?;
         tx.commit()?;

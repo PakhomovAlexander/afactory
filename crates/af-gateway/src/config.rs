@@ -80,6 +80,11 @@ impl fmt::Debug for GatewayConfig {
 
 impl GatewayConfig {
     /// Construct a configuration with distinct ingress and runtime signing secrets and safe defaults.
+    pub fn new(signing_secret: impl Into<String>, runtime_secret: impl Into<String>) -> Self {
+        Self::with_secrets(signing_secret, runtime_secret)
+    }
+
+    /// Construct a configuration with distinct ingress and runtime signing secrets and safe defaults.
     pub fn with_secrets(
         signing_secret: impl Into<String>,
         runtime_secret: impl Into<String>,
@@ -99,14 +104,6 @@ impl GatewayConfig {
         }
     }
 
-    /// Construct a configuration with the given ingress secret and a distinct derived default
-    /// runtime secret (tests/callers should prefer `with_secrets` in production).
-    pub fn new(signing_secret: impl Into<String>) -> Self {
-        let s = signing_secret.into();
-        let runtime = format!("runtime:{s}");
-        Self::with_secrets(s, runtime)
-    }
-
     /// Enforce invariants so the gateway fails closed on unsafe limits.
     pub fn validate(&self) -> Result<()> {
         if self.signing_secret.len() < 16 {
@@ -119,9 +116,13 @@ impl GatewayConfig {
                 "runtime_secret must be at least 16 bytes".to_string(),
             ));
         }
-        if self.runtime_secret == self.signing_secret {
+        if self.runtime_secret == self.signing_secret
+            || self.runtime_secret.contains(&self.signing_secret)
+            || self.signing_secret.contains(&self.runtime_secret)
+        {
             return Err(GatewayError::InvalidConfig(
-                "runtime_secret must be distinct from signing_secret".to_string(),
+                "runtime_secret must be independently supplied and distinct from signing_secret"
+                    .to_string(),
             ));
         }
         if self.max_slew_ppm >= 1_000_000 {

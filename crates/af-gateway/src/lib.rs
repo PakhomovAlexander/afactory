@@ -50,13 +50,19 @@ mod tests {
 
     #[test]
     fn config_rejects_invalid_clock_width_and_short_secret() {
-        let short = GatewayConfig::new("too-short");
+        let short = GatewayConfig::new("too-short", "independent-runtime-secret-01234");
         assert!(matches!(
             short.validate(),
             Err(GatewayError::InvalidConfig(_))
         ));
 
-        let mut wide = GatewayConfig::new("0123456789abcdef");
+        let derived = GatewayConfig::new("0123456789abcdef", "runtime:0123456789abcdef");
+        assert!(matches!(
+            derived.validate(),
+            Err(GatewayError::InvalidConfig(_))
+        ));
+
+        let mut wide = GatewayConfig::new("0123456789abcdef", "fedcba9876543210");
         wide.max_clock_width_ms = 50_000;
         wide.max_skew_ms = 10_000;
         assert!(matches!(
@@ -65,8 +71,34 @@ mod tests {
         ));
 
         // deny_unknown_fields rejects unexpected keys in JSON config.
-        let bad_json = r#"{"signing_secret":"0123456789abcdef","unknown_field":1}"#;
+        let bad_json = r#"{"signing_secret":"0123456789abcdef","runtime_secret":"fedcba9876543210","unknown_field":1}"#;
         assert!(serde_json::from_str::<GatewayConfig>(bad_json).is_err());
+    }
+
+    #[test]
+    fn cached_clock_fails_closed_on_host_suspend_and_backward_wall_jump() {
+        let base = UtcInterval::new(1_000_000, 1_000_100);
+        // Normal 500ms advance succeeds.
+        let ok =
+            CachedClock::evaluate_sample(base, 1_000_050, 500, 1_000_550, 30_000, 100_500, 1_000)
+                .expect("normal advance");
+        assert!(ok.lo_ms <= 1_000_500 && ok.hi_ms >= 1_000_600);
+
+        // Simulated host suspend: mono advanced 500ms while wall advanced 60_000ms -> fail closed!
+        let suspended =
+            CachedClock::evaluate_sample(base, 1_000_050, 500, 1_060_050, 30_000, 100_500, 1_000);
+        assert!(matches!(
+            suspended,
+            Err(GatewayError::ClockUnsynchronized(_))
+        ));
+
+        // Backward wall jump -> fail closed!
+        let backward =
+            CachedClock::evaluate_sample(base, 1_000_050, 100, 999_000, 30_000, 100_500, 1_000);
+        assert!(matches!(
+            backward,
+            Err(GatewayError::ClockUnsynchronized(_))
+        ));
     }
 
     #[test]
