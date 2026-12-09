@@ -146,6 +146,11 @@ jobs:
           make fmt lint base-check
           python3 scripts/ci-step.py --stage release cli-smoke cargo run --locked --bin af -- --version
           python3 scripts/ci-step.py --stage release release-smoke bash scripts/release-smoke.sh target/debug/af
+      - name: Release contract tests under AF sandbox conditions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I scripts/run-sandbox-release-contract.py
       - name: Save sccache cache
         if: always() && !cancelled()
         uses: ./.github/actions/sccache-cache

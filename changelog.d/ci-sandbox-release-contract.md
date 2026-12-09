@@ -1,0 +1,1 @@
+- Run `scripts/test-release-contract.py` under AF-sandbox conditions (`umask 077`, `.git`-less copied tree) in CI `validation / base` via `scripts/run-sandbox-release-contract.py` (#1348).

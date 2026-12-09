@@ -125,6 +125,16 @@ sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())
                 finally:
                     os.umask(previous)
 
+    def test_validate_runs_release_contract_tests_under_sandbox_conditions(self):
+        validate = (ROOT / '.github/workflows/validate.yml').read_text()
+        jobs = workflow_text.jobs(validate)
+        sandbox_steps = [step for step in workflow_text.steps(jobs['base'])
+                         if 'scripts/run-sandbox-release-contract.py' in '\n'.join(step)]
+        self.assertEqual(len(sandbox_steps), 1, 'validate.yml base job must run sandboxed release-contract tests')
+        runner = (ROOT / 'scripts/run-sandbox-release-contract.py').read_text()
+        self.assertIn('os.umask(0o077)', runner)
+        self.assertIn("'.git'", runner)
+
     def test_only_resolved_releases_request_exact_harness_validation(self):
         workflows = ROOT / '.github/workflows'
         validate = (workflows / 'validate.yml').read_text()
