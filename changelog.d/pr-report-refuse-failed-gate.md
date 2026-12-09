@@ -1,0 +1,1 @@
+- Refuse PR descriptions in `scripts/check-pr-report.py` whose `af task report` final round or Receipt reports a failed gate, non-passing outcome, or unresolved blocker/major findings (#1347).

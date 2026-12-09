@@ -194,6 +194,21 @@ def main():
 
     passing = {
         'the renderer fixture': event(description(BLOCK)),
+        'multi-round recovery after failed gate': event(description(BLOCK.replace(
+            rows[0] + '\n',
+            '| 1 | pagination-cli | finished/gate_failed/check_failed | gate failed | 0 | 1.0s |\n'
+            + '| 2 | pagination-cli | finished/verified | 1 minor | 0 | 1.9s |\n'))),
+        'passing Receipt summary': event(description(BLOCK.replace(
+            '### af task report\n\n',
+            '### af task report\n\n#### Receipt\nOutcome: finished/verified\n'
+            'Checks: 2 passed, 0 failed, 0 skipped\n'
+            'Unresolved findings: 0 blocker, 0 major, 1 minor\n\n'))),
+        'verified Task with historical findings resolved': event(description(
+            with_row(cells_with(3, '1 major')).replace(
+                '### af task report\n\n',
+                '### af task report\n\n#### Receipt\nOutcome: finished/verified\n'
+                'Checks: 2 passed, 0 failed, 0 skipped\n'
+                'Unresolved findings: 0 blocker, 0 major, 0 minor\n\n'))),
         'CRLF line endings': event(description(BLOCK).replace('\n', '\r\n')),
         'a Dependabot pull request without a block': event('Bumps serde.', 'dependabot[bot]'),
         'a release pull request without a block': event(None, branch='release/0.12.0'),
@@ -389,6 +404,44 @@ def main():
             cells_with(0, '<!--x-->')))), 'has an empty Round cell'),
         'an Outcome cell holding only an open comment': (event(description(with_row(
             cells_with(2, '<!-- verified')))), 'has an empty Outcome cell'),
+        # Issue #1347: failed gates, non-passing outcomes, and blocking findings must fail CI.
+        'final round with gate_failed outcome': (event(description(with_row(
+            cells_with(2, 'finished/gate_failed/check_failed')))),
+            'final round of the af task report did not pass'),
+        'final round with provider_failed outcome': (event(description(with_row(
+            cells_with(2, 'finished/provider_failed/provider_network')))),
+            'final round of the af task report did not pass'),
+        'final round with waiting phase': (event(description(with_row(
+            cells_with(2, 'waiting')))),
+            'final round of the af task report did not pass'),
+        'final round with changes_requested outcome': (event(description(with_row(
+            cells_with(2, 'finished/changes_requested/reviewer_findings')))),
+            'final round of the af task report did not pass'),
+        'final round with gate failed findings cell': (event(description(with_row(
+            cells_with(3, 'gate failed')))),
+            'reports a failed gate'),
+        'Receipt with multi-Task mixed outcome': (event(description(BLOCK.replace(
+            '### af task report\n\n',
+            '### af task report\n\n#### Receipt\nOutcome: finished/verified, planned\n'
+            'Checks: 2 passed, 0 failed, 0 skipped\n\n'))),
+            'Receipt reports a non-passing outcome'),
+        'Receipt with failed outcome and checks': (event(description(BLOCK.replace(
+            '### af task report\n\n',
+            '### af task report\n\n#### Receipt\nOutcome: finished/gate_failed/check_failed\n'
+            'Checks: 1 passed, 1 failed, 0 skipped\n\n'))),
+            'Receipt reports failed checks'),
+        'Receipt with unresolved major finding': (event(description(BLOCK.replace(
+            '### af task report\n\n',
+            '### af task report\n\n#### Receipt\nOutcome: finished/verified\n'
+            'Checks: 2 passed, 0 failed, 0 skipped\n'
+            'Unresolved findings: 0 blocker, 1 major, 0 minor\n\n'))),
+            'Receipt reports unresolved blocking/major findings'),
+        'Receipt after round table with failed checks': (event(description(BLOCK.replace(
+            '<!-- /af-task-report -->',
+            '\n#### Receipt\nOutcome: finished/gate_failed/check_failed\n'
+            'Checks: 1 passed, 1 failed, 0 skipped\n'
+            'Unresolved findings: 0 blocker, 1 major, 0 minor\n<!-- /af-task-report -->'))),
+            'Receipt reports failed checks'),
         'a separator of the wrong width': (event(description(BLOCK.replace(
             separator, separator.replace('| ---: ', '', 1)))),
             'separator row has 5 cells, but the header has 6'),
