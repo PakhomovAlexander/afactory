@@ -1,0 +1,733 @@
+//! Integration tests for Stage 5C isolated async `crates/af-gateway`.
+
+use af_gateway::auth::{
+    HEADER_DELIVERY_ID, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, IngressKind, compute_h_redelivery,
+    sha256_hex, sign_request,
+};
+use af_gateway::clock::{ContiguousWindow, RetentionHorizon, TestClock, UtcInterval, err_local_ms};
+use af_gateway::config::GatewayConfig;
+use af_gateway::http::HttpRequest;
+use af_gateway::redact::{REDACTED_VALUE, redact_diagnostic_bytes, redact_headers};
+use af_gateway::server::GatewayServer;
+use af_gateway::service::GatewayService;
+use af_gateway::store::GatewayStore;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+const TEST_SECRET: &str = "test-gateway-hmac-secret-0123456789";
+
+fn test_config() -> GatewayConfig {
+    let mut cfg = GatewayConfig::new(TEST_SECRET);
+    cfg.max_clock_width_ms = 2_000;
+    cfg.max_skew_ms = 30_000;
+    cfg.max_header_bytes = 2_048;
+    cfg.max_webhook_bytes = 1_024;
+    cfg.max_upload_bytes = 4_096;
+    cfg
+}
+
+fn send_raw_http(addr: SocketAddr, raw: &[u8]) -> (u16, String, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).expect("connect to af-gateway");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("set write timeout");
+    stream.write_all(raw).expect("write HTTP request");
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).expect("read HTTP response");
+    let head_end = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("valid HTTP response head");
+    let head = std::str::from_utf8(&resp[..head_end]).expect("UTF-8 response headers");
+    let body = resp[head_end + 4..].to_vec();
+    let status = head
+        .lines()
+        .next()
+        .expect("status line")
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse::<u16>()
+        .expect("numeric status code");
+    (status, head.to_string(), body)
+}
+
+fn build_signed_request_bytes(
+    method: &str,
+    path: &str,
+    ts_ms: u64,
+    delivery_id: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> Vec<u8> {
+    let sig = sign_request(TEST_SECRET, method, path, ts_ms, delivery_id, body);
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{HEADER_TIMESTAMP_MS}: {ts_ms}\r\n{HEADER_SIGNATURE}: {sig}\r\n",
+        body.len()
+    );
+    if let Some(id) = delivery_id {
+        head.push_str(&format!("{HEADER_DELIVERY_ID}: {id}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    let mut raw = head.into_bytes();
+    raw.extend_from_slice(body);
+    raw
+}
+
+#[test]
+fn bounded_clock_width_and_contiguous_window_validation() {
+    // Host UTC interval [100_000, 101_500] has width 1_500 <= max_clock_width_ms (2_000).
+    // With max_skew_ms = 30_000:
+    //   window.lo_ms = 101_500 - 30_000 = 71_500
+    //   window.hi_ms = 100_000 + 30_000 = 130_000
+    let clock = Arc::new(TestClock::new(UtcInterval::new(100_000, 101_500)));
+    let store = GatewayStore::open_in_memory().expect("in-memory store");
+    let service = GatewayService::new(test_config(), clock.clone(), store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    let window = ContiguousWindow::from_interval(UtcInterval::new(100_000, 101_500), 2_000, 30_000)
+        .expect("valid window");
+    assert_eq!(window.lo_ms, 71_500);
+    assert_eq!(window.hi_ms, 130_000);
+
+    // 1. Exact lower and upper boundary timestamps succeed.
+    let path = "/v1/webhooks/wait_tok_1";
+    let body = br#"{"event":"ready"}"#;
+    let (status_lo, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes("POST", path, window.lo_ms, Some("del-lo"), &[], body),
+    );
+    assert_eq!(status_lo, 202);
+
+    let (status_hi, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes("POST", path, window.hi_ms, Some("del-hi"), &[], body),
+    );
+    assert_eq!(status_hi, 202);
+
+    // 2. Timestamp 1ms too old is rejected with 401 and no side effect.
+    let (status_old, _, body_old) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            path,
+            window.lo_ms - 1,
+            Some("del-old"),
+            &[],
+            br#"{"event":"stale"}"#,
+        ),
+    );
+    assert_eq!(status_old, 401);
+    let err_old: serde_json::Value = serde_json::from_slice(&body_old).expect("json error");
+    assert_eq!(err_old["code"], "timestamp_out_of_window");
+
+    // 3. Timestamp 1ms too far in the future is rejected with 401 and no side effect.
+    let (status_future, _, body_future) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            path,
+            window.hi_ms + 1,
+            Some("del-future"),
+            &[],
+            br#"{"event":"future"}"#,
+        ),
+    );
+    assert_eq!(status_future, 401);
+    let err_future: serde_json::Value = serde_json::from_slice(&body_future).expect("json error");
+    assert_eq!(err_future["code"], "timestamp_out_of_window");
+
+    // 4. Widening host clock uncertainty beyond max_clock_width_ms (2_001 > 2_000) fails closed with 503.
+    clock.set(UtcInterval::new(100_000, 102_001));
+    let (status_wide, _, body_wide) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            path,
+            101_000,
+            Some("del-wide"),
+            &[],
+            br#"{"event":"wide"}"#,
+        ),
+    );
+    assert_eq!(status_wide, 503);
+    let err_wide: serde_json::Value = serde_json::from_slice(&body_wide).expect("json error");
+    assert_eq!(err_wide["code"], "clock_width_exceeded");
+
+    // /healthz also fails closed with 503 while clock uncertainty exceeds max_clock_width_ms.
+    let (health_status, _, _) =
+        send_raw_http(addr, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!(health_status, 503);
+
+    // Inverted clock interval also fails closed with 503.
+    clock.set(UtcInterval::new(105_000, 100_000));
+    let (inv_status, _, _) =
+        send_raw_http(addr, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!(inv_status, 503);
+
+    // Only the two valid boundary deliveries were committed.
+    assert_eq!(service.store_counts().expect("counts").callbacks, 2);
+
+    handle.shutdown().expect("clean shutdown");
+}
+
+#[test]
+fn h_redelivery_idempotency_across_restart_and_conflict_detection() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("gateway.sqlite");
+    let clock = Arc::new(TestClock::new(UtcInterval::new(500_000, 500_500)));
+
+    let webhook_path = "/v1/webhooks/tok_durable_1";
+    let webhook_body = br#"{"status":"completed","artifact":"sha256:abc"}"#;
+    let upload_path = "/v1/uploads/tok_durable_1";
+    let upload_body = b"binary-upload-payload-0123456789";
+
+    let (first_wh_status, first_wh_body, first_up_status, first_up_body);
+    {
+        let store = GatewayStore::open(&db_path).expect("open sqlite store");
+        let service = GatewayService::new(test_config(), clock.clone(), store).expect("service");
+        let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+            .expect("bind")
+            .spawn()
+            .expect("spawn");
+        let addr = handle.local_addr();
+
+        // First webhook delivery.
+        let (st1, _, b1) = send_raw_http(
+            addr,
+            &build_signed_request_bytes(
+                "POST",
+                webhook_path,
+                500_100,
+                Some("wh-delivery-42"),
+                &[],
+                webhook_body,
+            ),
+        );
+        assert_eq!(st1, 202);
+        first_wh_status = st1;
+        first_wh_body = b1;
+
+        // Duplicate webhook delivery signed 5 seconds later within W -> exact byte-for-byte identical response.
+        clock.advance_ms(5_000);
+        let (st2, _, b2) = send_raw_http(
+            addr,
+            &build_signed_request_bytes(
+                "POST",
+                webhook_path,
+                505_100,
+                Some("wh-delivery-42"),
+                &[],
+                webhook_body,
+            ),
+        );
+        assert_eq!(st2, first_wh_status);
+        assert_eq!(b2, first_wh_body);
+
+        // Same delivery ID with a DIFFERENT payload -> 409 Conflict (no duplicate side effect).
+        let (st_conflict, _, b_conflict) = send_raw_http(
+            addr,
+            &build_signed_request_bytes(
+                "POST",
+                webhook_path,
+                505_200,
+                Some("wh-delivery-42"),
+                &[],
+                br#"{"status":"tampered"}"#,
+            ),
+        );
+        assert_eq!(st_conflict, 409);
+        let err: serde_json::Value = serde_json::from_slice(&b_conflict).expect("json");
+        assert_eq!(err["code"], "redelivery_conflict");
+
+        // First upload delivery (without explicit delivery ID -> content-addressed H_redelivery).
+        let (up1, _, ub1) = send_raw_http(
+            addr,
+            &build_signed_request_bytes("POST", upload_path, 505_100, None, &[], upload_body),
+        );
+        assert_eq!(up1, 201);
+        first_up_status = up1;
+        first_up_body = ub1;
+
+        let counts = service.store_counts().expect("counts");
+        assert_eq!(counts.callbacks, 1);
+        assert_eq!(counts.uploads, 1);
+        assert_eq!(counts.redeliveries, 2);
+
+        handle.shutdown().expect("shutdown first instance");
+    }
+
+    // Reopen the durable SQLite store after daemon restart and replay both deliveries.
+    {
+        clock.advance_ms(2_000);
+        let store = GatewayStore::open(&db_path).expect("reopen sqlite store");
+        let service = GatewayService::new(test_config(), clock.clone(), store).expect("service");
+        let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+            .expect("bind")
+            .spawn()
+            .expect("spawn");
+        let addr = handle.local_addr();
+
+        let (st_replayed_wh, _, b_replayed_wh) = send_raw_http(
+            addr,
+            &build_signed_request_bytes(
+                "POST",
+                webhook_path,
+                507_100,
+                Some("wh-delivery-42"),
+                &[],
+                webhook_body,
+            ),
+        );
+        assert_eq!(st_replayed_wh, first_wh_status);
+        assert_eq!(b_replayed_wh, first_wh_body);
+
+        let (st_replayed_up, _, b_replayed_up) = send_raw_http(
+            addr,
+            &build_signed_request_bytes("POST", upload_path, 507_100, None, &[], upload_body),
+        );
+        assert_eq!(st_replayed_up, first_up_status);
+        assert_eq!(b_replayed_up, first_up_body);
+
+        let counts = service.store_counts().expect("counts after restart");
+        assert_eq!(counts.callbacks, 1);
+        assert_eq!(counts.uploads, 1);
+        assert_eq!(counts.redeliveries, 2);
+
+        // Verify H_redelivery matches canonical formula.
+        let expected_h = compute_h_redelivery(
+            IngressKind::Webhook,
+            "tok_durable_1",
+            Some("wh-delivery-42"),
+            &sha256_hex(webhook_body),
+        );
+        let ack: serde_json::Value = serde_json::from_slice(&b_replayed_wh).expect("ack json");
+        assert_eq!(ack["h_redelivery"], format!("sha256:{expected_h}"));
+
+        handle.shutdown().expect("shutdown second instance");
+    }
+}
+
+#[test]
+fn early_callback_buffering_and_retention_horizon() {
+    let clock = Arc::new(TestClock::new(UtcInterval::new(1_000_000, 1_000_200)));
+    let store = GatewayStore::open_in_memory().expect("store");
+    let mut cfg = test_config();
+    cfg.default_early_buffer_ms = 10_000;
+    let service = GatewayService::new(cfg, clock.clone(), store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    // Early webhook arrives BEFORE wait_token is registered.
+    let (st, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            "/v1/webhooks/early_tok_9",
+            1_000_100,
+            Some("early-1"),
+            &[],
+            br#"{"phase":"early"}"#,
+        ),
+    );
+    assert_eq!(st, 202);
+
+    // Register wait token with exact LANGUAGE-SPEC.md retention horizon:
+    // deadline_anchor_utc_hi_ms + (reconcile_timeout + cancel_grace + G) + err_local(...) + max_clock_width_ms.
+    let horizon = RetentionHorizon {
+        deadline_anchor_utc_hi_ms: 2_000_000,
+        reconcile_timeout_ms: 60_000,
+        cancel_grace_ms: 5_000,
+        grace_g_ms: 10_000,
+        max_slew_ppm: 100_500,
+        max_clock_width_ms: 2_000,
+    };
+    let tail = 60_000 + 5_000 + 10_000;
+    let expected_retain = 2_000_000 + tail + err_local_ms(tail, 100_500) + 2_000;
+    let retain_until = service
+        .register_wait_token("early_tok_9", horizon)
+        .expect("register wait token");
+    assert_eq!(retain_until, expected_retain);
+
+    // Signed poll endpoint returns the early-buffered callback with extended retention.
+    let (poll_st, _, poll_body) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "GET",
+            "/v1/tokens/early_tok_9/callbacks",
+            1_000_150,
+            None,
+            &[],
+            b"",
+        ),
+    );
+    assert_eq!(poll_st, 200);
+    let poll_json: serde_json::Value = serde_json::from_slice(&poll_body).expect("json");
+    assert_eq!(poll_json["callbacks"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        poll_json["callbacks"][0]["retention_until_utc_ms"],
+        expected_retain
+    );
+
+    // Pruning at conservative utc_lo == expected_retain keeps the callback;
+    // pruning at expected_retain + 1 removes it.
+    clock.set(UtcInterval::new(expected_retain, expected_retain + 100));
+    assert_eq!(service.prune_expired().expect("prune at boundary"), 0);
+    assert_eq!(
+        service
+            .list_buffered_callbacks("early_tok_9", false)
+            .expect("list")
+            .len(),
+        1
+    );
+
+    clock.set(UtcInterval::new(expected_retain + 1, expected_retain + 200));
+    assert!(service.prune_expired().expect("prune past horizon") >= 1);
+    assert_eq!(
+        service
+            .list_buffered_callbacks("early_tok_9", true)
+            .expect("list after prune")
+            .len(),
+        0
+    );
+
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn oversized_payload_and_header_refusal() {
+    let clock = Arc::new(TestClock::new(UtcInterval::new(200_000, 200_100)));
+    let store = GatewayStore::open_in_memory().expect("store");
+    let service = GatewayService::new(test_config(), clock, store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    // 1. Exact webhook limit (1024 bytes) succeeds.
+    let exact = vec![b'a'; 1_024];
+    let (st_ok, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            "/v1/webhooks/size_tok",
+            200_050,
+            Some("exact-1024"),
+            &[],
+            &exact,
+        ),
+    );
+    assert_eq!(st_ok, 202);
+
+    // 2. Oversized webhook (1025 bytes) via Content-Length is refused with 413 upfront.
+    let oversized_wh = vec![b'b'; 1_025];
+    let (st_wh_413, _, body_wh_413) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            "/v1/webhooks/size_tok",
+            200_050,
+            Some("over-1025"),
+            &[],
+            &oversized_wh,
+        ),
+    );
+    assert_eq!(st_wh_413, 413);
+    let err_wh: serde_json::Value = serde_json::from_slice(&body_wh_413).expect("json");
+    assert_eq!(err_wh["code"], "payload_too_large");
+
+    // 3. Oversized upload (4097 bytes) via Transfer-Encoding: chunked is refused with 413.
+    let chunk_data = "c".repeat(4_097);
+    let chunked_raw = format!(
+        "POST /v1/uploads/size_tok HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n{HEADER_TIMESTAMP_MS}: 200050\r\n{HEADER_SIGNATURE}: sha256:{}\r\n\r\n{:x}\r\n{chunk_data}\r\n0\r\n\r\n",
+        "0".repeat(64),
+        chunk_data.len()
+    );
+    let (st_up_413, _, body_up_413) = send_raw_http(addr, chunked_raw.as_bytes());
+    assert_eq!(st_up_413, 413);
+    let err_up: serde_json::Value = serde_json::from_slice(&body_up_413).expect("json");
+    assert_eq!(err_up["code"], "payload_too_large");
+
+    // 4. Oversized HTTP header block (> 2048 bytes) is refused with 431.
+    let huge_header = "x".repeat(2_200);
+    let oversized_head =
+        format!("GET /healthz HTTP/1.1\r\nHost: localhost\r\nX-Noise: {huge_header}\r\n\r\n");
+    let (st_431, _, body_431) = send_raw_http(addr, oversized_head.as_bytes());
+    assert_eq!(st_431, 431);
+    let err_head: serde_json::Value = serde_json::from_slice(&body_431).expect("json");
+    assert_eq!(err_head["code"], "headers_too_large");
+
+    // 5. In-process direct call also enforces payload size limits.
+    let direct_resp = service.handle_request(&HttpRequest {
+        method: "POST".to_string(),
+        path: "/v1/webhooks/size_tok".to_string(),
+        headers: vec![],
+        body: vec![0u8; 1_025],
+    });
+    assert_eq!(direct_resp.status, 413);
+
+    // Only the single exact-size webhook was stored.
+    let counts = service.store_counts().expect("counts");
+    assert_eq!(counts.callbacks, 1);
+    assert_eq!(counts.uploads, 0);
+
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn credential_redaction_via_af_redact_in_config_headers_and_audit() {
+    let cfg = test_config();
+    let debug_text = format!("{cfg:?}");
+    assert!(
+        !debug_text.contains(TEST_SECRET),
+        "GatewayConfig Debug must redact signing_secret"
+    );
+    assert!(debug_text.contains("[redacted]"));
+
+    let clock = Arc::new(TestClock::new(UtcInterval::new(300_000, 300_100)));
+    let store = GatewayStore::open_in_memory().expect("store");
+    let service = GatewayService::new(cfg, clock, store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    let bearer_secret = "sk-proj-syntheticTokenValue998877665544332211";
+    let github_pat = "ghp_SyntheticPatValue1234567890abcdef1234";
+    let raw = build_signed_request_bytes(
+        "POST",
+        "/v1/webhooks/redact_tok",
+        300_050,
+        Some("redact-1"),
+        &[
+            ("Authorization", &format!("Bearer {bearer_secret}")),
+            ("X-Custom-Note", &format!("token={github_pat}")),
+            ("X-Api-Key", "super-secret-api-key-value"),
+        ],
+        br#"{"ok":true}"#,
+    );
+    let (status, _, _) = send_raw_http(addr, &raw);
+    assert_eq!(status, 202);
+
+    let events = service.audit_events();
+    assert_eq!(events.len(), 1);
+    let serialized = serde_json::to_string(&events).expect("serialize audit events");
+    assert!(!serialized.contains(bearer_secret));
+    assert!(!serialized.contains(github_pat));
+    assert!(!serialized.contains("super-secret-api-key-value"));
+    assert!(!serialized.contains(TEST_SECRET));
+    assert_eq!(
+        events[0].headers.get("authorization").map(String::as_str),
+        Some(REDACTED_VALUE)
+    );
+    assert_eq!(
+        events[0].headers.get("x-af-signature").map(String::as_str),
+        Some(REDACTED_VALUE)
+    );
+    assert_eq!(
+        events[0].headers.get("x-api-key").map(String::as_str),
+        Some(REDACTED_VALUE)
+    );
+    assert_eq!(
+        events[0].headers.get("x-custom-note").map(String::as_str),
+        Some(REDACTED_VALUE)
+    );
+
+    // Direct helper checks against af-redact rules.
+    let redacted_map = redact_headers(&[
+        ("Content-Type".to_string(), "application/json".to_string()),
+        (
+            "X-Forward".to_string(),
+            "https://alice:hunter2@internal.example/hook".to_string(),
+        ),
+    ]);
+    assert_eq!(
+        redacted_map.get("content-type").map(String::as_str),
+        Some("application/json")
+    );
+    assert_eq!(
+        redacted_map.get("x-forward").map(String::as_str),
+        Some(REDACTED_VALUE)
+    );
+
+    let withheld = redact_diagnostic_bytes(b"Visit https://auth.openai.com/codex/device?code=ABCD");
+    assert_eq!(withheld, af_redact::WITHHELD_LINE);
+
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn concurrent_async_redeliveries_produce_identical_responses_and_single_side_effect() {
+    let clock = Arc::new(TestClock::new(UtcInterval::new(400_000, 400_100)));
+    let store = GatewayStore::open_in_memory().expect("store");
+    let service = GatewayService::new(test_config(), clock, store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    let payload = br#"{"job":"podcast-transcribe","id":7}"#;
+    let raw = Arc::new(build_signed_request_bytes(
+        "POST",
+        "/v1/webhooks/concurrent_tok",
+        400_050,
+        Some("race-delivery-1"),
+        &[],
+        payload,
+    ));
+
+    let mut threads = Vec::new();
+    for _ in 0..8 {
+        let raw = Arc::clone(&raw);
+        threads.push(thread::spawn(move || send_raw_http(addr, &raw)));
+    }
+
+    let results: Vec<(u16, String, Vec<u8>)> = threads
+        .into_iter()
+        .map(|t| t.join().expect("client thread"))
+        .collect();
+
+    let first_body = &results[0].2;
+    for (status, _, body) in &results {
+        assert_eq!(*status, 202);
+        assert_eq!(body, first_body);
+    }
+
+    let counts = service.store_counts().expect("counts");
+    assert_eq!(counts.callbacks, 1);
+    assert_eq!(counts.redeliveries, 1);
+
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn workspace_dependency_isolation_for_afl_connector_and_gateway() {
+    let workspace_root = std::env::var_os("AF_WORKSPACE_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(Path::parent)
+                .expect("workspace root")
+                .to_path_buf()
+        });
+    let lock_text =
+        std::fs::read_to_string(workspace_root.join("Cargo.lock")).expect("read Cargo.lock");
+
+    // Parse [[package]] entries from Cargo.lock without adding an extra dev-dependency.
+    let mut deps_by_pkg: HashMap<String, Vec<String>> = HashMap::new();
+    let mut current_name: Option<String> = None;
+    let mut in_deps = false;
+    for line in lock_text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[[package]]" {
+            current_name = None;
+            in_deps = false;
+        } else if let Some(rest) = trimmed.strip_prefix("name = \"")
+            && let Some(name) = rest.strip_suffix('"')
+        {
+            current_name = Some(name.to_string());
+            deps_by_pkg.entry(name.to_string()).or_default();
+        } else if trimmed == "dependencies = [" {
+            in_deps = true;
+        } else if in_deps && trimmed == "]" {
+            in_deps = false;
+        } else if in_deps
+            && let Some(pkg) = &current_name
+            && let Some(dep_quoted) = trimmed.strip_prefix('"')
+            && let Some(dep_spec) = dep_quoted.split('"').next()
+        {
+            let dep_name = dep_spec.split_whitespace().next().unwrap_or(dep_spec);
+            deps_by_pkg
+                .entry(pkg.clone())
+                .or_default()
+                .push(dep_name.to_string());
+        }
+    }
+
+    let transitive_deps = |root: &str| -> HashSet<String> {
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        if let Some(direct) = deps_by_pkg.get(root) {
+            for dep in direct {
+                if visited.insert(dep.clone()) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+        while let Some(pkg) = queue.pop_front() {
+            if let Some(nexts) = deps_by_pkg.get(&pkg) {
+                for next in nexts {
+                    if visited.insert(next.clone()) {
+                        queue.push_back(next.clone());
+                    }
+                }
+            }
+        }
+        visited
+    };
+
+    // 1. Zero direct or transitive dependency from crates/afl-* or crates/af-connector
+    //    onto af-gateway or af-telemetry.
+    let isolated_crates: Vec<String> = deps_by_pkg
+        .keys()
+        .filter(|name| name.starts_with("afl-") || name.as_str() == "af-connector")
+        .cloned()
+        .collect();
+    assert!(
+        !isolated_crates.is_empty(),
+        "expected afl-* and af-connector crates in Cargo.lock"
+    );
+    for crate_name in &isolated_crates {
+        let closure = transitive_deps(crate_name);
+        assert!(
+            !closure.contains("af-gateway"),
+            "{crate_name} must not depend on af-gateway"
+        );
+        assert!(
+            !closure.contains("af-telemetry"),
+            "{crate_name} must not depend on af-telemetry"
+        );
+    }
+
+    // 2. crates/af must remain decoupled from af-gateway.
+    let af_closure = transitive_deps("af");
+    assert!(
+        !af_closure.contains("af-gateway"),
+        "af CLI crate must not depend on af-gateway"
+    );
+
+    // 3. af-gateway itself must not depend on af-telemetry or tokio/axum/hyper/tonic.
+    let gw_closure = transitive_deps("af-gateway");
+    for forbidden in ["af-telemetry", "tokio", "axum", "hyper", "tonic"] {
+        assert!(
+            !gw_closure.contains(forbidden),
+            "af-gateway must not depend on {forbidden}"
+        );
+    }
+    assert!(
+        gw_closure.contains("af-redact"),
+        "af-gateway must depend on af-redact for credential scrubbing"
+    );
+}

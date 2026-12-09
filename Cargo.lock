@@ -132,6 +132,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "af-gateway"
+version = "0.15.4"
+dependencies = [
+ "af-redact",
+ "clap",
+ "hmac",
+ "mio",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "af-graph"
 version = "0.15.4"
 dependencies = [

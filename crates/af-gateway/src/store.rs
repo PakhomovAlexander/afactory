@@ -1,0 +1,551 @@
+//! Durable SQLite store (`af-gateway/store@1`) for `H_redelivery` deduplication,
+//! early-buffered webhook callbacks, and HTTP uploads.
+
+use crate::auth::IngressKind;
+use crate::error::{GatewayError, Result};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::path::Path;
+
+/// On-disk schema identity for the `af-gateway` SQLite store.
+pub const GATEWAY_STORE_SCHEMA: &str = "af-gateway/store@1";
+
+/// Exact HTTP response bytes persisted for `H_redelivery` replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredResponse {
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+/// Outcome of an atomic ingress persistence attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngressOutcome {
+    /// First-time delivery committed alongside its single side effect.
+    Accepted(StoredResponse),
+    /// Duplicate `H_redelivery` matched; original response replayed without side effects.
+    Replayed(StoredResponse),
+}
+
+impl IngressOutcome {
+    pub fn response(&self) -> &StoredResponse {
+        match self {
+            Self::Accepted(resp) | Self::Replayed(resp) => resp,
+        }
+    }
+
+    pub fn is_replayed(&self) -> bool {
+        matches!(self, Self::Replayed(_))
+    }
+}
+
+/// Input parameters for committing an authenticated ingress delivery.
+#[derive(Debug, Clone)]
+pub struct IngressRecord<'a> {
+    pub kind: IngressKind,
+    pub host_wait_token: &'a str,
+    pub h_redelivery: &'a str,
+    pub delivery_id: Option<&'a str>,
+    pub content_type: &'a str,
+    pub payload: &'a [u8],
+    pub payload_sha256: &'a str,
+    pub signed_timestamp_ms: u64,
+    pub received_utc_ms: u64,
+    pub default_retention_until_utc_ms: u64,
+}
+
+/// Durable buffered webhook callback keyed exclusively by `host_wait_token`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferedCallback {
+    pub callback_id: String,
+    pub host_wait_token: String,
+    pub h_redelivery: String,
+    pub delivery_id: Option<String>,
+    pub content_type: String,
+    pub payload: Vec<u8>,
+    pub payload_sha256: String,
+    pub signed_timestamp_ms: u64,
+    pub received_utc_ms: u64,
+    pub retention_until_utc_ms: u64,
+    pub consumed: bool,
+}
+
+/// Durable HTTP upload record keyed by `host_wait_token` and `H_redelivery`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredUpload {
+    pub upload_id: String,
+    pub host_wait_token: String,
+    pub h_redelivery: String,
+    pub delivery_id: Option<String>,
+    pub content_type: String,
+    pub payload: Vec<u8>,
+    pub payload_sha256: String,
+    pub size_bytes: usize,
+    pub signed_timestamp_ms: u64,
+    pub received_utc_ms: u64,
+    pub retention_until_utc_ms: u64,
+}
+
+/// Row counts across side-effect tables for observability and testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreCounts {
+    pub redeliveries: u64,
+    pub callbacks: u64,
+    pub uploads: u64,
+}
+
+/// Durable SQLite store for `af-gateway`.
+pub struct GatewayStore {
+    conn: Connection,
+}
+
+impl GatewayStore {
+    /// Open or initialize a persistent SQLite WAL database at `path`.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        let mut store = Self { conn };
+        store.configure_and_init()?;
+        Ok(store)
+    }
+
+    /// Open an isolated in-memory SQLite database (useful for tests).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let mut store = Self { conn };
+        store.configure_and_init()?;
+        Ok(store)
+    }
+
+    fn configure_and_init(&mut self) -> Result<()> {
+        self.conn.pragma_update(None, "journal_mode", "WAL")?;
+        self.conn.pragma_update(None, "synchronous", "FULL")?;
+        self.conn.pragma_update(None, "foreign_keys", "ON")?;
+        self.conn.pragma_update(None, "busy_timeout", 5_000i64)?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_tables: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |row| row.get(0),
+        )?;
+
+        if existing_tables == 0 {
+            tx.execute_batch(SCHEMA_SQL)?;
+            tx.execute(
+                "INSERT INTO gateway_meta (key, value) VALUES ('schema', ?1)",
+                params![GATEWAY_STORE_SCHEMA],
+            )?;
+        } else {
+            let meta_exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'gateway_meta'",
+                [],
+                |row| row.get(0),
+            )?;
+            if meta_exists != 1 {
+                return Err(GatewayError::UnrecognizedStore);
+            }
+            let version: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM gateway_meta WHERE key = 'schema'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if version.as_deref() != Some(GATEWAY_STORE_SCHEMA) {
+                return Err(GatewayError::UnrecognizedStore);
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Register or extend a `host_wait_token` retention horizon (and extend any early callbacks
+    /// that already arrived for that token).
+    pub fn register_wait_token(
+        &mut self,
+        host_wait_token: &str,
+        deadline_anchor_utc_hi_ms: u64,
+        retention_until_utc_ms: u64,
+    ) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let anchor_i64 = u64_to_i64(deadline_anchor_utc_hi_ms);
+        let retain_i64 = u64_to_i64(retention_until_utc_ms);
+        tx.execute(
+            "INSERT INTO wait_tokens (host_wait_token, deadline_anchor_utc_hi_ms, retention_until_utc_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(host_wait_token) DO UPDATE SET
+                 deadline_anchor_utc_hi_ms = MAX(wait_tokens.deadline_anchor_utc_hi_ms, excluded.deadline_anchor_utc_hi_ms),
+                 retention_until_utc_ms = MAX(wait_tokens.retention_until_utc_ms, excluded.retention_until_utc_ms)",
+            params![host_wait_token, anchor_i64, retain_i64],
+        )?;
+        tx.execute(
+            "UPDATE buffered_callbacks
+             SET retention_until_utc_ms = MAX(retention_until_utc_ms, ?2)
+             WHERE host_wait_token = ?1",
+            params![host_wait_token, retain_i64],
+        )?;
+        tx.execute(
+            "UPDATE uploads
+             SET retention_until_utc_ms = MAX(retention_until_utc_ms, ?2)
+             WHERE host_wait_token = ?1",
+            params![host_wait_token, retain_i64],
+        )?;
+        tx.execute(
+            "UPDATE redeliveries
+             SET expires_utc_ms = MAX(expires_utc_ms, ?2)
+             WHERE host_wait_token = ?1",
+            params![host_wait_token, retain_i64],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically check `H_redelivery`, detect delivery-ID payload conflicts, and persist
+    /// a single webhook callback or upload alongside its exact response bytes.
+    pub fn commit_ingress<F>(
+        &mut self,
+        record: &IngressRecord<'_>,
+        build_response: F,
+    ) -> Result<IngressOutcome>
+    where
+        F: FnOnce(u64) -> StoredResponse,
+    {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // 1. Check durable H_redelivery ledger first for exact idempotent replay.
+        let existing: Option<(i64, String, Vec<u8>)> = tx
+            .query_row(
+                "SELECT response_status, response_content_type, response_body
+                 FROM redeliveries
+                 WHERE h_redelivery = ?1",
+                params![record.h_redelivery],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((status, content_type, body)) = existing {
+            tx.commit()?;
+            return Ok(IngressOutcome::Replayed(StoredResponse {
+                status: u16::try_from(status).unwrap_or(500),
+                content_type,
+                body,
+            }));
+        }
+
+        // 2. If caller supplied X-AF-Delivery-Id, fail closed if it was already used
+        //    for a different payload digest under the same (kind, host_wait_token).
+        let delivery_scope_key = record
+            .delivery_id
+            .map(|id| format!("{}:{}:{}", record.kind.as_str(), record.host_wait_token, id));
+        if let Some(scope_key) = &delivery_scope_key {
+            let conflicting: Option<String> = tx
+                .query_row(
+                    "SELECT body_sha256 FROM redeliveries WHERE delivery_scope_key = ?1",
+                    params![scope_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(prev_hash) = conflicting
+                && prev_hash != record.payload_sha256
+            {
+                return Err(GatewayError::RedeliveryConflict);
+            }
+        }
+
+        // 3. Determine effective retention horizon (registered wait token horizon or default).
+        let registered_retention: Option<i64> = tx
+            .query_row(
+                "SELECT retention_until_utc_ms FROM wait_tokens WHERE host_wait_token = ?1",
+                params![record.host_wait_token],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let effective_retention_ms = registered_retention
+            .map(i64_to_u64)
+            .unwrap_or(record.default_retention_until_utc_ms)
+            .max(record.default_retention_until_utc_ms);
+
+        let response = build_response(effective_retention_ms);
+        let side_effect_id = format!("{}-{}", record.kind.as_str(), &record.h_redelivery[..24]);
+        let signed_ts_i64 = u64_to_i64(record.signed_timestamp_ms);
+        let received_i64 = u64_to_i64(record.received_utc_ms);
+        let retention_i64 = u64_to_i64(effective_retention_ms);
+
+        match record.kind {
+            IngressKind::Webhook => {
+                tx.execute(
+                    "INSERT INTO buffered_callbacks (
+                        callback_id, host_wait_token, h_redelivery, delivery_id,
+                        content_type, payload, payload_sha256,
+                        signed_timestamp_ms, received_utc_ms, retention_until_utc_ms, consumed
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)",
+                    params![
+                        side_effect_id,
+                        record.host_wait_token,
+                        record.h_redelivery,
+                        record.delivery_id,
+                        record.content_type,
+                        record.payload,
+                        record.payload_sha256,
+                        signed_ts_i64,
+                        received_i64,
+                        retention_i64,
+                    ],
+                )?;
+            }
+            IngressKind::Upload => {
+                let size_i64 = i64::try_from(record.payload.len()).unwrap_or(i64::MAX);
+                tx.execute(
+                    "INSERT INTO uploads (
+                        upload_id, host_wait_token, h_redelivery, delivery_id,
+                        content_type, payload, payload_sha256, size_bytes,
+                        signed_timestamp_ms, received_utc_ms, retention_until_utc_ms
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        side_effect_id,
+                        record.host_wait_token,
+                        record.h_redelivery,
+                        record.delivery_id,
+                        record.content_type,
+                        record.payload,
+                        record.payload_sha256,
+                        size_i64,
+                        signed_ts_i64,
+                        received_i64,
+                        retention_i64,
+                    ],
+                )?;
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO redeliveries (
+                h_redelivery, delivery_scope_key, kind, host_wait_token, body_sha256,
+                response_status, response_content_type, response_body,
+                received_utc_ms, expires_utc_ms, side_effect_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                record.h_redelivery,
+                delivery_scope_key,
+                record.kind.as_str(),
+                record.host_wait_token,
+                record.payload_sha256,
+                i64::from(response.status),
+                response.content_type,
+                response.body,
+                received_i64,
+                retention_i64,
+                side_effect_id,
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(IngressOutcome::Accepted(response))
+    }
+
+    /// List buffered webhook callbacks keyed exclusively by `host_wait_token`.
+    pub fn list_buffered_callbacks(
+        &self,
+        host_wait_token: &str,
+        include_consumed: bool,
+    ) -> Result<Vec<BufferedCallback>> {
+        let sql = if include_consumed {
+            "SELECT callback_id, host_wait_token, h_redelivery, delivery_id, content_type,
+                    payload, payload_sha256, signed_timestamp_ms, received_utc_ms,
+                    retention_until_utc_ms, consumed
+             FROM buffered_callbacks
+             WHERE host_wait_token = ?1
+             ORDER BY received_utc_ms ASC, callback_id ASC"
+        } else {
+            "SELECT callback_id, host_wait_token, h_redelivery, delivery_id, content_type,
+                    payload, payload_sha256, signed_timestamp_ms, received_utc_ms,
+                    retention_until_utc_ms, consumed
+             FROM buffered_callbacks
+             WHERE host_wait_token = ?1 AND consumed = 0
+             ORDER BY received_utc_ms ASC, callback_id ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![host_wait_token], |row| {
+            Ok(BufferedCallback {
+                callback_id: row.get(0)?,
+                host_wait_token: row.get(1)?,
+                h_redelivery: row.get(2)?,
+                delivery_id: row.get(3)?,
+                content_type: row.get(4)?,
+                payload: row.get(5)?,
+                payload_sha256: row.get(6)?,
+                signed_timestamp_ms: i64_to_u64(row.get(7)?),
+                received_utc_ms: i64_to_u64(row.get(8)?),
+                retention_until_utc_ms: i64_to_u64(row.get(9)?),
+                consumed: row.get::<_, i64>(10)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Mark a buffered callback as consumed by the AFL engine.
+    pub fn mark_callback_consumed(&mut self, callback_id: &str) -> Result<bool> {
+        let updated = self.conn.execute(
+            "UPDATE buffered_callbacks SET consumed = 1 WHERE callback_id = ?1 AND consumed = 0",
+            params![callback_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// List durable HTTP uploads stored for a `host_wait_token`.
+    pub fn list_uploads(&self, host_wait_token: &str) -> Result<Vec<StoredUpload>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT upload_id, host_wait_token, h_redelivery, delivery_id, content_type,
+                    payload, payload_sha256, size_bytes, signed_timestamp_ms,
+                    received_utc_ms, retention_until_utc_ms
+             FROM uploads
+             WHERE host_wait_token = ?1
+             ORDER BY received_utc_ms ASC, upload_id ASC",
+        )?;
+        let rows = stmt.query_map(params![host_wait_token], |row| {
+            Ok(StoredUpload {
+                upload_id: row.get(0)?,
+                host_wait_token: row.get(1)?,
+                h_redelivery: row.get(2)?,
+                delivery_id: row.get(3)?,
+                content_type: row.get(4)?,
+                payload: row.get(5)?,
+                payload_sha256: row.get(6)?,
+                size_bytes: usize::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+                signed_timestamp_ms: i64_to_u64(row.get(8)?),
+                received_utc_ms: i64_to_u64(row.get(9)?),
+                retention_until_utc_ms: i64_to_u64(row.get(10)?),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Prune records whose conservative retention horizon has strictly elapsed (`< now_utc_lo_ms`).
+    pub fn prune_expired(&mut self, now_utc_lo_ms: u64) -> Result<usize> {
+        let cutoff = u64_to_i64(now_utc_lo_ms);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut removed = 0usize;
+        removed += tx.execute(
+            "DELETE FROM buffered_callbacks WHERE retention_until_utc_ms < ?1",
+            params![cutoff],
+        )?;
+        removed += tx.execute(
+            "DELETE FROM uploads WHERE retention_until_utc_ms < ?1",
+            params![cutoff],
+        )?;
+        removed += tx.execute(
+            "DELETE FROM redeliveries WHERE expires_utc_ms < ?1",
+            params![cutoff],
+        )?;
+        removed += tx.execute(
+            "DELETE FROM wait_tokens WHERE retention_until_utc_ms < ?1",
+            params![cutoff],
+        )?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Return current row counts across the durable tables.
+    pub fn counts(&self) -> Result<StoreCounts> {
+        let redeliveries: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM redeliveries", [], |r| r.get(0))?;
+        let callbacks: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM buffered_callbacks", [], |r| r.get(0))?;
+        let uploads: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM uploads", [], |r| r.get(0))?;
+        Ok(StoreCounts {
+            redeliveries: i64_to_u64(redeliveries),
+            callbacks: i64_to_u64(callbacks),
+            uploads: i64_to_u64(uploads),
+        })
+    }
+}
+
+fn u64_to_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn i64_to_u64(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
+}
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE gateway_meta (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE wait_tokens (
+    host_wait_token TEXT PRIMARY KEY NOT NULL,
+    deadline_anchor_utc_hi_ms INTEGER NOT NULL,
+    retention_until_utc_ms INTEGER NOT NULL
+);
+
+CREATE TABLE redeliveries (
+    h_redelivery TEXT PRIMARY KEY NOT NULL,
+    delivery_scope_key TEXT UNIQUE,
+    kind TEXT NOT NULL,
+    host_wait_token TEXT NOT NULL,
+    body_sha256 TEXT NOT NULL,
+    response_status INTEGER NOT NULL,
+    response_content_type TEXT NOT NULL,
+    response_body BLOB NOT NULL,
+    received_utc_ms INTEGER NOT NULL,
+    expires_utc_ms INTEGER NOT NULL,
+    side_effect_id TEXT NOT NULL
+);
+
+CREATE INDEX idx_redeliveries_token ON redeliveries (host_wait_token);
+CREATE INDEX idx_redeliveries_expires ON redeliveries (expires_utc_ms);
+
+CREATE TABLE buffered_callbacks (
+    callback_id TEXT PRIMARY KEY NOT NULL,
+    host_wait_token TEXT NOT NULL,
+    h_redelivery TEXT NOT NULL UNIQUE,
+    delivery_id TEXT,
+    content_type TEXT NOT NULL,
+    payload BLOB NOT NULL,
+    payload_sha256 TEXT NOT NULL,
+    signed_timestamp_ms INTEGER NOT NULL,
+    received_utc_ms INTEGER NOT NULL,
+    retention_until_utc_ms INTEGER NOT NULL,
+    consumed INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX idx_callbacks_token ON buffered_callbacks (host_wait_token, consumed);
+CREATE INDEX idx_callbacks_retention ON buffered_callbacks (retention_until_utc_ms);
+
+CREATE TABLE uploads (
+    upload_id TEXT PRIMARY KEY NOT NULL,
+    host_wait_token TEXT NOT NULL,
+    h_redelivery TEXT NOT NULL UNIQUE,
+    delivery_id TEXT,
+    content_type TEXT NOT NULL,
+    payload BLOB NOT NULL,
+    payload_sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    signed_timestamp_ms INTEGER NOT NULL,
+    received_utc_ms INTEGER NOT NULL,
+    retention_until_utc_ms INTEGER NOT NULL
+);
+
+CREATE INDEX idx_uploads_token ON uploads (host_wait_token);
+CREATE INDEX idx_uploads_retention ON uploads (retention_until_utc_ms);
+"#;

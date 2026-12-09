@@ -1,0 +1,466 @@
+//! Isolated non-blocking async HTTP/1.1 reactor built on `mio`.
+
+use crate::error::{GatewayError, Result};
+use crate::http::{
+    BodyFraming, HttpRequest, HttpResponse, RequestHead, find_header_end, parse_request_head,
+    try_decode_chunked,
+};
+use crate::service::GatewayService;
+use mio::net::{TcpListener, TcpStream};
+use mio::{Events, Interest, Poll, Token, Waker};
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const LISTENER_TOKEN: Token = Token(0);
+const WAKE_TOKEN: Token = Token(1);
+const FIRST_CONN_TOKEN: usize = 2;
+const POLL_TICK_MS: u64 = 50;
+
+/// Non-blocking `mio`-driven HTTP/1.1 daemon for `af-gateway`.
+pub struct GatewayServer {
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    service: GatewayService,
+}
+
+/// Handle to a running background `GatewayServer` event loop.
+pub struct GatewayHandle {
+    local_addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+    waker: Arc<Waker>,
+    join: Option<JoinHandle<Result<()>>>,
+}
+
+impl GatewayHandle {
+    /// Bound socket address of the live HTTP daemon.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Signal the async reactor to stop and wait for clean shutdown.
+    pub fn shutdown(mut self) -> Result<()> {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = self.waker.wake();
+        if let Some(handle) = self.join.take() {
+            handle.join().map_err(|_| {
+                GatewayError::Io(io::Error::other("af-gateway reactor thread panicked"))
+            })??;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for GatewayHandle {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = self.waker.wake();
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl GatewayServer {
+    /// Bind a non-blocking TCP listener at `addr`.
+    pub fn bind(addr: SocketAddr, service: GatewayService) -> Result<Self> {
+        let listener = TcpListener::bind(addr)?;
+        let local_addr = listener.local_addr()?;
+        Ok(Self {
+            listener,
+            local_addr,
+            service,
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Spawn the non-blocking `mio` event loop on a dedicated thread.
+    pub fn spawn(self) -> Result<GatewayHandle> {
+        let poll = Poll::new()?;
+        let waker = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN)?);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let local_addr = self.local_addr;
+
+        let thread_shutdown = Arc::clone(&shutdown);
+        let mut listener = self.listener;
+        let service = self.service;
+
+        let join = thread::Builder::new()
+            .name("af-gateway-reactor".to_string())
+            .spawn(move || run_event_loop(poll, &mut listener, service, thread_shutdown))?;
+
+        Ok(GatewayHandle {
+            local_addr,
+            shutdown,
+            waker,
+            join: Some(join),
+        })
+    }
+
+    /// Run the non-blocking `mio` event loop on the current thread until `shutdown` is set.
+    pub fn run_until(mut self, shutdown: Arc<AtomicBool>) -> Result<()> {
+        let poll = Poll::new()?;
+        run_event_loop(poll, &mut self.listener, self.service, shutdown)
+    }
+}
+
+enum ConnPhase {
+    ReadHeaders {
+        buf: Vec<u8>,
+    },
+    ReadBody {
+        head: RequestHead,
+        body_limit: usize,
+        buf: Vec<u8>,
+    },
+    WriteResponse {
+        wire: Vec<u8>,
+        written: usize,
+    },
+}
+
+struct Connection {
+    stream: TcpStream,
+    phase: ConnPhase,
+    deadline: Instant,
+}
+
+fn run_event_loop(
+    mut poll: Poll,
+    listener: &mut TcpListener,
+    service: GatewayService,
+    shutdown: Arc<AtomicBool>,
+) -> Result<()> {
+    poll.registry()
+        .register(listener, LISTENER_TOKEN, Interest::READABLE)?;
+
+    let mut events = Events::with_capacity(256);
+    let mut connections: HashMap<Token, Connection> = HashMap::new();
+    let mut next_token = FIRST_CONN_TOKEN;
+    let max_connections = service.config().max_connections;
+    let conn_timeout = Duration::from_millis(service.config().connection_timeout_ms);
+
+    while !shutdown.load(Ordering::SeqCst) {
+        if let Err(err) = poll.poll(&mut events, Some(Duration::from_millis(POLL_TICK_MS))) {
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(GatewayError::Io(err));
+        }
+
+        for event in events.iter() {
+            match event.token() {
+                WAKE_TOKEN => {
+                    if shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+                LISTENER_TOKEN => loop {
+                    match listener.accept() {
+                        Ok((mut stream, _peer)) => {
+                            if connections.len() >= max_connections {
+                                let _ = stream.write_all(
+                                    &HttpResponse::json(
+                                        503,
+                                        "Service Unavailable",
+                                        b"{\"schema\":\"af-gateway/error@1\",\"code\":\"overloaded\",\"message\":\"connection limit reached\"}".to_vec(),
+                                    )
+                                    .to_wire_bytes(),
+                                );
+                                drop(stream);
+                                continue;
+                            }
+                            let token = Token(next_token);
+                            next_token = next_token.wrapping_add(1).max(FIRST_CONN_TOKEN);
+                            if poll
+                                .registry()
+                                .register(&mut stream, token, Interest::READABLE)
+                                .is_ok()
+                            {
+                                connections.insert(
+                                    token,
+                                    Connection {
+                                        stream,
+                                        phase: ConnPhase::ReadHeaders { buf: Vec::new() },
+                                        deadline: Instant::now() + conn_timeout,
+                                    },
+                                );
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    }
+                },
+                token => {
+                    let close = if let Some(conn) = connections.get_mut(&token) {
+                        drive_connection(conn, &service, poll.registry(), token)
+                    } else {
+                        false
+                    };
+                    if close && let Some(mut conn) = connections.remove(&token) {
+                        let _ = poll.registry().deregister(&mut conn.stream);
+                    }
+                }
+            }
+        }
+
+        let now = Instant::now();
+        let expired: Vec<Token> = connections
+            .iter()
+            .filter_map(|(&token, conn)| (now >= conn.deadline).then_some(token))
+            .collect();
+        for token in expired {
+            if let Some(mut conn) = connections.remove(&token) {
+                let _ = poll.registry().deregister(&mut conn.stream);
+            }
+        }
+    }
+
+    for (_, mut conn) in connections {
+        let _ = poll.registry().deregister(&mut conn.stream);
+    }
+    let _ = poll.registry().deregister(listener);
+    Ok(())
+}
+
+/// Drive one connection forward. Returns `true` when the connection should be closed.
+fn drive_connection(
+    conn: &mut Connection,
+    service: &GatewayService,
+    registry: &mio::Registry,
+    token: Token,
+) -> bool {
+    let max_header_bytes = service.config().max_header_bytes;
+    let mut chunk = [0u8; 8192];
+
+    loop {
+        match &mut conn.phase {
+            ConnPhase::ReadHeaders { buf } => {
+                let read_result = read_nonblocking(&mut conn.stream, &mut chunk);
+                match read_result {
+                    ReadOutcome::Bytes(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        match find_header_end(buf, max_header_bytes) {
+                            Ok(Some(header_end)) => {
+                                let head = match parse_request_head(&buf[..header_end]) {
+                                    Ok(head) => head,
+                                    Err(err) => {
+                                        service.record_transport_error("UNKNOWN", "/", &[], &err);
+                                        return switch_to_write(
+                                            conn,
+                                            HttpResponse::from_error(&err),
+                                            registry,
+                                            token,
+                                        );
+                                    }
+                                };
+                                let body_limit =
+                                    service.body_limit_for_route(&head.method, &head.path);
+                                if let BodyFraming::ContentLength(declared) = head.framing
+                                    && declared > body_limit
+                                {
+                                    let err = GatewayError::PayloadTooLarge {
+                                        limit_bytes: body_limit,
+                                        actual_bytes: declared,
+                                    };
+                                    service.record_transport_error(
+                                        &head.method,
+                                        &head.path,
+                                        &head.headers,
+                                        &err,
+                                    );
+                                    return switch_to_write(
+                                        conn,
+                                        HttpResponse::from_error(&err),
+                                        registry,
+                                        token,
+                                    );
+                                }
+                                let leftover = buf[header_end..].to_vec();
+                                conn.phase = ConnPhase::ReadBody {
+                                    head,
+                                    body_limit,
+                                    buf: leftover,
+                                };
+                                // Immediately check if the body is already complete in `leftover`.
+                                if let Some(done) = try_finish_body(conn, service, registry, token)
+                                {
+                                    return done;
+                                }
+                            }
+                            Ok(None) => continue,
+                            Err(err) => {
+                                service.record_transport_error("UNKNOWN", "/", &[], &err);
+                                return switch_to_write(
+                                    conn,
+                                    HttpResponse::from_error(&err),
+                                    registry,
+                                    token,
+                                );
+                            }
+                        }
+                    }
+                    ReadOutcome::WouldBlock => return false,
+                    ReadOutcome::Eof | ReadOutcome::Error => return true,
+                }
+            }
+            ConnPhase::ReadBody { .. } => {
+                if let Some(done) = try_finish_body(conn, service, registry, token) {
+                    return done;
+                }
+                let read_result = read_nonblocking(&mut conn.stream, &mut chunk);
+                match read_result {
+                    ReadOutcome::Bytes(n) => {
+                        if let ConnPhase::ReadBody { buf, .. } = &mut conn.phase {
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        if let Some(done) = try_finish_body(conn, service, registry, token) {
+                            return done;
+                        }
+                    }
+                    ReadOutcome::WouldBlock => return false,
+                    ReadOutcome::Eof | ReadOutcome::Error => return true,
+                }
+            }
+            ConnPhase::WriteResponse { wire, written } => loop {
+                if *written >= wire.len() {
+                    return true;
+                }
+                match conn.stream.write(&wire[*written..]) {
+                    Ok(0) => return true,
+                    Ok(n) => *written += n,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => return false,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return true,
+                }
+            },
+        }
+    }
+}
+
+fn try_finish_body(
+    conn: &mut Connection,
+    service: &GatewayService,
+    registry: &mio::Registry,
+    token: Token,
+) -> Option<bool> {
+    let ConnPhase::ReadBody {
+        head,
+        body_limit,
+        buf,
+    } = &conn.phase
+    else {
+        return None;
+    };
+
+    let body = match head.framing {
+        BodyFraming::ContentLength(expected) => {
+            if buf.len() > *body_limit {
+                let err = GatewayError::PayloadTooLarge {
+                    limit_bytes: *body_limit,
+                    actual_bytes: buf.len(),
+                };
+                service.record_transport_error(&head.method, &head.path, &head.headers, &err);
+                return Some(switch_to_write(
+                    conn,
+                    HttpResponse::from_error(&err),
+                    registry,
+                    token,
+                ));
+            }
+            if buf.len() < expected {
+                return None;
+            }
+            buf[..expected].to_vec()
+        }
+        BodyFraming::Chunked => match try_decode_chunked(buf, *body_limit) {
+            Ok(Some(decoded)) => decoded,
+            Ok(None) => {
+                // Guard against unbounded chunk-header overhead when no complete chunk arrives.
+                if buf.len() > body_limit.saturating_add(16 * 1024) {
+                    let err = GatewayError::PayloadTooLarge {
+                        limit_bytes: *body_limit,
+                        actual_bytes: buf.len(),
+                    };
+                    service.record_transport_error(&head.method, &head.path, &head.headers, &err);
+                    return Some(switch_to_write(
+                        conn,
+                        HttpResponse::from_error(&err),
+                        registry,
+                        token,
+                    ));
+                }
+                return None;
+            }
+            Err(err) => {
+                service.record_transport_error(&head.method, &head.path, &head.headers, &err);
+                return Some(switch_to_write(
+                    conn,
+                    HttpResponse::from_error(&err),
+                    registry,
+                    token,
+                ));
+            }
+        },
+    };
+
+    let req = HttpRequest {
+        method: head.method.clone(),
+        path: head.path.clone(),
+        headers: head.headers.clone(),
+        body,
+    };
+    let response = service.handle_request(&req);
+    Some(switch_to_write(conn, response, registry, token))
+}
+
+fn switch_to_write(
+    conn: &mut Connection,
+    response: HttpResponse,
+    registry: &mio::Registry,
+    token: Token,
+) -> bool {
+    let wire = response.to_wire_bytes();
+    let mut written = 0usize;
+    while written < wire.len() {
+        match conn.stream.write(&wire[written..]) {
+            Ok(0) => return true,
+            Ok(n) => written += n,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                conn.phase = ConnPhase::WriteResponse { wire, written };
+                return registry
+                    .reregister(&mut conn.stream, token, Interest::WRITABLE)
+                    .is_err();
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return true,
+        }
+    }
+    true
+}
+
+enum ReadOutcome {
+    Bytes(usize),
+    WouldBlock,
+    Eof,
+    Error,
+}
+
+fn read_nonblocking(stream: &mut TcpStream, buf: &mut [u8]) -> ReadOutcome {
+    loop {
+        match stream.read(buf) {
+            Ok(0) => return ReadOutcome::Eof,
+            Ok(n) => return ReadOutcome::Bytes(n),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return ReadOutcome::WouldBlock,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return ReadOutcome::Error,
+        }
+    }
+}
