@@ -43,8 +43,17 @@ pub enum GatewayError {
         limit_bytes: usize,
         actual_bytes: usize,
     },
-    #[error("duplicate delivery identifier with conflicting payload digest")]
+    #[error("duplicate delivery identifier with conflicting payload digest or content-type")]
     RedeliveryConflict,
+    #[error(
+        "durable gateway storage capacity exhausted ({scope}: {current_bytes} + {incoming_bytes} > {limit_bytes} bytes)"
+    )]
+    CapacityExhausted {
+        scope: &'static str,
+        current_bytes: u64,
+        incoming_bytes: u64,
+        limit_bytes: u64,
+    },
     #[error("resource not found")]
     NotFound,
     #[error("method not allowed")]
@@ -81,6 +90,7 @@ impl GatewayError {
             Self::ClockWidthExceeded { .. } | Self::ClockUnsynchronized(_) => {
                 (503, "Service Unavailable")
             }
+            Self::CapacityExhausted { .. } => (507, "Insufficient Storage"),
             Self::InvalidConfig(_) | Self::UnrecognizedStore | Self::Io(_) | Self::Sqlite(_) => {
                 (500, "Internal Server Error")
             }
@@ -101,6 +111,7 @@ impl GatewayError {
             Self::HeadersTooLarge { .. } => "headers_too_large",
             Self::PayloadTooLarge { .. } => "payload_too_large",
             Self::RedeliveryConflict => "redelivery_conflict",
+            Self::CapacityExhausted { .. } => "capacity_exhausted",
             Self::NotFound => "not_found",
             Self::MethodNotAllowed => "method_not_allowed",
             Self::UnrecognizedStore => "unrecognized_store",

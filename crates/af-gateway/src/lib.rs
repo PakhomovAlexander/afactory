@@ -24,8 +24,8 @@ pub mod service;
 pub mod store;
 
 pub use auth::{
-    HEADER_DELIVERY_ID, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, IngressKind, compute_h_redelivery,
-    sha256_hex, sign_request, verify_signature,
+    DEFAULT_CONTENT_TYPE, HEADER_DELIVERY_ID, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, IngressKind,
+    canonicalize_content_type, compute_h_redelivery, sha256_hex, sign_request, verify_signature,
 };
 pub use clock::{
     CachedClock, ClockSource, ContiguousWindow, RetentionHorizon, SystemClock, TestClock,
@@ -38,8 +38,9 @@ pub use redact::{REDACTED_VALUE, redact_diagnostic_bytes, redact_headers, redact
 pub use server::{GatewayHandle, GatewayServer};
 pub use service::{AuditEvent, GatewayService};
 pub use store::{
-    BufferedCallback, GATEWAY_STORE_SCHEMA, GatewayStore, IngressOutcome, StoreCounts,
-    StoredResponse, StoredUpload,
+    BufferedCallback, BufferedCallbackSummary, DEFAULT_PAGE_LIMIT, GATEWAY_STORE_SCHEMA,
+    GatewayStore, IngressOutcome, MAX_PAGE_LIMIT, StorageCapacity, StorageUsage, StoreCounts,
+    StoredResponse, StoredUpload, StoredUploadSummary, SummaryPage,
 };
 
 #[cfg(test)]
@@ -67,6 +68,19 @@ mod tests {
         wide.max_skew_ms = 10_000;
         assert!(matches!(
             wide.validate(),
+            Err(GatewayError::InvalidConfig(_))
+        ));
+
+        let mut bad_cap = GatewayConfig::new("0123456789abcdef", "fedcba9876543210");
+        bad_cap.max_total_stored_bytes = 1024;
+        bad_cap.max_unregistered_stored_bytes = 2048;
+        assert!(matches!(
+            bad_cap.validate(),
+            Err(GatewayError::InvalidConfig(_))
+        ));
+        bad_cap.max_unregistered_stored_bytes = 0;
+        assert!(matches!(
+            bad_cap.validate(),
             Err(GatewayError::InvalidConfig(_))
         ));
 
@@ -132,6 +146,7 @@ mod tests {
         let ok = b"POST /v1/webhooks/t1?ignored=1 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
         let head = parse_request_head(ok).expect("valid chunked head");
         assert_eq!(head.path, "/v1/webhooks/t1");
+        assert_eq!(head.query.as_deref(), Some("ignored=1"));
         assert_eq!(head.framing, BodyFraming::Chunked);
 
         let decoded = try_decode_chunked(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", 32)
@@ -144,7 +159,15 @@ mod tests {
         let secret = "0123456789abcdef0123456789abcdef";
         let body = br#"{"k":"v"}"#;
         let body_hash = sha256_hex(body);
-        let sig = sign_request(secret, "POST", "/v1/webhooks/t1", 1_000, Some("d1"), body);
+        let sig = sign_request(
+            secret,
+            "POST",
+            "/v1/webhooks/t1",
+            1_000,
+            Some("d1"),
+            Some("application/json"),
+            body,
+        );
         assert!(
             verify_signature(
                 secret,
@@ -152,10 +175,25 @@ mod tests {
                 "/v1/webhooks/t1",
                 1_000,
                 Some("d1"),
+                Some("Application/JSON"),
                 &body_hash,
                 &sig
             )
             .is_ok()
+        );
+        // Wrong content-type fails.
+        assert!(
+            verify_signature(
+                secret,
+                "POST",
+                "/v1/webhooks/t1",
+                1_000,
+                Some("d1"),
+                Some("text/plain"),
+                &body_hash,
+                &sig
+            )
+            .is_err()
         );
         // Wrong timestamp fails.
         assert!(
@@ -165,6 +203,7 @@ mod tests {
                 "/v1/webhooks/t1",
                 1_001,
                 Some("d1"),
+                Some("application/json"),
                 &body_hash,
                 &sig
             )
@@ -178,6 +217,7 @@ mod tests {
                 "/v1/webhooks/t1",
                 1_000,
                 Some("d2"),
+                Some("application/json"),
                 &body_hash,
                 &sig
             )
@@ -192,11 +232,227 @@ mod tests {
                 "/v1/webhooks/t1",
                 1_000,
                 Some("d1"),
+                Some("application/json"),
                 &other_hash,
                 &sig
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn content_type_canonicalization_and_h_redelivery_sensitivity() {
+        assert_eq!(canonicalize_content_type(None), DEFAULT_CONTENT_TYPE);
+        assert_eq!(canonicalize_content_type(Some("   ")), DEFAULT_CONTENT_TYPE);
+        assert_eq!(
+            canonicalize_content_type(Some("  Application/JSON ; Charset = UTF-8 ")),
+            "application/json; charset=utf-8"
+        );
+        let body_hash = sha256_hex(b"{}");
+        let h_json = compute_h_redelivery(
+            IngressKind::Webhook,
+            "tok1",
+            Some("d1"),
+            "application/json",
+            &body_hash,
+        );
+        let h_json_upper = compute_h_redelivery(
+            IngressKind::Webhook,
+            "tok1",
+            Some("d1"),
+            "Application/JSON",
+            &body_hash,
+        );
+        let h_text = compute_h_redelivery(
+            IngressKind::Webhook,
+            "tok1",
+            Some("d1"),
+            "text/plain",
+            &body_hash,
+        );
+        assert_eq!(h_json, h_json_upper);
+        assert_ne!(h_json, h_text);
+    }
+
+    #[test]
+    fn store_capacity_bounds_enforce_unregistered_limit_and_allow_replay_and_recovery() {
+        use crate::store::{IngressRecord, RECORD_OVERHEAD_BYTES};
+
+        let mut store = GatewayStore::open_in_memory().expect("store");
+        let payload = vec![b'x'; 256];
+        let payload_sha = sha256_hex(&payload);
+        let h1 = compute_h_redelivery(
+            IngressKind::Webhook,
+            "orphan_tok",
+            Some("d1"),
+            "application/json",
+            &payload_sha,
+        );
+        let resp_body = b"{\"ok\":true}".to_vec();
+        let one_record_bytes = payload.len() as u64
+            + RECORD_OVERHEAD_BYTES
+            + resp_body.len() as u64
+            + RECORD_OVERHEAD_BYTES;
+        let capacity = StorageCapacity {
+            max_total_stored_bytes: one_record_bytes * 2,
+            max_unregistered_stored_bytes: one_record_bytes,
+        };
+
+        let rec1 = IngressRecord {
+            kind: IngressKind::Webhook,
+            host_wait_token: "orphan_tok",
+            h_redelivery: &h1,
+            delivery_id: Some("d1"),
+            content_type: "application/json",
+            payload: &payload,
+            payload_sha256: &payload_sha,
+            signed_timestamp_ms: 1_000,
+            received_utc_ms: 1_000,
+            default_retention_until_utc_ms: 5_000,
+        };
+        let out1 = store
+            .commit_ingress(&rec1, capacity, |_| StoredResponse {
+                status: 202,
+                content_type: "application/json".to_string(),
+                body: resp_body.clone(),
+            })
+            .expect("first unregistered delivery fits");
+        assert!(!out1.is_replayed());
+        assert_eq!(
+            store
+                .storage_usage()
+                .expect("usage")
+                .unregistered_stored_bytes,
+            one_record_bytes
+        );
+
+        // Second distinct unregistered delivery must be refused with CapacityExhausted.
+        let h2 = compute_h_redelivery(
+            IngressKind::Webhook,
+            "orphan_tok_2",
+            Some("d2"),
+            "application/json",
+            &payload_sha,
+        );
+        let rec2 = IngressRecord {
+            host_wait_token: "orphan_tok_2",
+            h_redelivery: &h2,
+            delivery_id: Some("d2"),
+            ..rec1
+        };
+        let err = store.commit_ingress(&rec2, capacity, |_| StoredResponse {
+            status: 202,
+            content_type: "application/json".to_string(),
+            body: resp_body.clone(),
+        });
+        assert!(matches!(
+            err,
+            Err(GatewayError::CapacityExhausted {
+                scope: "unregistered",
+                ..
+            })
+        ));
+
+        // Idempotent replay of rec1 STILL succeeds while unregistered storage is full.
+        let replay = store
+            .commit_ingress(&rec1, capacity, |_| unreachable!("must replay"))
+            .expect("replay while full");
+        assert!(replay.is_replayed());
+
+        // Registering orphan_tok frees unregistered capacity while preserving rec1 until its horizon.
+        store
+            .register_wait_token("orphan_tok", 2_000, 10_000)
+            .expect("register horizon");
+        assert_eq!(
+            store
+                .storage_usage()
+                .expect("usage")
+                .unregistered_stored_bytes,
+            0
+        );
+        let out2 = store
+            .commit_ingress(&rec2, capacity, |_| StoredResponse {
+                status: 202,
+                content_type: "application/json".to_string(),
+                body: resp_body.clone(),
+            })
+            .expect("second unregistered delivery succeeds after registration");
+        assert!(!out2.is_replayed());
+
+        // Pruning past orphan_tok's horizon removes rec1 and recovers total capacity.
+        assert!(store.prune_expired(10_001).expect("prune") >= 2);
+        assert_eq!(
+            store.storage_usage().expect("usage").total_stored_bytes,
+            one_record_bytes
+        );
+    }
+
+    #[test]
+    fn store_summary_queries_paginate_and_cap_limit() {
+        use crate::store::IngressRecord;
+
+        let mut store = GatewayStore::open_in_memory().expect("store");
+        let capacity = StorageCapacity {
+            max_total_stored_bytes: 10 * 1024 * 1024,
+            max_unregistered_stored_bytes: 10 * 1024 * 1024,
+        };
+        for idx in 0..5u64 {
+            let payload = vec![b'a'; (idx as usize + 1) * 10];
+            let sha = sha256_hex(&payload);
+            let deliv = format!("up-{idx}");
+            let h = compute_h_redelivery(
+                IngressKind::Upload,
+                "page_tok",
+                Some(&deliv),
+                "application/octet-stream",
+                &sha,
+            );
+            let rec = IngressRecord {
+                kind: IngressKind::Upload,
+                host_wait_token: "page_tok",
+                h_redelivery: &h,
+                delivery_id: Some(&deliv),
+                content_type: "application/octet-stream",
+                payload: &payload,
+                payload_sha256: &sha,
+                signed_timestamp_ms: 1_000 + idx,
+                received_utc_ms: 1_000 + idx,
+                default_retention_until_utc_ms: 50_000,
+            };
+            store
+                .commit_ingress(&rec, capacity, |_| StoredResponse {
+                    status: 201,
+                    content_type: "application/json".to_string(),
+                    body: b"{}".to_vec(),
+                })
+                .expect("commit upload");
+        }
+
+        let p1 = store
+            .list_upload_summaries("page_tok", false, 2, None)
+            .expect("page 1");
+        assert_eq!(p1.items.len(), 2);
+        assert_eq!(p1.items[0].size_bytes, 10);
+        assert_eq!(p1.items[1].size_bytes, 20);
+        assert!(p1.has_more);
+        let cursor1 = p1.next_after_id.as_deref().expect("cursor 1");
+
+        let p2 = store
+            .list_upload_summaries("page_tok", false, 2, Some(cursor1))
+            .expect("page 2");
+        assert_eq!(p2.items.len(), 2);
+        assert_eq!(p2.items[0].size_bytes, 30);
+        assert_eq!(p2.items[1].size_bytes, 40);
+        assert!(p2.has_more);
+        let cursor2 = p2.next_after_id.as_deref().expect("cursor 2");
+
+        let p3 = store
+            .list_upload_summaries("page_tok", false, 2, Some(cursor2))
+            .expect("page 3");
+        assert_eq!(p3.items.len(), 1);
+        assert_eq!(p3.items[0].size_bytes, 50);
+        assert!(!p3.has_more);
+        assert!(p3.next_after_id.is_none());
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -201,10 +201,10 @@ impl WorkerPool {
         })
     }
 
-    fn try_submit(&self, job: WorkerJob) -> std::result::Result<(), TrySendError<WorkerJob>> {
+    fn try_submit(&self, job: WorkerJob) -> bool {
         match &self.job_tx {
-            Some(tx) => tx.try_send(job),
-            None => Err(TrySendError::Disconnected(job)),
+            Some(tx) => tx.try_send(job).is_ok(),
+            None => false,
         }
     }
 
@@ -540,19 +540,19 @@ fn try_finish_body(
     let req = HttpRequest {
         method: head.method.clone(),
         path: head.path.clone(),
+        query: head.query.clone(),
         headers: head.headers.clone(),
         body,
     };
-    match pool.try_submit(WorkerJob { token, req }) {
-        Ok(()) => {
-            if conn.registered {
-                let _ = registry.deregister(&mut conn.stream);
-                conn.registered = false;
-            }
-            conn.phase = ConnPhase::InFlight;
-            Some(false)
+    if pool.try_submit(WorkerJob { token, req }) {
+        if conn.registered {
+            let _ = registry.deregister(&mut conn.stream);
+            conn.registered = false;
         }
-        Err(_) => Some(switch_to_write(
+        conn.phase = ConnPhase::InFlight;
+        Some(false)
+    } else {
+        Some(switch_to_write(
             conn,
             HttpResponse::json(
                 503,
@@ -561,7 +561,7 @@ fn try_finish_body(
             ),
             registry,
             token,
-        )),
+        ))
     }
 }
 

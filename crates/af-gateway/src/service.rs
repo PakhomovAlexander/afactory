@@ -2,8 +2,9 @@
 //! durable `H_redelivery` deduplication, size limits, and `af-redact` audit scrubbing.
 
 use crate::auth::{
-    HEADER_DELIVERY_ID, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, IngressKind, compute_h_redelivery,
-    sha256_hex, validate_delivery_id, validate_wait_token, verify_signature,
+    HEADER_DELIVERY_ID, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, IngressKind,
+    canonicalize_content_type, compute_h_redelivery, sha256_hex, validate_delivery_id,
+    validate_wait_token, verify_signature,
 };
 use crate::clock::{ClockSource, ContiguousWindow, RetentionHorizon};
 use crate::config::GatewayConfig;
@@ -11,7 +12,9 @@ use crate::error::{GatewayError, Result};
 use crate::http::{HttpRequest, HttpResponse};
 use crate::redact::{redact_headers, redact_line, redact_token};
 use crate::store::{
-    BufferedCallback, GatewayStore, IngressRecord, StoreCounts, StoredResponse, StoredUpload,
+    BufferedCallback, BufferedCallbackSummary, DEFAULT_PAGE_LIMIT, GatewayStore, IngressRecord,
+    MAX_PAGE_LIMIT, StorageCapacity, StorageUsage, StoreCounts, StoredResponse, StoredUpload,
+    StoredUploadSummary, SummaryPage,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
@@ -74,6 +77,9 @@ struct CallbacksListBody {
     schema: &'static str,
     host_wait_token: String,
     callbacks: Vec<CallbackSummary>,
+    has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_after_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -104,6 +110,9 @@ struct UploadsListBody {
     schema: &'static str,
     host_wait_token: String,
     uploads: Vec<UploadSummary>,
+    has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_after_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -203,6 +212,22 @@ impl GatewayService {
         store.list_buffered_callbacks(host_wait_token, include_consumed)
     }
 
+    /// List paginated metadata-only webhook callback summaries for `host_wait_token`.
+    pub fn list_callback_summaries(
+        &self,
+        host_wait_token: &str,
+        include_consumed: bool,
+        limit: usize,
+        after_id: Option<&str>,
+    ) -> Result<SummaryPage<BufferedCallbackSummary>> {
+        validate_wait_token(host_wait_token)?;
+        if let Some(id) = after_id {
+            validate_delivery_id(id)?;
+        }
+        let store = self.store.lock().expect("gateway store mutex");
+        store.list_callback_summaries(host_wait_token, include_consumed, limit, after_id)
+    }
+
     /// Mark a buffered callback as consumed.
     pub fn mark_callback_consumed(&self, callback_id: &str) -> Result<bool> {
         let mut store = self.store.lock().expect("gateway store mutex");
@@ -218,6 +243,22 @@ impl GatewayService {
         validate_wait_token(host_wait_token)?;
         let store = self.store.lock().expect("gateway store mutex");
         store.list_uploads(host_wait_token, include_consumed)
+    }
+
+    /// List paginated metadata-only HTTP upload summaries for `host_wait_token`.
+    pub fn list_upload_summaries(
+        &self,
+        host_wait_token: &str,
+        include_consumed: bool,
+        limit: usize,
+        after_id: Option<&str>,
+    ) -> Result<SummaryPage<StoredUploadSummary>> {
+        validate_wait_token(host_wait_token)?;
+        if let Some(id) = after_id {
+            validate_delivery_id(id)?;
+        }
+        let store = self.store.lock().expect("gateway store mutex");
+        store.list_upload_summaries(host_wait_token, include_consumed, limit, after_id)
     }
 
     /// Mark a stored upload as consumed.
@@ -243,6 +284,12 @@ impl GatewayService {
     pub fn store_counts(&self) -> Result<StoreCounts> {
         let store = self.store.lock().expect("gateway store mutex");
         store.counts()
+    }
+
+    /// Return current durable byte usage across all records and unregistered-token records.
+    pub fn storage_usage(&self) -> Result<StorageUsage> {
+        let store = self.store.lock().expect("gateway store mutex");
+        store.storage_usage()
     }
 
     /// Return a snapshot of recent redacted audit events.
@@ -425,13 +472,16 @@ impl GatewayService {
             validate_delivery_id(id)?;
         }
 
-        let (interval, timestamp_ms, body_sha256) =
+        let (interval, timestamp_ms, body_sha256, content_type) =
             self.authenticate_signed_request(req, delivery_id, &self.config.signing_secret)?;
 
-        let h_redelivery = compute_h_redelivery(kind, host_wait_token, delivery_id, &body_sha256);
-        let content_type = req
-            .header("content-type")
-            .unwrap_or("application/octet-stream");
+        let h_redelivery = compute_h_redelivery(
+            kind,
+            host_wait_token,
+            delivery_id,
+            &content_type,
+            &body_sha256,
+        );
         let early_buffer_until_utc_ms = interval
             .hi_ms
             .saturating_add(self.config.default_early_buffer_ms)
@@ -450,7 +500,7 @@ impl GatewayService {
             host_wait_token,
             h_redelivery: &h_redelivery,
             delivery_id,
-            content_type,
+            content_type: &content_type,
             payload: &req.body,
             payload_sha256: &body_sha256,
             signed_timestamp_ms: timestamp_ms,
@@ -463,9 +513,13 @@ impl GatewayService {
             IngressKind::Upload => (201, "Created"),
         };
 
+        let capacity = StorageCapacity {
+            max_total_stored_bytes: self.config.max_total_stored_bytes,
+            max_unregistered_stored_bytes: self.config.max_unregistered_stored_bytes,
+        };
         let outcome = {
             let mut store = self.store.lock().expect("gateway store mutex");
-            store.commit_ingress(&record, |effective_retention_ms| {
+            store.commit_ingress(&record, capacity, |effective_retention_ms| {
                 let ack = IngressAckBody {
                     schema: "af-gateway/ingress-ack@1",
                     kind: kind.as_str(),
@@ -522,12 +576,14 @@ impl GatewayService {
             validate_delivery_id(id)?;
         }
         let _ = self.authenticate_signed_request(req, delivery_id, &self.config.runtime_secret)?;
+        let (limit, after_id) = parse_pagination_query(req.query.as_deref())?;
 
-        let callbacks = {
+        let page = {
             let store = self.store.lock().expect("gateway store mutex");
-            store.list_buffered_callbacks(host_wait_token, false)?
+            store.list_callback_summaries(host_wait_token, false, limit, after_id.as_deref())?
         };
-        let summaries = callbacks
+        let summaries = page
+            .items
             .into_iter()
             .map(|cb| CallbackSummary {
                 callback_id: cb.callback_id,
@@ -535,7 +591,7 @@ impl GatewayService {
                 delivery_id: cb.delivery_id,
                 content_type: cb.content_type,
                 payload_sha256: format!("sha256:{}", cb.payload_sha256),
-                size_bytes: cb.payload.len(),
+                size_bytes: cb.size_bytes,
                 signed_timestamp_ms: cb.signed_timestamp_ms,
                 received_utc_ms: cb.received_utc_ms,
                 retention_until_utc_ms: cb.retention_until_utc_ms,
@@ -546,6 +602,8 @@ impl GatewayService {
             schema: "af-gateway/callbacks@1",
             host_wait_token: host_wait_token.to_string(),
             callbacks: summaries,
+            has_more: page.has_more,
+            next_after_id: page.next_after_id,
         })
         .expect("CallbacksListBody serialization is infallible");
 
@@ -699,12 +757,14 @@ impl GatewayService {
             validate_delivery_id(id)?;
         }
         let _ = self.authenticate_signed_request(req, delivery_id, &self.config.runtime_secret)?;
+        let (limit, after_id) = parse_pagination_query(req.query.as_deref())?;
 
-        let uploads = {
+        let page = {
             let store = self.store.lock().expect("gateway store mutex");
-            store.list_uploads(host_wait_token, false)?
+            store.list_upload_summaries(host_wait_token, false, limit, after_id.as_deref())?
         };
-        let summaries = uploads
+        let summaries = page
+            .items
             .into_iter()
             .map(|up| UploadSummary {
                 upload_id: up.upload_id,
@@ -723,6 +783,8 @@ impl GatewayService {
             schema: "af-gateway/uploads@1",
             host_wait_token: host_wait_token.to_string(),
             uploads: summaries,
+            has_more: page.has_more,
+            next_after_id: page.next_after_id,
         })
         .expect("UploadsListBody serialization is infallible");
 
@@ -831,7 +893,7 @@ impl GatewayService {
         req: &HttpRequest,
         delivery_id: Option<&str>,
         secret: &str,
-    ) -> Result<(crate::clock::UtcInterval, u64, String)> {
+    ) -> Result<(crate::clock::UtcInterval, u64, String, String)> {
         let interval = self.clock.utc_interval()?;
         let window = ContiguousWindow::from_interval(
             interval,
@@ -847,6 +909,8 @@ impl GatewayService {
         })?;
         window.validate_timestamp(timestamp_ms)?;
 
+        let content_type = extract_canonical_content_type(req)?;
+
         let signature = req.header(HEADER_SIGNATURE).ok_or_else(|| {
             GatewayError::Unauthorized(format!("missing {HEADER_SIGNATURE} header"))
         })?;
@@ -857,11 +921,12 @@ impl GatewayService {
             &req.path,
             timestamp_ms,
             delivery_id,
+            Some(&content_type),
             &body_sha256,
             signature,
         )?;
 
-        Ok((interval, timestamp_ms, body_sha256))
+        Ok((interval, timestamp_ms, body_sha256, content_type))
     }
 
     fn push_audit(&self, event: AuditEvent) {
@@ -889,6 +954,78 @@ fn extract_route_token(path: &str) -> Option<&str> {
     None
 }
 
+fn extract_canonical_content_type(req: &HttpRequest) -> Result<String> {
+    let mut canonical: Option<String> = None;
+    for raw in req.headers_named("content-type") {
+        if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(GatewayError::BadRequest(
+                "invalid Content-Type header".to_string(),
+            ));
+        }
+        let next = canonicalize_content_type(Some(raw));
+        if let Some(prev) = &canonical
+            && prev != &next
+        {
+            return Err(GatewayError::BadRequest(
+                "conflicting Content-Type headers".to_string(),
+            ));
+        }
+        canonical = Some(next);
+    }
+    Ok(canonical.unwrap_or_else(|| canonicalize_content_type(None)))
+}
+
+fn parse_pagination_query(query: Option<&str>) -> Result<(usize, Option<String>)> {
+    let mut limit: Option<usize> = None;
+    let mut after_id: Option<String> = None;
+    let Some(raw) = query else {
+        return Ok((DEFAULT_PAGE_LIMIT, None));
+    };
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(GatewayError::BadRequest(format!(
+                "malformed query parameter: {pair}"
+            )));
+        };
+        match key {
+            "limit" => {
+                if limit.is_some() {
+                    return Err(GatewayError::BadRequest(
+                        "duplicate limit query parameter".to_string(),
+                    ));
+                }
+                let parsed = value.parse::<usize>().map_err(|_| {
+                    GatewayError::BadRequest("invalid limit query parameter".to_string())
+                })?;
+                if parsed == 0 {
+                    return Err(GatewayError::BadRequest(
+                        "limit query parameter must be at least 1".to_string(),
+                    ));
+                }
+                limit = Some(parsed.min(MAX_PAGE_LIMIT));
+            }
+            "after_id" => {
+                if after_id.is_some() {
+                    return Err(GatewayError::BadRequest(
+                        "duplicate after_id query parameter".to_string(),
+                    ));
+                }
+                validate_delivery_id(value)?;
+                after_id = Some(value.to_string());
+            }
+            other => {
+                return Err(GatewayError::BadRequest(format!(
+                    "unsupported query parameter: {other}"
+                )));
+            }
+        }
+    }
+    Ok((limit.unwrap_or(DEFAULT_PAGE_LIMIT), after_id))
+}
+
 fn status_reason(status: u16, default_reason: &'static str) -> &'static str {
     match status {
         200 => "OK",
@@ -902,6 +1039,7 @@ fn status_reason(status: u16, default_reason: &'static str) -> &'static str {
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
+        507 => "Insufficient Storage",
         _ => default_reason,
     }
 }

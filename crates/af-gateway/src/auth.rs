@@ -13,6 +13,8 @@ pub const HEADER_TIMESTAMP_MS: &str = "x-af-timestamp-ms";
 pub const HEADER_SIGNATURE: &str = "x-af-signature";
 /// Optional header carrying the caller-supplied delivery/idempotency identifier.
 pub const HEADER_DELIVERY_ID: &str = "x-af-delivery-id";
+/// Canonical default `Content-Type` used when the header is absent or empty.
+pub const DEFAULT_CONTENT_TYPE: &str = "application/octet-stream";
 
 const REDELIVERY_DOMAIN: &[u8] = b"af-gateway/redelivery@1\0";
 const MAX_TOKEN_LEN: usize = 128;
@@ -68,18 +70,60 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     encode_lower_hex(&digest)
 }
 
+/// Canonicalize an optional HTTP `Content-Type` header value.
+///
+/// Trims whitespace, lowercases the media type and parameters, normalizes `; ` separators,
+/// and falls back to [`DEFAULT_CONTENT_TYPE`] (`application/octet-stream`) when absent or empty.
+pub fn canonicalize_content_type(raw: Option<&str>) -> String {
+    let Some(value) = raw else {
+        return DEFAULT_CONTENT_TYPE.to_string();
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_CONTENT_TYPE.to_string();
+    }
+    let mut parts = trimmed.split(';').filter_map(|segment| {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            return None;
+        }
+        if let Some((k, v)) = seg.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                None
+            } else {
+                Some(format!("{key}={val}"))
+            }
+        } else {
+            Some(seg.to_ascii_lowercase())
+        }
+    });
+    let Some(first) = parts.next() else {
+        return DEFAULT_CONTENT_TYPE.to_string();
+    };
+    let mut out = first;
+    for param in parts {
+        out.push_str("; ");
+        out.push_str(&param);
+    }
+    out
+}
+
 /// Compute the deterministic `H_redelivery` digest for durable idempotent deduplication.
 ///
-/// Keyed by `(route_kind, host_wait_token, delivery_key, body_sha256_hex)` under domain
-/// `af-gateway/redelivery@1`. Note that the transport timestamp is intentionally excluded so
-/// retries of the exact same delivery signed at a later instant inside `W` map to the same
-/// `H_redelivery` and replay the original response without duplicating side effects.
+/// Keyed by `(route_kind, host_wait_token, delivery_key, canonical_content_type, body_sha256_hex)`
+/// under domain `af-gateway/redelivery@1`. Note that the transport timestamp is intentionally
+/// excluded so retries of the exact same delivery signed at a later instant inside `W` map to
+/// the same `H_redelivery` and replay the original response without duplicating side effects.
 pub fn compute_h_redelivery(
     kind: IngressKind,
     host_wait_token: &str,
     delivery_id: Option<&str>,
+    content_type: &str,
     body_sha256_hex: &str,
 ) -> String {
+    let canonical_ct = canonicalize_content_type(Some(content_type));
     let mut hasher = Sha256::new();
     hasher.update(REDELIVERY_DOMAIN);
     hasher.update(kind.as_str().as_bytes());
@@ -94,6 +138,8 @@ pub fn compute_h_redelivery(
         hasher.update(body_sha256_hex.as_bytes());
     }
     hasher.update([0]);
+    hasher.update(canonical_ct.as_bytes());
+    hasher.update([0]);
     hasher.update(body_sha256_hex.as_bytes());
     encode_lower_hex(&hasher.finalize())
 }
@@ -105,10 +151,19 @@ pub fn sign_request(
     path: &str,
     timestamp_ms: u64,
     delivery_id: Option<&str>,
+    content_type: Option<&str>,
     body: &[u8],
 ) -> String {
     let body_hash = sha256_hex(body);
-    sign_request_with_body_hash(secret, method, path, timestamp_ms, delivery_id, &body_hash)
+    sign_request_with_body_hash(
+        secret,
+        method,
+        path,
+        timestamp_ms,
+        delivery_id,
+        content_type,
+        &body_hash,
+    )
 }
 
 /// Compute the canonical HMAC-SHA256 signature header value from a precomputed body SHA-256 hex.
@@ -118,8 +173,10 @@ pub fn sign_request_with_body_hash(
     path: &str,
     timestamp_ms: u64,
     delivery_id: Option<&str>,
+    content_type: Option<&str>,
     body_sha256_hex: &str,
 ) -> String {
+    let canonical_ct = canonicalize_content_type(content_type);
     let mut mac =
         HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
     mac.update(method.as_bytes());
@@ -130,18 +187,22 @@ pub fn sign_request_with_body_hash(
     mac.update(b"\n");
     mac.update(delivery_id.unwrap_or("").as_bytes());
     mac.update(b"\n");
+    mac.update(canonical_ct.as_bytes());
+    mac.update(b"\n");
     mac.update(body_sha256_hex.as_bytes());
     let tag = mac.finalize().into_bytes();
     format!("sha256={}", encode_lower_hex(&tag))
 }
 
 /// Constant-time verification of `X-AF-Signature`.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_signature(
     secret: &str,
     method: &str,
     path: &str,
     timestamp_ms: u64,
     delivery_id: Option<&str>,
+    content_type: Option<&str>,
     body_sha256_hex: &str,
     provided_header: &str,
 ) -> Result<()> {
@@ -161,6 +222,7 @@ pub fn verify_signature(
         path,
         timestamp_ms,
         delivery_id,
+        content_type,
         body_sha256_hex,
     );
     let expected_hex = expected

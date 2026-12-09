@@ -70,11 +70,29 @@ fn build_signed_request_bytes_with_secret(
     extra_headers: &[(&str, &str)],
     body: &[u8],
 ) -> Vec<u8> {
-    let sig = sign_request(secret, method, path, ts_ms, delivery_id, body);
-    let mut head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{HEADER_TIMESTAMP_MS}: {ts_ms}\r\n{HEADER_SIGNATURE}: {sig}\r\n",
-        body.len()
+    let explicit_ct = extra_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| *v);
+    let content_type = explicit_ct.unwrap_or("application/json");
+    let sign_path = path.split('?').next().unwrap_or(path);
+    let sig = sign_request(
+        secret,
+        method,
+        sign_path,
+        ts_ms,
+        delivery_id,
+        Some(content_type),
+        body,
     );
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n");
+    if explicit_ct.is_none() {
+        head.push_str("Content-Type: application/json\r\n");
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\n{HEADER_TIMESTAMP_MS}: {ts_ms}\r\n{HEADER_SIGNATURE}: {sig}\r\n",
+        body.len()
+    ));
     if let Some(id) = delivery_id {
         head.push_str(&format!("{HEADER_DELIVERY_ID}: {id}\r\n"));
     }
@@ -354,6 +372,7 @@ fn h_redelivery_idempotency_across_restart_and_conflict_detection() {
             IngressKind::Webhook,
             "tok_durable_1",
             Some("wh-delivery-42"),
+            "application/json",
             &sha256_hex(webhook_body),
         );
         let ack: serde_json::Value = serde_json::from_slice(&b_replayed_wh).expect("ack json");
@@ -535,6 +554,7 @@ fn oversized_payload_and_header_refusal() {
     let direct_resp = service.handle_request(&HttpRequest {
         method: "POST".to_string(),
         path: "/v1/webhooks/size_tok".to_string(),
+        query: None,
         headers: vec![],
         body: vec![0u8; 1_025],
     });
@@ -1337,6 +1357,409 @@ fn redelivery_retained_and_replayed_after_prune_while_signature_valid() {
     let counts_after = service.store_counts().expect("counts after prune");
     assert_eq!(counts_after.callbacks, 0);
     assert_eq!(counts_after.redeliveries, 0);
+
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn http_unregistered_capacity_exhaustion_idempotent_replay_and_recovery() {
+    let t0 = 2_000_000u64;
+    let clock = Arc::new(TestClock::new(UtcInterval::new(t0, t0 + 100)));
+    let store = GatewayStore::open_in_memory().expect("store");
+    let mut cfg = test_config();
+    // Allow 1 unregistered delivery (~512 + payload + ack ≈ 1_300 bytes) and 2 total deliveries.
+    cfg.max_unregistered_stored_bytes = 1_500;
+    cfg.max_total_stored_bytes = 3_000;
+    cfg.default_early_buffer_ms = 5_000;
+    cfg.max_skew_ms = 5_000;
+
+    let service = GatewayService::new(cfg, clock.clone(), store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    // 1. First unregistered delivery succeeds.
+    let payload1 = vec![b'a'; 500];
+    let req1 = build_signed_request_bytes(
+        "POST",
+        "/v1/webhooks/unreg_tok_1",
+        t0 + 50,
+        Some("unreg-1"),
+        &[],
+        &payload1,
+    );
+    let (st1, _, body1) = send_raw_http(addr, &req1);
+    assert_eq!(st1, 202);
+
+    // 2. Second unregistered delivery exceeds max_unregistered_stored_bytes -> 507 Insufficient Storage.
+    let payload2 = vec![b'b'; 500];
+    let req2 = build_signed_request_bytes(
+        "POST",
+        "/v1/webhooks/unreg_tok_2",
+        t0 + 50,
+        Some("unreg-2"),
+        &[],
+        &payload2,
+    );
+    let (st_full, _, body_full) = send_raw_http(addr, &req2);
+    assert_eq!(st_full, 507);
+    let err_full: serde_json::Value = serde_json::from_slice(&body_full).expect("507 json");
+    assert_eq!(err_full["code"], "capacity_exhausted");
+    assert_eq!(service.store_counts().expect("counts").callbacks, 1);
+
+    // 3. Idempotent replay of req1 MUST still succeed even while unregistered capacity is full.
+    let (st_replay, _, body_replay) = send_raw_http(addr, &req1);
+    assert_eq!(st_replay, 202);
+    assert_eq!(body_replay, body1);
+
+    // 4. Register horizon for unreg_tok_1 -> frees unregistered budget while preserving early delivery.
+    let horizon = RetentionHorizon {
+        deadline_anchor_utc_hi_ms: t0 + 10_000,
+        reconcile_timeout_ms: 1_000,
+        cancel_grace_ms: 1_000,
+        grace_g_ms: 1_000,
+        max_slew_ppm: 100_500,
+        max_clock_width_ms: 2_000,
+    };
+    let retain_until = service
+        .register_wait_token("unreg_tok_1", horizon)
+        .expect("register horizon");
+    assert_eq!(
+        service
+            .storage_usage()
+            .expect("usage")
+            .unregistered_stored_bytes,
+        0
+    );
+
+    // 5. Now req2 succeeds!
+    let (st2, _, _) = send_raw_http(addr, &req2);
+    assert_eq!(st2, 202);
+    assert_eq!(service.store_counts().expect("counts").callbacks, 2);
+
+    // 6. Third delivery for registered token exceeds max_total_stored_bytes -> 507.
+    let req3 = build_signed_request_bytes(
+        "POST",
+        "/v1/webhooks/unreg_tok_1",
+        t0 + 60,
+        Some("reg-3"),
+        &[],
+        &vec![b'c'; 500],
+    );
+    let (st_total_full, _, body_total_full) = send_raw_http(addr, &req3);
+    assert_eq!(st_total_full, 507);
+    let err_total: serde_json::Value = serde_json::from_slice(&body_total_full).expect("json");
+    assert_eq!(err_total["code"], "capacity_exhausted");
+
+    // 7. Consume and prune unreg_tok_1 after its horizon -> total capacity recovers.
+    let cb_id = service
+        .list_callback_summaries("unreg_tok_1", false, 10, None)
+        .expect("summaries")
+        .items[0]
+        .callback_id
+        .clone();
+    assert!(service.mark_callback_consumed(&cb_id).expect("consume"));
+    clock.set(UtcInterval::new(retain_until + 1, retain_until + 101));
+    assert!(service.prune_expired().expect("prune") >= 2);
+    assert_eq!(service.store_counts().expect("counts").callbacks, 1);
+
+    // Register a new horizon for unreg_tok_1 so the follow-up delivery is admitted under registered capacity.
+    let horizon2 = RetentionHorizon {
+        deadline_anchor_utc_hi_ms: retain_until + 20_000,
+        reconcile_timeout_ms: 1_000,
+        cancel_grace_ms: 1_000,
+        grace_g_ms: 1_000,
+        max_slew_ppm: 100_500,
+        max_clock_width_ms: 2_000,
+    };
+    service
+        .register_wait_token("unreg_tok_1", horizon2)
+        .expect("re-register horizon");
+
+    let req3_after = build_signed_request_bytes(
+        "POST",
+        "/v1/webhooks/unreg_tok_1",
+        retain_until + 50,
+        Some("reg-3"),
+        &[],
+        &vec![b'c'; 500],
+    );
+    let (st3_ok, _, _) = send_raw_http(addr, &req3_after);
+    assert_eq!(st3_ok, 202);
+
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn http_paginated_summary_listing_for_uploads_and_callbacks() {
+    let t0 = 3_000_000u64;
+    let clock = Arc::new(TestClock::new(UtcInterval::new(t0, t0 + 100)));
+    let store = GatewayStore::open_in_memory().expect("store");
+    let service = GatewayService::new(test_config(), clock.clone(), store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    // Commit 5 uploads and 5 callbacks with distinct sizes and timestamps.
+    for i in 0..5u64 {
+        clock.set(UtcInterval::new(t0 + i * 10, t0 + i * 10 + 100));
+        let up_body = vec![b'u'; (i as usize + 1) * 32];
+        let (st_u, _, _) = send_raw_http(
+            addr,
+            &build_signed_request_bytes(
+                "POST",
+                "/v1/uploads/page_tok_http",
+                t0 + i * 10 + 50,
+                Some(&format!("up-{i}")),
+                &[("Content-Type", "application/octet-stream")],
+                &up_body,
+            ),
+        );
+        assert_eq!(st_u, 201);
+
+        let cb_body = format!(
+            "{{\"seq\":{i},\"pad\":\"{}\"}}",
+            "x".repeat(i as usize * 10)
+        );
+        let (st_c, _, _) = send_raw_http(
+            addr,
+            &build_signed_request_bytes(
+                "POST",
+                "/v1/webhooks/page_tok_http",
+                t0 + i * 10 + 50,
+                Some(&format!("cb-{i}")),
+                &[],
+                cb_body.as_bytes(),
+            ),
+        );
+        assert_eq!(st_c, 202);
+    }
+
+    // Page through all 5 uploads with limit=2.
+    let mut seen_uploads = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let path = match &cursor {
+            Some(c) => format!("/v1/tokens/page_tok_http/uploads?limit=2&after_id={c}"),
+            None => "/v1/tokens/page_tok_http/uploads?limit=2".to_string(),
+        };
+        let (st, _, body) = send_raw_http(
+            addr,
+            &build_signed_runtime_request_bytes("GET", &path, t0 + 90, None, &[], b""),
+        );
+        assert_eq!(st, 200);
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("uploads page json");
+        let arr = json["uploads"].as_array().expect("uploads array");
+        assert!(arr.len() <= 2);
+        for item in arr {
+            seen_uploads.push((
+                item["upload_id"].as_str().unwrap().to_string(),
+                item["size_bytes"].as_u64().unwrap(),
+            ));
+        }
+        if json["has_more"].as_bool().unwrap() {
+            cursor = Some(json["next_after_id"].as_str().unwrap().to_string());
+        } else {
+            assert!(json.get("next_after_id").is_none());
+            break;
+        }
+    }
+    assert_eq!(seen_uploads.len(), 5);
+    assert_eq!(
+        seen_uploads.iter().map(|(_, sz)| *sz).collect::<Vec<_>>(),
+        vec![32, 64, 96, 128, 160]
+    );
+
+    // Individual upload payload retrieval still returns exact payload bytes.
+    let first_up_path = format!("/v1/tokens/page_tok_http/uploads/{}", seen_uploads[0].0);
+    let (st_get_u, _, body_get_u) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes("GET", &first_up_path, t0 + 90, None, &[], b""),
+    );
+    assert_eq!(st_get_u, 200);
+    assert_eq!(body_get_u, vec![b'u'; 32]);
+
+    // Page through all 5 callbacks with limit=2.
+    let mut seen_callbacks = Vec::new();
+    let mut cb_cursor: Option<String> = None;
+    loop {
+        let path = match &cb_cursor {
+            Some(c) => format!("/v1/tokens/page_tok_http/callbacks?limit=2&after_id={c}"),
+            None => "/v1/tokens/page_tok_http/callbacks?limit=2".to_string(),
+        };
+        let (st, _, body) = send_raw_http(
+            addr,
+            &build_signed_runtime_request_bytes("GET", &path, t0 + 90, None, &[], b""),
+        );
+        assert_eq!(st, 200);
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("callbacks page json");
+        let arr = json["callbacks"].as_array().expect("callbacks array");
+        assert!(arr.len() <= 2);
+        for item in arr {
+            seen_callbacks.push(item["callback_id"].as_str().unwrap().to_string());
+        }
+        if json["has_more"].as_bool().unwrap() {
+            cb_cursor = Some(json["next_after_id"].as_str().unwrap().to_string());
+        } else {
+            break;
+        }
+    }
+    assert_eq!(seen_callbacks.len(), 5);
+
+    // Invalid limit=0 and unknown query param return 400 Bad Request.
+    let (st_zero, _, _) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes(
+            "GET",
+            "/v1/tokens/page_tok_http/uploads?limit=0",
+            t0 + 90,
+            None,
+            &[],
+            b"",
+        ),
+    );
+    assert_eq!(st_zero, 400);
+
+    let (st_bad_key, _, _) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes(
+            "GET",
+            "/v1/tokens/page_tok_http/callbacks?bogus=1",
+            t0 + 90,
+            None,
+            &[],
+            b"",
+        ),
+    );
+    assert_eq!(st_bad_key, 400);
+
+    let (st_bad_cursor, _, _) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes(
+            "GET",
+            "/v1/tokens/page_tok_http/uploads?after_id=upload-nonexistent",
+            t0 + 90,
+            None,
+            &[],
+            b"",
+        ),
+    );
+    assert_eq!(st_bad_cursor, 400);
+
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn content_type_is_covered_by_hmac_signature_and_redelivery_conflict() {
+    let t0 = 4_000_000u64;
+    let clock = Arc::new(TestClock::new(UtcInterval::new(t0, t0 + 100)));
+    let store = GatewayStore::open_in_memory().expect("store");
+    let service = GatewayService::new(test_config(), clock, store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    let path = "/v1/webhooks/ct_tok_1";
+    let body = br#"{"hello":"world"}"#;
+
+    // 1. Tampering with Content-Type without re-signing fails with 401 Unauthorized.
+    let sig_for_json = sign_request(
+        TEST_SECRET,
+        "POST",
+        path,
+        t0 + 50,
+        Some("ct-deliv-1"),
+        Some("application/json"),
+        body,
+    );
+    let tampered_raw = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n{HEADER_TIMESTAMP_MS}: {}\r\n{HEADER_SIGNATURE}: {sig_for_json}\r\n{HEADER_DELIVERY_ID}: ct-deliv-1\r\n\r\n",
+        body.len(),
+        t0 + 50
+    );
+    let mut tampered_bytes = tampered_raw.into_bytes();
+    tampered_bytes.extend_from_slice(body);
+    let (st_tampered, _, _) = send_raw_http(addr, &tampered_bytes);
+    assert_eq!(st_tampered, 401);
+    assert_eq!(service.store_counts().expect("counts").callbacks, 0);
+
+    // 2. Validly signed delivery with mixed-case Content-Type succeeds and canonicalizes.
+    let (st_ok, _, ack_body) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            path,
+            t0 + 50,
+            Some("ct-deliv-1"),
+            &[("Content-Type", "Application/JSON ; Charset = UTF-8")],
+            body,
+        ),
+    );
+    assert_eq!(st_ok, 202);
+
+    // 3. Replaying with canonically equivalent Content-Type replays identically.
+    let (st_replay, _, replay_body) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            path,
+            t0 + 60,
+            Some("ct-deliv-1"),
+            &[("Content-Type", "application/json; charset=utf-8")],
+            body,
+        ),
+    );
+    assert_eq!(st_replay, 202);
+    assert_eq!(replay_body, ack_body);
+
+    // 4. Replaying the same delivery_id + same body with a DIFFERENT validly signed Content-Type -> 409 Conflict!
+    let (st_conflict, _, conflict_body) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            path,
+            t0 + 70,
+            Some("ct-deliv-1"),
+            &[("Content-Type", "text/plain")],
+            body,
+        ),
+    );
+    assert_eq!(st_conflict, 409);
+    let conflict_json: serde_json::Value = serde_json::from_slice(&conflict_body).expect("json");
+    assert_eq!(conflict_json["code"], "redelivery_conflict");
+
+    // 5. Request omitting Content-Type signs and verifies against canonical application/octet-stream.
+    let sig_default = sign_request(
+        TEST_SECRET,
+        "POST",
+        path,
+        t0 + 80,
+        Some("ct-default-1"),
+        None,
+        b"raw-bytes",
+    );
+    let mut no_ct_raw = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n{HEADER_TIMESTAMP_MS}: {}\r\n{HEADER_SIGNATURE}: {sig_default}\r\n{HEADER_DELIVERY_ID}: ct-default-1\r\n\r\n",
+        t0 + 80
+    )
+    .into_bytes();
+    no_ct_raw.extend_from_slice(b"raw-bytes");
+    let (st_default, _, _) = send_raw_http(addr, &no_ct_raw);
+    assert_eq!(st_default, 202);
+
+    let summaries = service
+        .list_callback_summaries("ct_tok_1", false, 10, None)
+        .expect("summaries")
+        .items;
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[0].content_type, "application/json; charset=utf-8");
+    assert_eq!(summaries[1].content_type, "application/octet-stream");
 
     handle.shutdown().expect("shutdown");
 }

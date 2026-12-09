@@ -7,6 +7,7 @@ use crate::error::{GatewayError, Result};
 pub struct RequestHead {
     pub method: String,
     pub path: String,
+    pub query: Option<String>,
     pub headers: Vec<(String, String)>,
     pub framing: BodyFraming,
 }
@@ -23,6 +24,7 @@ pub enum BodyFraming {
 pub struct HttpRequest {
     pub method: String,
     pub path: String,
+    pub query: Option<String>,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
@@ -33,6 +35,14 @@ impl HttpRequest {
         self.headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Case-insensitive iterator over all header values matching `name`.
+    pub fn headers_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.headers
+            .iter()
+            .filter(move |(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
 }
@@ -128,8 +138,11 @@ pub fn parse_request_head(raw: &[u8]) -> Result<RequestHead> {
         ));
     }
 
-    // Strip any query string from the route path (normalized for routing and signing).
-    let path = target.split('?').next().unwrap_or(target).to_string();
+    // Split route path and optional query string (route path is normalized for routing and signing).
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), (!q.is_empty()).then(|| q.to_string())),
+        None => (target.to_string(), None),
+    };
 
     let mut headers = Vec::new();
     let mut content_length: Option<usize> = None;
@@ -186,6 +199,7 @@ pub fn parse_request_head(raw: &[u8]) -> Result<RequestHead> {
     Ok(RequestHead {
         method,
         path,
+        query,
         headers,
         framing,
     })
