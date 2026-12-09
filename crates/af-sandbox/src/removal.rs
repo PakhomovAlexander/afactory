@@ -644,6 +644,7 @@ fn below(
             names.push(std::ffi::CString::from(name));
         }
     }
+    drop(listing);
     let mut total = 0_u64;
     for name in names {
         let stat = match fstatat(directory, name.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {

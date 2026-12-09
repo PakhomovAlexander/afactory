@@ -97,9 +97,10 @@ fn walk(
             path.display()
         ))));
     }
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        let child = entry.path();
+    let children: Vec<_> = std::fs::read_dir(path)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<_>>()?;
+    for child in children {
         let metadata = match std::fs::symlink_metadata(&child) {
             Ok(metadata) => metadata,
             // Removed between the listing and the stat: it holds nothing now.
@@ -129,8 +130,9 @@ pub fn newest_write(path: &Path) -> Option<SystemTime> {
         let Ok(entries) = std::fs::read_dir(path) else {
             return;
         };
-        for entry in entries.flatten() {
-            visit(&entry.path(), depth + 1, newest);
+        let children: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+        for child in children {
+            visit(&child, depth + 1, newest);
         }
     }
     let mut newest = None;
