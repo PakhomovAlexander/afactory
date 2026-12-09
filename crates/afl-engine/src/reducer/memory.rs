@@ -15,7 +15,7 @@ impl Reducer {
         state: &State,
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
-        let Some(journal) = journal.as_ref() else {
+        let Some(journal) = journal.as_mut() else {
             return Err(Error::Invalid("memory declaration requires a run journal"));
         };
         let name = string(&args["name"])?;
@@ -38,6 +38,14 @@ impl Reducer {
             }
             _ => return Err(Error::Invalid("memory scope kind")),
         };
+        let contract = json!({
+            "kind": args["kind"],
+            "min_trust": args["min_trust"],
+        });
+        let contract_jcs = canonical(&contract).map_err(|_| Error::Invalid("memory contract"))?;
+        journal
+            .store
+            .bind_memory_contract(&scope_key, name, &contract_jcs)?;
         Ok(Control::Bind(json!({
             "name": name,
             "scope_key": scope_key.as_str(),

@@ -64,7 +64,7 @@ const OPERATION_ATTEMPTS: &str = "CREATE TABLE operation_attempts (
     ) STRICT, WITHOUT ROWID";
 
 const MEMORY_STORE: &str = "CREATE TABLE memory_store (
-        kind TEXT NOT NULL CHECK (kind IN ('kv', 'event_log', 'idem_cas', 'idem_log', 'idem_put', 'barrier_epoch')),
+        kind TEXT NOT NULL CHECK (kind IN ('kv', 'event_log', 'idem_cas', 'idem_log', 'idem_put', 'barrier_epoch', 'contract')),
         scope_key TEXT NOT NULL CHECK (substr(scope_key, 1, 7) = 'sha256:' AND length(scope_key) = 71),
         memory_name TEXT NOT NULL CHECK (length(memory_name) > 0),
         run_key TEXT NOT NULL,

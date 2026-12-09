@@ -720,13 +720,6 @@ fn is_disjoint_kv_key(scope: MemoryScopeKind, expr: &Expression<'_>) -> bool {
                 return true;
             }
             match &expr.kind {
-                ExpressionKind::Binary { first, rest }
-                    if rest
-                        .iter()
-                        .all(|item| item.operator.kind == BinaryOperator::Add) =>
-                {
-                    is_frame_key(first)
-                }
                 ExpressionKind::Tuple(items) => items.first().is_some_and(is_frame_key),
                 _ => false,
             }
@@ -734,13 +727,6 @@ fn is_disjoint_kv_key(scope: MemoryScopeKind, expr: &Expression<'_>) -> bool {
         MemoryScopeKind::Entity => match &expr.kind {
             ExpressionKind::Tuple(items) => {
                 items.len() >= 2 && is_run_id(&items[0]) && is_frame_key(&items[1])
-            }
-            ExpressionKind::Binary { first, rest }
-                if rest
-                    .iter()
-                    .all(|item| item.operator.kind == BinaryOperator::Add) =>
-            {
-                is_run_id(first) && rest.iter().any(|item| is_frame_key(&item.operand))
             }
             _ => false,
         },

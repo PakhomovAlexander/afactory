@@ -293,6 +293,7 @@ impl Program {
             cleanups: Vec::new(),
             decision_hooks: Vec::new(),
             barriers: Vec::new(),
+            pending_barrier_commit: None,
         });
         let result = Reducer.block(&ops, "", &mut state, &mut journal);
         let control = match result {
@@ -489,6 +490,7 @@ struct Journal<'a, 'host> {
     cleanups: Vec<(String, State)>,
     decision_hooks: Vec<(String, State)>,
     barriers: Vec<BarrierScope>,
+    pending_barrier_commit: Option<crate::storage::BarrierOutbox>,
 }
 
 #[derive(Clone, Copy)]
@@ -595,11 +597,19 @@ impl Reducer {
                 schema: CHECKPOINT_SCHEMA.into(),
                 control,
             };
-            journal.store.record_checkpoint(
-                journal.run_id,
-                &key,
-                &serde_json::to_vec(&checkpoint)?,
-            )?;
+            let bytes = serde_json::to_vec(&checkpoint)?;
+            if let Some(outbox) = journal.pending_barrier_commit.take() {
+                journal.store.commit_memory_barrier_with_checkpoint(
+                    &outbox,
+                    journal.run_id,
+                    &key,
+                    &bytes,
+                )?;
+            } else {
+                journal
+                    .store
+                    .record_checkpoint(journal.run_id, &key, &bytes)?;
+            }
             return Ok(checkpoint.control);
         }
         Ok(control)
@@ -717,7 +727,7 @@ impl Reducer {
                             } else if !barrier.outbox.kv_puts.is_empty()
                                 || !barrier.outbox.event_appends.is_empty()
                             {
-                                journal.store.commit_memory_barrier(&barrier.outbox)?;
+                                journal.pending_barrier_commit = Some(barrier.outbox);
                             }
                         }
                         Control::Bind(Value::Object(results))
@@ -897,7 +907,7 @@ impl Reducer {
                     } else if !barrier.outbox.kv_puts.is_empty()
                         || !barrier.outbox.event_appends.is_empty()
                     {
-                        journal.store.commit_memory_barrier(&barrier.outbox)?;
+                        journal.pending_barrier_commit = Some(barrier.outbox);
                     }
                 }
                 Ok(Control::Bind(Value::Array(results)))

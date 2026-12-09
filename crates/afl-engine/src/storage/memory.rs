@@ -138,6 +138,47 @@ pub struct BarrierOutbox {
 }
 
 impl Store {
+    /// Persists or verifies the type and trust contract for `(scope, memory_name)`.
+    ///
+    /// Fails closed with `Error::Conflict` if a different workflow declares the same
+    /// durable Memory identity with an incompatible kind, key/value type, or `min_trust`.
+    pub fn bind_memory_contract(
+        &mut self,
+        scope: &MemoryScopeKey,
+        memory_name: &str,
+        contract_jcs: &[u8],
+    ) -> Result<()> {
+        validate_memory_name(memory_name)?;
+        if contract_jcs.is_empty() {
+            return Err(Error::Invalid("memory contract"));
+        }
+        let tx = self.writer()?;
+        if let Some(existing) = tx
+            .query_row(
+                "SELECT value FROM memory_store
+                 WHERE kind = 'contract' AND scope_key = ?1 AND memory_name = ?2
+                   AND run_key = '' AND seq = 0 AND entry_key = X'636f6e7472616374'",
+                params![scope.as_str(), memory_name],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?
+        {
+            if existing != contract_jcs {
+                return Err(Error::Conflict("memory contract mismatch"));
+            }
+            tx.commit()?;
+            return Ok(());
+        }
+        tx.execute(
+            "INSERT INTO memory_store
+             (kind, scope_key, memory_name, run_key, seq, entry_key, value, version, join_barrier_epoch, canonical_frame_key, local_seq, run_id, meta)
+             VALUES ('contract', ?1, ?2, '', 0, X'636f6e7472616374', ?3, 1, 0, NULL, 0, NULL, '')",
+            params![scope.as_str(), memory_name, contract_jcs],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Reads the current value and version from a `KeyValue<K, V>` Memory table.
     pub fn memory_kv_get(
         &self,
@@ -423,6 +464,27 @@ impl Store {
         &mut self,
         outbox: &BarrierOutbox,
     ) -> Result<Vec<EventLogAppendResult>> {
+        self.commit_memory_barrier_inner(outbox, None)
+    }
+
+    /// Atomically commits a join-barrier outbox together with the enclosing barrier step's
+    /// durable checkpoint in a single SQLite transaction, eliminating any crash window between
+    /// barrier commit and checkpoint recording.
+    pub fn commit_memory_barrier_with_checkpoint(
+        &mut self,
+        outbox: &BarrierOutbox,
+        run_id: &str,
+        frame_key: &FrameKey,
+        checkpoint: &[u8],
+    ) -> Result<Vec<EventLogAppendResult>> {
+        self.commit_memory_barrier_inner(outbox, Some((run_id, frame_key, checkpoint)))
+    }
+
+    fn commit_memory_barrier_inner(
+        &mut self,
+        outbox: &BarrierOutbox,
+        checkpoint: Option<(&str, &FrameKey, &[u8])>,
+    ) -> Result<Vec<EventLogAppendResult>> {
         let mut kv_puts: Vec<&BarrierKvPut> = outbox.kv_puts.iter().collect();
         kv_puts.sort_by(|a, b| {
             (
@@ -487,6 +549,13 @@ impl Store {
                 payload: &append.payload,
             };
             results.push(apply_event_append(&tx, &entry)?);
+        }
+        if let Some((run_id, frame_key, bytes)) = checkpoint {
+            tx.execute(
+                "INSERT INTO checkpoints (run_id, frame_key, checkpoint) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (run_id, frame_key) DO UPDATE SET checkpoint = excluded.checkpoint",
+                params![run_id, frame_key.as_str(), bytes],
+            )?;
         }
         tx.commit()?;
         Ok(results)
