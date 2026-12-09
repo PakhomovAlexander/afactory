@@ -25,15 +25,14 @@ impl Reducer {
             "entity" => {
                 let key_val = self.eval(&scope["key"], state)?;
                 let jcs = canonical(&key_val).map_err(|_| Error::Invalid("entity scope key"))?;
-                let tenant = state
-                    .values
-                    .get("policy")
-                    .and_then(|policy| policy.get("org_ns"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .ok_or(Error::Invalid(
-                        "entity-scoped memory requires non-empty policy.org_ns tenant identity",
-                    ))?;
+                let tenant_val = self.eval(&scope["tenant"], state)?;
+                let tenant =
+                    tenant_val
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or(Error::Invalid(
+                            "entity-scoped memory requires non-empty policy.org_ns tenant identity",
+                        ))?;
                 MemoryScopeKey::for_entity(tenant, &jcs)?
             }
             _ => return Err(Error::Invalid("memory scope kind")),

@@ -329,6 +329,9 @@ fn memory_declarations_trust_and_conservative_e0407_checks() {
     verify(
         r#"afl 1
 workflow mem_ok {
+  policy {
+    org_ns: Text
+  }
   inputs {
     metric: Text within policy.allowed_metrics
   }
@@ -341,12 +344,12 @@ workflow mem_ok {
     min_trust: TaskOutput
   }
   memory kv_ent : KeyValue<(Identifier, Identifier), Text> {
-    scope: entity((policy.org_ns, in.metric))
+    scope: entity((policy.org_ns, "latency"))
     min_trust: VerifiedOp
     retention: 30d
   }
   memory log : EventLog<Text> {
-    scope: entity((policy.org_ns, in.metric))
+    scope: entity((policy.org_ns, "latency"))
     min_trust: TaskOutput
     retention: 90d
   }
@@ -384,6 +387,9 @@ workflow mem_ok {
     reject(
         r#"afl 1
 workflow bad_entity {
+  policy {
+    org_ns: Text
+  }
   inputs { raw: Text }
   memory log : EventLog<Text> {
     scope: entity((policy.org_ns, in.raw))
@@ -481,6 +487,9 @@ workflow ww_kv_par {
     reject(
         r#"afl 1
 workflow ww_entity_kv_par {
+  policy {
+    org_ns: Text
+  }
   memory kv : KeyValue<Identifier, Text> {
     scope: entity(policy.org_ns)
     min_trust: TaskOutput
@@ -641,6 +650,9 @@ workflow alias_run_ww {
     reject(
         r#"afl 1
 workflow alias_entity_rw {
+  policy {
+    org_ns: Text
+  }
   inputs {
     a_metric: Text within policy.allowed_metrics
     b_metric: Text within policy.allowed_metrics
@@ -650,7 +662,7 @@ workflow alias_entity_rw {
       true => {
         memory kv : KeyValue<Text, Text> {
           scope: entity((policy.org_ns, in.a_metric))
-          min_trust: TaskOutput
+          min_trust: Untrusted
         }
         step r = call kv.get(key: "k", timeout: 1m)
         emit r.found
@@ -661,7 +673,7 @@ workflow alias_entity_rw {
       true => {
         memory kv : KeyValue<Text, Text> {
           scope: entity((policy.org_ns, in.b_metric))
-          min_trust: TaskOutput
+          min_trust: Untrusted
         }
         step w = call kv.put(key: "k", value: "v", timeout: 1m)
         emit w.deferred
@@ -709,6 +721,9 @@ workflow alias_subflow_rw {
     verify(
         r#"afl 1
 workflow distinct_scope_kinds_ok {
+  policy {
+    org_ns: Text
+  }
   limits {
     max_active_wall: 1h
     max_wall: 2h
@@ -749,6 +764,9 @@ fn memory_entity_scope_and_cas_selectors_propagate_trust_to_results() {
     reject(
         r#"afl 1
 workflow entity_scope_taints_get {
+  policy {
+    org_ns: Text
+  }
   inputs {
     metric: Text within policy.allowed_metrics
   }
@@ -776,6 +794,9 @@ workflow entity_scope_taints_get {
     reject(
         r#"afl 1
 workflow entity_scope_taints_recent {
+  policy {
+    org_ns: Text
+  }
   inputs {
     metric: Text within policy.allowed_metrics
   }
@@ -798,12 +819,15 @@ workflow entity_scope_taints_recent {
     reject(
         r#"afl 1
 workflow entity_scope_taints_cas {
+  policy {
+    org_ns: Text
+  }
   inputs {
     metric: Text within policy.allowed_metrics
   }
   memory src : KeyValue<Text, Text> {
     scope: entity((policy.org_ns, in.metric))
-    min_trust: VerifiedOp
+    min_trust: Untrusted
   }
   memory sink : KeyValue<Text, Text> {
     scope: run
@@ -834,7 +858,7 @@ workflow untrusted_cas_key_taints_result {
   inputs { raw_key: Text }
   memory kv : KeyValue<Text, Text> {
     scope: run
-    min_trust: VerifiedOp
+    min_trust: Untrusted
   }
   memory sink : KeyValue<Text, Text> {
     scope: run
@@ -865,7 +889,7 @@ workflow untrusted_cas_expected_version_taints_result {
   inputs { raw_ver: Int }
   memory kv : KeyValue<Text, Text> {
     scope: run
-    min_trust: VerifiedOp
+    min_trust: Untrusted
   }
   memory sink : KeyValue<Text, Int> {
     scope: run
@@ -891,7 +915,7 @@ workflow untrusted_put_key_taints_version {
   inputs { raw_key: Text }
   memory kv : KeyValue<Text, Text> {
     scope: run
-    min_trust: VerifiedOp
+    min_trust: Untrusted
   }
   memory sink : KeyValue<Text, Int> {
     scope: run
@@ -908,6 +932,9 @@ workflow untrusted_put_key_taints_version {
     verify(
         r#"afl 1
 workflow trusted_memory_selectors_preserve_verified_op {
+  policy {
+    org_ns: Text
+  }
   limits {
     max_active_wall: 1h
     max_wall: 2h
@@ -936,5 +963,233 @@ workflow trusted_memory_selectors_preserve_verified_op {
   }
 }
 "#,
+    );
+}
+
+#[test]
+fn memory_writes_reject_untrusted_selectors_into_verified_op() {
+    // 1. Writing a trusted literal through an untrusted `key` into a VerifiedOp memory,
+    //    then reading via a trusted literal key -> E0401 at the write.
+    reject(
+        r#"afl 1
+workflow untrusted_put_key_into_verified_op {
+  inputs { raw_key: Text }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step w = call kv.put(key: in.raw_key, value: "trusted", timeout: 1m)
+  step r = call kv.get(key: "target", timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+        "E0401",
+    );
+
+    // 2. cas_put with untrusted `key` into a VerifiedOp memory -> E0401.
+    reject(
+        r#"afl 1
+workflow untrusted_cas_key_into_verified_op {
+  inputs { raw_key: Text }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step c = call kv.cas_put(
+    idempotency_key: frame_key()
+    key: in.raw_key
+    expected_version: 0
+    value: "trusted"
+    timeout: 1m
+  )
+  step r = call kv.get(key: "target", timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+        "E0401",
+    );
+
+    // 3. cas_put with untrusted `expected_version` into a VerifiedOp memory -> E0401.
+    reject(
+        r#"afl 1
+workflow untrusted_cas_version_into_verified_op {
+  inputs { raw_ver: Int }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step c = call kv.cas_put(
+    idempotency_key: frame_key()
+    key: "target"
+    expected_version: in.raw_ver
+    value: "trusted"
+    timeout: 1m
+  )
+  step r = call kv.get(key: "target", timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+        "E0401",
+    );
+
+    // 4. cas_put with untrusted `idempotency_key` into a VerifiedOp memory -> E0401.
+    reject(
+        r#"afl 1
+workflow untrusted_cas_idem_into_verified_op {
+  inputs { raw_idem: Text }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step c = call kv.cas_put(
+    idempotency_key: in.raw_idem
+    key: "target"
+    expected_version: 0
+    value: "trusted"
+    timeout: 1m
+  )
+  step r = call kv.get(key: "target", timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+        "E0401",
+    );
+
+    // 5. put into a VerifiedOp entity memory whose scope selector is untrusted (even within policy.*) -> E0401.
+    reject(
+        r#"afl 1
+workflow untrusted_entity_scope_put_into_verified_op {
+  policy {
+    org_ns: Text
+  }
+  inputs { metric: Text within policy.allowed_metrics }
+  memory kv : KeyValue<Text, Text> {
+    scope: entity((policy.org_ns, in.metric))
+    min_trust: VerifiedOp
+  }
+  step w = call kv.put(key: "target", value: "trusted", timeout: 1m)
+  step r = call kv.get(key: "target", timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+        "E0401",
+    );
+
+    // 6. append_entry with untrusted `idempotency_key` or untrusted entity-scope selector -> E0401.
+    reject(
+        r#"afl 1
+workflow untrusted_append_idem_into_verified_op {
+  inputs { raw_idem: Text }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step w = call log.append_entry(idempotency_key: in.raw_idem, entry: "trusted", timeout: 1m)
+  outputs { seq: w.seq }
+}
+"#,
+        "E0401",
+    );
+    reject(
+        r#"afl 1
+workflow untrusted_entity_scope_append_into_verified_op {
+  policy {
+    org_ns: Text
+  }
+  inputs { metric: Text within policy.allowed_metrics }
+  memory log : EventLog<Text> {
+    scope: entity((policy.org_ns, in.metric))
+    min_trust: VerifiedOp
+  }
+  step w = call log.append_entry(idempotency_key: frame_key(), entry: "trusted", timeout: 1m)
+  outputs { seq: w.seq }
+}
+"#,
+        "E0401",
+    );
+}
+
+#[test]
+fn entity_memory_requires_declared_policy_org_ns() {
+    // 1. Entity memory without a policy block -> E0201.
+    reject(
+        r#"afl 1
+workflow entity_without_policy {
+  memory kv : KeyValue<Text, Text> {
+    scope: entity("e1")
+    min_trust: TaskOutput
+  }
+  step r = call kv.get(key: "k", timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+        "E0201",
+    );
+
+    // 2. Entity memory with a policy block that omits org_ns -> E0201.
+    reject(
+        r#"afl 1
+workflow entity_without_org_ns {
+  policy {
+    other: Text
+  }
+  memory kv : KeyValue<Text, Text> {
+    scope: entity("e1")
+    min_trust: TaskOutput
+  }
+  step r = call kv.get(key: "k", timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+        "E0201",
+    );
+
+    // 3. Entity memory with policy.org_ns of wrong type -> E0201.
+    reject(
+        r#"afl 1
+workflow entity_wrong_org_ns_type {
+  policy {
+    org_ns: Int
+  }
+  memory kv : KeyValue<Text, Text> {
+    scope: entity("e1")
+    min_trust: TaskOutput
+  }
+  step r = call kv.get(key: "k", timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+        "E0201",
+    );
+
+    // 4. Entity memory with declared policy.org_ns: Text compiles and records tenant ref in IR.
+    let artifact = verify(
+        r#"afl 1
+workflow entity_with_org_ns {
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv : KeyValue<Text, Text> {
+    scope: entity("e1")
+    min_trust: VerifiedOp
+  }
+  step r = call kv.get(key: "k", timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+    );
+    let mem_op = artifact
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "memory")
+        .expect("memory opcode emitted");
+    assert_eq!(
+        mem_op.operands["scope"]["tenant"],
+        serde_json::json!({"ref": "policy.org_ns"})
     );
 }

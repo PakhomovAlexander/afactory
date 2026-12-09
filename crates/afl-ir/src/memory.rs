@@ -332,11 +332,16 @@ impl<'s> Compiler<'s> {
                 let key = self.expected_expr(scope, key_expr, key_ty)?;
                 let value =
                     self.expected_expr(scope, required(&props, "value", span, "E0201")?, val_ty)?;
-                if !value.trust.meet(scope.pc).satisfies(binding.min_trust) {
+                let write_trust = binding
+                    .scope_trust
+                    .meet(key.trust)
+                    .meet(value.trust)
+                    .meet(scope.pc);
+                if !write_trust.satisfies(binding.min_trust) {
                     return Err(error(
                         "E0401",
                         span,
-                        "memory write value does not satisfy min_trust",
+                        "memory write inputs do not satisfy min_trust",
                     ));
                 }
                 let disjoint_key = is_disjoint_kv_key(binding.scope, key_expr);
@@ -420,11 +425,18 @@ impl<'s> Compiler<'s> {
                 )?;
                 let value =
                     self.expected_expr(scope, required(&props, "value", span, "E0201")?, val_ty)?;
-                if !value.trust.meet(scope.pc).satisfies(binding.min_trust) {
+                let write_trust = binding
+                    .scope_trust
+                    .meet(idem.trust)
+                    .meet(key.trust)
+                    .meet(expected_version.trust)
+                    .meet(value.trust)
+                    .meet(scope.pc);
+                if !write_trust.satisfies(binding.min_trust) {
                     return Err(error(
                         "E0401",
                         span,
-                        "memory cas_put value does not satisfy min_trust",
+                        "memory cas_put inputs do not satisfy min_trust",
                     ));
                 }
                 scope.memory_accesses.push(MemoryAccess {
@@ -524,11 +536,16 @@ impl<'s> Compiler<'s> {
                 }
                 let entry =
                     self.expected_expr(scope, required(&props, "entry", span, "E0201")?, item_ty)?;
-                if !entry.trust.meet(scope.pc).satisfies(binding.min_trust) {
+                let write_trust = binding
+                    .scope_trust
+                    .meet(idem.trust)
+                    .meet(entry.trust)
+                    .meet(scope.pc);
+                if !write_trust.satisfies(binding.min_trust) {
                     return Err(error(
                         "E0401",
                         span,
-                        "memory event_log entry does not satisfy min_trust",
+                        "memory event_log append inputs do not satisfy min_trust",
                     ));
                 }
                 scope.memory_accesses.push(MemoryAccess {
@@ -640,6 +657,27 @@ impl<'s> Compiler<'s> {
             && let [arg] = args.as_slice()
             && let ArgumentKind::Positional(key_expr) = &arg.kind
         {
+            let org_ns = scope
+                .values
+                .get("policy")
+                .and_then(|policy| policy.fields.get("org_ns"));
+            let org_ns_trust = match org_ns {
+                Some(field) if field.ty == Type::scalar("Text") => field.trust,
+                Some(_) => {
+                    return Err(error(
+                        "E0201",
+                        expr.span,
+                        "entity memory scope requires `policy.org_ns` to have type `Text`",
+                    ));
+                }
+                None => {
+                    return Err(error(
+                        "E0201",
+                        expr.span,
+                        "entity memory scope requires declaring `policy { org_ns: Text }`",
+                    ));
+                }
+            };
             let (scope_trust, key_value) = match &key_expr.kind {
                 ExpressionKind::Tuple(items) => {
                     if items.is_empty() {
@@ -650,7 +688,7 @@ impl<'s> Compiler<'s> {
                         ));
                     }
                     let mut expressions = Vec::with_capacity(items.len());
-                    let mut scope_trust = Trust::Top;
+                    let mut scope_trust = org_ns_trust;
                     for item in items {
                         let value = self.expr(scope, item)?;
                         check_entity_scope_part(&value, scope.pc, item.span)?;
@@ -662,13 +700,17 @@ impl<'s> Compiler<'s> {
                 _ => {
                     let value = self.expr(scope, key_expr)?;
                     check_entity_scope_part(&value, scope.pc, key_expr.span)?;
-                    (value.trust, value.expression)
+                    (org_ns_trust.meet(value.trust), value.expression)
                 }
             };
             return Ok((
                 MemoryScopeKind::Entity,
                 scope_trust,
-                json!({"kind": "entity", "key": key_value}),
+                json!({
+                    "kind": "entity",
+                    "tenant": {"ref": "policy.org_ns"},
+                    "key": key_value,
+                }),
             ));
         }
         Err(error(

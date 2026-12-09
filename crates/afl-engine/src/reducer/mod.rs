@@ -224,6 +224,17 @@ impl Program {
                 return Err(Error::Invalid("--policy required for policy owner groups"));
             }
             visit(&opcode.operands, policy, env)?;
+            if opcode.op == "memory"
+                && opcode.operands["scope"]["kind"].as_str() == Some("entity")
+                && policy
+                    .get("org_ns")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+            {
+                return Err(Error::Invalid(
+                    "entity-scoped memory requires non-empty policy.org_ns tenant identity",
+                ));
+            }
         }
         for input in &self.ir.inputs {
             visit(input, policy, env)?;

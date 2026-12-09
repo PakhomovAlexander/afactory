@@ -543,7 +543,8 @@ workflow foreach_mem {
         .unwrap();
     assert_eq!(outcome, Outcome::Succeeded(json!({"entries": ["a", "b"]})));
 
-    // Entity-scoped memory must fail closed when policy.org_ns is absent.
+    // Entity-scoped memory must fail closed when policy.org_ns is absent or empty,
+    // both in validate_config (before execution) and at runtime, and succeed when declared & supplied.
     let entity_src = r#"afl 1
 workflow entity_mem {
   limits {
@@ -557,14 +558,41 @@ workflow entity_mem {
     scope: entity("e1")
     min_trust: TaskOutput
   }
+  step w = call kv.put(key: "k", value: "v1", timeout: 1m)
   step g = call kv.get(key: "k", timeout: 1m)
-  outputs { ok: g.found }
+  outputs { ok: g.found, version: w.version }
 }
 "#;
     let dir2 = tempfile::tempdir().unwrap();
     let program2 = compile(dir2.path(), entity_src);
+    assert!(
+        program2
+            .validate_config(&json!({}), &json!({}), true)
+            .is_err(),
+        "validate_config must reject missing policy.org_ns for entity memory"
+    );
+    assert!(
+        program2
+            .validate_config(&json!({"org_ns": ""}), &json!({}), true)
+            .is_err(),
+        "validate_config must reject empty policy.org_ns for entity memory"
+    );
+    program2
+        .validate_config(&json!({"org_ns": "acme"}), &json!({}), true)
+        .expect("validate_config accepts non-empty policy.org_ns");
+
     let path2 = dir2.path().join("store2.sqlite");
     let mut store2 = Store::create(&path2).unwrap();
     let err = program2.start(&mut store2, "run-ent-1", &json!({}), &json!({"org_ns": ""}));
     assert!(err.is_err(), "empty policy.org_ns must fail closed");
+
+    let ok = program2
+        .start(
+            &mut store2,
+            "run-ent-2",
+            &json!({}),
+            &json!({"org_ns": "acme"}),
+        )
+        .expect("declared and supplied policy.org_ns succeeds");
+    assert_eq!(ok, Outcome::Succeeded(json!({"ok": true, "version": 1})));
 }
