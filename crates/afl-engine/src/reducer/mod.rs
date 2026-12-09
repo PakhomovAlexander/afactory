@@ -456,6 +456,8 @@ enum Control {
 struct Checkpoint {
     schema: String,
     control: Control,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deferred_writes: Option<crate::storage::BarrierOutbox>,
 }
 
 const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@1";
@@ -578,24 +580,56 @@ impl Reducer {
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let key = state.frame(step.path)?;
-        let inside_barrier = journal.as_ref().is_some_and(|j| !j.barriers.is_empty());
-        if !inside_barrier
-            && let Some(journal) = journal.as_ref()
+        if let Some(journal) = journal.as_mut()
             && let Some(bytes) = journal.store.checkpoint(journal.run_id, &key)?
         {
             let checkpoint: Checkpoint = serde_json::from_slice(&bytes)?;
             if checkpoint.schema != CHECKPOINT_SCHEMA {
                 return Err(Error::Invalid("checkpoint schema"));
             }
+            if let (Some(outbox), Some(barrier)) =
+                (checkpoint.deferred_writes, journal.barriers.last_mut())
+            {
+                for mut put in outbox.kv_puts {
+                    put.local_seq = barrier.next_local_seq();
+                    barrier.outbox.kv_puts.push(put);
+                }
+                for mut append in outbox.event_appends {
+                    append.join_barrier_epoch = barrier.epoch;
+                    append.local_seq = barrier.next_local_seq();
+                    barrier.outbox.event_appends.push(append);
+                }
+            }
             return Ok(checkpoint.control);
         }
+        let barrier_snapshot = journal
+            .as_ref()
+            .and_then(|j| j.barriers.last())
+            .map(|b| (b.outbox.kv_puts.len(), b.outbox.event_appends.len()));
         let mut state = state.clone();
         state.path = step.path.into();
         let control = self.step(ops, step, &mut state, journal)?;
-        if !inside_barrier && let Some(journal) = journal {
+        if let Some(journal) = journal {
+            let deferred_writes = if let (Some((kv_before, ev_before)), Some(barrier)) =
+                (barrier_snapshot, journal.barriers.last())
+            {
+                let kv_puts = barrier.outbox.kv_puts[kv_before..].to_vec();
+                let event_appends = barrier.outbox.event_appends[ev_before..].to_vec();
+                if kv_puts.is_empty() && event_appends.is_empty() {
+                    None
+                } else {
+                    Some(crate::storage::BarrierOutbox {
+                        kv_puts,
+                        event_appends,
+                    })
+                }
+            } else {
+                None
+            };
             let checkpoint = Checkpoint {
                 schema: CHECKPOINT_SCHEMA.into(),
                 control,
+                deferred_writes,
             };
             let bytes = serde_json::to_vec(&checkpoint)?;
             if let Some(outbox) = journal.pending_barrier_commit.take() {

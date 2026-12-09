@@ -271,22 +271,23 @@ impl<'s> Compiler<'s> {
                     }),
                     span,
                 )?;
+                let read_trust = result_trust.meet(key.trust);
                 let mut fields = BTreeMap::new();
                 fields.insert(
                     "found".into(),
-                    Value::new(Type::scalar("Bool"), result_trust, Json::Null),
+                    Value::new(Type::scalar("Bool"), read_trust, Json::Null),
                 );
                 fields.insert(
                     "value".into(),
                     Value::new(
                         Type::Optional(Box::new(val_ty.clone())),
-                        result_trust,
+                        read_trust,
                         Json::Null,
                     ),
                 );
                 fields.insert(
                     "version".into(),
-                    Value::new(Type::scalar("Int"), result_trust, Json::Null),
+                    Value::new(Type::scalar("Int"), read_trust, Json::Null),
                 );
                 Ok((Value::record(fields).reference(path), bound))
             }
@@ -460,14 +461,15 @@ impl<'s> Compiler<'s> {
                     }),
                     span,
                 )?;
+                let read_trust = result_trust.meet(limit.trust);
                 let mut fields = BTreeMap::new();
                 fields.insert(
                     "entries".into(),
-                    Value::new(Type::list(item_ty.clone()), result_trust, Json::Null),
+                    Value::new(Type::list(item_ty.clone()), read_trust, Json::Null),
                 );
                 fields.insert(
                     "summary".into(),
-                    Value::new(Type::scalar("Text"), result_trust, Json::Null),
+                    Value::new(Type::scalar("Text"), read_trust, Json::Null),
                 );
                 Ok((Value::record(fields).reference(path), bound))
             }

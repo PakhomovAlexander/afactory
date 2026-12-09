@@ -55,7 +55,7 @@ pub enum Error {
 }
 
 /// Run-independent spelling produced by the reducer for a structural frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FrameKey(String);
 
 impl FrameKey {

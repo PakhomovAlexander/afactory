@@ -7,7 +7,9 @@ use sha2::{Digest, Sha256};
 use super::{Error, FrameKey, Result, Store};
 
 /// Domain-separated SHA-256 tenant/scope key (`sha256:<64 hex>`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct MemoryScopeKey(String);
 
 impl MemoryScopeKey {
@@ -107,7 +109,7 @@ pub struct EventLogAppendResult {
     pub replayed: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BarrierKvPut {
     pub run_id: String,
     pub idempotency_key: String,
@@ -119,7 +121,7 @@ pub struct BarrierKvPut {
     pub value: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BarrierEventAppend {
     pub run_id: String,
     pub scope: MemoryScopeKey,
@@ -131,7 +133,7 @@ pub struct BarrierEventAppend {
     pub payload: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct BarrierOutbox {
     pub kv_puts: Vec<BarrierKvPut>,
     pub event_appends: Vec<BarrierEventAppend>,

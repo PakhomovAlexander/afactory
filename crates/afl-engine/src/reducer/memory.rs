@@ -40,6 +40,8 @@ impl Reducer {
         };
         let contract = json!({
             "kind": args["kind"],
+            "key_type": args["key_type"],
+            "value_type": args["value_type"],
             "min_trust": args["min_trust"],
         });
         let contract_jcs = canonical(&contract).map_err(|_| Error::Invalid("memory contract"))?;
