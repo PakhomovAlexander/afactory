@@ -1003,10 +1003,12 @@ fn clock_sync_loss_and_recovery_fail_closed_across_healthz_ingress_and_pruning()
     assert_eq!(st_ing_ok, 202);
     handle.shutdown().expect("shutdown");
 
-    // 2. SystemClock::from_sync_file fails closed when missing/unsynchronized/stale and recovers.
+    // 2. SystemClock::from_sync_file fails closed when missing/unsynchronized/unanchored/stale and recovers.
     let dir = tempfile::tempdir().expect("tempdir");
     let sync_file = dir.path().join("clock-sync.json");
-    let sys_clock = SystemClock::from_sync_file(&sync_file, 10_000);
+    let sys_clock =
+        SystemClock::from_sync_file(&sync_file, 10_000, af_gateway::config::DEFAULT_MAX_SLEW_PPM)
+            .expect("valid system clock config");
     assert!(
         sys_clock.utc_interval().is_err(),
         "missing file must fail closed"
@@ -1016,10 +1018,11 @@ fn clock_sync_loss_and_recovery_fail_closed_across_healthz_ingress_and_pruning()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("epoch")
         .as_millis() as u64;
+    let boot_ms = SystemClock::current_boottime_ms().expect("boottime");
     std::fs::write(
         &sync_file,
         format!(
-            r#"{{"synchronized":false,"utc_half_uncertainty_ms":50,"observed_unix_ms":{now_ms}}}"#
+            r#"{{"synchronized":false,"utc_half_uncertainty_ms":50,"observed_unix_ms":{now_ms},"observed_boottime_ms":{boot_ms}}}"#
         ),
     )
     .expect("write unsynced");
@@ -1028,13 +1031,312 @@ fn clock_sync_loss_and_recovery_fail_closed_across_healthz_ingress_and_pruning()
         "synchronized=false must fail closed"
     );
 
+    // Unanchored observation (missing observed_boottime_ms) must fail closed.
     std::fs::write(
         &sync_file,
         format!(
             r#"{{"synchronized":true,"utc_half_uncertainty_ms":50,"observed_unix_ms":{now_ms}}}"#
         ),
     )
+    .expect("write unanchored");
+    assert!(
+        sys_clock.utc_interval().is_err(),
+        "unanchored sync file must fail closed"
+    );
+
+    std::fs::write(
+        &sync_file,
+        format!(
+            r#"{{"synchronized":true,"utc_half_uncertainty_ms":50,"observed_unix_ms":{now_ms},"observed_boottime_ms":{boot_ms}}}"#
+        ),
+    )
     .expect("write synced");
     let interval = sys_clock.utc_interval().expect("synced clock interval");
     assert!(interval.width_ms().expect("width") >= 100);
+}
+
+#[test]
+fn daemon_upload_runtime_listing_retrieval_and_consume_lifecycle() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("daemon-uploads.sqlite");
+    let clock = Arc::new(TestClock::new(UtcInterval::new(10_000_000, 10_000_100)));
+
+    let store = GatewayStore::open(&db_path).expect("open store");
+    let service = GatewayService::new(test_config(), clock.clone(), store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    // 1. Accept upload via POST /v1/uploads/{token}.
+    let payload = b"\x00\x01binary-upload-payload-xyz\xff";
+    let (st_up, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            "/v1/uploads/upload_tok_1",
+            10_000_050,
+            Some("up-deliv-1"),
+            &[("Content-Type", "application/octet-stream")],
+            payload,
+        ),
+    );
+    assert_eq!(st_up, 201);
+
+    // 2. Ingress secret must NOT authorize runtime upload listing.
+    let (st_unauth_list, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "GET",
+            "/v1/tokens/upload_tok_1/uploads",
+            10_000_050,
+            None,
+            &[],
+            b"",
+        ),
+    );
+    assert_eq!(st_unauth_list, 401);
+
+    // 3. Runtime lists unconsumed uploads for the token.
+    let (st_list, _, body_list) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes(
+            "GET",
+            "/v1/tokens/upload_tok_1/uploads",
+            10_000_050,
+            None,
+            &[],
+            b"",
+        ),
+    );
+    assert_eq!(st_list, 200);
+    let list_json: serde_json::Value = serde_json::from_slice(&body_list).expect("uploads json");
+    assert_eq!(list_json["schema"], "af-gateway/uploads@1");
+    assert_eq!(list_json["uploads"].as_array().unwrap().len(), 1);
+    let upload_id = list_json["uploads"][0]["upload_id"]
+        .as_str()
+        .expect("upload_id")
+        .to_string();
+    assert_eq!(list_json["uploads"][0]["size_bytes"], payload.len());
+    assert_eq!(list_json["uploads"][0]["consumed"], false);
+
+    // 4. Runtime retrieves exact upload payload bytes; wrong token or ingress secret is rejected.
+    let payload_path = format!("/v1/tokens/upload_tok_1/uploads/{upload_id}");
+    let (st_unauth_get, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes("GET", &payload_path, 10_000_050, None, &[], b""),
+    );
+    assert_eq!(st_unauth_get, 401);
+
+    let wrong_tok_path = format!("/v1/tokens/other_tok/uploads/{upload_id}");
+    let (st_wrong_tok, _, _) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes("GET", &wrong_tok_path, 10_000_050, None, &[], b""),
+    );
+    assert_eq!(st_wrong_tok, 404);
+
+    let (st_get, _, body_get) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes("GET", &payload_path, 10_000_050, None, &[], b""),
+    );
+    assert_eq!(st_get, 200);
+    assert_eq!(body_get, payload);
+
+    // 5. Runtime marks upload consumed; repeated consume is idempotent.
+    let consume_path = format!("/v1/tokens/upload_tok_1/uploads/{upload_id}/consume");
+    let (st_cons1, _, body_cons1) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes("POST", &consume_path, 10_000_050, None, &[], b""),
+    );
+    assert_eq!(st_cons1, 200);
+    let cons1_json: serde_json::Value = serde_json::from_slice(&body_cons1).expect("consume1");
+    assert_eq!(cons1_json["schema"], "af-gateway/upload-consume@1");
+    assert_eq!(cons1_json["consumed"], true);
+    assert_eq!(cons1_json["newly_consumed"], true);
+
+    let (st_cons2, _, body_cons2) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes("POST", &consume_path, 10_000_050, None, &[], b""),
+    );
+    assert_eq!(st_cons2, 200);
+    let cons2_json: serde_json::Value = serde_json::from_slice(&body_cons2).expect("consume2");
+    assert_eq!(cons2_json["consumed"], true);
+    assert_eq!(cons2_json["newly_consumed"], false);
+
+    // Unconsumed listing is now empty.
+    let (st_list_after, _, body_list_after) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes(
+            "GET",
+            "/v1/tokens/upload_tok_1/uploads",
+            10_000_050,
+            None,
+            &[],
+            b"",
+        ),
+    );
+    assert_eq!(st_list_after, 200);
+    let list_after_json: serde_json::Value =
+        serde_json::from_slice(&body_list_after).expect("list after");
+    assert!(list_after_json["uploads"].as_array().unwrap().is_empty());
+
+    handle.shutdown().expect("shutdown");
+
+    // Restart on same SQLite store: consumed state is durable.
+    let store2 = GatewayStore::open(&db_path).expect("reopen store");
+    let service2 = GatewayService::new(test_config(), clock, store2).expect("service2");
+    assert!(
+        service2
+            .list_uploads("upload_tok_1", false)
+            .expect("unconsumed uploads")
+            .is_empty()
+    );
+    assert_eq!(
+        service2
+            .list_uploads("upload_tok_1", true)
+            .expect("all uploads")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn reactor_healthz_stays_responsive_while_sqlite_store_blocks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("blocking-store.sqlite");
+    let clock = Arc::new(TestClock::new(UtcInterval::new(500_000, 500_100)));
+
+    let store = GatewayStore::open(&db_path).expect("open store");
+    let service = GatewayService::new(test_config(), clock, store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    // Acquire an exclusive SQLite lock from a second connection so the gateway's SQLite commit
+    // blocks inside SQLite's busy_timeout on a worker thread.
+    let locker = rusqlite::Connection::open(&db_path).expect("open locker conn");
+    locker
+        .execute_batch("BEGIN EXCLUSIVE;")
+        .expect("acquire exclusive sqlite lock");
+
+    let webhook_raw = build_signed_request_bytes(
+        "POST",
+        "/v1/webhooks/blocking_tok",
+        500_050,
+        Some("blocked-1"),
+        &[],
+        br#"{"blocked":true}"#,
+    );
+    let writer_thread = thread::spawn(move || send_raw_http(addr, &webhook_raw));
+
+    // Give the webhook request time to enter SQLite and block on the lock.
+    thread::sleep(Duration::from_millis(80));
+
+    // While SQLite is exclusively locked, /healthz MUST respond immediately without blocking.
+    let started = std::time::Instant::now();
+    let (health_status, _, _) =
+        send_raw_http(addr, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let health_elapsed = started.elapsed();
+    assert_eq!(health_status, 200);
+    assert!(
+        health_elapsed < Duration::from_millis(300),
+        "reactor was blocked by SQLite store: /healthz took {health_elapsed:?}"
+    );
+
+    // Release the SQLite lock and verify the in-flight webhook completes cleanly.
+    locker.execute_batch("ROLLBACK;").expect("release lock");
+    drop(locker);
+
+    let (wh_status, _, _) = writer_thread.join().expect("writer thread");
+    assert_eq!(wh_status, 202);
+    assert_eq!(service.store_counts().expect("counts").callbacks, 1);
+
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn redelivery_retained_and_replayed_after_prune_while_signature_valid() {
+    let t0 = 1_000_000u64;
+    let clock = Arc::new(TestClock::new(UtcInterval::new(t0, t0 + 100)));
+    let store = GatewayStore::open_in_memory().expect("store");
+    let mut cfg = test_config();
+    // Configure max_skew_ms (60s) strictly larger than both default_early_buffer_ms (5s)
+    // and the registered token horizon (10s) to exercise the signature acceptance window bound.
+    cfg.default_early_buffer_ms = 5_000;
+    cfg.max_skew_ms = 60_000;
+    cfg.max_clock_width_ms = 2_000;
+
+    let service = GatewayService::new(cfg, clock.clone(), store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    // Register a short horizon that expires at ~t0 + 10s (much earlier than t0 + 60s skew window).
+    let short_horizon = RetentionHorizon {
+        deadline_anchor_utc_hi_ms: t0 + 5_000,
+        reconcile_timeout_ms: 1_000,
+        cancel_grace_ms: 1_000,
+        grace_g_ms: 1_000,
+        max_slew_ppm: 100_500,
+        max_clock_width_ms: 2_000,
+    };
+    let registered_retain = service
+        .register_wait_token("sig_window_tok", short_horizon)
+        .expect("register short horizon");
+    assert!(registered_retain < t0 + 20_000);
+
+    // Send an authenticated webhook signed at ts = t0.
+    let signed_req = build_signed_request_bytes(
+        "POST",
+        "/v1/webhooks/sig_window_tok",
+        t0,
+        Some("sig-window-1"),
+        &[],
+        br#"{"step":"once"}"#,
+    );
+    let (st1, _, body1) = send_raw_http(addr, &signed_req);
+    assert_eq!(st1, 202);
+
+    // Advance past both default_early_buffer (5s) and registered_horizon (~10s),
+    // while ts = t0 is STILL valid within W (t0 + 30s - 60s <= t0).
+    clock.set(UtcInterval::new(t0 + 30_000, t0 + 30_100));
+    assert_eq!(
+        service
+            .prune_expired()
+            .expect("prune while signature valid"),
+        0,
+        "redelivery evidence must not be pruned while its signature remains valid"
+    );
+
+    // Replaying the exact same still-valid signed request MUST replay the original response
+    // with zero duplicate side effects.
+    let (st2, _, body2) = send_raw_http(addr, &signed_req);
+    assert_eq!(st2, 202);
+    assert_eq!(body2, body1);
+    let counts = service.store_counts().expect("counts");
+    assert_eq!(counts.callbacks, 1);
+    assert_eq!(counts.redeliveries, 1);
+
+    // Advance strictly past ts + max_skew_ms + max_clock_width_ms: signature is now rejected,
+    // and pruning removes the expired records cleanly.
+    let past_signature = t0 + 60_000 + 2_000 + 1;
+    clock.set(UtcInterval::new(past_signature, past_signature + 100));
+    let (st_expired, _, _) = send_raw_http(addr, &signed_req);
+    assert_eq!(st_expired, 401);
+    assert!(
+        service
+            .prune_expired()
+            .expect("prune after signature expiry")
+            >= 2
+    );
+    let counts_after = service.store_counts().expect("counts after prune");
+    assert_eq!(counts_after.callbacks, 0);
+    assert_eq!(counts_after.redeliveries, 0);
+
+    handle.shutdown().expect("shutdown");
 }

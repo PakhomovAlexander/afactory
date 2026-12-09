@@ -2,8 +2,8 @@
 
 use af_gateway::clock::{CachedClock, ClockSource, SystemClock};
 use af_gateway::config::{
-    DEFAULT_MAX_CLOCK_WIDTH_MS, DEFAULT_MAX_SKEW_MS, DEFAULT_MAX_UPLOAD_BYTES,
-    DEFAULT_MAX_WEBHOOK_BYTES, GatewayConfig,
+    DEFAULT_MAX_CLOCK_WIDTH_MS, DEFAULT_MAX_SKEW_MS, DEFAULT_MAX_SLEW_PPM,
+    DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_MAX_WEBHOOK_BYTES, GatewayConfig,
 };
 use af_gateway::redact::redact_line;
 use af_gateway::server::GatewayServer;
@@ -43,6 +43,9 @@ struct Cli {
     /// Maximum tolerated signed ingress timestamp skew in milliseconds.
     #[arg(long, default_value_t = DEFAULT_MAX_SKEW_MS)]
     max_skew_ms: u64,
+    /// Maximum local clock slew rate in parts per million.
+    #[arg(long, default_value_t = DEFAULT_MAX_SLEW_PPM)]
+    max_slew_ppm: u64,
     /// Optional path to a host-maintained JSON clock sync status file; when omitted, live host
     /// NTP synchronization (`chronyc`/`timedatectl`) is queried and fails closed if unavailable.
     #[arg(long)]
@@ -75,6 +78,7 @@ fn run(cli: Cli) -> Result<(), String> {
     let mut config = GatewayConfig::with_secrets(signing_secret, runtime_secret);
     config.max_clock_width_ms = cli.max_clock_width_ms;
     config.max_skew_ms = cli.max_skew_ms;
+    config.max_slew_ppm = cli.max_slew_ppm;
     config.max_webhook_bytes = cli.max_webhook_bytes;
     config.max_upload_bytes = cli.max_upload_bytes;
     config.validate().map_err(|e| e.to_string())?;
@@ -82,8 +86,11 @@ fn run(cli: Cli) -> Result<(), String> {
     let store = GatewayStore::open(&cli.db).map_err(|e| e.to_string())?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let raw_clock: Arc<dyn ClockSource> = match cli.clock_sync_file {
-        Some(path) => Arc::new(SystemClock::from_sync_file(path, cli.clock_sync_max_age_ms)),
-        None => Arc::new(SystemClock::host_ntp()),
+        Some(path) => Arc::new(
+            SystemClock::from_sync_file(path, cli.clock_sync_max_age_ms, config.max_slew_ppm)
+                .map_err(|e| e.to_string())?,
+        ),
+        None => Arc::new(SystemClock::host_ntp(config.max_slew_ppm).map_err(|e| e.to_string())?),
     };
     let clock = CachedClock::spawn(
         raw_clock,

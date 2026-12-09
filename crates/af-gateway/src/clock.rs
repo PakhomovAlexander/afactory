@@ -1,11 +1,16 @@
 //! Bounded clock width, contiguous timestamp window `W`, and callback retention horizon math.
 
+use crate::config::DEFAULT_MAX_SLEW_PPM;
 use crate::error::{GatewayError, Result};
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Maximum permitted non-step sampling skew between wall clock and suspend-aware boot clock
+/// beyond conservative slew (`err_local_ms(boot_age_ms, max_slew_ppm)`).
+const SYNC_FILE_STEP_TOLERANCE_MS: u64 = 100;
 
 /// Conservative UTC clock interval `[lo_ms, hi_ms]` in Unix epoch milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,12 +165,16 @@ pub trait ClockSource: Send + Sync {
 }
 
 /// JSON document format for a host-maintained clock synchronization status file.
+///
+/// Requires `observed_boottime_ms` (suspend-aware host boot clock in milliseconds) so stale
+/// observations cannot be masked by a subsequent wall-clock step.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SyncStatusFile {
     synchronized: bool,
     utc_half_uncertainty_ms: u64,
     observed_unix_ms: u64,
+    observed_boottime_ms: u64,
 }
 
 /// Production host UTC clock source that establishes a live conservative uncertainty bound
@@ -174,6 +183,7 @@ struct SyncStatusFile {
 #[derive(Debug, Clone)]
 pub struct SystemClock {
     mode: SystemClockMode,
+    max_slew_ppm: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -182,24 +192,46 @@ enum SystemClockMode {
     SyncFile { path: PathBuf, max_age_ms: u64 },
 }
 
+fn validate_max_slew_ppm(max_slew_ppm: u64) -> Result<()> {
+    if !(DEFAULT_MAX_SLEW_PPM..1_000_000).contains(&max_slew_ppm) {
+        return Err(GatewayError::InvalidConfig(format!(
+            "max_slew_ppm must be within [{DEFAULT_MAX_SLEW_PPM}, 999_999]"
+        )));
+    }
+    Ok(())
+}
+
 impl SystemClock {
     /// Query live host NTP synchronization (`chronyc` / `timedatectl`), failing closed if
-    /// unsynchronized or unavailable.
-    pub fn host_ntp() -> Self {
-        Self {
+    /// unsynchronized or unavailable, using `max_slew_ppm` for elapsed-time uncertainty.
+    pub fn host_ntp(max_slew_ppm: u64) -> Result<Self> {
+        validate_max_slew_ppm(max_slew_ppm)?;
+        Ok(Self {
             mode: SystemClockMode::HostNtp,
-        }
+            max_slew_ppm,
+        })
     }
 
     /// Read live UTC uncertainty bounds from a host-maintained JSON sync status file, failing
-    /// closed when the file is missing, unsynchronized, malformed, or older than `max_age_ms`.
-    pub fn from_sync_file(path: impl Into<PathBuf>, max_age_ms: u64) -> Self {
-        Self {
+    /// closed when the file is missing, unsynchronized, malformed, unanchored, older than
+    /// `max_age_ms`, or inconsistent with the suspend-aware boot clock due to a wall-clock step.
+    pub fn from_sync_file(
+        path: impl Into<PathBuf>,
+        max_age_ms: u64,
+        max_slew_ppm: u64,
+    ) -> Result<Self> {
+        validate_max_slew_ppm(max_slew_ppm)?;
+        Ok(Self {
             mode: SystemClockMode::SyncFile {
                 path: path.into(),
                 max_age_ms,
             },
-        }
+            max_slew_ppm,
+        })
+    }
+
+    pub fn max_slew_ppm(&self) -> u64 {
+        self.max_slew_ppm
     }
 
     fn current_unix_ms() -> Result<u64> {
@@ -210,7 +242,34 @@ impl SystemClock {
             .map_err(|_| GatewayError::ClockUnsynchronized("system clock overflow".to_string()))
     }
 
-    fn probe_sync_file(path: &PathBuf, max_age_ms: u64, now_ms: u64) -> Result<UtcInterval> {
+    /// Read the host's suspend-aware monotonic boot clock in milliseconds.
+    pub fn current_boottime_ms() -> Result<u64> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+
+        let secs = u64::try_from(ts.tv_sec).map_err(|_| {
+            GatewayError::ClockUnsynchronized("negative boot clock seconds".to_string())
+        })?;
+        let nanos = u64::try_from(ts.tv_nsec).map_err(|_| {
+            GatewayError::ClockUnsynchronized("negative boot clock nanoseconds".to_string())
+        })?;
+        secs.checked_mul(1_000)
+            .and_then(|ms| ms.checked_add(nanos / 1_000_000))
+            .ok_or_else(|| GatewayError::ClockUnsynchronized("boot clock overflow".to_string()))
+    }
+
+    /// Evaluate a sync-file observation against explicit wall-clock and suspend-aware boot-clock
+    /// readings, failing closed on staleness, unanchored files, backward jumps, or wall-clock steps.
+    pub fn probe_sync_file_at(
+        path: &Path,
+        max_age_ms: u64,
+        max_slew_ppm: u64,
+        now_unix_ms: u64,
+        now_boottime_ms: u64,
+    ) -> Result<UtcInterval> {
+        validate_max_slew_ppm(max_slew_ppm)?;
         let raw = std::fs::read_to_string(path).map_err(|err| {
             GatewayError::ClockUnsynchronized(format!("cannot read clock sync status file: {err}"))
         })?;
@@ -222,21 +281,44 @@ impl SystemClock {
                 "host clock sync status reports synchronized=false".to_string(),
             ));
         }
-        let age_ms = now_ms.abs_diff(status.observed_unix_ms);
-        if age_ms > max_age_ms {
+        let Some(boot_age_ms) = now_boottime_ms.checked_sub(status.observed_boottime_ms) else {
+            return Err(GatewayError::ClockUnsynchronized(
+                "boot clock moved backward or host rebooted since sync observation".to_string(),
+            ));
+        };
+        let Some(wall_age_ms) = now_unix_ms.checked_sub(status.observed_unix_ms) else {
+            return Err(GatewayError::ClockUnsynchronized(
+                "wall clock stepped backward since sync observation".to_string(),
+            ));
+        };
+        let lo_age_ms = boot_age_ms.min(wall_age_ms);
+        let hi_age_ms = boot_age_ms.max(wall_age_ms);
+        if hi_age_ms > max_age_ms {
             return Err(GatewayError::ClockUnsynchronized(format!(
-                "clock sync status is stale ({age_ms} ms > {max_age_ms} ms)"
+                "clock sync status is stale ({hi_age_ms} ms > {max_age_ms} ms)"
             )));
         }
-        // Conservatively add elapsed slew (at 100_500 ppm default ceiling) since observation.
-        let drift_since_obs_ms = err_local_ms(age_ms, 100_500).unwrap_or(u64::MAX);
-        let half_ms = status
-            .utc_half_uncertainty_ms
+        let drift_since_obs_ms = err_local_ms(boot_age_ms, max_slew_ppm).unwrap_or(u64::MAX);
+        let max_allowed_step_ms = drift_since_obs_ms.saturating_add(SYNC_FILE_STEP_TOLERANCE_MS);
+        if wall_age_ms.abs_diff(boot_age_ms) > max_allowed_step_ms {
+            return Err(GatewayError::ClockUnsynchronized(format!(
+                "wall-clock step discontinuity detected since sync observation (wall_age_ms={wall_age_ms}, boot_age_ms={boot_age_ms}, max_allowed_diff_ms={max_allowed_step_ms})"
+            )));
+        }
+        let lo_ms = status
+            .observed_unix_ms
+            .saturating_add(lo_age_ms)
+            .saturating_sub(status.utc_half_uncertainty_ms)
+            .saturating_sub(drift_since_obs_ms);
+        let hi_ms = status
+            .observed_unix_ms
+            .saturating_add(hi_age_ms)
+            .saturating_add(status.utc_half_uncertainty_ms)
             .saturating_add(drift_since_obs_ms);
-        Ok(UtcInterval::centered(now_ms, half_ms))
+        Ok(UtcInterval::new(lo_ms, hi_ms))
     }
 
-    fn probe_host_ntp() -> Result<UtcInterval> {
+    fn probe_host_ntp(max_slew_ppm: u64) -> Result<UtcInterval> {
         let started = std::time::Instant::now();
         let half_opt = if let Some(h) = probe_chronyc_half_uncertainty_ms()? {
             Some(h)
@@ -250,9 +332,9 @@ impl SystemClock {
         };
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         // Sample wall clock AFTER the probe and conservatively widen half-uncertainty by the full
-        // probe duration plus slew over that interval.
+        // probe duration plus configured slew over that interval.
         let now_ms = Self::current_unix_ms()?;
-        let elapsed_slew = err_local_ms(elapsed_ms, 100_500).unwrap_or(u64::MAX);
+        let elapsed_slew = err_local_ms(elapsed_ms, max_slew_ppm).unwrap_or(u64::MAX);
         let total_half_ms = probe_half_ms
             .saturating_add(elapsed_ms)
             .saturating_add(elapsed_slew);
@@ -373,14 +455,28 @@ fn probe_timedatectl_half_uncertainty_ms() -> Result<Option<u64>> {
 impl ClockSource for SystemClock {
     fn utc_interval(&self) -> Result<UtcInterval> {
         match &self.mode {
-            SystemClockMode::HostNtp => Self::probe_host_ntp(),
+            SystemClockMode::HostNtp => Self::probe_host_ntp(self.max_slew_ppm),
             SystemClockMode::SyncFile { path, max_age_ms } => {
                 let started = std::time::Instant::now();
-                let now_ms = Self::current_unix_ms()?;
-                let mut interval = Self::probe_sync_file(path, *max_age_ms, now_ms)?;
+                let now_boottime_ms = Self::current_boottime_ms()?;
+                let now_unix_ms = Self::current_unix_ms()?;
+                let mut interval = Self::probe_sync_file_at(
+                    path,
+                    *max_age_ms,
+                    self.max_slew_ppm,
+                    now_unix_ms,
+                    now_boottime_ms,
+                )?;
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                interval.lo_ms = interval.lo_ms.saturating_sub(elapsed_ms);
-                interval.hi_ms = interval.hi_ms.saturating_add(elapsed_ms);
+                let elapsed_slew = err_local_ms(elapsed_ms, self.max_slew_ppm).unwrap_or(u64::MAX);
+                interval.lo_ms = interval
+                    .lo_ms
+                    .saturating_sub(elapsed_ms)
+                    .saturating_sub(elapsed_slew);
+                interval.hi_ms = interval
+                    .hi_ms
+                    .saturating_add(elapsed_ms)
+                    .saturating_add(elapsed_slew);
                 Ok(interval)
             }
         }

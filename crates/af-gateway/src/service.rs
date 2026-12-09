@@ -90,6 +90,36 @@ struct CallbackSummary {
     consumed: bool,
 }
 
+#[derive(Debug, Serialize)]
+struct UploadConsumeBody {
+    schema: &'static str,
+    host_wait_token: String,
+    upload_id: String,
+    consumed: bool,
+    newly_consumed: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct UploadsListBody {
+    schema: &'static str,
+    host_wait_token: String,
+    uploads: Vec<UploadSummary>,
+}
+
+#[derive(Debug, Serialize)]
+struct UploadSummary {
+    upload_id: String,
+    h_redelivery: String,
+    delivery_id: Option<String>,
+    content_type: String,
+    payload_sha256: String,
+    size_bytes: usize,
+    signed_timestamp_ms: u64,
+    received_utc_ms: u64,
+    retention_until_utc_ms: u64,
+    consumed: bool,
+}
+
 /// Thread-safe `af-gateway` ingress service shared across the async reactor and callers.
 #[derive(Clone)]
 pub struct GatewayService {
@@ -180,10 +210,20 @@ impl GatewayService {
     }
 
     /// List durable HTTP uploads stored for `host_wait_token`.
-    pub fn list_uploads(&self, host_wait_token: &str) -> Result<Vec<StoredUpload>> {
+    pub fn list_uploads(
+        &self,
+        host_wait_token: &str,
+        include_consumed: bool,
+    ) -> Result<Vec<StoredUpload>> {
         validate_wait_token(host_wait_token)?;
         let store = self.store.lock().expect("gateway store mutex");
-        store.list_uploads(host_wait_token)
+        store.list_uploads(host_wait_token, include_consumed)
+    }
+
+    /// Mark a stored upload as consumed.
+    pub fn mark_upload_consumed(&self, upload_id: &str) -> Result<bool> {
+        let mut store = self.store.lock().expect("gateway store mutex");
+        store.mark_upload_consumed(upload_id)
     }
 
     /// Prune expired callbacks, uploads, and `H_redelivery` entries using conservative `utc_lo_ms`
@@ -309,6 +349,26 @@ impl GatewayService {
                     return self.handle_get_callback_payload(token, tail, req);
                 }
             }
+            if let Some(token) = rest.strip_suffix("/uploads") {
+                if req.method != "GET" {
+                    return Err(GatewayError::MethodNotAllowed);
+                }
+                return self.handle_list_uploads(token, req);
+            }
+            if let Some((token, tail)) = rest.split_once("/uploads/") {
+                if let Some(upload_id) = tail.strip_suffix("/consume") {
+                    if req.method != "POST" {
+                        return Err(GatewayError::MethodNotAllowed);
+                    }
+                    return self.handle_consume_upload(token, upload_id, req);
+                }
+                if !tail.is_empty() && !tail.contains('/') {
+                    if req.method != "GET" {
+                        return Err(GatewayError::MethodNotAllowed);
+                    }
+                    return self.handle_get_upload_payload(token, tail, req);
+                }
+            }
         }
 
         Err(GatewayError::NotFound)
@@ -372,10 +432,18 @@ impl GatewayService {
         let content_type = req
             .header("content-type")
             .unwrap_or("application/octet-stream");
-        let default_retention_until_utc_ms = interval
+        let early_buffer_until_utc_ms = interval
             .hi_ms
             .saturating_add(self.config.default_early_buffer_ms)
             .saturating_add(self.config.max_clock_width_ms);
+        // Retain redelivery evidence and its associated side effect at least through the latest
+        // wall-clock instant at which this signed timestamp could still be accepted within W
+        // (`signed_timestamp + max_skew_ms + max_clock_width_ms`).
+        let signature_valid_until_utc_ms = timestamp_ms
+            .saturating_add(self.config.max_skew_ms)
+            .saturating_add(self.config.max_clock_width_ms);
+        let default_retention_until_utc_ms =
+            early_buffer_until_utc_ms.max(signature_valid_until_utc_ms);
 
         let record = IngressRecord {
             kind,
@@ -620,6 +688,144 @@ impl GatewayService {
         Ok((resp, audit))
     }
 
+    fn handle_list_uploads(
+        &self,
+        host_wait_token: &str,
+        req: &HttpRequest,
+    ) -> Result<(HttpResponse, AuditEvent)> {
+        validate_wait_token(host_wait_token)?;
+        let delivery_id = req.header(HEADER_DELIVERY_ID);
+        if let Some(id) = delivery_id {
+            validate_delivery_id(id)?;
+        }
+        let _ = self.authenticate_signed_request(req, delivery_id, &self.config.runtime_secret)?;
+
+        let uploads = {
+            let store = self.store.lock().expect("gateway store mutex");
+            store.list_uploads(host_wait_token, false)?
+        };
+        let summaries = uploads
+            .into_iter()
+            .map(|up| UploadSummary {
+                upload_id: up.upload_id,
+                h_redelivery: format!("sha256:{}", up.h_redelivery),
+                delivery_id: up.delivery_id,
+                content_type: up.content_type,
+                payload_sha256: format!("sha256:{}", up.payload_sha256),
+                size_bytes: up.size_bytes,
+                signed_timestamp_ms: up.signed_timestamp_ms,
+                received_utc_ms: up.received_utc_ms,
+                retention_until_utc_ms: up.retention_until_utc_ms,
+                consumed: up.consumed,
+            })
+            .collect();
+        let body = serde_json::to_vec(&UploadsListBody {
+            schema: "af-gateway/uploads@1",
+            host_wait_token: host_wait_token.to_string(),
+            uploads: summaries,
+        })
+        .expect("UploadsListBody serialization is infallible");
+
+        let resp = HttpResponse::json(200, "OK", body);
+        let audit = AuditEvent {
+            method: req.method.clone(),
+            path: redact_line(&req.path),
+            host_wait_token: Some(redact_token(host_wait_token)),
+            status: 200,
+            replayed: false,
+            h_redelivery: None,
+            headers: redact_headers(&req.headers),
+            detail: "listed durable uploads".to_string(),
+        };
+        Ok((resp, audit))
+    }
+
+    fn handle_get_upload_payload(
+        &self,
+        host_wait_token: &str,
+        upload_id: &str,
+        req: &HttpRequest,
+    ) -> Result<(HttpResponse, AuditEvent)> {
+        validate_wait_token(host_wait_token)?;
+        validate_delivery_id(upload_id)?;
+        let delivery_id = req.header(HEADER_DELIVERY_ID);
+        if let Some(id) = delivery_id {
+            validate_delivery_id(id)?;
+        }
+        let _ = self.authenticate_signed_request(req, delivery_id, &self.config.runtime_secret)?;
+
+        let upload = {
+            let store = self.store.lock().expect("gateway store mutex");
+            store.get_upload(host_wait_token, upload_id)?
+        };
+        let Some(up) = upload else {
+            return Err(GatewayError::NotFound);
+        };
+
+        let resp = HttpResponse {
+            status: 200,
+            reason: "OK",
+            content_type: up.content_type,
+            body: up.payload,
+        };
+        let audit = AuditEvent {
+            method: req.method.clone(),
+            path: redact_line(&req.path),
+            host_wait_token: Some(redact_token(host_wait_token)),
+            status: 200,
+            replayed: false,
+            h_redelivery: Some(format!("sha256:{}", up.h_redelivery)),
+            headers: redact_headers(&req.headers),
+            detail: "delivered durable upload payload".to_string(),
+        };
+        Ok((resp, audit))
+    }
+
+    fn handle_consume_upload(
+        &self,
+        host_wait_token: &str,
+        upload_id: &str,
+        req: &HttpRequest,
+    ) -> Result<(HttpResponse, AuditEvent)> {
+        validate_wait_token(host_wait_token)?;
+        validate_delivery_id(upload_id)?;
+        let delivery_id = req.header(HEADER_DELIVERY_ID);
+        if let Some(id) = delivery_id {
+            validate_delivery_id(id)?;
+        }
+        let _ = self.authenticate_signed_request(req, delivery_id, &self.config.runtime_secret)?;
+
+        let consumed_state = {
+            let mut store = self.store.lock().expect("gateway store mutex");
+            store.mark_token_upload_consumed(host_wait_token, upload_id)?
+        };
+        let Some(newly_consumed) = consumed_state else {
+            return Err(GatewayError::NotFound);
+        };
+
+        let body = serde_json::to_vec(&UploadConsumeBody {
+            schema: "af-gateway/upload-consume@1",
+            host_wait_token: host_wait_token.to_string(),
+            upload_id: upload_id.to_string(),
+            consumed: true,
+            newly_consumed,
+        })
+        .expect("UploadConsumeBody serialization is infallible");
+
+        let resp = HttpResponse::json(200, "OK", body);
+        let audit = AuditEvent {
+            method: req.method.clone(),
+            path: redact_line(&req.path),
+            host_wait_token: Some(redact_token(host_wait_token)),
+            status: 200,
+            replayed: !newly_consumed,
+            h_redelivery: None,
+            headers: redact_headers(&req.headers),
+            detail: "marked durable upload consumed".to_string(),
+        };
+        Ok((resp, audit))
+    }
+
     fn authenticate_signed_request(
         &self,
         req: &HttpRequest,
@@ -675,7 +881,8 @@ fn extract_route_token(path: &str) -> Option<&str> {
         return Some(tok);
     }
     if let Some(rest) = path.strip_prefix("/v1/tokens/")
-        && let Some(tok) = rest.strip_suffix("/callbacks")
+        && let Some((tok, _)) = rest.split_once('/')
+        && !tok.is_empty()
     {
         return Some(tok);
     }

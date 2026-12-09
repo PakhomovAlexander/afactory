@@ -83,6 +83,7 @@ pub struct StoredUpload {
     pub signed_timestamp_ms: u64,
     pub received_utc_ms: u64,
     pub retention_until_utc_ms: u64,
+    pub consumed: bool,
 }
 
 /// Row counts across side-effect tables for observability and testing.
@@ -228,6 +229,31 @@ impl GatewayStore {
             )
             .optional()?;
         if let Some((status, content_type, body)) = existing {
+            let min_retain_i64 = u64_to_i64(record.default_retention_until_utc_ms);
+            tx.execute(
+                "UPDATE redeliveries
+                 SET expires_utc_ms = MAX(expires_utc_ms, ?2)
+                 WHERE h_redelivery = ?1",
+                params![record.h_redelivery, min_retain_i64],
+            )?;
+            match record.kind {
+                IngressKind::Webhook => {
+                    tx.execute(
+                        "UPDATE buffered_callbacks
+                         SET retention_until_utc_ms = MAX(retention_until_utc_ms, ?2)
+                         WHERE h_redelivery = ?1",
+                        params![record.h_redelivery, min_retain_i64],
+                    )?;
+                }
+                IngressKind::Upload => {
+                    tx.execute(
+                        "UPDATE uploads
+                         SET retention_until_utc_ms = MAX(retention_until_utc_ms, ?2)
+                         WHERE h_redelivery = ?1",
+                        params![record.h_redelivery, min_retain_i64],
+                    )?;
+                }
+            }
             tx.commit()?;
             return Ok(IngressOutcome::Replayed(StoredResponse {
                 status: u16::try_from(status).unwrap_or(500),
@@ -303,8 +329,8 @@ impl GatewayStore {
                     "INSERT INTO uploads (
                         upload_id, host_wait_token, h_redelivery, delivery_id,
                         content_type, payload, payload_sha256, size_bytes,
-                        signed_timestamp_ms, received_utc_ms, retention_until_utc_ms
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        signed_timestamp_ms, received_utc_ms, retention_until_utc_ms, consumed
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)",
                     params![
                         side_effect_id,
                         record.host_wait_token,
@@ -464,15 +490,27 @@ impl GatewayStore {
     }
 
     /// List durable HTTP uploads stored for a `host_wait_token`.
-    pub fn list_uploads(&self, host_wait_token: &str) -> Result<Vec<StoredUpload>> {
-        let mut stmt = self.conn.prepare(
+    pub fn list_uploads(
+        &self,
+        host_wait_token: &str,
+        include_consumed: bool,
+    ) -> Result<Vec<StoredUpload>> {
+        let sql = if include_consumed {
             "SELECT upload_id, host_wait_token, h_redelivery, delivery_id, content_type,
                     payload, payload_sha256, size_bytes, signed_timestamp_ms,
-                    received_utc_ms, retention_until_utc_ms
+                    received_utc_ms, retention_until_utc_ms, consumed
              FROM uploads
              WHERE host_wait_token = ?1
-             ORDER BY received_utc_ms ASC, upload_id ASC",
-        )?;
+             ORDER BY received_utc_ms ASC, upload_id ASC"
+        } else {
+            "SELECT upload_id, host_wait_token, h_redelivery, delivery_id, content_type,
+                    payload, payload_sha256, size_bytes, signed_timestamp_ms,
+                    received_utc_ms, retention_until_utc_ms, consumed
+             FROM uploads
+             WHERE host_wait_token = ?1 AND consumed = 0
+             ORDER BY received_utc_ms ASC, upload_id ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params![host_wait_token], |row| {
             Ok(StoredUpload {
                 upload_id: row.get(0)?,
@@ -486,6 +524,7 @@ impl GatewayStore {
                 signed_timestamp_ms: i64_to_u64(row.get(8)?),
                 received_utc_ms: i64_to_u64(row.get(9)?),
                 retention_until_utc_ms: i64_to_u64(row.get(10)?),
+                consumed: row.get::<_, i64>(11)? != 0,
             })
         })?;
         let mut out = Vec::new();
@@ -493,6 +532,79 @@ impl GatewayStore {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Fetch a single durable upload scoped to `(host_wait_token, upload_id)`.
+    pub fn get_upload(
+        &self,
+        host_wait_token: &str,
+        upload_id: &str,
+    ) -> Result<Option<StoredUpload>> {
+        self.conn
+            .query_row(
+                "SELECT upload_id, host_wait_token, h_redelivery, delivery_id, content_type,
+                        payload, payload_sha256, size_bytes, signed_timestamp_ms,
+                        received_utc_ms, retention_until_utc_ms, consumed
+                 FROM uploads
+                 WHERE host_wait_token = ?1 AND upload_id = ?2",
+                params![host_wait_token, upload_id],
+                |row| {
+                    Ok(StoredUpload {
+                        upload_id: row.get(0)?,
+                        host_wait_token: row.get(1)?,
+                        h_redelivery: row.get(2)?,
+                        delivery_id: row.get(3)?,
+                        content_type: row.get(4)?,
+                        payload: row.get(5)?,
+                        payload_sha256: row.get(6)?,
+                        size_bytes: usize::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+                        signed_timestamp_ms: i64_to_u64(row.get(8)?),
+                        received_utc_ms: i64_to_u64(row.get(9)?),
+                        retention_until_utc_ms: i64_to_u64(row.get(10)?),
+                        consumed: row.get::<_, i64>(11)? != 0,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Mark an upload as consumed by the AFL engine.
+    pub fn mark_upload_consumed(&mut self, upload_id: &str) -> Result<bool> {
+        let updated = self.conn.execute(
+            "UPDATE uploads SET consumed = 1 WHERE upload_id = ?1 AND consumed = 0",
+            params![upload_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Mark an upload as consumed, scoped strictly to `host_wait_token`.
+    /// Returns `Ok(Some(newly_consumed))` if the upload exists for this token, or `Ok(None)` if not found.
+    pub fn mark_token_upload_consumed(
+        &mut self,
+        host_wait_token: &str,
+        upload_id: &str,
+    ) -> Result<Option<bool>> {
+        let existing: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT consumed FROM uploads WHERE host_wait_token = ?1 AND upload_id = ?2",
+                params![host_wait_token, upload_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(consumed_flag) = existing else {
+            return Ok(None);
+        };
+        if consumed_flag != 0 {
+            return Ok(Some(false));
+        }
+        let updated = self.conn.execute(
+            "UPDATE uploads SET consumed = 1
+             WHERE host_wait_token = ?1 AND upload_id = ?2 AND consumed = 0",
+            params![host_wait_token, upload_id],
+        )?;
+        Ok(Some(updated > 0))
     }
 
     /// Prune records whose registered retention horizon has strictly elapsed (`< now_utc_lo_ms`).
@@ -624,9 +736,10 @@ CREATE TABLE uploads (
     size_bytes INTEGER NOT NULL,
     signed_timestamp_ms INTEGER NOT NULL,
     received_utc_ms INTEGER NOT NULL,
-    retention_until_utc_ms INTEGER NOT NULL
+    retention_until_utc_ms INTEGER NOT NULL,
+    consumed INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE INDEX idx_uploads_token ON uploads (host_wait_token);
+CREATE INDEX idx_uploads_token ON uploads (host_wait_token, consumed);
 CREATE INDEX idx_uploads_retention ON uploads (retention_until_utc_ms);
 "#;

@@ -11,8 +11,9 @@ use mio::{Events, Interest, Poll, Token, Waker};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ const LISTENER_TOKEN: Token = Token(0);
 const WAKE_TOKEN: Token = Token(1);
 const FIRST_CONN_TOKEN: usize = 2;
 const POLL_TICK_MS: u64 = 50;
+const WORKER_THREADS: usize = 8;
 
 /// Non-blocking `mio`-driven HTTP/1.1 daemon for `af-gateway`.
 pub struct GatewayServer {
@@ -89,12 +91,15 @@ impl GatewayServer {
         let local_addr = self.local_addr;
 
         let thread_shutdown = Arc::clone(&shutdown);
+        let thread_waker = Arc::clone(&waker);
         let mut listener = self.listener;
         let service = self.service;
 
         let join = thread::Builder::new()
             .name("af-gateway-reactor".to_string())
-            .spawn(move || run_event_loop(poll, &mut listener, service, thread_shutdown))?;
+            .spawn(move || {
+                run_event_loop(poll, &mut listener, service, thread_shutdown, thread_waker)
+            })?;
 
         Ok(GatewayHandle {
             local_addr,
@@ -107,7 +112,8 @@ impl GatewayServer {
     /// Run the non-blocking `mio` event loop on the current thread until `shutdown` is set.
     pub fn run_until(mut self, shutdown: Arc<AtomicBool>) -> Result<()> {
         let poll = Poll::new()?;
-        run_event_loop(poll, &mut self.listener, self.service, shutdown)
+        let waker = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN)?);
+        run_event_loop(poll, &mut self.listener, self.service, shutdown, waker)
     }
 }
 
@@ -120,6 +126,7 @@ enum ConnPhase {
         body_limit: usize,
         buf: Vec<u8>,
     },
+    InFlight,
     WriteResponse {
         wire: Vec<u8>,
         written: usize,
@@ -130,6 +137,83 @@ struct Connection {
     stream: TcpStream,
     phase: ConnPhase,
     deadline: Instant,
+    registered: bool,
+}
+
+struct WorkerJob {
+    token: Token,
+    req: HttpRequest,
+}
+
+struct WorkerResult {
+    token: Token,
+    response: HttpResponse,
+}
+
+struct WorkerPool {
+    job_tx: Option<SyncSender<WorkerJob>>,
+    done_rx: mpsc::Receiver<WorkerResult>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl WorkerPool {
+    fn spawn(
+        worker_count: usize,
+        queue_capacity: usize,
+        service: GatewayService,
+        waker: Arc<Waker>,
+    ) -> Result<Self> {
+        let (job_tx, job_rx) = mpsc::sync_channel::<WorkerJob>(queue_capacity.max(1));
+        let (done_tx, done_rx) = mpsc::channel::<WorkerResult>();
+        let shared_rx = Arc::new(Mutex::new(job_rx));
+        let mut workers = Vec::with_capacity(worker_count);
+        for idx in 0..worker_count {
+            let rx = Arc::clone(&shared_rx);
+            let tx = done_tx.clone();
+            let svc = service.clone();
+            let wake = Arc::clone(&waker);
+            let handle = thread::Builder::new()
+                .name(format!("af-gateway-worker-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let next_job = {
+                            let Ok(guard) = rx.lock() else {
+                                break;
+                            };
+                            guard.recv()
+                        };
+                        let Ok(WorkerJob { token, req }) = next_job else {
+                            break;
+                        };
+                        let response = svc.handle_request(&req);
+                        if tx.send(WorkerResult { token, response }).is_err() {
+                            break;
+                        }
+                        let _ = wake.wake();
+                    }
+                })?;
+            workers.push(handle);
+        }
+        Ok(Self {
+            job_tx: Some(job_tx),
+            done_rx,
+            workers,
+        })
+    }
+
+    fn try_submit(&self, job: WorkerJob) -> std::result::Result<(), TrySendError<WorkerJob>> {
+        match &self.job_tx {
+            Some(tx) => tx.try_send(job),
+            None => Err(TrySendError::Disconnected(job)),
+        }
+    }
+
+    fn shutdown(mut self) {
+        self.job_tx.take();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn run_event_loop(
@@ -137,21 +221,30 @@ fn run_event_loop(
     listener: &mut TcpListener,
     service: GatewayService,
     shutdown: Arc<AtomicBool>,
+    waker: Arc<Waker>,
 ) -> Result<()> {
     poll.registry()
         .register(listener, LISTENER_TOKEN, Interest::READABLE)?;
 
+    let max_connections = service.config().max_connections;
+    let conn_timeout = Duration::from_millis(service.config().connection_timeout_ms);
+    let pool = WorkerPool::spawn(
+        WORKER_THREADS,
+        max_connections.max(16),
+        service.clone(),
+        waker,
+    )?;
+
     let mut events = Events::with_capacity(256);
     let mut connections: HashMap<Token, Connection> = HashMap::new();
     let mut next_token = FIRST_CONN_TOKEN;
-    let max_connections = service.config().max_connections;
-    let conn_timeout = Duration::from_millis(service.config().connection_timeout_ms);
 
     while !shutdown.load(Ordering::SeqCst) {
         if let Err(err) = poll.poll(&mut events, Some(Duration::from_millis(POLL_TICK_MS))) {
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
+            pool.shutdown();
             return Err(GatewayError::Io(err));
         }
 
@@ -177,6 +270,9 @@ fn run_event_loop(
                                 drop(stream);
                                 continue;
                             }
+                            while connections.contains_key(&Token(next_token)) {
+                                next_token = next_token.wrapping_add(1).max(FIRST_CONN_TOKEN);
+                            }
                             let token = Token(next_token);
                             next_token = next_token.wrapping_add(1).max(FIRST_CONN_TOKEN);
                             if poll
@@ -190,6 +286,7 @@ fn run_event_loop(
                                         stream,
                                         phase: ConnPhase::ReadHeaders { buf: Vec::new() },
                                         deadline: Instant::now() + conn_timeout,
+                                        registered: true,
                                     },
                                 );
                             }
@@ -200,14 +297,34 @@ fn run_event_loop(
                 },
                 token => {
                     let close = if let Some(conn) = connections.get_mut(&token) {
-                        drive_connection(conn, &service, poll.registry(), token)
+                        drive_connection(conn, &service, &pool, poll.registry(), token)
                     } else {
                         false
                     };
-                    if close && let Some(mut conn) = connections.remove(&token) {
+                    if close
+                        && let Some(mut conn) = connections.remove(&token)
+                        && conn.registered
+                    {
                         let _ = poll.registry().deregister(&mut conn.stream);
                     }
                 }
+            }
+        }
+
+        // Drain completed worker responses without blocking the reactor.
+        while let Ok(WorkerResult { token, response }) = pool.done_rx.try_recv() {
+            let close = if let Some(conn) = connections.get_mut(&token)
+                && matches!(conn.phase, ConnPhase::InFlight)
+            {
+                switch_to_write(conn, response, poll.registry(), token)
+            } else {
+                false
+            };
+            if close
+                && let Some(mut conn) = connections.remove(&token)
+                && conn.registered
+            {
+                let _ = poll.registry().deregister(&mut conn.stream);
             }
         }
 
@@ -217,16 +334,21 @@ fn run_event_loop(
             .filter_map(|(&token, conn)| (now >= conn.deadline).then_some(token))
             .collect();
         for token in expired {
-            if let Some(mut conn) = connections.remove(&token) {
+            if let Some(mut conn) = connections.remove(&token)
+                && conn.registered
+            {
                 let _ = poll.registry().deregister(&mut conn.stream);
             }
         }
     }
 
     for (_, mut conn) in connections {
-        let _ = poll.registry().deregister(&mut conn.stream);
+        if conn.registered {
+            let _ = poll.registry().deregister(&mut conn.stream);
+        }
     }
     let _ = poll.registry().deregister(listener);
+    pool.shutdown();
     Ok(())
 }
 
@@ -234,6 +356,7 @@ fn run_event_loop(
 fn drive_connection(
     conn: &mut Connection,
     service: &GatewayService,
+    pool: &WorkerPool,
     registry: &mio::Registry,
     token: Token,
 ) -> bool {
@@ -290,7 +413,8 @@ fn drive_connection(
                                     buf: leftover,
                                 };
                                 // Immediately check if the body is already complete in `leftover`.
-                                if let Some(done) = try_finish_body(conn, service, registry, token)
+                                if let Some(done) =
+                                    try_finish_body(conn, service, pool, registry, token)
                                 {
                                     return done;
                                 }
@@ -312,7 +436,7 @@ fn drive_connection(
                 }
             }
             ConnPhase::ReadBody { .. } => {
-                if let Some(done) = try_finish_body(conn, service, registry, token) {
+                if let Some(done) = try_finish_body(conn, service, pool, registry, token) {
                     return done;
                 }
                 let read_result = read_nonblocking(&mut conn.stream, &mut chunk);
@@ -321,7 +445,7 @@ fn drive_connection(
                         if let ConnPhase::ReadBody { buf, .. } = &mut conn.phase {
                             buf.extend_from_slice(&chunk[..n]);
                         }
-                        if let Some(done) = try_finish_body(conn, service, registry, token) {
+                        if let Some(done) = try_finish_body(conn, service, pool, registry, token) {
                             return done;
                         }
                     }
@@ -329,6 +453,7 @@ fn drive_connection(
                     ReadOutcome::Eof | ReadOutcome::Error => return true,
                 }
             }
+            ConnPhase::InFlight => return false,
             ConnPhase::WriteResponse { wire, written } => loop {
                 if *written >= wire.len() {
                     return true;
@@ -348,6 +473,7 @@ fn drive_connection(
 fn try_finish_body(
     conn: &mut Connection,
     service: &GatewayService,
+    pool: &WorkerPool,
     registry: &mio::Registry,
     token: Token,
 ) -> Option<bool> {
@@ -417,8 +543,26 @@ fn try_finish_body(
         headers: head.headers.clone(),
         body,
     };
-    let response = service.handle_request(&req);
-    Some(switch_to_write(conn, response, registry, token))
+    match pool.try_submit(WorkerJob { token, req }) {
+        Ok(()) => {
+            if conn.registered {
+                let _ = registry.deregister(&mut conn.stream);
+                conn.registered = false;
+            }
+            conn.phase = ConnPhase::InFlight;
+            Some(false)
+        }
+        Err(_) => Some(switch_to_write(
+            conn,
+            HttpResponse::json(
+                503,
+                "Service Unavailable",
+                b"{\"schema\":\"af-gateway/error@1\",\"code\":\"overloaded\",\"message\":\"worker queue saturated\"}".to_vec(),
+            ),
+            registry,
+            token,
+        )),
+    }
 }
 
 fn switch_to_write(
@@ -435,9 +579,18 @@ fn switch_to_write(
             Ok(n) => written += n,
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 conn.phase = ConnPhase::WriteResponse { wire, written };
-                return registry
-                    .reregister(&mut conn.stream, token, Interest::WRITABLE)
+                if conn.registered {
+                    return registry
+                        .reregister(&mut conn.stream, token, Interest::WRITABLE)
+                        .is_err();
+                }
+                let failed = registry
+                    .register(&mut conn.stream, token, Interest::WRITABLE)
                     .is_err();
+                if !failed {
+                    conn.registered = true;
+                }
+                return failed;
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return true,

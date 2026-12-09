@@ -20,6 +20,7 @@ clap = { version = "4", features = ["derive"] }
 hmac = "0.12.1"
 mio = { version = "1.2.2", features = ["net", "os-poll"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
+rustix = { version = "1.1.5", features = ["time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10.9"

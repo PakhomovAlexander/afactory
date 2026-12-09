@@ -222,4 +222,80 @@ mod tests {
         assert!(err_local_ms(1_000, 1_000_000).is_err());
         assert!(err_local_ms(1_000, 1_500_000).is_err());
     }
+
+    #[test]
+    fn system_clock_sync_file_applies_configured_max_slew_ppm() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sync_file = dir.path().join("clock-sync.json");
+        std::fs::write(
+            &sync_file,
+            r#"{"synchronized":true,"utc_half_uncertainty_ms":50,"observed_unix_ms":1000000,"observed_boottime_ms":500000}"#,
+        )
+        .expect("write sync file");
+
+        // Reject invalid slew bounds.
+        assert!(SystemClock::from_sync_file(&sync_file, 30_000, 100).is_err());
+        assert!(SystemClock::from_sync_file(&sync_file, 30_000, 1_000_000).is_err());
+        let configured =
+            SystemClock::from_sync_file(&sync_file, 30_000, 500_000).expect("valid 500_000 ppm");
+        assert_eq!(configured.max_slew_ppm(), 500_000);
+
+        // Over 1_000 ms elapsed:
+        // - at 100_500 ppm: err_local = ceil(1000 * 100_500 / 899_500) = 112 ms -> half = 162 ms (width = 324 ms)
+        // - at 500_000 ppm: err_local = ceil(1000 * 500_000 / 500_000) = 1_000 ms -> half = 1_050 ms (width = 2_100 ms)
+        let default_slew =
+            SystemClock::probe_sync_file_at(&sync_file, 30_000, 100_500, 1_001_000, 501_000)
+                .expect("default slew interval");
+        let wide_slew =
+            SystemClock::probe_sync_file_at(&sync_file, 30_000, 500_000, 1_001_000, 501_000)
+                .expect("wide slew interval");
+
+        assert_eq!(default_slew, UtcInterval::new(1_000_838, 1_001_162));
+        assert_eq!(wide_slew, UtcInterval::new(999_950, 1_002_050));
+        assert!(wide_slew.width_ms().unwrap() > default_slew.width_ms().unwrap());
+    }
+
+    #[test]
+    fn system_clock_sync_file_fails_closed_on_wall_clock_step_and_missing_boottime() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Unanchored sync file without observed_boottime_ms must fail closed.
+        let unanchored = dir.path().join("unanchored.json");
+        std::fs::write(
+            &unanchored,
+            r#"{"synchronized":true,"utc_half_uncertainty_ms":50,"observed_unix_ms":1000000}"#,
+        )
+        .expect("write unanchored");
+        assert!(matches!(
+            SystemClock::probe_sync_file_at(&unanchored, 30_000, 100_500, 1_000_100, 500_100),
+            Err(GatewayError::ClockUnsynchronized(_))
+        ));
+
+        // 2. Anchored sync file: simulate a +2_000 ms forward wall-clock step while boottime only
+        //    advanced 100 ms (still well inside 30s max_age_ms) -> MUST fail closed.
+        let anchored = dir.path().join("anchored.json");
+        std::fs::write(
+            &anchored,
+            r#"{"synchronized":true,"utc_half_uncertainty_ms":50,"observed_unix_ms":1000000,"observed_boottime_ms":500000}"#,
+        )
+        .expect("write anchored");
+        let stepped =
+            SystemClock::probe_sync_file_at(&anchored, 30_000, 100_500, 1_002_100, 500_100);
+        assert!(matches!(stepped, Err(GatewayError::ClockUnsynchronized(_))));
+
+        // 3. Backward wall-clock step -> MUST fail closed.
+        let wall_back =
+            SystemClock::probe_sync_file_at(&anchored, 30_000, 100_500, 999_900, 500_100);
+        assert!(matches!(
+            wall_back,
+            Err(GatewayError::ClockUnsynchronized(_))
+        ));
+
+        // 4. Boot clock reset (host reboot) -> MUST fail closed.
+        let boot_back = SystemClock::probe_sync_file_at(&anchored, 30_000, 100_500, 1_000_100, 100);
+        assert!(matches!(
+            boot_back,
+            Err(GatewayError::ClockUnsynchronized(_))
+        ));
+    }
 }
