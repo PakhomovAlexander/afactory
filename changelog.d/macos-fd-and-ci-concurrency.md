@@ -1,2 +1,0 @@
-- Drop the directory listing descriptor before recursing in `af-sandbox` partial-removal byte measurement and storage walks so deep trees do not exhaust macOS's 256-FD soft limit (`EMFILE`).
-- Cap `classes` matrix parallelism during release validation in `.github/workflows/validate.yml` so concurrent `macos-latest` runners stay within GitHub Actions' concurrency limit.

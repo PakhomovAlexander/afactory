@@ -19,6 +19,28 @@ publish step — so everything it carried shipped in `0.9.0-rc.6`.
 Changes since the last release are notes under [`changelog.d/`](changelog.d/), one file per
 pull request; the release pull request collects them here.
 
+## [0.15.4] - 2026-12-09
+
+<!-- af-release-targets:v1 aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl -->
+
+### Authority compatibility
+
+Breaking combined Scenario/Ant and publication shapes: Scenario definitions/bundles 12, policy 8, pins/runs/list 12, Store 18 with retained driver 2 and typed bounded preflight waits; Ant definition 12, pin/tick 13, state/list 14, inspection 9; adapter request 8/response 3, workspace config 3/state 6 and GitHub journal 9, native Git candidate request/export 2. Nightly config/publish 2 and native nightly service/job/completion 1 retain separate release scope and external signing permission. Implementation startup scope 2 retains exact native scoped publication, finite progress and bounded repairs. Builtin backlog Actions settle native verified Documents and dispatch to receiver-owned native, GitHub, Markdown or Jira destinations. Markdown configuration and configured publication observations use version 2. Generic signed and performance authority stay separate. Direct cluster Task confirmations use version 3 and execution status uses version 7, execution version 3 and bundles version 4. Cluster Scenario Runs and child bindings use version 1. The RunEvent version 6 journal records the exact Gate Decision. Finish or discard prior-release state; no migration or replay of retired shapes. Review and commit authority and refresh its lock before adoption. Performance executor 5, history 2, equivalence 2 and schedule 3 remain required. Native Task kernel failures are execution_failed/kernel_execution (exit 8); Task state/status/findings 3, inspection 24 and report/checks 4 replace their earlier public formats. Scenario terminal outcome 2 carries that failure without repair or publication authority. CI Health Phase 1 retains typed accepted/refused diagnosis, exact-head evidence and report-only remedies. Its watchdog remains inactive. Mac host offer receipts use version 2. Mac lifecycle, journal and worker contracts use version 1. Mac supervisor requests use version 2 and bind native Task execution to guest boot proof. Placed Tasks capture separate run authority version 2.
+
+### Changes
+
+- Release of reviewed source `080d1e2f5f5bb2a1baf751ebe6c8e93c91ce315a`; collected change notes follow.
+
+- The PR report check requires visible prose in the What and Why sections of pull request
+  descriptions.
+
+- Run `scripts/test-release-contract.py` under AF-sandbox conditions (`umask 077`, `.git`-less copied tree) in CI `validation / base` via `scripts/run-sandbox-release-contract.py` (#1348).
+
+- Enforce non-group-writable `umask` (`0022`/`0077`) readiness checks in `af cluster worker advertise` and `af cluster worker run`, refusing hosts left on Debian/Ubuntu's `0002` default with PAM/`UMask=0077` remediation guidance (#1350).
+
+- Drop the directory listing descriptor before recursing in `af-sandbox` partial-removal byte measurement and storage walks so deep trees do not exhaust macOS's 256-FD soft limit (`EMFILE`).
+- Cap `classes` matrix parallelism during release validation in `.github/workflows/validate.yml` so concurrent `macos-latest` runners stay within GitHub Actions' concurrency limit.
+
 ## [0.15.4-rc.1] - 2026-12-08
 
 <!-- af-release-targets:v1 aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl -->
