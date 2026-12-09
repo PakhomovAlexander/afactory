@@ -1,5 +1,5 @@
 //! Durable linearizable `KeyValue<K, V>` and `EventLog<T>` Memory operations
-//! backed by `afl/store@20`.
+//! backed by `afl/store@23`.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
@@ -109,6 +109,8 @@ pub struct EventLogAppendResult {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BarrierKvPut {
+    pub run_id: String,
+    pub idempotency_key: String,
     pub scope: MemoryScopeKey,
     pub memory_name: String,
     pub canonical_frame_key: FrameKey,
@@ -145,6 +147,83 @@ impl Store {
     ) -> Result<Option<KvEntry>> {
         validate_memory_name(memory_name)?;
         read_kv(self.connection(), scope, memory_name, key)
+    }
+
+    /// Durably allocates or replays a monotonic join-barrier epoch (`>= 1`) for
+    /// `(run_id, barrier_frame_key)` so resume always observes the exact original epoch.
+    pub fn allocate_barrier_epoch(
+        &mut self,
+        run_id: &str,
+        barrier_frame_key: &FrameKey,
+    ) -> Result<u64> {
+        if run_id.is_empty() {
+            return Err(Error::Invalid("barrier epoch run_id"));
+        }
+        let scope = MemoryScopeKey::for_run(run_id)?;
+        let tx = self.writer()?;
+        if let Some(existing) = tx
+            .query_row(
+                "SELECT version FROM memory_store
+                 WHERE kind = 'barrier_epoch' AND scope_key = ?1 AND memory_name = '$barrier'
+                   AND run_key = ?2 AND seq = 0 AND entry_key = ?3",
+                params![
+                    scope.as_str(),
+                    run_id,
+                    barrier_frame_key.as_str().as_bytes()
+                ],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            tx.commit()?;
+            return u64::try_from(existing).map_err(|_| Error::Unrecognized);
+        }
+        let max_epoch: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM memory_store
+             WHERE kind = 'barrier_epoch' AND scope_key = ?1 AND memory_name = '$barrier'
+               AND run_key = ?2",
+            params![scope.as_str(), run_id],
+            |row| row.get(0),
+        )?;
+        let next = u64::try_from(max_epoch)
+            .map_err(|_| Error::Unrecognized)?
+            .checked_add(1)
+            .ok_or(Error::Invalid("barrier epoch overflow"))?;
+        let next_i64 = i64::try_from(next).map_err(|_| Error::Invalid("barrier epoch overflow"))?;
+        tx.execute(
+            "INSERT INTO memory_store
+             (kind, scope_key, memory_name, run_key, seq, entry_key, value, version, join_barrier_epoch, canonical_frame_key, local_seq, run_id, meta)
+             VALUES ('barrier_epoch', ?1, '$barrier', ?2, 0, ?3, X'', ?4, 0, ?5, 0, ?2, '')",
+            params![
+                scope.as_str(),
+                run_id,
+                barrier_frame_key.as_str().as_bytes(),
+                next_i64,
+                barrier_frame_key.as_str(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(next)
+    }
+
+    /// Performs an idempotent linearizable blind `put` on a `KeyValue<K, V>` Memory table,
+    /// returning the committed monotonic version (`>= 1`) and replaying the exact version
+    /// on retry without incrementing the version a second time.
+    pub fn memory_kv_put_idempotent(
+        &mut self,
+        run_id: &str,
+        scope: &MemoryScopeKey,
+        memory_name: &str,
+        idempotency_key: &str,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<u64> {
+        validate_memory_name(memory_name)?;
+        let tx = self.writer()?;
+        let version =
+            apply_kv_put_idempotent(&tx, run_id, scope, memory_name, idempotency_key, key, value)?;
+        tx.commit()?;
+        Ok(version)
     }
 
     /// Performs a linearizable blind `put` on a `KeyValue<K, V>` Memory table,
@@ -385,7 +464,15 @@ impl Store {
         let tx = self.writer()?;
         for put in kv_puts {
             validate_memory_name(&put.memory_name)?;
-            apply_kv_put(&tx, &put.scope, &put.memory_name, &put.key, &put.value)?;
+            apply_kv_put_idempotent(
+                &tx,
+                &put.run_id,
+                &put.scope,
+                &put.memory_name,
+                &put.idempotency_key,
+                &put.key,
+                &put.value,
+            )?;
         }
         let mut results = Vec::with_capacity(event_appends.len());
         for append in event_appends {
@@ -433,6 +520,69 @@ fn read_kv(
         Ok(KvEntry { value, version })
     })
     .transpose()
+}
+
+fn apply_kv_put_idempotent(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    scope: &MemoryScopeKey,
+    memory_name: &str,
+    idempotency_key: &str,
+    key: &[u8],
+    value: &[u8],
+) -> Result<u64> {
+    if run_id.is_empty() {
+        return Err(Error::Invalid("memory kv_put run_id"));
+    }
+    if idempotency_key.is_empty() {
+        return Err(Error::Invalid("memory kv_put idempotency key"));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"afl/memory-put@1\0");
+    hasher.update((key.len() as u64).to_be_bytes());
+    hasher.update(key);
+    hasher.update((value.len() as u64).to_be_bytes());
+    hasher.update(value);
+    let digest = format!("sha256:{}", hex_lower(&hasher.finalize()));
+
+    if let Some((saved_digest, saved_version)) = tx
+        .query_row(
+            "SELECT meta, version FROM memory_store
+             WHERE kind = 'idem_put' AND scope_key = ?1 AND memory_name = ?2
+               AND run_key = ?3 AND seq = 0 AND entry_key = ?4",
+            params![
+                scope.as_str(),
+                memory_name,
+                run_id,
+                idempotency_key.as_bytes()
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?
+    {
+        if saved_digest != digest {
+            return Err(Error::Conflict("memory kv_put idempotency key"));
+        }
+        return u64::try_from(saved_version).map_err(|_| Error::Unrecognized);
+    }
+
+    let next = apply_kv_put(tx, scope, memory_name, key, value)?;
+    let next_i64 = i64::try_from(next).map_err(|_| Error::Invalid("memory version overflow"))?;
+    tx.execute(
+        "INSERT INTO memory_store
+         (kind, scope_key, memory_name, run_key, seq, entry_key, value, version, join_barrier_epoch, canonical_frame_key, local_seq, run_id, meta)
+         VALUES ('idem_put', ?1, ?2, ?3, 0, ?4, ?5, ?6, 0, NULL, 0, ?3, ?7)",
+        params![
+            scope.as_str(),
+            memory_name,
+            run_id,
+            idempotency_key.as_bytes(),
+            key,
+            next_i64,
+            digest,
+        ],
+    )?;
+    Ok(next)
 }
 
 fn apply_kv_put(

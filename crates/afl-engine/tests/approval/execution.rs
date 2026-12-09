@@ -14,7 +14,6 @@ use std::{
     cell::Cell,
     fs::{self, OpenOptions},
     io::Write,
-    os::unix::fs::PermissionsExt,
     os::unix::process::ExitStatusExt,
     process::{Child, Command, Stdio},
     sync::atomic::AtomicBool,
@@ -393,18 +392,6 @@ fn fresh_processes_resume_after_reservation_and_reconcile_after_commit() {
     let dir = tempdir().unwrap();
     let pin = pin(REMOTE, 2);
     let path = dir.path();
-    // Exercise signed admission and durable dispatch on a real, upgraded Stage 0 Store.
-    let store_path = path.join("store.sqlite");
-    let base = rusqlite::Connection::open(&store_path).unwrap();
-    fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
-    base.execute_batch(include_str!("../../../../fixtures/afl-store/stage0.sql"))
-        .unwrap();
-    base.execute_batch(include_str!(
-        "../../../../fixtures/afl-store/stage0-data.sql"
-    ))
-    .unwrap();
-    base.pragma_update(None, "journal_mode", "WAL").unwrap();
-    drop(base);
     let (_, store) = setup(path, REMOTE_SOURCE, REMOTE, &pin);
     drop(store);
 
@@ -449,8 +436,6 @@ fn fresh_processes_resume_after_reservation_and_reconcile_after_commit() {
         receipt.canonical_preimage_jcs
     );
     assert_eq!(store.effect(effect).unwrap().unwrap().0, request);
-    assert_eq!(store.run("closed").unwrap().unwrap().bytes, [1, 2]);
-    assert_eq!(store.run("current").unwrap().unwrap().bytes, [3, 4]);
     assert!(
         store
             .checkpoint("run_reference", &FrameKey::new("fk1:tag").unwrap())

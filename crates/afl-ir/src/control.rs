@@ -627,7 +627,7 @@ impl<'s> Compiler<'s> {
             nested.memory_accesses.clear();
             nested.hook_accesses.clear();
             nested.deferred_outbox = true;
-            nested.optional_arm = arm.kind.optional.is_some();
+            nested.optional_arm = scope.optional_arm || arm.kind.optional.is_some();
             let (mut value, mut cost) = self.step(&mut nested, &arm_path, &arm.kind.step)?;
             if !value.ty.bindable() {
                 return Err(error(

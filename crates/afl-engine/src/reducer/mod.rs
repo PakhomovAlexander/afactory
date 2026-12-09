@@ -293,7 +293,6 @@ impl Program {
             cleanups: Vec::new(),
             decision_hooks: Vec::new(),
             barriers: Vec::new(),
-            next_barrier_epoch: 0,
         });
         let result = Reducer.block(&ops, "", &mut state, &mut journal);
         let control = match result {
@@ -490,7 +489,6 @@ struct Journal<'a, 'host> {
     cleanups: Vec<(String, State)>,
     decision_hooks: Vec<(String, State)>,
     barriers: Vec<BarrierScope>,
-    next_barrier_epoch: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -578,13 +576,8 @@ impl Reducer {
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let key = state.frame(step.path)?;
-        let deferred_memory = step.opcode == "call"
-            && step.operands["operation"]
-                .as_str()
-                .is_some_and(|op| op.starts_with("@std/memory@1."))
-            && step.operands["deferred"].as_bool().unwrap_or(false)
-            && journal.as_ref().is_some_and(|j| !j.barriers.is_empty());
-        if !deferred_memory
+        let inside_barrier = journal.as_ref().is_some_and(|j| !j.barriers.is_empty());
+        if !inside_barrier
             && let Some(journal) = journal.as_ref()
             && let Some(bytes) = journal.store.checkpoint(journal.run_id, &key)?
         {
@@ -597,7 +590,7 @@ impl Reducer {
         let mut state = state.clone();
         state.path = step.path.into();
         let control = self.step(ops, step, &mut state, journal)?;
-        if !deferred_memory && let Some(journal) = journal {
+        if !inside_barrier && let Some(journal) = journal {
             let checkpoint = Checkpoint {
                 schema: CHECKPOINT_SCHEMA.into(),
                 control,
@@ -664,8 +657,14 @@ impl Reducer {
             "parallel" => {
                 let mut results = serde_json::Map::new();
                 let pushed_barrier = if let Some(journal) = journal.as_mut() {
-                    let epoch = journal.next_barrier_epoch;
-                    journal.next_barrier_epoch += 1;
+                    let epoch = if let Some(parent) = journal.barriers.last() {
+                        parent.epoch
+                    } else {
+                        let barrier_frame = state.frame(path)?;
+                        journal
+                            .store
+                            .allocate_barrier_epoch(journal.run_id, &barrier_frame)?
+                    };
                     journal.barriers.push(BarrierScope::new(epoch));
                     true
                 } else {
@@ -704,8 +703,18 @@ impl Reducer {
                 };
                 match arms_result? {
                     Ok(()) => {
-                        if let (Some(barrier), Some(journal)) = (barrier, journal.as_mut()) {
-                            if !barrier.outbox.kv_puts.is_empty()
+                        if let (Some(mut barrier), Some(journal)) = (barrier, journal.as_mut()) {
+                            if let Some(parent) = journal.barriers.last_mut() {
+                                for mut put in barrier.outbox.kv_puts.drain(..) {
+                                    put.local_seq = parent.next_local_seq();
+                                    parent.outbox.kv_puts.push(put);
+                                }
+                                for mut append in barrier.outbox.event_appends.drain(..) {
+                                    append.join_barrier_epoch = parent.epoch;
+                                    append.local_seq = parent.next_local_seq();
+                                    parent.outbox.event_appends.push(append);
+                                }
+                            } else if !barrier.outbox.kv_puts.is_empty()
                                 || !barrier.outbox.event_appends.is_empty()
                             {
                                 journal.store.commit_memory_barrier(&barrier.outbox)?;
@@ -716,6 +725,7 @@ impl Reducer {
                     Err(exit) => return Ok(exit),
                 }
             }
+            "for_each" => self.for_each(ops, path, args, state, journal)?,
             "revise" => self.revise(ops, path, args, state, journal)?,
             "call"
                 if args["operation"]
@@ -807,6 +817,92 @@ impl Reducer {
         match string(&args["on_exhaust"])? {
             "emit_state" => Ok(Control::Bind(value)),
             action => failure_exit(action, "revise iteration bound exhausted"),
+        }
+    }
+
+    fn for_each(
+        &self,
+        ops: &[Step<'_>],
+        path: &str,
+        args: &Value,
+        state: &State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
+        let items_val = self.eval(&args["source"]["expression"], state)?;
+        let items = items_val
+            .as_array()
+            .ok_or(Error::Invalid("for_each source"))?;
+        let max_items = self.eval(&args["max_items"]["expression"], state)?;
+        let max_items = max_items
+            .as_u64()
+            .filter(|count| {
+                args["upper_bound"]
+                    .as_u64()
+                    .is_some_and(|max| *count <= max)
+            })
+            .ok_or(Error::Invalid("for_each max_items bound"))?;
+        if (items.len() as u64) > max_items {
+            return Err(Error::Invalid("for_each source exceeds max_items"));
+        }
+        let concurrent = args["parallel"].as_u64().unwrap_or(1) > 1;
+        let pushed_barrier = if concurrent && let Some(journal) = journal.as_mut() {
+            let epoch = if let Some(parent) = journal.barriers.last() {
+                parent.epoch
+            } else {
+                let barrier_frame = state.frame(path)?;
+                journal
+                    .store
+                    .allocate_barrier_epoch(journal.run_id, &barrier_frame)?
+            };
+            journal.barriers.push(BarrierScope::new(epoch));
+            true
+        } else {
+            false
+        };
+        let mut results = Vec::with_capacity(items.len());
+        let loop_result: Result<std::result::Result<(), Control>> = (|| {
+            for (idx, item) in items.iter().enumerate() {
+                let mut nested = state.clone();
+                nested.epochs.push((path.into(), idx as u64));
+                nested.values.insert(format!("{path}/$item"), item.clone());
+                match self.block(ops, path, &mut nested, journal)? {
+                    Control::Emit(val) => results.push(val),
+                    Control::Next => {}
+                    exit @ (Control::Cancelled(_) | Control::Escalated(_)) => {
+                        return Ok(Err(exit));
+                    }
+                    _ => return Err(Error::Invalid("for_each exit")),
+                }
+            }
+            Ok(Ok(()))
+        })();
+        let barrier = if pushed_barrier {
+            journal.as_mut().and_then(|j| j.barriers.pop())
+        } else {
+            None
+        };
+        match loop_result? {
+            Ok(()) => {
+                if let (Some(mut barrier), Some(journal)) = (barrier, journal.as_mut()) {
+                    if let Some(parent) = journal.barriers.last_mut() {
+                        for mut put in barrier.outbox.kv_puts.drain(..) {
+                            put.local_seq = parent.next_local_seq();
+                            parent.outbox.kv_puts.push(put);
+                        }
+                        for mut append in barrier.outbox.event_appends.drain(..) {
+                            append.join_barrier_epoch = parent.epoch;
+                            append.local_seq = parent.next_local_seq();
+                            parent.outbox.event_appends.push(append);
+                        }
+                    } else if !barrier.outbox.kv_puts.is_empty()
+                        || !barrier.outbox.event_appends.is_empty()
+                    {
+                        journal.store.commit_memory_barrier(&barrier.outbox)?;
+                    }
+                }
+                Ok(Control::Bind(Value::Array(results)))
+            }
+            Err(exit) => Ok(exit),
         }
     }
 }

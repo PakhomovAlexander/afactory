@@ -337,10 +337,17 @@ impl<'s> Compiler<'s> {
                     span,
                 )?;
                 let mut fields = BTreeMap::new();
-                fields.insert(
-                    "version".into(),
-                    Value::new(Type::scalar("Int"), result_trust, Json::Null),
-                );
+                if scope.deferred_outbox {
+                    fields.insert(
+                        "deferred".into(),
+                        Value::new(Type::scalar("Bool"), result_trust, Json::Null),
+                    );
+                } else {
+                    fields.insert(
+                        "version".into(),
+                        Value::new(Type::scalar("Int"), result_trust, Json::Null),
+                    );
+                }
                 Ok((Value::record(fields).reference(path), bound))
             }
             (

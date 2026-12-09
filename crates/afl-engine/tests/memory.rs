@@ -179,6 +179,8 @@ fn event_log_deterministic_ordering_and_cross_run_idem_partitioning() {
     // (join_barrier_epoch, canonical_frame_key, local_seq).
     let outbox = BarrierOutbox {
         kv_puts: vec![BarrierKvPut {
+            run_id: "run-1".into(),
+            idempotency_key: "put:fk1:par/arm_b#0".into(),
             scope: scope.clone(),
             memory_name: "kv".into(),
             canonical_frame_key: FrameKey::new("fk1:par/arm_b").unwrap(),
@@ -343,7 +345,7 @@ workflow memory_demo {
 
   memory log : EventLog<Text> {
     scope: run
-    min_trust: TaskOutput
+    min_trust: Untrusted
   }
 
   step first = call kv.cas_put(
@@ -407,4 +409,162 @@ workflow memory_demo {
             "found": true,
         }))
     );
+}
+
+#[test]
+fn idempotent_barrier_replay_and_stable_epoch_across_resume() {
+    let (_dir, _path, mut store) = open_store_with_runs(&["run-idem-1"]);
+    let scope = MemoryScopeKey::for_run("run-idem-1").unwrap();
+    let fk1 = FrameKey::new("fk1:par1").unwrap();
+    let fk2 = FrameKey::new("fk1:par2").unwrap();
+
+    let e1 = store.allocate_barrier_epoch("run-idem-1", &fk1).unwrap();
+    let e2 = store.allocate_barrier_epoch("run-idem-1", &fk2).unwrap();
+    assert_eq!(e1, 1);
+    assert_eq!(e2, 2);
+    // Replaying fk2 after skipping fk1 must return the exact same epoch 2.
+    assert_eq!(store.allocate_barrier_epoch("run-idem-1", &fk2).unwrap(), 2);
+
+    let outbox = BarrierOutbox {
+        kv_puts: vec![BarrierKvPut {
+            run_id: "run-idem-1".into(),
+            idempotency_key: "put:fk1:par2/a:0".into(),
+            scope: scope.clone(),
+            memory_name: "kv".into(),
+            canonical_frame_key: FrameKey::new("fk1:par2/a").unwrap(),
+            local_seq: 0,
+            key: b"k1".to_vec(),
+            value: b"v1".to_vec(),
+        }],
+        event_appends: vec![],
+    };
+    store.commit_memory_barrier(&outbox).unwrap();
+    assert_eq!(
+        store
+            .memory_kv_get(&scope, "kv", b"k1")
+            .unwrap()
+            .unwrap()
+            .version,
+        1
+    );
+    // Replaying the committed barrier must NOT increment the KV version a second time.
+    store.commit_memory_barrier(&outbox).unwrap();
+    assert_eq!(
+        store
+            .memory_kv_get(&scope, "kv", b"k1")
+            .unwrap()
+            .unwrap()
+            .version,
+        1
+    );
+}
+
+#[test]
+fn nested_parallel_discards_inner_writes_when_outer_arm_fails() {
+    let source = r#"afl 1
+workflow nested_fail {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory notes : EventLog<Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step outer = parallel(max_concurrency: 2, fail_fast: true) {
+    left: parallel(max_concurrency: 2, fail_fast: true) {
+      a: call notes.append_entry(idempotency_key: frame_key(), entry: "should-discard", timeout: 1m)
+      b: call notes.append_entry(idempotency_key: frame_key(), entry: "should-discard-2", timeout: 1m)
+    }
+    right: branch true {
+      when true => {
+        require(false) else cancel("outer failure")
+        emit "unreachable"
+      }
+      otherwise => { emit "ok" }
+    }
+  }
+  outputs { status: "done" }
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(dir.path(), source);
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    let outcome = program
+        .start(&mut store, "run-nested-1", &json!({}), &json!({}))
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Cancelled(_)));
+    let scope = MemoryScopeKey::for_run("run-nested-1").unwrap();
+    assert!(
+        store
+            .memory_event_log_ordered(&scope, "notes")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn for_each_concurrent_memory_barrier_and_missing_tenant_refusal() {
+    let source = r#"afl 1
+workflow foreach_mem {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  inputs {
+    items: List<Text>
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step collected = for_each item in in.items with (max_items: 4, parallel: 2) {
+    step w = call log.append_entry(idempotency_key: frame_key(), entry: item, timeout: 1m)
+    yield item
+  }
+  step recent = call log.recent(limit: 10, timeout: 1m)
+  outputs {
+    entries: recent.entries
+  }
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(dir.path(), source);
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    let outcome = program
+        .start(
+            &mut store,
+            "run-fe-1",
+            &json!({"items": ["a", "b"]}),
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(outcome, Outcome::Succeeded(json!({"entries": ["a", "b"]})));
+
+    // Entity-scoped memory must fail closed when policy.org_ns is absent.
+    let entity_src = r#"afl 1
+workflow entity_mem {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  policy {
+    org_ns: Text
+  }
+  memory kv : KeyValue<Text, Text> {
+    scope: entity("e1")
+    min_trust: TaskOutput
+  }
+  step g = call kv.get(key: "k", timeout: 1m)
+  outputs { ok: g.found }
+}
+"#;
+    let dir2 = tempfile::tempdir().unwrap();
+    let program2 = compile(dir2.path(), entity_src);
+    let path2 = dir2.path().join("store2.sqlite");
+    let mut store2 = Store::create(&path2).unwrap();
+    let err = program2.start(&mut store2, "run-ent-1", &json!({}), &json!({"org_ns": ""}));
+    assert!(err.is_err(), "empty policy.org_ns must fail closed");
 }

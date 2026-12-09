@@ -31,7 +31,9 @@ impl Reducer {
                     .and_then(|policy| policy.get("org_ns"))
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("default");
+                    .ok_or(Error::Invalid(
+                        "entity-scoped memory requires non-empty policy.org_ns tenant identity",
+                    ))?;
                 MemoryScopeKey::for_entity(tenant, &jcs)?
             }
             _ => return Err(Error::Invalid("memory scope kind")),
@@ -91,10 +93,13 @@ impl Reducer {
                 let value = self.eval(&args["value"]["expression"], state)?;
                 let key_bytes = canonical(&key).map_err(|_| Error::Invalid("memory kv key"))?;
                 let val_bytes = canonical(&value).map_err(|_| Error::Invalid("memory kv value"))?;
+                let frame = state.frame(step.path)?;
                 if deferred && let Some(barrier) = journal.barriers.last_mut() {
-                    let frame = state.frame(step.path)?;
                     let local_seq = barrier.next_local_seq();
+                    let idempotency_key = format!("put:{}:{local_seq}", frame.as_str());
                     barrier.outbox.kv_puts.push(BarrierKvPut {
+                        run_id: journal.run_id.into(),
+                        idempotency_key,
                         scope,
                         memory_name,
                         canonical_frame_key: frame,
@@ -102,12 +107,17 @@ impl Reducer {
                         key: key_bytes,
                         value: val_bytes,
                     });
-                    return Ok(Control::Bind(json!({"version": 0})));
+                    return Ok(Control::Bind(json!({"deferred": true})));
                 }
-                let version =
-                    journal
-                        .store
-                        .memory_kv_put(&scope, &memory_name, &key_bytes, &val_bytes)?;
+                let idempotency_key = format!("put:{}", frame.as_str());
+                let version = journal.store.memory_kv_put_idempotent(
+                    journal.run_id,
+                    &scope,
+                    &memory_name,
+                    &idempotency_key,
+                    &key_bytes,
+                    &val_bytes,
+                )?;
                 Ok(Control::Bind(json!({"version": version})))
             }
             "@std/memory@1.kv.cas_put@1" => {

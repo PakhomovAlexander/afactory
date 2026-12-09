@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AFL\0");
-const VERSION: i32 = 20;
+const VERSION: i32 = 23;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DECISIONS: &str = "CREATE TABLE decisions (
@@ -31,36 +31,12 @@ const DECISIONS: &str = "CREATE TABLE decisions (
         denial_receipt BLOB CHECK ((revoked = 2) = (denial_receipt IS NOT NULL) AND (revoked <> 2 OR preimage IS NOT NULL)),
         PRIMARY KEY (run_id, frame_key, step_id, nonce)
     ) STRICT, WITHOUT ROWID";
-const BASE_DECISIONS: &str = "CREATE TABLE decisions (
-        run_id TEXT NOT NULL REFERENCES runs,
-        frame_key TEXT NOT NULL CHECK (substr(frame_key, 1, 4) = 'fk1:' AND length(frame_key) > 4),
-        step_id TEXT NOT NULL CHECK (length(step_id) > 0),
-        nonce TEXT NOT NULL CHECK (length(nonce) > 0),
-        expires_at_ms INTEGER NOT NULL,
-        choice TEXT NOT NULL CHECK (length(choice) > 0),
-        op_id TEXT NOT NULL CHECK (length(op_id) > 0),
-        args_jcs BLOB NOT NULL CHECK (length(args_jcs) > 0),
-        revoked INTEGER NOT NULL CHECK (revoked IN (0, 1)),
-        PRIMARY KEY (run_id, frame_key, step_id, nonce)
-    ) STRICT, WITHOUT ROWID";
 
 const CURRENT_DECISION: &str = "CREATE UNIQUE INDEX current_decision ON decisions (run_id, frame_key, step_id) WHERE revoked <> 1";
-const BASE_CURRENT_DECISION: &str = "CREATE UNIQUE INDEX current_decision ON decisions (run_id, frame_key, step_id) WHERE revoked = 0";
 
 const DECISION_USES: &str = "CREATE TABLE decision_uses (
         receipt_id TEXT PRIMARY KEY CHECK (length(receipt_id) > 0),
         signed_receipt BLOB CHECK (length(signed_receipt) > 0),
-        run_id TEXT NOT NULL,
-        frame_key TEXT NOT NULL,
-        step_id TEXT NOT NULL,
-        nonce TEXT NOT NULL,
-        authority_id TEXT NOT NULL,
-        effect_id TEXT NOT NULL,
-        FOREIGN KEY (run_id, frame_key, step_id, nonce) REFERENCES decisions,
-        FOREIGN KEY (authority_id, effect_id) REFERENCES effects
-    ) STRICT, WITHOUT ROWID";
-const BASE_DECISION_USES: &str = "CREATE TABLE decision_uses (
-        receipt_id TEXT PRIMARY KEY CHECK (length(receipt_id) > 0),
         run_id TEXT NOT NULL,
         frame_key TEXT NOT NULL,
         step_id TEXT NOT NULL,
@@ -88,7 +64,7 @@ const OPERATION_ATTEMPTS: &str = "CREATE TABLE operation_attempts (
     ) STRICT, WITHOUT ROWID";
 
 const MEMORY_STORE: &str = "CREATE TABLE memory_store (
-        kind TEXT NOT NULL CHECK (kind IN ('kv', 'event_log', 'idem_cas', 'idem_log')),
+        kind TEXT NOT NULL CHECK (kind IN ('kv', 'event_log', 'idem_cas', 'idem_log', 'idem_put', 'barrier_epoch')),
         scope_key TEXT NOT NULL CHECK (substr(scope_key, 1, 7) = 'sha256:' AND length(scope_key) = 71),
         memory_name TEXT NOT NULL CHECK (length(memory_name) > 0),
         run_key TEXT NOT NULL,
@@ -104,8 +80,6 @@ const MEMORY_STORE: &str = "CREATE TABLE memory_store (
         PRIMARY KEY (kind, scope_key, memory_name, run_key, seq, entry_key)
     ) STRICT, WITHOUT ROWID";
 
-const MEMORY_SCHEMA: &[&str] = &[MEMORY_STORE];
-
 const DECISION_USE_INDEX: &str =
     "CREATE UNIQUE INDEX decision_use ON decision_uses (run_id, frame_key, step_id, nonce)";
 const EFFECT_RECEIPT_INDEX: &str =
@@ -113,7 +87,7 @@ const EFFECT_RECEIPT_INDEX: &str =
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE store_identity (
-        format TEXT PRIMARY KEY CHECK (format = 'afl/store@20')
+        format TEXT PRIMARY KEY CHECK (format = 'afl/store@23')
     ) STRICT, WITHOUT ROWID",
     "CREATE TABLE runs (
         run_id TEXT PRIMARY KEY CHECK (length(run_id) > 0),
@@ -240,36 +214,12 @@ fn open_admitted(location: &Location) -> Result<Store> {
     location.require_writable_main()?;
     let path = location.database_path()?;
 
-    let layout = validate_admission(location, &path, &identity)?;
+    let _layout = validate_admission(location, &path, &identity)?;
 
     let lease = LiveLease::acquire(&identity);
-    let mut conn = live_connection(location, &path, &identity)?;
+    let conn = live_connection(location, &path, &identity)?;
     // Persist publication and SQLite's companion entries before returning.
     sync(&location.directory)?;
-    if layout != Layout::Current {
-        // Do not spill the intermediate DDL into the WAL. SQLite can write
-        // provisional frame headers during a spill, before any commit exists.
-        conn.pragma_update(None, "cache_spill", false)?;
-        let deadline = Instant::now() + BUSY_TIMEOUT;
-        conn.progress_handler(1000, Some(move || Instant::now() >= deadline))?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match validate_layout(&tx)? {
-            Layout::Stage0 => {
-                validate_integrity(&tx, Layout::Stage0)?;
-                extend_stage0(&tx)?;
-                validate_integrity(&tx, Layout::Current)?;
-            }
-            Layout::Stage2 => {
-                validate_integrity(&tx, Layout::Stage2)?;
-                extend_stage2(&tx)?;
-                validate_integrity(&tx, Layout::Current)?;
-            }
-            Layout::Current => {}
-        }
-        tx.commit()?;
-        conn.progress_handler(0, None::<fn() -> bool>)?;
-        conn.pragma_update(None, "cache_spill", true)?;
-    }
     Ok(Store {
         conn: Some(conn),
         location: location.clone(),
@@ -535,8 +485,6 @@ fn unrecognized_sqlite(error: Error) -> Error {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layout {
-    Stage0,
-    Stage2,
     Current,
 }
 
@@ -555,35 +503,18 @@ fn validate_snapshot(probe: &mut Connection, integrity_check: bool) -> Result<La
 fn validate_layout(conn: &Connection) -> Result<Layout> {
     let app_id: i32 = conn.pragma_query_value(None, "application_id", |row| row.get(0))?;
     let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    // 21 and 22 were private candidate layouts. Refuse them as well as every
-    // unknown identity before opening a live handle.
+    // Earlier store versions (including 20, 21, and 22) are refused fail-closed per ADR-0145.
     if app_id != APPLICATION_ID || version != VERSION {
         return Err(Error::Unrecognized);
     }
     let objects: i64 =
         conn.query_row("SELECT count(*) FROM main.sqlite_schema", [], |r| r.get(0))?;
-    let memory_count = MEMORY_SCHEMA.len() as i64;
-    let layout = match objects {
-        n if n == SCHEMA.len() as i64 => Layout::Current,
-        n if n == SCHEMA.len() as i64 - memory_count => Layout::Stage2,
-        n if n == SCHEMA.len() as i64 - memory_count - 2 => Layout::Stage0,
-        _ => return Err(Error::Unrecognized),
-    };
+    if objects != SCHEMA.len() as i64 {
+        return Err(Error::Unrecognized);
+    }
     let mut stmt =
         conn.prepare("SELECT 1 FROM main.sqlite_schema WHERE rootpage > 0 AND sql = ?1")?;
-    for mut sql in SCHEMA.iter().copied() {
-        if layout != Layout::Current && MEMORY_SCHEMA.contains(&sql) {
-            continue;
-        }
-        if layout == Layout::Stage0 {
-            sql = match sql {
-                REQUESTER_CHALLENGES | OPERATION_ATTEMPTS => continue,
-                DECISIONS => BASE_DECISIONS,
-                CURRENT_DECISION => BASE_CURRENT_DECISION,
-                DECISION_USES => BASE_DECISION_USES,
-                _ => sql,
-            };
-        }
+    for sql in SCHEMA.iter().copied() {
         if !stmt.exists([sql])? {
             return Err(Error::Unrecognized);
         }
@@ -596,7 +527,7 @@ fn validate_layout(conn: &Connection) -> Result<Layout> {
     if !identity {
         return Err(Error::Unrecognized);
     }
-    Ok(layout)
+    Ok(Layout::Current)
 }
 
 fn validate_size(conn: &Connection) -> Result<()> {
@@ -608,66 +539,20 @@ fn validate_size(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn validate_integrity(conn: &Connection, layout: Layout) -> Result<()> {
+fn validate_integrity(conn: &Connection, _layout: Layout) -> Result<()> {
     validate_size(conn)?;
-    let check = match layout {
-        Layout::Stage0 => "PRAGMA integrity_check(1)",
-        Layout::Stage2 | Layout::Current => "PRAGMA quick_check(1)",
-    };
-    let integrity: String = conn.query_row(check, [], |row| row.get(0))?;
+    let integrity: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
     if integrity != "ok" || conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err(Error::Unrecognized);
     }
-    if matches!(layout, Layout::Stage2 | Layout::Current)
-        && conn.prepare(
+    if conn
+        .prepare(
             "SELECT 1 FROM decision_uses JOIN decisions USING (run_id, frame_key, step_id, nonce)
              WHERE (preimage IS NULL) <> (signed_receipt IS NULL) LIMIT 1",
-        )?.exists([])?
+        )?
+        .exists([])?
     {
         return Err(Error::Unrecognized);
-    }
-    Ok(())
-}
-
-fn extend_stage0(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-    // Rebuild the two dependent tables in place. NULL marks signing evidence
-    // that Stage 0 did not write. Preserve every original key and ledger row.
-    tx.execute_batch(
-        "ALTER TABLE decision_uses RENAME TO base_decision_uses;
-         ALTER TABLE decisions RENAME TO base_decisions;
-         DROP INDEX current_decision;
-         DROP INDEX decision_use;
-         DROP INDEX effect_receipt;",
-    )?;
-    for statement in [
-        REQUESTER_CHALLENGES,
-        OPERATION_ATTEMPTS,
-        DECISIONS,
-        CURRENT_DECISION,
-        DECISION_USES,
-    ] {
-        tx.execute(statement, [])?;
-    }
-    tx.execute_batch(
-        "INSERT INTO decisions
-         SELECT run_id, frame_key, step_id, nonce, expires_at_ms, choice, op_id, args_jcs, NULL, revoked, NULL
-         FROM base_decisions;
-         INSERT INTO decision_uses
-         SELECT receipt_id, NULL, run_id, frame_key, step_id, nonce, authority_id, effect_id
-         FROM base_decision_uses;
-         DROP TABLE base_decision_uses;
-         DROP TABLE base_decisions;",
-    )?;
-    for statement in [DECISION_USE_INDEX, EFFECT_RECEIPT_INDEX] {
-        tx.execute(statement, [])?;
-    }
-    extend_stage2(tx)?;
-    Ok(())
-}
-
-fn extend_stage2(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-    for statement in MEMORY_SCHEMA {
-        tx.execute(statement, [])?;
     }
     Ok(())
 }
@@ -840,17 +725,10 @@ mod tests {
 #[cfg(test)]
 mod compatibility {
     use super::*;
-    use crate::storage::{
-        DecisionKey, DecisionStatus, EffectKey, EffectState, FrameKey, RunHeader,
-    };
-    use std::{
-        fs,
-        os::unix::fs::{MetadataExt, PermissionsExt},
-        process::Command,
-        sync::Barrier,
-    };
+    use crate::storage::{FrameKey, RunHeader};
+    use std::{fs, os::unix::fs::PermissionsExt};
 
-    fn stage0(path: &Path, populated: bool) -> Connection {
+    fn stage0_v20(path: &Path, populated: bool) -> Connection {
         let conn = Connection::open(path).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
         conn.execute_batch(include_str!("../../../../fixtures/afl-store/stage0.sql"))
@@ -866,234 +744,49 @@ mod compatibility {
         conn
     }
 
-    fn assert_current(path: &Path) {
-        let conn = Connection::open(path).unwrap();
-        assert_eq!(validate_layout(&conn).unwrap(), Layout::Current);
-        validate_integrity(&conn, Layout::Current).unwrap();
-    }
-
     #[test]
-    fn fresh_and_empty_stage0_stores_initialize_as_current_at_20() {
+    fn fresh_store_initializes_as_current_v23_and_replays_cleanly() {
         let dir = tempfile::tempdir().unwrap();
-        let fresh = dir.path().join("fresh.sqlite");
-        let old = dir.path().join("old.sqlite");
-        drop(Store::create(&fresh).unwrap());
-        drop(stage0(&old, false));
-        for path in [fresh, old] {
-            let header = RunHeader {
-                pin_digest: "write".into(),
-                bytes: vec![1, 9],
-            };
-            for _ in 0..3 {
-                let mut store = Store::open(&path).unwrap();
-                store.record_run("new", &header).unwrap();
-                assert_eq!(store.run("new").unwrap(), Some(header.clone()));
-            }
-            assert_current(&path);
-        }
-    }
-
-    #[test]
-    fn concurrent_stage0_upgrade_preserves_inode_and_all_durable_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("old.sqlite");
-        drop(stage0(&path, true));
-        let inode = fs::metadata(&path).unwrap().ino();
-        let ready = Barrier::new(4);
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    ready.wait();
-                    let store = Store::open(&path).unwrap();
-                    assert_eq!(store.run("closed").unwrap().unwrap().bytes, [1, 2]);
-                    assert_eq!(store.run("current").unwrap().unwrap().bytes, [3, 4]);
-                    assert_eq!(
-                        store
-                            .checkpoint("closed", &FrameKey::new("fk1:done").unwrap())
-                            .unwrap(),
-                        Some(vec![0x12, 0x13]),
-                    );
-                    assert_eq!(
-                        store
-                            .checkpoint("current", &FrameKey::new("fk1:begin").unwrap())
-                            .unwrap(),
-                        Some(vec![0x14, 0x21]),
-                    );
-                });
-            }
-        });
-        let mut store = Store::open(&path).unwrap();
-        let frame = FrameKey::new("fk1:approve").unwrap();
-        let key = |run: &str, nonce: &str| DecisionKey {
-            run_id: run.into(),
-            frame: frame.clone(),
-            step_id: "approve".into(),
-            nonce: nonce.into(),
-        };
-        let effect = |id: &str| EffectKey {
-            authority_instance_id: "authority".into(),
-            effect_id: id.into(),
-        };
-        let used = key("closed", "used");
-        assert_eq!(
-            store.decision(&used).unwrap().unwrap().1,
-            DecisionStatus::Consumed {
-                receipt_id: "used-receipt".into(),
-                effect: effect("completed")
-            },
-        );
-        assert_eq!(
-            store.effect(&effect("completed")).unwrap().unwrap().1,
-            EffectState::Completed(b"true".to_vec())
-        );
-        let (pending_effect, state) = store.effect(&effect("pending")).unwrap().unwrap();
-        assert_eq!(state, EffectState::Ambiguous);
-        let unused = key("current", "unused");
-        assert_eq!(
-            store
-                .current_decision_key("current", &frame, "approve")
-                .unwrap(),
-            Some(unused.clone())
-        );
-        assert_eq!(
-            store.decision(&unused).unwrap().unwrap().1,
-            DecisionStatus::Pending
-        );
-        assert_eq!(
-            store
-                .decision(&key("current", "revoked"))
-                .unwrap()
-                .unwrap()
-                .1,
-            DecisionStatus::Revoked
-        );
-        assert!(crate::approval::inspect(&store, &used).is_err());
-        assert!(crate::approval::inspect(&store, &unused).is_err());
-        store.revoke_decision(&unused).unwrap();
+        let path = dir.path().join("current.sqlite");
+        let mut store = Store::create(&path).unwrap();
         store
-            .record_reconciliation(&pending_effect, &EffectState::Completed(b"null".to_vec()))
+            .record_run(
+                "run-1",
+                &RunHeader {
+                    pin_digest: "pin-1".into(),
+                    bytes: b"header".to_vec(),
+                },
+            )
             .unwrap();
+        let fk = FrameKey::new("fk1:step-1").unwrap();
+        store.record_checkpoint("run-1", &fk, b"ckpt").unwrap();
         drop(store);
-        let store = Store::open(&path).unwrap();
-        assert_eq!(
-            store.decision(&unused).unwrap().unwrap().1,
-            DecisionStatus::Revoked
-        );
-        assert_eq!(
-            store.effect(&effect("pending")).unwrap().unwrap().1,
-            EffectState::Completed(b"null".to_vec())
-        );
-        drop(store);
-        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-        assert_current(&path);
-    }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn peer_reads_the_stage0_extension_from_the_live_wal() {
-        let dir = tempfile::tempdir().unwrap();
-        let location = Location::fixture_parent(dir.path(), "store.sqlite").unwrap();
-        let path = location.database_path().unwrap();
-        drop(stage0(&path, true));
-
-        let mut store = open_admitted(&location).unwrap();
-        store.record_challenge("nonce", b"challenge").unwrap();
-        let main = checkpointed(&path).unwrap();
-        assert_eq!(validate_layout(&main).unwrap(), Layout::Stage0);
-        drop(main);
-
-        let peer = open_admitted(&location).unwrap();
-        assert_eq!(peer.run("closed").unwrap().unwrap().bytes, [1, 2]);
-        assert_eq!(peer.challenge("nonce").unwrap().unwrap(), b"challenge");
-        drop(store);
-        assert_eq!(peer.challenge("nonce").unwrap().unwrap(), b"challenge");
-        drop(peer);
-
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-        assert_current(&path);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.run("run-1").unwrap().unwrap().bytes, b"header");
+        assert_eq!(reopened.checkpoint("run-1", &fk).unwrap().unwrap(), b"ckpt");
+        let conn = Connection::open(&path).unwrap();
+        let ver: i32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(ver, VERSION);
+        assert_eq!(validate_layout(&conn).unwrap(), Layout::Current);
     }
 
     #[test]
-    fn refuses_non_stage0_and_invalid_stage0_without_changes() {
+    fn refuses_earlier_v20_store_without_modifying_bytes() {
         let dir = tempfile::tempdir().unwrap();
-        for (label, damage) in [
-            ("legacy", "PRAGMA user_version = 18"),
-            ("approval-candidate", "PRAGMA user_version = 21"),
-            ("effect-candidate", "PRAGMA user_version = 22"),
-            ("unknown", "PRAGMA user_version = 900"),
-            ("identity", "PRAGMA application_id = 0"),
-            (
-                "ddl",
-                "DROP INDEX current_decision; CREATE INDEX current_decision ON decisions (nonce)",
-            ),
-            (
-                "integrity",
-                "PRAGMA foreign_keys = OFF; DELETE FROM runs WHERE run_id = 'closed'",
-            ),
-        ] {
+        for (label, populated) in [("empty_v20", false), ("populated_v20", true)] {
             let path = dir.path().join(format!("{label}.sqlite"));
-            let conn = stage0(&path, true);
-            conn.execute_batch(damage).unwrap();
-            drop(conn);
+            drop(stage0_v20(&path, populated));
             let original = fs::read(&path).unwrap();
             assert!(
                 matches!(Store::open(&path), Err(Error::Unrecognized)),
-                "{label}"
+                "{label} must fail closed per ADR-0145"
             );
             assert_eq!(fs::read(&path).unwrap(), original, "{label}");
             assert!(!path.with_extension("sqlite-wal").exists(), "{label}");
             assert!(!path.with_extension("sqlite-shm").exists(), "{label}");
         }
-    }
-
-    #[test]
-    fn interrupted_extension_worker() {
-        let Some(path) = std::env::var_os("AF_TEST_AFL_INTERRUPTED_EXTENSION") else {
-            return;
-        };
-        let mut conn = Connection::open(path).unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        conn.pragma_update(None, "cache_size", 1).unwrap();
-        conn.pragma_update(None, "cache_spill", false).unwrap();
-        conn.execute(
-            "INSERT INTO runs VALUES ('before-upgrade', 'pin', X'08')",
-            [],
-        )
-        .unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .unwrap();
-        extend_stage0(&tx).unwrap();
-        assert_eq!(validate_layout(&tx).unwrap(), Layout::Current);
-        std::process::exit(73);
-    }
-
-    #[test]
-    fn interrupted_extension_rolls_back_and_can_be_retried() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("old.sqlite");
-        drop(stage0(&path, true));
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "storage::schema::compatibility::interrupted_extension_worker",
-            ])
-            .env("AF_TEST_AFL_INTERRUPTED_EXTENSION", &path)
-            .status()
-            .unwrap();
-        assert_eq!(status.code(), Some(73));
-        assert!(
-            fs::metadata(path.with_extension("sqlite-wal"))
-                .unwrap()
-                .len()
-                > 32
-        );
-        let store = Store::open(&path).unwrap();
-        assert_eq!(store.run("closed").unwrap().unwrap().bytes, [1, 2]);
-        assert_eq!(store.run("current").unwrap().unwrap().bytes, [3, 4]);
-        assert_eq!(store.run("before-upgrade").unwrap().unwrap().bytes, [8]);
-        drop(store);
-        assert_current(&path);
     }
 }
