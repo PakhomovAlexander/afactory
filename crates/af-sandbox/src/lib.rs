@@ -76,8 +76,9 @@ pub use stale::{
 pub use task_build_cache::{
     Ensured, KEY_LOCK, TaskBuildCacheKeyLock, TaskBuildCacheLock, Uninspectable, WARM_KINDS,
     WarmDirectory, clone_warm_kind, default_task_build_cache_root, directory_bytes, is_size_record,
-    lock_task_build_cache, lock_task_build_cache_key, lock_task_build_cache_key_waiting,
-    read_key_eviction, read_key_holder, record_key_eviction, recorded_key_size,
+    lock_task_build_cache, lock_task_build_cache_key, lock_task_build_cache_key_for_removal,
+    lock_task_build_cache_key_waiting, read_key_eviction, read_key_holder, record_key_eviction,
+    recorded_key_size,
 };
 pub use warm_workspace::{
     RecordedPreparation, WORKSPACE_LOCK, WorkspaceError, WorkspaceInUse, WorkspacePreparation,

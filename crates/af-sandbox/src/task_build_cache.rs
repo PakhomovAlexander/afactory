@@ -195,7 +195,19 @@ pub fn lock_task_build_cache_key(
     toolchain: &str,
     wait: Duration,
 ) -> Result<Option<TaskBuildCacheKeyLock>, String> {
-    lock_task_build_cache_key_waiting(root, project, toolchain, wait, &mut |_| true)
+    lock_task_build_cache_key_inner(root, project, toolchain, wait, true, &mut |_| true)
+}
+
+/// Acquire the exclusive key lock for removal without touching `warm.lock`'s last-use mtime,
+/// so the caller can recheck recency under the lock before removing the key (#1340).
+pub fn lock_task_build_cache_key_for_removal(
+    root: &Path,
+    project: &str,
+    toolchain: &str,
+) -> Result<Option<TaskBuildCacheKeyLock>, String> {
+    lock_task_build_cache_key_inner(root, project, toolchain, Duration::ZERO, false, &mut |_| {
+        true
+    })
 }
 
 /// [`lock_task_build_cache_key`], calling `waiting` with the time waited so far each time a
@@ -208,12 +220,26 @@ pub fn lock_task_build_cache_key_waiting(
     wait: Duration,
     waiting: &mut dyn FnMut(Duration) -> bool,
 ) -> Result<Option<TaskBuildCacheKeyLock>, String> {
+    lock_task_build_cache_key_inner(root, project, toolchain, wait, true, waiting)
+}
+
+fn lock_task_build_cache_key_inner(
+    root: &Path,
+    project: &str,
+    toolchain: &str,
+    wait: Duration,
+    touch_mtime: bool,
+    waiting: &mut dyn FnMut(Duration) -> bool,
+) -> Result<Option<TaskBuildCacheKeyLock>, String> {
     let (project_fd, key, path, private) = open_key(root, project, toolchain)?;
-    let Some(lock) = exclusive_lock_waiting(&key, KEY_LOCK, wait, true, waiting)? else {
+    let Some(lock) = exclusive_lock_waiting(&key, KEY_LOCK, wait, true, touch_mtime, waiting)?
+    else {
         return Ok(None);
     };
     // The lock's modification time is the key's last use, read by the Storage Budget's sweep.
-    if let Err(errno) = nix::sys::stat::futimens(&*lock, &TimeSpec::UTIME_NOW, &TimeSpec::UTIME_NOW)
+    if touch_mtime
+        && let Err(errno) =
+            nix::sys::stat::futimens(&*lock, &TimeSpec::UTIME_NOW, &TimeSpec::UTIME_NOW)
     {
         eprintln!("warm check cache diagnostic: touching the key lock: {errno}");
     }
@@ -1192,7 +1218,7 @@ fn exclusive_lock_at(
     name: &str,
     wait: Duration,
 ) -> Result<Option<Flock<File>>, String> {
-    exclusive_lock_waiting(directory, name, wait, true, &mut |_| true)
+    exclusive_lock_waiting(directory, name, wait, true, true, &mut |_| true)
 }
 
 /// [`exclusive_lock_at`], refusing to write through an inode that is not a plain, singly linked
@@ -1204,6 +1230,7 @@ fn exclusive_lock_waiting(
     name: &str,
     wait: Duration,
     retry: bool,
+    truncate: bool,
     waiting: &mut dyn FnMut(Duration) -> bool,
 ) -> Result<Option<Flock<File>>, String> {
     // Whatever sits at the lock's name that is not a plain file — a link an interrupted check
@@ -1258,7 +1285,7 @@ fn exclusive_lock_waiting(
             Ok(()) | Err(Errno::ENOENT) => {}
             Err(errno) => return Err(format!("removing a suspect Task build cache lock: {errno}")),
         }
-        return exclusive_lock_waiting(directory, name, wait, false, waiting);
+        return exclusive_lock_waiting(directory, name, wait, false, truncate, waiting);
     }
     let mut file = File::from(descriptor);
     let started = Instant::now();
@@ -1293,12 +1320,15 @@ fn exclusive_lock_waiting(
                             ));
                         }
                     }
-                    return exclusive_lock_waiting(directory, name, wait, false, waiting);
+                    return exclusive_lock_waiting(directory, name, wait, false, truncate, waiting);
                 }
                 // The kernel's lock files carry no payload: whatever a check wrote into one
                 // while it could is dropped here, so it never counts toward the key's bound.
-                nix::unistd::ftruncate(&*lock, 0)
-                    .map_err(|errno| format!("emptying the Task build cache lock: {errno}"))?;
+                // Removal callers preserve the lock's mtime so recency checks remain accurate.
+                if truncate {
+                    nix::unistd::ftruncate(&*lock, 0)
+                        .map_err(|errno| format!("emptying the Task build cache lock: {errno}"))?;
+                }
                 return Ok(Some(lock));
             }
             Err((returned, Errno::EWOULDBLOCK)) => {

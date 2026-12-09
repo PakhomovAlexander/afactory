@@ -1,0 +1,1 @@
+- Add automatic bounded warm-cache reclamation when below `[storage] min_free_bytes`, run `storage::after_run()` after `af cluster worker run`, and enforce disk-floor reclamation before `af cluster worker advertise` and `af cluster worker run` (#1340).

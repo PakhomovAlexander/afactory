@@ -1938,6 +1938,9 @@ pub(crate) struct SweepReport {
     pub(crate) warm_fit: Option<String>,
 }
 
+/// One sweep or floor-recovery pass at a time per process.
+static SWEEP_RUNNING: Mutex<()> = Mutex::new(());
+
 /// Run the sweep over one snapshot: [`plan::make`] plans the recovery of interrupted Survey
 /// deletions, collection when `collection`, and the budget step, and without `apply` that plan
 /// is the report; with it, [`plan::run`] runs the same plan entry by entry.
@@ -1948,8 +1951,7 @@ pub(crate) fn sweep(
     apply: bool,
 ) -> SweepReport {
     // One sweep at a time per process: a floor check and a new warm key may race.
-    static RUNNING: Mutex<()> = Mutex::new(());
-    let _one = RUNNING
+    let _one = SWEEP_RUNNING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let now = now_unix_ms();
@@ -2881,6 +2883,24 @@ fn evict(
     stock: &Inventory,
     entry: &Entry,
 ) -> Result<(u64, Option<u64>, Vec<PathBuf>), plan::Failed> {
+    evict_with_recency(roots, policy, stock, entry, false)
+}
+
+fn warm_key_last_use_ms(key_path: &Path) -> u64 {
+    let lock_mtime = std::fs::metadata(key_path.join("warm.lock"))
+        .and_then(|meta| meta.modified())
+        .map_or(0, unix_ms);
+    let tree_mtime = af_sandbox::storage::newest_write(key_path).map_or(0, unix_ms);
+    lock_mtime.max(tree_mtime)
+}
+
+fn evict_with_recency(
+    roots: &Roots,
+    policy: &StoragePolicy,
+    stock: &Inventory,
+    entry: &Entry,
+    recheck_recency: bool,
+) -> Result<(u64, Option<u64>, Vec<PathBuf>), plan::Failed> {
     let failed = |error: String| format!("removing {}: {error}", entry.path.display());
     let partly = |failure: plan::Failed| plan::Failed {
         reason: failed(failure.reason),
@@ -2889,22 +2909,21 @@ fn evict(
     match entry.kind {
         Kind::WarmKey => {
             let toolchain = entry.path.file_name().and_then(|name| name.to_str());
-            let project = entry
-                .path
-                .parent()
+            let project_dir = entry.path.parent();
+            let project = project_dir
                 .and_then(|parent| parent.file_name())
                 .and_then(|name| name.to_str());
-            let (Some(project), Some(toolchain)) = (project, toolchain) else {
+            let warm_root = project_dir.and_then(|parent| parent.parent());
+            let (Some(warm_root), Some(project), Some(toolchain)) = (warm_root, project, toolchain)
+            else {
                 return Err(failed("not a toolchain key".into()).into());
             };
-            match af_sandbox::lock_task_build_cache_key(
-                &roots.warm,
-                project,
-                toolchain,
-                Duration::ZERO,
-            )
-            .map_err(failed)?
-            {
+            let locked_key = if recheck_recency {
+                af_sandbox::lock_task_build_cache_key_for_removal(warm_root, project, toolchain)
+            } else {
+                af_sandbox::lock_task_build_cache_key(warm_root, project, toolchain, Duration::ZERO)
+            };
+            match locked_key.map_err(failed)? {
                 Some(key) => {
                     // Locking reaches the key by name; only the directory inventory measured
                     // may go. A key renamed away and replaced since is another directory.
@@ -2916,6 +2935,16 @@ fn evict(
                     };
                     match key.identity() {
                         Ok(locked) if locked == measured => {
+                            if recheck_recency
+                                && warm_key_last_use_ms(&entry.path)
+                                    .saturating_add(FLOOR_RECENCY_SHIELD_MS)
+                                    > now_unix_ms()
+                            {
+                                return Err(failed(
+                                    "the warm key was refreshed within the recency shield".into(),
+                                )
+                                .into());
+                            }
                             let bytes = key.remove_key().map_err(failed)?;
                             // The cause a check that finds this key gone reports (ADR-0207).
                             let record = af_contracts::task::check_layer::WarmEvictionV1 {
@@ -2928,10 +2957,7 @@ fn evict(
                                 .map_err(|error| error.to_string())
                                 .and_then(|bytes| {
                                     af_sandbox::record_key_eviction(
-                                        &roots.warm,
-                                        project,
-                                        toolchain,
-                                        &bytes,
+                                        warm_root, project, toolchain, &bytes,
                                     )
                                 })
                             {
@@ -2998,7 +3024,27 @@ fn evict(
             // Held exclusively until it is gone: no run clones from it in between.
             let _held = af_sandbox::warm_workspace::hold_workspace_for_removal(&entry.path)
                 .map_err(failed)?;
-            remove_entry(roots, entry).map_err(partly)
+            if recheck_recency
+                && af_sandbox::storage::newest_write(&entry.path)
+                    .map_or(0, unix_ms)
+                    .saturating_add(FLOOR_RECENCY_SHIELD_MS)
+                    > now_unix_ms()
+            {
+                return Err(failed(
+                    "the warm workspace was refreshed within the recency shield".into(),
+                )
+                .into());
+            }
+            let identity = entry.identity.ok_or_else(|| {
+                failed("its identity was not measured, so it is not removed".into())
+            })?;
+            let anchor = entry
+                .path
+                .parent()
+                .ok_or_else(|| failed("missing workspace root".into()))?;
+            remove_directory(anchor, &entry.path, Some(identity), entry.bytes)
+                .map(|(freed, started)| (freed, started, Vec::new()))
+                .map_err(partly)
         }
         Kind::Campaign => {
             still_measured(entry).map_err(failed)?;
@@ -3657,18 +3703,201 @@ struct MachineStorage {
     roots: Roots,
 }
 
+/// One-hour recency shield shared with the budget planner so freshly used warm caches stay put.
+const FLOOR_RECENCY_SHIELD_MS: u64 = 60 * 60 * 1000;
+
+/// Select eligible warm caches (`Kind::WarmKey` and `Kind::Workspace`) that are idle, older than
+/// the 1-hour recency shield, and reside on one of `deficient_devs` (oldest first).
+pub(crate) fn select_floor_warm_candidates<'a>(
+    entries: &'a [Entry],
+    now_ms: u64,
+    deficient_devs: Option<&BTreeSet<u64>>,
+    dev_of: impl Fn(&Path) -> Option<u64>,
+) -> Vec<&'a Entry> {
+    let cutoff = now_ms.saturating_sub(FLOOR_RECENCY_SHIELD_MS);
+    let mut candidates: Vec<&Entry> = entries
+        .iter()
+        .filter(|entry| matches!(entry.kind, Kind::WarmKey | Kind::Workspace))
+        .filter(|entry| entry.in_use.is_none() || entry.in_use.as_deref() == Some(NEWEST_WARM_KEY))
+        .filter(|entry| entry.last_use_unix_ms <= cutoff)
+        .filter(|entry| match deficient_devs {
+            Some(devs) => dev_of(&entry.path).is_some_and(|dev| devs.contains(&dev)),
+            None => true,
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        // Evict non-newest warm caches before falling back to a project's newest idle key.
+        a.in_use
+            .is_some()
+            .cmp(&b.in_use.is_some())
+            .then_with(|| a.last_use_unix_ms.cmp(&b.last_use_unix_ms))
+            .then_with(|| b.bytes.cmp(&a.bytes))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    candidates
+}
+
+#[cfg(unix)]
+fn path_device_id(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|meta| meta.dev())
+}
+
+#[cfg(not(unix))]
+fn path_device_id(_path: &Path) -> Option<u64> {
+    None
+}
+
+fn deficient_volume_devs(volumes: &[Volume], floor: u64) -> Option<BTreeSet<u64>> {
+    #[cfg(unix)]
+    {
+        let mut devs = BTreeSet::new();
+        for volume in volumes {
+            if volume.free.as_ref().is_ok_and(|free| *free < floor)
+                && let Some(dev) = path_device_id(&volume.path)
+            {
+                devs.insert(dev);
+            }
+        }
+        Some(devs)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (volumes, floor);
+        None
+    }
+}
+
+/// Reclaim only eligible warm caches (`Kind::WarmKey`, `Kind::Workspace`) on deficient volumes
+/// until every measurable volume meets `policy.min_free_bytes` or no eligible warm cache remains.
+fn reclaim_warm_caches_for_floor(roots: &Roots, policy: &StoragePolicy) {
+    let _guard = SWEEP_RUNNING
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let floor = policy.min_free_bytes;
+    let stock = inventory(roots, Detail::Tasks);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let initial_volumes = volumes_of(policy);
+    let initial_devs = deficient_volume_devs(&initial_volumes, floor);
+    if initial_devs.as_ref().is_some_and(BTreeSet::is_empty) {
+        return;
+    }
+    let candidates = select_floor_warm_candidates(
+        &stock.entries,
+        now_ms,
+        initial_devs.as_ref(),
+        path_device_id,
+    );
+    let total_before = stock.total();
+    let mut removals = Vec::new();
+    let mut failures = Vec::new();
+    let mut total_after = Some(total_before);
+    for entry in candidates {
+        let volumes = volumes_of(policy);
+        let should_evict = match deficient_volume_devs(&volumes, floor) {
+            Some(devs) if devs.is_empty() => break,
+            Some(devs) => path_device_id(&entry.path).is_some_and(|dev| devs.contains(&dev)),
+            None => {
+                if judge_floor(&volumes, floor).is_ok() {
+                    break;
+                }
+                true
+            }
+        };
+        if !should_evict {
+            continue;
+        }
+        match evict_with_recency(roots, policy, &stock, entry, true) {
+            Ok((freed, started, _)) => {
+                removals.push(removal(entry, freed, Rule::Budget));
+                total_after = total_after.map(|t| match started {
+                    Some(started) => t
+                        .saturating_add(started)
+                        .saturating_sub(entry.bytes)
+                        .saturating_sub(freed),
+                    None => t.saturating_sub(freed),
+                });
+            }
+            Err(failure) => {
+                if failure.freed > 0 {
+                    removals.push(removal(entry, failure.freed, Rule::Budget));
+                }
+                total_after = match failure.remains {
+                    plan::Remains::Counted => total_after,
+                    plan::Remains::Measured(remains) => {
+                        total_after.map(|t| t.saturating_sub(entry.bytes).saturating_add(remains))
+                    }
+                    plan::Remains::Unmeasured => None,
+                };
+                failures.push(failure.reason);
+            }
+        }
+    }
+    if !removals.is_empty() || !failures.is_empty() {
+        let stop = match total_after {
+            None => Stop::Unknown,
+            Some(total) if total <= policy.max_bytes => Stop::Fits,
+            Some(_) => Stop::NothingEvictable,
+        };
+        let report = SweepReport {
+            applied: true,
+            collection: false,
+            max_bytes: policy.max_bytes,
+            total_before,
+            total_after,
+            stop,
+            removals,
+            left: Vec::new(),
+            gate_cleanups: Vec::new(),
+            registry_dropped: Vec::new(),
+            failures,
+            telemetry: TelemetrySweep {
+                max_bytes: None,
+                total_before: 0,
+                total_after: 0,
+                stop: Stop::Fits,
+                reclaimed: Vec::new(),
+                notes: Vec::new(),
+                registry_dropped: Vec::new(),
+                changed: Vec::new(),
+                problems: Vec::new(),
+            },
+            warm_fit: None,
+        };
+        report_to_stderr(&report);
+        record_on_task(&report);
+    }
+}
+
+/// Ensure every AF volume meets `policy.min_free_bytes`, attempting a standard sweep and, if
+/// still below the floor, targeted warm-cache reclamation on deficient volumes before refusing.
+pub(crate) fn reclaim_for_free_floor(roots: &Roots, policy: &StoragePolicy) -> Result<(), String> {
+    let floor = policy.min_free_bytes;
+    if judge_floor(&volumes_of(policy), floor).is_ok() {
+        return Ok(());
+    }
+    report_to_stderr(&sweep(roots, policy, policy.auto_gc, true));
+    if judge_floor(&volumes_of(policy), floor).is_ok() {
+        return Ok(());
+    }
+    reclaim_warm_caches_for_floor(roots, policy);
+    judge_floor(&volumes_of(policy), floor)
+}
+
+/// Pre-advertisement / pre-dispatch disk floor check for cluster workers (#1340).
+pub(crate) fn ensure_worker_disk_floor() -> Result<(), String> {
+    let policy = policy()?;
+    let roots = Roots::current()?;
+    let result = reclaim_for_free_floor(&roots, &policy);
+    flush_summary();
+    result
+}
+
 impl af_runtime::storage::StorageHost for MachineStorage {
     fn ensure_free_disk(&self) -> Result<(), String> {
-        let floor = self.policy.min_free_bytes;
-        if judge_floor(&volumes_of(&self.policy), floor).is_ok() {
-            return Ok(());
-        }
-        // Every time the floor is met: what became evictable since the last one (a check that
-        // finished, a key released) may restore the room. The same sweep as after a run: the
-        // budget, and collection by age only when the operator turned it on; a disk that is
-        // full for other reasons is not a licence to delete what af keeps by age.
-        report_to_stderr(&sweep(&self.roots, &self.policy, self.policy.auto_gc, true));
-        judge_floor(&volumes_of(&self.policy), floor)
+        reclaim_for_free_floor(&self.roots, &self.policy)
     }
 
     fn hold_warm_writes(&self) -> Result<Option<Box<dyn Send>>, String> {
