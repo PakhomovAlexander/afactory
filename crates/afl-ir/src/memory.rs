@@ -153,7 +153,10 @@ pub(crate) fn check_hook_accesses(
                         return Err(error(
                             "E0407",
                             b.span,
-                            format!("conflicting memory access to `{}` across hooks", a.memory.name),
+                            format!(
+                                "conflicting memory access to `{}` across hooks",
+                                a.memory.name
+                            ),
                         ));
                     }
                 }
@@ -261,10 +264,7 @@ impl<'s> Compiler<'s> {
             ..Bound::default()
         };
 
-        let result_trust = binding
-            .min_trust
-            .meet(binding.scope_trust)
-            .meet(scope.pc);
+        let result_trust = binding.min_trust.meet(binding.scope_trust).meet(scope.pc);
         match (&binding.kind, operation) {
             (
                 MemoryKind::KeyValue {
