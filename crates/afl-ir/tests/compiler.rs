@@ -568,3 +568,373 @@ workflow hook_conflict {
         "E0407",
     );
 }
+
+#[test]
+fn memory_conflict_checks_alias_distinct_declarations_of_same_durable_memory() {
+    // 1. Two parallel arms declare distinct `run`-scoped memories with the same name: R-W -> E0407.
+    reject(
+        r#"afl 1
+workflow alias_run_rw {
+  step par = parallel(max_concurrency: 2) {
+    a: branch true {
+      true => {
+        memory kv : KeyValue<Text, Text> {
+          scope: run
+          min_trust: TaskOutput
+        }
+        step r = call kv.get(key: "k", timeout: 1m)
+        emit r.found
+      }
+      else => { emit false }
+    }
+    b: branch true {
+      true => {
+        memory kv : KeyValue<Text, Text> {
+          scope: run
+          min_trust: TaskOutput
+        }
+        step w = call kv.put(key: "k", value: "v", timeout: 1m)
+        emit w.deferred
+      }
+      else => { emit false }
+    }
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 2. Two parallel arms declare distinct `run`-scoped memories with the same name: W-W -> E0407.
+    reject(
+        r#"afl 1
+workflow alias_run_ww {
+  step par = parallel(max_concurrency: 2) {
+    a: branch true {
+      true => {
+        memory kv : KeyValue<Text, Text> {
+          scope: run
+          min_trust: TaskOutput
+        }
+        step w = call kv.put(key: "shared", value: "a", timeout: 1m)
+        emit w.deferred
+      }
+      else => { emit false }
+    }
+    b: branch true {
+      true => {
+        memory kv : KeyValue<Text, Text> {
+          scope: run
+          min_trust: TaskOutput
+        }
+        step w = call kv.put(key: "shared", value: "b", timeout: 1m)
+        emit w.deferred
+      }
+      else => { emit false }
+    }
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 3. Two parallel arms declare distinct `entity(...)`-scoped memories with the same name -> E0407.
+    reject(
+        r#"afl 1
+workflow alias_entity_rw {
+  inputs {
+    a_metric: Text within policy.allowed_metrics
+    b_metric: Text within policy.allowed_metrics
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: branch true {
+      true => {
+        memory kv : KeyValue<Text, Text> {
+          scope: entity((policy.org_ns, in.a_metric))
+          min_trust: TaskOutput
+        }
+        step r = call kv.get(key: "k", timeout: 1m)
+        emit r.found
+      }
+      else => { emit false }
+    }
+    b: branch true {
+      true => {
+        memory kv : KeyValue<Text, Text> {
+          scope: entity((policy.org_ns, in.b_metric))
+          min_trust: TaskOutput
+        }
+        step w = call kv.put(key: "k", value: "v", timeout: 1m)
+        emit w.deferred
+      }
+      else => { emit false }
+    }
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 4. Two parallel arms calling subflows that declare the same `run`-scoped memory -> E0407.
+    reject(
+        r#"afl 1
+subflow reader() -> Bool {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step r = call kv.get(key: "k", timeout: 1m)
+  emit r.found
+}
+subflow writer() -> Bool {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step w = call kv.put(key: "k", value: "v", timeout: 1m)
+  emit w.deferred
+}
+workflow alias_subflow_rw {
+  step par = parallel(max_concurrency: 2) {
+    a: call reader()
+    b: call writer()
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 5. Same declaration name with domain-separated scope kinds (`run` vs `entity`) does not alias.
+    verify(
+        r#"afl 1
+workflow distinct_scope_kinds_ok {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: branch true {
+      true => {
+        memory kv : KeyValue<Text, Text> {
+          scope: run
+          min_trust: TaskOutput
+        }
+        step r = call kv.get(key: "k", timeout: 1m)
+        emit r.found
+      }
+      else => { emit false }
+    }
+    b: branch true {
+      true => {
+        memory kv : KeyValue<Text, Text> {
+          scope: entity(policy.org_ns)
+          min_trust: TaskOutput
+        }
+        step w = call kv.put(key: "k", value: "v", timeout: 1m)
+        emit w.deferred
+      }
+      else => { emit false }
+    }
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn memory_entity_scope_and_cas_selectors_propagate_trust_to_results() {
+    // 1. Untrusted input refined with `within policy.*` in entity(...) scope taints get() results,
+    //    preventing them from steering a VerifiedOp privileged sink -> E0401.
+    reject(
+        r#"afl 1
+workflow entity_scope_taints_get {
+  inputs {
+    metric: Text within policy.allowed_metrics
+  }
+  memory src : KeyValue<Text, Text> {
+    scope: entity((policy.org_ns, in.metric))
+    min_trust: VerifiedOp
+  }
+  memory sink : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step r = call src.get(key: "k", timeout: 1m)
+  branch r.found {
+    true => {
+      step w = call sink.put(key: "out", value: "yes", timeout: 1m)
+    }
+    else => {}
+  }
+}
+"#,
+        "E0401",
+    );
+
+    // 2. Untrusted/refined entity(...) scope taints EventLog.recent() results -> E0401.
+    reject(
+        r#"afl 1
+workflow entity_scope_taints_recent {
+  inputs {
+    metric: Text within policy.allowed_metrics
+  }
+  memory log : EventLog<Text> {
+    scope: entity((policy.org_ns, in.metric))
+    min_trust: VerifiedOp
+  }
+  memory sink : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step hist = call log.recent(limit: 5, timeout: 1m)
+  step w = call sink.put(key: "out", value: hist.summary, timeout: 1m)
+}
+"#,
+        "E0401",
+    );
+
+    // 3. Untrusted/refined entity(...) scope taints cas_put() / put() returned values -> E0401.
+    reject(
+        r#"afl 1
+workflow entity_scope_taints_cas {
+  inputs {
+    metric: Text within policy.allowed_metrics
+  }
+  memory src : KeyValue<Text, Text> {
+    scope: entity((policy.org_ns, in.metric))
+    min_trust: VerifiedOp
+  }
+  memory sink : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step c = call src.cas_put(
+    idempotency_key: frame_key()
+    key: "k"
+    expected_version: 0
+    value: "v"
+    timeout: 1m
+  )
+  branch c.committed {
+    true => {
+      step w = call sink.put(key: "out", value: "yes", timeout: 1m)
+    }
+    else => {}
+  }
+}
+"#,
+        "E0401",
+    );
+
+    // 4. Untrusted cas_put `key` selector taints `committed` and `version` -> E0401.
+    reject(
+        r#"afl 1
+workflow untrusted_cas_key_taints_result {
+  inputs { raw_key: Text }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  memory sink : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step c = call kv.cas_put(
+    idempotency_key: frame_key()
+    key: in.raw_key
+    expected_version: 0
+    value: "trusted"
+    timeout: 1m
+  )
+  branch c.committed {
+    true => {
+      step w = call sink.put(key: "out", value: "go", timeout: 1m)
+    }
+    else => {}
+  }
+}
+"#,
+        "E0401",
+    );
+
+    // 5. Untrusted cas_put `expected_version` selector taints `committed` and `version` -> E0401.
+    reject(
+        r#"afl 1
+workflow untrusted_cas_expected_version_taints_result {
+  inputs { raw_ver: Int }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  memory sink : KeyValue<Text, Int> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step c = call kv.cas_put(
+    idempotency_key: frame_key()
+    key: "k"
+    expected_version: in.raw_ver
+    value: "trusted"
+    timeout: 1m
+  )
+  step w = call sink.put(key: "ver", value: c.version, timeout: 1m)
+}
+"#,
+        "E0401",
+    );
+
+    // 6. Untrusted put `key` selector taints returned `version` -> E0401.
+    reject(
+        r#"afl 1
+workflow untrusted_put_key_taints_version {
+  inputs { raw_key: Text }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  memory sink : KeyValue<Text, Int> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step p = call kv.put(key: in.raw_key, value: "trusted", timeout: 1m)
+  step w = call sink.put(key: "ver", value: p.version, timeout: 1m)
+}
+"#,
+        "E0401",
+    );
+
+    // 7. Trusted entity scope and trusted CAS/put selectors preserve VerifiedOp trust.
+    verify(
+        r#"afl 1
+workflow trusted_memory_selectors_preserve_verified_op {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory src : KeyValue<Text, Text> {
+    scope: entity(policy.org_ns)
+    min_trust: VerifiedOp
+  }
+  memory sink : KeyValue<Text, Int> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step r = call src.get(key: "k", timeout: 1m)
+  step c = call src.cas_put(
+    idempotency_key: frame_key()
+    key: "k"
+    expected_version: r.version
+    value: "v"
+    timeout: 1m
+  )
+  branch c.committed {
+    true => {
+      step w = call sink.put(key: "ver", value: c.version, timeout: 1m)
+    }
+    else => {}
+  }
+}
+"#,
+    );
+}

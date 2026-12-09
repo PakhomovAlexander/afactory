@@ -23,11 +23,25 @@ pub(crate) enum MemoryScopeKind {
     Entity,
 }
 
+/// Conservative durable Memory identity shared across distinct lexical declarations.
+///
+/// At runtime the reducer keys durable Memory tables by `(scope_key, memory_name)`.
+/// `run` and `entity(...)` scopes are cryptographically domain-separated and cannot
+/// collide, whereas two `entity(...)` declarations with the same declaration name may
+/// evaluate to the same entity key at runtime and therefore conservatively alias.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MemoryIdentity {
+    pub scope: MemoryScopeKind,
+    pub name: String,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct MemoryBinding {
     pub path: String,
+    pub identity: MemoryIdentity,
     pub kind: MemoryKind,
     pub scope: MemoryScopeKind,
+    pub scope_trust: Trust,
     pub min_trust: Trust,
 }
 
@@ -41,7 +55,7 @@ pub(crate) enum MemoryAccessKind {
 
 #[derive(Clone, Debug)]
 pub(crate) struct MemoryAccess {
-    pub memory: String,
+    pub memory: MemoryIdentity,
     pub kind: MemoryAccessKind,
     pub span: Span,
 }
@@ -84,7 +98,7 @@ pub(crate) fn check_parallel_accesses(arms: &[Vec<MemoryAccess>]) -> Result<()> 
                             b.span,
                             format!(
                                 "conflicting concurrent memory access to `{}` across parallel arms",
-                                a.memory
+                                a.memory.name
                             ),
                         ));
                     }
@@ -104,7 +118,7 @@ pub(crate) fn check_concurrent_loop_accesses(accesses: &[MemoryAccess]) -> Resul
                     b.span,
                     format!(
                         "conflicting concurrent memory access to `{}` across for_each iterations",
-                        a.memory
+                        a.memory.name
                     ),
                 ));
             }
@@ -126,7 +140,7 @@ pub(crate) fn check_hook_accesses(
                         h.span,
                         format!(
                             "hook memory access to `{}` conflicts with enclosing scope",
-                            h.memory
+                            h.memory.name
                         ),
                     ));
                 }
@@ -139,7 +153,7 @@ pub(crate) fn check_hook_accesses(
                         return Err(error(
                             "E0407",
                             b.span,
-                            format!("conflicting memory access to `{}` across hooks", a.memory),
+                            format!("conflicting memory access to `{}` across hooks", a.memory.name),
                         ));
                     }
                 }
@@ -164,7 +178,7 @@ impl<'s> Compiler<'s> {
         only(&props, &["scope", "min_trust", "retention"])?;
 
         let scope_expr = required(&props, "scope", span, "E0201")?;
-        let (scope_kind, scope_json) = self.resolve_memory_scope(scope, scope_expr)?;
+        let (scope_kind, scope_trust, scope_json) = self.resolve_memory_scope(scope, scope_expr)?;
 
         let min_trust = match props.get("min_trust") {
             Some(expr) => parse_trust(expr)?,
@@ -208,8 +222,13 @@ impl<'s> Compiler<'s> {
             name.kind.into(),
             MemoryBinding {
                 path: path.into(),
+                identity: MemoryIdentity {
+                    scope: scope_kind,
+                    name: name.kind.into(),
+                },
                 kind,
                 scope: scope_kind,
+                scope_trust,
                 min_trust,
             },
         );
@@ -242,7 +261,10 @@ impl<'s> Compiler<'s> {
             ..Bound::default()
         };
 
-        let result_trust = binding.min_trust.meet(scope.pc);
+        let result_trust = binding
+            .min_trust
+            .meet(binding.scope_trust)
+            .meet(scope.pc);
         match (&binding.kind, operation) {
             (
                 MemoryKind::KeyValue {
@@ -255,7 +277,7 @@ impl<'s> Compiler<'s> {
                 let key =
                     self.expected_expr(scope, required(&props, "key", span, "E0201")?, key_ty)?;
                 scope.memory_accesses.push(MemoryAccess {
-                    memory: binding.path.clone(),
+                    memory: binding.identity.clone(),
                     kind: MemoryAccessKind::Read,
                     span,
                 });
@@ -319,10 +341,11 @@ impl<'s> Compiler<'s> {
                 }
                 let disjoint_key = is_disjoint_kv_key(binding.scope, key_expr);
                 scope.memory_accesses.push(MemoryAccess {
-                    memory: binding.path.clone(),
+                    memory: binding.identity.clone(),
                     kind: MemoryAccessKind::KvBlindPut { disjoint_key },
                     span,
                 });
+                let put_trust = result_trust.meet(key.trust).meet(value.trust);
                 self.emit(
                     path,
                     "call",
@@ -341,12 +364,12 @@ impl<'s> Compiler<'s> {
                 if scope.deferred_outbox {
                     fields.insert(
                         "deferred".into(),
-                        Value::new(Type::scalar("Bool"), result_trust, Json::Null),
+                        Value::new(Type::scalar("Bool"), put_trust, Json::Null),
                     );
                 } else {
                     fields.insert(
                         "version".into(),
-                        Value::new(Type::scalar("Int"), result_trust, Json::Null),
+                        Value::new(Type::scalar("Int"), put_trust, Json::Null),
                     );
                 }
                 Ok((Value::record(fields).reference(path), bound))
@@ -405,10 +428,15 @@ impl<'s> Compiler<'s> {
                     ));
                 }
                 scope.memory_accesses.push(MemoryAccess {
-                    memory: binding.path.clone(),
+                    memory: binding.identity.clone(),
                     kind: MemoryAccessKind::KvCasPut,
                     span,
                 });
+                let cas_trust = result_trust
+                    .meet(idem.trust)
+                    .meet(key.trust)
+                    .meet(expected_version.trust)
+                    .meet(value.trust);
                 self.emit(
                     path,
                     "call",
@@ -429,11 +457,11 @@ impl<'s> Compiler<'s> {
                 let mut fields = BTreeMap::new();
                 fields.insert(
                     "committed".into(),
-                    Value::new(Type::scalar("Bool"), result_trust, Json::Null),
+                    Value::new(Type::scalar("Bool"), cas_trust, Json::Null),
                 );
                 fields.insert(
                     "version".into(),
-                    Value::new(Type::scalar("Int"), result_trust, Json::Null),
+                    Value::new(Type::scalar("Int"), cas_trust, Json::Null),
                 );
                 Ok((Value::record(fields).reference(path), bound))
             }
@@ -445,7 +473,7 @@ impl<'s> Compiler<'s> {
                     &Type::scalar("Int"),
                 )?;
                 scope.memory_accesses.push(MemoryAccess {
-                    memory: binding.path.clone(),
+                    memory: binding.identity.clone(),
                     kind: MemoryAccessKind::Read,
                     span,
                 });
@@ -504,10 +532,11 @@ impl<'s> Compiler<'s> {
                     ));
                 }
                 scope.memory_accesses.push(MemoryAccess {
-                    memory: binding.path.clone(),
+                    memory: binding.identity.clone(),
                     kind: MemoryAccessKind::EventLogAppend,
                     span,
                 });
+                let append_trust = result_trust.meet(idem.trust).meet(entry.trust);
                 self.emit(
                     path,
                     "call",
@@ -525,12 +554,12 @@ impl<'s> Compiler<'s> {
                 if scope.deferred_outbox {
                     fields.insert(
                         "handle".into(),
-                        Value::new(Type::scalar("EntryHandle"), result_trust, Json::Null),
+                        Value::new(Type::scalar("EntryHandle"), append_trust, Json::Null),
                     );
                 } else {
                     fields.insert(
                         "seq".into(),
-                        Value::new(Type::scalar("Int"), result_trust, Json::Null),
+                        Value::new(Type::scalar("Int"), append_trust, Json::Null),
                     );
                 }
                 Ok((Value::record(fields).reference(path), bound))
@@ -598,11 +627,11 @@ impl<'s> Compiler<'s> {
         &mut self,
         scope: &mut Scope,
         expr: &'s Expression<'s>,
-    ) -> Result<(MemoryScopeKind, Json)> {
+    ) -> Result<(MemoryScopeKind, Trust, Json)> {
         if let ExpressionKind::Name(name) = &expr.kind
             && name.kind == "run"
         {
-            return Ok((MemoryScopeKind::Run, json!({"kind": "run"})));
+            return Ok((MemoryScopeKind::Run, Trust::Top, json!({"kind": "run"})));
         }
         if let ExpressionKind::Postfix { base, suffixes } = &expr.kind
             && matches!(&base.kind, ExpressionKind::Name(name) if name.kind == "entity")
@@ -611,7 +640,7 @@ impl<'s> Compiler<'s> {
             && let [arg] = args.as_slice()
             && let ArgumentKind::Positional(key_expr) = &arg.kind
         {
-            let key_value = match &key_expr.kind {
+            let (scope_trust, key_value) = match &key_expr.kind {
                 ExpressionKind::Tuple(items) => {
                     if items.is_empty() {
                         return Err(error(
@@ -621,21 +650,24 @@ impl<'s> Compiler<'s> {
                         ));
                     }
                     let mut expressions = Vec::with_capacity(items.len());
+                    let mut scope_trust = Trust::Top;
                     for item in items {
                         let value = self.expr(scope, item)?;
                         check_entity_scope_part(&value, scope.pc, item.span)?;
+                        scope_trust = scope_trust.meet(value.trust);
                         expressions.push(value.expression);
                     }
-                    json!({"tuple": expressions})
+                    (scope_trust, json!({"tuple": expressions}))
                 }
                 _ => {
                     let value = self.expr(scope, key_expr)?;
                     check_entity_scope_part(&value, scope.pc, key_expr.span)?;
-                    value.expression
+                    (value.trust, value.expression)
                 }
             };
             return Ok((
                 MemoryScopeKind::Entity,
+                scope_trust,
                 json!({"kind": "entity", "key": key_value}),
             ));
         }

@@ -83,7 +83,7 @@ preconditions when dispatching. Public wire examples are under
 The engine's `reducer::Program` API takes a loaded package closure and compiles its
 verified IR. It writes an `afl/structural-run@1` header that binds the IR and closure
 digests, input values, and policy values. Resume loads the recorded bindings
-and verifies the same program and closure digests. Completed structural frames use `afl/structural-checkpoint@1`
+and verifies the same program and closure digests. Completed structural frames use `afl/structural-checkpoint@2`
 records, with iteration epochs in the keys of nested revise frames.
 
 The direct reducer entry point evaluates structural IR. The CLI admits structural

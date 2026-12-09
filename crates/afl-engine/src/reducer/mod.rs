@@ -456,11 +456,11 @@ enum Control {
 struct Checkpoint {
     schema: String,
     control: Control,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     deferred_writes: Option<crate::storage::BarrierOutbox>,
 }
 
-const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@1";
+const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@2";
 
 struct BarrierScope {
     epoch: u64,

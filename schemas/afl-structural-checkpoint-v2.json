@@ -1,0 +1,195 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-structural-checkpoint:2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "control"
+  ],
+  "properties": {
+    "schema": {
+      "const": "afl/structural-checkpoint@2"
+    },
+    "control": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "transition"
+          ],
+          "properties": {
+            "transition": {
+              "enum": [
+                "next"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "transition",
+            "value"
+          ],
+          "properties": {
+            "transition": {
+              "enum": [
+                "bind",
+                "emit",
+                "continue",
+                "break"
+              ]
+            },
+            "value": {}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "transition",
+            "value"
+          ],
+          "properties": {
+            "transition": {
+              "enum": [
+                "cancelled",
+                "escalated"
+              ]
+            },
+            "value": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "deferred_writes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kv_puts",
+        "event_appends"
+      ],
+      "properties": {
+        "kv_puts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "run_id",
+              "idempotency_key",
+              "scope",
+              "memory_name",
+              "canonical_frame_key",
+              "local_seq",
+              "key",
+              "value"
+            ],
+            "properties": {
+              "run_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "idempotency_key": {
+                "type": "string",
+                "minLength": 1
+              },
+              "scope": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              },
+              "memory_name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "canonical_frame_key": {
+                "type": "string",
+                "pattern": "^fk1:.+"
+              },
+              "local_seq": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "key": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 255
+                }
+              },
+              "value": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 255
+                }
+              }
+            }
+          }
+        },
+        "event_appends": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "run_id",
+              "scope",
+              "memory_name",
+              "idempotency_key",
+              "join_barrier_epoch",
+              "canonical_frame_key",
+              "local_seq",
+              "payload"
+            ],
+            "properties": {
+              "run_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "scope": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              },
+              "memory_name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "idempotency_key": {
+                "type": "string",
+                "minLength": 1
+              },
+              "join_barrier_epoch": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "canonical_frame_key": {
+                "type": "string",
+                "pattern": "^fk1:.+"
+              },
+              "local_seq": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "payload": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 255
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -546,13 +546,13 @@ impl<'s> Compiler<'s> {
                     ));
                 }
                 scope.memory_accesses.push(crate::memory::MemoryAccess {
-                    memory: binding.path.clone(),
+                    memory: binding.identity.clone(),
                     kind: crate::memory::MemoryAccessKind::Read,
                     span: item.span,
                 });
                 if !read_only {
                     scope.memory_accesses.push(crate::memory::MemoryAccess {
-                        memory: binding.path.clone(),
+                        memory: binding.identity.clone(),
                         kind: crate::memory::MemoryAccessKind::KvBlindPut {
                             disjoint_key: false,
                         },
@@ -775,6 +775,8 @@ impl<'s> Compiler<'s> {
             pc: scope.pc,
             loop_depth: scope.loop_depth,
             restrict_decisions: scope.restrict_decisions,
+            optional_arm: scope.optional_arm,
+            deferred_outbox: scope.deferred_outbox,
             ..Scope::default()
         };
         nested.values = bindings;
@@ -812,6 +814,7 @@ impl<'s> Compiler<'s> {
             local_bound,
             body.span,
         )?;
+        scope.memory_accesses.extend(nested.memory_accesses);
         if nested.dependent_continuation {
             scope.depend_on(nested.pc);
         }

@@ -110,6 +110,7 @@ pub struct EventLogAppendResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BarrierKvPut {
     pub run_id: String,
     pub idempotency_key: String,
@@ -122,6 +123,7 @@ pub struct BarrierKvPut {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BarrierEventAppend {
     pub run_id: String,
     pub scope: MemoryScopeKey,
@@ -134,6 +136,7 @@ pub struct BarrierEventAppend {
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BarrierOutbox {
     pub kv_puts: Vec<BarrierKvPut>,
     pub event_appends: Vec<BarrierEventAppend>,
