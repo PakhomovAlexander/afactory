@@ -6,6 +6,7 @@ mod decision;
 mod effects;
 pub mod execution;
 mod expression;
+mod memory;
 mod review;
 
 use std::collections::BTreeMap;
@@ -17,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     approval,
-    storage::{self, DecisionKey, FrameKey, RunHeader, Store},
+    storage::{self, BarrierOutbox, DecisionKey, FrameKey, RunHeader, Store},
 };
 use expression::{array, boolean};
 
@@ -121,7 +122,7 @@ impl Program {
         let mut state = self.bind_with_env(inputs, policy, env)?;
         state.values.insert(
             "run".into(),
-            json!({"started_by": run.started_by, "requested_by": run.on_behalf_of}),
+            json!({"id": run_id, "started_by": run.started_by, "requested_by": run.on_behalf_of}),
         );
         state.values.insert(
             "$owners".into(),
@@ -270,6 +271,10 @@ impl Program {
         admission: Option<&approval::Admission<'_>>,
         execution: Option<execution::Execution<'_>>,
     ) -> Result<Outcome> {
+        state
+            .values
+            .entry("run".into())
+            .or_insert_with(|| json!({"id": run_id}));
         let ops: Vec<_> = self
             .ir
             .opcodes
@@ -287,6 +292,8 @@ impl Program {
             admission,
             cleanups: Vec::new(),
             decision_hooks: Vec::new(),
+            barriers: Vec::new(),
+            next_barrier_epoch: 0,
         });
         let result = Reducer.block(&ops, "", &mut state, &mut journal);
         let control = match result {
@@ -453,6 +460,28 @@ struct Checkpoint {
 
 const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@1";
 
+struct BarrierScope {
+    epoch: u64,
+    next_seq: u64,
+    outbox: BarrierOutbox,
+}
+
+impl BarrierScope {
+    fn new(epoch: u64) -> Self {
+        Self {
+            epoch,
+            next_seq: 0,
+            outbox: BarrierOutbox::default(),
+        }
+    }
+
+    fn next_local_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
+    }
+}
+
 struct Journal<'a, 'host> {
     store: &'a mut Store,
     run_id: &'a str,
@@ -460,6 +489,8 @@ struct Journal<'a, 'host> {
     execution: Option<execution::Execution<'host>>,
     cleanups: Vec<(String, State)>,
     decision_hooks: Vec<(String, State)>,
+    barriers: Vec<BarrierScope>,
+    next_barrier_epoch: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -547,7 +578,14 @@ impl Reducer {
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let key = state.frame(step.path)?;
-        if let Some(journal) = journal.as_ref()
+        let deferred_memory = step.opcode == "call"
+            && step.operands["operation"]
+                .as_str()
+                .is_some_and(|op| op.starts_with("@std/memory@1."))
+            && step.operands["deferred"].as_bool().unwrap_or(false)
+            && journal.as_ref().is_some_and(|j| !j.barriers.is_empty());
+        if !deferred_memory
+            && let Some(journal) = journal.as_ref()
             && let Some(bytes) = journal.store.checkpoint(journal.run_id, &key)?
         {
             let checkpoint: Checkpoint = serde_json::from_slice(&bytes)?;
@@ -559,7 +597,7 @@ impl Reducer {
         let mut state = state.clone();
         state.path = step.path.into();
         let control = self.step(ops, step, &mut state, journal)?;
-        if let Some(journal) = journal {
+        if !deferred_memory && let Some(journal) = journal {
             let checkpoint = Checkpoint {
                 schema: CHECKPOINT_SCHEMA.into(),
                 control,
@@ -589,6 +627,7 @@ impl Reducer {
         let expression = || self.eval(&args["expression"], state);
         Ok(match opcode {
             "policy" | "limits" => Control::Next,
+            "memory" => self.memory_decl(args, state, journal)?,
             "let" => Control::Bind(expression()?),
             "context" if journal.as_ref().is_some_and(|j| j.execution.is_some()) => {
                 Control::Bind(self.context(args, state)?)
@@ -624,32 +663,67 @@ impl Reducer {
             "branch" | "match" => bind_emit(self.dispatch(ops, args, state, journal)?),
             "parallel" => {
                 let mut results = serde_json::Map::new();
-                for arm in array(&args["arms"])? {
-                    let arm_path = string(&arm["path"])?;
-                    let arm_step = ops
-                        .iter()
-                        .find(|op| op.path == arm_path)
-                        .ok_or(Error::Invalid("parallel arm"))?;
-                    let outcome = self.frame(ops, *arm_step, state, journal)?;
-                    match outcome {
-                        Control::Bind(value) => {
-                            let name = arm_path
-                                .rsplit('/')
-                                .next()
-                                .ok_or(Error::Invalid("arm name"))?;
-                            let value = if arm["grace_ms"].is_null() {
-                                value
-                            } else {
-                                json!({"some": value})
-                            };
-                            results.insert(name.into(), value);
+                let pushed_barrier = if let Some(journal) = journal.as_mut() {
+                    let epoch = journal.next_barrier_epoch;
+                    journal.next_barrier_epoch += 1;
+                    journal.barriers.push(BarrierScope::new(epoch));
+                    true
+                } else {
+                    false
+                };
+                let arms_result: Result<std::result::Result<(), Control>> = (|| {
+                    for arm in array(&args["arms"])? {
+                        let arm_path = string(&arm["path"])?;
+                        let arm_step = ops
+                            .iter()
+                            .find(|op| op.path == arm_path)
+                            .ok_or(Error::Invalid("parallel arm"))?;
+                        let outcome = self.frame(ops, *arm_step, state, journal)?;
+                        match outcome {
+                            Control::Bind(value) => {
+                                let name = arm_path
+                                    .rsplit('/')
+                                    .next()
+                                    .ok_or(Error::Invalid("arm name"))?;
+                                let value = if arm["grace_ms"].is_null() {
+                                    value
+                                } else {
+                                    json!({"some": value})
+                                };
+                                results.insert(name.into(), value);
+                            }
+                            exit => return Ok(Err(exit)),
                         }
-                        exit => return Ok(exit),
                     }
+                    Ok(Ok(()))
+                })();
+                let barrier = if pushed_barrier {
+                    journal.as_mut().and_then(|j| j.barriers.pop())
+                } else {
+                    None
+                };
+                match arms_result? {
+                    Ok(()) => {
+                        if let (Some(barrier), Some(journal)) = (barrier, journal.as_mut()) {
+                            if !barrier.outbox.kv_puts.is_empty()
+                                || !barrier.outbox.event_appends.is_empty()
+                            {
+                                journal.store.commit_memory_barrier(&barrier.outbox)?;
+                            }
+                        }
+                        Control::Bind(Value::Object(results))
+                    }
+                    Err(exit) => return Ok(exit),
                 }
-                Control::Bind(Value::Object(results))
             }
             "revise" => self.revise(ops, path, args, state, journal)?,
+            "call"
+                if args["operation"]
+                    .as_str()
+                    .is_some_and(|op| op.starts_with("@std/memory@1.")) =>
+            {
+                return self.memory_op(step, state, journal);
+            }
             "call" => return self.effect(ops, step, state, journal),
             "decide" if args["consumer_binding"].is_null() => {
                 self.structural_decision(ops, step, state, journal)?

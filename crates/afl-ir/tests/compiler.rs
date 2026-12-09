@@ -321,3 +321,250 @@ fn accepted_rc1_design_scenarios_verify() {
         verify(source);
     }
 }
+
+#[test]
+fn memory_declarations_trust_and_conservative_e0407_checks() {
+    // 1. Valid KeyValue + EventLog with run & entity scopes, sequential cas_put,
+    //    disjoint parallel blind put, and concurrent EventLog append_entry.
+    verify(
+        r#"afl 1
+workflow mem_ok {
+  inputs {
+    metric: Text within policy.allowed_metrics
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv_run : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  memory kv_ent : KeyValue<(Identifier, Identifier), Text> {
+    scope: entity((policy.org_ns, in.metric))
+    min_trust: VerifiedOp
+    retention: 30d
+  }
+  memory log : EventLog<Text> {
+    scope: entity((policy.org_ns, in.metric))
+    min_trust: TaskOutput
+    retention: 90d
+  }
+  step cas = call kv_run.cas_put(
+    idempotency_key: frame_key()
+    key: frame_key()
+    expected_version: 0
+    value: "init"
+    timeout: 1m
+  )
+  step par = parallel(max_concurrency: 2, fail_fast: true) {
+    a: call kv_run.put(key: frame_key(), value: "a", timeout: 1m)
+    b: call kv_run.put(key: frame_key(), value: "b", timeout: 1m)
+  }
+  step par_ent = parallel(max_concurrency: 2, fail_fast: true) {
+    a: call kv_ent.put(key: (run.id, frame_key()), value: "a", timeout: 1m)
+    b: call kv_ent.put(key: (run.id, frame_key()), value: "b", timeout: 1m)
+  }
+  step par_log = parallel(max_concurrency: 2, fail_fast: true) {
+    a: call log.append_entry(idempotency_key: frame_key(), entry: "e1", timeout: 1m)
+    b: call log.append_entry(idempotency_key: frame_key(), entry: "e2", timeout: 1m)
+  }
+  step seq_append = call log.append_entry(idempotency_key: frame_key(), entry: "e3", timeout: 1m)
+  step hist = call log.recent(limit: 5, timeout: 1m)
+  outputs {
+    committed: cas.committed
+    seq: seq_append.seq
+    summary: hist.summary
+  }
+}
+"#,
+    );
+
+    // 2. Untrusted entity(...) scope key -> E0401.
+    reject(
+        r#"afl 1
+workflow bad_entity {
+  inputs { raw: Text }
+  memory log : EventLog<Text> {
+    scope: entity((policy.org_ns, in.raw))
+    min_trust: TaskOutput
+  }
+}
+"#,
+        "E0401",
+    );
+
+    // 3. Writing Untrusted value to VerifiedOp memory -> E0401.
+    reject(
+        r#"afl 1
+workflow bad_trust {
+  inputs { raw: Text }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step w = call kv.put(key: "k", value: in.raw, timeout: 1m)
+}
+"#,
+        "E0401",
+    );
+
+    // 4. cas_put inside parallel -> E0407.
+    reject(
+        r#"afl 1
+workflow cas_in_par {
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call kv.cas_put(idempotency_key: frame_key(), key: "k", expected_version: 0, value: "v", timeout: 1m)
+    b: call kv.get(key: "k", timeout: 1m)
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 5. Memory write inside optional(...) parallel arm -> E0407.
+    reject(
+        r#"afl 1
+workflow write_in_optional {
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: optional(grace: 1m) call log.append_entry(idempotency_key: frame_key(), entry: "x", timeout: 1m)
+    b: call log.recent(limit: 1, timeout: 1m)
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 6. Concurrent R-W on EventLog (.recent + .append_entry) in parallel -> E0407.
+    reject(
+        r#"afl 1
+workflow rw_log_par {
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call log.recent(limit: 5, timeout: 1m)
+    b: call log.append_entry(idempotency_key: frame_key(), entry: "x", timeout: 1m)
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 7. Non-disjoint KeyValue.put W-W in parallel -> E0407.
+    reject(
+        r#"afl 1
+workflow ww_kv_par {
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call kv.put(key: "shared", value: "a", timeout: 1m)
+    b: call kv.put(key: "shared", value: "b", timeout: 1m)
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 8. Entity-scoped KeyValue.put using only frame_key() (missing run.id) in parallel -> E0407.
+    reject(
+        r#"afl 1
+workflow ww_entity_kv_par {
+  memory kv : KeyValue<Identifier, Text> {
+    scope: entity(policy.org_ns)
+    min_trust: TaskOutput
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call kv.put(key: frame_key(), value: "a", timeout: 1m)
+    b: call kv.put(key: frame_key(), value: "b", timeout: 1m)
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 9. Concurrent for_each(parallel: 2) with R-W or non-disjoint put or cas_put -> E0407.
+    reject(
+        r#"afl 1
+workflow rw_foreach_par {
+  inputs { items: List<Text> }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step loop = for_each item in in.items with (max_items: 4, parallel: 2) {
+    step r = call log.recent(limit: 1, timeout: 1m)
+    step w = call log.append_entry(idempotency_key: frame_key(), entry: item, timeout: 1m)
+    yield w.handle
+  }
+}
+"#,
+        "E0407",
+    );
+    reject(
+        r#"afl 1
+workflow cas_foreach_par {
+  inputs { items: List<Text> }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step loop = for_each item in in.items with (max_items: 4, parallel: 2) {
+    step w = call kv.cas_put(idempotency_key: frame_key(), key: "k", expected_version: 0, value: item, timeout: 1m)
+    yield w.version
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 10. Sequential for_each(parallel: 1) allows cas_put and R-W!
+    verify(
+        r#"afl 1
+workflow seq_foreach_ok {
+  inputs { items: List<Text> }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step loop = for_each item in in.items with (max_items: 4, parallel: 1) {
+    step r = call kv.get(key: "k", timeout: 1m)
+    step w = call kv.cas_put(idempotency_key: frame_key(), key: "k", expected_version: r.version, value: item, timeout: 1m)
+    yield w.version
+  }
+}
+"#,
+    );
+
+    // 11. Hook memory write conflicting with enclosing workflow read -> E0407.
+    reject(
+        r#"afl 1
+workflow hook_conflict {
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  hook on_err on_error(target: hook_conflict) for hook_conflict {
+    step w = call log.append_entry(idempotency_key: frame_key(), entry: "err", timeout: 1m)
+  }
+  step r = call log.recent(limit: 5, timeout: 1m)
+}
+"#,
+        "E0407",
+    );
+}

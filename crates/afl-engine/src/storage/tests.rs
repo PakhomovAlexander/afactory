@@ -1156,7 +1156,7 @@ fn live_large_wal_opens_without_a_writable_temp_directory() {
         .unwrap();
     writer.record_run("large", &large_header()).unwrap();
     assert!(fs::metadata(wal_path(&path)).unwrap().len() > 5 * 1024 * 1024);
-    assert!(fs::metadata(&path).unwrap().len() < 64 * 1024);
+    assert!(fs::metadata(&path).unwrap().len() < 128 * 1024);
 
     let unusable = dir.path().join("file-instead-of-directory");
     fs::write(&unusable, b"").unwrap();

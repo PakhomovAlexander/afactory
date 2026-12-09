@@ -87,6 +87,15 @@ impl<'s> Compiler<'s> {
                     bind(scope, name, value)?;
                     (path.clone(), path, Bound::default())
                 }
+                StatementKind::Memory {
+                    name,
+                    ty,
+                    properties,
+                } => {
+                    let path = join(prefix, name.kind);
+                    self.memory_decl(scope, &path, name, ty, properties, stmt.span)?;
+                    (path.clone(), path, Bound::default())
+                }
                 StatementKind::Agent(agent) => {
                     self.register_agent(agent, prefix)?;
                     self.agent_properties(agent)?;
@@ -155,6 +164,8 @@ impl<'s> Compiler<'s> {
                     nested.pc = Trust::Untrusted;
                     nested.restrict_decisions = true;
                     nested.loop_depth += 1;
+                    nested.memory_accesses.clear();
+                    nested.hook_accesses.clear();
                     let mut target = None;
                     let mut predicate = Json::Null;
                     match filter {
@@ -203,6 +214,7 @@ impl<'s> Compiler<'s> {
                     self.emit(&path, "hook", operands, stmt.span)?;
                     let (_, cost, _) = self.block(&mut nested, &path, body)?;
                     self.hook_bounds.insert(path, cost);
+                    scope.hook_accesses.push(nested.memory_accesses);
                     continue;
                 }
                 _ => {
@@ -219,6 +231,7 @@ impl<'s> Compiler<'s> {
             previous = Some(exit);
             bound = bound.add(cost, stmt.span)?;
         }
+        crate::memory::check_hook_accesses(&scope.memory_accesses, &scope.hook_accesses)?;
         Ok(bound)
     }
 
@@ -360,6 +373,8 @@ impl<'s> Compiler<'s> {
             nested.back_edge = None;
             nested.pc = fallthrough;
             nested.dependent_continuation = false;
+            nested.memory_accesses.clear();
+            nested.hook_accesses.clear();
             let guard = match guard {
                 Some(Guard::When(condition)) => {
                     let value =
@@ -399,6 +414,7 @@ impl<'s> Compiler<'s> {
             continuation = continuation.meet(nested.pc);
             dependent |= nested.dependent_continuation;
             spent.extend(nested.spent);
+            scope.memory_accesses.extend(nested.memory_accesses);
             wire_arms.push(json!({"body": arm_path, "guard": guard}));
         }
         if (mode != ExitMode::Statement || dispatch.kind == DispatchKind::Match)
@@ -604,9 +620,14 @@ impl<'s> Compiler<'s> {
         let mut bound = Bound::default();
         let mut pc = scope.pc;
         let mut wire_arms = Vec::new();
+        let mut arm_accesses = Vec::new();
         for arm in arms {
             let arm_path = join(path, arm.kind.name.kind);
             let mut nested = scope.clone();
+            nested.memory_accesses.clear();
+            nested.hook_accesses.clear();
+            nested.deferred_outbox = true;
+            nested.optional_arm = arm.kind.optional.is_some();
             let (mut value, mut cost) = self.step(&mut nested, &arm_path, &arm.kind.step)?;
             if !value.ty.bindable() {
                 return Err(error(
@@ -646,7 +667,12 @@ impl<'s> Compiler<'s> {
             // This serial upper bound is valid for any allowed lane schedule.
             bound = bound.add(cost, arm.span)?;
             fields.insert(arm.kind.name.kind.into(), value);
+            arm_accesses.push(nested.memory_accesses);
             wire_arms.push(json!({"path": arm_path, "grace_ms": grace}));
+        }
+        crate::memory::check_parallel_accesses(&arm_accesses)?;
+        for accesses in arm_accesses {
+            scope.memory_accesses.extend(accesses);
         }
         scope.depend_on(pc);
         scope.spent.extend(spent);
@@ -724,6 +750,7 @@ impl<'s> Compiler<'s> {
         if max > 0 {
             scope.depend_on(nested.pc);
         }
+        scope.memory_accesses.extend(nested.memory_accesses);
         let result = if let Some(value) = value.filter(|_| max > 0) {
             merge_values(Some(initial), value, span)?
         } else {
@@ -812,7 +839,13 @@ impl<'s> Compiler<'s> {
             None
         };
         let selector = source.trust.meet(count.trust);
+        let concurrent = accumulator.is_none() && parallel.unwrap_or(1) > 1;
         let mut nested = loop_scope(scope, selector);
+        nested.memory_accesses.clear();
+        nested.hook_accesses.clear();
+        if concurrent {
+            nested.deferred_outbox = true;
+        }
         bind(
             &mut nested,
             item,
@@ -861,6 +894,10 @@ impl<'s> Compiler<'s> {
             let (item_type, trust) = value.map_or((Type::Empty, Trust::Top), |v| (v.ty, v.trust));
             Value::new(Type::list(item_type), trust, Json::Null)
         };
+        if concurrent {
+            crate::memory::check_concurrent_loop_accesses(&nested.memory_accesses)?;
+        }
+        scope.memory_accesses.extend(nested.memory_accesses);
         scope.depend_on(if max == 0 { selector } else { nested.pc });
         Ok((
             under_pc(value, scope.pc).reference(path),

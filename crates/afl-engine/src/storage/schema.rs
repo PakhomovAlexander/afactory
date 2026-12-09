@@ -87,6 +87,30 @@ const OPERATION_ATTEMPTS: &str = "CREATE TABLE operation_attempts (
         FOREIGN KEY (authority_id, effect_id) REFERENCES effects
     ) STRICT, WITHOUT ROWID";
 
+const MEMORY_STORE: &str = "CREATE TABLE memory_store (
+        kind TEXT NOT NULL CHECK (kind IN ('kv', 'event_log', 'idem_cas', 'idem_log')),
+        scope_key TEXT NOT NULL CHECK (substr(scope_key, 1, 7) = 'sha256:' AND length(scope_key) = 71),
+        memory_name TEXT NOT NULL CHECK (length(memory_name) > 0),
+        run_key TEXT NOT NULL,
+        seq INTEGER NOT NULL CHECK (seq >= 0),
+        entry_key BLOB NOT NULL,
+        value BLOB NOT NULL,
+        version INTEGER NOT NULL CHECK (version >= 0),
+        join_barrier_epoch INTEGER NOT NULL CHECK (join_barrier_epoch >= 0),
+        canonical_frame_key TEXT,
+        local_seq INTEGER NOT NULL CHECK (local_seq >= 0),
+        run_id TEXT REFERENCES runs,
+        meta TEXT NOT NULL,
+        PRIMARY KEY (kind, scope_key, memory_name, run_key, seq, entry_key)
+    ) STRICT, WITHOUT ROWID";
+
+const MEMORY_SCHEMA: &[&str] = &[MEMORY_STORE];
+
+const DECISION_USE_INDEX: &str =
+    "CREATE UNIQUE INDEX decision_use ON decision_uses (run_id, frame_key, step_id, nonce)";
+const EFFECT_RECEIPT_INDEX: &str =
+    "CREATE UNIQUE INDEX effect_receipt ON decision_uses (authority_id, effect_id)";
+
 const SCHEMA: &[&str] = &[
     "CREATE TABLE store_identity (
         format TEXT PRIMARY KEY CHECK (format = 'afl/store@20')
@@ -120,8 +144,9 @@ const SCHEMA: &[&str] = &[
     DECISIONS,
     CURRENT_DECISION,
     DECISION_USES,
-    "CREATE UNIQUE INDEX decision_use ON decision_uses (run_id, frame_key, step_id, nonce)",
-    "CREATE UNIQUE INDEX effect_receipt ON decision_uses (authority_id, effect_id)",
+    DECISION_USE_INDEX,
+    EFFECT_RECEIPT_INDEX,
+    MEMORY_STORE,
 ];
 
 fn connect(path: &Path, flags: OpenFlags) -> Result<Connection> {
@@ -221,17 +246,25 @@ fn open_admitted(location: &Location) -> Result<Store> {
     let mut conn = live_connection(location, &path, &identity)?;
     // Persist publication and SQLite's companion entries before returning.
     sync(&location.directory)?;
-    if layout == Layout::Stage0 {
+    if layout != Layout::Current {
         // Do not spill the intermediate DDL into the WAL. SQLite can write
         // provisional frame headers during a spill, before any commit exists.
         conn.pragma_update(None, "cache_spill", false)?;
         let deadline = Instant::now() + BUSY_TIMEOUT;
         conn.progress_handler(1000, Some(move || Instant::now() >= deadline))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if validate_layout(&tx)? == Layout::Stage0 {
-            validate_integrity(&tx, Layout::Stage0)?;
-            extend_stage0(&tx)?;
-            validate_integrity(&tx, Layout::Current)?;
+        match validate_layout(&tx)? {
+            Layout::Stage0 => {
+                validate_integrity(&tx, Layout::Stage0)?;
+                extend_stage0(&tx)?;
+                validate_integrity(&tx, Layout::Current)?;
+            }
+            Layout::Stage2 => {
+                validate_integrity(&tx, Layout::Stage2)?;
+                extend_stage2(&tx)?;
+                validate_integrity(&tx, Layout::Current)?;
+            }
+            Layout::Current => {}
         }
         tx.commit()?;
         conn.progress_handler(0, None::<fn() -> bool>)?;
@@ -503,6 +536,7 @@ fn unrecognized_sqlite(error: Error) -> Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layout {
     Stage0,
+    Stage2,
     Current,
 }
 
@@ -528,14 +562,19 @@ fn validate_layout(conn: &Connection) -> Result<Layout> {
     }
     let objects: i64 =
         conn.query_row("SELECT count(*) FROM main.sqlite_schema", [], |r| r.get(0))?;
+    let memory_count = MEMORY_SCHEMA.len() as i64;
     let layout = match objects {
         n if n == SCHEMA.len() as i64 => Layout::Current,
-        n if n == SCHEMA.len() as i64 - 2 => Layout::Stage0,
+        n if n == SCHEMA.len() as i64 - memory_count => Layout::Stage2,
+        n if n == SCHEMA.len() as i64 - memory_count - 2 => Layout::Stage0,
         _ => return Err(Error::Unrecognized),
     };
     let mut stmt =
         conn.prepare("SELECT 1 FROM main.sqlite_schema WHERE rootpage > 0 AND sql = ?1")?;
     for mut sql in SCHEMA.iter().copied() {
+        if layout != Layout::Current && MEMORY_SCHEMA.contains(&sql) {
+            continue;
+        }
         if layout == Layout::Stage0 {
             sql = match sql {
                 REQUESTER_CHALLENGES | OPERATION_ATTEMPTS => continue,
@@ -573,13 +612,13 @@ fn validate_integrity(conn: &Connection, layout: Layout) -> Result<()> {
     validate_size(conn)?;
     let check = match layout {
         Layout::Stage0 => "PRAGMA integrity_check(1)",
-        Layout::Current => "PRAGMA quick_check(1)",
+        Layout::Stage2 | Layout::Current => "PRAGMA quick_check(1)",
     };
     let integrity: String = conn.query_row(check, [], |row| row.get(0))?;
     if integrity != "ok" || conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err(Error::Unrecognized);
     }
-    if layout == Layout::Current
+    if matches!(layout, Layout::Stage2 | Layout::Current)
         && conn.prepare(
             "SELECT 1 FROM decision_uses JOIN decisions USING (run_id, frame_key, step_id, nonce)
              WHERE (preimage IS NULL) <> (signed_receipt IS NULL) LIMIT 1",
@@ -619,7 +658,15 @@ fn extend_stage0(tx: &rusqlite::Transaction<'_>) -> Result<()> {
          DROP TABLE base_decision_uses;
          DROP TABLE base_decisions;",
     )?;
-    for statement in SCHEMA.iter().rev().take(2) {
+    for statement in [DECISION_USE_INDEX, EFFECT_RECEIPT_INDEX] {
+        tx.execute(statement, [])?;
+    }
+    extend_stage2(tx)?;
+    Ok(())
+}
+
+fn extend_stage2(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    for statement in MEMORY_SCHEMA {
         tx.execute(statement, [])?;
     }
     Ok(())

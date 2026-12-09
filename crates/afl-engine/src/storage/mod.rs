@@ -4,9 +4,15 @@
 //! a conservative host time for expiry checks. The approval module authenticates
 //! decisions before they can reach the atomic reservation transaction.
 
+mod memory;
 mod path;
 mod schema;
 mod wal;
+
+pub use memory::{
+    BarrierEventAppend, BarrierKvPut, BarrierOutbox, CasPutRequest, CasPutResult, EventLogAppend,
+    EventLogAppendResult, EventLogEntry, KvEntry, MemoryScopeKey,
+};
 
 #[cfg(test)]
 mod tests;

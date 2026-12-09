@@ -380,7 +380,8 @@ impl<'s> Compiler<'s> {
                     }
                     (
                         "Int" | "Text" | "Bool" | "Duration" | "Bytes" | "Uri" | "Principal"
-                        | "Digest" | "Identifier" | "ArtifactRef" | "Timestamp" | "Size",
+                        | "Digest" | "Identifier" | "ArtifactRef" | "Timestamp" | "Size"
+                        | "EntryHandle",
                         [],
                     ) => Type::scalar(&name),
                     (_, []) => {

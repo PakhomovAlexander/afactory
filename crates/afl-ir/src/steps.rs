@@ -182,6 +182,19 @@ impl<'s> Compiler<'s> {
                         step.span,
                     );
                 }
+                if target.kind.version.is_none()
+                    && let [mem, op] = target.kind.path.kind.as_slice()
+                    && let Some(binding) = scope.memories.get(mem.kind).cloned()
+                {
+                    if approval.is_some() {
+                        return Err(error(
+                            "E0506",
+                            step.span,
+                            "memory operations cannot consume approvals",
+                        ));
+                    }
+                    return self.memory_call(scope, path, &binding, op.kind, props, step.span);
+                }
                 self.call(scope, path, target, props, approval.as_ref(), step.span)
             }
             StepKind::Run(args) => self.run(scope, path, named(args)?, step.span),
@@ -495,21 +508,6 @@ impl<'s> Compiler<'s> {
         props.extend(self.agent_properties(agent)?);
         props.extend(run);
         let schema = result_schema(required(&props, "result_schema", span, "E0201")?)?;
-        if let Some(memory) = props.get("memory") {
-            return Err(error(
-                if props.contains_key("tools") {
-                    "E0407"
-                } else {
-                    "E0901"
-                },
-                memory.span,
-                if props.contains_key("tools") {
-                    "agent tools and memory are mutually exclusive"
-                } else {
-                    "agent memory is deferred beyond RC1"
-                },
-            ));
-        }
         let read_only = props
             .get("read_only")
             .map(|expr| match expr.kind {
@@ -522,6 +520,48 @@ impl<'s> Compiler<'s> {
             })
             .transpose()?
             .unwrap_or(false);
+        let mut agent_memories = Vec::new();
+        if let Some(memory) = props.get("memory") {
+            if props.contains_key("tools") {
+                return Err(error(
+                    "E0407",
+                    memory.span,
+                    "agent tools and memory are mutually exclusive",
+                ));
+            }
+            for item in list(Some(*memory), memory.span, "E0407")? {
+                let mem_name = name_value(item)?;
+                let binding = scope
+                    .memories
+                    .get(mem_name)
+                    .ok_or_else(|| error("E0407", item.span, "unknown agent memory reference"))?;
+                if agent_memories.contains(&binding.path) {
+                    return Err(error("E0407", item.span, "duplicate agent memory"));
+                }
+                if !read_only && scope.optional_arm {
+                    return Err(error(
+                        "E0407",
+                        item.span,
+                        "writable agent memory is forbidden inside optional parallel arms",
+                    ));
+                }
+                scope.memory_accesses.push(crate::memory::MemoryAccess {
+                    memory: binding.path.clone(),
+                    kind: crate::memory::MemoryAccessKind::Read,
+                    span: item.span,
+                });
+                if !read_only {
+                    scope.memory_accesses.push(crate::memory::MemoryAccess {
+                        memory: binding.path.clone(),
+                        kind: crate::memory::MemoryAccessKind::KvBlindPut {
+                            disjoint_key: false,
+                        },
+                        span: item.span,
+                    });
+                }
+                agent_memories.push(binding.path.clone());
+            }
+        }
         let mut tools = Vec::new();
         for tool in list(props.get("tools").copied(), span, "E0407")? {
             let (package, operation, version) = match &tool.kind {
@@ -598,11 +638,15 @@ impl<'s> Compiler<'s> {
         let completion = args
             .values()
             .fold(Trust::TaskOutput, |trust, arg| trust.meet(arg.trust));
-        self.emit(path, "call", json!({
+        let mut operands = json!({
             "operation": "@std/agent@1.run@1", "harness": "afl-harness@1", "args": args,
             "timing": timing, "pc_entry": scope.pc, "completion": completion, "result_type": schema,
             "read_only": read_only, "tools": tools,
-        }), span)?;
+        });
+        if !agent_memories.is_empty() {
+            operands["memory"] = json!(agent_memories);
+        }
+        self.emit(path, "call", operands, span)?;
         let result = Value::new(schema, completion.meet(scope.pc), Json::Null).reference(path);
         scope.depend_on(completion);
         Ok((result, bound))

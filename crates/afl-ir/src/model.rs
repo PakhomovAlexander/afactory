@@ -250,6 +250,11 @@ impl Bound {
 #[derive(Clone)]
 pub(crate) struct Scope {
     pub values: BTreeMap<String, Value>,
+    pub memories: BTreeMap<String, crate::memory::MemoryBinding>,
+    pub memory_accesses: Vec<crate::memory::MemoryAccess>,
+    pub hook_accesses: Vec<Vec<crate::memory::MemoryAccess>>,
+    pub deferred_outbox: bool,
+    pub optional_arm: bool,
     pub pc: Trust,
     pub dependent_continuation: bool,
     pub spent: BTreeSet<String>,
@@ -280,6 +285,11 @@ impl Default for Scope {
     fn default() -> Self {
         Self {
             values: BTreeMap::new(),
+            memories: BTreeMap::new(),
+            memory_accesses: Vec::new(),
+            hook_accesses: Vec::new(),
+            deferred_outbox: false,
+            optional_arm: false,
             pc: Trust::Top,
             dependent_continuation: false,
             spent: BTreeSet::new(),
@@ -409,6 +419,7 @@ impl Ir {
                     | "limits"
                     | "outputs"
                     | "context"
+                    | "memory"
                     | "let"
                     | "require"
                     | "escalate"

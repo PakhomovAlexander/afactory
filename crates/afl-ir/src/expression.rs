@@ -27,6 +27,10 @@ impl<'s> Compiler<'s> {
         match name.kind {
             "policy" | "env" => {}
             "run" => {
+                fields.insert(
+                    "id".into(),
+                    Value::new(Type::scalar("Identifier"), Trust::VerifiedOp, Json::Null),
+                );
                 for name in ["started_by", "requested_by"] {
                     fields.insert(
                         name.into(),

@@ -1,0 +1,410 @@
+use std::{fs, path::Path};
+
+use afl_engine::{
+    reducer::{Outcome, Program},
+    storage::{
+        BarrierEventAppend, BarrierKvPut, BarrierOutbox, CasPutRequest, Error as StorageError,
+        EventLogAppend, FrameKey, MemoryScopeKey, RunHeader, Store,
+    },
+};
+use afl_ir::package::{self, LockMode};
+use serde_json::json;
+
+fn compile(dir: &Path, source: &str) -> Program {
+    let path = dir.join("workflow.afl");
+    fs::write(&path, source).unwrap();
+    let generated = package::load(&path, LockMode::Generate).unwrap();
+    fs::write(dir.join("afl.lock"), generated.lock_bytes()).unwrap();
+    let loaded = package::load(&path, LockMode::Pinned(generated.closure_digest())).unwrap();
+    Program::compile(&loaded, "workflow.afl").unwrap()
+}
+
+fn open_store_with_runs(runs: &[&str]) -> (tempfile::TempDir, std::path::PathBuf, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    for run_id in runs {
+        store
+            .record_run(
+                run_id,
+                &RunHeader {
+                    pin_digest:
+                        "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                            .into(),
+                    bytes: b"header".to_vec(),
+                },
+            )
+            .unwrap();
+    }
+    (dir, path, store)
+}
+
+#[test]
+fn kv_linearizable_put_get_and_cas_put_versioning() {
+    let (_dir, _path, mut store) = open_store_with_runs(&["run-1"]);
+    let scope = MemoryScopeKey::for_run("run-1").unwrap();
+
+    assert_eq!(store.memory_kv_get(&scope, "cache", b"k1").unwrap(), None);
+
+    let v1 = store.memory_kv_put(&scope, "cache", b"k1", b"one").unwrap();
+    assert_eq!(v1, 1);
+    let entry = store
+        .memory_kv_get(&scope, "cache", b"k1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.version, 1);
+    assert_eq!(entry.value, b"one");
+
+    let v2 = store.memory_kv_put(&scope, "cache", b"k1", b"two").unwrap();
+    assert_eq!(v2, 2);
+
+    // CAS with matching expected_version succeeds and increments version.
+    let ok = store
+        .memory_kv_cas_put(&CasPutRequest {
+            run_id: "run-1",
+            scope: &scope,
+            memory_name: "cache",
+            idempotency_key: "fk1:step_cas_ok",
+            key: b"k1",
+            expected_version: 2,
+            value: b"three",
+        })
+        .unwrap();
+    assert!(ok.committed);
+    assert_eq!(ok.version, 3);
+    assert!(!ok.replayed);
+
+    // CAS with stale expected_version and a new idempotency key fails cleanly without mutation.
+    let stale = store
+        .memory_kv_cas_put(&CasPutRequest {
+            run_id: "run-1",
+            scope: &scope,
+            memory_name: "cache",
+            idempotency_key: "fk1:step_cas_stale",
+            key: b"k1",
+            expected_version: 2,
+            value: b"stale",
+        })
+        .unwrap();
+    assert!(!stale.committed);
+    assert_eq!(stale.version, 3);
+    assert!(!stale.replayed);
+
+    let entry = store
+        .memory_kv_get(&scope, "cache", b"k1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.version, 3);
+    assert_eq!(entry.value, b"three");
+}
+
+#[test]
+fn crash_after_cas_put_commit_replays_without_spurious_version_conflict() {
+    let (_dir, path, mut store) = open_store_with_runs(&["run-1", "run-2"]);
+    let scope = MemoryScopeKey::for_entity("org:acme", br#"["repo-a"]"#).unwrap();
+
+    // 1. Run 1 commits cas_put from version 0 -> 1.
+    let first = store
+        .memory_kv_cas_put(&CasPutRequest {
+            run_id: "run-1",
+            scope: &scope,
+            memory_name: "state",
+            idempotency_key: "fk1:update_state",
+            key: b"best",
+            expected_version: 0,
+            value: b"v1",
+        })
+        .unwrap();
+    assert!(first.committed);
+    assert_eq!(first.version, 1);
+    assert!(!first.replayed);
+
+    // 2. Simulate crash after commit: drop Store, reopen from disk, and even let
+    //    another run advance the key to version 2 before run-1 replays!
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    let v2 = store
+        .memory_kv_put(&scope, "state", b"best", b"v2")
+        .unwrap();
+    assert_eq!(v2, 2);
+
+    // 3. Run 1 replays the exact same cas_put (expected_version: 0). Because E_idem
+    //    is checked BEFORE evaluating the CAS precondition, replay returns the prior
+    //    committed result (committed=true, version=1) without a spurious version conflict.
+    let replayed = store
+        .memory_kv_cas_put(&CasPutRequest {
+            run_id: "run-1",
+            scope: &scope,
+            memory_name: "state",
+            idempotency_key: "fk1:update_state",
+            key: b"best",
+            expected_version: 0,
+            value: b"v1",
+        })
+        .unwrap();
+    assert!(replayed.committed);
+    assert_eq!(replayed.version, 1);
+    assert!(replayed.replayed);
+
+    // Current durable value remains v2 (replay did not overwrite).
+    let current = store
+        .memory_kv_get(&scope, "state", b"best")
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.version, 2);
+    assert_eq!(current.value, b"v2");
+
+    // 4. Reusing the same E_idem with a different payload must fail closed with Conflict.
+    let conflict = store.memory_kv_cas_put(&CasPutRequest {
+        run_id: "run-1",
+        scope: &scope,
+        memory_name: "state",
+        idempotency_key: "fk1:update_state",
+        key: b"best",
+        expected_version: 0,
+        value: b"mutated",
+    });
+    assert!(matches!(
+        conflict,
+        Err(StorageError::Conflict("memory cas_put idempotency key"))
+    ));
+}
+
+#[test]
+fn event_log_deterministic_ordering_and_cross_run_idem_partitioning() {
+    let (_dir, _path, mut store) = open_store_with_runs(&["run-1", "run-2"]);
+    let scope = MemoryScopeKey::for_entity("org:acme", br#"["bench","p99"]"#).unwrap();
+
+    // Submit barrier entries intentionally out of order across
+    // (join_barrier_epoch, canonical_frame_key, local_seq).
+    let outbox = BarrierOutbox {
+        kv_puts: vec![BarrierKvPut {
+            scope: scope.clone(),
+            memory_name: "kv".into(),
+            canonical_frame_key: FrameKey::new("fk1:par/arm_b").unwrap(),
+            local_seq: 0,
+            key: b"k_b".to_vec(),
+            value: b"vb".to_vec(),
+        }],
+        event_appends: vec![
+            BarrierEventAppend {
+                run_id: "run-1".into(),
+                scope: scope.clone(),
+                memory_name: "lab_metrics".into(),
+                idempotency_key: "fk1:par/arm_b#1".into(),
+                join_barrier_epoch: 1,
+                canonical_frame_key: FrameKey::new("fk1:par/arm_b").unwrap(),
+                local_seq: 1,
+                payload: br#"{"tag":"e1-b-1"}"#.to_vec(),
+            },
+            BarrierEventAppend {
+                run_id: "run-1".into(),
+                scope: scope.clone(),
+                memory_name: "lab_metrics".into(),
+                idempotency_key: "fk1:par/arm_a#0".into(),
+                join_barrier_epoch: 1,
+                canonical_frame_key: FrameKey::new("fk1:par/arm_a").unwrap(),
+                local_seq: 0,
+                payload: br#"{"tag":"e1-a-0"}"#.to_vec(),
+            },
+            BarrierEventAppend {
+                run_id: "run-1".into(),
+                scope: scope.clone(),
+                memory_name: "lab_metrics".into(),
+                idempotency_key: "fk1:par/arm_b#0".into(),
+                join_barrier_epoch: 1,
+                canonical_frame_key: FrameKey::new("fk1:par/arm_b").unwrap(),
+                local_seq: 0,
+                payload: br#"{"tag":"e1-b-0"}"#.to_vec(),
+            },
+            BarrierEventAppend {
+                run_id: "run-1".into(),
+                scope: scope.clone(),
+                memory_name: "lab_metrics".into(),
+                idempotency_key: "fk1:par/early#0".into(),
+                join_barrier_epoch: 0,
+                canonical_frame_key: FrameKey::new("fk1:par/early").unwrap(),
+                local_seq: 0,
+                payload: br#"{"tag":"e0-early-0"}"#.to_vec(),
+            },
+        ],
+    };
+
+    let results = store.commit_memory_barrier(&outbox).unwrap();
+    assert_eq!(results.len(), 4);
+    assert_eq!(
+        results.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
+    );
+
+    let ordered = store
+        .memory_event_log_ordered(&scope, "lab_metrics")
+        .unwrap();
+    let payloads: Vec<&str> = ordered
+        .iter()
+        .map(|e| std::str::from_utf8(&e.payload).unwrap())
+        .collect();
+    assert_eq!(
+        payloads,
+        vec![
+            r#"{"tag":"e0-early-0"}"#,
+            r#"{"tag":"e1-a-0"}"#,
+            r#"{"tag":"e1-b-0"}"#,
+            r#"{"tag":"e1-b-1"}"#,
+        ]
+    );
+
+    // Recent(2) returns the last two entries in chronological order.
+    let recent = store
+        .memory_event_log_recent(&scope, "lab_metrics", 2)
+        .unwrap();
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent[0].seq, 3);
+    assert_eq!(recent[1].seq, 4);
+
+    // Cross-run E_idem partitioning: run-2 using the exact same structural
+    // idempotency_key ("fk1:par/arm_a#0") in the same entity scope must NOT collide.
+    let run2 = store
+        .memory_event_log_append(&EventLogAppend {
+            run_id: "run-2",
+            scope: &scope,
+            memory_name: "lab_metrics",
+            idempotency_key: "fk1:par/arm_a#0",
+            join_barrier_epoch: 1,
+            canonical_frame_key: &FrameKey::new("fk1:par/arm_a").unwrap(),
+            local_seq: 0,
+            payload: br#"{"tag":"run2-a-0"}"#,
+        })
+        .unwrap();
+    assert_eq!(run2.seq, 5);
+    assert!(!run2.replayed);
+}
+
+#[test]
+fn tenant_scope_keys_are_sha256_isolated() {
+    let (_dir, _path, mut store) = open_store_with_runs(&["run-1"]);
+
+    let run_scope = MemoryScopeKey::for_run("run-1").unwrap();
+    let tenant_a = MemoryScopeKey::for_entity("tenant-a", br#"["bc"]"#).unwrap();
+    let tenant_ab = MemoryScopeKey::for_entity("tenant-ab", br#"["c"]"#).unwrap();
+    let tenant_b = MemoryScopeKey::for_entity("tenant-b", br#"["bc"]"#).unwrap();
+
+    for key in [&run_scope, &tenant_a, &tenant_ab, &tenant_b] {
+        assert!(key.as_str().starts_with("sha256:"));
+        assert_eq!(key.as_str().len(), 71);
+    }
+    assert_ne!(tenant_a, tenant_ab);
+    assert_ne!(tenant_a, tenant_b);
+    assert_ne!(run_scope, tenant_a);
+
+    store
+        .memory_kv_put(&tenant_a, "shared_name", b"k", b"alpha")
+        .unwrap();
+    store
+        .memory_kv_put(&tenant_b, "shared_name", b"k", b"beta")
+        .unwrap();
+
+    assert_eq!(
+        store
+            .memory_kv_get(&tenant_a, "shared_name", b"k")
+            .unwrap()
+            .unwrap()
+            .value,
+        b"alpha"
+    );
+    assert_eq!(
+        store
+            .memory_kv_get(&tenant_b, "shared_name", b"k")
+            .unwrap()
+            .unwrap()
+            .value,
+        b"beta"
+    );
+    assert_eq!(
+        store
+            .memory_kv_get(&tenant_ab, "shared_name", b"k")
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn reducer_executes_memory_workflow_and_recovers_from_crash_after_cas_put() {
+    let source = r#"afl 1
+workflow memory_demo {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+
+  step first = call kv.cas_put(
+    idempotency_key: frame_key()
+    key: "leader"
+    expected_version: 0
+    value: "node-1"
+    timeout: 1m
+  )
+
+  step par = parallel(max_concurrency: 2, fail_fast: true) {
+    a: call log.append_entry(idempotency_key: frame_key(), entry: "from-a", timeout: 1m)
+    b: call log.append_entry(idempotency_key: frame_key(), entry: "from-b", timeout: 1m)
+  }
+
+  step hist = call log.recent(limit: 10, timeout: 1m)
+  step cur = call kv.get(key: "leader", timeout: 1m)
+
+  outputs {
+    committed: first.committed
+    version: first.version
+    entries: hist.entries
+    found: cur.found
+  }
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(dir.path(), source);
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+
+    let outcome = program
+        .start(&mut store, "run-mem-1", &json!({}), &json!({}))
+        .unwrap();
+    assert_eq!(
+        outcome,
+        Outcome::Succeeded(json!({
+            "committed": true,
+            "version": 1,
+            "entries": ["from-a", "from-b"],
+            "found": true,
+        }))
+    );
+
+    // Simulate crash right after `first` cas_put committed but BEFORE its checkpoint
+    // was written by clearing checkpoints on a fresh handle and resuming the run.
+    drop(store);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("DELETE FROM checkpoints WHERE run_id = 'run-mem-1'", [])
+            .unwrap();
+    }
+    let mut store = Store::open(&path).unwrap();
+    let resumed = program.resume(&mut store, "run-mem-1").unwrap();
+    assert_eq!(
+        resumed,
+        Outcome::Succeeded(json!({
+            "committed": true,
+            "version": 1,
+            "entries": ["from-a", "from-b"],
+            "found": true,
+        }))
+    );
+}
