@@ -1,1 +1,0 @@
-- Enforce non-group-writable `umask` (`0022`/`0077`) readiness checks in `af cluster worker advertise` and `af cluster worker run`, refusing hosts left on Debian/Ubuntu's `0002` default with PAM/`UMask=0077` remediation guidance (#1350).
