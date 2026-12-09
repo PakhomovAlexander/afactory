@@ -37,6 +37,7 @@ mod task_delivery;
 mod telemetry;
 mod topics;
 mod tui;
+mod umask_guard;
 
 fn xdg_state_root() -> Result<PathBuf, String> {
     if let Some(configured) = std::env::var_os("XDG_STATE_HOME") {
