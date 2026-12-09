@@ -125,10 +125,10 @@ impl GatewayConfig {
                     .to_string(),
             ));
         }
-        if self.max_slew_ppm >= 1_000_000 {
-            return Err(GatewayError::InvalidConfig(
-                "max_slew_ppm must be strictly less than 1_000_000".to_string(),
-            ));
+        if self.max_slew_ppm < DEFAULT_MAX_SLEW_PPM || self.max_slew_ppm >= 1_000_000 {
+            return Err(GatewayError::InvalidConfig(format!(
+                "max_slew_ppm must be within [{DEFAULT_MAX_SLEW_PPM}, 999_999]"
+            )));
         }
         if self.max_skew_ms == 0 {
             return Err(GatewayError::InvalidConfig(
