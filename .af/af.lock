@@ -1,12 +1,12 @@
 version = 1
 
 [af]
-version = "0.15.4-rc.1"
+version = "0.15.4"
 
 [af.digests]
-aarch64-apple-darwin = "sha256:f1dfee93823ed17a7f094d00e2891ecc76f9df9de2ca562f56d53385f4f89481"
-aarch64-unknown-linux-musl = "sha256:e46c8ac450ef08ddb11ac8474179c07ddf429427e4d71818e03cb9130ef29ae0"
-x86_64-unknown-linux-musl = "sha256:87abb4d93c59830a9ff81c456958c23942622fa315c39db25aae280a2e7c387b"
+aarch64-apple-darwin = "sha256:2e43f3e89ff9c959be6e7806036ea9a5c771dfc38adbe63dc1ea0dd857abd686"
+aarch64-unknown-linux-musl = "sha256:87a2233b0c55df534c9b9b9e2528afaea5bbbf5ca0b7bcb4b47998335bba44df"
+x86_64-unknown-linux-musl = "sha256:42f4b34b35da97fedf3e91c6c91f314a346ebc6111e32676857da6106a61bed1"
 
 [workers.bugs]
 version = "1.0.1"
