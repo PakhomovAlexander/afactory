@@ -175,6 +175,7 @@ jobs:
     needs: resolve
     strategy:
       fail-fast: false
+      max-parallel: ${{ inputs.release && 2 || 6 }}
       matrix:
         class: ${{ fromJSON(needs.resolve.outputs.selected || '["functional"]') }}
         os: ${{ fromJSON(inputs.release && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
