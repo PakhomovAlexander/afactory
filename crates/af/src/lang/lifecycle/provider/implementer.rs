@@ -96,6 +96,7 @@ impl Configuration {
     ) -> reducer::Result<()> {
         let (input, mounts) = bindings(call)?;
         if call.read_only
+            || !call.memory_bindings.is_empty()
             || call.tools.len() != 2
             || ![APPLY, CHECK]
                 .iter()

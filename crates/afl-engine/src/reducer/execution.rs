@@ -82,6 +82,16 @@ pub(super) struct Execution<'a> {
     pub(super) run_ceiling: Allowance,
 }
 
+/// Resolved durable memory binding passed to an admitted agent/provider invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMemoryBinding {
+    pub name: String,
+    pub scope_key: String,
+    pub kind: String,
+    pub min_trust: String,
+    pub read_only: bool,
+}
+
 /// An invocation derived from verified compiler operands, before reservation.
 pub struct Call<'a> {
     pub frame: &'a FrameKey,
@@ -92,6 +102,8 @@ pub struct Call<'a> {
     pub timeout: Duration,
     /// Compiler-declared tool allowlist and mode for an admitted provider adapter.
     pub tools: &'a [Value],
+    /// Resolved durable memory bindings declared for an admitted provider adapter.
+    pub memory_bindings: Vec<AgentMemoryBinding>,
     pub read_only: bool,
     pub result_type: &'a Value,
     pub cancellation: &'a AtomicBool,

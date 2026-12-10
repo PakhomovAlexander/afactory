@@ -880,11 +880,11 @@ workflow distinct_scope_kinds_ok {
     }
     b: branch true {
       true => {
-        memory kv : KeyValue<Text, Text> {
+        memory kv : KeyValue<(Identifier, Identifier), Text> {
           scope: entity(policy.org_ns)
           min_trust: TaskOutput
         }
-        step w = call kv.put(key: "k", value: "v", timeout: 1m)
+        step w = call kv.put(key: (run.id, frame_key()), value: "v", timeout: 1m)
         emit w.deferred
       }
       else => { emit false }
@@ -1577,5 +1577,230 @@ workflow simple_v2 {
     assert!(
         err.contains("afl/ir@2"),
         "unexpected refusal error for afl/ir@1: {err}"
+    );
+}
+
+#[test]
+fn concurrent_blind_put_requires_disjoint_key_even_without_sibling_memory_access() {
+    // 1. Single writing arm in `parallel` on `scope: run` with non-disjoint key -> E0407.
+    reject(
+        r#"afl 1
+subflow noop() -> Text {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  emit "ok"
+}
+
+workflow single_arm_run_put_non_disjoint {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step p = parallel(max_concurrency: 2) {
+    a: call kv.put(key: "shared", value: "v", timeout: 1m)
+    b: call noop()
+  }
+  outputs { b: p.b }
+}
+"#,
+        "E0407",
+    );
+
+    // 2. Single writing arm in `parallel` on `scope: entity(...)` with non-disjoint key -> E0407.
+    reject(
+        r#"afl 1
+subflow noop() -> Text {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  emit "ok"
+}
+
+workflow single_arm_entity_put_non_disjoint {
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: entity("e1")
+    min_trust: TaskOutput
+  }
+  step p = parallel(max_concurrency: 2) {
+    a: call kv.put(key: frame_key(), value: "v", timeout: 1m)
+    b: call noop()
+  }
+  outputs { b: p.b }
+}
+"#,
+        "E0407",
+    );
+
+    // 3. Single writing arm in `parallel` with disjoint keys compiles cleanly for both scopes.
+    verify(
+        r#"afl 1
+subflow noop() -> Text {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  emit "ok"
+}
+
+workflow single_arm_disjoint_puts_ok {
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv_run : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  memory kv_ent : KeyValue<(Identifier, Identifier), Text> {
+    scope: entity("e1")
+    min_trust: TaskOutput
+  }
+  step p1 = parallel(max_concurrency: 2) {
+    a: call kv_run.put(key: frame_key(), value: "v", timeout: 1m)
+    b: call noop()
+  }
+  step p2 = parallel(max_concurrency: 2) {
+    a: call kv_ent.put(key: (run.id, frame_key()), value: "v", timeout: 1m)
+    b: call noop()
+  }
+  outputs { b1: p1.b, b2: p2.b }
+}
+"#,
+    );
+}
+
+#[test]
+fn agent_memory_bindings_emit_structured_ir_and_enforce_safety_rules() {
+    let artifact = verify(
+        r#"afl 1
+workflow agent_memory_ok {
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory kv_run : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  memory log_ent : EventLog<Text> {
+    scope: entity("e1")
+    min_trust: VerifiedOp
+  }
+  agent reader {
+    provider: env.local
+    read_only: true
+    memory: [kv_run, log_ent]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: ["check"]
+    max_tokens: 16
+    on_overflow: fail
+  }
+  step r = agent.run(agent: reader, context: ctx)
+  outputs { blockers: r.blockers }
+}
+"#,
+    );
+    let call_op = artifact
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "call" && op.operands["operation"] == "@std/agent@1.run@1")
+        .expect("agent call op emitted");
+    let mems = call_op.operands["memory"]
+        .as_array()
+        .expect("structured memory bindings array");
+    assert_eq!(mems.len(), 2);
+    assert_eq!(mems[0]["name"], "kv_run");
+    assert_eq!(mems[0]["kind"], "key_value");
+    assert_eq!(mems[0]["min_trust"], "TaskOutput");
+    assert_eq!(mems[0]["read_only"], true);
+    assert_eq!(mems[1]["name"], "log_ent");
+    assert_eq!(mems[1]["kind"], "event_log");
+    assert_eq!(mems[1]["min_trust"], "VerifiedOp");
+    assert_eq!(mems[1]["read_only"], true);
+
+    // Writable agent memory in a parallel block -> E0407 even with no sibling memory access.
+    reject(
+        r#"afl 1
+subflow noop() -> Text {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  emit "ok"
+}
+
+workflow writable_agent_memory_in_parallel {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  agent writer {
+    provider: env.local
+    memory: [kv]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: ["write"]
+    max_tokens: 16
+    on_overflow: fail
+  }
+  step p = parallel(max_concurrency: 2) {
+    a: agent.run(agent: writer, context: ctx)
+    b: call noop()
+  }
+  outputs { b: p.b }
+}
+"#,
+        "E0407",
+    );
+
+    // Writable agent memory targeting VerifiedOp memory -> E0401.
+    reject(
+        r#"afl 1
+workflow writable_agent_memory_verified_op {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  agent writer {
+    provider: env.local
+    memory: [kv]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: ["write"]
+    max_tokens: 16
+    on_overflow: fail
+  }
+  step r = agent.run(agent: writer, context: ctx)
+  outputs { blockers: r.blockers }
+}
+"#,
+        "E0401",
     );
 }

@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use super::{
     Control, Error, Journal, Reducer, Result, State, Step, array,
     execution::{
-        Call, DispatchKind, Execution, Observation, PublicationCall, builtin_review,
-        recorded_response,
+        AgentMemoryBinding, Call, DispatchKind, Execution, Observation, PublicationCall,
+        builtin_review, recorded_response,
     },
     string,
 };
@@ -19,7 +19,8 @@ use crate::{
         encoding::{canonical, hash},
     },
     storage::{
-        AttemptBudget, DecisionKey, EffectKey, EffectRequest, EffectState, FrameKey, Reservation,
+        AttemptBudget, DecisionKey, EffectKey, EffectRequest, EffectState, FrameKey,
+        MemoryScopeKey, Reservation,
     },
 };
 
@@ -143,7 +144,7 @@ impl Reducer {
         }
         let arguments = self.values(&binding["args"], state)?;
         let consumer_frame = spec.consumer.frame.clone();
-        let mut call = make_call(exec, *target, &consumer_frame, &arguments)?;
+        let mut call = make_call(exec, *target, state, &consumer_frame, &arguments)?;
         let (_, remaining) = exec.time()?;
         call.timeout = call.timeout.min(remaining);
         exec.authorize(&call)?;
@@ -242,6 +243,7 @@ impl Reducer {
         let Some(Journal {
             store,
             execution: Some(exec),
+            barriers,
             ..
         }) = journal
         else {
@@ -249,7 +251,17 @@ impl Reducer {
         };
         let frame = state.frame(step.path)?;
         let arguments = self.values(&step.operands["args"], &nested)?;
-        let mut call = make_call(exec, step, &frame, &arguments)?;
+        let mut call = make_call(exec, step, &nested, &frame, &arguments)?;
+        if !barriers.is_empty()
+            && call
+                .memory_bindings
+                .iter()
+                .any(|binding| !binding.read_only)
+        {
+            return Err(Error::Invalid(
+                "writable agent memory is forbidden inside concurrent barriers",
+            ));
+        }
         exec.authorize(&call)?;
         let endorsed = &step.operands["endorse_with"];
         let endorsement = if endorsed.is_null() {
@@ -525,6 +537,7 @@ pub(super) fn operation_key(
 fn make_call<'a>(
     exec: &Execution<'a>,
     step: Step<'a>,
+    state: &State,
     frame: &'a FrameKey,
     arguments: &'a Value,
 ) -> Result<Call<'a>> {
@@ -557,6 +570,8 @@ fn make_call<'a>(
         .as_u64()
         .filter(|ms| *ms > 0)
         .ok_or(Error::Invalid("call timeout"))?;
+    let read_only = step.operands["read_only"].as_bool().unwrap_or(false);
+    let memory_bindings = resolve_agent_memories(step.operands.get("memory"), state, read_only)?;
     Ok(Call {
         frame,
         operation,
@@ -566,9 +581,55 @@ fn make_call<'a>(
         timeout: Duration::from_millis(timeout),
         cancellation: exec.host.cancellation(),
         tools: step.operands["tools"].as_array().map_or(&[], Vec::as_slice),
-        read_only: step.operands["read_only"].as_bool().unwrap_or(false),
+        memory_bindings,
+        read_only,
         result_type: &step.operands["result_type"],
     })
+}
+
+fn resolve_agent_memories(
+    raw: Option<&Value>,
+    state: &State,
+    call_read_only: bool,
+) -> Result<Vec<AgentMemoryBinding>> {
+    let Some(raw) = raw.filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let mut bindings = Vec::new();
+    for entry in array(raw)? {
+        let path = string(&entry["path"])?;
+        let state_binding = state
+            .values
+            .get(path)
+            .ok_or_else(|| Error::Reference(path.into()))?;
+        let name = string(&state_binding["name"])?;
+        let scope_key = string(&state_binding["scope_key"])?;
+        MemoryScopeKey::parse(scope_key)?;
+        if entry["name"].as_str() != Some(name) {
+            return Err(Error::Invalid("agent memory binding name"));
+        }
+        let kind = string(&entry["kind"])?;
+        if !matches!(kind, "key_value" | "event_log") {
+            return Err(Error::Invalid("agent memory binding kind"));
+        }
+        let min_trust = string(&entry["min_trust"])?;
+        let read_only = entry["read_only"]
+            .as_bool()
+            .ok_or(Error::Invalid("agent memory binding mode"))?;
+        if call_read_only && !read_only {
+            return Err(Error::Invalid(
+                "read-only agent cannot hold writable memory binding",
+            ));
+        }
+        bindings.push(AgentMemoryBinding {
+            name: name.into(),
+            scope_key: scope_key.into(),
+            kind: kind.into(),
+            min_trust: min_trust.into(),
+            read_only,
+        });
+    }
+    Ok(bindings)
 }
 
 fn recorded_git_subject(effect: &EffectRequest) -> Result<approval::GitSubject> {

@@ -339,6 +339,7 @@ impl ProviderAdapter<'_> {
         }
         if !call.read_only
             || !call.tools.is_empty()
+            || !call.memory_bindings.is_empty()
             || !call.arguments["context"]["mounts"]
                 .as_object()
                 .is_some_and(|mounts| mounts.is_empty() || self.config.model_route().is_some())

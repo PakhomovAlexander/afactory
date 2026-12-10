@@ -521,6 +521,7 @@ impl<'s> Compiler<'s> {
             .transpose()?
             .unwrap_or(false);
         let mut agent_memories = Vec::new();
+        let mut seen_memory_paths = std::collections::BTreeSet::new();
         if let Some(memory) = props.get("memory") {
             if props.contains_key("tools") {
                 return Err(error(
@@ -535,7 +536,7 @@ impl<'s> Compiler<'s> {
                     .memories
                     .get(mem_name)
                     .ok_or_else(|| error("E0407", item.span, "unknown agent memory reference"))?;
-                if agent_memories.contains(&binding.path) {
+                if !seen_memory_paths.insert(binding.path.clone()) {
                     return Err(error("E0407", item.span, "duplicate agent memory"));
                 }
                 if !read_only && scope.optional_arm {
@@ -543,6 +544,26 @@ impl<'s> Compiler<'s> {
                         "E0407",
                         item.span,
                         "writable agent memory is forbidden inside optional parallel arms",
+                    ));
+                }
+                if !read_only && scope.concurrent_depth > 0 {
+                    return Err(error(
+                        "E0407",
+                        item.span,
+                        "writable agent memory is forbidden inside concurrent blocks",
+                    ));
+                }
+                if !read_only
+                    && !binding
+                        .scope_trust
+                        .meet(Trust::TaskOutput)
+                        .meet(scope.pc)
+                        .satisfies(binding.min_trust)
+                {
+                    return Err(error(
+                        "E0401",
+                        item.span,
+                        "writable agent memory requires min_trust satisfied by TaskOutput and pc",
                     ));
                 }
                 scope.memory_accesses.push(crate::memory::MemoryAccess {
@@ -559,7 +580,17 @@ impl<'s> Compiler<'s> {
                         span: item.span,
                     });
                 }
-                agent_memories.push(binding.path.clone());
+                let kind = match binding.kind {
+                    crate::memory::MemoryKind::KeyValue { .. } => "key_value",
+                    crate::memory::MemoryKind::EventLog { .. } => "event_log",
+                };
+                agent_memories.push(json!({
+                    "path": binding.path,
+                    "name": binding.identity.name,
+                    "kind": kind,
+                    "min_trust": binding.min_trust,
+                    "read_only": read_only,
+                }));
             }
         }
         let mut tools = Vec::new();

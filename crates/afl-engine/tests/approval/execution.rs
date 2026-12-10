@@ -881,3 +881,181 @@ fn signed_review_gate_evidence_and_replay() {
         eprintln!("{mode} completed_effects={effects} {output}");
     }
 }
+
+#[test]
+fn agent_invocation_receives_resolved_durable_memory_bindings() {
+    use afl_engine::{reducer::execution::AgentMemoryBinding, storage::MemoryScopeKey};
+    use std::cell::RefCell;
+
+    const SOURCE: &str = r#"afl 1
+workflow provider_call {
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 3m
+    max_wall: 3m
+    max_cost_usd: 1
+  }
+  memory kv_run : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  memory log_ent : EventLog<Text> {
+    scope: entity("e1")
+    min_trust: VerifiedOp
+  }
+  agent reader {
+    provider: env.local
+    read_only: true
+    memory: [kv_run, log_ent]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  agent writer {
+    provider: env.local
+    read_only: false
+    memory: [kv_run]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: ["hello"]
+    max_tokens: 2
+    on_overflow: fail
+  }
+  step r = agent.run(agent: reader, context: ctx)
+  step w = agent.run(agent: writer, context: ctx)
+  outputs { blockers: r.blockers + w.blockers }
+}
+"#;
+
+    struct MemoryCapturingHost<'a> {
+        pin: &'a ExecutionPolicy,
+        trust: VerifiedTrust,
+        cancellation: AtomicBool,
+        authorized: RefCell<Vec<Vec<AgentMemoryBinding>>>,
+        dispatched: RefCell<Vec<Vec<AgentMemoryBinding>>>,
+    }
+
+    impl Host for MemoryCapturingHost<'_> {
+        fn trust(&self) -> &VerifiedTrust {
+            &self.trust
+        }
+        fn clock(&self) -> Result<ClockEvidence> {
+            Ok(self.pin.origin.clone())
+        }
+        fn revoked(&self) -> Result<BTreeSet<String>> {
+            Ok(BTreeSet::new())
+        }
+        fn cancellation(&self) -> &AtomicBool {
+            &self.cancellation
+        }
+        fn adapter(&self, call: &Call<'_>) -> Result<(&dyn Adapter, &OperationPin)> {
+            let provider = call.provider.expect("provider call");
+            Ok((self, &self.pin.providers[provider]))
+        }
+        fn authorize(&self, _: &RunContext, call: &Call<'_>) -> Result<()> {
+            self.authorized
+                .borrow_mut()
+                .push(call.memory_bindings.clone());
+            Ok(())
+        }
+    }
+
+    impl Adapter for MemoryCapturingHost<'_> {
+        fn dispatch(&self, call: &Call<'_>, _: &EffectRequest) -> Result<Value> {
+            self.dispatched
+                .borrow_mut()
+                .push(call.memory_bindings.clone());
+            Ok(json!({
+                "blockers": call.memory_bindings.len() as i64,
+                "summary": "ok",
+            }))
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let fixture = Fixture::new();
+    let document = fixture.trust_document();
+    let trust = VerifiedTrust::verify(&document, &fixture.anchor(), NOW).unwrap();
+    let program = pinned(dir.path(), Some(SOURCE));
+    let mut execution = pin(LOCAL, 20);
+    execution.providers.insert(
+        "local".into(),
+        OperationPin {
+            adapter_digest: digest('b'),
+            authority_instance_id: "fixture-provider".into(),
+            kind: DispatchKind::Provider,
+            ceiling: Allowance {
+                cost_microusd: 10,
+                tokens: 4,
+            },
+        },
+    );
+    let inputs = json!({});
+    let policy = json!({"org_ns": "org:acme"});
+    let run = program
+        .execution_context(run(&trust, false), &inputs, &policy, &execution)
+        .unwrap();
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    start(
+        &mut store,
+        &fixture,
+        &run,
+        &Admission {
+            trust: &trust,
+            revoked: &BTreeSet::new(),
+            now_ms: NOW,
+        },
+    );
+    let host = MemoryCapturingHost {
+        pin: &execution,
+        trust,
+        cancellation: AtomicBool::new(false),
+        authorized: RefCell::new(Vec::new()),
+        dispatched: RefCell::new(Vec::new()),
+    };
+
+    let outcome = program
+        .execute(&mut store, &run.run_id, &inputs, &policy, &execution, &host)
+        .unwrap();
+    assert_eq!(outcome, RunOutcome::Succeeded(json!({"blockers": 3})));
+
+    let run_scope = MemoryScopeKey::for_run(&run.run_id).unwrap();
+    let ent_scope = MemoryScopeKey::for_entity("org:acme", br#""e1""#).unwrap();
+    let expected_reader = vec![
+        AgentMemoryBinding {
+            name: "kv_run".into(),
+            scope_key: run_scope.as_str().into(),
+            kind: "key_value".into(),
+            min_trust: "TaskOutput".into(),
+            read_only: true,
+        },
+        AgentMemoryBinding {
+            name: "log_ent".into(),
+            scope_key: ent_scope.as_str().into(),
+            kind: "event_log".into(),
+            min_trust: "VerifiedOp".into(),
+            read_only: true,
+        },
+    ];
+    let expected_writer = vec![AgentMemoryBinding {
+        name: "kv_run".into(),
+        scope_key: run_scope.as_str().into(),
+        kind: "key_value".into(),
+        min_trust: "TaskOutput".into(),
+        read_only: false,
+    }];
+
+    let dispatched = host.dispatched.borrow();
+    assert_eq!(dispatched.len(), 2);
+    assert_eq!(dispatched[0], expected_reader);
+    assert_eq!(dispatched[1], expected_writer);
+
+    // Every authorize call (admission + launch veto) also saw the resolved bindings.
+    let authorized = host.authorized.borrow();
+    assert!(authorized.len() >= 2);
+    assert!(authorized.contains(&expected_reader));
+    assert!(authorized.contains(&expected_writer));
+}

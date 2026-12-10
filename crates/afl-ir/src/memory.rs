@@ -434,6 +434,17 @@ impl<'s> Compiler<'s> {
                     ));
                 }
                 let disjoint_key = is_disjoint_kv_key(binding.scope, &key, scope.concurrent_depth);
+                if scope.concurrent_depth > 0 && !disjoint_key {
+                    let detail = match binding.scope {
+                        MemoryScopeKind::Run => {
+                            "concurrent KeyValue.put on `scope: run` requires a disjoint `frame_key()`-prefixed key"
+                        }
+                        MemoryScopeKind::Entity => {
+                            "concurrent KeyValue.put on `scope: entity(...)` requires a disjoint `(run.id, frame_key(), ...)` key"
+                        }
+                    };
+                    return Err(error("E0407", key_expr.span, detail));
+                }
                 scope.memory_accesses.push(MemoryAccess {
                     memory: binding.identity.clone(),
                     kind: MemoryAccessKind::KvBlindPut { disjoint_key },
