@@ -1017,14 +1017,16 @@ protected_paths = []
              {body}",
             proof.signature, proof.signature
         );
-        let quorum = KeyQuorum {
-            keys: BTreeMap::from([("root".into(), pubkey)]),
-            threshold: 1,
-        };
         let anchor = TrustAnchor {
             minimum_serial: 1,
-            roots: quorum.clone(),
-            policy_admins: quorum,
+            roots: KeyQuorum {
+                keys: BTreeMap::from([("root".into(), pubkey.clone())]),
+                threshold: 1,
+            },
+            policy_admins: KeyQuorum {
+                keys: BTreeMap::from([("root".into(), pubkey)]),
+                threshold: 1,
+            },
         };
         let trust = VerifiedTrust::verify(&doc, &anchor, 1_796_000_000_000).unwrap();
         let host = host::Host::default();
