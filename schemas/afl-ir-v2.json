@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:afl-ir:1",
+  "$id": "urn:af:schema:afl-ir:2",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -16,7 +16,7 @@
   ],
   "properties": {
     "schema": {
-      "const": "afl/ir@1"
+      "const": "afl/ir@2"
     },
     "afl_version": {
       "const": 1

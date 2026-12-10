@@ -126,6 +126,22 @@ impl Type {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum KeyProvenance {
+    #[default]
+    None,
+    RunId,
+    FrameKey {
+        concurrent_depth: usize,
+    },
+    RunDisjoint {
+        concurrent_depth: usize,
+    },
+    EntityDisjoint {
+        concurrent_depth: usize,
+    },
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Value {
     pub ty: Type,
@@ -141,6 +157,8 @@ pub struct Value {
     pub(crate) receipt: Option<String>,
     #[serde(skip)]
     pub(crate) traps: bool,
+    #[serde(skip)]
+    pub(crate) key_provenance: KeyProvenance,
 }
 
 impl Value {
@@ -154,6 +172,7 @@ impl Value {
             range: None,
             receipt: None,
             traps: false,
+            key_provenance: KeyProvenance::None,
         }
     }
 
@@ -254,6 +273,7 @@ pub(crate) struct Scope {
     pub memory_accesses: Vec<crate::memory::MemoryAccess>,
     pub hook_accesses: Vec<Vec<crate::memory::MemoryAccess>>,
     pub deferred_outbox: bool,
+    pub concurrent_depth: usize,
     pub optional_arm: bool,
     pub pc: Trust,
     pub dependent_continuation: bool,
@@ -289,6 +309,7 @@ impl Default for Scope {
             memory_accesses: Vec::new(),
             hook_accesses: Vec::new(),
             deferred_outbox: false,
+            concurrent_depth: 0,
             optional_arm: false,
             pc: Trust::Top,
             dependent_continuation: false,
@@ -395,8 +416,8 @@ impl Ir {
     }
 
     pub fn check_identity(&mut self) -> std::result::Result<(), String> {
-        if self.schema != "afl/ir@1" || self.afl_version != 1 || self.opt_mode != "none" {
-            return Err("expected afl/ir@1 in identity mode".into());
+        if self.schema != "afl/ir@2" || self.afl_version != 1 || self.opt_mode != "none" {
+            return Err("expected afl/ir@2 in identity mode".into());
         }
         if self.inputs.iter().any(|field| {
             !closed_fields(field, &["name", "type", "range", "within", "default"])

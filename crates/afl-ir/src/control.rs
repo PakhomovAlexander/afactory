@@ -215,6 +215,7 @@ impl<'s> Compiler<'s> {
                     let (_, cost, _) = self.block(&mut nested, &path, body)?;
                     self.hook_bounds.insert(path, cost);
                     scope.hook_accesses.push(nested.memory_accesses);
+                    scope.hook_accesses.extend(nested.hook_accesses);
                     continue;
                 }
                 _ => {
@@ -415,6 +416,7 @@ impl<'s> Compiler<'s> {
             dependent |= nested.dependent_continuation;
             spent.extend(nested.spent);
             scope.memory_accesses.extend(nested.memory_accesses);
+            scope.hook_accesses.extend(nested.hook_accesses);
             wire_arms.push(json!({"body": arm_path, "guard": guard}));
         }
         if (mode != ExitMode::Statement || dispatch.kind == DispatchKind::Match)
@@ -621,12 +623,14 @@ impl<'s> Compiler<'s> {
         let mut pc = scope.pc;
         let mut wire_arms = Vec::new();
         let mut arm_accesses = Vec::new();
+        let mut arm_hook_accesses = Vec::new();
         for arm in arms {
             let arm_path = join(path, arm.kind.name.kind);
             let mut nested = scope.clone();
             nested.memory_accesses.clear();
             nested.hook_accesses.clear();
             nested.deferred_outbox = true;
+            nested.concurrent_depth = scope.concurrent_depth + 1;
             nested.optional_arm = scope.optional_arm || arm.kind.optional.is_some();
             let (mut value, mut cost) = self.step(&mut nested, &arm_path, &arm.kind.step)?;
             if !value.ty.bindable() {
@@ -668,11 +672,16 @@ impl<'s> Compiler<'s> {
             bound = bound.add(cost, arm.span)?;
             fields.insert(arm.kind.name.kind.into(), value);
             arm_accesses.push(nested.memory_accesses);
+            arm_hook_accesses.push(nested.hook_accesses);
             wire_arms.push(json!({"path": arm_path, "grace_ms": grace}));
         }
         crate::memory::check_parallel_accesses(&arm_accesses)?;
+        crate::memory::check_parallel_hook_accesses(&arm_accesses, &arm_hook_accesses)?;
         for accesses in arm_accesses {
             scope.memory_accesses.extend(accesses);
+        }
+        for hooks in arm_hook_accesses {
+            scope.hook_accesses.extend(hooks);
         }
         scope.depend_on(pc);
         scope.spent.extend(spent);
@@ -751,6 +760,7 @@ impl<'s> Compiler<'s> {
             scope.depend_on(nested.pc);
         }
         scope.memory_accesses.extend(nested.memory_accesses);
+        scope.hook_accesses.extend(nested.hook_accesses);
         let result = if let Some(value) = value.filter(|_| max > 0) {
             merge_values(Some(initial), value, span)?
         } else {
@@ -845,6 +855,7 @@ impl<'s> Compiler<'s> {
         nested.hook_accesses.clear();
         if concurrent {
             nested.deferred_outbox = true;
+            nested.concurrent_depth = scope.concurrent_depth + 1;
         }
         bind(
             &mut nested,
@@ -896,8 +907,13 @@ impl<'s> Compiler<'s> {
         };
         if concurrent {
             crate::memory::check_concurrent_loop_accesses(&nested.memory_accesses)?;
+            crate::memory::check_concurrent_loop_hook_accesses(
+                &nested.memory_accesses,
+                &nested.hook_accesses,
+            )?;
         }
         scope.memory_accesses.extend(nested.memory_accesses);
+        scope.hook_accesses.extend(nested.hook_accesses);
         scope.depend_on(if max == 0 { selector } else { nested.pc });
         Ok((
             under_pc(value, scope.pc).reference(path),
@@ -982,6 +998,8 @@ fn loop_scope(scope: &Scope, selector: Trust) -> Scope {
     nested.loop_depth += 1;
     nested.pc = scope.pc.meet(selector);
     nested.back_edge = None;
+    nested.memory_accesses.clear();
+    nested.hook_accesses.clear();
     nested
 }
 

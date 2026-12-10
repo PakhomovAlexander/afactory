@@ -532,7 +532,7 @@ impl<'s> Compiler<'s> {
             body.span,
         )?;
         let mut ir = Ir {
-            schema: "afl/ir@1".into(),
+            schema: "afl/ir@2".into(),
             afl_version: 1,
             workflow_id: name.into(),
             ir_digest: String::new(),

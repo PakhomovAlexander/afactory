@@ -596,3 +596,193 @@ workflow entity_mem {
         .expect("declared and supplied policy.org_ns succeeds");
     assert_eq!(ok, Outcome::Succeeded(json!({"ok": true, "version": 1})));
 }
+
+#[test]
+fn crash_before_join_replay_and_nested_barrier_preserve_local_seq_and_entry_handle() {
+    let source = r#"afl 1
+subflow interleaved() -> EntryHandle {
+  limits {
+    max_active_wall: 10m
+    max_wall: 10m
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step e = call log.append_entry(idempotency_key: frame_key(), entry: "first", timeout: 1m)
+  step p = call kv.put(key: frame_key(), value: "second", timeout: 1m)
+  emit e.handle
+}
+
+workflow interleaved_replay {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step par = parallel(max_concurrency: 2, fail_fast: true) {
+    a: call interleaved()
+    b: parallel(max_concurrency: 2, fail_fast: true) {
+      x: call log.append_entry(idempotency_key: frame_key(), entry: "nested-append", timeout: 1m)
+      y: call kv.put(key: frame_key(), value: "nested-put", timeout: 1m)
+    }
+  }
+  outputs {
+    handle_a: par.a
+    handle_b: par.b.x.handle
+  }
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(dir.path(), source);
+    let run_id = "run-interleaved-replay";
+
+    // 1. Full run to capture pre-crash checkpoints and expected EntryHandles.
+    let path1 = dir.path().join("store1.sqlite");
+    let mut store1 = Store::create(&path1).unwrap();
+    let Outcome::Succeeded(out1) = program
+        .start(&mut store1, run_id, &json!({}), &json!({}))
+        .unwrap()
+    else {
+        panic!("expected full run to succeed");
+    };
+    let handle_a = out1["handle_a"].as_str().unwrap().to_string();
+    let handle_b = out1["handle_b"].as_str().unwrap().to_string();
+
+    // Verify nested barrier promotion preserved handle_b on the full run.
+    let scope = MemoryScopeKey::for_run(run_id).unwrap();
+    let entries1 = store1.memory_event_log_ordered(&scope, "log").unwrap();
+    assert_eq!(entries1.len(), 2);
+    let handles1: Vec<String> = entries1
+        .iter()
+        .map(|e| {
+            format!(
+                "{}:{}:{}",
+                e.join_barrier_epoch,
+                e.canonical_frame_key.as_str(),
+                e.local_seq
+            )
+        })
+        .collect();
+    assert!(
+        handles1.contains(&handle_a),
+        "full run missing handle_a {handle_a} in {handles1:?}"
+    );
+    assert!(
+        handles1.contains(&handle_b),
+        "full run missing handle_b {handle_b} in {handles1:?}"
+    );
+
+    // 2. Simulate crash after arm `a` (which interleaved append(local_seq=0) then put(local_seq=1))
+    //    was checkpointed, before arm `b` or the join barrier committed.
+    let path2 = dir.path().join("store2.sqlite");
+    let mut store2 = Store::create(&path2).unwrap();
+    let header = store1.run(run_id).unwrap().unwrap();
+    store2.record_run(run_id, &header).unwrap();
+    for fk in ["fk1:log", "fk1:kv", "fk1:par/a"] {
+        let frame = FrameKey::new(fk).unwrap();
+        let bytes = store1
+            .checkpoint(run_id, &frame)
+            .unwrap()
+            .expect("pre-crash checkpoint exists");
+        store2.record_checkpoint(run_id, &frame, &bytes).unwrap();
+    }
+
+    // Resume from the crash: arm `a` replays from checkpoint, arm `b` runs fresh, barrier commits.
+    let Outcome::Succeeded(out2) = program.resume(&mut store2, run_id).unwrap() else {
+        panic!("expected resumed run to succeed");
+    };
+    assert_eq!(out2["handle_a"], handle_a);
+    assert_eq!(out2["handle_b"], handle_b);
+
+    let entries2 = store2.memory_event_log_ordered(&scope, "log").unwrap();
+    assert_eq!(entries2.len(), 2);
+    let handles2: Vec<String> = entries2
+        .iter()
+        .map(|e| {
+            format!(
+                "{}:{}:{}",
+                e.join_barrier_epoch,
+                e.canonical_frame_key.as_str(),
+                e.local_seq
+            )
+        })
+        .collect();
+    assert!(
+        handles2.contains(&handle_a),
+        "replayed run mutated handle_a: expected {handle_a} in {handles2:?}"
+    );
+    assert!(
+        handles2.contains(&handle_b),
+        "replayed run mutated handle_b: expected {handle_b} in {handles2:?}"
+    );
+}
+
+#[test]
+fn concurrent_let_frame_key_put_is_reproducible_by_post_barrier_get() {
+    let source = r#"afl 1
+subflow store_arm(val: Text) -> Identifier {
+  limits {
+    max_active_wall: 10m
+    max_wall: 10m
+  }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  let k = frame_key()
+  step w = call kv.put(key: k, value: val, timeout: 1m)
+  emit k
+}
+
+workflow concurrent_put_then_get {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step par = parallel(max_concurrency: 2, fail_fast: true) {
+    a: call store_arm(val: "alpha")
+    b: call store_arm(val: "beta")
+  }
+  step ga = call kv.get(key: par.a, timeout: 1m)
+  step gb = call kv.get(key: par.b, timeout: 1m)
+  outputs {
+    found_a: ga.found
+    val_a: ga.value
+    found_b: gb.found
+    val_b: gb.value
+  }
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(dir.path(), source);
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    let outcome = program
+        .start(&mut store, "run-repro-get", &json!({}), &json!({}))
+        .unwrap();
+    assert_eq!(
+        outcome,
+        Outcome::Succeeded(json!({
+            "found_a": true,
+            "val_a": {"some": "alpha"},
+            "found_b": true,
+            "val_b": {"some": "beta"},
+        }))
+    );
+}

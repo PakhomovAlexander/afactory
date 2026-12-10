@@ -5,7 +5,7 @@ use serde_json::{Value as Json, json};
 
 use crate::catalog;
 use crate::compiler::{Compiler, decode, expect, magnitude, properties};
-use crate::model::Scope;
+use crate::model::{KeyProvenance, Scope};
 use crate::{Result, Trust, Type, Value, error};
 
 impl<'s> Compiler<'s> {
@@ -27,10 +27,10 @@ impl<'s> Compiler<'s> {
         match name.kind {
             "policy" | "env" => {}
             "run" => {
-                fields.insert(
-                    "id".into(),
-                    Value::new(Type::scalar("Identifier"), Trust::VerifiedOp, Json::Null),
-                );
+                let mut run_id =
+                    Value::new(Type::scalar("Identifier"), Trust::VerifiedOp, Json::Null);
+                run_id.key_provenance = KeyProvenance::RunId;
+                fields.insert("id".into(), run_id);
                 for name in ["started_by", "requested_by"] {
                     fields.insert(
                         name.into(),
@@ -193,16 +193,39 @@ impl<'s> Compiler<'s> {
                     Type::list(ty)
                 };
                 let mut result = aggregate(&values, ty);
+                if tuple {
+                    result.key_provenance = match values.as_slice() {
+                        [first, ..] => match first.key_provenance {
+                            KeyProvenance::FrameKey { concurrent_depth } => {
+                                KeyProvenance::RunDisjoint { concurrent_depth }
+                            }
+                            KeyProvenance::RunId => match values.get(1).map(|v| v.key_provenance) {
+                                Some(KeyProvenance::FrameKey { concurrent_depth }) => {
+                                    KeyProvenance::EntityDisjoint { concurrent_depth }
+                                }
+                                _ => KeyProvenance::None,
+                            },
+                            _ => KeyProvenance::None,
+                        },
+                        _ => KeyProvenance::None,
+                    };
+                }
                 result.expression = json!({(if tuple {"tuple"} else {"list"}): values.iter().map(|v| &v.expression).collect::<Vec<_>>()});
                 result
             }
             ExpressionKind::Record(props) => self.record(scope, props)?,
             ExpressionKind::Intrinsic { name, argument } => match (name.kind, argument) {
-                ("frame_key", None) => Value::new(
-                    Type::scalar("Identifier"),
-                    Trust::VerifiedOp,
-                    json!({"frame_key": true}),
-                ),
+                ("frame_key", None) => {
+                    let mut value = Value::new(
+                        Type::scalar("Identifier"),
+                        Trust::VerifiedOp,
+                        json!({"frame_key": true}),
+                    );
+                    value.key_provenance = KeyProvenance::FrameKey {
+                        concurrent_depth: scope.concurrent_depth,
+                    };
+                    value
+                }
                 ("some", Some(inner)) => {
                     let inner = self.expr(scope, inner)?;
                     let mut result = Value::new(

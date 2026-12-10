@@ -211,7 +211,7 @@ the exact transitive descriptors and referenced artifacts. Check and validate
 verify the embedded closure and recompile from those bytes without an adjacent
 lock or package directory. The compiled file is limited to 128 MiB and its
 decoded package files to 32 MiB total.
-The [IR schema](../../schemas/afl-ir-v1.json) defines the program envelope.
+The [IR schema](../../schemas/afl-ir-v2.json) defines the program envelope.
 An opcode carries a structural path and operands. Named operations retain
 their names, parallel arms append the lane name, and lowered approvals use
 `<step>/approval`. Control operations carry their ordered blocks or lanes as

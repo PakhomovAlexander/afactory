@@ -1,7 +1,7 @@
 # AFL RC1 simulation
 
 `af lang test` compiles each suite's AFL source with the offline compiler and
-executes the resulting `afl/ir@1`. A source argument selects its neighboring
+executes the resulting `afl/ir@2`. A source argument selects its neighboring
 `.afl.sim.json` suite. The two RC1 suites sit beside the original blueprints in
 [the AFL fixtures](../afl-lang/tests/fixtures).
 

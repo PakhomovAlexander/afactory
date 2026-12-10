@@ -777,6 +777,7 @@ impl<'s> Compiler<'s> {
             restrict_decisions: scope.restrict_decisions,
             optional_arm: scope.optional_arm,
             deferred_outbox: scope.deferred_outbox,
+            concurrent_depth: scope.concurrent_depth,
             ..Scope::default()
         };
         nested.values = bindings;
@@ -815,6 +816,7 @@ impl<'s> Compiler<'s> {
             body.span,
         )?;
         scope.memory_accesses.extend(nested.memory_accesses);
+        scope.hook_accesses.extend(nested.hook_accesses);
         if nested.dependent_continuation {
             scope.depend_on(nested.pc);
         }

@@ -488,10 +488,32 @@ impl BarrierScope {
         }
     }
 
+    fn new_nested(parent: &Self) -> Self {
+        Self {
+            epoch: parent.epoch,
+            next_seq: parent.next_seq,
+            outbox: BarrierOutbox::default(),
+        }
+    }
+
     fn next_local_seq(&mut self) -> u64 {
         let seq = self.next_seq;
         self.next_seq += 1;
         seq
+    }
+
+    /// Restores or promotes deferred writes verbatim without mutating their
+    /// original `local_seq` or `join_barrier_epoch`, preserving `EntryHandle`
+    /// identity across checkpoint replay and nested barrier promotion.
+    fn restore_outbox(&mut self, outbox: BarrierOutbox) {
+        for put in outbox.kv_puts {
+            self.next_seq = self.next_seq.max(put.local_seq.saturating_add(1));
+            self.outbox.kv_puts.push(put);
+        }
+        for append in outbox.event_appends {
+            self.next_seq = self.next_seq.max(append.local_seq.saturating_add(1));
+            self.outbox.event_appends.push(append);
+        }
     }
 }
 
@@ -601,15 +623,7 @@ impl Reducer {
             if let (Some(outbox), Some(barrier)) =
                 (checkpoint.deferred_writes, journal.barriers.last_mut())
             {
-                for mut put in outbox.kv_puts {
-                    put.local_seq = barrier.next_local_seq();
-                    barrier.outbox.kv_puts.push(put);
-                }
-                for mut append in outbox.event_appends {
-                    append.join_barrier_epoch = barrier.epoch;
-                    append.local_seq = barrier.next_local_seq();
-                    barrier.outbox.event_appends.push(append);
-                }
+                barrier.restore_outbox(outbox);
             }
             return Ok(checkpoint.control);
         }
@@ -712,15 +726,16 @@ impl Reducer {
             "parallel" => {
                 let mut results = serde_json::Map::new();
                 let pushed_barrier = if let Some(journal) = journal.as_mut() {
-                    let epoch = if let Some(parent) = journal.barriers.last() {
-                        parent.epoch
+                    let scope = if let Some(parent) = journal.barriers.last() {
+                        BarrierScope::new_nested(parent)
                     } else {
                         let barrier_frame = state.frame(path)?;
-                        journal
+                        let epoch = journal
                             .store
-                            .allocate_barrier_epoch(journal.run_id, &barrier_frame)?
+                            .allocate_barrier_epoch(journal.run_id, &barrier_frame)?;
+                        BarrierScope::new(epoch)
                     };
-                    journal.barriers.push(BarrierScope::new(epoch));
+                    journal.barriers.push(scope);
                     true
                 } else {
                     false
@@ -758,17 +773,9 @@ impl Reducer {
                 };
                 match arms_result? {
                     Ok(()) => {
-                        if let (Some(mut barrier), Some(journal)) = (barrier, journal.as_mut()) {
+                        if let (Some(barrier), Some(journal)) = (barrier, journal.as_mut()) {
                             if let Some(parent) = journal.barriers.last_mut() {
-                                for mut put in barrier.outbox.kv_puts.drain(..) {
-                                    put.local_seq = parent.next_local_seq();
-                                    parent.outbox.kv_puts.push(put);
-                                }
-                                for mut append in barrier.outbox.event_appends.drain(..) {
-                                    append.join_barrier_epoch = parent.epoch;
-                                    append.local_seq = parent.next_local_seq();
-                                    parent.outbox.event_appends.push(append);
-                                }
+                                parent.restore_outbox(barrier.outbox);
                             } else if !barrier.outbox.kv_puts.is_empty()
                                 || !barrier.outbox.event_appends.is_empty()
                             {
@@ -901,15 +908,16 @@ impl Reducer {
         }
         let concurrent = args["parallel"].as_u64().unwrap_or(1) > 1;
         let pushed_barrier = if concurrent && let Some(journal) = journal.as_mut() {
-            let epoch = if let Some(parent) = journal.barriers.last() {
-                parent.epoch
+            let scope = if let Some(parent) = journal.barriers.last() {
+                BarrierScope::new_nested(parent)
             } else {
                 let barrier_frame = state.frame(path)?;
-                journal
+                let epoch = journal
                     .store
-                    .allocate_barrier_epoch(journal.run_id, &barrier_frame)?
+                    .allocate_barrier_epoch(journal.run_id, &barrier_frame)?;
+                BarrierScope::new(epoch)
             };
-            journal.barriers.push(BarrierScope::new(epoch));
+            journal.barriers.push(scope);
             true
         } else {
             false
@@ -938,17 +946,9 @@ impl Reducer {
         };
         match loop_result? {
             Ok(()) => {
-                if let (Some(mut barrier), Some(journal)) = (barrier, journal.as_mut()) {
+                if let (Some(barrier), Some(journal)) = (barrier, journal.as_mut()) {
                     if let Some(parent) = journal.barriers.last_mut() {
-                        for mut put in barrier.outbox.kv_puts.drain(..) {
-                            put.local_seq = parent.next_local_seq();
-                            parent.outbox.kv_puts.push(put);
-                        }
-                        for mut append in barrier.outbox.event_appends.drain(..) {
-                            append.join_barrier_epoch = parent.epoch;
-                            append.local_seq = parent.next_local_seq();
-                            parent.outbox.event_appends.push(append);
-                        }
+                        parent.restore_outbox(barrier.outbox);
                     } else if !barrier.outbox.kv_puts.is_empty()
                         || !barrier.outbox.event_appends.is_empty()
                     {

@@ -341,9 +341,9 @@ fn check_and_compile_quickstart_are_offline() {
     std::fs::write(fresh.path().join("quick.ir.json"), &compile.stdout).unwrap();
     let compile: Value = serde_json::from_str(&out(&compile)).unwrap();
     valid(&validator("afl-compilation-v2.json"), &compile);
-    valid(&validator("afl-ir-v1.json"), &compile["ir"]);
+    valid(&validator("afl-ir-v2.json"), &compile["ir"]);
     valid(&validator("afl-sourcemap-v1.json"), &compile["source_map"]);
-    assert_eq!(compile["ir"]["schema"], "afl/ir@1");
+    assert_eq!(compile["ir"]["schema"], "afl/ir@2");
     assert_eq!(
         compile["source_map"]["source_digest"],
         check["source_digest"]

@@ -176,7 +176,7 @@ fn failed_agent(error: &str, wall: u64, active: u64, attempts: u64, expect: &str
     // Supply the executor with a narrowed envelope to exercise runtime limits
     // independently of the compiler's worst-case admission check.
     let ir: Ir = serde_json::from_value(json!({
-        "schema": "afl/ir@1", "afl_version": 1, "workflow_id": "retry",
+        "schema": "afl/ir@2", "afl_version": 1, "workflow_id": "retry",
         "ir_digest": "", "inputs": [], "outputs": [], "edges": [], "opt_mode": "none",
         "opcodes": [
             {"path":"$limits", "op":"limits", "operands": {

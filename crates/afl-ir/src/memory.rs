@@ -7,7 +7,7 @@ use afl_lang::{Span, ast::*};
 use serde_json::{Value as Json, json};
 
 use crate::compiler::{Compiler, Props, duration, only, path_text, properties, required};
-use crate::model::{Bound, Scope};
+use crate::model::{Bound, KeyProvenance, Scope};
 use crate::steps::validate_timing;
 use crate::{Result, Trust, Type, Value, error};
 
@@ -121,6 +121,95 @@ pub(crate) fn check_concurrent_loop_accesses(accesses: &[MemoryAccess]) -> Resul
                         a.memory.name
                     ),
                 ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_parallel_hook_accesses(
+    arm_accesses: &[Vec<MemoryAccess>],
+    arm_hooks: &[Vec<Vec<MemoryAccess>>],
+) -> Result<()> {
+    for (i, hooks_i) in arm_hooks.iter().enumerate() {
+        for (j, mem_j) in arm_accesses.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            for hook in hooks_i {
+                for h in hook {
+                    for m in mem_j {
+                        if h.memory == m.memory && conflict_hook(h.kind, m.kind) {
+                            return Err(error(
+                                "E0407",
+                                h.span,
+                                format!(
+                                    "hook memory access to `{}` conflicts with sibling parallel arm",
+                                    h.memory.name
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for hooks_j in &arm_hooks[i + 1..] {
+            for hook_a in hooks_i {
+                for a in hook_a {
+                    for hook_b in hooks_j {
+                        for b in hook_b {
+                            if a.memory == b.memory && conflict_hook(a.kind, b.kind) {
+                                return Err(error(
+                                    "E0407",
+                                    b.span,
+                                    format!(
+                                        "conflicting hook memory access to `{}` across parallel arms",
+                                        a.memory.name
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_concurrent_loop_hook_accesses(
+    body_accesses: &[MemoryAccess],
+    body_hooks: &[Vec<MemoryAccess>],
+) -> Result<()> {
+    for (i, hook) in body_hooks.iter().enumerate() {
+        for h in hook {
+            for s in body_accesses {
+                if h.memory == s.memory && conflict_hook(h.kind, s.kind) {
+                    return Err(error(
+                        "E0407",
+                        h.span,
+                        format!(
+                            "hook memory access to `{}` conflicts with concurrent for_each body",
+                            h.memory.name
+                        ),
+                    ));
+                }
+            }
+        }
+        for other in &body_hooks[i..] {
+            for a in hook {
+                for b in other {
+                    if a.memory == b.memory && conflict_hook(a.kind, b.kind) {
+                        return Err(error(
+                            "E0407",
+                            b.span,
+                            format!(
+                                "conflicting hook memory access to `{}` across concurrent for_each iterations",
+                                a.memory.name
+                            ),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -344,7 +433,7 @@ impl<'s> Compiler<'s> {
                         "memory write inputs do not satisfy min_trust",
                     ));
                 }
-                let disjoint_key = is_disjoint_kv_key(binding.scope, key_expr);
+                let disjoint_key = is_disjoint_kv_key(binding.scope, &key, scope.concurrent_depth);
                 scope.memory_accesses.push(MemoryAccess {
                     memory: binding.identity.clone(),
                     kind: MemoryAccessKind::KvBlindPut { disjoint_key },
@@ -758,53 +847,27 @@ fn parse_trust(expr: &Expression<'_>) -> Result<Trust> {
     }
 }
 
-fn unwrap_group<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
-    while let ExpressionKind::Group(inner) = &expr.kind {
-        expr = inner;
-    }
-    expr
-}
-
-fn is_frame_key(expr: &Expression<'_>) -> bool {
-    matches!(
-        &unwrap_group(expr).kind,
-        ExpressionKind::Intrinsic { name, argument: None } if name.kind == "frame_key"
-    )
-}
-
-fn is_run_id(expr: &Expression<'_>) -> bool {
-    matches!(
-        &unwrap_group(expr).kind,
-        ExpressionKind::Postfix { base, suffixes }
-            if matches!(&unwrap_group(base).kind, ExpressionKind::Name(name) if name.kind == "run")
-                && matches!(
-                    suffixes.as_slice(),
-                    [suffix] if matches!(&suffix.kind, Postfix::Member(member) if member.kind == "id")
-                )
-    )
-}
-
 /// Statically verifies whether a `KeyValue.put` key is provably disjoint across
-/// concurrent arms/iterations:
-/// - `scope: run`: prefixed by `frame_key()`
-/// - `scope: entity(...)`: explicit composite `(run.id, frame_key(), ...)` partition key
-fn is_disjoint_kv_key(scope: MemoryScopeKind, expr: &Expression<'_>) -> bool {
-    let expr = unwrap_group(expr);
-    match scope {
-        MemoryScopeKind::Run => {
-            if is_frame_key(expr) {
-                return true;
+/// concurrent arms/iterations using arm-scoped `frame_key()` provenance:
+/// - `scope: run`: `frame_key()` or `(frame_key(), ...)` bound at or inside the current concurrent scope
+/// - `scope: entity(...)`: explicit composite `(run.id, frame_key(), ...)` bound at or inside the current concurrent scope
+fn is_disjoint_kv_key(scope: MemoryScopeKind, key: &Value, concurrent_depth: usize) -> bool {
+    match (scope, key.key_provenance) {
+        (
+            MemoryScopeKind::Run,
+            KeyProvenance::FrameKey {
+                concurrent_depth: key_depth,
             }
-            match &expr.kind {
-                ExpressionKind::Tuple(items) => items.first().is_some_and(is_frame_key),
-                _ => false,
-            }
-        }
-        MemoryScopeKind::Entity => match &expr.kind {
-            ExpressionKind::Tuple(items) => {
-                items.len() >= 2 && is_run_id(&items[0]) && is_frame_key(&items[1])
-            }
-            _ => false,
-        },
+            | KeyProvenance::RunDisjoint {
+                concurrent_depth: key_depth,
+            },
+        ) => key_depth >= concurrent_depth,
+        (
+            MemoryScopeKind::Entity,
+            KeyProvenance::EntityDisjoint {
+                concurrent_depth: key_depth,
+            },
+        ) => key_depth >= concurrent_depth,
+        _ => false,
     }
 }

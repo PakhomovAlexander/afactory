@@ -1193,3 +1193,251 @@ workflow entity_with_org_ns {
         serde_json::json!({"ref": "policy.org_ns"})
     );
 }
+
+#[test]
+fn subflow_hook_memory_accesses_propagate_into_parallel_conflict_checks() {
+    // 1. Subflow hook reads a Memory in one parallel arm while sibling arm writes it -> E0407.
+    reject(
+        r#"afl 1
+subflow with_reader_hook() -> Bool {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  hook on_err on_error(target: par) for subflow_hook_vs_sibling_write {
+    step r = call log.recent(limit: 5, timeout: 1m)
+  }
+  emit true
+}
+
+workflow subflow_hook_vs_sibling_write {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call with_reader_hook()
+    b: call log.append_entry(idempotency_key: frame_key(), entry: "e", timeout: 1m)
+  }
+  outputs { ok: par.a }
+}
+"#,
+        "E0407",
+    );
+
+    // 2. Subflow hook writes a Memory in one parallel arm while sibling arm also writes it -> E0407
+    // (hooks allow only read-read overlap, even for EventLog.append_entry).
+    reject(
+        r#"afl 1
+subflow with_writer_hook() -> Bool {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  hook on_err on_error(target: par) for subflow_hook_write_vs_sibling_write {
+    step w = call log.append_entry(idempotency_key: frame_key(), entry: "hook", timeout: 1m)
+  }
+  emit true
+}
+
+workflow subflow_hook_write_vs_sibling_write {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call with_writer_hook()
+    b: call log.append_entry(idempotency_key: frame_key(), entry: "arm", timeout: 1m)
+  }
+  outputs { ok: par.a }
+}
+"#,
+        "E0407",
+    );
+
+    // 3. Subflow hook reads a Memory in one parallel arm while sibling arm only reads it -> allowed.
+    verify(
+        r#"afl 1
+subflow with_reader_hook() -> Bool {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  hook on_err on_error(target: par) for subflow_hook_read_vs_sibling_read {
+    step r = call log.recent(limit: 5, timeout: 1m)
+  }
+  emit true
+}
+
+workflow subflow_hook_read_vs_sibling_read {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call with_reader_hook()
+    b: call log.recent(limit: 5, timeout: 1m)
+  }
+  outputs { ok: par.a }
+}
+"#,
+    );
+}
+
+#[test]
+fn frame_key_let_and_tuple_provenance_enables_disjoint_put_and_rejects_outer_key() {
+    // 1. `let k = frame_key()` and `let k = (frame_key(), "tag")` inside parallel arms are disjoint.
+    verify(
+        r#"afl 1
+subflow put_bound(val: Text) -> Identifier {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  let k = frame_key()
+  step w = call kv.put(key: k, value: val, timeout: 1m)
+  emit k
+}
+
+subflow put_tagged(val: Text) -> (Identifier, Text) {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory kv_tag : KeyValue<(Identifier, Text), Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  let k = (frame_key(), "tag")
+  step w = call kv_tag.put(key: k, value: val, timeout: 1m)
+  emit k
+}
+
+workflow disjoint_let_keys {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  memory kv_tag : KeyValue<(Identifier, Text), Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step p1 = parallel(max_concurrency: 2) {
+    a: call put_bound(val: "a")
+    b: call put_bound(val: "b")
+  }
+  step p2 = parallel(max_concurrency: 2) {
+    a: call put_tagged(val: "ta")
+    b: call put_tagged(val: "tb")
+  }
+  step r1 = call kv.get(key: p1.a, timeout: 1m)
+  step r2 = call kv_tag.get(key: p2.b, timeout: 1m)
+  outputs { f1: r1.found, f2: r2.found }
+}
+"#,
+    );
+
+    // 2. Entity-scoped `let fk = frame_key(); let k = (run.id, fk, "tag")` in parallel -> allowed.
+    verify(
+        r#"afl 1
+subflow put_ent(val: Text) -> (Identifier, Identifier, Text) {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory kv : KeyValue<(Identifier, Identifier, Text), Text> {
+    scope: entity("e1")
+    min_trust: TaskOutput
+  }
+  let fk = frame_key()
+  let k = (run.id, fk, "tag")
+  step w = call kv.put(key: k, value: val, timeout: 1m)
+  emit k
+}
+
+workflow disjoint_entity_let_keys {
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv : KeyValue<(Identifier, Identifier, Text), Text> {
+    scope: entity("e1")
+    min_trust: TaskOutput
+  }
+  step p = parallel(max_concurrency: 2) {
+    a: call put_ent(val: "a")
+    b: call put_ent(val: "b")
+  }
+  step r = call kv.get(key: p.a, timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+    );
+
+    // 3. `let k = frame_key()` bound OUTSIDE parallel is shared across arms -> E0407.
+    reject(
+        r#"afl 1
+workflow shared_outer_frame_key {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  let k = frame_key()
+  step p = parallel(max_concurrency: 2) {
+    a: call kv.put(key: k, value: "a", timeout: 1m)
+    b: call kv.put(key: k, value: "b", timeout: 1m)
+  }
+  outputs { ok: p.a.deferred }
+}
+"#,
+        "E0407",
+    );
+}
+
+#[test]
+fn ir_schema_v2_emitted_and_v1_refused_fail_closed() {
+    let artifact = verify(
+        r#"afl 1
+workflow simple_v2 {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  outputs { ok: true }
+}
+"#,
+    );
+    assert_eq!(artifact.ir.schema, "afl/ir@2");
+    let v2_json = serde_json::to_string(&artifact.ir).unwrap();
+    afl_ir::Ir::parse_identity(&v2_json).expect("afl/ir@2 parses cleanly");
+
+    let mut v1_value: serde_json::Value = serde_json::from_str(&v2_json).unwrap();
+    v1_value["schema"] = serde_json::json!("afl/ir@1");
+    let v1_json = serde_json::to_string(&v1_value).unwrap();
+    let err = afl_ir::Ir::parse_identity(&v1_json).expect_err("afl/ir@1 must be refused");
+    assert!(
+        err.contains("afl/ir@2"),
+        "unexpected refusal error for afl/ir@1: {err}"
+    );
+}
