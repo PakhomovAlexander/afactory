@@ -858,6 +858,12 @@ fn advance<'a>(
         Ok(reducer::Outcome::Waiting(key)) => {
             return decisions::status(store, &key, context, host);
         }
+        Ok(reducer::Outcome::WaitingMonitor(wait)) => {
+            return Ok(Status {
+                active_frames: vec![wait.frame_key.as_str().into()],
+                ..Status::new(context, "waiting_monitor")
+            });
+        }
         Err(reducer::Error::DecisionRequired(path)) => {
             let key = approval::waiting_decision(store, run)
                 .map_err(refused)?

@@ -1566,18 +1566,21 @@ workflow simple_v2 {
 }
 "#,
     );
-    assert_eq!(artifact.ir.schema, "afl/ir@2");
-    let v2_json = serde_json::to_string(&artifact.ir).unwrap();
-    afl_ir::Ir::parse_identity(&v2_json).expect("afl/ir@2 parses cleanly");
+    assert_eq!(artifact.ir.schema, "afl/ir@3");
+    let v3_json = serde_json::to_string(&artifact.ir).unwrap();
+    afl_ir::Ir::parse_identity(&v3_json).expect("afl/ir@3 parses cleanly");
 
-    let mut v1_value: serde_json::Value = serde_json::from_str(&v2_json).unwrap();
-    v1_value["schema"] = serde_json::json!("afl/ir@1");
-    let v1_json = serde_json::to_string(&v1_value).unwrap();
-    let err = afl_ir::Ir::parse_identity(&v1_json).expect_err("afl/ir@1 must be refused");
-    assert!(
-        err.contains("afl/ir@2"),
-        "unexpected refusal error for afl/ir@1: {err}"
-    );
+    for legacy in ["afl/ir@1", "afl/ir@2"] {
+        let mut old_value: serde_json::Value = serde_json::from_str(&v3_json).unwrap();
+        old_value["schema"] = serde_json::json!(legacy);
+        let old_json = serde_json::to_string(&old_value).unwrap();
+        let err =
+            afl_ir::Ir::parse_identity(&old_json).expect_err(&format!("{legacy} must be refused"));
+        assert!(
+            err.contains("afl/ir@3"),
+            "unexpected refusal error for {legacy}: {err}"
+        );
+    }
 }
 
 #[test]
@@ -2077,4 +2080,253 @@ workflow kv_get_then_put_in_parallel_arm_ok {
 }
 "#,
     );
+}
+
+#[test]
+fn monitor_on_diff_refuses_missing_or_zero_max_polls() {
+    let missing = r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as github
+workflow watch_issue {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    issue_number: Int
+  }
+  limits { max_active_wall: 10m, max_wall: 30m }
+  monitor poll_issue {
+    watch: github.fetch_issue@2(repo: in.repo, issue_number: in.issue_number, timeout: 1m)
+    mode: on_diff
+    every: 1m
+    max_events: 2
+    on_exhaust: escalate("stalled")
+  }
+  outputs { ok: true }
+}
+"#;
+    reject(missing, "E0701");
+
+    let zero = r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as github
+workflow watch_issue {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    issue_number: Int
+  }
+  limits { max_active_wall: 10m, max_wall: 30m }
+  monitor poll_issue {
+    watch: github.fetch_issue@2(repo: in.repo, issue_number: in.issue_number, timeout: 1m)
+    mode: on_diff
+    every: 1m
+    max_polls: 0
+    max_events: 2
+    on_exhaust: escalate("stalled")
+  }
+  outputs { ok: true }
+}
+"#;
+    reject(zero, "E0701");
+}
+
+#[test]
+fn monitor_lowers_on_diff_and_on_tick_with_until_classification_and_gate6_bounds() {
+    let on_diff_external_until = r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as github
+import "@std/notify@1" as notify
+workflow watch_issue {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    issue_number: Int
+    stop_early: Bool
+  }
+  limits {
+    // Phase 1 active: (1 + 3) * 1m = 4m; Phase 2 active: 2 * 30s = 1m -> 5m total active.
+    // Wait: 3 * 2m = 6m -> max_wall >= 11m.
+    max_active_wall: 5m
+    max_wall: 11m
+  }
+  monitor poll_issue {
+    watch: github.fetch_issue@2(repo: in.repo, issue_number: in.issue_number, timeout: 1m)
+    mode: on_diff
+    every: 2m
+    max_polls: 3
+    max_events: 2
+    until: in.stop_early
+    on_exhaust: escalate("issue monitor exhausted")
+    on_event(ev) {
+      step ping = call notify.send@1(recipient: policy.maintainers, message: ev.title, timeout: 30s)
+    }
+  }
+  outputs { ok: true }
+}
+"#;
+    let compiled = verify(on_diff_external_until);
+    assert_eq!(compiled.ir.schema, "afl/ir@3");
+    let mon = compiled
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "monitor" && op.path == "poll_issue")
+        .expect("monitor opcode");
+    assert_eq!(mon.operands["mode"], "on_diff");
+    assert_eq!(mon.operands["every_ms"], 120_000);
+    assert_eq!(mon.operands["max_polls_upper"], 3);
+    assert_eq!(mon.operands["max_events_upper"], 2);
+    assert_eq!(mon.operands["until_uses_event"], false);
+    assert_eq!(mon.operands["handler_path"], "poll_issue/on_event");
+
+    // Tightening max_wall below 11m must fail Gate 6 with E0701.
+    let too_tight = on_diff_external_until.replace("max_wall: 11m", "max_wall: 10m");
+    reject(&too_tight, "E0701");
+
+    // `on_tick` does not require `max_polls`, and `ev.title == "done"` sets `until_uses_event: true`.
+    let on_tick = r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as github
+workflow tick_issue {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    issue_number: Int
+  }
+  limits {
+    max_active_wall: 2m
+    max_wall: 6m
+  }
+  monitor tick_watch {
+    watch: github.fetch_issue@2(repo: in.repo, issue_number: in.issue_number, timeout: 1m)
+    mode: on_tick
+    every: 2m
+    max_events: 2
+    until: ev.title == "done"
+    on_exhaust: cancel("tick exhausted")
+    on_event(ev) { }
+  }
+  outputs { ok: true }
+}
+"#;
+    let compiled_tick = verify(on_tick);
+    let mon_tick = compiled_tick
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "monitor" && op.path == "tick_watch")
+        .expect("tick monitor opcode");
+    assert_eq!(mon_tick.operands["mode"], "on_tick");
+    assert!(mon_tick.operands["max_polls"].is_null());
+    assert_eq!(mon_tick.operands["until_uses_event"], true);
+}
+
+#[test]
+fn monitor_refuses_mutating_watch_operation_and_cleanup_nesting() {
+    let mutating = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+import "@std/exec@1" as exec
+workflow bad_watch {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    sha: git.Sha
+    branch: git.Branch
+    tree: ArtifactRef
+  }
+  limits { max_active_wall: 10m, max_wall: 20m }
+  monitor m {
+    watch: git.tag@1(repo: in.repo, sha: in.sha, timeout: 1m)
+    mode: on_tick
+    every: 1m
+    max_events: 1
+  }
+  outputs { ok: true }
+}
+"#;
+    reject(mutating, "E0401");
+
+    for watch in [
+        r#"notify.send@1(recipient: policy.owners, message: "seen", timeout: 1m)"#,
+        "git.checkout_worktree@1(repo: in.repo, branch: in.branch, issue_number: 1, timeout: 1m)",
+        r#"exec.run@1(tree_ref: in.tree, profile: "checks", timeout: 1m)"#,
+    ] {
+        let source = mutating.replace("git.tag@1(repo: in.repo, sha: in.sha, timeout: 1m)", watch);
+        reject(&source, "E0401");
+    }
+
+    let in_cleanup = r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as github
+workflow bad_cleanup {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    issue_number: Int
+  }
+  limits { max_active_wall: 10m, max_wall: 20m }
+  cleanup(on: always) {
+    monitor m {
+      watch: github.fetch_issue@2(repo: in.repo, issue_number: in.issue_number, timeout: 1m)
+      mode: on_tick
+      every: 1m
+      max_events: 1
+    }
+  }
+  outputs { ok: true }
+}
+"#;
+    reject(in_cleanup, "E0701");
+}
+
+#[test]
+fn monitor_admits_settled_predicates_in_until() {
+    let source = r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as github
+
+workflow watch_settled {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    issue_number: Int
+  }
+  limits { max_active_wall: 10m, max_wall: 20m }
+  monitor by_call {
+    watch: github.fetch_issue@2(repo: in.repo, issue_number: in.issue_number, timeout: 1m)
+    mode: on_diff
+    every: 10s
+    max_polls: 3
+    max_events: 1
+    until: settled("pr_merged")
+  }
+  monitor by_member {
+    watch: github.fetch_issue@2(repo: in.repo, issue_number: in.issue_number, timeout: 1m)
+    mode: on_diff
+    every: 10s
+    max_polls: 3
+    max_events: 1
+    until: ticket.settled
+  }
+  outputs { ok: true }
+}
+"#;
+    let compiled = compile("watch_settled.afl", source).unwrap();
+    let by_call = compiled
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "monitor" && op.path == "by_call")
+        .expect("by_call monitor opcode");
+    assert_eq!(
+        by_call.operands["until"],
+        serde_json::json!({"settled": "pr_merged"})
+    );
+    assert_eq!(by_call.operands["until_uses_event"], false);
+
+    let by_member = compiled
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "monitor" && op.path == "by_member")
+        .expect("by_member monitor opcode");
+    assert_eq!(
+        by_member.operands["until"],
+        serde_json::json!({"settled": "ticket"})
+    );
+    assert_eq!(by_member.operands["until_uses_event"], false);
 }

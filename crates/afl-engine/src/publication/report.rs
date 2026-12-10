@@ -349,6 +349,7 @@ pub struct Publisher<'a> {
     pub login: &'a str,
     pub public_key: &'a str,
     pub sign: &'a dyn Fn(&[u8]) -> Result<String>,
+    pub dispatched_at_ms: Option<i64>,
 }
 
 pub(super) struct Draft<'a> {
@@ -387,6 +388,10 @@ pub(super) fn prepare_report(
             .iter()
             .map(|proof| proof.signer.clone()),
     );
+    let dispatched_at_ms = publisher.dispatched_at_ms.unwrap_or(admission.now_ms);
+    if dispatched_at_ms > admission.now_ms {
+        return Err(Error::Report);
+    }
     let payload = UnsignedReport {
         schema: SCHEMA.into(),
         pin: publisher.pin.clone(),
@@ -408,7 +413,7 @@ pub(super) fn prepare_report(
         sponsor_logins: current.issue_logins.clone(),
         sponsors,
         publisher_login: publisher.login.into(),
-        dispatched_at_ms: admission.now_ms,
+        dispatched_at_ms,
     };
     payload.verify(admission, &current.consumer)?;
     payload.check_distinct_publisher(publisher.public_key, admission.trust)?;

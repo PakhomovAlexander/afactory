@@ -360,6 +360,7 @@ impl PublicationAdapter for GitHubPublication<'_> {
             login: &self.config.publisher_login,
             public_key: &self.config.publisher_key,
             sign: &sign,
+            dispatched_at_ms: Some(call.dispatched_at_ms),
         });
         let receipt = self
             .with_target(call, store, admission, deadline, |store, target, remote| {

@@ -275,6 +275,28 @@ impl<'s> Compiler<'s> {
                     result.traps = inner.traps;
                     result
                 }
+                ("settled", Some(inner)) => {
+                    let ExpressionKind::Literal(Literal::String(raw)) = inner.kind else {
+                        return Err(error(
+                            "E0201",
+                            inner.span,
+                            "settled(...) requires a string literal observation name",
+                        ));
+                    };
+                    let target = decode(raw, inner.span)?;
+                    if target.is_empty() {
+                        return Err(error(
+                            "E0201",
+                            inner.span,
+                            "settled(...) observation name must be non-empty",
+                        ));
+                    }
+                    Value::new(
+                        Type::scalar("Bool"),
+                        Trust::VerifiedOp,
+                        json!({"settled": target}),
+                    )
+                }
                 _ => return Err(error("E0901", span, "intrinsic is deferred beyond RC1")),
             },
             ExpressionKind::Unary { operators, operand } => {
@@ -330,8 +352,28 @@ impl<'s> Compiler<'s> {
                 value
             }
             ExpressionKind::Postfix { base, suffixes } => {
-                let mut value = self.expr(scope, base)?;
-                for suffix in suffixes {
+                let (mut value, rest) = if let ExpressionKind::Name(base_name) = &base.kind
+                    && let Some(first_suffix) = suffixes.first()
+                    && let Postfix::Member(member) = &first_suffix.kind
+                    && member.kind == "settled"
+                    && !matches!(base_name.kind, "in" | "policy" | "env" | "run")
+                    && !scope
+                        .values
+                        .get(base_name.kind)
+                        .is_some_and(|v| v.fields.contains_key("settled"))
+                {
+                    (
+                        Value::new(
+                            Type::scalar("Bool"),
+                            Trust::VerifiedOp,
+                            json!({"settled": base_name.kind}),
+                        ),
+                        &suffixes[1..],
+                    )
+                } else {
+                    (self.expr(scope, base)?, suffixes.as_slice())
+                };
+                for suffix in rest {
                     value = match &suffix.kind {
                         Postfix::Member(name) => self.member(value, name)?,
                         Postfix::TupleIndex(index) => {

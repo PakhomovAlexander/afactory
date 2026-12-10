@@ -12,7 +12,7 @@ use crate::compiler::{
 use crate::model::{Bound, Scope};
 use crate::{Result, Trust, Type, Value, error};
 
-const TIMING: &[&str] = &[
+pub(crate) const TIMING: &[&str] = &[
     "timeout",
     "retries",
     "retry_backoff",
@@ -52,7 +52,7 @@ pub(crate) fn validate_timing(props: &Props<'_>) -> Result<()> {
     Ok(())
 }
 
-fn named<'s>(args: &'s [Argument<'s>]) -> Result<Props<'s>> {
+pub(crate) fn named<'s>(args: &'s [Argument<'s>]) -> Result<Props<'s>> {
     let mut props = Props::new();
     for arg in args {
         let ArgumentKind::Named(prop) = &arg.kind else {
@@ -71,7 +71,7 @@ fn name_value<'a>(expr: &Expression<'a>) -> Result<&'a str> {
 }
 
 #[derive(serde::Serialize)]
-struct Timing {
+pub(crate) struct Timing {
     timeout_ms: u64,
     retries: u64,
     retry_backoff_ms: u64,
@@ -80,7 +80,7 @@ struct Timing {
 }
 
 impl Timing {
-    fn new(props: &Props<'_>, span: Span, reconcile: bool) -> Result<Self> {
+    pub(crate) fn new(props: &Props<'_>, span: Span, reconcile: bool) -> Result<Self> {
         validate_timing(props)?;
         let timeout_ms = duration(required(props, "timeout", span, "E0702")?)?;
         let time = |name| props.get(name).map(|expr| duration(expr)).transpose();
@@ -107,7 +107,7 @@ impl Timing {
         })
     }
 
-    fn bound(&self, span: Span, agent: bool) -> Result<Bound> {
+    pub(crate) fn bound(&self, span: Span, agent: bool) -> Result<Bound> {
         let overflow = || error("E0701", span, "attempt time bound overflow");
         let attempts = self.retries.checked_add(1).ok_or_else(overflow)?;
         let per_attempt = self
@@ -212,7 +212,10 @@ impl<'s> Compiler<'s> {
         }
     }
 
-    fn operation_ref(&self, target: &OperationRef<'_>) -> Result<(&str, String, String)> {
+    pub(crate) fn operation_ref(
+        &self,
+        target: &OperationRef<'_>,
+    ) -> Result<(&str, String, String)> {
         let [alias, op] = target.path.kind.as_slice() else {
             return Err(error(
                 "E0201",

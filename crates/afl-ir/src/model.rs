@@ -443,8 +443,8 @@ impl Ir {
     }
 
     pub fn check_identity(&mut self) -> std::result::Result<(), String> {
-        if self.schema != "afl/ir@2" || self.afl_version != 1 || self.opt_mode != "none" {
-            return Err("expected afl/ir@2 in identity mode".into());
+        if self.schema != "afl/ir@3" || self.afl_version != 1 || self.opt_mode != "none" {
+            return Err("expected afl/ir@3 in identity mode".into());
         }
         if self.inputs.iter().any(|field| {
             !closed_fields(field, &["name", "type", "range", "within", "default"])

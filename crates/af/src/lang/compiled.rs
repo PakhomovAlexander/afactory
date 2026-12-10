@@ -14,7 +14,7 @@ use serde::{
 
 pub(super) const MAX_BYTES: usize = 128 * 1024 * 1024;
 
-pub(super) const SCHEMA: &str = "afl/compilation@3";
+pub(super) const SCHEMA: &str = "afl/compilation@4";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
