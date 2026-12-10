@@ -293,7 +293,7 @@ impl GatewayService {
         store.counts()
     }
 
-    /// Return current durable byte usage across all records and unregistered-token records.
+    /// Return current durable byte usage across all records.
     pub fn storage_usage(&self) -> Result<StorageUsage> {
         let store = self.store.lock().expect("gateway store mutex");
         store.storage_usage()
@@ -489,18 +489,13 @@ impl GatewayService {
             &content_type,
             &body_sha256,
         );
-        let early_buffer_until_utc_ms = interval
-            .hi_ms
-            .saturating_add(self.config.default_early_buffer_ms)
-            .saturating_add(self.config.max_clock_width_ms);
         // Retain redelivery evidence and its associated side effect at least through the latest
         // wall-clock instant at which this signed timestamp could still be accepted within W
-        // (`signed_timestamp + max_skew_ms + max_clock_width_ms`).
+        // (`signed_timestamp + max_skew_ms + max_clock_width_ms`), and through the token's
+        // pre-registered authoritative reconciliation horizon.
         let signature_valid_until_utc_ms = timestamp_ms
             .saturating_add(self.config.max_skew_ms)
             .saturating_add(self.config.max_clock_width_ms);
-        let default_retention_until_utc_ms =
-            early_buffer_until_utc_ms.max(signature_valid_until_utc_ms);
 
         let record = IngressRecord {
             kind,
@@ -511,8 +506,9 @@ impl GatewayService {
             payload: &req.body,
             payload_sha256: &body_sha256,
             signed_timestamp_ms: timestamp_ms,
+            received_utc_lo_ms: interval.lo_ms,
             received_utc_ms: interval.hi_ms,
-            default_retention_until_utc_ms,
+            min_retention_until_utc_ms: signature_valid_until_utc_ms,
         };
 
         let (status, reason) = match kind {
@@ -522,7 +518,6 @@ impl GatewayService {
 
         let capacity = StorageCapacity {
             max_total_stored_bytes: self.config.max_total_stored_bytes,
-            max_unregistered_stored_bytes: self.config.max_unregistered_stored_bytes,
         };
         let outcome = {
             let mut store = self.store.lock().expect("gateway store mutex");

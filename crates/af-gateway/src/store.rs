@@ -19,14 +19,12 @@ pub const RECORD_OVERHEAD_BYTES: u64 = 256;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageCapacity {
     pub max_total_stored_bytes: u64,
-    pub max_unregistered_stored_bytes: u64,
 }
 
 /// Current durable storage usage reported by `GatewayStore`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageUsage {
     pub total_stored_bytes: u64,
-    pub unregistered_stored_bytes: u64,
 }
 
 /// Pagination cursor for bounded summary listing queries.
@@ -87,8 +85,9 @@ pub struct IngressRecord<'a> {
     pub payload: &'a [u8],
     pub payload_sha256: &'a str,
     pub signed_timestamp_ms: u64,
+    pub received_utc_lo_ms: u64,
     pub received_utc_ms: u64,
-    pub default_retention_until_utc_ms: u64,
+    pub min_retention_until_utc_ms: u64,
 }
 
 /// Durable buffered webhook callback keyed exclusively by `host_wait_token`.
@@ -338,7 +337,7 @@ impl GatewayStore {
             )
             .optional()?;
         if let Some((status, content_type, body)) = existing {
-            let min_retain_i64 = u64_to_i64(record.default_retention_until_utc_ms);
+            let min_retain_i64 = u64_to_i64(record.min_retention_until_utc_ms);
             tx.execute(
                 "UPDATE redeliveries
                  SET expires_utc_ms = MAX(expires_utc_ms, ?2)
@@ -391,7 +390,9 @@ impl GatewayStore {
             }
         }
 
-        // 3. Determine effective retention horizon (registered wait token horizon or default).
+        // 3. Require a durable, non-expired `wait_tokens` horizon registration before admitting
+        //    any new delivery. Unregistered or expired tokens fail closed without acknowledging
+        //    or consuming storage.
         let registered_retention: Option<i64> = tx
             .query_row(
                 "SELECT retention_until_utc_ms FROM wait_tokens WHERE host_wait_token = ?1",
@@ -399,10 +400,14 @@ impl GatewayStore {
                 |row| row.get(0),
             )
             .optional()?;
-        let effective_retention_ms = registered_retention
-            .map(i64_to_u64)
-            .unwrap_or(record.default_retention_until_utc_ms)
-            .max(record.default_retention_until_utc_ms);
+        let Some(registered_retention_i64) = registered_retention else {
+            return Err(GatewayError::UnknownWaitToken);
+        };
+        let registered_retention_ms = i64_to_u64(registered_retention_i64);
+        if registered_retention_ms < record.received_utc_lo_ms {
+            return Err(GatewayError::UnknownWaitToken);
+        }
+        let effective_retention_ms = registered_retention_ms.max(record.min_retention_until_utc_ms);
 
         let response = build_response(effective_retention_ms);
         let side_effect_id = format!("{}-{}", record.kind.as_str(), &record.h_redelivery[..24]);
@@ -437,19 +442,6 @@ impl GatewayStore {
                 current_bytes: usage.total_stored_bytes,
                 incoming_bytes,
                 limit_bytes: capacity.max_total_stored_bytes,
-            });
-        }
-        if registered_retention.is_none()
-            && usage
-                .unregistered_stored_bytes
-                .saturating_add(incoming_bytes)
-                > capacity.max_unregistered_stored_bytes
-        {
-            return Err(GatewayError::CapacityExhausted {
-                scope: "unregistered",
-                current_bytes: usage.unregistered_stored_bytes,
-                incoming_bytes,
-                limit_bytes: capacity.max_unregistered_stored_bytes,
             });
         }
 
@@ -978,12 +970,10 @@ impl GatewayStore {
 
     /// Prune records whose retention horizon has strictly elapsed (`< now_utc_lo_ms`).
     ///
-    /// - Registered tokens (`wait_tokens`) are retained until both their registered `wait_tokens`
-    ///   horizon and their delivery/signature retention horizon have elapsed.
-    /// - Unregistered early deliveries (tokens absent from `wait_tokens`) are reclaimed together
-    ///   with their `redeliveries` rows once both their configured early-buffer horizon
-    ///   (`default_early_buffer_ms`) and their signature acceptance window have elapsed according
-    ///   to `now_utc_lo_ms`.
+    /// Every admitted delivery belongs to a pre-registered `wait_tokens` row and is retained
+    /// until both its registered `wait_tokens` horizon and its delivery/signature retention
+    /// horizon (`max(registered_horizon, signature_window)`) have elapsed according to
+    /// conservative `now_utc_lo_ms`.
     pub fn prune_expired(&mut self, now_utc_lo_ms: u64) -> Result<usize> {
         let cutoff = u64_to_i64(now_utc_lo_ms);
         let tx = self
@@ -1059,7 +1049,7 @@ impl GatewayStore {
         })
     }
 
-    /// Return current durable byte usage across all records and unregistered-token records.
+    /// Return current durable byte usage across all records.
     pub fn storage_usage(&self) -> Result<StorageUsage> {
         query_storage_usage(&self.conn)
     }
@@ -1121,66 +1111,12 @@ fn query_storage_usage(conn: &Connection) -> Result<StorageUsage> {
         |r| r.get(0),
     )?;
 
-    let unreg_callbacks: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(
-            LENGTH(CAST(callback_id AS BLOB))
-            + LENGTH(CAST(host_wait_token AS BLOB))
-            + LENGTH(CAST(h_redelivery AS BLOB))
-            + COALESCE(LENGTH(CAST(delivery_id AS BLOB)), 0)
-            + LENGTH(CAST(content_type AS BLOB))
-            + LENGTH(payload)
-            + LENGTH(CAST(payload_sha256 AS BLOB))
-            + ?1
-        ), 0) FROM buffered_callbacks
-         WHERE host_wait_token NOT IN (SELECT host_wait_token FROM wait_tokens)",
-        params![overhead],
-        |r| r.get(0),
-    )?;
-    let unreg_uploads: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(
-            LENGTH(CAST(upload_id AS BLOB))
-            + LENGTH(CAST(host_wait_token AS BLOB))
-            + LENGTH(CAST(h_redelivery AS BLOB))
-            + COALESCE(LENGTH(CAST(delivery_id AS BLOB)), 0)
-            + LENGTH(CAST(content_type AS BLOB))
-            + LENGTH(payload)
-            + LENGTH(CAST(payload_sha256 AS BLOB))
-            + ?1
-        ), 0) FROM uploads
-         WHERE host_wait_token NOT IN (SELECT host_wait_token FROM wait_tokens)",
-        params![overhead],
-        |r| r.get(0),
-    )?;
-    let unreg_redeliveries: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(
-            LENGTH(CAST(h_redelivery AS BLOB))
-            + COALESCE(LENGTH(CAST(delivery_scope_key AS BLOB)), 0)
-            + LENGTH(CAST(kind AS BLOB))
-            + LENGTH(CAST(host_wait_token AS BLOB))
-            + LENGTH(CAST(body_sha256 AS BLOB))
-            + LENGTH(CAST(request_content_type AS BLOB))
-            + LENGTH(CAST(response_content_type AS BLOB))
-            + LENGTH(response_body)
-            + LENGTH(CAST(side_effect_id AS BLOB))
-            + ?1
-        ), 0) FROM redeliveries
-         WHERE host_wait_token NOT IN (SELECT host_wait_token FROM wait_tokens)",
-        params![overhead],
-        |r| r.get(0),
-    )?;
-
     let total_stored_bytes = i64_to_u64(total_callbacks)
         .saturating_add(i64_to_u64(total_uploads))
         .saturating_add(i64_to_u64(total_redeliveries))
         .saturating_add(i64_to_u64(total_wait_tokens));
-    let unregistered_stored_bytes = i64_to_u64(unreg_callbacks)
-        .saturating_add(i64_to_u64(unreg_uploads))
-        .saturating_add(i64_to_u64(unreg_redeliveries));
 
-    Ok(StorageUsage {
-        total_stored_bytes,
-        unregistered_stored_bytes,
-    })
+    Ok(StorageUsage { total_stored_bytes })
 }
 
 fn map_callback_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BufferedCallbackSummary> {

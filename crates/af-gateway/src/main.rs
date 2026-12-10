@@ -3,8 +3,8 @@
 use af_gateway::clock::{CachedClock, ClockSource, SystemClock};
 use af_gateway::config::{
     DEFAULT_MAX_CLOCK_WIDTH_MS, DEFAULT_MAX_SKEW_MS, DEFAULT_MAX_SLEW_PPM,
-    DEFAULT_MAX_TOTAL_STORED_BYTES, DEFAULT_MAX_UNREGISTERED_STORED_BYTES,
-    DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_MAX_WEBHOOK_BYTES, GatewayConfig,
+    DEFAULT_MAX_TOTAL_STORED_BYTES, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_MAX_WEBHOOK_BYTES,
+    GatewayConfig,
 };
 use af_gateway::redact::redact_line;
 use af_gateway::server::GatewayServer;
@@ -60,12 +60,9 @@ struct Cli {
     /// Maximum upload request body size in bytes.
     #[arg(long, default_value_t = DEFAULT_MAX_UPLOAD_BYTES)]
     max_upload_bytes: usize,
-    /// Maximum total durable bytes stored across callbacks, uploads, and redeliveries.
+    /// Maximum total durable bytes stored across wait tokens, callbacks, uploads, and redeliveries.
     #[arg(long, default_value_t = DEFAULT_MAX_TOTAL_STORED_BYTES)]
     max_total_stored_bytes: u64,
-    /// Maximum durable bytes stored for deliveries whose wait token is not yet registered.
-    #[arg(long, default_value_t = DEFAULT_MAX_UNREGISTERED_STORED_BYTES)]
-    max_unregistered_stored_bytes: u64,
 }
 
 fn main() -> ExitCode {
@@ -89,7 +86,6 @@ fn run(cli: Cli) -> Result<(), String> {
     config.max_webhook_bytes = cli.max_webhook_bytes;
     config.max_upload_bytes = cli.max_upload_bytes;
     config.max_total_stored_bytes = cli.max_total_stored_bytes;
-    config.max_unregistered_stored_bytes = cli.max_unregistered_stored_bytes;
     config.validate().map_err(|e| e.to_string())?;
 
     let store = GatewayStore::open(&cli.db).map_err(|e| e.to_string())?;

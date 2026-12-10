@@ -32,6 +32,26 @@ fn test_config() -> GatewayConfig {
     cfg
 }
 
+fn register_test_token(
+    service: &GatewayService,
+    token: &str,
+    deadline_anchor_utc_hi_ms: u64,
+) -> u64 {
+    service
+        .register_wait_token(
+            token,
+            RetentionHorizon {
+                deadline_anchor_utc_hi_ms,
+                reconcile_timeout_ms: 60_000,
+                cancel_grace_ms: 5_000,
+                grace_g_ms: 10_000,
+                max_slew_ppm: 100_500,
+                max_clock_width_ms: 2_000,
+            },
+        )
+        .expect("register test wait token")
+}
+
 fn send_raw_http(addr: SocketAddr, raw: &[u8]) -> (u16, String, Vec<u8>) {
     let mut stream = TcpStream::connect(addr).expect("connect to af-gateway");
     stream
@@ -163,7 +183,8 @@ fn bounded_clock_width_and_contiguous_window_validation() {
     assert_eq!(window.lo_ms, 71_500);
     assert_eq!(window.hi_ms, 130_000);
 
-    // 1. Exact lower and upper boundary timestamps succeed.
+    // 1. Exact lower and upper boundary timestamps succeed for a registered token.
+    register_test_token(&service, "wait_tok_1", 200_000);
     let path = "/v1/webhooks/wait_tok_1";
     let body = br#"{"event":"ready"}"#;
     let (status_lo, _, _) = send_raw_http(
@@ -264,6 +285,8 @@ fn h_redelivery_idempotency_across_restart_and_conflict_detection() {
             .spawn()
             .expect("spawn");
         let addr = handle.local_addr();
+
+        register_test_token(&service, "tok_durable_1", 1_000_000);
 
         // First webhook delivery.
         let (st1, _, b1) = send_raw_http(
@@ -386,8 +409,7 @@ fn h_redelivery_idempotency_across_restart_and_conflict_detection() {
 fn early_callback_buffering_and_retention_horizon() {
     let clock = Arc::new(TestClock::new(UtcInterval::new(1_000_000, 1_000_200)));
     let store = GatewayStore::open_in_memory().expect("store");
-    let mut cfg = test_config();
-    cfg.default_early_buffer_ms = 10_000;
+    let cfg = test_config();
     let service = GatewayService::new(cfg, clock.clone(), store).expect("service");
     let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
         .expect("bind")
@@ -395,8 +417,8 @@ fn early_callback_buffering_and_retention_horizon() {
         .expect("spawn");
     let addr = handle.local_addr();
 
-    // Early webhook arrives BEFORE wait_token is registered.
-    let (st, _, _) = send_raw_http(
+    // Webhook arriving BEFORE wait_token is registered fails closed without acknowledging.
+    let (st_unreg, _, body_unreg) = send_raw_http(
         addr,
         &build_signed_request_bytes(
             "POST",
@@ -407,9 +429,17 @@ fn early_callback_buffering_and_retention_horizon() {
             br#"{"phase":"early"}"#,
         ),
     );
-    assert_eq!(st, 202);
+    assert_eq!(st_unreg, 404);
+    let err_unreg: serde_json::Value = serde_json::from_slice(&body_unreg).expect("json error");
+    assert_eq!(err_unreg["code"], "unknown_wait_token");
+    assert_eq!(service.store_counts().expect("counts").callbacks, 0);
+    assert_eq!(service.store_counts().expect("counts").redeliveries, 0);
+    assert_eq!(
+        service.storage_usage().expect("usage").total_stored_bytes,
+        0
+    );
 
-    // Register wait token with exact LANGUAGE-SPEC.md retention horizon:
+    // Runtime registers wait token with exact LANGUAGE-SPEC.md retention horizon BEFORE RPC dispatch:
     // deadline_anchor_utc_hi_ms + (reconcile_timeout + cancel_grace + G) + err_local(...) + max_clock_width_ms.
     let horizon = RetentionHorizon {
         deadline_anchor_utc_hi_ms: 2_000_000,
@@ -426,6 +456,21 @@ fn early_callback_buffering_and_retention_horizon() {
         .register_wait_token("early_tok_9", horizon)
         .expect("register wait token");
     assert_eq!(retain_until, expected_retain);
+
+    // Early webhook arriving during Phase-1 (after wait_token registration) is acknowledged and
+    // durably buffered through the full authoritative retention horizon.
+    let (st, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            "/v1/webhooks/early_tok_9",
+            1_000_100,
+            Some("early-1"),
+            &[],
+            br#"{"phase":"early"}"#,
+        ),
+    );
+    assert_eq!(st, 202);
 
     // Signed poll endpoint requires runtime credentials (webhook ingress secret is rejected).
     let (poll_unauth, _, _) = send_raw_http(
@@ -496,6 +541,8 @@ fn oversized_payload_and_header_refusal() {
         .spawn()
         .expect("spawn");
     let addr = handle.local_addr();
+
+    register_test_token(&service, "size_tok", 1_000_000);
 
     // 1. Exact webhook limit (1024 bytes) succeeds.
     let exact = vec![b'a'; 1_024];
@@ -587,6 +634,8 @@ fn credential_redaction_via_af_redact_in_config_headers_and_audit() {
         .expect("spawn");
     let addr = handle.local_addr();
 
+    register_test_token(&service, "redact_tok", 1_000_000);
+
     let bearer_secret = "sk-proj-syntheticTokenValue998877665544332211";
     let github_pat = "ghp_SyntheticPatValue1234567890abcdef1234";
     let raw = build_signed_request_bytes(
@@ -661,6 +710,8 @@ fn concurrent_async_redeliveries_produce_identical_responses_and_single_side_eff
         .spawn()
         .expect("spawn");
     let addr = handle.local_addr();
+
+    register_test_token(&service, "concurrent_tok", 1_000_000);
 
     let payload = br#"{"job":"podcast-transcribe","id":7}"#;
     let raw = Arc::new(build_signed_request_bytes(
@@ -821,9 +872,9 @@ fn daemon_horizon_registration_payload_delivery_consume_and_slew_pruning_boundar
         .expect("spawn");
     let addr = handle.local_addr();
 
-    // 1. Early webhook arrives before runtime registers the wait-token horizon.
+    // 1. Webhook arriving before wait-token registration fails closed (404 unknown_wait_token).
     let payload = br#"{"event":"pr_merged","sha":"deadbeef"}"#;
-    let (st_wh, _, _) = send_raw_http(
+    let (st_unreg, _, body_unreg) = send_raw_http(
         addr,
         &build_signed_request_bytes(
             "POST",
@@ -834,12 +885,9 @@ fn daemon_horizon_registration_payload_delivery_consume_and_slew_pruning_boundar
             payload,
         ),
     );
-    assert_eq!(st_wh, 202);
-
-    // Unregistered early callback must NOT be prematurely pruned while inside its early-buffer horizon.
-    clock.set(UtcInterval::new(13_602_000, 13_602_100));
-    assert_eq!(service.prune_expired().expect("prune unregistered"), 0);
-    clock.set(UtcInterval::new(10_000_000, 10_000_100));
+    assert_eq!(st_unreg, 404);
+    let unreg_json: serde_json::Value = serde_json::from_slice(&body_unreg).expect("unreg json");
+    assert_eq!(unreg_json["code"], "unknown_wait_token");
 
     // Reject horizon request with margins below gateway policy (0 width / 0 slew).
     let weak_horizon = serde_json::to_vec(&serde_json::json!({
@@ -891,6 +939,20 @@ fn daemon_horizon_registration_payload_delivery_consume_and_slew_pruning_boundar
     let h_json: serde_json::Value = serde_json::from_slice(&body_h).expect("horizon ack");
     let expected_retain = 20_000_000u64 + 1_000_000 + 111_729 + 2_000;
     assert_eq!(h_json["retention_until_utc_ms"], expected_retain);
+
+    // 3. Now that wait_tok_rt is registered, the early webhook is acknowledged with 202.
+    let (st_wh, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            "/v1/webhooks/wait_tok_rt",
+            10_000_050,
+            Some("wh-rt-1"),
+            &[("Content-Type", "application/json")],
+            payload,
+        ),
+    );
+    assert_eq!(st_wh, 202);
 
     // 3. List callbacks to discover callback_id, then fetch exact payload bytes via HTTP.
     let (st_list, _, body_list) = send_raw_http(
@@ -982,6 +1044,8 @@ fn clock_sync_loss_and_recovery_fail_closed_across_healthz_ingress_and_pruning()
 
     let (st_ok, _, _) = send_raw_http(addr, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert_eq!(st_ok, 200);
+
+    register_test_token(&service, "sync_tok", 1_000_000);
 
     // Lose clock sync -> /healthz, ingress, and prune_expired all fail closed.
     clock.set_unsynchronized("ntp daemon lost upstream peers");
@@ -1089,7 +1153,8 @@ fn daemon_upload_runtime_listing_retrieval_and_consume_lifecycle() {
         .expect("spawn");
     let addr = handle.local_addr();
 
-    // 1. Accept upload via POST /v1/uploads/{token}.
+    // 1. Pre-register token and accept upload via POST /v1/uploads/{token}.
+    register_test_token(&service, "upload_tok_1", 20_000_000);
     let payload = b"\x00\x01binary-upload-payload-xyz\xff";
     let (st_up, _, _) = send_raw_http(
         addr,
@@ -1235,6 +1300,8 @@ fn reactor_healthz_stays_responsive_while_sqlite_store_blocks() {
         .expect("spawn");
     let addr = handle.local_addr();
 
+    register_test_token(&service, "blocking_tok", 1_000_000);
+
     // Acquire an exclusive SQLite lock from a second connection so the gateway's SQLite commit
     // blocks inside SQLite's busy_timeout on a worker thread.
     let locker = rusqlite::Connection::open(&db_path).expect("open locker conn");
@@ -1283,9 +1350,8 @@ fn redelivery_retained_and_replayed_after_prune_while_signature_valid() {
     let clock = Arc::new(TestClock::new(UtcInterval::new(t0, t0 + 100)));
     let store = GatewayStore::open_in_memory().expect("store");
     let mut cfg = test_config();
-    // Configure max_skew_ms (60s) strictly larger than both default_early_buffer_ms (5s)
-    // and the registered token horizon (10s) to exercise the signature acceptance window bound.
-    cfg.default_early_buffer_ms = 5_000;
+    // Configure max_skew_ms (60s) strictly larger than the registered token horizon (10s)
+    // to exercise the signature acceptance window bound.
     cfg.max_skew_ms = 60_000;
     cfg.max_clock_width_ms = 2_000;
 
@@ -1322,8 +1388,8 @@ fn redelivery_retained_and_replayed_after_prune_while_signature_valid() {
     let (st1, _, body1) = send_raw_http(addr, &signed_req);
     assert_eq!(st1, 202);
 
-    // Advance past both default_early_buffer (5s) and registered_horizon (~10s),
-    // while ts = t0 is STILL valid within W (t0 + 30s - 60s <= t0).
+    // Advance past registered_horizon (~10s), while ts = t0 is STILL valid within W
+    // (t0 + 30s - 60s <= t0).
     clock.set(UtcInterval::new(t0 + 30_000, t0 + 30_100));
     assert_eq!(
         service
@@ -1362,15 +1428,14 @@ fn redelivery_retained_and_replayed_after_prune_while_signature_valid() {
 }
 
 #[test]
-fn http_unregistered_capacity_exhaustion_idempotent_replay_and_recovery() {
+fn http_total_capacity_exhaustion_idempotent_replay_and_recovery() {
     let t0 = 2_000_000u64;
     let clock = Arc::new(TestClock::new(UtcInterval::new(t0, t0 + 100)));
     let store = GatewayStore::open_in_memory().expect("store");
     let mut cfg = test_config();
-    // Allow 1 unregistered delivery (~1_650 bytes with all persisted metadata) and 2 total deliveries.
-    cfg.max_unregistered_stored_bytes = 2_000;
-    cfg.max_total_stored_bytes = 4_000;
-    cfg.default_early_buffer_ms = 5_000;
+    // Allow 2 registered wait_tokens (~534 bytes) + 1 delivery (~1_650 bytes with metadata),
+    // but refuse a 2nd delivery under max_total_stored_bytes.
+    cfg.max_total_stored_bytes = 2_600;
     cfg.max_skew_ms = 5_000;
 
     let service = GatewayService::new(cfg, clock.clone(), store).expect("service");
@@ -1380,26 +1445,50 @@ fn http_unregistered_capacity_exhaustion_idempotent_replay_and_recovery() {
         .expect("spawn");
     let addr = handle.local_addr();
 
-    // 1. First unregistered delivery succeeds.
+    // Pre-register both wait tokens before ingress.
+    let horizon1 = RetentionHorizon {
+        deadline_anchor_utc_hi_ms: t0 + 10_000,
+        reconcile_timeout_ms: 1_000,
+        cancel_grace_ms: 1_000,
+        grace_g_ms: 1_000,
+        max_slew_ppm: 100_500,
+        max_clock_width_ms: 2_000,
+    };
+    let retain1 = service
+        .register_wait_token("cap_tok_1", horizon1)
+        .expect("register cap_tok_1");
+    let horizon2 = RetentionHorizon {
+        deadline_anchor_utc_hi_ms: t0 + 30_000,
+        reconcile_timeout_ms: 1_000,
+        cancel_grace_ms: 1_000,
+        grace_g_ms: 1_000,
+        max_slew_ppm: 100_500,
+        max_clock_width_ms: 2_000,
+    };
+    service
+        .register_wait_token("cap_tok_2", horizon2)
+        .expect("register cap_tok_2");
+
+    // 1. First delivery succeeds.
     let payload1 = vec![b'a'; 500];
     let req1 = build_signed_request_bytes(
         "POST",
-        "/v1/webhooks/unreg_tok_1",
+        "/v1/webhooks/cap_tok_1",
         t0 + 50,
-        Some("unreg-1"),
+        Some("cap-1"),
         &[],
         &payload1,
     );
     let (st1, _, body1) = send_raw_http(addr, &req1);
     assert_eq!(st1, 202);
 
-    // 2. Second unregistered delivery exceeds max_unregistered_stored_bytes -> 507 Insufficient Storage.
+    // 2. Second delivery exceeds max_total_stored_bytes -> 507 Insufficient Storage.
     let payload2 = vec![b'b'; 500];
     let req2 = build_signed_request_bytes(
         "POST",
-        "/v1/webhooks/unreg_tok_2",
+        "/v1/webhooks/cap_tok_2",
         t0 + 50,
-        Some("unreg-2"),
+        Some("cap-2"),
         &[],
         &payload2,
     );
@@ -1409,86 +1498,34 @@ fn http_unregistered_capacity_exhaustion_idempotent_replay_and_recovery() {
     assert_eq!(err_full["code"], "capacity_exhausted");
     assert_eq!(service.store_counts().expect("counts").callbacks, 1);
 
-    // 3. Idempotent replay of req1 MUST still succeed even while unregistered capacity is full.
+    // 3. Idempotent replay of req1 MUST still succeed even while total storage is full.
     let (st_replay, _, body_replay) = send_raw_http(addr, &req1);
     assert_eq!(st_replay, 202);
     assert_eq!(body_replay, body1);
 
-    // 4. Register horizon for unreg_tok_1 -> frees unregistered budget while preserving early delivery.
-    let horizon = RetentionHorizon {
-        deadline_anchor_utc_hi_ms: t0 + 10_000,
-        reconcile_timeout_ms: 1_000,
-        cancel_grace_ms: 1_000,
-        grace_g_ms: 1_000,
-        max_slew_ppm: 100_500,
-        max_clock_width_ms: 2_000,
-    };
-    let retain_until = service
-        .register_wait_token("unreg_tok_1", horizon)
-        .expect("register horizon");
-    assert_eq!(
-        service
-            .storage_usage()
-            .expect("usage")
-            .unregistered_stored_bytes,
-        0
-    );
-
-    // 5. Now req2 succeeds!
-    let (st2, _, _) = send_raw_http(addr, &req2);
-    assert_eq!(st2, 202);
-    assert_eq!(service.store_counts().expect("counts").callbacks, 2);
-
-    // 6. Third delivery for registered token exceeds max_total_stored_bytes -> 507.
-    let req3 = build_signed_request_bytes(
-        "POST",
-        "/v1/webhooks/unreg_tok_1",
-        t0 + 60,
-        Some("reg-3"),
-        &[],
-        &vec![b'c'; 500],
-    );
-    let (st_total_full, _, body_total_full) = send_raw_http(addr, &req3);
-    assert_eq!(st_total_full, 507);
-    let err_total: serde_json::Value = serde_json::from_slice(&body_total_full).expect("json");
-    assert_eq!(err_total["code"], "capacity_exhausted");
-
-    // 7. Consume and prune past retain_until -> both expired unreg_tok_1 and expired unregistered
-    //    unreg_tok_2 (5s early buffer) are pruned and capacity recovers.
+    // 4. Consume and prune past retain1 -> expired cap_tok_1 + its delivery are pruned and capacity recovers.
     let cb_id = service
-        .list_callback_summaries("unreg_tok_1", false, 10, None)
+        .list_callback_summaries("cap_tok_1", false, 10, None)
         .expect("summaries")
         .items[0]
         .callback_id
         .clone();
     assert!(service.mark_callback_consumed(&cb_id).expect("consume"));
-    clock.set(UtcInterval::new(retain_until + 1, retain_until + 101));
-    assert!(service.prune_expired().expect("prune") >= 4);
+    clock.set(UtcInterval::new(retain1 + 1, retain1 + 101));
+    assert!(service.prune_expired().expect("prune") >= 3);
     assert_eq!(service.store_counts().expect("counts").callbacks, 0);
 
-    // Register a new horizon for unreg_tok_1 so the follow-up delivery is admitted under registered capacity.
-    let horizon2 = RetentionHorizon {
-        deadline_anchor_utc_hi_ms: retain_until + 20_000,
-        reconcile_timeout_ms: 1_000,
-        cancel_grace_ms: 1_000,
-        grace_g_ms: 1_000,
-        max_slew_ppm: 100_500,
-        max_clock_width_ms: 2_000,
-    };
-    service
-        .register_wait_token("unreg_tok_1", horizon2)
-        .expect("re-register horizon");
-
-    let req3_after = build_signed_request_bytes(
+    // 5. Now a delivery for still-active cap_tok_2 succeeds!
+    let req2_after = build_signed_request_bytes(
         "POST",
-        "/v1/webhooks/unreg_tok_1",
-        retain_until + 50,
-        Some("reg-3"),
+        "/v1/webhooks/cap_tok_2",
+        retain1 + 50,
+        Some("cap-2"),
         &[],
-        &vec![b'c'; 500],
+        &payload2,
     );
-    let (st3_ok, _, _) = send_raw_http(addr, &req3_after);
-    assert_eq!(st3_ok, 202);
+    let (st2_ok, _, _) = send_raw_http(addr, &req2_after);
+    assert_eq!(st2_ok, 202);
 
     handle.shutdown().expect("shutdown");
 }
@@ -1506,6 +1543,7 @@ fn http_paginated_summary_listing_for_uploads_and_callbacks() {
     let addr = handle.local_addr();
 
     // Commit 5 uploads and 5 callbacks with distinct sizes and timestamps.
+    register_test_token(&service, "page_tok_http", t0 + 1_000_000);
     for i in 0..5u64 {
         clock.set(UtcInterval::new(t0 + i * 10, t0 + i * 10 + 100));
         let up_body = vec![b'u'; (i as usize + 1) * 32];
@@ -1667,6 +1705,7 @@ fn content_type_is_covered_by_hmac_signature_and_redelivery_conflict() {
     let addr = handle.local_addr();
 
     let path = "/v1/webhooks/ct_tok_1";
+    register_test_token(&service, "ct_tok_1", t0 + 1_000_000);
     let body = br#"{"hello":"world"}"#;
 
     // 1. Tampering with Content-Type without re-signing fails with 401 Unauthorized.
@@ -1779,6 +1818,7 @@ fn http_content_type_preserves_parameter_case_quoted_semicolons_and_rejects_malf
     let addr = handle.local_addr();
 
     let path = "/v1/uploads/ct_case_tok";
+    register_test_token(&service, "ct_case_tok", t0 + 1_000_000);
     let body = b"--AaB03x\r\npayload\r\n--AaB03x--";
 
     // 1. Multipart boundary case is preserved through signing, storage, and retrieval.
@@ -1882,16 +1922,14 @@ fn http_content_type_preserves_parameter_case_quoted_semicolons_and_rejects_malf
 }
 
 #[test]
-fn unregistered_deliveries_pruned_after_early_buffer_and_signature_window_free_capacity() {
+fn unregistered_and_expired_tokens_fail_closed_and_registered_multi_day_horizon_survives_pruning() {
     let t0 = 6_000_000u64;
+    let one_day_ms = 86_400_000u64;
     let clock = Arc::new(TestClock::new(UtcInterval::new(t0, t0 + 100)));
     let store = GatewayStore::open_in_memory().expect("store");
     let mut cfg = test_config();
-    cfg.default_early_buffer_ms = 10_000;
     cfg.max_skew_ms = 20_000;
     cfg.max_clock_width_ms = 2_000;
-    cfg.max_unregistered_stored_bytes = 2_000;
-    cfg.max_total_stored_bytes = 4_000;
 
     let service = GatewayService::new(cfg, clock.clone(), store).expect("service");
     let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
@@ -1900,86 +1938,152 @@ fn unregistered_deliveries_pruned_after_early_buffer_and_signature_window_free_c
         .expect("spawn");
     let addr = handle.local_addr();
 
-    // 1. First unregistered early callback fills unregistered capacity.
+    // (a) Ingress webhook AND upload for an unregistered token MUST fail closed (404 unknown_wait_token),
+    //     NOT persist any callback/upload/redelivery row, and NOT consume any storage.
     let payload = vec![b'a'; 500];
-    let (st1, _, _) = send_raw_http(
+    let (st_wh_unreg, _, body_wh_unreg) = send_raw_http(
         addr,
         &build_signed_request_bytes(
             "POST",
-            "/v1/webhooks/orphan_prune_1",
+            "/v1/webhooks/unreg_fail_closed",
             t0 + 50,
-            Some("orph-1"),
+            Some("unreg-wh-1"),
             &[],
             &payload,
         ),
     );
-    assert_eq!(st1, 202);
-    assert!(
-        service
-            .storage_usage()
-            .expect("usage")
-            .unregistered_stored_bytes
-            > 0
-    );
+    assert_eq!(st_wh_unreg, 404);
+    let err_wh: serde_json::Value = serde_json::from_slice(&body_wh_unreg).expect("err wh json");
+    assert_eq!(err_wh["code"], "unknown_wait_token");
 
-    // 2. Second unregistered callback is rejected with 507 while capacity is full.
-    let (st_full, _, _) = send_raw_http(
+    let (st_up_unreg, _, body_up_unreg) = send_raw_http(
         addr,
         &build_signed_request_bytes(
             "POST",
-            "/v1/webhooks/orphan_prune_2",
+            "/v1/uploads/unreg_fail_closed",
             t0 + 50,
-            Some("orph-2"),
-            &[],
+            Some("unreg-up-1"),
+            &[("Content-Type", "application/octet-stream")],
             &payload,
         ),
     );
-    assert_eq!(st_full, 507);
+    assert_eq!(st_up_unreg, 404);
+    let err_up: serde_json::Value = serde_json::from_slice(&body_up_unreg).expect("err up json");
+    assert_eq!(err_up["code"], "unknown_wait_token");
 
-    // Early buffer expires at (t0 + 100) + 10_000 + 2_000 = t0 + 12_100,
-    // while signature acceptance window expires at (t0 + 50) + 20_000 + 2_000 = t0 + 22_050.
-    // At t0 + 15_000 (past early buffer, still inside signature window), it MUST be retained.
-    clock.set(UtcInterval::new(t0 + 15_000, t0 + 15_100));
+    let counts_unreg = service.store_counts().expect("counts");
+    assert_eq!(counts_unreg.callbacks, 0);
+    assert_eq!(counts_unreg.uploads, 0);
+    assert_eq!(counts_unreg.redeliveries, 0);
     assert_eq!(
-        service
-            .prune_expired()
-            .expect("prune inside signature window"),
+        service.storage_usage().expect("usage").total_stored_bytes,
         0
     );
-    assert_eq!(service.store_counts().expect("counts").callbacks, 1);
-    assert_eq!(service.store_counts().expect("counts").redeliveries, 1);
 
-    // At t0 + 22_050 (exact boundary), still retained.
-    clock.set(UtcInterval::new(t0 + 22_050, t0 + 22_150));
-    assert_eq!(service.prune_expired().expect("prune at exact boundary"), 0);
-
-    // At t0 + 22_051 (strictly past BOTH early-buffer and signature horizons),
-    // unregistered callback and its redelivery row are pruned, freeing capacity!
-    clock.set(UtcInterval::new(t0 + 22_051, t0 + 22_151));
-    assert_eq!(
-        service.prune_expired().expect("prune expired unregistered"),
-        2
+    // (b) Runtime registers a multi-day authoritative horizon (7 days in the future) via HTTP
+    //     BEFORE external RPC dispatch. Early webhook and early upload arriving immediately
+    //     are acknowledged and survive pruning across multiple days (far past 1 hour) all the way
+    //     through the full registered reconciliation horizon.
+    let multi_day_horizon = serde_json::json!({
+        "deadline_anchor_utc_hi_ms": t0 + 7 * one_day_ms,
+        "reconcile_timeout_ms": 120_000u64,
+        "cancel_grace_ms": 30_000u64,
+        "grace_g_ms": 60_000u64,
+        "max_slew_ppm": 100_500u64,
+        "max_clock_width_ms": 2_000u64
+    });
+    let h_bytes = serde_json::to_vec(&multi_day_horizon).expect("horizon json");
+    let (st_reg, _, body_reg) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes(
+            "POST",
+            "/v1/tokens/multi_day_tok/horizon",
+            t0 + 50,
+            None,
+            &[],
+            &h_bytes,
+        ),
     );
-    let counts = service.store_counts().expect("counts after prune");
-    assert_eq!(counts.callbacks, 0);
-    assert_eq!(counts.redeliveries, 0);
-    let usage = service.storage_usage().expect("usage after prune");
-    assert_eq!(usage.total_stored_bytes, 0);
-    assert_eq!(usage.unregistered_stored_bytes, 0);
+    assert_eq!(st_reg, 200);
+    let reg_json: serde_json::Value = serde_json::from_slice(&body_reg).expect("reg ack");
+    let retain_until = reg_json["retention_until_utc_ms"].as_u64().unwrap();
+    assert!(retain_until > t0 + 7 * one_day_ms);
 
-    // A new early unregistered callback now succeeds!
-    let (st_new, _, _) = send_raw_http(
+    let (st_wh_ok, _, body_wh_ok) = send_raw_http(
         addr,
         &build_signed_request_bytes(
             "POST",
-            "/v1/webhooks/orphan_prune_3",
-            t0 + 22_100,
-            Some("orph-3"),
+            "/v1/webhooks/multi_day_tok",
+            t0 + 60,
+            Some("early-wh-days"),
             &[],
             &payload,
         ),
     );
-    assert_eq!(st_new, 202);
+    assert_eq!(st_wh_ok, 202);
+    let wh_ack: serde_json::Value = serde_json::from_slice(&body_wh_ok).expect("wh ack");
+    assert_eq!(wh_ack["retention_until_utc_ms"], retain_until);
+
+    let (st_up_ok, _, body_up_ok) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            "/v1/uploads/multi_day_tok",
+            t0 + 60,
+            Some("early-up-days"),
+            &[("Content-Type", "application/octet-stream")],
+            &payload,
+        ),
+    );
+    assert_eq!(st_up_ok, 201);
+    let up_ack: serde_json::Value = serde_json::from_slice(&body_up_ok).expect("up ack");
+    assert_eq!(up_ack["retention_until_utc_ms"], retain_until);
+
+    // Advance clock by 3 days (well past any 1-hour buffer) -> prune_expired MUST remove 0 records.
+    clock.set(UtcInterval::new(
+        t0 + 3 * one_day_ms,
+        t0 + 3 * one_day_ms + 100,
+    ));
+    assert_eq!(service.prune_expired().expect("prune after 3 days"), 0);
+    assert_eq!(service.store_counts().expect("counts").callbacks, 1);
+    assert_eq!(service.store_counts().expect("counts").uploads, 1);
+    assert_eq!(service.store_counts().expect("counts").redeliveries, 2);
+
+    // Advance to exact registered horizon boundary -> still 0 records pruned.
+    clock.set(UtcInterval::new(retain_until, retain_until + 100));
+    assert_eq!(service.prune_expired().expect("prune at boundary"), 0);
+
+    // Advance 1 ms strictly past the registered horizon:
+    // BEFORE pruning runs, a new ingress delivery for this expired token MUST fail closed!
+    clock.set(UtcInterval::new(retain_until + 1, retain_until + 101));
+    let (st_exp_ing, _, body_exp_ing) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            "/v1/webhooks/multi_day_tok",
+            retain_until + 50,
+            Some("late-after-expiry"),
+            &[],
+            b"{}",
+        ),
+    );
+    assert_eq!(st_exp_ing, 404);
+    let err_exp: serde_json::Value = serde_json::from_slice(&body_exp_ing).expect("err exp json");
+    assert_eq!(err_exp["code"], "unknown_wait_token");
+
+    // Pruning now reclaims the expired callback, upload, 2 redeliveries, and the wait_tokens row.
+    assert_eq!(service.prune_expired().expect("prune past horizon"), 5);
+    let counts_after = service.store_counts().expect("counts after prune");
+    assert_eq!(counts_after.callbacks, 0);
+    assert_eq!(counts_after.uploads, 0);
+    assert_eq!(counts_after.redeliveries, 0);
+    assert_eq!(
+        service
+            .storage_usage()
+            .expect("usage after prune")
+            .total_stored_bytes,
+        0
+    );
 
     handle.shutdown().expect("shutdown");
 }
@@ -1991,11 +2095,10 @@ fn large_content_type_headers_counted_against_storage_capacity() {
     let store = GatewayStore::open_in_memory().expect("store");
     let mut cfg = test_config();
     cfg.max_header_bytes = 4_096;
-    // Budget fits 1 tiny-payload delivery with a ~1000-byte Content-Type (~3_200 bytes total
-    // because Content-Type is persisted in BOTH buffered_callbacks and redeliveries),
-    // but MUST reject a 2nd delivery under max_unregistered_stored_bytes.
-    cfg.max_unregistered_stored_bytes = 3_500;
-    cfg.max_total_stored_bytes = 7_000;
+    // Budget fits 2 wait_tokens (~530 bytes) + 1 tiny-payload delivery with a ~1000-byte Content-Type
+    // (~3_200 bytes total because Content-Type is persisted in BOTH buffered_callbacks and redeliveries),
+    // but MUST reject a 2nd delivery under max_total_stored_bytes.
+    cfg.max_total_stored_bytes = 4_500;
 
     let service = GatewayService::new(cfg, clock, store).expect("service");
     let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
@@ -2003,6 +2106,9 @@ fn large_content_type_headers_counted_against_storage_capacity() {
         .spawn()
         .expect("spawn");
     let addr = handle.local_addr();
+
+    register_test_token(&service, "ct_cap_1", t0 + 1_000_000);
+    register_test_token(&service, "ct_cap_2", t0 + 1_000_000);
 
     let large_ct = format!("text/plain; pad={}", "A".repeat(980));
     assert!(large_ct.len() <= af_gateway::MAX_CONTENT_TYPE_BYTES);
@@ -2022,9 +2128,9 @@ fn large_content_type_headers_counted_against_storage_capacity() {
     let usage1 = service.storage_usage().expect("usage");
     // Must account for large_ct in BOTH buffered_callbacks and redeliveries (> 2 * 980 bytes).
     assert!(
-        usage1.unregistered_stored_bytes > (large_ct.len() as u64) * 2,
-        "expected unregistered_stored_bytes ({}) to count Content-Type in both tables (> {})",
-        usage1.unregistered_stored_bytes,
+        usage1.total_stored_bytes > (large_ct.len() as u64) * 2,
+        "expected total_stored_bytes ({}) to count Content-Type in both tables (> {})",
+        usage1.total_stored_bytes,
         (large_ct.len() as u64) * 2
     );
 
@@ -2060,6 +2166,7 @@ fn http_pagination_monotonic_seq_does_not_skip_concurrent_earlier_timestamp_deli
     let addr = handle.local_addr();
 
     // Commit 3 callbacks at t0+100, t0+110, t0+120.
+    register_test_token(&service, "seq_tok", t0 + 1_000_000);
     for i in 0..3u64 {
         clock.set(UtcInterval::new(t0 + 100 + i * 10, t0 + 200 + i * 10));
         let (st, _, _) = send_raw_http(
@@ -2215,7 +2322,6 @@ fn http_wait_token_registrations_enforce_total_storage_capacity_and_allow_extens
     let mut cfg = test_config();
     // Exact budget for 1 wait_tokens row; a 2nd distinct token MUST fail with 507.
     cfg.max_total_stored_bytes = tok1_bytes;
-    cfg.max_unregistered_stored_bytes = tok1_bytes;
 
     let service = GatewayService::new(cfg, clock.clone(), store).expect("service");
     let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
@@ -2251,7 +2357,6 @@ fn http_wait_token_registrations_enforce_total_storage_capacity_and_allow_extens
     let retain1 = ack1["retention_until_utc_ms"].as_u64().unwrap();
     let usage1 = service.storage_usage().expect("usage1");
     assert_eq!(usage1.total_stored_bytes, tok1_bytes);
-    assert_eq!(usage1.unregistered_stored_bytes, 0);
 
     // 2. Registering a second distinct wait token exceeds max_total_stored_bytes -> 507.
     let (st2, _, body2) = send_raw_http(
@@ -2343,6 +2448,8 @@ fn http_chunked_upload_with_many_small_chunks_succeeds_without_wire_overhead_413
         .spawn()
         .expect("spawn");
     let addr = handle.local_addr();
+
+    register_test_token(&service, "many_chunks_tok", t0 + 1_000_000);
 
     // Valid 5,000-byte payload split into 5,000 1-byte chunks -> 30,005 wire bytes,
     // which exceeds max_upload_bytes + 16 KiB (24,576) if buffered raw on the wire,

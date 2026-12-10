@@ -15,6 +15,8 @@ pub enum GatewayError {
     BadRequest(String),
     #[error("invalid host_wait_token")]
     InvalidWaitToken,
+    #[error("unknown or expired host_wait_token")]
+    UnknownWaitToken,
     #[error("invalid delivery identifier")]
     InvalidDeliveryId,
     #[error("missing or invalid ingress signature")]
@@ -82,7 +84,7 @@ impl GatewayError {
                 (400, "Bad Request")
             }
             Self::Unauthorized(_) | Self::TimestampOutOfWindow { .. } => (401, "Unauthorized"),
-            Self::NotFound => (404, "Not Found"),
+            Self::NotFound | Self::UnknownWaitToken => (404, "Not Found"),
             Self::MethodNotAllowed => (405, "Method Not Allowed"),
             Self::RedeliveryConflict => (409, "Conflict"),
             Self::PayloadTooLarge { .. } => (413, "Payload Too Large"),
@@ -103,6 +105,7 @@ impl GatewayError {
             Self::InvalidConfig(_) => "invalid_config",
             Self::BadRequest(_) => "bad_request",
             Self::InvalidWaitToken => "invalid_wait_token",
+            Self::UnknownWaitToken => "unknown_wait_token",
             Self::InvalidDeliveryId => "invalid_delivery_id",
             Self::Unauthorized(_) => "unauthorized",
             Self::ClockWidthExceeded { .. } => "clock_width_exceeded",

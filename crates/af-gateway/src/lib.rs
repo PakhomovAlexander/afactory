@@ -73,13 +73,7 @@ mod tests {
         ));
 
         let mut bad_cap = GatewayConfig::new("0123456789abcdef", "fedcba9876543210");
-        bad_cap.max_total_stored_bytes = 1024;
-        bad_cap.max_unregistered_stored_bytes = 2048;
-        assert!(matches!(
-            bad_cap.validate(),
-            Err(GatewayError::InvalidConfig(_))
-        ));
-        bad_cap.max_unregistered_stored_bytes = 0;
+        bad_cap.max_total_stored_bytes = 0;
         assert!(matches!(
             bad_cap.validate(),
             Err(GatewayError::InvalidConfig(_))
@@ -389,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn store_capacity_bounds_enforce_unregistered_limit_and_allow_replay_and_recovery() {
+    fn store_requires_registered_wait_token_enforces_total_capacity_and_allows_replay() {
         use crate::store::IngressRecord;
 
         let mut store = GatewayStore::open_in_memory().expect("store");
@@ -397,31 +391,84 @@ mod tests {
         let payload_sha = sha256_hex(&payload);
         let h1 = compute_h_redelivery(
             IngressKind::Webhook,
-            "orphan_tok",
+            "tok_1",
             Some("d1"),
             "application/json",
             &payload_sha,
         );
         let resp_body = b"{\"ok\":true}".to_vec();
 
-        // Probe exact stored byte size for rec1 using a generous initial budget, then tighten.
-        let mut probe_store = GatewayStore::open_in_memory().expect("probe store");
         let rec1 = IngressRecord {
             kind: IngressKind::Webhook,
-            host_wait_token: "orphan_tok",
+            host_wait_token: "tok_1",
             h_redelivery: &h1,
             delivery_id: Some("d1"),
             content_type: "application/json",
             payload: &payload,
             payload_sha256: &payload_sha,
             signed_timestamp_ms: 1_000,
+            received_utc_lo_ms: 1_000,
             received_utc_ms: 1_000,
-            default_retention_until_utc_ms: 5_000,
+            min_retention_until_utc_ms: 5_000,
         };
         let generous = StorageCapacity {
             max_total_stored_bytes: 1_000_000,
-            max_unregistered_stored_bytes: 1_000_000,
         };
+
+        // 1. Unregistered token fails closed without persisting or consuming storage.
+        let unreg_err = store.commit_ingress(&rec1, generous, |_| StoredResponse {
+            status: 202,
+            content_type: "application/json".to_string(),
+            body: resp_body.clone(),
+        });
+        assert!(matches!(unreg_err, Err(GatewayError::UnknownWaitToken)));
+        assert_eq!(store.storage_usage().expect("usage").total_stored_bytes, 0);
+        assert_eq!(
+            store.counts().expect("counts"),
+            StoreCounts {
+                redeliveries: 0,
+                callbacks: 0,
+                uploads: 0,
+            }
+        );
+
+        // 2. Registered token whose horizon has already expired also fails closed.
+        store
+            .register_wait_token("expired_tok", 500, 999, generous.max_total_stored_bytes)
+            .expect("register expired tok");
+        let h_exp = compute_h_redelivery(
+            IngressKind::Webhook,
+            "expired_tok",
+            Some("d-exp"),
+            "application/json",
+            &payload_sha,
+        );
+        let rec_exp = IngressRecord {
+            host_wait_token: "expired_tok",
+            h_redelivery: &h_exp,
+            delivery_id: Some("d-exp"),
+            ..rec1
+        };
+        assert!(matches!(
+            store.commit_ingress(&rec_exp, generous, |_| StoredResponse {
+                status: 202,
+                content_type: "application/json".to_string(),
+                body: resp_body.clone(),
+            }),
+            Err(GatewayError::UnknownWaitToken)
+        ));
+        assert_eq!(store.counts().expect("counts").callbacks, 0);
+        assert_eq!(store.prune_expired(1_000).expect("prune expired"), 1);
+
+        // 3. Probe exact stored byte size for rec1 using a generous initial budget, then tighten.
+        let mut probe_store = GatewayStore::open_in_memory().expect("probe store");
+        probe_store
+            .register_wait_token("tok_1", 2_000, 10_000, generous.max_total_stored_bytes)
+            .expect("probe register");
+        let tok1_bytes = probe_store
+            .storage_usage()
+            .expect("probe tok usage")
+            .total_stored_bytes;
         probe_store
             .commit_ingress(&rec1, generous, |_| StoredResponse {
                 status: 202,
@@ -432,13 +479,20 @@ mod tests {
         let one_record_bytes = probe_store
             .storage_usage()
             .expect("probe usage")
-            .unregistered_stored_bytes;
+            .total_stored_bytes
+            - tok1_bytes;
 
-        let wait_token_bytes = ("orphan_tok".len() as u64) + crate::store::RECORD_OVERHEAD_BYTES;
+        let tok2_bytes = ("tok_2".len() as u64) + crate::store::RECORD_OVERHEAD_BYTES;
         let capacity = StorageCapacity {
-            max_total_stored_bytes: one_record_bytes * 2 + wait_token_bytes + 16,
-            max_unregistered_stored_bytes: one_record_bytes + 8,
+            max_total_stored_bytes: tok1_bytes + tok2_bytes + one_record_bytes + 8,
         };
+
+        store
+            .register_wait_token("tok_1", 2_000, 10_000, capacity.max_total_stored_bytes)
+            .expect("register tok_1");
+        store
+            .register_wait_token("tok_2", 2_000, 20_000, capacity.max_total_stored_bytes)
+            .expect("register tok_2");
 
         let out1 = store
             .commit_ingress(&rec1, capacity, |_| StoredResponse {
@@ -446,29 +500,26 @@ mod tests {
                 content_type: "application/json".to_string(),
                 body: resp_body.clone(),
             })
-            .expect("first unregistered delivery fits");
+            .expect("first delivery fits");
         assert!(!out1.is_replayed());
         assert_eq!(
-            store
-                .storage_usage()
-                .expect("usage")
-                .unregistered_stored_bytes,
-            one_record_bytes
+            store.storage_usage().expect("usage").total_stored_bytes,
+            tok1_bytes + tok2_bytes + one_record_bytes
         );
 
-        // Second distinct unregistered delivery must be refused with CapacityExhausted.
+        // 4. Second distinct delivery must be refused with CapacityExhausted("total").
         let h2 = compute_h_redelivery(
             IngressKind::Webhook,
-            "orphan_tok_2",
+            "tok_2",
             Some("d2"),
             "application/json",
             &payload_sha,
         );
         let rec2 = IngressRecord {
-            host_wait_token: "orphan_tok_2",
+            host_wait_token: "tok_2",
             h_redelivery: &h2,
             delivery_id: Some("d2"),
-            default_retention_until_utc_ms: 20_000,
+            min_retention_until_utc_ms: 5_000,
             ..rec1
         };
         let err = store.commit_ingress(&rec2, capacity, |_| StoredResponse {
@@ -478,52 +529,30 @@ mod tests {
         });
         assert!(matches!(
             err,
-            Err(GatewayError::CapacityExhausted {
-                scope: "unregistered",
-                ..
-            })
+            Err(GatewayError::CapacityExhausted { scope: "total", .. })
         ));
 
-        // Idempotent replay of rec1 STILL succeeds while unregistered storage is full.
+        // 5. Idempotent replay of rec1 STILL succeeds while total storage is full.
         let replay = store
             .commit_ingress(&rec1, capacity, |_| unreachable!("must replay"))
             .expect("replay while full");
         assert!(replay.is_replayed());
 
-        // Registering orphan_tok frees unregistered capacity while preserving rec1 until its horizon.
-        store
-            .register_wait_token("orphan_tok", 2_000, 10_000, capacity.max_total_stored_bytes)
-            .expect("register horizon");
-        assert_eq!(
-            store
-                .storage_usage()
-                .expect("usage")
-                .unregistered_stored_bytes,
-            0
-        );
+        // 6. Pruning past tok_1's horizon removes rec1 and tok_1, freeing capacity for rec2.
+        assert!(store.prune_expired(10_001).expect("prune tok_1") >= 3);
         let out2 = store
             .commit_ingress(&rec2, capacity, |_| StoredResponse {
                 status: 202,
                 content_type: "application/json".to_string(),
                 body: resp_body.clone(),
             })
-            .expect("second unregistered delivery succeeds after registration");
+            .expect("second delivery succeeds after pruning tok_1");
         assert!(!out2.is_replayed());
 
-        // Pruning past orphan_tok's horizon removes rec1 while retaining rec2 (horizon 20_000).
-        assert!(store.prune_expired(10_001).expect("prune") >= 2);
-        let usage_after_rec1 = store.storage_usage().expect("usage");
-        assert_eq!(
-            usage_after_rec1.total_stored_bytes,
-            usage_after_rec1.unregistered_stored_bytes
-        );
-        assert!(usage_after_rec1.unregistered_stored_bytes > 0);
-
-        // Pruning past rec2's unregistered early-buffer horizon reclaims rec2 and frees all capacity.
-        assert!(store.prune_expired(20_001).expect("prune unregistered") >= 2);
+        // 7. Pruning past tok_2's horizon reclaims rec2 and tok_2 and frees all capacity.
+        assert!(store.prune_expired(20_001).expect("prune tok_2") >= 3);
         let usage_empty = store.storage_usage().expect("usage empty");
         assert_eq!(usage_empty.total_stored_bytes, 0);
-        assert_eq!(usage_empty.unregistered_stored_bytes, 0);
     }
 
     #[test]
@@ -533,8 +562,10 @@ mod tests {
         let mut store = GatewayStore::open_in_memory().expect("store");
         let capacity = StorageCapacity {
             max_total_stored_bytes: 10 * 1024 * 1024,
-            max_unregistered_stored_bytes: 10 * 1024 * 1024,
         };
+        store
+            .register_wait_token("page_tok", 10_000, 50_000, capacity.max_total_stored_bytes)
+            .expect("register page_tok");
         for idx in 0..5u64 {
             let payload = vec![b'a'; (idx as usize + 1) * 10];
             let sha = sha256_hex(&payload);
@@ -555,8 +586,9 @@ mod tests {
                 payload: &payload,
                 payload_sha256: &sha,
                 signed_timestamp_ms: 1_000 + idx,
+                received_utc_lo_ms: 1_000 + idx,
                 received_utc_ms: 1_000 + idx,
-                default_retention_until_utc_ms: 50_000,
+                min_retention_until_utc_ms: 50_000,
             };
             store
                 .commit_ingress(&rec, capacity, |_| StoredResponse {
@@ -597,8 +629,9 @@ mod tests {
             payload: &late_payload,
             payload_sha256: &late_sha,
             signed_timestamp_ms: 900,
+            received_utc_lo_ms: 900,
             received_utc_ms: 900,
-            default_retention_until_utc_ms: 50_000,
+            min_retention_until_utc_ms: 50_000,
         };
         store
             .commit_ingress(&late_rec, capacity, |_| StoredResponse {
@@ -747,7 +780,6 @@ mod tests {
             .expect("first wait token fits");
         let usage = store.storage_usage().expect("usage after tok1");
         assert_eq!(usage.total_stored_bytes, tok1_bytes);
-        assert_eq!(usage.unregistered_stored_bytes, 0);
 
         // Inserting a second new wait_token must fail with CapacityExhausted.
         let err = store.register_wait_token(tok2, 1_000, 5_000, max_total);
