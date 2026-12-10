@@ -13,8 +13,8 @@ use crate::http::{HttpRequest, HttpResponse};
 use crate::redact::{redact_headers, redact_line, redact_token};
 use crate::store::{
     BufferedCallback, BufferedCallbackSummary, DEFAULT_PAGE_LIMIT, GatewayStore, IngressRecord,
-    MAX_PAGE_LIMIT, StorageCapacity, StorageUsage, StoreCounts, StoredResponse, StoredUpload,
-    StoredUploadSummary, SummaryPage,
+    MAX_PAGE_LIMIT, PageCursor, StorageCapacity, StorageUsage, StoreCounts, StoredResponse,
+    StoredUpload, StoredUploadSummary, SummaryPage,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
@@ -79,11 +79,14 @@ struct CallbacksListBody {
     callbacks: Vec<CallbackSummary>,
     has_more: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    next_after_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     next_after_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 struct CallbackSummary {
+    seq: u64,
     callback_id: String,
     h_redelivery: String,
     delivery_id: Option<String>,
@@ -112,11 +115,14 @@ struct UploadsListBody {
     uploads: Vec<UploadSummary>,
     has_more: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    next_after_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     next_after_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 struct UploadSummary {
+    seq: u64,
     upload_id: String,
     h_redelivery: String,
     delivery_id: Option<String>,
@@ -218,14 +224,14 @@ impl GatewayService {
         host_wait_token: &str,
         include_consumed: bool,
         limit: usize,
-        after_id: Option<&str>,
+        cursor: Option<PageCursor<'_>>,
     ) -> Result<SummaryPage<BufferedCallbackSummary>> {
         validate_wait_token(host_wait_token)?;
-        if let Some(id) = after_id {
+        if let Some(PageCursor::AfterId(id)) = cursor {
             validate_delivery_id(id)?;
         }
         let store = self.store.lock().expect("gateway store mutex");
-        store.list_callback_summaries(host_wait_token, include_consumed, limit, after_id)
+        store.list_callback_summaries(host_wait_token, include_consumed, limit, cursor)
     }
 
     /// Mark a buffered callback as consumed.
@@ -251,14 +257,14 @@ impl GatewayService {
         host_wait_token: &str,
         include_consumed: bool,
         limit: usize,
-        after_id: Option<&str>,
+        cursor: Option<PageCursor<'_>>,
     ) -> Result<SummaryPage<StoredUploadSummary>> {
         validate_wait_token(host_wait_token)?;
-        if let Some(id) = after_id {
+        if let Some(PageCursor::AfterId(id)) = cursor {
             validate_delivery_id(id)?;
         }
         let store = self.store.lock().expect("gateway store mutex");
-        store.list_upload_summaries(host_wait_token, include_consumed, limit, after_id)
+        store.list_upload_summaries(host_wait_token, include_consumed, limit, cursor)
     }
 
     /// Mark a stored upload as consumed.
@@ -576,16 +582,22 @@ impl GatewayService {
             validate_delivery_id(id)?;
         }
         let _ = self.authenticate_signed_request(req, delivery_id, &self.config.runtime_secret)?;
-        let (limit, after_id) = parse_pagination_query(req.query.as_deref())?;
+        let (limit, cursor) = parse_pagination_query(req.query.as_deref())?;
 
         let page = {
             let store = self.store.lock().expect("gateway store mutex");
-            store.list_callback_summaries(host_wait_token, false, limit, after_id.as_deref())?
+            store.list_callback_summaries(
+                host_wait_token,
+                false,
+                limit,
+                cursor.as_ref().map(OwnedPageCursor::as_cursor),
+            )?
         };
         let summaries = page
             .items
             .into_iter()
             .map(|cb| CallbackSummary {
+                seq: cb.seq,
                 callback_id: cb.callback_id,
                 h_redelivery: format!("sha256:{}", cb.h_redelivery),
                 delivery_id: cb.delivery_id,
@@ -603,6 +615,7 @@ impl GatewayService {
             host_wait_token: host_wait_token.to_string(),
             callbacks: summaries,
             has_more: page.has_more,
+            next_after_seq: page.next_after_seq,
             next_after_id: page.next_after_id,
         })
         .expect("CallbacksListBody serialization is infallible");
@@ -757,16 +770,22 @@ impl GatewayService {
             validate_delivery_id(id)?;
         }
         let _ = self.authenticate_signed_request(req, delivery_id, &self.config.runtime_secret)?;
-        let (limit, after_id) = parse_pagination_query(req.query.as_deref())?;
+        let (limit, cursor) = parse_pagination_query(req.query.as_deref())?;
 
         let page = {
             let store = self.store.lock().expect("gateway store mutex");
-            store.list_upload_summaries(host_wait_token, false, limit, after_id.as_deref())?
+            store.list_upload_summaries(
+                host_wait_token,
+                false,
+                limit,
+                cursor.as_ref().map(OwnedPageCursor::as_cursor),
+            )?
         };
         let summaries = page
             .items
             .into_iter()
             .map(|up| UploadSummary {
+                seq: up.seq,
                 upload_id: up.upload_id,
                 h_redelivery: format!("sha256:{}", up.h_redelivery),
                 delivery_id: up.delivery_id,
@@ -784,6 +803,7 @@ impl GatewayService {
             host_wait_token: host_wait_token.to_string(),
             uploads: summaries,
             has_more: page.has_more,
+            next_after_seq: page.next_after_seq,
             next_after_id: page.next_after_id,
         })
         .expect("UploadsListBody serialization is infallible");
@@ -915,10 +935,11 @@ impl GatewayService {
             GatewayError::Unauthorized(format!("missing {HEADER_SIGNATURE} header"))
         })?;
         let body_sha256 = sha256_hex(&req.body);
+        let request_target = req.request_target();
         verify_signature(
             secret,
             &req.method,
-            &req.path,
+            &request_target,
             timestamp_ms,
             delivery_id,
             Some(&content_type),
@@ -957,12 +978,7 @@ fn extract_route_token(path: &str) -> Option<&str> {
 fn extract_canonical_content_type(req: &HttpRequest) -> Result<String> {
     let mut canonical: Option<String> = None;
     for raw in req.headers_named("content-type") {
-        if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            return Err(GatewayError::BadRequest(
-                "invalid Content-Type header".to_string(),
-            ));
-        }
-        let next = canonicalize_content_type(Some(raw));
+        let next = canonicalize_content_type(Some(raw))?;
         if let Some(prev) = &canonical
             && prev != &next
         {
@@ -972,11 +988,29 @@ fn extract_canonical_content_type(req: &HttpRequest) -> Result<String> {
         }
         canonical = Some(next);
     }
-    Ok(canonical.unwrap_or_else(|| canonicalize_content_type(None)))
+    match canonical {
+        Some(ct) => Ok(ct),
+        None => canonicalize_content_type(None),
+    }
 }
 
-fn parse_pagination_query(query: Option<&str>) -> Result<(usize, Option<String>)> {
+enum OwnedPageCursor {
+    AfterSeq(u64),
+    AfterId(String),
+}
+
+impl OwnedPageCursor {
+    fn as_cursor(&self) -> PageCursor<'_> {
+        match self {
+            Self::AfterSeq(seq) => PageCursor::AfterSeq(*seq),
+            Self::AfterId(id) => PageCursor::AfterId(id.as_str()),
+        }
+    }
+}
+
+fn parse_pagination_query(query: Option<&str>) -> Result<(usize, Option<OwnedPageCursor>)> {
     let mut limit: Option<usize> = None;
+    let mut after_seq: Option<u64> = None;
     let mut after_id: Option<String> = None;
     let Some(raw) = query else {
         return Ok((DEFAULT_PAGE_LIMIT, None));
@@ -1007,6 +1041,17 @@ fn parse_pagination_query(query: Option<&str>) -> Result<(usize, Option<String>)
                 }
                 limit = Some(parsed.min(MAX_PAGE_LIMIT));
             }
+            "after_seq" => {
+                if after_seq.is_some() {
+                    return Err(GatewayError::BadRequest(
+                        "duplicate after_seq query parameter".to_string(),
+                    ));
+                }
+                let parsed = value.parse::<u64>().map_err(|_| {
+                    GatewayError::BadRequest("invalid after_seq query parameter".to_string())
+                })?;
+                after_seq = Some(parsed);
+            }
             "after_id" => {
                 if after_id.is_some() {
                     return Err(GatewayError::BadRequest(
@@ -1023,7 +1068,17 @@ fn parse_pagination_query(query: Option<&str>) -> Result<(usize, Option<String>)
             }
         }
     }
-    Ok((limit.unwrap_or(DEFAULT_PAGE_LIMIT), after_id))
+    let cursor = match (after_seq, after_id) {
+        (Some(_), Some(_)) => {
+            return Err(GatewayError::BadRequest(
+                "after_seq and after_id query parameters are mutually exclusive".to_string(),
+            ));
+        }
+        (Some(seq), None) => Some(OwnedPageCursor::AfterSeq(seq)),
+        (None, Some(id)) => Some(OwnedPageCursor::AfterId(id)),
+        (None, None) => None,
+    };
+    Ok((limit.unwrap_or(DEFAULT_PAGE_LIMIT), cursor))
 }
 
 fn status_reason(status: u16, default_reason: &'static str) -> &'static str {

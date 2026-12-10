@@ -1,7 +1,7 @@
 //! Durable SQLite store (`af-gateway/store@1`) for `H_redelivery` deduplication,
 //! early-buffered webhook callbacks, and HTTP uploads.
 
-use crate::auth::IngressKind;
+use crate::auth::{IngressKind, MAX_CONTENT_TYPE_BYTES};
 use crate::error::{GatewayError, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
@@ -29,11 +29,21 @@ pub struct StorageUsage {
     pub unregistered_stored_bytes: u64,
 }
 
+/// Pagination cursor for bounded summary listing queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageCursor<'a> {
+    /// Resume strictly after the durable monotonic sequence number.
+    AfterSeq(u64),
+    /// Resume strictly after the durable sequence number of the given callback/upload ID.
+    AfterId(&'a str),
+}
+
 /// Paginated summary result returned by bounded listing queries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SummaryPage<T> {
     pub items: Vec<T>,
     pub has_more: bool,
+    pub next_after_seq: Option<u64>,
     pub next_after_id: Option<String>,
 }
 
@@ -84,6 +94,7 @@ pub struct IngressRecord<'a> {
 /// Durable buffered webhook callback keyed exclusively by `host_wait_token`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BufferedCallback {
+    pub seq: u64,
     pub callback_id: String,
     pub host_wait_token: String,
     pub h_redelivery: String,
@@ -100,6 +111,7 @@ pub struct BufferedCallback {
 /// Metadata-only summary of a buffered webhook callback (never loads `payload` BLOB).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BufferedCallbackSummary {
+    pub seq: u64,
     pub callback_id: String,
     pub host_wait_token: String,
     pub h_redelivery: String,
@@ -116,6 +128,7 @@ pub struct BufferedCallbackSummary {
 /// Durable HTTP upload record keyed by `host_wait_token` and `H_redelivery`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredUpload {
+    pub seq: u64,
     pub upload_id: String,
     pub host_wait_token: String,
     pub h_redelivery: String,
@@ -133,6 +146,7 @@ pub struct StoredUpload {
 /// Metadata-only summary of a durable HTTP upload (never loads `payload` BLOB).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredUploadSummary {
+    pub seq: u64,
     pub upload_id: String,
     pub host_wait_token: String,
     pub h_redelivery: String,
@@ -276,6 +290,12 @@ impl GatewayStore {
     where
         F: FnOnce(u64) -> StoredResponse,
     {
+        if record.content_type.len() > MAX_CONTENT_TYPE_BYTES {
+            return Err(GatewayError::BadRequest(format!(
+                "Content-Type exceeds maximum length of {MAX_CONTENT_TYPE_BYTES} bytes"
+            )));
+        }
+
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -359,12 +379,30 @@ impl GatewayStore {
             .max(record.default_retention_until_utc_ms);
 
         let response = build_response(effective_retention_ms);
+        let side_effect_id = format!("{}-{}", record.kind.as_str(), &record.h_redelivery[..24]);
 
         // 4. Atomically enforce durable storage capacity BEFORE admitting any new delivery.
-        let incoming_bytes = (record.payload.len() as u64)
-            .saturating_add(RECORD_OVERHEAD_BYTES)
-            .saturating_add(response.body.len() as u64)
+        //    Account for every variable-length persisted column across both the side-effect row
+        //    and the redelivery ledger row, plus fixed per-row overhead.
+        let side_effect_bytes = (side_effect_id.len() as u64)
+            .saturating_add(record.host_wait_token.len() as u64)
+            .saturating_add(record.h_redelivery.len() as u64)
+            .saturating_add(record.delivery_id.map_or(0, str::len) as u64)
+            .saturating_add(record.content_type.len() as u64)
+            .saturating_add(record.payload.len() as u64)
+            .saturating_add(record.payload_sha256.len() as u64)
             .saturating_add(RECORD_OVERHEAD_BYTES);
+        let redelivery_bytes = (record.h_redelivery.len() as u64)
+            .saturating_add(delivery_scope_key.as_deref().map_or(0, str::len) as u64)
+            .saturating_add(record.kind.as_str().len() as u64)
+            .saturating_add(record.host_wait_token.len() as u64)
+            .saturating_add(record.payload_sha256.len() as u64)
+            .saturating_add(record.content_type.len() as u64)
+            .saturating_add(response.content_type.len() as u64)
+            .saturating_add(response.body.len() as u64)
+            .saturating_add(side_effect_id.len() as u64)
+            .saturating_add(RECORD_OVERHEAD_BYTES);
+        let incoming_bytes = side_effect_bytes.saturating_add(redelivery_bytes);
         let usage = query_storage_usage(&tx)?;
         if usage.total_stored_bytes.saturating_add(incoming_bytes) > capacity.max_total_stored_bytes
         {
@@ -389,7 +427,6 @@ impl GatewayStore {
             });
         }
 
-        let side_effect_id = format!("{}-{}", record.kind.as_str(), &record.h_redelivery[..24]);
         let signed_ts_i64 = u64_to_i64(record.signed_timestamp_ms);
         let received_i64 = u64_to_i64(record.received_utc_ms);
         let retention_i64 = u64_to_i64(effective_retention_ms);
@@ -469,13 +506,15 @@ impl GatewayStore {
 
     /// List paginated metadata-only summaries of buffered webhook callbacks for `host_wait_token`.
     ///
-    /// Never loads the `payload` BLOB column; computes `size_bytes` via `LENGTH(payload)`.
+    /// Ordered strictly by durable monotonic `seq ASC` so concurrent deliveries committed after
+    /// an earlier page can never fall behind a pagination cursor. Never loads the `payload` BLOB
+    /// column; computes `size_bytes` via `LENGTH(payload)`.
     pub fn list_callback_summaries(
         &self,
         host_wait_token: &str,
         include_consumed: bool,
         limit: usize,
-        after_id: Option<&str>,
+        cursor: Option<PageCursor<'_>>,
     ) -> Result<SummaryPage<BufferedCallbackSummary>> {
         let effective_limit = limit.clamp(1, MAX_PAGE_LIMIT);
         let fetch_limit = i64::try_from(effective_limit.saturating_add(1)).unwrap_or(i64::MAX);
@@ -485,35 +524,43 @@ impl GatewayStore {
             " AND consumed = 0"
         };
 
+        let after_seq: Option<i64> = match cursor {
+            None => None,
+            Some(PageCursor::AfterSeq(seq)) => Some(u64_to_i64(seq)),
+            Some(PageCursor::AfterId(cursor_id)) => {
+                let resolved: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT seq FROM buffered_callbacks
+                         WHERE host_wait_token = ?1 AND callback_id = ?2",
+                        params![host_wait_token, cursor_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(seq) = resolved else {
+                    return Err(GatewayError::BadRequest(
+                        "unknown or expired after_id cursor".to_string(),
+                    ));
+                };
+                Some(seq)
+            }
+        };
+
         let mut items = Vec::new();
-        if let Some(cursor_id) = after_id {
-            let cursor_ts: Option<i64> = self
-                .conn
-                .query_row(
-                    "SELECT received_utc_ms FROM buffered_callbacks
-                     WHERE host_wait_token = ?1 AND callback_id = ?2",
-                    params![host_wait_token, cursor_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(cursor_ts) = cursor_ts else {
-                return Err(GatewayError::BadRequest(
-                    "unknown or expired after_id cursor".to_string(),
-                ));
-            };
+        if let Some(seq_cursor) = after_seq {
             let sql = format!(
-                "SELECT callback_id, host_wait_token, h_redelivery, delivery_id, content_type,
+                "SELECT seq, callback_id, host_wait_token, h_redelivery, delivery_id, content_type,
                         payload_sha256, LENGTH(payload), signed_timestamp_ms, received_utc_ms,
                         retention_until_utc_ms, consumed
                  FROM buffered_callbacks
                  WHERE host_wait_token = ?1{consumed_clause}
-                   AND (received_utc_ms > ?2 OR (received_utc_ms = ?2 AND callback_id > ?3))
-                 ORDER BY received_utc_ms ASC, callback_id ASC
-                 LIMIT ?4"
+                   AND seq > ?2
+                 ORDER BY seq ASC
+                 LIMIT ?3"
             );
             let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(
-                params![host_wait_token, cursor_ts, cursor_id, fetch_limit],
+                params![host_wait_token, seq_cursor, fetch_limit],
                 map_callback_summary_row,
             )?;
             for row in rows {
@@ -521,12 +568,12 @@ impl GatewayStore {
             }
         } else {
             let sql = format!(
-                "SELECT callback_id, host_wait_token, h_redelivery, delivery_id, content_type,
+                "SELECT seq, callback_id, host_wait_token, h_redelivery, delivery_id, content_type,
                         payload_sha256, LENGTH(payload), signed_timestamp_ms, received_utc_ms,
                         retention_until_utc_ms, consumed
                  FROM buffered_callbacks
                  WHERE host_wait_token = ?1{consumed_clause}
-                 ORDER BY received_utc_ms ASC, callback_id ASC
+                 ORDER BY seq ASC
                  LIMIT ?2"
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -543,6 +590,11 @@ impl GatewayStore {
         if has_more {
             items.truncate(effective_limit);
         }
+        let next_after_seq = if has_more {
+            items.last().map(|cb| cb.seq)
+        } else {
+            None
+        };
         let next_after_id = if has_more {
             items.last().map(|cb| cb.callback_id.clone())
         } else {
@@ -551,6 +603,7 @@ impl GatewayStore {
         Ok(SummaryPage {
             items,
             has_more,
+            next_after_seq,
             next_after_id,
         })
     }
@@ -562,34 +615,35 @@ impl GatewayStore {
         include_consumed: bool,
     ) -> Result<Vec<BufferedCallback>> {
         let sql = if include_consumed {
-            "SELECT callback_id, host_wait_token, h_redelivery, delivery_id, content_type,
+            "SELECT seq, callback_id, host_wait_token, h_redelivery, delivery_id, content_type,
                     payload, payload_sha256, signed_timestamp_ms, received_utc_ms,
                     retention_until_utc_ms, consumed
              FROM buffered_callbacks
              WHERE host_wait_token = ?1
-             ORDER BY received_utc_ms ASC, callback_id ASC"
+             ORDER BY seq ASC"
         } else {
-            "SELECT callback_id, host_wait_token, h_redelivery, delivery_id, content_type,
+            "SELECT seq, callback_id, host_wait_token, h_redelivery, delivery_id, content_type,
                     payload, payload_sha256, signed_timestamp_ms, received_utc_ms,
                     retention_until_utc_ms, consumed
              FROM buffered_callbacks
              WHERE host_wait_token = ?1 AND consumed = 0
-             ORDER BY received_utc_ms ASC, callback_id ASC"
+             ORDER BY seq ASC"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params![host_wait_token], |row| {
             Ok(BufferedCallback {
-                callback_id: row.get(0)?,
-                host_wait_token: row.get(1)?,
-                h_redelivery: row.get(2)?,
-                delivery_id: row.get(3)?,
-                content_type: row.get(4)?,
-                payload: row.get(5)?,
-                payload_sha256: row.get(6)?,
-                signed_timestamp_ms: i64_to_u64(row.get(7)?),
-                received_utc_ms: i64_to_u64(row.get(8)?),
-                retention_until_utc_ms: i64_to_u64(row.get(9)?),
-                consumed: row.get::<_, i64>(10)? != 0,
+                seq: i64_to_u64(row.get(0)?),
+                callback_id: row.get(1)?,
+                host_wait_token: row.get(2)?,
+                h_redelivery: row.get(3)?,
+                delivery_id: row.get(4)?,
+                content_type: row.get(5)?,
+                payload: row.get(6)?,
+                payload_sha256: row.get(7)?,
+                signed_timestamp_ms: i64_to_u64(row.get(8)?),
+                received_utc_ms: i64_to_u64(row.get(9)?),
+                retention_until_utc_ms: i64_to_u64(row.get(10)?),
+                consumed: row.get::<_, i64>(11)? != 0,
             })
         })?;
         let mut out = Vec::new();
@@ -607,7 +661,7 @@ impl GatewayStore {
     ) -> Result<Option<BufferedCallback>> {
         self.conn
             .query_row(
-                "SELECT callback_id, host_wait_token, h_redelivery, delivery_id, content_type,
+                "SELECT seq, callback_id, host_wait_token, h_redelivery, delivery_id, content_type,
                         payload, payload_sha256, signed_timestamp_ms, received_utc_ms,
                         retention_until_utc_ms, consumed
                  FROM buffered_callbacks
@@ -615,17 +669,18 @@ impl GatewayStore {
                 params![host_wait_token, callback_id],
                 |row| {
                     Ok(BufferedCallback {
-                        callback_id: row.get(0)?,
-                        host_wait_token: row.get(1)?,
-                        h_redelivery: row.get(2)?,
-                        delivery_id: row.get(3)?,
-                        content_type: row.get(4)?,
-                        payload: row.get(5)?,
-                        payload_sha256: row.get(6)?,
-                        signed_timestamp_ms: i64_to_u64(row.get(7)?),
-                        received_utc_ms: i64_to_u64(row.get(8)?),
-                        retention_until_utc_ms: i64_to_u64(row.get(9)?),
-                        consumed: row.get::<_, i64>(10)? != 0,
+                        seq: i64_to_u64(row.get(0)?),
+                        callback_id: row.get(1)?,
+                        host_wait_token: row.get(2)?,
+                        h_redelivery: row.get(3)?,
+                        delivery_id: row.get(4)?,
+                        content_type: row.get(5)?,
+                        payload: row.get(6)?,
+                        payload_sha256: row.get(7)?,
+                        signed_timestamp_ms: i64_to_u64(row.get(8)?),
+                        received_utc_ms: i64_to_u64(row.get(9)?),
+                        retention_until_utc_ms: i64_to_u64(row.get(10)?),
+                        consumed: row.get::<_, i64>(11)? != 0,
                     })
                 },
             )
@@ -673,13 +728,15 @@ impl GatewayStore {
 
     /// List paginated metadata-only summaries of durable HTTP uploads for `host_wait_token`.
     ///
-    /// Never loads the `payload` BLOB column; computes `size_bytes` via `LENGTH(payload)`.
+    /// Ordered strictly by durable monotonic `seq ASC` so concurrent deliveries committed after
+    /// an earlier page can never fall behind a pagination cursor. Never loads the `payload` BLOB
+    /// column; computes `size_bytes` via `LENGTH(payload)`.
     pub fn list_upload_summaries(
         &self,
         host_wait_token: &str,
         include_consumed: bool,
         limit: usize,
-        after_id: Option<&str>,
+        cursor: Option<PageCursor<'_>>,
     ) -> Result<SummaryPage<StoredUploadSummary>> {
         let effective_limit = limit.clamp(1, MAX_PAGE_LIMIT);
         let fetch_limit = i64::try_from(effective_limit.saturating_add(1)).unwrap_or(i64::MAX);
@@ -689,35 +746,43 @@ impl GatewayStore {
             " AND consumed = 0"
         };
 
+        let after_seq: Option<i64> = match cursor {
+            None => None,
+            Some(PageCursor::AfterSeq(seq)) => Some(u64_to_i64(seq)),
+            Some(PageCursor::AfterId(cursor_id)) => {
+                let resolved: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT seq FROM uploads
+                         WHERE host_wait_token = ?1 AND upload_id = ?2",
+                        params![host_wait_token, cursor_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(seq) = resolved else {
+                    return Err(GatewayError::BadRequest(
+                        "unknown or expired after_id cursor".to_string(),
+                    ));
+                };
+                Some(seq)
+            }
+        };
+
         let mut items = Vec::new();
-        if let Some(cursor_id) = after_id {
-            let cursor_ts: Option<i64> = self
-                .conn
-                .query_row(
-                    "SELECT received_utc_ms FROM uploads
-                     WHERE host_wait_token = ?1 AND upload_id = ?2",
-                    params![host_wait_token, cursor_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(cursor_ts) = cursor_ts else {
-                return Err(GatewayError::BadRequest(
-                    "unknown or expired after_id cursor".to_string(),
-                ));
-            };
+        if let Some(seq_cursor) = after_seq {
             let sql = format!(
-                "SELECT upload_id, host_wait_token, h_redelivery, delivery_id, content_type,
+                "SELECT seq, upload_id, host_wait_token, h_redelivery, delivery_id, content_type,
                         payload_sha256, LENGTH(payload), signed_timestamp_ms, received_utc_ms,
                         retention_until_utc_ms, consumed
                  FROM uploads
                  WHERE host_wait_token = ?1{consumed_clause}
-                   AND (received_utc_ms > ?2 OR (received_utc_ms = ?2 AND upload_id > ?3))
-                 ORDER BY received_utc_ms ASC, upload_id ASC
-                 LIMIT ?4"
+                   AND seq > ?2
+                 ORDER BY seq ASC
+                 LIMIT ?3"
             );
             let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(
-                params![host_wait_token, cursor_ts, cursor_id, fetch_limit],
+                params![host_wait_token, seq_cursor, fetch_limit],
                 map_upload_summary_row,
             )?;
             for row in rows {
@@ -725,12 +790,12 @@ impl GatewayStore {
             }
         } else {
             let sql = format!(
-                "SELECT upload_id, host_wait_token, h_redelivery, delivery_id, content_type,
+                "SELECT seq, upload_id, host_wait_token, h_redelivery, delivery_id, content_type,
                         payload_sha256, LENGTH(payload), signed_timestamp_ms, received_utc_ms,
                         retention_until_utc_ms, consumed
                  FROM uploads
                  WHERE host_wait_token = ?1{consumed_clause}
-                 ORDER BY received_utc_ms ASC, upload_id ASC
+                 ORDER BY seq ASC
                  LIMIT ?2"
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -747,6 +812,11 @@ impl GatewayStore {
         if has_more {
             items.truncate(effective_limit);
         }
+        let next_after_seq = if has_more {
+            items.last().map(|up| up.seq)
+        } else {
+            None
+        };
         let next_after_id = if has_more {
             items.last().map(|up| up.upload_id.clone())
         } else {
@@ -755,6 +825,7 @@ impl GatewayStore {
         Ok(SummaryPage {
             items,
             has_more,
+            next_after_seq,
             next_after_id,
         })
     }
@@ -766,35 +837,36 @@ impl GatewayStore {
         include_consumed: bool,
     ) -> Result<Vec<StoredUpload>> {
         let sql = if include_consumed {
-            "SELECT upload_id, host_wait_token, h_redelivery, delivery_id, content_type,
+            "SELECT seq, upload_id, host_wait_token, h_redelivery, delivery_id, content_type,
                     payload, payload_sha256, size_bytes, signed_timestamp_ms,
                     received_utc_ms, retention_until_utc_ms, consumed
              FROM uploads
              WHERE host_wait_token = ?1
-             ORDER BY received_utc_ms ASC, upload_id ASC"
+             ORDER BY seq ASC"
         } else {
-            "SELECT upload_id, host_wait_token, h_redelivery, delivery_id, content_type,
+            "SELECT seq, upload_id, host_wait_token, h_redelivery, delivery_id, content_type,
                     payload, payload_sha256, size_bytes, signed_timestamp_ms,
                     received_utc_ms, retention_until_utc_ms, consumed
              FROM uploads
              WHERE host_wait_token = ?1 AND consumed = 0
-             ORDER BY received_utc_ms ASC, upload_id ASC"
+             ORDER BY seq ASC"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params![host_wait_token], |row| {
             Ok(StoredUpload {
-                upload_id: row.get(0)?,
-                host_wait_token: row.get(1)?,
-                h_redelivery: row.get(2)?,
-                delivery_id: row.get(3)?,
-                content_type: row.get(4)?,
-                payload: row.get(5)?,
-                payload_sha256: row.get(6)?,
-                size_bytes: usize::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
-                signed_timestamp_ms: i64_to_u64(row.get(8)?),
-                received_utc_ms: i64_to_u64(row.get(9)?),
-                retention_until_utc_ms: i64_to_u64(row.get(10)?),
-                consumed: row.get::<_, i64>(11)? != 0,
+                seq: i64_to_u64(row.get(0)?),
+                upload_id: row.get(1)?,
+                host_wait_token: row.get(2)?,
+                h_redelivery: row.get(3)?,
+                delivery_id: row.get(4)?,
+                content_type: row.get(5)?,
+                payload: row.get(6)?,
+                payload_sha256: row.get(7)?,
+                size_bytes: usize::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
+                signed_timestamp_ms: i64_to_u64(row.get(9)?),
+                received_utc_ms: i64_to_u64(row.get(10)?),
+                retention_until_utc_ms: i64_to_u64(row.get(11)?),
+                consumed: row.get::<_, i64>(12)? != 0,
             })
         })?;
         let mut out = Vec::new();
@@ -812,7 +884,7 @@ impl GatewayStore {
     ) -> Result<Option<StoredUpload>> {
         self.conn
             .query_row(
-                "SELECT upload_id, host_wait_token, h_redelivery, delivery_id, content_type,
+                "SELECT seq, upload_id, host_wait_token, h_redelivery, delivery_id, content_type,
                         payload, payload_sha256, size_bytes, signed_timestamp_ms,
                         received_utc_ms, retention_until_utc_ms, consumed
                  FROM uploads
@@ -820,18 +892,19 @@ impl GatewayStore {
                 params![host_wait_token, upload_id],
                 |row| {
                     Ok(StoredUpload {
-                        upload_id: row.get(0)?,
-                        host_wait_token: row.get(1)?,
-                        h_redelivery: row.get(2)?,
-                        delivery_id: row.get(3)?,
-                        content_type: row.get(4)?,
-                        payload: row.get(5)?,
-                        payload_sha256: row.get(6)?,
-                        size_bytes: usize::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
-                        signed_timestamp_ms: i64_to_u64(row.get(8)?),
-                        received_utc_ms: i64_to_u64(row.get(9)?),
-                        retention_until_utc_ms: i64_to_u64(row.get(10)?),
-                        consumed: row.get::<_, i64>(11)? != 0,
+                        seq: i64_to_u64(row.get(0)?),
+                        upload_id: row.get(1)?,
+                        host_wait_token: row.get(2)?,
+                        h_redelivery: row.get(3)?,
+                        delivery_id: row.get(4)?,
+                        content_type: row.get(5)?,
+                        payload: row.get(6)?,
+                        payload_sha256: row.get(7)?,
+                        size_bytes: usize::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
+                        signed_timestamp_ms: i64_to_u64(row.get(9)?),
+                        received_utc_ms: i64_to_u64(row.get(10)?),
+                        retention_until_utc_ms: i64_to_u64(row.get(11)?),
+                        consumed: row.get::<_, i64>(12)? != 0,
                     })
                 },
             )
@@ -877,11 +950,14 @@ impl GatewayStore {
         Ok(Some(updated > 0))
     }
 
-    /// Prune records whose registered retention horizon has strictly elapsed (`< now_utc_lo_ms`).
+    /// Prune records whose retention horizon has strictly elapsed (`< now_utc_lo_ms`).
     ///
-    /// Early callbacks and redelivery entries whose `host_wait_token` has not yet been registered
-    /// in `wait_tokens` are retained until their required reconciliation horizon is established,
-    /// preventing premature deletion before registration.
+    /// - Registered tokens (`wait_tokens`) are retained until both their registered `wait_tokens`
+    ///   horizon and their delivery/signature retention horizon have elapsed.
+    /// - Unregistered early deliveries (tokens absent from `wait_tokens`) are reclaimed together
+    ///   with their `redeliveries` rows once both their configured early-buffer horizon
+    ///   (`default_early_buffer_ms`) and their signature acceptance window have elapsed according
+    ///   to `now_utc_lo_ms`.
     pub fn prune_expired(&mut self, now_utc_lo_ms: u64) -> Result<usize> {
         let cutoff = u64_to_i64(now_utc_lo_ms);
         let tx = self
@@ -891,19 +967,31 @@ impl GatewayStore {
         removed += tx.execute(
             "DELETE FROM buffered_callbacks
              WHERE retention_until_utc_ms < ?1
-               AND host_wait_token IN (SELECT host_wait_token FROM wait_tokens)",
+               AND NOT EXISTS (
+                   SELECT 1 FROM wait_tokens wt
+                    WHERE wt.host_wait_token = buffered_callbacks.host_wait_token
+                      AND wt.retention_until_utc_ms >= ?1
+               )",
             params![cutoff],
         )?;
         removed += tx.execute(
             "DELETE FROM uploads
              WHERE retention_until_utc_ms < ?1
-               AND host_wait_token IN (SELECT host_wait_token FROM wait_tokens)",
+               AND NOT EXISTS (
+                   SELECT 1 FROM wait_tokens wt
+                    WHERE wt.host_wait_token = uploads.host_wait_token
+                      AND wt.retention_until_utc_ms >= ?1
+               )",
             params![cutoff],
         )?;
         removed += tx.execute(
             "DELETE FROM redeliveries
              WHERE expires_utc_ms < ?1
-               AND host_wait_token IN (SELECT host_wait_token FROM wait_tokens)",
+               AND NOT EXISTS (
+                   SELECT 1 FROM wait_tokens wt
+                    WHERE wt.host_wait_token = redeliveries.host_wait_token
+                      AND wt.retention_until_utc_ms >= ?1
+               )",
             params![cutoff],
         )?;
         removed += tx.execute(
@@ -949,35 +1037,93 @@ impl GatewayStore {
 fn query_storage_usage(conn: &Connection) -> Result<StorageUsage> {
     let overhead = u64_to_i64(RECORD_OVERHEAD_BYTES);
     let total_callbacks: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(LENGTH(payload) + ?1), 0) FROM buffered_callbacks",
+        "SELECT COALESCE(SUM(
+            LENGTH(CAST(callback_id AS BLOB))
+            + LENGTH(CAST(host_wait_token AS BLOB))
+            + LENGTH(CAST(h_redelivery AS BLOB))
+            + COALESCE(LENGTH(CAST(delivery_id AS BLOB)), 0)
+            + LENGTH(CAST(content_type AS BLOB))
+            + LENGTH(payload)
+            + LENGTH(CAST(payload_sha256 AS BLOB))
+            + ?1
+        ), 0) FROM buffered_callbacks",
         params![overhead],
         |r| r.get(0),
     )?;
     let total_uploads: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(LENGTH(payload) + ?1), 0) FROM uploads",
+        "SELECT COALESCE(SUM(
+            LENGTH(CAST(upload_id AS BLOB))
+            + LENGTH(CAST(host_wait_token AS BLOB))
+            + LENGTH(CAST(h_redelivery AS BLOB))
+            + COALESCE(LENGTH(CAST(delivery_id AS BLOB)), 0)
+            + LENGTH(CAST(content_type AS BLOB))
+            + LENGTH(payload)
+            + LENGTH(CAST(payload_sha256 AS BLOB))
+            + ?1
+        ), 0) FROM uploads",
         params![overhead],
         |r| r.get(0),
     )?;
     let total_redeliveries: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(LENGTH(response_body) + ?1), 0) FROM redeliveries",
+        "SELECT COALESCE(SUM(
+            LENGTH(CAST(h_redelivery AS BLOB))
+            + COALESCE(LENGTH(CAST(delivery_scope_key AS BLOB)), 0)
+            + LENGTH(CAST(kind AS BLOB))
+            + LENGTH(CAST(host_wait_token AS BLOB))
+            + LENGTH(CAST(body_sha256 AS BLOB))
+            + LENGTH(CAST(request_content_type AS BLOB))
+            + LENGTH(CAST(response_content_type AS BLOB))
+            + LENGTH(response_body)
+            + LENGTH(CAST(side_effect_id AS BLOB))
+            + ?1
+        ), 0) FROM redeliveries",
         params![overhead],
         |r| r.get(0),
     )?;
 
     let unreg_callbacks: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(LENGTH(payload) + ?1), 0) FROM buffered_callbacks
+        "SELECT COALESCE(SUM(
+            LENGTH(CAST(callback_id AS BLOB))
+            + LENGTH(CAST(host_wait_token AS BLOB))
+            + LENGTH(CAST(h_redelivery AS BLOB))
+            + COALESCE(LENGTH(CAST(delivery_id AS BLOB)), 0)
+            + LENGTH(CAST(content_type AS BLOB))
+            + LENGTH(payload)
+            + LENGTH(CAST(payload_sha256 AS BLOB))
+            + ?1
+        ), 0) FROM buffered_callbacks
          WHERE host_wait_token NOT IN (SELECT host_wait_token FROM wait_tokens)",
         params![overhead],
         |r| r.get(0),
     )?;
     let unreg_uploads: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(LENGTH(payload) + ?1), 0) FROM uploads
+        "SELECT COALESCE(SUM(
+            LENGTH(CAST(upload_id AS BLOB))
+            + LENGTH(CAST(host_wait_token AS BLOB))
+            + LENGTH(CAST(h_redelivery AS BLOB))
+            + COALESCE(LENGTH(CAST(delivery_id AS BLOB)), 0)
+            + LENGTH(CAST(content_type AS BLOB))
+            + LENGTH(payload)
+            + LENGTH(CAST(payload_sha256 AS BLOB))
+            + ?1
+        ), 0) FROM uploads
          WHERE host_wait_token NOT IN (SELECT host_wait_token FROM wait_tokens)",
         params![overhead],
         |r| r.get(0),
     )?;
     let unreg_redeliveries: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(LENGTH(response_body) + ?1), 0) FROM redeliveries
+        "SELECT COALESCE(SUM(
+            LENGTH(CAST(h_redelivery AS BLOB))
+            + COALESCE(LENGTH(CAST(delivery_scope_key AS BLOB)), 0)
+            + LENGTH(CAST(kind AS BLOB))
+            + LENGTH(CAST(host_wait_token AS BLOB))
+            + LENGTH(CAST(body_sha256 AS BLOB))
+            + LENGTH(CAST(request_content_type AS BLOB))
+            + LENGTH(CAST(response_content_type AS BLOB))
+            + LENGTH(response_body)
+            + LENGTH(CAST(side_effect_id AS BLOB))
+            + ?1
+        ), 0) FROM redeliveries
          WHERE host_wait_token NOT IN (SELECT host_wait_token FROM wait_tokens)",
         params![overhead],
         |r| r.get(0),
@@ -998,33 +1144,35 @@ fn query_storage_usage(conn: &Connection) -> Result<StorageUsage> {
 
 fn map_callback_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BufferedCallbackSummary> {
     Ok(BufferedCallbackSummary {
-        callback_id: row.get(0)?,
-        host_wait_token: row.get(1)?,
-        h_redelivery: row.get(2)?,
-        delivery_id: row.get(3)?,
-        content_type: row.get(4)?,
-        payload_sha256: row.get(5)?,
-        size_bytes: usize::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
-        signed_timestamp_ms: i64_to_u64(row.get(7)?),
-        received_utc_ms: i64_to_u64(row.get(8)?),
-        retention_until_utc_ms: i64_to_u64(row.get(9)?),
-        consumed: row.get::<_, i64>(10)? != 0,
+        seq: i64_to_u64(row.get(0)?),
+        callback_id: row.get(1)?,
+        host_wait_token: row.get(2)?,
+        h_redelivery: row.get(3)?,
+        delivery_id: row.get(4)?,
+        content_type: row.get(5)?,
+        payload_sha256: row.get(6)?,
+        size_bytes: usize::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+        signed_timestamp_ms: i64_to_u64(row.get(8)?),
+        received_utc_ms: i64_to_u64(row.get(9)?),
+        retention_until_utc_ms: i64_to_u64(row.get(10)?),
+        consumed: row.get::<_, i64>(11)? != 0,
     })
 }
 
 fn map_upload_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredUploadSummary> {
     Ok(StoredUploadSummary {
-        upload_id: row.get(0)?,
-        host_wait_token: row.get(1)?,
-        h_redelivery: row.get(2)?,
-        delivery_id: row.get(3)?,
-        content_type: row.get(4)?,
-        payload_sha256: row.get(5)?,
-        size_bytes: usize::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
-        signed_timestamp_ms: i64_to_u64(row.get(7)?),
-        received_utc_ms: i64_to_u64(row.get(8)?),
-        retention_until_utc_ms: i64_to_u64(row.get(9)?),
-        consumed: row.get::<_, i64>(10)? != 0,
+        seq: i64_to_u64(row.get(0)?),
+        upload_id: row.get(1)?,
+        host_wait_token: row.get(2)?,
+        h_redelivery: row.get(3)?,
+        delivery_id: row.get(4)?,
+        content_type: row.get(5)?,
+        payload_sha256: row.get(6)?,
+        size_bytes: usize::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+        signed_timestamp_ms: i64_to_u64(row.get(8)?),
+        received_utc_ms: i64_to_u64(row.get(9)?),
+        retention_until_utc_ms: i64_to_u64(row.get(10)?),
+        consumed: row.get::<_, i64>(11)? != 0,
     })
 }
 
@@ -1067,7 +1215,8 @@ CREATE INDEX idx_redeliveries_token ON redeliveries (host_wait_token);
 CREATE INDEX idx_redeliveries_expires ON redeliveries (expires_utc_ms);
 
 CREATE TABLE buffered_callbacks (
-    callback_id TEXT PRIMARY KEY NOT NULL,
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    callback_id TEXT NOT NULL UNIQUE,
     host_wait_token TEXT NOT NULL,
     h_redelivery TEXT NOT NULL UNIQUE,
     delivery_id TEXT,
@@ -1080,11 +1229,12 @@ CREATE TABLE buffered_callbacks (
     consumed INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE INDEX idx_callbacks_token ON buffered_callbacks (host_wait_token, consumed);
+CREATE INDEX idx_callbacks_token ON buffered_callbacks (host_wait_token, consumed, seq);
 CREATE INDEX idx_callbacks_retention ON buffered_callbacks (retention_until_utc_ms);
 
 CREATE TABLE uploads (
-    upload_id TEXT PRIMARY KEY NOT NULL,
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    upload_id TEXT NOT NULL UNIQUE,
     host_wait_token TEXT NOT NULL,
     h_redelivery TEXT NOT NULL UNIQUE,
     delivery_id TEXT,
@@ -1098,6 +1248,6 @@ CREATE TABLE uploads (
     consumed INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE INDEX idx_uploads_token ON uploads (host_wait_token, consumed);
+CREATE INDEX idx_uploads_token ON uploads (host_wait_token, consumed, seq);
 CREATE INDEX idx_uploads_retention ON uploads (retention_until_utc_ms);
 "#;

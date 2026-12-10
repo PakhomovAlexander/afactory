@@ -15,6 +15,8 @@ pub const HEADER_SIGNATURE: &str = "x-af-signature";
 pub const HEADER_DELIVERY_ID: &str = "x-af-delivery-id";
 /// Canonical default `Content-Type` used when the header is absent or empty.
 pub const DEFAULT_CONTENT_TYPE: &str = "application/octet-stream";
+/// Maximum allowed `Content-Type` header length in bytes (raw and canonicalized).
+pub const MAX_CONTENT_TYPE_BYTES: usize = 1024;
 
 const REDELIVERY_DOMAIN: &[u8] = b"af-gateway/redelivery@1\0";
 const MAX_TOKEN_LEN: usize = 128;
@@ -70,44 +72,182 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     encode_lower_hex(&digest)
 }
 
-/// Canonicalize an optional HTTP `Content-Type` header value.
+/// Canonicalize and validate an optional HTTP `Content-Type` header value per RFC 9110.
 ///
-/// Trims whitespace, lowercases the media type and parameters, normalizes `; ` separators,
-/// and falls back to [`DEFAULT_CONTENT_TYPE`] (`application/octet-stream`) when absent or empty.
-pub fn canonicalize_content_type(raw: Option<&str>) -> String {
+/// - Falls back to [`DEFAULT_CONTENT_TYPE`] (`application/octet-stream`) when absent or OWS-only.
+/// - Rejects lengths exceeding [`MAX_CONTENT_TYPE_BYTES`] (1024 bytes) and malformed RFC 9110 syntax.
+/// - Lowercases ONLY `type/subtype` and parameter names.
+/// - Preserves exact case of parameter values and quoted-string contents (never splitting on `;`
+///   inside quotes and handling `\"` / `\\` quoted-pairs).
+pub fn canonicalize_content_type(raw: Option<&str>) -> Result<String> {
     let Some(value) = raw else {
-        return DEFAULT_CONTENT_TYPE.to_string();
+        return Ok(DEFAULT_CONTENT_TYPE.to_string());
     };
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return DEFAULT_CONTENT_TYPE.to_string();
+    if value.len() > MAX_CONTENT_TYPE_BYTES {
+        return Err(GatewayError::BadRequest(format!(
+            "Content-Type header exceeds maximum length of {MAX_CONTENT_TYPE_BYTES} bytes"
+        )));
     }
-    let mut parts = trimmed.split(';').filter_map(|segment| {
-        let seg = segment.trim();
-        if seg.is_empty() {
-            return None;
+    if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        return Err(GatewayError::BadRequest(
+            "invalid control character in Content-Type header".to_string(),
+        ));
+    }
+    let trimmed = value.trim_matches(|c| c == ' ' || c == '\t');
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_CONTENT_TYPE.to_string());
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+
+    // Parse type = 1*tchar
+    let type_start = i;
+    while i < bytes.len() && is_tchar(bytes[i]) {
+        i += 1;
+    }
+    if i == type_start {
+        return Err(GatewayError::BadRequest(
+            "malformed Content-Type media type".to_string(),
+        ));
+    }
+    let media_type = trimmed[type_start..i].to_ascii_lowercase();
+
+    // Expect '/'
+    if i >= bytes.len() || bytes[i] != b'/' {
+        return Err(GatewayError::BadRequest(
+            "missing '/' in Content-Type media type".to_string(),
+        ));
+    }
+    i += 1;
+
+    // Parse subtype = 1*tchar
+    let subtype_start = i;
+    while i < bytes.len() && is_tchar(bytes[i]) {
+        i += 1;
+    }
+    if i == subtype_start {
+        return Err(GatewayError::BadRequest(
+            "malformed Content-Type media subtype".to_string(),
+        ));
+    }
+    let media_subtype = trimmed[subtype_start..i].to_ascii_lowercase();
+
+    let mut out = String::with_capacity(trimmed.len().min(MAX_CONTENT_TYPE_BYTES));
+    out.push_str(&media_type);
+    out.push('/');
+    out.push_str(&media_subtype);
+
+    // Parse parameters = *( OWS ";" OWS [ parameter ] )
+    loop {
+        while i < bytes.len() && is_ows(bytes[i]) {
+            i += 1;
         }
-        if let Some((k, v)) = seg.split_once('=') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_ascii_lowercase();
-            if key.is_empty() {
-                None
-            } else {
-                Some(format!("{key}={val}"))
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] != b';' {
+            return Err(GatewayError::BadRequest(
+                "expected ';' before Content-Type parameter".to_string(),
+            ));
+        }
+        i += 1;
+        while i < bytes.len() && is_ows(bytes[i]) {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b';' {
+            // RFC 9110 allows empty parameters between consecutive semicolons.
+            continue;
+        }
+
+        // parameter-name = 1*tchar
+        let name_start = i;
+        while i < bytes.len() && is_tchar(bytes[i]) {
+            i += 1;
+        }
+        if i == name_start {
+            return Err(GatewayError::BadRequest(
+                "malformed Content-Type parameter name".to_string(),
+            ));
+        }
+        let param_name = trimmed[name_start..i].to_ascii_lowercase();
+
+        // RFC 9110 Section 5.6.6: no whitespace allowed around '='
+        if i >= bytes.len() || bytes[i] != b'=' {
+            return Err(GatewayError::BadRequest(
+                "expected '=' after Content-Type parameter name".to_string(),
+            ));
+        }
+        i += 1;
+        if i >= bytes.len() {
+            return Err(GatewayError::BadRequest(
+                "missing Content-Type parameter value".to_string(),
+            ));
+        }
+
+        // parameter-value = token / quoted-string (exact case preserved)
+        let val_start = i;
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => {
+                        i += 1;
+                        if i >= bytes.len() || !is_quoted_pair_byte(bytes[i]) {
+                            return Err(GatewayError::BadRequest(
+                                "invalid escape sequence in Content-Type quoted-string".to_string(),
+                            ));
+                        }
+                        i += 1;
+                    }
+                    b'"' => {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    b if is_qdtext(b) => {
+                        i += 1;
+                    }
+                    _ => {
+                        return Err(GatewayError::BadRequest(
+                            "invalid character in Content-Type quoted-string".to_string(),
+                        ));
+                    }
+                }
+            }
+            if !closed {
+                return Err(GatewayError::BadRequest(
+                    "unterminated quoted-string in Content-Type".to_string(),
+                ));
             }
         } else {
-            Some(seg.to_ascii_lowercase())
+            while i < bytes.len() && is_tchar(bytes[i]) {
+                i += 1;
+            }
+            if i == val_start {
+                return Err(GatewayError::BadRequest(
+                    "malformed Content-Type parameter value".to_string(),
+                ));
+            }
         }
-    });
-    let Some(first) = parts.next() else {
-        return DEFAULT_CONTENT_TYPE.to_string();
-    };
-    let mut out = first;
-    for param in parts {
+        let param_value = &trimmed[val_start..i];
+
         out.push_str("; ");
-        out.push_str(&param);
+        out.push_str(&param_name);
+        out.push('=');
+        out.push_str(param_value);
+        if out.len() > MAX_CONTENT_TYPE_BYTES {
+            return Err(GatewayError::BadRequest(format!(
+                "canonicalized Content-Type exceeds maximum length of {MAX_CONTENT_TYPE_BYTES} bytes"
+            )));
+        }
     }
-    out
+
+    Ok(out)
 }
 
 /// Compute the deterministic `H_redelivery` digest for durable idempotent deduplication.
@@ -123,7 +263,8 @@ pub fn compute_h_redelivery(
     content_type: &str,
     body_sha256_hex: &str,
 ) -> String {
-    let canonical_ct = canonicalize_content_type(Some(content_type));
+    let canonical_ct =
+        canonicalize_content_type(Some(content_type)).expect("valid RFC 9110 Content-Type");
     let mut hasher = Sha256::new();
     hasher.update(REDELIVERY_DOMAIN);
     hasher.update(kind.as_str().as_bytes());
@@ -145,10 +286,13 @@ pub fn compute_h_redelivery(
 }
 
 /// Compute the canonical HMAC-SHA256 signature header value (`sha256=<hex>`).
+///
+/// `request_target` is the full HTTP request target (`path`, or `path?query` when a query
+/// string is present).
 pub fn sign_request(
     secret: &str,
     method: &str,
-    path: &str,
+    request_target: &str,
     timestamp_ms: u64,
     delivery_id: Option<&str>,
     content_type: Option<&str>,
@@ -158,7 +302,7 @@ pub fn sign_request(
     sign_request_with_body_hash(
         secret,
         method,
-        path,
+        request_target,
         timestamp_ms,
         delivery_id,
         content_type,
@@ -167,21 +311,45 @@ pub fn sign_request(
 }
 
 /// Compute the canonical HMAC-SHA256 signature header value from a precomputed body SHA-256 hex.
+///
+/// `request_target` is the full HTTP request target (`path`, or `path?query` when a query
+/// string is present).
 pub fn sign_request_with_body_hash(
     secret: &str,
     method: &str,
-    path: &str,
+    request_target: &str,
     timestamp_ms: u64,
     delivery_id: Option<&str>,
     content_type: Option<&str>,
     body_sha256_hex: &str,
 ) -> String {
-    let canonical_ct = canonicalize_content_type(content_type);
+    let canonical_ct =
+        canonicalize_content_type(content_type).expect("valid RFC 9110 Content-Type");
+    sign_request_with_canonical_content_type(
+        secret,
+        method,
+        request_target,
+        timestamp_ms,
+        delivery_id,
+        &canonical_ct,
+        body_sha256_hex,
+    )
+}
+
+fn sign_request_with_canonical_content_type(
+    secret: &str,
+    method: &str,
+    request_target: &str,
+    timestamp_ms: u64,
+    delivery_id: Option<&str>,
+    canonical_ct: &str,
+    body_sha256_hex: &str,
+) -> String {
     let mut mac =
         HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
     mac.update(method.as_bytes());
     mac.update(b"\n");
-    mac.update(path.as_bytes());
+    mac.update(request_target.as_bytes());
     mac.update(b"\n");
     mac.update(timestamp_ms.to_string().as_bytes());
     mac.update(b"\n");
@@ -195,17 +363,21 @@ pub fn sign_request_with_body_hash(
 }
 
 /// Constant-time verification of `X-AF-Signature`.
+///
+/// `request_target` is the full HTTP request target (`path`, or `path?query` when a query
+/// string is present).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_signature(
     secret: &str,
     method: &str,
-    path: &str,
+    request_target: &str,
     timestamp_ms: u64,
     delivery_id: Option<&str>,
     content_type: Option<&str>,
     body_sha256_hex: &str,
     provided_header: &str,
 ) -> Result<()> {
+    let canonical_ct = canonicalize_content_type(content_type)?;
     let Some(provided_hex) = provided_header.strip_prefix("sha256=") else {
         return Err(GatewayError::Unauthorized(
             "signature must use sha256=<hex> format".to_string(),
@@ -216,18 +388,18 @@ pub fn verify_signature(
             "signature must be 64 lowercase hex characters".to_string(),
         ));
     };
-    let expected = sign_request_with_body_hash(
+    let expected = sign_request_with_canonical_content_type(
         secret,
         method,
-        path,
+        request_target,
         timestamp_ms,
         delivery_id,
-        content_type,
+        &canonical_ct,
         body_sha256_hex,
     );
     let expected_hex = expected
         .strip_prefix("sha256=")
-        .expect("sign_request_with_body_hash always prefixes sha256=");
+        .expect("sign_request_with_canonical_content_type always prefixes sha256=");
     let expected_bytes =
         decode_lower_hex_32(expected_hex).expect("HMAC-SHA256 always yields 32 bytes");
     if bool::from(provided_bytes.ct_eq(&expected_bytes)) {
@@ -235,6 +407,44 @@ pub fn verify_signature(
     } else {
         Err(GatewayError::Unauthorized("signature mismatch".to_string()))
     }
+}
+
+fn is_ows(b: u8) -> bool {
+    matches!(b, b' ' | b'\t')
+}
+
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_qdtext(b: u8) -> bool {
+    b == b'\t'
+        || b == b' '
+        || b == 0x21
+        || (0x23..=0x5b).contains(&b)
+        || (0x5d..=0x7e).contains(&b)
+        || b >= 0x80
+}
+
+fn is_quoted_pair_byte(b: u8) -> bool {
+    b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80
 }
 
 fn encode_lower_hex(bytes: &[u8]) -> String {

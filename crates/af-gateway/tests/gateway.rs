@@ -75,11 +75,11 @@ fn build_signed_request_bytes_with_secret(
         .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
         .map(|(_, v)| *v);
     let content_type = explicit_ct.unwrap_or("application/json");
-    let sign_path = path.split('?').next().unwrap_or(path);
+    let sign_target = path.strip_suffix('?').unwrap_or(path);
     let sig = sign_request(
         secret,
         method,
-        sign_path,
+        sign_target,
         ts_ms,
         delivery_id,
         Some(content_type),
@@ -836,8 +836,8 @@ fn daemon_horizon_registration_payload_delivery_consume_and_slew_pruning_boundar
     );
     assert_eq!(st_wh, 202);
 
-    // Unregistered early callback must NOT be prematurely pruned before horizon registration.
-    clock.set(UtcInterval::new(19_000_000, 19_000_100));
+    // Unregistered early callback must NOT be prematurely pruned while inside its early-buffer horizon.
+    clock.set(UtcInterval::new(13_602_000, 13_602_100));
     assert_eq!(service.prune_expired().expect("prune unregistered"), 0);
     clock.set(UtcInterval::new(10_000_000, 10_000_100));
 
@@ -1367,9 +1367,9 @@ fn http_unregistered_capacity_exhaustion_idempotent_replay_and_recovery() {
     let clock = Arc::new(TestClock::new(UtcInterval::new(t0, t0 + 100)));
     let store = GatewayStore::open_in_memory().expect("store");
     let mut cfg = test_config();
-    // Allow 1 unregistered delivery (~512 + payload + ack ≈ 1_300 bytes) and 2 total deliveries.
-    cfg.max_unregistered_stored_bytes = 1_500;
-    cfg.max_total_stored_bytes = 3_000;
+    // Allow 1 unregistered delivery (~1_650 bytes with all persisted metadata) and 2 total deliveries.
+    cfg.max_unregistered_stored_bytes = 2_000;
+    cfg.max_total_stored_bytes = 4_000;
     cfg.default_early_buffer_ms = 5_000;
     cfg.max_skew_ms = 5_000;
 
@@ -1453,7 +1453,8 @@ fn http_unregistered_capacity_exhaustion_idempotent_replay_and_recovery() {
     let err_total: serde_json::Value = serde_json::from_slice(&body_total_full).expect("json");
     assert_eq!(err_total["code"], "capacity_exhausted");
 
-    // 7. Consume and prune unreg_tok_1 after its horizon -> total capacity recovers.
+    // 7. Consume and prune past retain_until -> both expired unreg_tok_1 and expired unregistered
+    //    unreg_tok_2 (5s early buffer) are pruned and capacity recovers.
     let cb_id = service
         .list_callback_summaries("unreg_tok_1", false, 10, None)
         .expect("summaries")
@@ -1462,8 +1463,8 @@ fn http_unregistered_capacity_exhaustion_idempotent_replay_and_recovery() {
         .clone();
     assert!(service.mark_callback_consumed(&cb_id).expect("consume"));
     clock.set(UtcInterval::new(retain_until + 1, retain_until + 101));
-    assert!(service.prune_expired().expect("prune") >= 2);
-    assert_eq!(service.store_counts().expect("counts").callbacks, 1);
+    assert!(service.prune_expired().expect("prune") >= 4);
+    assert_eq!(service.store_counts().expect("counts").callbacks, 0);
 
     // Register a new horizon for unreg_tok_1 so the follow-up delivery is admitted under registered capacity.
     let horizon2 = RetentionHorizon {
@@ -1689,7 +1690,8 @@ fn content_type_is_covered_by_hmac_signature_and_redelivery_conflict() {
     assert_eq!(st_tampered, 401);
     assert_eq!(service.store_counts().expect("counts").callbacks, 0);
 
-    // 2. Validly signed delivery with mixed-case Content-Type succeeds and canonicalizes.
+    // 2. Validly signed delivery with mixed-case Content-Type succeeds and canonicalizes
+    //    (lowercasing type/subtype and parameter names while preserving parameter value case).
     let (st_ok, _, ack_body) = send_raw_http(
         addr,
         &build_signed_request_bytes(
@@ -1697,7 +1699,7 @@ fn content_type_is_covered_by_hmac_signature_and_redelivery_conflict() {
             path,
             t0 + 50,
             Some("ct-deliv-1"),
-            &[("Content-Type", "Application/JSON ; Charset = UTF-8")],
+            &[("Content-Type", "Application/JSON ; Charset=UTF-8")],
             body,
         ),
     );
@@ -1711,7 +1713,7 @@ fn content_type_is_covered_by_hmac_signature_and_redelivery_conflict() {
             path,
             t0 + 60,
             Some("ct-deliv-1"),
-            &[("Content-Type", "application/json; charset=utf-8")],
+            &[("Content-Type", "application/json; charset=UTF-8")],
             body,
         ),
     );
@@ -1758,8 +1760,445 @@ fn content_type_is_covered_by_hmac_signature_and_redelivery_conflict() {
         .expect("summaries")
         .items;
     assert_eq!(summaries.len(), 2);
-    assert_eq!(summaries[0].content_type, "application/json; charset=utf-8");
+    assert_eq!(summaries[0].content_type, "application/json; charset=UTF-8");
     assert_eq!(summaries[1].content_type, "application/octet-stream");
+
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn http_content_type_preserves_parameter_case_quoted_semicolons_and_rejects_malformed() {
+    let t0 = 5_000_000u64;
+    let clock = Arc::new(TestClock::new(UtcInterval::new(t0, t0 + 100)));
+    let store = GatewayStore::open_in_memory().expect("store");
+    let service = GatewayService::new(test_config(), clock, store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    let path = "/v1/uploads/ct_case_tok";
+    let body = b"--AaB03x\r\npayload\r\n--AaB03x--";
+
+    // 1. Multipart boundary case is preserved through signing, storage, and retrieval.
+    let (st1, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            path,
+            t0 + 50,
+            Some("mp-1"),
+            &[("Content-Type", "Multipart/Form-Data; Boundary=AaB03x")],
+            body,
+        ),
+    );
+    assert_eq!(st1, 201);
+
+    // Tampering boundary case AaB03x -> aab03x without re-signing fails with 401.
+    let sig_mixed = sign_request(
+        TEST_SECRET,
+        "POST",
+        path,
+        t0 + 55,
+        Some("mp-tamper"),
+        Some("multipart/form-data; boundary=AaB03x"),
+        body,
+    );
+    let mut tampered = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=aab03x\r\nContent-Length: {}\r\n{HEADER_TIMESTAMP_MS}: {}\r\n{HEADER_SIGNATURE}: {sig_mixed}\r\n{HEADER_DELIVERY_ID}: mp-tamper\r\n\r\n",
+        body.len(),
+        t0 + 55
+    )
+    .into_bytes();
+    tampered.extend_from_slice(body);
+    let (st_tamper, _, _) = send_raw_http(addr, &tampered);
+    assert_eq!(st_tamper, 401);
+
+    // Quoted parameter with embedded ';' and escaped quotes/backslashes is preserved verbatim.
+    let quoted_ct = r#"Text/Plain; Note="Keep;Case=\"Yes\";Path=C:\\Temp""#;
+    let (st2, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            path,
+            t0 + 60,
+            Some("quoted-1"),
+            &[("Content-Type", quoted_ct)],
+            b"hello",
+        ),
+    );
+    assert_eq!(st2, 201);
+
+    // Retrieve stored uploads and confirm canonicalized Content-Type preserves exact parameter values.
+    let summaries = service
+        .list_upload_summaries("ct_case_tok", false, 10, None)
+        .expect("summaries")
+        .items;
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(
+        summaries[0].content_type,
+        "multipart/form-data; boundary=AaB03x"
+    );
+    assert_eq!(
+        summaries[1].content_type,
+        r#"text/plain; note="Keep;Case=\"Yes\";Path=C:\\Temp""#
+    );
+
+    let get_path = format!("/v1/tokens/ct_case_tok/uploads/{}", summaries[0].upload_id);
+    let (st_get, resp_head, resp_body) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes("GET", &get_path, t0 + 70, None, &[], b""),
+    );
+    assert_eq!(st_get, 200);
+    assert_eq!(resp_body, body);
+    assert!(
+        resp_head.contains("Content-Type: multipart/form-data; boundary=AaB03x\r\n"),
+        "expected exact case-preserved Content-Type in response headers, got:\n{resp_head}"
+    );
+
+    // Malformed Content-Type (> 1024 bytes or invalid RFC 9110 syntax) returns 400 Bad Request.
+    let too_long_ct = format!(
+        "text/plain; p={}",
+        "x".repeat(af_gateway::MAX_CONTENT_TYPE_BYTES)
+    );
+    let bad_req = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {too_long_ct}\r\nContent-Length: 2\r\n{HEADER_TIMESTAMP_MS}: {}\r\n{HEADER_SIGNATURE}: sha256:{}\r\n\r\nhi",
+        t0 + 70,
+        "0".repeat(64)
+    );
+    let (st_long, _, _) = send_raw_http(addr, bad_req.as_bytes());
+    assert_eq!(st_long, 400);
+
+    let malformed_req = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain; note=\"unterminated\r\nContent-Length: 2\r\n{HEADER_TIMESTAMP_MS}: {}\r\n{HEADER_SIGNATURE}: sha256:{}\r\n\r\nhi",
+        t0 + 70,
+        "0".repeat(64)
+    );
+    let (st_malformed, _, _) = send_raw_http(addr, malformed_req.as_bytes());
+    assert_eq!(st_malformed, 400);
+
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn unregistered_deliveries_pruned_after_early_buffer_and_signature_window_free_capacity() {
+    let t0 = 6_000_000u64;
+    let clock = Arc::new(TestClock::new(UtcInterval::new(t0, t0 + 100)));
+    let store = GatewayStore::open_in_memory().expect("store");
+    let mut cfg = test_config();
+    cfg.default_early_buffer_ms = 10_000;
+    cfg.max_skew_ms = 20_000;
+    cfg.max_clock_width_ms = 2_000;
+    cfg.max_unregistered_stored_bytes = 2_000;
+    cfg.max_total_stored_bytes = 4_000;
+
+    let service = GatewayService::new(cfg, clock.clone(), store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    // 1. First unregistered early callback fills unregistered capacity.
+    let payload = vec![b'a'; 500];
+    let (st1, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            "/v1/webhooks/orphan_prune_1",
+            t0 + 50,
+            Some("orph-1"),
+            &[],
+            &payload,
+        ),
+    );
+    assert_eq!(st1, 202);
+    assert!(
+        service
+            .storage_usage()
+            .expect("usage")
+            .unregistered_stored_bytes
+            > 0
+    );
+
+    // 2. Second unregistered callback is rejected with 507 while capacity is full.
+    let (st_full, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            "/v1/webhooks/orphan_prune_2",
+            t0 + 50,
+            Some("orph-2"),
+            &[],
+            &payload,
+        ),
+    );
+    assert_eq!(st_full, 507);
+
+    // Early buffer expires at (t0 + 100) + 10_000 + 2_000 = t0 + 12_100,
+    // while signature acceptance window expires at (t0 + 50) + 20_000 + 2_000 = t0 + 22_050.
+    // At t0 + 15_000 (past early buffer, still inside signature window), it MUST be retained.
+    clock.set(UtcInterval::new(t0 + 15_000, t0 + 15_100));
+    assert_eq!(
+        service
+            .prune_expired()
+            .expect("prune inside signature window"),
+        0
+    );
+    assert_eq!(service.store_counts().expect("counts").callbacks, 1);
+    assert_eq!(service.store_counts().expect("counts").redeliveries, 1);
+
+    // At t0 + 22_050 (exact boundary), still retained.
+    clock.set(UtcInterval::new(t0 + 22_050, t0 + 22_150));
+    assert_eq!(service.prune_expired().expect("prune at exact boundary"), 0);
+
+    // At t0 + 22_051 (strictly past BOTH early-buffer and signature horizons),
+    // unregistered callback and its redelivery row are pruned, freeing capacity!
+    clock.set(UtcInterval::new(t0 + 22_051, t0 + 22_151));
+    assert_eq!(
+        service.prune_expired().expect("prune expired unregistered"),
+        2
+    );
+    let counts = service.store_counts().expect("counts after prune");
+    assert_eq!(counts.callbacks, 0);
+    assert_eq!(counts.redeliveries, 0);
+    let usage = service.storage_usage().expect("usage after prune");
+    assert_eq!(usage.total_stored_bytes, 0);
+    assert_eq!(usage.unregistered_stored_bytes, 0);
+
+    // A new early unregistered callback now succeeds!
+    let (st_new, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            "/v1/webhooks/orphan_prune_3",
+            t0 + 22_100,
+            Some("orph-3"),
+            &[],
+            &payload,
+        ),
+    );
+    assert_eq!(st_new, 202);
+
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn large_content_type_headers_counted_against_storage_capacity() {
+    let t0 = 7_000_000u64;
+    let clock = Arc::new(TestClock::new(UtcInterval::new(t0, t0 + 100)));
+    let store = GatewayStore::open_in_memory().expect("store");
+    let mut cfg = test_config();
+    cfg.max_header_bytes = 4_096;
+    // Budget fits 1 tiny-payload delivery with a ~1000-byte Content-Type (~3_200 bytes total
+    // because Content-Type is persisted in BOTH buffered_callbacks and redeliveries),
+    // but MUST reject a 2nd delivery under max_unregistered_stored_bytes.
+    cfg.max_unregistered_stored_bytes = 3_500;
+    cfg.max_total_stored_bytes = 7_000;
+
+    let service = GatewayService::new(cfg, clock, store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    let large_ct = format!("text/plain; pad={}", "A".repeat(980));
+    assert!(large_ct.len() <= af_gateway::MAX_CONTENT_TYPE_BYTES);
+
+    let (st1, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            "/v1/webhooks/ct_cap_1",
+            t0 + 50,
+            Some("ct-cap-d1"),
+            &[("Content-Type", &large_ct)],
+            b"ok",
+        ),
+    );
+    assert_eq!(st1, 202);
+    let usage1 = service.storage_usage().expect("usage");
+    // Must account for large_ct in BOTH buffered_callbacks and redeliveries (> 2 * 980 bytes).
+    assert!(
+        usage1.unregistered_stored_bytes > (large_ct.len() as u64) * 2,
+        "expected unregistered_stored_bytes ({}) to count Content-Type in both tables (> {})",
+        usage1.unregistered_stored_bytes,
+        (large_ct.len() as u64) * 2
+    );
+
+    // Second tiny-payload delivery with large Content-Type MUST be rejected with 507.
+    let (st2, _, body2) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            "/v1/webhooks/ct_cap_2",
+            t0 + 55,
+            Some("ct-cap-d2"),
+            &[("Content-Type", &large_ct)],
+            b"ok",
+        ),
+    );
+    assert_eq!(st2, 507);
+    let err2: serde_json::Value = serde_json::from_slice(&body2).expect("json");
+    assert_eq!(err2["code"], "capacity_exhausted");
+
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn http_pagination_monotonic_seq_does_not_skip_concurrent_earlier_timestamp_delivery() {
+    let t0 = 8_000_000u64;
+    let clock = Arc::new(TestClock::new(UtcInterval::new(t0 + 100, t0 + 200)));
+    let store = GatewayStore::open_in_memory().expect("store");
+    let service = GatewayService::new(test_config(), clock.clone(), store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    // Commit 3 callbacks at t0+100, t0+110, t0+120.
+    for i in 0..3u64 {
+        clock.set(UtcInterval::new(t0 + 100 + i * 10, t0 + 200 + i * 10));
+        let (st, _, _) = send_raw_http(
+            addr,
+            &build_signed_request_bytes(
+                "POST",
+                "/v1/webhooks/seq_tok",
+                t0 + 150 + i * 10,
+                Some(&format!("cb-{i}")),
+                &[],
+                format!("{{\"i\":{i}}}").as_bytes(),
+            ),
+        );
+        assert_eq!(st, 202);
+    }
+
+    // Fetch page 1 (limit=2).
+    let (st_p1, _, body_p1) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes(
+            "GET",
+            "/v1/tokens/seq_tok/callbacks?limit=2",
+            t0 + 170,
+            None,
+            &[],
+            b"",
+        ),
+    );
+    assert_eq!(st_p1, 200);
+    let p1: serde_json::Value = serde_json::from_slice(&body_p1).expect("p1");
+    assert_eq!(p1["callbacks"].as_array().unwrap().len(), 2);
+    assert_eq!(p1["has_more"], true);
+    let next_seq = p1["next_after_seq"].as_u64().expect("next_after_seq");
+    let next_id = p1["next_after_id"]
+        .as_str()
+        .expect("next_after_id")
+        .to_string();
+
+    // Now simulate a concurrent delivery whose clock sample was EARLIER (t0 + 10) committing AFTER page 1.
+    clock.set(UtcInterval::new(t0 + 10, t0 + 20));
+    let (st_late, _, _) = send_raw_http(
+        addr,
+        &build_signed_request_bytes(
+            "POST",
+            "/v1/webhooks/seq_tok",
+            t0 + 15,
+            Some("cb-earlier-ts"),
+            &[],
+            br#"{"i":"earlier-ts"}"#,
+        ),
+    );
+    assert_eq!(st_late, 202);
+
+    // Fetch page 2 via after_seq: MUST include both cb-2 AND cb-earlier-ts!
+    let p2_seq_path = format!("/v1/tokens/seq_tok/callbacks?limit=5&after_seq={next_seq}");
+    let (st_p2, _, body_p2) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes("GET", &p2_seq_path, t0 + 15, None, &[], b""),
+    );
+    assert_eq!(st_p2, 200);
+    let p2: serde_json::Value = serde_json::from_slice(&body_p2).expect("p2");
+    let p2_ids: Vec<&str> = p2["callbacks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["delivery_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(p2_ids, vec!["cb-2", "cb-earlier-ts"]);
+    assert!(
+        p2["callbacks"][1]["seq"].as_u64().unwrap() > p2["callbacks"][0]["seq"].as_u64().unwrap()
+    );
+
+    // Fetch page 2 via after_id (mapped to durable seq): MUST ALSO include cb-earlier-ts!
+    let p2_id_path = format!("/v1/tokens/seq_tok/callbacks?limit=5&after_id={next_id}");
+    let (st_p2_id, _, body_p2_id) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes("GET", &p2_id_path, t0 + 15, None, &[], b""),
+    );
+    assert_eq!(st_p2_id, 200);
+    let p2_by_id: serde_json::Value = serde_json::from_slice(&body_p2_id).expect("p2 by id");
+    let p2_by_id_delivs: Vec<&str> = p2_by_id["callbacks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["delivery_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(p2_by_id_delivs, vec!["cb-2", "cb-earlier-ts"]);
+
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn runtime_list_request_tampering_with_pagination_query_returns_401() {
+    let t0 = 9_000_000u64;
+    let clock = Arc::new(TestClock::new(UtcInterval::new(t0, t0 + 100)));
+    let store = GatewayStore::open_in_memory().expect("store");
+    let service = GatewayService::new(test_config(), clock, store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    let signed_target = "/v1/tokens/tamper_tok/callbacks?limit=2";
+    let sig = sign_request(
+        TEST_RUNTIME_SECRET,
+        "GET",
+        signed_target,
+        t0 + 50,
+        None,
+        Some("application/json"),
+        b"",
+    );
+
+    let send_with_target = |target: &str| {
+        let raw = format!(
+            "GET {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 0\r\n{HEADER_TIMESTAMP_MS}: {}\r\n{HEADER_SIGNATURE}: {sig}\r\n\r\n",
+            t0 + 50
+        );
+        send_raw_http(addr, raw.as_bytes()).0
+    };
+
+    // Untampered signed request succeeds.
+    assert_eq!(send_with_target(signed_target), 200);
+
+    // Tampering with limit, injecting after_seq / after_id, or stripping query MUST fail with 401.
+    assert_eq!(
+        send_with_target("/v1/tokens/tamper_tok/callbacks?limit=50"),
+        401
+    );
+    assert_eq!(
+        send_with_target("/v1/tokens/tamper_tok/callbacks?limit=2&after_seq=1"),
+        401
+    );
+    assert_eq!(
+        send_with_target("/v1/tokens/tamper_tok/callbacks?limit=2&after_id=callback-1"),
+        401
+    );
+    assert_eq!(send_with_target("/v1/tokens/tamper_tok/callbacks"), 401);
 
     handle.shutdown().expect("shutdown");
 }

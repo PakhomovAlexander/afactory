@@ -45,6 +45,14 @@ impl HttpRequest {
             .filter(move |(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
+
+    /// Complete HTTP request target (`path`, or `path?query` when a query string is present).
+    pub fn request_target(&self) -> std::borrow::Cow<'_, str> {
+        match &self.query {
+            Some(q) => std::borrow::Cow::Owned(format!("{}?{q}", self.path)),
+            None => std::borrow::Cow::Borrowed(&self.path),
+        }
+    }
 }
 
 /// Serialized HTTP/1.1 response.
@@ -138,7 +146,7 @@ pub fn parse_request_head(raw: &[u8]) -> Result<RequestHead> {
         ));
     }
 
-    // Split route path and optional query string (route path is normalized for routing and signing).
+    // Split route path and optional query string (path is used for routing; full request target is signed).
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), (!q.is_empty()).then(|| q.to_string())),
         None => (target.to_string(), None),

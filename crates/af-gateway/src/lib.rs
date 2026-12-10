@@ -25,7 +25,8 @@ pub mod store;
 
 pub use auth::{
     DEFAULT_CONTENT_TYPE, HEADER_DELIVERY_ID, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, IngressKind,
-    canonicalize_content_type, compute_h_redelivery, sha256_hex, sign_request, verify_signature,
+    MAX_CONTENT_TYPE_BYTES, canonicalize_content_type, compute_h_redelivery, sha256_hex,
+    sign_request, verify_signature,
 };
 pub use clock::{
     CachedClock, ClockSource, ContiguousWindow, RetentionHorizon, SystemClock, TestClock,
@@ -39,8 +40,8 @@ pub use server::{GatewayHandle, GatewayServer};
 pub use service::{AuditEvent, GatewayService};
 pub use store::{
     BufferedCallback, BufferedCallbackSummary, DEFAULT_PAGE_LIMIT, GATEWAY_STORE_SCHEMA,
-    GatewayStore, IngressOutcome, MAX_PAGE_LIMIT, StorageCapacity, StorageUsage, StoreCounts,
-    StoredResponse, StoredUpload, StoredUploadSummary, SummaryPage,
+    GatewayStore, IngressOutcome, MAX_PAGE_LIMIT, PageCursor, StorageCapacity, StorageUsage,
+    StoreCounts, StoredResponse, StoredUpload, StoredUploadSummary, SummaryPage,
 };
 
 #[cfg(test)]
@@ -242,13 +243,101 @@ mod tests {
 
     #[test]
     fn content_type_canonicalization_and_h_redelivery_sensitivity() {
-        assert_eq!(canonicalize_content_type(None), DEFAULT_CONTENT_TYPE);
-        assert_eq!(canonicalize_content_type(Some("   ")), DEFAULT_CONTENT_TYPE);
         assert_eq!(
-            canonicalize_content_type(Some("  Application/JSON ; Charset = UTF-8 ")),
-            "application/json; charset=utf-8"
+            canonicalize_content_type(None).expect("none"),
+            DEFAULT_CONTENT_TYPE
         );
-        let body_hash = sha256_hex(b"{}");
+        assert_eq!(
+            canonicalize_content_type(Some("   \t ")).expect("ows"),
+            DEFAULT_CONTENT_TYPE
+        );
+        // Only type/subtype and parameter names are lowercased; parameter values keep exact case.
+        assert_eq!(
+            canonicalize_content_type(Some("  Application/JSON ; Charset=UTF-8 ")).expect("json"),
+            "application/json; charset=UTF-8"
+        );
+        // Case-sensitive multipart boundary is preserved exactly.
+        assert_eq!(
+            canonicalize_content_type(Some("Multipart/Form-Data; Boundary=AaB03x"))
+                .expect("multipart"),
+            "multipart/form-data; boundary=AaB03x"
+        );
+        // Quoted-string parameter with embedded ';', escaped '\"', and escaped '\\' is not split
+        // and preserves exact case and contents.
+        assert_eq!(
+            canonicalize_content_type(Some(
+                r#"Text/Plain; Note="Keep;Case=\"Yes\";Path=C:\\Temp"; Charset=UTF-8"#
+            ))
+            .expect("quoted"),
+            r#"text/plain; note="Keep;Case=\"Yes\";Path=C:\\Temp"; charset=UTF-8"#
+        );
+
+        // Distinct boundary cases produce distinct signatures and distinct H_redelivery digests.
+        let secret = "0123456789abcdef0123456789abcdef";
+        let body = b"--AaB03x\r\nhello\r\n--AaB03x--";
+        let body_hash = sha256_hex(body);
+        let sig_mixed = sign_request(
+            secret,
+            "POST",
+            "/v1/uploads/tok1",
+            1_000,
+            Some("d1"),
+            Some("multipart/form-data; boundary=AaB03x"),
+            body,
+        );
+        let sig_lower = sign_request(
+            secret,
+            "POST",
+            "/v1/uploads/tok1",
+            1_000,
+            Some("d1"),
+            Some("multipart/form-data; boundary=aab03x"),
+            body,
+        );
+        assert_ne!(sig_mixed, sig_lower);
+        assert!(
+            verify_signature(
+                secret,
+                "POST",
+                "/v1/uploads/tok1",
+                1_000,
+                Some("d1"),
+                Some("Multipart/Form-Data; BOUNDARY=AaB03x"),
+                &body_hash,
+                &sig_mixed,
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_signature(
+                secret,
+                "POST",
+                "/v1/uploads/tok1",
+                1_000,
+                Some("d1"),
+                Some("multipart/form-data; boundary=aab03x"),
+                &body_hash,
+                &sig_mixed,
+            )
+            .is_err()
+        );
+
+        let h_mixed = compute_h_redelivery(
+            IngressKind::Upload,
+            "tok1",
+            Some("d1"),
+            "multipart/form-data; boundary=AaB03x",
+            &body_hash,
+        );
+        let h_lower = compute_h_redelivery(
+            IngressKind::Upload,
+            "tok1",
+            Some("d1"),
+            "multipart/form-data; boundary=aab03x",
+            &body_hash,
+        );
+        assert_ne!(h_mixed, h_lower);
+
         let h_json = compute_h_redelivery(
             IngressKind::Webhook,
             "tok1",
@@ -272,11 +361,36 @@ mod tests {
         );
         assert_eq!(h_json, h_json_upper);
         assert_ne!(h_json, h_text);
+
+        // Malformed RFC 9110 syntax and lengths > MAX_CONTENT_TYPE_BYTES are rejected.
+        for bad in [
+            "application",
+            "application/",
+            "/json",
+            "application/json; charset = utf-8",
+            "application/json; charset=",
+            "application/json; =utf-8",
+            "application/json; note=\"unterminated",
+            "application/json; note=\"bad-escape\\",
+            "application/json\r\nX-Injected: 1",
+        ] {
+            assert!(
+                canonicalize_content_type(Some(bad)).is_err(),
+                "expected malformed Content-Type to be rejected: {bad:?}"
+            );
+        }
+        let exact_1024 = format!("text/plain; x={}", "a".repeat(MAX_CONTENT_TYPE_BYTES - 14));
+        assert_eq!(exact_1024.len(), MAX_CONTENT_TYPE_BYTES);
+        assert!(canonicalize_content_type(Some(&exact_1024)).is_ok());
+
+        let over_1024 = format!("text/plain; x={}", "a".repeat(MAX_CONTENT_TYPE_BYTES - 13));
+        assert_eq!(over_1024.len(), MAX_CONTENT_TYPE_BYTES + 1);
+        assert!(canonicalize_content_type(Some(&over_1024)).is_err());
     }
 
     #[test]
     fn store_capacity_bounds_enforce_unregistered_limit_and_allow_replay_and_recovery() {
-        use crate::store::{IngressRecord, RECORD_OVERHEAD_BYTES};
+        use crate::store::IngressRecord;
 
         let mut store = GatewayStore::open_in_memory().expect("store");
         let payload = vec![b'x'; 256];
@@ -289,15 +403,9 @@ mod tests {
             &payload_sha,
         );
         let resp_body = b"{\"ok\":true}".to_vec();
-        let one_record_bytes = payload.len() as u64
-            + RECORD_OVERHEAD_BYTES
-            + resp_body.len() as u64
-            + RECORD_OVERHEAD_BYTES;
-        let capacity = StorageCapacity {
-            max_total_stored_bytes: one_record_bytes * 2,
-            max_unregistered_stored_bytes: one_record_bytes,
-        };
 
+        // Probe exact stored byte size for rec1 using a generous initial budget, then tighten.
+        let mut probe_store = GatewayStore::open_in_memory().expect("probe store");
         let rec1 = IngressRecord {
             kind: IngressKind::Webhook,
             host_wait_token: "orphan_tok",
@@ -310,6 +418,27 @@ mod tests {
             received_utc_ms: 1_000,
             default_retention_until_utc_ms: 5_000,
         };
+        let generous = StorageCapacity {
+            max_total_stored_bytes: 1_000_000,
+            max_unregistered_stored_bytes: 1_000_000,
+        };
+        probe_store
+            .commit_ingress(&rec1, generous, |_| StoredResponse {
+                status: 202,
+                content_type: "application/json".to_string(),
+                body: resp_body.clone(),
+            })
+            .expect("probe commit");
+        let one_record_bytes = probe_store
+            .storage_usage()
+            .expect("probe usage")
+            .unregistered_stored_bytes;
+
+        let capacity = StorageCapacity {
+            max_total_stored_bytes: one_record_bytes * 2 + 16,
+            max_unregistered_stored_bytes: one_record_bytes + 8,
+        };
+
         let out1 = store
             .commit_ingress(&rec1, capacity, |_| StoredResponse {
                 status: 202,
@@ -338,6 +467,7 @@ mod tests {
             host_wait_token: "orphan_tok_2",
             h_redelivery: &h2,
             delivery_id: Some("d2"),
+            default_retention_until_utc_ms: 20_000,
             ..rec1
         };
         let err = store.commit_ingress(&rec2, capacity, |_| StoredResponse {
@@ -379,12 +509,20 @@ mod tests {
             .expect("second unregistered delivery succeeds after registration");
         assert!(!out2.is_replayed());
 
-        // Pruning past orphan_tok's horizon removes rec1 and recovers total capacity.
+        // Pruning past orphan_tok's horizon removes rec1 while retaining rec2 (horizon 20_000).
         assert!(store.prune_expired(10_001).expect("prune") >= 2);
+        let usage_after_rec1 = store.storage_usage().expect("usage");
         assert_eq!(
-            store.storage_usage().expect("usage").total_stored_bytes,
-            one_record_bytes
+            usage_after_rec1.total_stored_bytes,
+            usage_after_rec1.unregistered_stored_bytes
         );
+        assert!(usage_after_rec1.unregistered_stored_bytes > 0);
+
+        // Pruning past rec2's unregistered early-buffer horizon reclaims rec2 and frees all capacity.
+        assert!(store.prune_expired(20_001).expect("prune unregistered") >= 2);
+        let usage_empty = store.storage_usage().expect("usage empty");
+        assert_eq!(usage_empty.total_stored_bytes, 0);
+        assert_eq!(usage_empty.unregistered_stored_bytes, 0);
     }
 
     #[test]
@@ -436,23 +574,59 @@ mod tests {
         assert_eq!(p1.items[1].size_bytes, 20);
         assert!(p1.has_more);
         let cursor1 = p1.next_after_id.as_deref().expect("cursor 1");
+        let seq1 = p1.next_after_seq.expect("seq cursor 1");
+
+        // Concurrent earlier-timestamped delivery committed AFTER page 1 must get a higher seq
+        // and appear on subsequent pages instead of being skipped!
+        let late_payload = vec![b'z'; 77];
+        let late_sha = sha256_hex(&late_payload);
+        let late_h = compute_h_redelivery(
+            IngressKind::Upload,
+            "page_tok",
+            Some("up-late-earlier-ts"),
+            "application/octet-stream",
+            &late_sha,
+        );
+        let late_rec = IngressRecord {
+            kind: IngressKind::Upload,
+            host_wait_token: "page_tok",
+            h_redelivery: &late_h,
+            delivery_id: Some("up-late-earlier-ts"),
+            content_type: "application/octet-stream",
+            payload: &late_payload,
+            payload_sha256: &late_sha,
+            signed_timestamp_ms: 900,
+            received_utc_ms: 900,
+            default_retention_until_utc_ms: 50_000,
+        };
+        store
+            .commit_ingress(&late_rec, capacity, |_| StoredResponse {
+                status: 201,
+                content_type: "application/json".to_string(),
+                body: b"{}".to_vec(),
+            })
+            .expect("commit earlier-timestamped concurrent upload");
 
         let p2 = store
-            .list_upload_summaries("page_tok", false, 2, Some(cursor1))
+            .list_upload_summaries("page_tok", false, 2, Some(PageCursor::AfterId(cursor1)))
             .expect("page 2");
         assert_eq!(p2.items.len(), 2);
         assert_eq!(p2.items[0].size_bytes, 30);
         assert_eq!(p2.items[1].size_bytes, 40);
         assert!(p2.has_more);
-        let cursor2 = p2.next_after_id.as_deref().expect("cursor 2");
+        let seq2 = p2.next_after_seq.expect("seq cursor 2");
+        assert!(seq2 > seq1);
 
         let p3 = store
-            .list_upload_summaries("page_tok", false, 2, Some(cursor2))
+            .list_upload_summaries("page_tok", false, 2, Some(PageCursor::AfterSeq(seq2)))
             .expect("page 3");
-        assert_eq!(p3.items.len(), 1);
+        assert_eq!(p3.items.len(), 2);
         assert_eq!(p3.items[0].size_bytes, 50);
+        assert_eq!(p3.items[1].size_bytes, 77);
+        assert!(p3.items[1].seq > p3.items[0].seq);
         assert!(!p3.has_more);
         assert!(p3.next_after_id.is_none());
+        assert!(p3.next_after_seq.is_none());
     }
 
     #[test]
