@@ -259,6 +259,12 @@ workflow quick_pr_check {
 
 ### 7.2 NTP Slew, Retention Drift (`err_remote`) & Quiet-Poll Durability
 - **NTP Slew Bound on `CLOCK_BOOTTIME`:** Host runtime config in `afl.env.toml` defaults Linux sleep-aware timing to kernel-monotonic **`CLOCK_BOOTTIME`** (avoiding non-atomic userspace RTC 1-second quantization offsets) and reads `adjtimex()` / `chronyd` `maxslewrate` at daemon startup (failing closed or clamping `max_slew_ppm >= 100500` covering `ADJ_TICK + ADJ_FREQUENCY` if OS slew is unconstrained), enforcing `rho_local >= rho_oscillator + rho_max_slew`. Per-op `clock_contract.max_clock_rate_error_ppm` in `afl-ext/1` bounds remote clock rate `rho_remote`.
+- **Run wall deadline.** On the origin boot, `max_wall` and the remaining wall allowance use
+  elapsed sleep-aware boot time. After reboot, the remaining allowance uses the largest boot-time
+  offset whose slew-inflated UTC projection from the persisted origin upper bound has been reached
+  by the current UTC lower bound. A reading before the origin supplies no positive lower bound
+  on elapsed time. Signed authority, admission and remote retention continue to use the
+  conservative UTC upper bound.
 - **Exact Retention Check with `err_remote`:** Let `lo` = last durable cursor timestamp in UTC ms, `utc_hi(now)` = conservative upper UTC bound including host clock error, **`A = timeout * (1 + retries) + max_retry_backoff_sum + reconcile_active_bound`** (where `reconcile_active_bound = (retries + 1) * (reconcile_timeout + cancel_grace)` for every `reconcilable_mutation` op, `0` otherwise), `S` = suspend/poll worst-case jitter, `G` = reconciliation grace window, `W_susp` = `suspend_timeout` (`0` unless `execution_mode == "suspend_wait"`), `C_op = max_skew_ms + worst_accept_delay_ms + timestamp_granularity_ms` from `clock_contract`, and **`err_local(d) = ceil(d * rho_local / (1 - rho_local))`**. For sync-time-bounded remote services, `span = (utc_hi(now) - lo + C_op) + A + err_local(A) + W_susp + err_local(W_susp) + 2S + err_local(2S) + G + err_local(G)` and `err_remote(span) = ceil(span * rho_remote / (1 - rho_remote))`; retention safety requires:
   `span + err_remote(span) < min_retention_ms`.
 - **`MonitorEpoch` Diff, `next_poll_at` & Quiet-Poll Durability:**

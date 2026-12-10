@@ -8,8 +8,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use afl_engine::{
@@ -105,11 +106,15 @@ impl TrustFixture {
     }
 
     fn document(&self, workflow: &str) -> String {
+        self.document_with_expiry(workflow, "2027-06-01T00:00:00Z")
+    }
+
+    fn document_with_expiry(&self, workflow: &str, expiry: &str) -> String {
         let body = format!(
             r#"
 schema = "afl-trust/1"
 serial = 1
-expires_at = "2027-06-01T00:00:00Z"
+expires_at = "{expiry}"
 
 [principals."{ALICE}"]
 pubkey = "{}"
@@ -249,6 +254,8 @@ fn admit_run(
 struct ScriptedAdapter {
     responses: Mutex<Vec<Result<Value>>>,
     calls: Mutex<Vec<String>>,
+    timeouts: Mutex<Vec<Duration>>,
+    usage: Option<Allowance>,
 }
 
 impl ScriptedAdapter {
@@ -256,6 +263,8 @@ impl ScriptedAdapter {
         Self {
             responses: Mutex::new(responses),
             calls: Mutex::new(Vec::new()),
+            timeouts: Mutex::new(Vec::new()),
+            usage: None,
         }
     }
 
@@ -267,6 +276,7 @@ impl ScriptedAdapter {
 impl Adapter for ScriptedAdapter {
     fn dispatch(&self, call: &Call<'_>, _effect: &EffectRequest) -> Result<Value> {
         self.calls.lock().unwrap().push(call.frame.as_str().into());
+        self.timeouts.lock().unwrap().push(call.timeout);
         let mut queue = self.responses.lock().unwrap();
         assert!(
             !queue.is_empty(),
@@ -275,6 +285,14 @@ impl Adapter for ScriptedAdapter {
             call.frame.as_str()
         );
         queue.remove(0)
+    }
+
+    fn dispatch_with_usage(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+    ) -> Result<(Value, Option<Allowance>)> {
+        self.dispatch(call, effect).map(|value| (value, self.usage))
     }
 
     fn reconcile(&self, call: &Call<'_>, _effect: &EffectRequest) -> Result<Observation> {
@@ -298,7 +316,8 @@ struct MonitorHost<'a> {
     pin: &'a ExecutionPolicy,
     boot_id: Mutex<String>,
     boot_ms: AtomicU64,
-    utc_offset_ms: AtomicU64,
+    utc_offset_ms: AtomicI64,
+    utc_lower_override: Option<i64>,
     cancel: AtomicBool,
     watch: ScriptedAdapter,
     notify: ScriptedAdapter,
@@ -319,8 +338,9 @@ impl<'a> MonitorHost<'a> {
             trust,
             pin,
             boot_id: Mutex::new(pin.origin.boot_id.clone()),
-            boot_ms: AtomicU64::new(0),
-            utc_offset_ms: AtomicU64::new(0),
+            boot_ms: AtomicU64::new(pin.origin.boot_ms),
+            utc_offset_ms: AtomicI64::new(0),
+            utc_lower_override: None,
             cancel: AtomicBool::new(false),
             watch: ScriptedAdapter::new(watch_responses),
             notify: ScriptedAdapter::new(notify_responses),
@@ -333,13 +353,22 @@ impl<'a> MonitorHost<'a> {
 
     fn advance_ms(&self, delta_ms: u64) {
         self.boot_ms.fetch_add(delta_ms, Ordering::SeqCst);
-        self.utc_offset_ms.fetch_add(delta_ms, Ordering::SeqCst);
+        self.utc_offset_ms
+            .fetch_add(i64::try_from(delta_ms).unwrap(), Ordering::SeqCst);
     }
 
-    fn reboot(&self, new_boot_id: &str, utc_offset_ms: u64) {
+    fn reboot(&self, new_boot_id: &str, utc_offset_ms: i64) {
         *self.boot_id.lock().unwrap() = new_boot_id.to_owned();
         self.boot_ms.store(0, Ordering::SeqCst);
         self.utc_offset_ms.store(utc_offset_ms, Ordering::SeqCst);
+    }
+
+    fn with_watch_usage(mut self) -> Self {
+        self.watch.usage = Some(Allowance {
+            cost_microusd: 2,
+            tokens: 1,
+        });
+        self
     }
 
     fn mark_settled(&self, name: &str) {
@@ -354,12 +383,14 @@ impl Host for MonitorHost<'_> {
 
     fn clock(&self) -> Result<ClockEvidence> {
         let boot_ms = self.boot_ms.load(Ordering::SeqCst);
-        let utc_delta = self.utc_offset_ms.load(Ordering::SeqCst) as i64;
+        let utc_delta = self.utc_offset_ms.load(Ordering::SeqCst);
         Ok(ClockEvidence {
             boot_id: self.boot_id.lock().unwrap().clone(),
             boot_ms,
             utc_upper_ms: self.pin.origin.utc_upper_ms + utc_delta,
-            utc_lower_ms: self.pin.origin.utc_lower_ms + utc_delta,
+            utc_lower_ms: self
+                .utc_lower_override
+                .unwrap_or(self.pin.origin.utc_lower_ms + utc_delta),
         })
     }
 
@@ -773,7 +804,7 @@ workflow watch_no_until {
 }
 
 #[test]
-fn slew_aware_clock_and_err_remote_enforce_retention_and_wall_deadlines() {
+fn slew_aware_clock_and_err_remote_enforce_retention_deadlines() {
     // 1. Verify exact §7.2 arithmetic: err_local and err_remote = ceil(d * rho / (1 - rho)).
     let rho_local = effective_local_ppm(0, 0).unwrap();
     if cfg!(target_os = "linux") {
@@ -858,15 +889,6 @@ fn slew_aware_clock_and_err_remote_enforce_retention_and_wall_deadlines() {
         .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host)
         .unwrap_err();
     assert!(matches!(err, ReduceError::Deadline));
-
-    // 4. Slew-inflated boot elapsed exceeding max_wall (20m = 1_200_000ms) fails closed even when
-    // raw boot elapsed (1_100_000ms) is below max_wall (1_100_000 + err_local(1_100_000, 100_500) > 1_200_000).
-    let host_wall = MonitorHost::new(&trust, &pin, vec![], vec![]);
-    host_wall.advance_ms(1_100_000);
-    let err_wall = program
-        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host_wall)
-        .unwrap_err();
-    assert!(matches!(err_wall, ReduceError::Deadline));
 }
 
 #[test]
@@ -1016,7 +1038,8 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
         VerifiedTrust::verify(&fixture.document("watch_pr"), &fixture.anchor(), NOW_MS).unwrap();
     let program = compile_program(dir.path(), ON_DIFF_SOURCE);
     let mut pin = default_pin(100_500);
-    pin.origin.utc_lower_ms -= 1;
+    pin.origin.utc_upper_ms = 10_000;
+    pin.origin.utc_lower_ms = 9_999;
     let inputs = json!({"repo": REPO, "issue_number": 77});
     let policy = json!({"allowed_repos": [REPO]});
     let store_path = dir.path().join("store-reboot.sqlite");
@@ -1034,21 +1057,23 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
     );
 
     // Poll 0 baseline on initial boot ("boot-monitor-1") at t=0.
-    let host0 = MonitorHost::new(&trust, &pin, vec![Ok(issue_payload("v0"))], vec![]);
+    let host0 =
+        MonitorHost::new(&trust, &pin, vec![Ok(issue_payload("v0"))], vec![]).with_watch_usage();
     let out0 = program
         .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host0)
         .unwrap();
     assert!(
-        matches!(out0, Outcome::WaitingMonitor(w) if w.poll_count == 1
-        && w.next_poll_at.next_poll_utc_ms == NOW_MS + 11_118)
+        matches!(&out0, Outcome::WaitingMonitor(w) if w.poll_count == 1
+        && w.next_poll_at.next_poll_utc_ms == 10_000 + 11_118)
     );
     drop(store);
 
-    let charges = || {
+    let accounting = || {
         rusqlite::Connection::open(&store_path)
             .unwrap()
             .query_row(
-                "SELECT count(*), sum(cost_microusd), sum(tokens)
+                "SELECT count(*), sum(reserved_cost_microusd), sum(reserved_tokens),
+                        sum(cost_microusd), sum(tokens)
                  FROM operation_attempts JOIN effects USING (run_id, authority_id, effect_id)
                  WHERE op_id = ?1",
                 [WATCH_OP],
@@ -1057,12 +1082,33 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
                         row.get::<_, i64>(0)?,
                         row.get::<_, i64>(1)?,
                         row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
                     ))
                 },
             )
             .unwrap()
     };
-    assert_eq!(charges(), (1, 10, 10));
+    assert_eq!(accounting(), (1, 10, 10, 2, 1));
+
+    let mut store2 = Store::open(&store_path).unwrap();
+    let host_backwards = MonitorHost::new(&trust, &pin, vec![], vec![]);
+    host_backwards.reboot("boot-monitor-backwards", -1);
+    let backwards = program
+        .execute(
+            &mut store2,
+            &run.run_id,
+            &inputs,
+            &policy,
+            &pin,
+            &host_backwards,
+        )
+        .unwrap();
+    assert_eq!(backwards, out0);
+    assert!(host_backwards.watch.call_frames().is_empty());
+    assert!(host_backwards.notify.call_frames().is_empty());
+    assert_eq!(accounting(), (1, 10, 10, 2, 1));
+    drop(store2);
 
     // A slow boot clock can need 11,118 ms of UTC to cover 10,000 boot ms.
     // The corrected UTC upper bound reaches that deadline first. Only the
@@ -1082,7 +1128,7 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
         )
         .unwrap();
     assert!(matches!(slow, Outcome::WaitingMonitor(w) if w.poll_count == 1));
-    assert_eq!(charges(), (1, 10, 10));
+    assert_eq!(accounting(), (1, 10, 10, 2, 1));
     host_early.reboot("boot-monitor-2", 11_118);
     let out_early = program
         .execute(
@@ -1096,20 +1142,13 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
         .unwrap();
     assert!(matches!(out_early, Outcome::WaitingMonitor(w) if w.poll_count == 1));
     assert!(host_early.watch.call_frames().is_empty());
-    assert_eq!(charges(), (1, 10, 10));
-
-    // On the new boot_id, if UTC elapsed + slew margin exceeds max_wall (20m = 1_200_000ms),
-    // must still fail closed with Error::Deadline!
-    let host_late = MonitorHost::new(&trust, &pin, vec![], vec![]);
-    host_late.reboot("boot-monitor-2", 1_100_000);
-    let err_late = program
-        .execute(&mut store2, &run.run_id, &inputs, &policy, &pin, &host_late)
-        .unwrap_err();
-    assert!(matches!(err_late, ReduceError::Deadline));
+    assert!(host_early.notify.call_frames().is_empty());
+    assert_eq!(accounting(), (1, 10, 10, 2, 1));
 
     drop(store2);
     let mut store2 = Store::open(&store_path).unwrap();
-    let host_due = MonitorHost::new(&trust, &pin, vec![Ok(issue_payload("v0"))], vec![]);
+    let host_due =
+        MonitorHost::new(&trust, &pin, vec![Ok(issue_payload("v0"))], vec![]).with_watch_usage();
     host_due.reboot("boot-monitor-2", 11_119);
     let out_due = program
         .execute(&mut store2, &run.run_id, &inputs, &policy, &pin, &host_due)
@@ -1117,14 +1156,15 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
     assert!(
         matches!(out_due, Outcome::WaitingMonitor(w) if w.poll_count == 2
         && w.next_poll_at.next_poll_boot_ns == 20_000_000_000
-        && w.next_poll_at.next_poll_utc_ms == NOW_MS + 22_235)
+        && w.next_poll_at.next_poll_utc_ms == 10_000 + 22_235)
     );
     assert_eq!(host_due.watch.call_frames(), vec!["fk1:issue_watch#poll@1"]);
-    assert_eq!(charges(), (2, 20, 20));
+    assert_eq!(accounting(), (2, 20, 20, 4, 2));
 
     // Resume late enough to skip the 30s cadence. The 40s slot uses the slew
     // margin for the entire 40s offset from the original anchor.
-    let host_delayed = MonitorHost::new(&trust, &pin, vec![Ok(issue_payload("v0"))], vec![]);
+    let host_delayed =
+        MonitorHost::new(&trust, &pin, vec![Ok(issue_payload("v0"))], vec![]).with_watch_usage();
     host_delayed.reboot("boot-monitor-2", 35_000);
     let out_delayed = program
         .execute(
@@ -1139,13 +1179,13 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
     assert!(
         matches!(out_delayed, Outcome::WaitingMonitor(w) if w.poll_count == 3
         && w.next_poll_at.next_poll_boot_ns == 40_000_000_000
-        && w.next_poll_at.next_poll_utc_ms == NOW_MS + 44_470)
+        && w.next_poll_at.next_poll_utc_ms == 10_000 + 44_470)
     );
     assert_eq!(
         host_delayed.watch.call_frames(),
         vec!["fk1:issue_watch#poll@2"]
     );
-    assert_eq!(charges(), (3, 30, 30));
+    assert_eq!(accounting(), (3, 30, 30, 6, 3));
     drop(store2);
 
     let mut store2 = Store::open(&store_path).unwrap();
@@ -1154,13 +1194,14 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
         &pin,
         vec![Ok(issue_payload("ready"))],
         vec![Ok(json!({})), Ok(json!({}))],
-    );
+    )
+    .with_watch_usage();
     host_due.reboot("boot-monitor-3", 44_470);
     let waiting = program
         .execute(&mut store2, &run.run_id, &inputs, &policy, &pin, &host_due)
         .unwrap();
     assert!(matches!(waiting, Outcome::WaitingMonitor(w) if w.poll_count == 3));
-    assert_eq!(charges(), (3, 30, 30));
+    assert_eq!(accounting(), (3, 30, 30, 6, 3));
     assert!(host_due.watch.call_frames().is_empty());
     host_due.advance_ms(1);
     let out_due = program
@@ -1168,7 +1209,7 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
         .unwrap();
     assert_eq!(out_due, Outcome::Succeeded(json!({"done": true})));
     assert_eq!(host_due.watch.call_frames(), vec!["fk1:issue_watch#poll@3"]);
-    assert_eq!(charges(), (4, 40, 40));
+    assert_eq!(accounting(), (4, 40, 40, 8, 4));
     let phase2_deliveries = host_due.notify.call_frames().len();
     assert_eq!(phase2_deliveries, 2);
     let db = rusqlite::Connection::open(&store_path).unwrap();
@@ -1185,9 +1226,150 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
     eprintln!(
-        "reboot monitor utc_offsets_ms=11118,44470 at_boundary=waiting,waiting final=succeeded poll_count=4 watch_invocations={} phase2_deliveries={phase2_deliveries} invocation_ids={invocations:?}",
+        "reboot monitor origin_upper_ms=10000 backwards_upper_ms=9999 utc_offsets_ms=11118,11119,44470 at_boundary=waiting,poll,waiting final=succeeded poll_count=4 watch_invocations={} phase2_deliveries={phase2_deliveries} invocation_ids={invocations:?}",
         invocations.len()
     );
+}
+
+#[test]
+fn pending_monitor_uses_original_wall_deadline_on_both_boot_paths() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("watch_pr"), &fixture.anchor(), NOW_MS).unwrap();
+    let program = compile_program(
+        dir.path(),
+        &ON_DIFF_SOURCE.replace("timeout: 1m", "timeout: 2m"),
+    );
+    let mut pin = default_pin(100_500);
+    pin.origin.boot_ms = 500;
+    let inputs = json!({"repo": REPO, "issue_number": 77});
+    let policy = json!({"allowed_repos": [REPO]});
+
+    for (reboot, boundary, timeout_at_1100000) in
+        [(false, 1_200_000, 100_000), (true, 1_334_075, 120_000)]
+    {
+        let store_path = dir.path().join(format!("store-wall-{reboot}.sqlite"));
+        let mut store = Store::create(&store_path).unwrap();
+        let run = admit_run(
+            &mut store, &fixture, &trust, &program, "watch_pr", "run-wall", &inputs, &policy, &pin,
+        );
+        let initial = MonitorHost::new(&trust, &pin, vec![Ok(issue_payload("v0"))], vec![]);
+        let out = program
+            .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &initial)
+            .unwrap();
+        assert!(matches!(out, Outcome::WaitingMonitor(w) if w.poll_count == 1));
+        drop(store);
+
+        for (offset, timeout) in [
+            (1_100_000, Some(timeout_at_1100000)),
+            (boundary - 1, Some(1)),
+            (boundary, None),
+            (boundary + 1, None),
+        ] {
+            let mut store = Store::open(&store_path).unwrap();
+            let host = MonitorHost::new(&trust, &pin, vec![Ok(issue_payload("v0"))], vec![]);
+            if reboot {
+                host.reboot(&format!("boot-at-{offset}"), offset);
+            } else {
+                host.advance_ms(u64::try_from(offset).unwrap());
+                // A wall-clock step does not consume the sleep-aware boot allowance.
+                host.utc_offset_ms.fetch_add(30_000, Ordering::SeqCst);
+            }
+            let result = program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host);
+            if let Some(timeout) = timeout {
+                let poll = if offset == 1_100_000 { 1 } else { 2 };
+                assert!(
+                    matches!(result.unwrap(), Outcome::WaitingMonitor(w) if w.poll_count == poll + 1)
+                );
+                assert_eq!(
+                    host.watch.call_frames(),
+                    [format!("fk1:issue_watch#poll@{poll}")]
+                );
+                assert_eq!(
+                    *host.watch.timeouts.lock().unwrap(),
+                    [Duration::from_millis(timeout)]
+                );
+            } else {
+                assert!(matches!(result, Err(ReduceError::Deadline)));
+                assert!(host.watch.call_frames().is_empty());
+            }
+            assert!(host.notify.call_frames().is_empty());
+        }
+        eprintln!(
+            "wall deadline reboot={reboot} offset_ms=1100000 watch_timeout_ms={timeout_at_1100000} boundary_ms={boundary} before=one_poll_at_1ms exact=deadline after=deadline"
+        );
+    }
+}
+
+#[test]
+fn pending_monitor_refuses_invalid_clocks_and_expired_signed_trust_after_reboot() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust = VerifiedTrust::verify(
+        &fixture.document_with_expiry("watch_pr", "2026-11-30T00:55:05Z"),
+        &fixture.anchor(),
+        NOW_MS,
+    )
+    .unwrap();
+    let program = compile_program(dir.path(), ON_DIFF_SOURCE);
+    let pin = default_pin(100_500);
+    let inputs = json!({"repo": REPO, "issue_number": 77});
+    let policy = json!({"allowed_repos": [REPO]});
+    let store_path = dir.path().join("store-guardrails.sqlite");
+    let mut store = Store::create(&store_path).unwrap();
+    let run = admit_run(
+        &mut store,
+        &fixture,
+        &trust,
+        &program,
+        "watch_pr",
+        "run-guardrails",
+        &inputs,
+        &policy,
+        &pin,
+    );
+    let initial = MonitorHost::new(&trust, &pin, vec![Ok(issue_payload("v0"))], vec![]);
+    let out = program
+        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &initial)
+        .unwrap();
+    let Outcome::WaitingMonitor(wait) = out else {
+        panic!("expected a pending monitor");
+    };
+    drop(store);
+
+    for (boot, offset, lower) in [
+        ("", 0, None),
+        ("boot-negative", 0, Some(-1)),
+        ("boot-inverted", 0, Some(NOW_MS + 1)),
+        ("boot-overflow", i64::MAX - NOW_MS, None),
+        ("boot-expired", 100_000, None),
+    ] {
+        let mut store = Store::open(&store_path).unwrap();
+        let mut host = MonitorHost::new(&trust, &pin, vec![], vec![]);
+        host.reboot(boot, offset);
+        host.utc_lower_override = lower;
+        let result = program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host);
+        if boot == "boot-expired" {
+            // Raw UTC is below the signed expiry. The slew-inflated upper bound is above it.
+            assert!(matches!(
+                result,
+                Err(ReduceError::Approval(approval::Error::Trust(
+                    "trust expired"
+                )))
+            ));
+        } else {
+            assert!(matches!(result, Err(ReduceError::Deadline)));
+        }
+        assert!(host.watch.call_frames().is_empty());
+        assert!(host.notify.call_frames().is_empty());
+        let epoch = store
+            .monitor_epoch(&run.run_id, &wait.frame_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(epoch.poll_count, 1);
+        assert_eq!(epoch.next_poll_at, Some(wait.next_poll_at.clone()));
+    }
 }
 
 #[test]

@@ -15,6 +15,7 @@ pub use super::clock::{
     ClockContract, MIN_LINUX_SLEW_PPM, RetentionCheckInput, RetentionReport,
     check_retention_safety, effective_local_ppm, err_local, err_remote,
 };
+use super::clock::{elapsed_local, inflate_local};
 use super::{Error, Program, Result};
 pub use crate::storage::Allowance;
 use crate::{
@@ -571,7 +572,7 @@ impl Execution<'_> {
             return Err(Error::Deadline);
         }
         let rho_local = effective_local_ppm(self.pin.max_slew_ppm, 0)?;
-        let (utc, utc_hi) = if origin.boot_id == now.boot_id {
+        let (utc, utc_hi, elapsed) = if origin.boot_id == now.boot_id {
             let elapsed = now
                 .boot_ms
                 .checked_sub(origin.boot_ms)
@@ -587,27 +588,28 @@ impl Execution<'_> {
                 .and_then(|elapsed| origin.utc_upper_ms.checked_add(elapsed))
                 .ok_or(Error::Deadline)?;
             let utc = raw_projected.max(now.utc_upper_ms);
-            (utc, utc_hi)
+            (utc, utc_hi, elapsed)
         } else {
-            // Post-reboot recovery: boot_ms reset across boots, so compute conservative
-            // elapsed time from persisted UTC upper bounds plus local slew margin.
-            let elapsed_utc = u64::try_from(
-                now.utc_upper_ms
-                    .checked_sub(origin.utc_upper_ms)
-                    .ok_or(Error::Deadline)?,
-            )
-            .map_err(|_| Error::Deadline)?;
-            let adjustment = err_local(elapsed_utc, rho_local)?;
-            let projected_hi = i64::try_from(u128::from(elapsed_utc) + u128::from(adjustment))
+            // Keep the upper projection for admission even when UTC moved backwards.
+            let utc_upper_elapsed = (now.utc_upper_ms - origin.utc_upper_ms).max(0) as u64;
+            let projected_hi = i64::try_from(inflate_local(utc_upper_elapsed, rho_local)?)
                 .ok()
                 .and_then(|elapsed| origin.utc_upper_ms.checked_add(elapsed))
                 .ok_or(Error::Deadline)?;
             let utc_hi = projected_hi.max(now.utc_upper_ms);
-            (now.utc_upper_ms, utc_hi)
+
+            // Invert the slow-clock UTC projection of the original boot deadline.
+            // Only the current lower bound can prove that this much time elapsed.
+            let utc_lower_elapsed = (now.utc_lower_ms - origin.utc_upper_ms).max(0) as u64;
+            (
+                now.utc_upper_ms,
+                utc_hi,
+                elapsed_local(utc_lower_elapsed, rho_local),
+            )
         };
         let remaining = self
             .wall_ms
-            .checked_sub(utc_hi.abs_diff(origin.utc_lower_ms))
+            .checked_sub(elapsed)
             .filter(|ms| *ms > 0)
             .ok_or(Error::Deadline)?;
         Ok((utc, utc_hi, Duration::from_millis(remaining)))
