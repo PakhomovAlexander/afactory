@@ -21,7 +21,9 @@ use protocol::{
     AgentMessage, ArtifactResult, Call, EffectClass, Hello, HostMessage, InferenceResult,
     MAX_FRAME_BYTES, MountHandle, MountTransport,
 };
-use protocol::{PermitResult, Protocol, ToolDescriptor, read_frame, write_frame};
+use protocol::{
+    PermitResult, Protocol, ToolDescriptor, WatchOutcome, WatchReply, read_frame, write_frame,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -235,6 +237,31 @@ impl Connector {
         )
     }
 
+    /// Collect a terminal watch reply through the same confined descriptor transport.
+    #[cfg(unix)]
+    pub fn invoke_watch(&self, invocation: Invocation<'_>) -> Result<WatchReply, Error> {
+        self.invoke_with_reply(
+            invocation,
+            Transport::RpcFd(Vec::new()),
+            None,
+            confinement::command,
+        )
+        .or_else(|error| match error {
+            Error::Remote(_) => Ok(WatchReply {
+                outcome: WatchOutcome::ReadFailed {},
+                usage: None,
+            }),
+            other => Err(other),
+        })
+    }
+
+    pub fn validate_result(&self, operation: &str, value: &Value) -> Result<(), Error> {
+        self.operations
+            .get(operation)
+            .ok_or(Error::OperationUnavailable)?
+            .validate_result(value)
+    }
+
     /// Run an admitted inference operation over the private descriptor RPC.
     #[cfg(unix)]
     pub fn invoke_inference(
@@ -267,6 +294,17 @@ impl Connector {
         inference: Option<(InferencePermit, &mut dyn InferenceTransport)>,
         launch: impl FnOnce(&Path) -> Result<Command, Error>,
     ) -> Result<Value, Error> {
+        self.invoke_with_reply(invocation, transport, inference, launch)
+            .and_then(call_result)
+    }
+
+    fn invoke_with_reply(
+        &self,
+        invocation: Invocation<'_>,
+        transport: Transport,
+        inference: Option<(InferencePermit, &mut dyn InferenceTransport)>,
+        launch: impl FnOnce(&Path) -> Result<Command, Error>,
+    ) -> Result<WatchReply, Error> {
         // A custom subprocess declaration cannot stand in for a built-in provider route.
         if invocation.operation == "@std/agent.run@1" {
             return Err(Error::ProviderTransportUnavailable);
@@ -405,12 +443,26 @@ impl Connector {
                             if stdout.read(&mut [0]).map_err(|_| Error::Frame)? != 0 {
                                 return Err(Error::Frame);
                             }
-                            return Ok(value);
+                            return Ok(WatchReply {
+                                outcome: WatchOutcome::Completed { value },
+                                usage: None,
+                            });
                         }
                         AgentMessage::Error(_) if has_inference => return Err(Error::AgentFailed),
                         AgentMessage::Error(message) => {
                             return Err(Error::Remote(sanitize(&message)));
                         }
+                        AgentMessage::WatchResult(reply) if !has_inference => {
+                            drop(send);
+                            if let WatchOutcome::Completed { value } = &reply.outcome {
+                                operation.validate_result(value)?;
+                            }
+                            if stdout.read(&mut [0]).map_err(|_| Error::Frame)? != 0 {
+                                return Err(Error::Frame);
+                            }
+                            return Ok(reply);
+                        }
+                        AgentMessage::WatchResult(_) => return Err(Error::InvalidResult),
                         AgentMessage::ConsumePermit(token) => {
                             let reply = if permit_token.as_ref() == Some(&token) {
                                 permit.take().map_or(PermitResult::Denied, |permit| {
@@ -536,6 +588,13 @@ impl Connector {
         }
         output.input?;
         output.output.ok_or(Error::Frame)
+    }
+}
+
+fn call_result(reply: WatchReply) -> Result<Value, Error> {
+    match reply.outcome {
+        WatchOutcome::Completed { value } => Ok(value),
+        WatchOutcome::ReadFailed {} => Err(Error::Remote("connector read failed".into())),
     }
 }
 

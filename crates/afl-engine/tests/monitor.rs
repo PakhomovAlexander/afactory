@@ -1169,6 +1169,25 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
     assert_eq!(out_due, Outcome::Succeeded(json!({"done": true})));
     assert_eq!(host_due.watch.call_frames(), vec!["fk1:issue_watch#poll@3"]);
     assert_eq!(charges(), (4, 40, 40));
+    let phase2_deliveries = host_due.notify.call_frames().len();
+    assert_eq!(phase2_deliveries, 2);
+    let db = rusqlite::Connection::open(&store_path).unwrap();
+    let mut effects = db
+        .prepare(
+            "SELECT effect_id FROM effects WHERE run_id = ?1 AND op_id = ?2 ORDER BY frame_key",
+        )
+        .unwrap();
+    let invocations = effects
+        .query_map([run.run_id.as_str(), WATCH_OP], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    eprintln!(
+        "reboot monitor utc_offsets_ms=11118,44470 at_boundary=waiting,waiting final=succeeded poll_count=4 watch_invocations={} phase2_deliveries={phase2_deliveries} invocation_ids={invocations:?}",
+        invocations.len()
+    );
 }
 
 #[test]

@@ -25,7 +25,10 @@ The signed AFL CLI validates execution declarations against
 [`afl/cli-execution@3`](../schemas/afl-cli-execution-v3.json) when writing and reopening
 the document committed to by a signed Run ID. Version 3 binds monitor clock contracts and
 settlement sources and records explicitly declared read-only observations. The execution reader
-refuses the retired version 2. The simulator writes
+refuses the retired version 2. The installed Connector host writes
+[`afl/installed-watch-receipt@1`](../schemas/afl-installed-watch-receipt-v1.json) before the
+watch outcome is committed. The receipt binds the result and usage to the exact invocation.
+The simulator writes
 [`afl/sim-test-report@2`](../schemas/afl-sim-test-report-v2.json), including the case-level
 cost evidence. Schema parity retains and validates
 [`afl/sim-test-report@1`](../schemas/afl-sim-test-report-v1.json) for existing report artifacts.

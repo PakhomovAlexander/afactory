@@ -2728,6 +2728,8 @@ workflow review_fixture {
             let mut cc = Command::new("cc");
             if remote_error {
                 cc.arg("-DFIXTURE_MONITOR_ERROR");
+            } else {
+                cc.arg("-DFIXTURE_MONITOR_RECEIPT");
             }
             assert!(
                 cc.arg("-DFIXTURE_MONITOR_CLOCK")
@@ -2845,6 +2847,13 @@ workflow unavailable {
                 .unwrap()
         }
 
+        fn receipt(&self, effect_id: &str) -> PathBuf {
+            self.path().with_file_name(format!(
+                "connector-watch-{}",
+                effect_id.strip_prefix("sha256:").unwrap()
+            ))
+        }
+
         fn invocations(&self) -> Vec<String> {
             match fs::read_to_string(&self.log) {
                 Ok(log) => log.lines().map(str::to_owned).collect(),
@@ -2862,6 +2871,7 @@ workflow unavailable {
             return;
         }
         for effect_class in ["pure", "read_only"] {
+            let mut observed_titles = std::collections::BTreeSet::new();
             for stop in ["before-dispatch", "after-result", "after-unrecorded-result"] {
                 let f = InstalledWatchFixture::new(effect_class, false, false);
                 let run = f.start(stop, 75);
@@ -2889,9 +2899,10 @@ workflow unavailable {
                 let initial = launch(&db);
                 assert_eq!(initial.1, i64::from(stop != "before-dispatch"));
                 assert_eq!(initial.3.is_some(), stop == "after-result");
+                assert_eq!(initial.4, "reserved");
                 assert_eq!(
-                    (initial.4.as_str(), initial.5, initial.6),
-                    ("reserved", None, None)
+                    initial.5.zip(initial.6),
+                    (stop == "after-result").then_some((2, 1))
                 );
                 assert_eq!(f.invocations().len(), usize::from(initial.1 != 0));
                 let idle = f.epoch(&run);
@@ -2905,38 +2916,28 @@ workflow unavailable {
                     (saved.0, saved.1, saved.2, &saved.3, &saved.4),
                     (1, 7, 3, &initial.0, &None)
                 );
-                if stop == "after-unrecorded-result" {
-                    for _ in 0..2 {
-                        let failure = f.run(&resume, "", 3);
-                        assert!(
-                            failure["error"]
-                                .as_str()
-                                .unwrap()
-                                .contains("outcome is unresolved")
-                        );
+                let receipt = f.receipt(&initial.0);
+                assert_eq!(receipt.exists(), stop == "after-unrecorded-result");
+                let expected = if stop == "after-unrecorded-result" {
+                    let proof: Value = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
+                    assert_eq!(
+                        proof["receipt"]["reply"]["usage"],
+                        json!({"cost_microusd":2,"tokens":1})
+                    );
+                    fixture_jcs(&proof["receipt"]["reply"]["outcome"]["value"]).into_bytes()
+                } else {
+                    if stop == "before-dispatch" {
+                        f.run(&resume, "after-result", 75);
                         assert_eq!(f.epoch(&run), idle);
                         assert_eq!(attempt(&f.fixture, &run), saved);
-                        assert_eq!(launch(&db).4, "ambiguous");
-                        assert_eq!(f.invocations(), ["fk1:issue#poll@0"]);
                     }
-                    eprintln!(
-                        "installed watch {effect_class} {stop} start_exit=75 resume_exits=3,3 watch_invocations=1 phase2_deliveries=0"
+                    let captured = launch(&db);
+                    assert_eq!(
+                        (&captured.0, captured.1, captured.2, captured.5, captured.6),
+                        (&initial.0, 1, initial.2, Some(2), Some(1))
                     );
-                    continue;
-                }
-
-                if stop == "before-dispatch" {
-                    f.run(&resume, "after-result", 75);
-                    assert_eq!(f.epoch(&run), idle);
-                    assert_eq!(attempt(&f.fixture, &run), saved);
-                }
-                let captured = launch(&db);
-                assert_eq!(
-                    (&captured.0, captured.1, captured.2),
-                    (&initial.0, 1, initial.2)
-                );
-                assert_eq!((captured.5, captured.6), (None, None));
-                let expected = captured.3.unwrap();
+                    captured.3.unwrap()
+                };
                 let event: Value = serde_json::from_slice(&expected).unwrap();
                 assert!(
                     event["title"]
@@ -2944,6 +2945,7 @@ workflow unavailable {
                         .unwrap()
                         .starts_with("monitor snapshot ")
                 );
+                assert!(observed_titles.insert(event["title"].as_str().unwrap().to_owned()));
                 let expected_digest = digest(&expected);
                 assert_eq!(f.invocations(), ["fk1:issue#poll@0"]);
 
@@ -2977,7 +2979,7 @@ workflow unavailable {
                         serde_json::from_slice::<Value>(&args).unwrap()["business_args"]["message"],
                         event["title"]
                     );
-                    assert_eq!((state.as_str(), cost, tokens), ("completed", 7, 3));
+                    assert_eq!((state.as_str(), cost, tokens), ("completed", 2, 1));
                 }
                 let done = f.run(&resume, "", 0);
                 assert_eq!(done["outputs"], json!({"complete": true}));
@@ -2985,16 +2987,68 @@ workflow unavailable {
                 assert_eq!(phase.phase, MonitorPhase::Completed);
                 assert_eq!((phase.poll_count, phase.diff_epoch), (1, 1));
                 let completed = attempt(&f.fixture, &run);
-                assert_eq!((completed.0, completed.1, completed.2), (2, 7, 3));
+                assert_eq!((completed.0, completed.1, completed.2), (2, 2, 1));
                 assert_eq!(f.run(&resume, "", 0), done);
                 assert_eq!(attempt(&f.fixture, &run), completed);
                 assert_eq!(f.epoch(&run), phase);
                 assert_eq!(f.invocations().len(), 2);
                 eprintln!(
-                    "installed watch {effect_class} {stop} stop_exit=75 terminal_exits=0,0 watch_invocations=1 phase2_deliveries=1 cursor={} digest={expected_digest} usage=unknown reservation=7/3",
-                    initial.2
+                    "installed watch {effect_class} {stop} stop_exit=75 phase2_resume_exits=75,75 terminal_exits=0,0 invocation={} watch_invocations=1 phase2_deliveries=1 poll_count=1 cursor={} digest={expected_digest} usage=2/1",
+                    initial.0, initial.2
                 );
             }
+        }
+    }
+
+    #[test]
+    fn signed_cli_monitor_leaves_missing_or_invalid_installed_watch_receipts_unresolved() {
+        if std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none() && !can_confine() {
+            return;
+        }
+        let stale = InstalledWatchFixture::new("pure", false, false);
+        let stale_run = stale.start("after-unrecorded-result", 75);
+        let stale_id = attempt(&stale.fixture, &stale_run).3;
+        let stale_proof = fs::read(stale.receipt(&stale_id)).unwrap();
+
+        let f = InstalledWatchFixture::new("pure", false, false);
+        let run = f.start("after-unrecorded-result", 75);
+        let initial = attempt(&f.fixture, &run);
+        let idle = f.epoch(&run);
+        let receipt = f.receipt(&initial.3);
+        let original = fs::read(&receipt).unwrap();
+        let mut mismatched: Value = serde_json::from_slice(&original).unwrap();
+        mismatched["receipt"]["reply"]["usage"]["tokens"] = json!(0);
+        for (kind, proof) in [
+            ("stale", stale_proof),
+            ("malformed", b"{".to_vec()),
+            ("checksum", serde_json::to_vec(&mismatched).unwrap()),
+            ("missing", Vec::new()),
+        ] {
+            if proof.is_empty() {
+                fs::remove_file(&receipt).unwrap();
+            } else {
+                fs::write(&receipt, proof).unwrap();
+            }
+            for _ in 0..2 {
+                let failure = f.run(&["resume", &run], "", 3);
+                assert!(
+                    failure["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains(if kind == "missing" {
+                            "outcome is unresolved"
+                        } else {
+                            "installed watch receipt"
+                        })
+                );
+                assert_eq!(attempt(&f.fixture, &run), initial);
+                assert_eq!(f.epoch(&run), idle);
+                assert_eq!(f.invocations(), ["fk1:issue#poll@0"]);
+            }
+            eprintln!(
+                "installed watch {kind} start_exit=75 resume_exits=3,3 invocation={} watch_invocations=1 poll_count=0 phase2_deliveries=0",
+                initial.3
+            );
         }
     }
 
@@ -3005,7 +3059,11 @@ workflow unavailable {
         if std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none() && !can_confine() {
             return;
         }
-        for (stop, start_exit) in [("", 0), ("after-result", 75)] {
+        for (stop, start_exit) in [
+            ("", 0),
+            ("after-result", 75),
+            ("after-unrecorded-error", 75),
+        ] {
             let f = InstalledWatchFixture::new("pure", true, true);
             let run = f.start(stop, start_exit);
             let resume = ["resume", &run];
@@ -3028,10 +3086,41 @@ workflow unavailable {
                 |row| row.get::<_, Vec<u8>>(0),
             ).unwrap()
             };
+            let invocation = attempt(&f.fixture, &run).3;
+            let completion = if stop == "after-unrecorded-error" {
+                let proof: Value =
+                    serde_json::from_slice(&fs::read(f.receipt(&invocation)).unwrap()).unwrap();
+                assert_eq!(
+                    proof["receipt"]["reply"]["outcome"]["status"],
+                    "read_failed"
+                );
+                assert_eq!(attempt(&f.fixture, &run).1, 7);
+                let missing_retry: Option<Vec<u8>> = db
+                    .query_row(
+                        "SELECT watch_retry_at FROM operation_attempts WHERE effect_id = ?1",
+                        [&invocation],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(missing_retry.is_none());
+                Some(proof["receipt"]["completed_at"].clone())
+            } else {
+                None
+            };
+            assert_eq!(f.run(&resume, "", 0)["status"], "waiting_monitor");
             let original = backoff();
             let retry: afl_engine::storage::MonitorPollSchedule =
                 serde_json::from_slice(&original).unwrap();
+            if let Some(completion) = completion {
+                assert_eq!(retry.boot_id, completion["boot_id"].as_str().unwrap());
+                assert_eq!(
+                    retry.next_poll_boot_ns,
+                    (completion["boot_ms"].as_u64().unwrap() + 3000) * 1_000_000
+                );
+            }
             assert_eq!(f.run(&resume, "", 0)["status"], "waiting_monitor");
+            let charged = attempt(&f.fixture, &run);
+            assert_eq!((charged.0, charged.1, charged.2), (1, 4, 2));
             assert_eq!(f.invocations(), ["fk1:issue#poll@0"]);
             assert_eq!(backoff(), original);
             assert_eq!(f.epoch(&run), initial);
@@ -3054,11 +3143,11 @@ workflow unavailable {
                 ["fk1:issue#poll@0", "fk1:issue#poll@0#attempt@1"]
             );
             let saved = attempt(&f.fixture, &run);
-            assert_eq!((saved.0, saved.1, saved.2, saved.4), (2, 14, 6, None));
+            assert_eq!((saved.0, saved.1, saved.2, saved.4), (2, 8, 4, None));
             assert_eq!(f.epoch(&run), initial);
             assert_eq!(backoff(), original);
             eprintln!(
-                "installed watch error start_exit={start_exit} resume_exits=0,1,1 watch_invocations=2 phase2_deliveries=0 poll_count=0"
+                "installed watch error {stop} start_exit={start_exit} resume_exits=0,0,1,1 invocation={invocation} watch_invocations=2 phase2_deliveries=0 poll_count=0 usage=8/4"
             );
         }
     }

@@ -74,7 +74,9 @@ int main(int argc, char **argv) {
             CHECK(strstr(frame, "\"issue_number\":1"));
         }
 #ifdef FIXTURE_MONITOR_ERROR
-        send_frame("{\"method\":\"error\",\"params\":\"fixture watch read failed\"}");
+        send_frame("{\"method\":\"watch.result@1\",\"params\":{"
+            "\"outcome\":{\"status\":\"read_failed\"},"
+            "\"usage\":{\"cost_microusd\":4,\"tokens\":2}}}");
         return 0;
 #endif
         const char *title = "Read-only connector answered";
@@ -87,11 +89,20 @@ int main(int argc, char **argv) {
         CHECK(title_length > 0 && (size_t)title_length < sizeof clock_title);
         title = clock_title;
 #endif
-        int length = snprintf(frame, sizeof frame, "{\"method\":\"result\",\"params\":{"
+#ifdef FIXTURE_MONITOR_RECEIPT
+        const char *prefix = "{\"method\":\"watch.result@1\",\"params\":{"
+            "\"usage\":{\"cost_microusd\":2,\"tokens\":1},"
+            "\"outcome\":{\"status\":\"completed\",\"value\":";
+        const char *suffix = "}}}";
+#else
+        const char *prefix = "{\"method\":\"result\",\"params\":";
+        const char *suffix = "}";
+#endif
+        int length = snprintf(frame, sizeof frame, "%s{"
             "\"author\":\"%s\",\"editors\":[\"%s\"],"
             "\"title\":\"%s\","
-            "\"requirements_ref\":\"artifact:sha256:9f4673dd2a46453eaa1b52b53c2ac2b52c9e6b654488a99f2af33b124d1367d4@text/markdown:4200\"}}",
-            author, editor, title);
+            "\"requirements_ref\":\"artifact:sha256:9f4673dd2a46453eaa1b52b53c2ac2b52c9e6b654488a99f2af33b124d1367d4@text/markdown:4200\"}%s",
+            prefix, author, editor, title, suffix);
         CHECK(length > 0 && (size_t)length < sizeof frame);
         send_frame(frame);
         return 0;

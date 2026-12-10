@@ -9,8 +9,8 @@ use super::{
     Control, Error, Journal, Reducer, Result, State, Step, array,
     execution::{
         AgentMemoryBinding, AgentMemorySnapshot, Call, DispatchKind, Execution, Observation,
-        PublicationCall, builtin_review, capture_memory_snapshots, memory_snapshot_digest,
-        recorded_response,
+        PublicationCall, WatchObservation, builtin_review, capture_memory_snapshots,
+        memory_snapshot_digest, recorded_response,
     },
     monitor::{MonitorWait, poll_is_due, retry_poll_at},
     string,
@@ -967,6 +967,7 @@ pub(super) fn dispatch_watch_call(
         let reserve = exec.with_admission(|_, _| Ok(store.reserve_operation(&effect, budget)?))?;
         let saved = store.watch_attempt(&effect.key)?;
         if let Reservation::Replay(EffectState::Completed(bytes)) = reserve {
+            adapter.discard_watch_evidence(&effect);
             return replay(
                 &bytes,
                 saved
@@ -991,6 +992,7 @@ pub(super) fn dispatch_watch_call(
         }
         let saved = store.watch_attempt(&effect.key)?;
         let retry_at = if let Some(at) = saved.retry_at {
+            adapter.discard_watch_evidence(&effect);
             at
         } else {
             let started = saved
@@ -999,9 +1001,11 @@ pub(super) fn dispatch_watch_call(
             if let Some(result) = saved.result {
                 let observation = replay(&result.bytes, started)?;
                 store.complete_operation(&effect, result.bytes, result.usage)?;
+                adapter.discard_watch_evidence(&effect);
                 return Ok(observation);
             }
             if let Some((_, EffectState::Completed(bytes))) = store.effect(&effect.key)? {
+                adapter.discard_watch_evidence(&effect);
                 return replay(&bytes, started);
             }
 
@@ -1011,17 +1015,23 @@ pub(super) fn dispatch_watch_call(
             })?;
             call.timeout = timeout;
             let observed = if dispatch {
-                adapter
-                    .dispatch_watch(&call, &effect)
-                    .map(|(value, usage)| (Observation::Completed(value), usage))
+                adapter.dispatch_watch(&call, &effect, started)
             } else {
-                adapter.reconcile(&call, &effect).map(|value| (value, None))
+                adapter.reconcile_watch(&call, &effect, started)
             };
-            let (observation, usage) = match observed {
+            let WatchObservation {
+                outcome,
+                usage,
+                completed_at,
+            } = match observed {
                 Ok(value) => value,
                 Err(
                     Error::WatchReadFailed(_) | Error::Connector(af_connector::Error::Remote(_)),
-                ) => (Observation::ReadFailed, None),
+                ) => WatchObservation {
+                    outcome: Observation::ReadFailed,
+                    usage: None,
+                    completed_at: None,
+                },
                 Err(source) => {
                     store.note_unknown(&effect.key)?;
                     return Err(Error::UncertainDispatch {
@@ -1030,22 +1040,22 @@ pub(super) fn dispatch_watch_call(
                     });
                 }
             };
+            if usage.is_some_and(|amount| {
+                amount.cost_microusd > pin.ceiling.cost_microusd
+                    || amount.tokens > pin.ceiling.tokens
+            }) {
+                return Err(crate::storage::Error::Budget.into());
+            }
 
-            match observation {
+            match outcome {
                 Observation::Completed(value) => {
                     if let Err(err) = bindable(call.result_type, &value) {
                         store.note_unknown(&effect.key)?;
                         return Err(err);
                     }
-                    if usage.is_some_and(|amount| {
-                        amount.cost_microusd > pin.ceiling.cost_microusd
-                            || amount.tokens > pin.ceiling.tokens
-                    }) {
-                        return Err(crate::storage::Error::Budget.into());
-                    }
                     let bytes = canonical(&value)?;
                     store.record_watch_result(&effect.key, &bytes, usage)?;
-                    adapter.watch_receipt_recorded();
+                    adapter.watch_receipt_recorded(&effect);
                     store.complete_operation(&effect, bytes, usage)?;
                     return Ok((value, started));
                 }
@@ -1057,9 +1067,13 @@ pub(super) fn dispatch_watch_call(
                     return Err(Error::UnknownOutcome(poll_frame.as_str().into()));
                 }
                 Observation::ReadFailed => {
-                    let at = retry_poll_at(&exec.host.clock()?, backoff_ms, exec.pin.max_slew_ppm)?;
-                    store.record_watch_failure(&effect.key, &at)?;
-                    adapter.watch_receipt_recorded();
+                    let completed_at = match completed_at {
+                        Some(clock) => clock,
+                        None => exec.host.clock()?,
+                    };
+                    let at = retry_poll_at(&completed_at, backoff_ms, exec.pin.max_slew_ppm)?;
+                    store.record_watch_failure(&effect.key, &at, usage)?;
+                    adapter.watch_receipt_recorded(&effect);
                     at
                 }
             }

@@ -739,7 +739,24 @@ mod tests {
         assert!(store.claim_watch_dispatch(&failed.key).unwrap());
         assert!(!store.claim_watch_dispatch(&failed.key).unwrap());
         store.note_unknown(&failed.key).unwrap();
-        store.record_watch_failure(&failed.key, &retry_at).unwrap();
+        let failed_usage = Allowance {
+            cost_microusd: 4,
+            tokens: 2,
+        };
+        store
+            .record_watch_failure(&failed.key, &retry_at, Some(failed_usage))
+            .unwrap();
+        assert!(matches!(
+            store.record_watch_failure(
+                &failed.key,
+                &retry_at,
+                Some(Allowance {
+                    cost_microusd: 0,
+                    tokens: 0,
+                })
+            ),
+            Err(Error::Conflict("watch attempt failure"))
+        ));
         assert!(matches!(
             store.complete_operation(&failed, b"{}".to_vec(), None),
             Err(Error::Conflict("watch attempt already failed"))
@@ -763,6 +780,15 @@ mod tests {
             (Some(1_000), Some(retry_at))
         );
         assert!(failure.result.is_none());
+        let failed_charge = reopened
+            .connection()
+            .query_row(
+                "SELECT cost_microusd, tokens FROM operation_attempts WHERE effect_id = 'failed'",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(failed_charge, (4, 2));
         assert!(!reopened.claim_watch_dispatch(&failed.key).unwrap());
         assert!(reopened.claim_watch_dispatch(&complete.key).unwrap());
         let usage = Allowance {

@@ -268,6 +268,13 @@ pub enum Observation {
     ReadFailed,
 }
 
+pub struct WatchObservation {
+    pub outcome: Observation,
+    pub usage: Option<Allowance>,
+    /// Original completion clock, when the adapter can attest it.
+    pub completed_at: Option<ClockEvidence>,
+}
+
 pub struct DecisionResponse {
     pub choice: String,
     pub receipt: SignedDecision,
@@ -362,13 +369,36 @@ pub trait Adapter {
         &self,
         call: &Call<'_>,
         effect: &EffectRequest,
-    ) -> Result<(Value, Option<Allowance>)> {
+        _started_utc_ms: i64,
+    ) -> Result<WatchObservation> {
         self.dispatch_with_usage(call, effect)
+            .map(|(value, usage)| WatchObservation {
+                outcome: Observation::Completed(value),
+                usage,
+                completed_at: None,
+            })
     }
 
     fn watch_prepared(&self) {}
 
-    fn watch_receipt_recorded(&self) {}
+    fn watch_receipt_recorded(&self, _effect: &EffectRequest) {}
+
+    fn discard_watch_evidence(&self, _effect: &EffectRequest) {}
+
+    /// Reconcile an already dispatched watch without authorizing another send.
+    fn reconcile_watch(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+        _started_utc_ms: i64,
+    ) -> Result<WatchObservation> {
+        self.reconcile(call, effect)
+            .map(|outcome| WatchObservation {
+                outcome,
+                usage: None,
+                completed_at: None,
+            })
+    }
 
     fn reconcile(&self, _call: &Call<'_>, _effect: &EffectRequest) -> Result<Observation> {
         Ok(Observation::Unknown)

@@ -84,6 +84,14 @@ elif mode == "mount":
     write("result", bytes(reply["bytes"]).decode())
 elif mode == "invalid":
     write("result", 42)
+elif mode.startswith("watch_"):
+    outcome = {
+        "watch_completed": {"status": "completed", "value": "original value"},
+        "watch_failed": {"status": "read_failed"},
+        "watch_invalid": {"status": "completed", "value": 42},
+        "watch_malformed": {"status": "read_failed", "value": 42},
+    }[mode]
+    write("watch.result@1", {"outcome": outcome, "usage": {"cost_microusd": 4, "tokens": 2}})
 else:
     assert call["operation"] == "fixture.read@1"
     write("req.consume_permit", "forged")

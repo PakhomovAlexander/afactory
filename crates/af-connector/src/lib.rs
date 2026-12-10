@@ -65,6 +65,19 @@ impl Connector {
         }
     }
 
+    /// Invoke an installed subprocess watch. Overlay tools have their own dispatch table.
+    #[cfg(unix)]
+    pub fn invoke_watch(&self, invocation: Invocation<'_>) -> Result<protocol::WatchReply, Error> {
+        if overlay::is_local_operation(invocation.operation) {
+            return Err(Error::OperationUnavailable);
+        }
+        self.subprocess.invoke_watch(invocation)
+    }
+
+    pub fn validate_result(&self, operation: &str, value: &Value) -> Result<(), Error> {
+        self.subprocess.validate_result(operation, value)
+    }
+
     /// Compose a signed inference permit with a trusted host transport over private RPC.
     #[cfg(unix)]
     pub fn invoke_inference(

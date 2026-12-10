@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "afl/installed-watch-receipt@1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["digest", "receipt"],
+  "properties": {
+    "digest": { "$ref": "#/$defs/digest" },
+    "receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "binding_digest", "completed_at", "reply"],
+      "properties": {
+        "schema": { "const": "afl/installed-watch-receipt@1" },
+        "binding_digest": { "$ref": "#/$defs/digest" },
+        "completed_at": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["boot_id", "boot_ms", "utc_upper_ms", "utc_lower_ms"],
+          "properties": {
+            "boot_id": { "type": "string", "minLength": 1 },
+            "boot_ms": { "$ref": "#/$defs/uint64" },
+            "utc_upper_ms": { "type": "integer", "minimum": 0, "maximum": 9223372036854775807 },
+            "utc_lower_ms": { "type": "integer", "minimum": 0, "maximum": 9223372036854775807 }
+          }
+        },
+        "reply": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["outcome"],
+          "properties": {
+            "outcome": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["status", "value"],
+                  "properties": { "status": { "const": "completed" }, "value": {} }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["status"],
+                  "properties": { "status": { "const": "read_failed" } }
+                }
+              ]
+            },
+            "usage": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "required": ["cost_microusd", "tokens"],
+              "properties": {
+                "cost_microusd": { "$ref": "#/$defs/uint64" },
+                "tokens": { "$ref": "#/$defs/uint64" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "uint64": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }
+  }
+}

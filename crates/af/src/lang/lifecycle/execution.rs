@@ -8,8 +8,8 @@ use std::{
 };
 
 use af_connector::{
-    Connector, Operation,
-    protocol::{EffectClass, Protocol, ToolDescriptor},
+    Connector, Invocation, Operation,
+    protocol::{EffectClass, Protocol, ToolDescriptor, WatchOutcome, WatchReply},
 };
 use afl_engine::{
     approval::{PreparedDecision, RunContext, VerifiedTrust},
@@ -17,7 +17,8 @@ use afl_engine::{
         self,
         execution::{
             Adapter, Allowance, Call, ClockContract, ClockEvidence, DecisionResponse, DispatchKind,
-            ExecutionPolicy, Host, OperationPin, PublicationAdapter, builtin_review,
+            ExecutionPolicy, Host, Observation, OperationPin, PublicationAdapter, WatchObservation,
+            builtin_review,
         },
     },
     storage::{DecisionKey, EffectRequest},
@@ -95,7 +96,7 @@ fn validate_clock_contract(contract: ClockContract) -> Result<ClockContract> {
     Ok(contract)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClockCalibration {
     max_slew_ppm: u32,
@@ -226,36 +227,81 @@ impl ConnectorConfiguration {
     }
 }
 
-struct InstalledConnector {
+mod watch_receipt;
+
+struct InstalledConnector<'a> {
     connector: Connector,
+    state: &'a State,
+    clock: ClockCalibration,
+    max_slew_ppm: u32,
 }
 
-impl Adapter for InstalledConnector {
+impl Adapter for InstalledConnector<'_> {
     fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
         #[cfg(test)]
-        if let Some(path) = std::env::var_os("AF_TEST_AFL_MONITOR_INVOCATIONS") {
-            use std::io::Write;
-            let mut log = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .map_err(afl_engine::storage::Error::from)?;
-            writeln!(log, "{}", effect.frame.as_str()).map_err(afl_engine::storage::Error::from)?;
-        }
+        log_monitor_invocation(effect)?;
         self.connector.dispatch(call, effect)
     }
 
-    #[cfg(test)]
     fn dispatch_watch(
         &self,
         call: &Call<'_>,
         effect: &EffectRequest,
-    ) -> reducer::Result<(Value, Option<Allowance>)> {
-        let result = self.dispatch_with_usage(call, effect);
-        if result.is_ok() {
-            stop_monitor_fixture("after-unrecorded-result");
+        started_utc_ms: i64,
+    ) -> reducer::Result<WatchObservation> {
+        if call.pin.kind != DispatchKind::ReadOnlyObservation || call.provider.is_some() {
+            return Err(reducer::Error::Invalid(
+                "installed monitor watch dispatch class",
+            ));
         }
-        result
+        #[cfg(test)]
+        log_monitor_invocation(effect)?;
+        let reply = self.connector.invoke_watch(Invocation {
+            operation: call.operation,
+            arguments: call.arguments.clone(),
+            mounts: Vec::new(),
+            resource: None,
+            permit: None,
+            timeout: call.timeout,
+            cancellation: call.cancellation,
+        })?;
+        let completed_at = self.clock.read(self.max_slew_ppm)?;
+        watch_receipt::save(
+            self.state,
+            call,
+            effect,
+            started_utc_ms,
+            &reply,
+            &completed_at,
+        )?;
+
+        #[cfg(test)]
+        stop_monitor_fixture(match &reply.outcome {
+            WatchOutcome::Completed { .. } => "after-unrecorded-result",
+            WatchOutcome::ReadFailed {} => "after-unrecorded-error",
+        });
+        Ok(watch_observation(reply, completed_at))
+    }
+
+    fn reconcile_watch(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+        started_utc_ms: i64,
+    ) -> reducer::Result<WatchObservation> {
+        match watch_receipt::read(self.state, call, effect, started_utc_ms)? {
+            Some((reply, completed_at)) => {
+                if let WatchOutcome::Completed { value } = &reply.outcome {
+                    self.connector.validate_result(call.operation, value)?;
+                }
+                Ok(watch_observation(reply, completed_at))
+            }
+            None => Ok(WatchObservation {
+                outcome: Observation::Unknown,
+                usage: None,
+                completed_at: None,
+            }),
+        }
     }
 
     #[cfg(test)]
@@ -263,10 +309,43 @@ impl Adapter for InstalledConnector {
         stop_monitor_fixture("before-dispatch");
     }
 
-    #[cfg(test)]
-    fn watch_receipt_recorded(&self) {
+    fn watch_receipt_recorded(&self, effect: &EffectRequest) {
+        self.discard_watch_evidence(effect);
+        #[cfg(test)]
         stop_monitor_fixture("after-result");
     }
+
+    fn discard_watch_evidence(&self, effect: &EffectRequest) {
+        watch_receipt::discard(self.state, effect);
+    }
+}
+
+fn watch_observation(reply: WatchReply, completed_at: ClockEvidence) -> WatchObservation {
+    WatchObservation {
+        outcome: match reply.outcome {
+            WatchOutcome::Completed { value } => Observation::Completed(value),
+            WatchOutcome::ReadFailed {} => Observation::ReadFailed,
+        },
+        usage: reply.usage.map(|usage| Allowance {
+            cost_microusd: usage.cost_microusd,
+            tokens: usage.tokens,
+        }),
+        completed_at: Some(completed_at),
+    }
+}
+
+#[cfg(test)]
+fn log_monitor_invocation(effect: &EffectRequest) -> reducer::Result<()> {
+    use std::io::Write;
+    if let Some(path) = std::env::var_os("AF_TEST_AFL_MONITOR_INVOCATIONS") {
+        let mut log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(afl_engine::storage::Error::from)?;
+        writeln!(log, "{}", effect.frame.as_str()).map_err(afl_engine::storage::Error::from)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -554,6 +633,9 @@ impl BoundExecution {
                 }
                 let connector = InstalledConnector {
                     connector: declaration.connector()?,
+                    state,
+                    clock: config.clock,
+                    max_slew_ppm: self.policy.max_slew_ppm,
                 };
                 Ok((operation, (connector, live)))
             })
@@ -626,7 +708,7 @@ pub(super) struct Runtime<'a> {
     trust: &'a VerifiedTrust,
     max_slew_ppm: u32,
     pub(super) cancellation: AtomicBool,
-    connectors: BTreeMap<&'a str, (InstalledConnector, OperationPin)>,
+    connectors: BTreeMap<&'a str, (InstalledConnector<'a>, OperationPin)>,
     local_git: Option<local_git::LocalGit<'a>>,
     local_operations: BTreeMap<&'a str, &'a OperationPin>,
     providers: BTreeMap<&'a str, (provider::ProviderAdapter<'a>, OperationPin)>,

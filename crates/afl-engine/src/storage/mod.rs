@@ -705,17 +705,33 @@ impl Store {
         &mut self,
         key: &EffectKey,
         retry_at: &MonitorPollSchedule,
+        usage: Option<Allowance>,
     ) -> Result<()> {
         let retry_at = serde_json::to_vec(retry_at).map_err(|_| Error::Unrecognized)?;
+        let (cost, tokens) = match usage {
+            Some(usage) => (
+                Some(i64::try_from(usage.cost_microusd).map_err(|_| Error::Budget)?),
+                Some(i64::try_from(usage.tokens).map_err(|_| Error::Budget)?),
+            ),
+            None => (None, None),
+        };
         let tx = self.writer()?;
         if tx.execute(
-            "UPDATE operation_attempts SET watch_retry_at = ?3
+            "UPDATE operation_attempts SET watch_retry_at = ?3,
+                 cost_microusd = coalesce(?4, cost_microusd), tokens = coalesce(?5, tokens)
              WHERE authority_id = ?1 AND effect_id = ?2 AND watch_dispatched = 1
                AND watch_retry_at IS NULL AND watch_result IS NULL
+               AND (cost_microusd >= ?4 AND tokens >= ?5 OR ?4 IS NULL)
                AND EXISTS (SELECT 1 FROM effects
                            WHERE authority_id = ?1 AND effect_id = ?2
                              AND state IN ('reserved', 'ambiguous'))",
-            params![key.authority_instance_id, key.effect_id, retry_at],
+            params![
+                key.authority_instance_id,
+                key.effect_id,
+                retry_at,
+                cost,
+                tokens
+            ],
         )? != 1
         {
             return Err(Error::Conflict("watch attempt failure"));

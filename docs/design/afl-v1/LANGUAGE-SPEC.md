@@ -268,6 +268,16 @@ workflow quick_pr_check {
   - Phase 1 `watch` invocations key `FrameKey@1` & `E_idem` on `poll_count` (`<monitor>#poll@<poll_count>`), whereas Phase 2 `on_event` steps key on `diff_epoch` (`<monitor>@<diff_epoch>/<step>`), preventing cache aliasing across quiet polls.
   - Both Phase-1 empty-diff commits `(poll_count, last_poll_digest, next_poll_at)` and Phase-2 completions persist durable `next_poll_at` `(boot_id, next_poll_boot_ns, next_poll_utc_ms)` clamped to the monitor schedule anchor (so crashes mid-`every` never hot-loop `max_polls` or exceed `max_wall`); empty diffs immediately evaluate `ev`-independent `until:` (`settled(...)`), and non-empty diffs atomically commit `(poll_count, last_poll_digest, diff_epoch, phase = Phase2Running, ev_payload_ref)` in ONE store transaction.
   - Each watch attempt stores a UTC lower bound at launch. A completed result replays with that same timestamp, which becomes the retention cursor when the monitor commits the poll. A continuation skips elapsed slots and schedules the first future slot on the original cadence. On the anchor boot, the deadline uses the boot clock. After reboot, the current UTC lower bound must reach the anchor UTC upper bound plus the full cadence offset and `err_local` of that offset. The signed run deadline still applies.
+  - The installed Connector host durably captures a confirmed watch response before recording
+    the watch outcome. The receipt is private to the host and bound to the signed run, exact
+    invocation, Connector declaration, arguments, and launch timestamp. An installed Connector
+    can report actual usage with the versioned `watch.result@1` terminal message. Its `params`
+    contain `outcome` with `status` set to `completed` and the original `value`, or `status`
+    set to `read_failed`. Optional `usage` contains integer `cost_microusd` and `tokens`.
+    Ordinary `result` and `error` replies carry no usage evidence. The receipt keeps the
+    original completion clock for definitive failure backoff. Resume can settle a dispatched
+    watch from the receipt. A missing or invalid receipt leaves an unresolved dispatch and
+    grants no authority to resend it.
   - The installed CLI reads external settlement from `[execution.settlement_sources."<repository>"]` in host admission. Map each observation name used by `until:` to an absolute path to a root-owned regular file in root-controlled directories. The signed execution binds the path. The authorized writer atomically replaces its contents with `true` or `false`, optionally followed by a newline. Missing, malformed or unauthorized sources fail evaluation.
 
 ### 7.3 Gate 6 Wall, Step Timeouts, Cost Reservation & Child Accounting (`E0701`/`E0702`)
