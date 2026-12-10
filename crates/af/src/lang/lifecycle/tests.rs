@@ -933,6 +933,7 @@ fn show_diff_prints_only_the_exact_verified_patch_bytes() {
                     cumulative_diff_digest: patch_id.clone(),
                     changed_paths: vec!["answer".into()],
                 }),
+                memory_snapshots: Vec::new(),
             },
         },
         &Admission {
@@ -1253,7 +1254,7 @@ protected_paths = []
 #[test]
 fn provider_adapter_authorizes_and_materializes_read_only_memory_bindings() {
     use afl_engine::{
-        reducer::execution::{AgentMemoryBinding, Call, Host},
+        reducer::execution::{AgentMemoryBinding, Call, Host, capture_memory_snapshots},
         storage::{EventLogAppend, MemoryScopeKey, RunHeader},
     };
     use std::{os::unix::fs::PermissionsExt, sync::atomic::AtomicBool, time::Duration};
@@ -1490,6 +1491,7 @@ workflow unavailable {
             read_only: true,
         },
     ];
+    let snapshots_v1 = capture_memory_snapshots(&store, &bindings, 4096).unwrap();
     let result_type = json!({"kind": "schema", "value": ["@std/agent@1/ReviewReport"]});
     let call = Call {
         frame: &frame,
@@ -1500,6 +1502,7 @@ workflow unavailable {
         timeout: Duration::from_secs(60),
         tools: &[],
         memory_bindings: bindings.clone(),
+        memory_snapshots: snapshots_v1.clone(),
         read_only: true,
         result_type: &result_type,
         cancellation: &cancel,
@@ -1517,11 +1520,12 @@ workflow unavailable {
     };
     assert!(runtime.authorize(&run, &writable_call).is_err());
 
-    // Materialized read-only snapshot is populated from Store and bound into request digest.
+    // Materialized read-only snapshot is rendered strictly from already-captured snapshots.
     let adapter = runtime.provider_adapter("fixture").unwrap();
     let mut args_v1 = base_args.clone();
     let call_v1 = Call {
         memory_bindings: bindings.clone(),
+        memory_snapshots: snapshots_v1.clone(),
         ..writable_call
     };
     adapter
@@ -1539,12 +1543,39 @@ workflow unavailable {
     );
     let digest_v1 = af_connector::schema_digest(&args_v1).unwrap();
 
+    // Mutating live SQLite does NOT change what ProviderAdapter materializes for call_v1.
     store
         .memory_kv_put(&run_scope, "kv_run", br#""k1""#, br#""v2""#)
         .unwrap();
+    let mut args_v1_replay = base_args.clone();
+    adapter
+        .materialize_memory_context(&call_v1, &mut args_v1_replay)
+        .unwrap();
+    assert_eq!(
+        af_connector::schema_digest(&args_v1_replay).unwrap(),
+        digest_v1
+    );
+
+    // Missing or tampered snapshots fail closed.
+    let missing_snap_call = Call {
+        memory_snapshots: Vec::new(),
+        ..call_v1
+    };
+    assert!(
+        adapter
+            .materialize_memory_context(&missing_snap_call, &mut base_args.clone())
+            .is_err()
+    );
+
+    // Fresh pre-reservation capture observes the new "v2" state and produces a new digest.
+    let snapshots_v2 = capture_memory_snapshots(&store, &bindings, 4096).unwrap();
+    let call_v2 = Call {
+        memory_snapshots: snapshots_v2,
+        ..missing_snap_call
+    };
     let mut args_v2 = base_args.clone();
     adapter
-        .materialize_memory_context(&call_v1, &mut args_v2)
+        .materialize_memory_context(&call_v2, &mut args_v2)
         .unwrap();
     let digest_v2 = af_connector::schema_digest(&args_v2).unwrap();
     assert_ne!(digest_v1, digest_v2);

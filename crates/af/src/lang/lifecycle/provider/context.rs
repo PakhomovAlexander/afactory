@@ -4,7 +4,9 @@ use std::{io::Read, path::Path};
 
 use af_connector::Error;
 use afl_engine::{
-    reducer::execution::AgentMemoryBinding,
+    reducer::execution::{
+        AgentMemoryBinding, AgentMemorySnapshot, capture_memory_snapshots, memory_snapshot_digest,
+    },
     storage::{MemoryScopeKey, Store},
 };
 use afl_ir::value::ArtifactRef;
@@ -76,6 +78,7 @@ pub(super) fn prepare(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn append_memory_snapshots(
     arguments: &mut Value,
     bindings: &[AgentMemoryBinding],
@@ -85,61 +88,78 @@ pub(super) fn append_memory_snapshots(
     if bindings.is_empty() {
         return Ok(());
     }
+    if bindings.iter().any(|binding| !binding.read_only) {
+        return Err(Error::InvalidDeclaration);
+    }
+    let snapshots = capture_memory_snapshots(store, bindings, limit).map_err(|err| match err {
+        afl_engine::reducer::Error::Store(afl_engine::storage::Error::BudgetExceeded) => {
+            Error::MountUnavailable
+        }
+        afl_engine::reducer::Error::Invalid(_) => Error::InvalidDeclaration,
+        _ => Error::MountUnavailable,
+    })?;
+    append_captured_memory_snapshots(arguments, bindings, &snapshots, limit)
+}
+
+/// Renders already-captured read-only memory snapshots (persisted before
+/// `reserve_operation`) into `arguments["context"]["include"]` without reading
+/// live SQLite memory.
+pub(super) fn append_captured_memory_snapshots(
+    arguments: &mut Value,
+    bindings: &[AgentMemoryBinding],
+    snapshots: &[AgentMemorySnapshot],
+    limit: usize,
+) -> Result<(), Error> {
+    if bindings.is_empty() {
+        if !snapshots.is_empty() {
+            return Err(Error::InvalidDeclaration);
+        }
+        return Ok(());
+    }
+    if bindings.len() != snapshots.len() {
+        return Err(Error::MountUnavailable);
+    }
     let include = arguments["context"]["include"]
         .as_array_mut()
         .ok_or(Error::InvalidDeclaration)?;
     let mut remaining = limit;
-    for binding in bindings {
-        if !binding.read_only {
+    for (binding, snapshot) in bindings.iter().zip(snapshots.iter()) {
+        if !binding.read_only
+            || !snapshot.read_only
+            || binding.name != snapshot.name
+            || binding.scope_key != snapshot.scope_key
+            || binding.kind != snapshot.kind
+            || binding.min_trust != snapshot.min_trust
+            || MemoryScopeKey::parse(&snapshot.scope_key).is_err()
+            || !matches!(snapshot.kind.as_str(), "key_value" | "event_log")
+        {
             return Err(Error::InvalidDeclaration);
         }
-        let scope =
-            MemoryScopeKey::parse(&binding.scope_key).map_err(|_| Error::InvalidDeclaration)?;
-        let entries = match binding.kind.as_str() {
-            "key_value" => store
-                .memory_kv_entries(&scope, &binding.name)
-                .map_err(|_| Error::MountUnavailable)?
-                .into_iter()
-                .map(|(key_bytes, entry)| {
-                    let key: Value =
-                        serde_json::from_slice(&key_bytes).map_err(|_| Error::MountUnavailable)?;
-                    let value: Value = serde_json::from_slice(&entry.value)
-                        .map_err(|_| Error::MountUnavailable)?;
-                    Ok(json!({
-                        "key": key,
-                        "value": value,
-                        "version": entry.version,
-                    }))
-                })
-                .collect::<Result<Vec<_>, Error>>()?,
-            "event_log" => store
-                .memory_event_log_ordered(&scope, &binding.name)
-                .map_err(|_| Error::MountUnavailable)?
-                .into_iter()
-                .map(|entry| {
-                    let payload: Value = serde_json::from_slice(&entry.payload)
-                        .map_err(|_| Error::MountUnavailable)?;
-                    Ok(json!({
-                        "seq": entry.seq,
-                        "payload": payload,
-                    }))
-                })
-                .collect::<Result<Vec<_>, Error>>()?,
-            _ => return Err(Error::InvalidDeclaration),
-        };
-        let snapshot = json!({
-            "memory": binding.name,
-            "kind": binding.kind,
-            "min_trust": binding.min_trust,
+        let expected_digest = memory_snapshot_digest(
+            &snapshot.name,
+            &snapshot.scope_key,
+            &snapshot.kind,
+            &snapshot.min_trust,
+            snapshot.read_only,
+            &snapshot.entries,
+        )
+        .map_err(|_| Error::MountUnavailable)?;
+        if snapshot.digest != expected_digest {
+            return Err(Error::MountUnavailable);
+        }
+        let rendered_payload = json!({
+            "memory": snapshot.name,
+            "kind": snapshot.kind,
+            "min_trust": snapshot.min_trust,
             "read_only": true,
-            "entries": entries,
+            "entries": snapshot.entries,
         });
         let rendered = format!(
             "Read-only memory {} ({}, min_trust={}):\n{}",
-            binding.name,
-            binding.kind,
-            binding.min_trust,
-            serde_json::to_string(&snapshot).map_err(|_| Error::MountUnavailable)?
+            snapshot.name,
+            snapshot.kind,
+            snapshot.min_trust,
+            serde_json::to_string(&rendered_payload).map_err(|_| Error::MountUnavailable)?
         );
         remaining = remaining
             .checked_sub(rendered.len())
@@ -302,6 +322,68 @@ mod tests {
         assert!(matches!(
             append_memory_snapshots(&mut base.clone(), &writable, &store, 4096),
             Err(Error::InvalidDeclaration)
+        ));
+    }
+
+    #[test]
+    fn bounded_streaming_rejects_large_table_without_loading_all_rows() {
+        use afl_engine::storage::{EventLogAppend, FrameKey, RunHeader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(dir.path().join("large.sqlite")).unwrap();
+        store
+            .record_run(
+                "run-large",
+                &RunHeader {
+                    pin_digest: digest(b"pin"),
+                    bytes: Vec::new(),
+                },
+            )
+            .unwrap();
+        let scope = MemoryScopeKey::for_run("run-large").unwrap();
+        let payload = format!("\"{}\"", "y".repeat(2048));
+        for i in 0..250 {
+            let key = format!("\"k{i:04}\"");
+            store
+                .memory_kv_put(&scope, "large_kv", key.as_bytes(), payload.as_bytes())
+                .unwrap();
+            store
+                .memory_event_log_append(&EventLogAppend {
+                    run_id: "run-large",
+                    scope: &scope,
+                    memory_name: "large_log",
+                    idempotency_key: &format!("ev-{i:04}"),
+                    join_barrier_epoch: 0,
+                    canonical_frame_key: &FrameKey::new("fk1:/step").unwrap(),
+                    local_seq: i as u64,
+                    payload: payload.as_bytes(),
+                })
+                .unwrap();
+        }
+
+        let kv_binding = vec![AgentMemoryBinding {
+            name: "large_kv".into(),
+            scope_key: scope.as_str().into(),
+            kind: "key_value".into(),
+            min_trust: "TaskOutput".into(),
+            read_only: true,
+        }];
+        let log_binding = vec![AgentMemoryBinding {
+            name: "large_log".into(),
+            scope_key: scope.as_str().into(),
+            kind: "event_log".into(),
+            min_trust: "TaskOutput".into(),
+            read_only: true,
+        }];
+
+        let base = json!({"context": {"include": ["prompt"]}});
+        assert!(matches!(
+            append_memory_snapshots(&mut base.clone(), &kv_binding, &store, 4096),
+            Err(Error::MountUnavailable)
+        ));
+        assert!(matches!(
+            append_memory_snapshots(&mut base.clone(), &log_binding, &store, 4096),
+            Err(Error::MountUnavailable)
         ));
     }
 }

@@ -386,6 +386,7 @@ impl<'s> Compiler<'s> {
             .iter()
             .map(|arm| (Some(&arm.kind.guard), &arm.kind.body))
             .chain(dispatch.fallback.iter().map(|body| (None, body.as_ref())));
+        let prior_access_count = scope.memory_accesses.len();
         for (index, (guard, body)) in arms.enumerate() {
             if seen.all {
                 return Err(error("E0301", body.span, "unreachable dispatch arm"));
@@ -436,6 +437,12 @@ impl<'s> Compiler<'s> {
             continuation = continuation.meet(nested.pc);
             dependent |= nested.dependent_continuation;
             spent.extend(nested.spent);
+            if scope.concurrent_depth > 0 {
+                crate::memory::check_read_after_write_in_barrier(
+                    &scope.memory_accesses[..prior_access_count],
+                    &nested.memory_accesses,
+                )?;
+            }
             scope.memory_accesses.extend(nested.memory_accesses);
             scope.hook_accesses.extend(nested.hook_accesses);
             wire_arms.push(json!({"body": arm_path, "guard": guard}));
@@ -699,7 +706,14 @@ impl<'s> Compiler<'s> {
         }
         crate::memory::check_parallel_accesses(&arm_accesses)?;
         crate::memory::check_parallel_hook_accesses(&arm_accesses, &arm_hook_accesses)?;
+        let prior_access_count = scope.memory_accesses.len();
         for accesses in arm_accesses {
+            if scope.concurrent_depth > 0 {
+                crate::memory::check_read_after_write_in_barrier(
+                    &scope.memory_accesses[..prior_access_count],
+                    &accesses,
+                )?;
+            }
             scope.memory_accesses.extend(accesses);
         }
         for hooks in arm_hook_accesses {
@@ -787,6 +801,18 @@ impl<'s> Compiler<'s> {
         }
         if max > 0 {
             scope.depend_on(nested.pc);
+        }
+        if scope.concurrent_depth > 0 {
+            crate::memory::check_read_after_write_in_barrier(
+                &scope.memory_accesses,
+                &nested.memory_accesses,
+            )?;
+            if max > 1 {
+                crate::memory::check_read_after_write_in_barrier(
+                    &nested.memory_accesses,
+                    &nested.memory_accesses,
+                )?;
+            }
         }
         scope.memory_accesses.extend(nested.memory_accesses);
         scope.hook_accesses.extend(nested.hook_accesses);
@@ -947,6 +973,18 @@ impl<'s> Compiler<'s> {
                 &nested.memory_accesses,
                 &nested.hook_accesses,
             )?;
+        }
+        if scope.concurrent_depth > 0 {
+            crate::memory::check_read_after_write_in_barrier(
+                &scope.memory_accesses,
+                &nested.memory_accesses,
+            )?;
+            if !concurrent && max > 1 {
+                crate::memory::check_read_after_write_in_barrier(
+                    &nested.memory_accesses,
+                    &nested.memory_accesses,
+                )?;
+            }
         }
         scope.memory_accesses.extend(nested.memory_accesses);
         scope.hook_accesses.extend(nested.hook_accesses);

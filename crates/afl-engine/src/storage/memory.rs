@@ -225,6 +225,53 @@ impl Store {
         Ok(entries)
     }
 
+    /// Streams entries from a `KeyValue<K, V>` Memory table in deterministic
+    /// `entry_key` ascending order, aborting immediately with
+    /// [`Error::BudgetExceeded`] the instant the accumulated serialized JSON
+    /// entry byte size exceeds `max_bytes`.
+    pub fn memory_kv_entries_bounded(
+        &self,
+        scope: &MemoryScopeKey,
+        memory_name: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<(Vec<u8>, KvEntry)>> {
+        validate_memory_name(memory_name)?;
+        let mut stmt = self.connection().prepare(
+            "SELECT LENGTH(entry_key), LENGTH(value), version, entry_key, value
+             FROM memory_store
+             WHERE kind = 'kv' AND scope_key = ?1 AND memory_name = ?2
+               AND run_key = '' AND seq = 0
+             ORDER BY entry_key ASC",
+        )?;
+        let mut rows = stmt.query(params![scope.as_str(), memory_name])?;
+        let mut entries = Vec::new();
+        let mut used_bytes: usize = 0;
+        while let Some(row) = rows.next()? {
+            let key_len =
+                usize::try_from(row.get::<_, i64>(0)?).map_err(|_| Error::Unrecognized)?;
+            let val_len =
+                usize::try_from(row.get::<_, i64>(1)?).map_err(|_| Error::Unrecognized)?;
+            let version = u64::try_from(row.get::<_, i64>(2)?).map_err(|_| Error::Unrecognized)?;
+            // Exact JSON entry bytes: {"key":<k>,"value":<v>,"version":<ver>} (+ leading comma)
+            let entry_bytes = 28usize
+                .checked_add(key_len)
+                .and_then(|n| n.checked_add(val_len))
+                .and_then(|n| n.checked_add(decimal_digits(version)))
+                .and_then(|n| n.checked_add(usize::from(!entries.is_empty())))
+                .ok_or(Error::BudgetExceeded)?;
+            used_bytes = used_bytes
+                .checked_add(entry_bytes)
+                .ok_or(Error::BudgetExceeded)?;
+            if used_bytes > max_bytes {
+                return Err(Error::BudgetExceeded);
+            }
+            let key: Vec<u8> = row.get(3)?;
+            let value: Vec<u8> = row.get(4)?;
+            entries.push((key, KvEntry { value, version }));
+        }
+        Ok(entries)
+    }
+
     /// Durably allocates or replays a monotonic join-barrier epoch (`>= 1`) for
     /// `(run_id, barrier_frame_key)` so resume always observes the exact original epoch.
     pub fn allocate_barrier_epoch(
@@ -489,6 +536,59 @@ impl Store {
         let mut entries = Vec::new();
         for row in rows {
             entries.push(row??);
+        }
+        Ok(entries)
+    }
+
+    /// Streams entries of an `EventLog<T>` Memory table in linearizable
+    /// committed `seq` order, aborting immediately with
+    /// [`Error::BudgetExceeded`] the instant the accumulated serialized JSON
+    /// entry byte size exceeds `max_bytes`.
+    pub fn memory_event_log_ordered_bounded(
+        &self,
+        scope: &MemoryScopeKey,
+        memory_name: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<EventLogEntry>> {
+        validate_memory_name(memory_name)?;
+        let mut stmt = self.connection().prepare(
+            "SELECT seq, join_barrier_epoch, canonical_frame_key, local_seq, LENGTH(value), value
+             FROM memory_store
+             WHERE kind = 'event_log' AND scope_key = ?1 AND memory_name = ?2 AND run_key = ''
+             ORDER BY seq ASC",
+        )?;
+        let mut rows = stmt.query(params![scope.as_str(), memory_name])?;
+        let mut entries = Vec::new();
+        let mut used_bytes: usize = 0;
+        while let Some(row) = rows.next()? {
+            let seq = u64::try_from(row.get::<_, i64>(0)?).map_err(|_| Error::Unrecognized)?;
+            let payload_len =
+                usize::try_from(row.get::<_, i64>(4)?).map_err(|_| Error::Unrecognized)?;
+            // Exact JSON entry bytes: {"payload":<p>,"seq":<seq>} (+ leading comma)
+            let entry_bytes = 19usize
+                .checked_add(payload_len)
+                .and_then(|n| n.checked_add(decimal_digits(seq)))
+                .and_then(|n| n.checked_add(usize::from(!entries.is_empty())))
+                .ok_or(Error::BudgetExceeded)?;
+            used_bytes = used_bytes
+                .checked_add(entry_bytes)
+                .ok_or(Error::BudgetExceeded)?;
+            if used_bytes > max_bytes {
+                return Err(Error::BudgetExceeded);
+            }
+            let join_barrier_epoch =
+                u64::try_from(row.get::<_, i64>(1)?).map_err(|_| Error::Unrecognized)?;
+            let canonical_frame_key = FrameKey::new(row.get::<_, String>(2)?)?;
+            let local_seq =
+                u64::try_from(row.get::<_, i64>(3)?).map_err(|_| Error::Unrecognized)?;
+            let payload: Vec<u8> = row.get(5)?;
+            entries.push(EventLogEntry {
+                seq,
+                join_barrier_epoch,
+                canonical_frame_key,
+                local_seq,
+                payload,
+            });
         }
         Ok(entries)
     }
@@ -847,6 +947,15 @@ fn cas_request_digest(key: &[u8], expected_version: u64, value: &[u8]) -> String
     hasher.update((value.len() as u64).to_be_bytes());
     hasher.update(value);
     format!("sha256:{}", hex_lower(&hasher.finalize()))
+}
+
+fn decimal_digits(mut n: u64) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

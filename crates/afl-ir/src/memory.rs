@@ -87,6 +87,58 @@ pub(crate) fn conflict_hook(a: MemoryAccessKind, b: MemoryAccessKind) -> bool {
     !matches!((a, b), (MemoryAccessKind::Read, MemoryAccessKind::Read))
 }
 
+/// Rejects reading a Memory inside a concurrent barrier (`concurrent_depth > 0`)
+/// when the same arm has already emitted a deferred write to that Memory.
+pub(crate) fn check_read_not_after_write_in_barrier(
+    scope: &Scope,
+    memory: &MemoryIdentity,
+    span: Span,
+) -> Result<()> {
+    if scope.concurrent_depth > 0
+        && scope
+            .memory_accesses
+            .iter()
+            .any(|prev| prev.memory == *memory && !matches!(prev.kind, MemoryAccessKind::Read))
+    {
+        return Err(error(
+            "E0407",
+            span,
+            format!(
+                "cannot read memory `{}` inside a concurrent barrier after writing to it in the same arm",
+                memory.name
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Rejects any read in `incoming` targeting a Memory that already has a prior
+/// deferred write in `prior` within the same concurrent barrier arm.
+pub(crate) fn check_read_after_write_in_barrier(
+    prior: &[MemoryAccess],
+    incoming: &[MemoryAccess],
+) -> Result<()> {
+    for read in incoming
+        .iter()
+        .filter(|access| matches!(access.kind, MemoryAccessKind::Read))
+    {
+        if prior
+            .iter()
+            .any(|prev| prev.memory == read.memory && !matches!(prev.kind, MemoryAccessKind::Read))
+        {
+            return Err(error(
+                "E0407",
+                read.span,
+                format!(
+                    "cannot read memory `{}` inside a concurrent barrier after writing to it in the same arm",
+                    read.memory.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_parallel_accesses(arms: &[Vec<MemoryAccess>]) -> Result<()> {
     for (i, left) in arms.iter().enumerate() {
         for right in &arms[i + 1..] {
@@ -363,6 +415,7 @@ impl<'s> Compiler<'s> {
                 "get",
             ) => {
                 only(&props, &["key"])?;
+                check_read_not_after_write_in_barrier(scope, &binding.identity, span)?;
                 let key =
                     self.expected_expr(scope, required(&props, "key", span, "E0201")?, key_ty)?;
                 scope.memory_accesses.push(MemoryAccess {
@@ -579,6 +632,7 @@ impl<'s> Compiler<'s> {
             }
             (MemoryKind::EventLog { item: item_ty }, "recent") => {
                 only(&props, &["limit"])?;
+                check_read_not_after_write_in_barrier(scope, &binding.identity, span)?;
                 let limit = self.expected_expr(
                     scope,
                     required(&props, "limit", span, "E0201")?,

@@ -30,6 +30,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("AFL attempt exceeds the pinned run reservation")]
     Budget,
+    #[error("memory snapshot exceeds byte budget")]
+    BudgetExceeded,
     #[error("Store path or SQLite sidecar already exists")]
     AlreadyExists,
     #[error("expected a private Store owned by the current user")]

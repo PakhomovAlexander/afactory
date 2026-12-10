@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 use super::{
     Control, Error, Journal, Reducer, Result, State, Step, array,
     execution::{
-        AgentMemoryBinding, Call, DispatchKind, Execution, Observation, PublicationCall,
-        builtin_review, recorded_response,
+        AgentMemoryBinding, AgentMemorySnapshot, Call, DispatchKind, Execution, Observation,
+        PublicationCall, builtin_review, capture_memory_snapshots, memory_snapshot_digest,
+        recorded_response,
     },
     string,
 };
@@ -131,6 +132,7 @@ impl Reducer {
                 op_id: string(&binding["op_id"])?.into(),
                 args: Default::default(),
                 git: None,
+                memory_snapshots: Vec::new(),
             },
         };
         match exec.with_admission(|admission, _| {
@@ -262,6 +264,21 @@ impl Reducer {
                 "writable agent memory is forbidden inside concurrent barriers",
             ));
         }
+        if !barriers.is_empty()
+            && call.memory_bindings.iter().any(|binding| {
+                barriers.iter().any(|barrier| {
+                    barrier.outbox.kv_puts.iter().any(|put| {
+                        put.scope.as_str() == binding.scope_key && put.memory_name == binding.name
+                    }) || barrier.outbox.event_appends.iter().any(|ev| {
+                        ev.scope.as_str() == binding.scope_key && ev.memory_name == binding.name
+                    })
+                })
+            })
+        {
+            return Err(Error::Invalid(
+                "cannot snapshot memory inside a concurrent barrier with uncommitted deferred writes",
+            ));
+        }
         exec.authorize(&call)?;
         let endorsed = &step.operands["endorse_with"];
         let endorsement = if endorsed.is_null() {
@@ -332,16 +349,31 @@ impl Reducer {
         };
         let key = operation_key(exec, &frame, operation, call.pin)?;
         let effect_id = key.effect_id.clone();
+        let existing_effect = store.effect(&key)?;
         // A successful merge may itself have moved the live base. Once launch
         // was claimed, reconcile against the original signed subject.
         let subject = if approval::GIT_OPS.contains(&operation)
-            && let Some((effect, _)) = store.effect(&key)?
+            && let Some((effect, _)) = &existing_effect
             && store.launch_recorded(&key)?
         {
-            Some(recorded_git_subject(&effect)?)
+            Some(recorded_git_subject(effect)?)
         } else {
             None
         };
+        // Capture read-only memory snapshots BEFORE reserving the effect so
+        // crash-and-resume always replays the exact reserved snapshot rather
+        // than re-reading live SQLite memory after reservation.
+        if !call.memory_bindings.is_empty() {
+            call.memory_snapshots = if let Some((recorded, _)) = &existing_effect {
+                recorded_memory_snapshots(recorded, &call.memory_bindings)?
+            } else {
+                capture_memory_snapshots(
+                    store,
+                    &call.memory_bindings,
+                    exec.host.memory_snapshot_limit(&call),
+                )?
+            };
+        }
         let consumer = consumer(&call, &step.operands["args"], exec, subject)?;
         let effect = EffectRequest {
             key,
@@ -582,6 +614,7 @@ fn make_call<'a>(
         cancellation: exec.host.cancellation(),
         tools: step.operands["tools"].as_array().map_or(&[], Vec::as_slice),
         memory_bindings,
+        memory_snapshots: Vec::new(),
         read_only,
         result_type: &step.operands["result_type"],
     })
@@ -630,6 +663,44 @@ fn resolve_agent_memories(
         });
     }
     Ok(bindings)
+}
+
+fn recorded_memory_snapshots(
+    effect: &EffectRequest,
+    bindings: &[AgentMemoryBinding],
+) -> Result<Vec<AgentMemorySnapshot>> {
+    let bound: Value = serde_json::from_slice(&effect.consumer.args_jcs)?;
+    let raw = bound
+        .get("memory_snapshots")
+        .ok_or(Error::Invalid("missing reserved memory snapshots"))?;
+    let snapshots: Vec<AgentMemorySnapshot> = serde_json::from_value(raw.clone())
+        .map_err(|_| Error::Invalid("reserved memory snapshots"))?;
+    if snapshots.len() != bindings.len() {
+        return Err(Error::Invalid("reserved memory snapshot count mismatch"));
+    }
+    for (snapshot, binding) in snapshots.iter().zip(bindings.iter()) {
+        if !binding.read_only
+            || !snapshot.read_only
+            || snapshot.name != binding.name
+            || snapshot.scope_key != binding.scope_key
+            || snapshot.kind != binding.kind
+            || snapshot.min_trust != binding.min_trust
+        {
+            return Err(Error::Invalid("reserved memory snapshot binding mismatch"));
+        }
+        let expected_digest = memory_snapshot_digest(
+            &snapshot.name,
+            &snapshot.scope_key,
+            &snapshot.kind,
+            &snapshot.min_trust,
+            snapshot.read_only,
+            &snapshot.entries,
+        )?;
+        if snapshot.digest != expected_digest {
+            return Err(Error::Invalid("reserved memory snapshot digest mismatch"));
+        }
+    }
+    Ok(snapshots)
 }
 
 fn recorded_git_subject(effect: &EffectRequest) -> Result<approval::GitSubject> {
@@ -699,6 +770,7 @@ fn consumer(
         op_id: call.operation.into(),
         args,
         git,
+        memory_snapshots: call.memory_snapshots.clone(),
     })
 }
 

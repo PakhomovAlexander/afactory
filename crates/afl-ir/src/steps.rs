@@ -550,6 +550,11 @@ impl<'s> Compiler<'s> {
                 memory_trust = memory_trust
                     .meet(binding.min_trust)
                     .meet(binding.scope_trust);
+                crate::memory::check_read_not_after_write_in_barrier(
+                    scope,
+                    &binding.identity,
+                    item.span,
+                )?;
                 scope.memory_accesses.push(crate::memory::MemoryAccess {
                     memory: binding.identity.clone(),
                     kind: crate::memory::MemoryAccessKind::Read,
@@ -821,6 +826,12 @@ impl<'s> Compiler<'s> {
             local_bound,
             body.span,
         )?;
+        if scope.concurrent_depth > 0 {
+            crate::memory::check_read_after_write_in_barrier(
+                &scope.memory_accesses,
+                &nested.memory_accesses,
+            )?;
+        }
         scope.memory_accesses.extend(nested.memory_accesses);
         scope.hook_accesses.extend(nested.hook_accesses);
         if nested.dependent_continuation {

@@ -1975,3 +1975,106 @@ workflow agent_task_output_memory_ok {
         .expect("agent call op emitted");
     assert_eq!(trusted_call.operands["completion"], "TaskOutput");
 }
+
+#[test]
+fn concurrent_barrier_rejects_same_arm_read_after_write() {
+    // 1. KeyValue: put followed by get in the same parallel arm -> E0407.
+    reject(
+        r#"afl 1
+workflow kv_put_then_get_in_parallel_arm {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step p = parallel(max_concurrency: 2, fail_fast: true) {
+    a: branch true {
+      true => {
+        let k = frame_key()
+        step w = call kv.put(key: k, value: "v1")
+        step r = call kv.get(key: k)
+        emit r.found
+      }
+      else => { emit false }
+    }
+    b: branch true {
+      true => { emit true }
+      else => { emit false }
+    }
+  }
+  outputs { ok: p.a }
+}
+"#,
+        "E0407",
+    );
+
+    // 2. EventLog: append_entry followed by recent in the same parallel arm -> E0407.
+    reject(
+        r#"afl 1
+workflow log_append_then_recent_in_parallel_arm {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step p = parallel(max_concurrency: 2, fail_fast: true) {
+    a: branch true {
+      true => {
+        step w = call log.append_entry(idempotency_key: "e1", entry: "hello")
+        step r = call log.recent(limit: 5)
+        emit r.summary
+      }
+      else => { emit "" }
+    }
+    b: branch true {
+      true => { emit "ok" }
+      else => { emit "" }
+    }
+  }
+  outputs { summary: p.a }
+}
+"#,
+        "E0407",
+    );
+
+    // 3. Reading BEFORE writing in a single parallel arm (no sibling access) is allowed.
+    verify(
+        r#"afl 1
+workflow kv_get_then_put_in_parallel_arm_ok {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step p = parallel(max_concurrency: 2, fail_fast: true) {
+    a: branch true {
+      true => {
+        let k = frame_key()
+        step r = call kv.get(key: k)
+        step w = call kv.put(key: k, value: "v1")
+        emit r.found
+      }
+      else => { emit false }
+    }
+    b: branch true {
+      true => { emit true }
+      else => { emit false }
+    }
+  }
+  outputs { ok: p.a }
+}
+"#,
+    );
+}

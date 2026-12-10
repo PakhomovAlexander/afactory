@@ -111,6 +111,8 @@ pub struct Consumer {
     pub args: BTreeMap<String, Bindable>,
     /// Mandatory for Git publication. The sink supplies this again from live state.
     pub git: Option<GitSubject>,
+    /// Captured read-only durable memory snapshots bound into the reserved effect.
+    pub memory_snapshots: Vec<crate::reducer::execution::AgentMemorySnapshot>,
 }
 
 impl Consumer {
@@ -153,13 +155,18 @@ impl Consumer {
                 }))
             })
             .transpose()?;
-        let bytes = canonical(&json!({
+        let mut payload = json!({
             "business_args": encode_record(&self.args)?,
             "consumer_frame": self.frame.as_str(),
             "git": git,
             "repository": run.repository,
             "workflow": run.workflow,
-        }))?;
+        });
+        if !self.memory_snapshots.is_empty() {
+            payload["memory_snapshots"] = serde_json::to_value(&self.memory_snapshots)
+                .map_err(|_| Error::Invalid("memory snapshots"))?;
+        }
+        let bytes = canonical(&payload)?;
         Ok(WireConsumer {
             op_id: self.op_id.clone(),
             args_jcs: String::from_utf8(bytes).expect("canonical JSON is UTF-8"),

@@ -28,8 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    LoadedPin, Result, State, digest, execution::ConnectorConfiguration, local_git::LocalGit,
-    refused,
+    LoadedPin, Result, digest, execution::ConnectorConfiguration, local_git::LocalGit, refused,
 };
 use crate::lang::config::{BudgetEnforcement, Provider};
 
@@ -241,7 +240,6 @@ impl Configuration {
         id: &'a str,
         pin: &'a LoadedPin,
         local_git: Option<LocalGit<'a>>,
-        state: &'a State,
     ) -> Result<ProviderAdapter<'a>> {
         let settings = pin
             .environment
@@ -280,7 +278,6 @@ impl Configuration {
             config: self,
             settings,
             local_git,
-            state,
             connector,
             bearer,
             signer,
@@ -314,13 +311,16 @@ pub(super) struct ProviderAdapter<'a> {
     config: &'a Configuration,
     settings: &'a Provider,
     local_git: Option<LocalGit<'a>>,
-    state: &'a State,
     connector: Connector,
     bearer: String,
     signer: minisign::SecretKey,
 }
 
 impl ProviderAdapter<'_> {
+    pub(super) fn max_request_bytes(&self) -> usize {
+        self.config.max_request_bytes
+    }
+
     pub(super) fn authorize(
         &self,
         trust: &VerifiedTrust,
@@ -448,17 +448,10 @@ impl ProviderAdapter<'_> {
         call: &Call<'_>,
         arguments: &mut Value,
     ) -> reducer::Result<()> {
-        if call.memory_bindings.is_empty() {
-            return Ok(());
-        }
-        let store = self
-            .state
-            .store(false)
-            .map_err(|_| Error::MountUnavailable)?;
-        context::append_memory_snapshots(
+        context::append_captured_memory_snapshots(
             arguments,
             &call.memory_bindings,
-            &store,
+            &call.memory_snapshots,
             self.config.max_request_bytes,
         )?;
         Ok(())

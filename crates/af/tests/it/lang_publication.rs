@@ -191,6 +191,7 @@ fn decision(run: &RunContext, frame: &FrameKey, now: i64, choice: &str) -> Decis
             op_id: String::new(),
             args: BTreeMap::new(),
             git: None,
+            memory_snapshots: Vec::new(),
         },
     }
 }

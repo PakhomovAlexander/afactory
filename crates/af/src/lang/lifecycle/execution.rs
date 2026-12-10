@@ -423,10 +423,7 @@ impl BoundExecution {
                 if &live != pinned {
                     return Err(refused("AFL provider differs from the signed run"));
                 }
-                Ok((
-                    id.as_str(),
-                    (config.adapter(id, pin, local_git, state)?, live),
-                ))
+                Ok((id.as_str(), (config.adapter(id, pin, local_git)?, live)))
             })
             .collect::<Result<_>>()?;
         let runtime = Runtime {
@@ -578,6 +575,12 @@ impl Host for Runtime<'_> {
             choice: response.choice.clone(),
             receipt: response.receipt.clone(),
         }))
+    }
+
+    fn memory_snapshot_limit(&self, call: &Call<'_>) -> usize {
+        call.provider
+            .and_then(|id| self.providers.get(id))
+            .map_or(1024 * 1024, |(adapter, _)| adapter.max_request_bytes())
     }
 }
 

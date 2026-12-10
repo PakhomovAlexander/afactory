@@ -920,3 +920,50 @@ fn memory_event_log_ordered_preserves_committed_seq_across_sequential_barriers_a
     let recent_tail = store.memory_event_log_recent(&scope, "events", 3).unwrap();
     assert_eq!(recent_tail, ordered[4..]);
 }
+
+#[test]
+fn bounded_memory_queries_stop_early_when_budget_exceeded() {
+    let (_dir, _path, mut store) = open_store_with_runs(&["run-bounded"]);
+    let scope = MemoryScopeKey::for_run("run-bounded").unwrap();
+    let payload = format!("\"{}\"", "x".repeat(2048));
+    for i in 0..200 {
+        let key = format!("\"k{i:04}\"");
+        store
+            .memory_kv_put(&scope, "big_kv", key.as_bytes(), payload.as_bytes())
+            .unwrap();
+        store
+            .memory_event_log_append(&EventLogAppend {
+                run_id: "run-bounded",
+                scope: &scope,
+                memory_name: "big_log",
+                idempotency_key: &format!("ev-{i:04}"),
+                join_barrier_epoch: 0,
+                canonical_frame_key: &FrameKey::new("fk1:/step").unwrap(),
+                local_seq: i as u64,
+                payload: payload.as_bytes(),
+            })
+            .unwrap();
+    }
+
+    assert!(matches!(
+        store.memory_kv_entries_bounded(&scope, "big_kv", 4096),
+        Err(StorageError::BudgetExceeded)
+    ));
+    assert!(matches!(
+        store.memory_event_log_ordered_bounded(&scope, "big_log", 4096),
+        Err(StorageError::BudgetExceeded)
+    ));
+
+    // With sufficient budget, bounded queries return exact full results.
+    let kv_all = store.memory_kv_entries(&scope, "big_kv").unwrap();
+    let kv_bounded = store
+        .memory_kv_entries_bounded(&scope, "big_kv", 1024 * 1024)
+        .unwrap();
+    assert_eq!(kv_bounded, kv_all);
+
+    let log_all = store.memory_event_log_ordered(&scope, "big_log").unwrap();
+    let log_bounded = store
+        .memory_event_log_ordered_bounded(&scope, "big_log", 1024 * 1024)
+        .unwrap();
+    assert_eq!(log_bounded, log_all);
+}

@@ -294,6 +294,7 @@ fn spec(run: &RunContext, paths: &[&str]) -> DecisionSpec {
                 cumulative_diff_digest: digest('4'),
                 changed_paths: paths.iter().map(|path| (*path).into()).collect(),
             }),
+            memory_snapshots: Vec::new(),
         },
     }
 }

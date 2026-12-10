@@ -92,6 +92,148 @@ pub struct AgentMemoryBinding {
     pub read_only: bool,
 }
 
+/// Captured read-only durable memory snapshot bound into a reserved invocation
+/// before `reserve_operation` and replayed verbatim on crash-and-resume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentMemorySnapshot {
+    pub name: String,
+    pub scope_key: String,
+    pub kind: String,
+    pub min_trust: String,
+    pub read_only: bool,
+    pub entries: Vec<Value>,
+    pub digest: String,
+}
+
+/// Canonical digest over a captured read-only memory snapshot's identity and entries.
+pub fn memory_snapshot_digest(
+    name: &str,
+    scope_key: &str,
+    kind: &str,
+    min_trust: &str,
+    read_only: bool,
+    entries: &[Value],
+) -> Result<String> {
+    Ok(hash(&canonical(&json!({
+        "schema": "afl/memory-snapshot@1",
+        "name": name,
+        "scope_key": scope_key,
+        "kind": kind,
+        "min_trust": min_trust,
+        "read_only": read_only,
+        "entries": entries,
+    }))?))
+}
+
+/// Captures bounded read-only durable memory snapshots from `Store` using
+/// incremental row streaming, failing closed with `storage::Error::BudgetExceeded`
+/// if the cumulative serialized snapshot size exceeds `max_bytes`.
+pub fn capture_memory_snapshots(
+    store: &Store,
+    bindings: &[AgentMemoryBinding],
+    max_bytes: usize,
+) -> Result<Vec<AgentMemorySnapshot>> {
+    use crate::storage::MemoryScopeKey;
+
+    if bindings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut remaining = max_bytes;
+    let mut snapshots = Vec::with_capacity(bindings.len());
+    for binding in bindings {
+        if !binding.read_only {
+            return Err(Error::Invalid(
+                "writable agent memory snapshot is forbidden",
+            ));
+        }
+        let scope = MemoryScopeKey::parse(&binding.scope_key)?;
+        // Account for fixed envelope bytes before streaming entries so even an
+        // empty snapshot cannot exceed `remaining`.
+        let envelope = json!({
+            "memory": binding.name,
+            "kind": binding.kind,
+            "min_trust": binding.min_trust,
+            "read_only": true,
+            "entries": [],
+        });
+        let header_bytes = format!(
+            "Read-only memory {} ({}, min_trust={}):\n{}",
+            binding.name,
+            binding.kind,
+            binding.min_trust,
+            serde_json::to_string(&envelope)?
+        )
+        .len();
+        let entry_budget = remaining
+            .checked_sub(header_bytes)
+            .ok_or(crate::storage::Error::BudgetExceeded)?;
+        let entries = match binding.kind.as_str() {
+            "key_value" => store
+                .memory_kv_entries_bounded(&scope, &binding.name, entry_budget)?
+                .into_iter()
+                .map(|(key_bytes, entry)| {
+                    let key: Value = serde_json::from_slice(&key_bytes)?;
+                    let value: Value = serde_json::from_slice(&entry.value)?;
+                    Ok(json!({
+                        "key": key,
+                        "value": value,
+                        "version": entry.version,
+                    }))
+                })
+                .collect::<Result<Vec<_>>>()?,
+            "event_log" => store
+                .memory_event_log_ordered_bounded(&scope, &binding.name, entry_budget)?
+                .into_iter()
+                .map(|entry| {
+                    let payload: Value = serde_json::from_slice(&entry.payload)?;
+                    Ok(json!({
+                        "seq": entry.seq,
+                        "payload": payload,
+                    }))
+                })
+                .collect::<Result<Vec<_>>>()?,
+            _ => return Err(Error::Invalid("agent memory binding kind")),
+        };
+        let rendered_payload = json!({
+            "memory": binding.name,
+            "kind": binding.kind,
+            "min_trust": binding.min_trust,
+            "read_only": true,
+            "entries": entries,
+        });
+        let rendered_len = format!(
+            "Read-only memory {} ({}, min_trust={}):\n{}",
+            binding.name,
+            binding.kind,
+            binding.min_trust,
+            serde_json::to_string(&rendered_payload)?
+        )
+        .len();
+        remaining = remaining
+            .checked_sub(rendered_len)
+            .ok_or(crate::storage::Error::BudgetExceeded)?;
+        let digest = memory_snapshot_digest(
+            &binding.name,
+            &binding.scope_key,
+            &binding.kind,
+            &binding.min_trust,
+            true,
+            &entries,
+        )?;
+        snapshots.push(AgentMemorySnapshot {
+            name: binding.name.clone(),
+            scope_key: binding.scope_key.clone(),
+            kind: binding.kind.clone(),
+            min_trust: binding.min_trust.clone(),
+            read_only: true,
+            entries,
+            digest,
+        });
+    }
+    Ok(snapshots)
+}
+
 /// An invocation derived from verified compiler operands, before reservation.
 pub struct Call<'a> {
     pub frame: &'a FrameKey,
@@ -104,6 +246,8 @@ pub struct Call<'a> {
     pub tools: &'a [Value],
     /// Resolved durable memory bindings declared for an admitted provider adapter.
     pub memory_bindings: Vec<AgentMemoryBinding>,
+    /// Bounded read-only memory snapshots captured before reservation and bound into the effect.
+    pub memory_snapshots: Vec<AgentMemorySnapshot>,
     pub read_only: bool,
     pub result_type: &'a Value,
     pub cancellation: &'a AtomicBool,
@@ -146,6 +290,12 @@ pub trait Host {
 
     fn git_subject(&self, _call: &Call<'_>) -> Result<GitSubject> {
         Err(Error::Invalid("live cumulative Git subject"))
+    }
+
+    /// Maximum cumulative serialized byte budget allowed when capturing
+    /// read-only memory snapshots before reserving an agent effect.
+    fn memory_snapshot_limit(&self, _call: &Call<'_>) -> usize {
+        1024 * 1024
     }
 }
 
