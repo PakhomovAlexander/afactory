@@ -535,6 +535,7 @@ impl OtlpExportConfig {
     ///
     /// - `AF_AFL_OTLP_FILE`: append one OTLP/HTTP JSON payload line to this file.
     /// - `AF_AFL_OTLP_ENDPOINT`: synchronous `http://host:port/v1/traces` collector URL.
+    ///
     /// When neither is set (or empty), returns `disabled()` (strict no-op).
     pub(crate) fn from_env() -> Self {
         if let Ok(path) = std::env::var("AF_AFL_OTLP_FILE")

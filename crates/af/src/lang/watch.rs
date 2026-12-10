@@ -569,11 +569,12 @@ mod tests {
             .unwrap();
 
         let scope = MemoryScopeKey::for_run(parent_id).unwrap();
+        let barrier_frame = FrameKey::new("fk1:workflow/barrier").unwrap();
         let _epoch = store
-            .allocate_barrier_epoch(&scope, "lab_notes", parent_id)
+            .allocate_barrier_epoch(parent_id, &barrier_frame)
             .unwrap();
         store
-            .memory_kv_put(&scope, "lab_notes", b"k1", b"v1", Some(parent_id))
+            .memory_kv_put(&scope, "lab_notes", b"k1", b"v1")
             .unwrap();
 
         drop(store);
