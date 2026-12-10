@@ -510,7 +510,7 @@ impl Program {
 }
 
 impl Execution<'_> {
-    pub(super) fn time(&self) -> Result<(i64, Duration)> {
+    fn clock_bounds(&self) -> Result<(i64, i64, Duration)> {
         let now = self.host.clock()?;
         let origin = &self.pin.origin;
         let elapsed = now
@@ -522,27 +522,42 @@ impl Execution<'_> {
         }
         let rho_local = effective_local_ppm(self.pin.max_slew_ppm, 0)?;
         let adjustment = err_local(elapsed, rho_local)?;
-        let projected = i64::try_from(u128::from(elapsed) + u128::from(adjustment))
+        let projected_hi = i64::try_from(u128::from(elapsed) + u128::from(adjustment))
             .ok()
             .and_then(|elapsed| origin.utc_upper_ms.checked_add(elapsed))
             .ok_or(Error::Deadline)?;
-        let utc = projected.max(now.utc_upper_ms);
+        let utc_hi = projected_hi.max(now.utc_upper_ms);
+        let raw_projected = i64::try_from(elapsed)
+            .ok()
+            .and_then(|elapsed| origin.utc_upper_ms.checked_add(elapsed))
+            .ok_or(Error::Deadline)?;
+        let utc = raw_projected.max(now.utc_upper_ms);
         let remaining = self
             .wall_ms
-            .checked_sub(utc.abs_diff(origin.utc_upper_ms))
+            .checked_sub(utc_hi.abs_diff(origin.utc_upper_ms))
             .filter(|ms| *ms > 0)
             .ok_or(Error::Deadline)?;
-        Ok((utc, Duration::from_millis(remaining)))
+        Ok((utc, utc_hi, Duration::from_millis(remaining)))
+    }
+
+    pub(super) fn time(&self) -> Result<(i64, Duration)> {
+        let (utc, _, remaining) = self.clock_bounds()?;
+        Ok((utc, remaining))
+    }
+
+    pub(super) fn time_utc_hi(&self) -> Result<(i64, Duration)> {
+        let (_, utc_hi, remaining) = self.clock_bounds()?;
+        Ok((utc_hi, remaining))
     }
 
     pub(super) fn with_admission<T>(
         &self,
         action: impl FnOnce(&Admission<'_>, Duration) -> Result<T>,
     ) -> Result<T> {
-        let (now_ms, remaining) = self.time()?;
+        let (now_ms, utc_hi, remaining) = self.clock_bounds()?;
         let revoked = self.host.revoked()?;
         let trust = self.host.trust();
-        check_run(&self.run, trust, &revoked, now_ms)?;
+        check_run(&self.run, trust, &revoked, utc_hi)?;
         if self
             .host
             .cancellation()

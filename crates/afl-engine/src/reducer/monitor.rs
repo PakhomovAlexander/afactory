@@ -147,7 +147,7 @@ impl Reducer {
                     let (now, utc_hi, remaining) = {
                         let j = journal.as_ref().expect("verified execution journal");
                         let exec = j.execution.as_ref().expect("verified execution");
-                        let (utc_hi, remaining) = exec.time()?;
+                        let (utc_hi, remaining) = exec.time_utc_hi()?;
                         let now = exec.host.clock()?;
                         (now, utc_hi, remaining)
                     };
