@@ -80,6 +80,7 @@ pub(crate) struct Operation {
     pub fields: &'static [(&'static str, &'static str)],
     pub verified_fields: &'static [&'static str],
     pub observation: bool,
+    pub monitor_watch: bool,
     pub completion: Trust,
     pub min_pc: Trust,
     pub exclusion: bool,
@@ -98,6 +99,7 @@ impl Operation {
             fields,
             verified_fields: &[],
             observation: false,
+            monitor_watch: false,
             completion: Trust::TaskOutput,
             min_pc: Trust::Untrusted,
             exclusion: false,
@@ -110,6 +112,11 @@ impl Operation {
         self.observation = true;
         self.verified_fields = fields;
         self.completion = Trust::VerifiedOp;
+        self
+    }
+
+    fn monitor_watch(mut self) -> Self {
+        self.monitor_watch = true;
         self
     }
 
@@ -146,7 +153,8 @@ pub(crate) fn operation(package: &str, name: &str, version: &str) -> Option<Oper
             "diff_digest",
             "contributors",
             "touches_protected_paths",
-        ]),
+        ])
+        .monitor_watch(),
         (GITHUB, "fetch_issue", "2") => Op::new(
             &[("repo", REPO), ("issue_number", "Int")],
             &[
@@ -156,7 +164,8 @@ pub(crate) fn operation(package: &str, name: &str, version: &str) -> Option<Oper
                 ("requirements_ref", "ArtifactRef"),
             ],
         )
-        .observer(&["author", "editors"]),
+        .observer(&["author", "editors"])
+        .monitor_watch(),
         (GIT, "checkout_worktree", "1") => Op::new(
             &[("repo", REPO), ("branch", BRANCH), ("issue_number", "Int")],
             &[

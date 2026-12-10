@@ -27,7 +27,7 @@ use crate::{
     storage::{EffectRequest, FrameKey, Store},
 };
 
-/// A calibrated conservative UTC upper bound and a sleep-aware boot reading.
+/// Calibrated conservative UTC bounds and a sleep-aware boot reading.
 /// The host must attest that the boot clock and configured slew bound are usable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,12 +35,14 @@ pub struct ClockEvidence {
     pub boot_id: String,
     pub boot_ms: u64,
     pub utc_upper_ms: i64,
+    pub utc_lower_ms: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DispatchKind {
     Local,
+    ReadOnlyObservation,
     RemoteMutation,
     Provider,
 }
@@ -262,6 +264,8 @@ pub struct Call<'a> {
 pub enum Observation {
     Completed(Value),
     Unknown,
+    /// The adapter authoritatively confirmed this read failed.
+    ReadFailed,
 }
 
 pub struct DecisionResponse {
@@ -308,8 +312,8 @@ pub trait Host {
     }
 
     /// Optional durable external `settled(...)` / `<name>.settled` observation for monitor `until:` predicates.
-    fn settled_observation(&self, _name: &str) -> Result<bool> {
-        Ok(false)
+    fn settled_observation(&self, name: &str) -> Result<bool> {
+        Err(Error::SettlementUnavailable(name.into()))
     }
 }
 
@@ -360,7 +364,11 @@ pub trait Adapter {
 
 impl Adapter for Connector {
     fn dispatch(&self, call: &Call<'_>, _effect: &EffectRequest) -> Result<Value> {
-        if call.pin.kind != DispatchKind::Local || call.provider.is_some() {
+        if !matches!(
+            call.pin.kind,
+            DispatchKind::Local | DispatchKind::ReadOnlyObservation
+        ) || call.provider.is_some()
+        {
             return Err(Error::Invalid("local connector dispatch class"));
         }
         Ok(self.invoke(Invocation {
@@ -512,8 +520,10 @@ impl Execution<'_> {
         let origin = &self.pin.origin;
         if origin.boot_id.is_empty()
             || now.boot_id.is_empty()
-            || origin.utc_upper_ms < 0
-            || now.utc_upper_ms < 0
+            || origin.utc_lower_ms < 0
+            || origin.utc_upper_ms < origin.utc_lower_ms
+            || now.utc_lower_ms < 0
+            || now.utc_upper_ms < now.utc_lower_ms
         {
             return Err(Error::Deadline);
         }
@@ -554,7 +564,7 @@ impl Execution<'_> {
         };
         let remaining = self
             .wall_ms
-            .checked_sub(utc_hi.abs_diff(origin.utc_upper_ms))
+            .checked_sub(utc_hi.abs_diff(origin.utc_lower_ms))
             .filter(|ms| *ms > 0)
             .ok_or(Error::Deadline)?;
         Ok((utc, utc_hi, Duration::from_millis(remaining)))
@@ -563,11 +573,6 @@ impl Execution<'_> {
     pub(super) fn time(&self) -> Result<(i64, Duration)> {
         let (utc, _, remaining) = self.clock_bounds()?;
         Ok((utc, remaining))
-    }
-
-    pub(super) fn time_utc_hi(&self) -> Result<(i64, Duration)> {
-        let (_, utc_hi, remaining) = self.clock_bounds()?;
-        Ok((utc_hi, remaining))
     }
 
     pub(super) fn with_admission<T>(

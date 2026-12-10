@@ -370,7 +370,7 @@ fn private_store_replays_exact_run_and_structural_checkpoints() {
 #[test]
 fn refusal_preserves_main_and_wal_bytes() {
     let dir = tempdir().unwrap();
-    for version in [18, 20, 21, 22] {
+    for version in [18, 20, 21, 22, 24, 25] {
         let path = dir.path().join(format!("foreign-{version}.sqlite"));
         let legacy = Connection::open(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();

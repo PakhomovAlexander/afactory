@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:afl-cli-execution:2",
+  "$id": "urn:af:schema:afl-cli-execution:3",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "pin_digest", "random_id", "policy"],
   "properties": {
-    "schema": { "const": "afl/cli-execution@2" },
+    "schema": { "const": "afl/cli-execution@3" },
     "pin_digest": { "$ref": "#/$defs/digest" },
     "random_id": { "type": "string", "pattern": "^run-[a-f0-9]{32}$" },
     "policy": {
@@ -16,11 +16,12 @@
         "origin": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["boot_id", "boot_ms", "utc_upper_ms"],
+          "required": ["boot_id", "boot_ms", "utc_upper_ms", "utc_lower_ms"],
           "properties": {
             "boot_id": { "type": "string", "minLength": 1 },
             "boot_ms": { "type": "integer", "minimum": 0 },
-            "utc_upper_ms": { "type": "integer", "minimum": 0 }
+            "utc_upper_ms": { "type": "integer", "minimum": 0 },
+            "utc_lower_ms": { "type": "integer", "minimum": 0 }
           }
         },
         "max_slew_ppm": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
@@ -34,7 +35,7 @@
           "additionalProperties": {
             "allOf": [
               { "$ref": "#/$defs/operation" },
-              { "properties": { "kind": { "const": "local" } } }
+              { "properties": { "kind": { "enum": ["local", "read_only_observation"] } } }
             ]
           }
         },
@@ -48,6 +49,11 @@
           }
         }
       }
+    },
+    "settlement_sources": {
+      "type": "object",
+      "propertyNames": { "minLength": 1 },
+      "additionalProperties": { "type": "string", "minLength": 1 }
     },
     "clock_contracts": {
       "type": "object",
@@ -78,7 +84,7 @@
       "properties": {
         "adapter_digest": { "$ref": "#/$defs/digest" },
         "authority_instance_id": { "type": "string", "minLength": 1 },
-        "kind": { "enum": ["local", "provider", "remote_mutation"] },
+        "kind": { "enum": ["local", "read_only_observation", "provider", "remote_mutation"] },
         "ceiling": { "$ref": "#/$defs/allowance" }
       }
     },

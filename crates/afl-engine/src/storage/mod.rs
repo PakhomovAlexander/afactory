@@ -26,7 +26,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{io, path::Path};
 
 /// On-disk format identity.
-pub const STORE_ID: &str = "afl/store@24";
+pub const STORE_ID: &str = "afl/store@25";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -40,7 +40,7 @@ pub enum Error {
     AlreadyExists,
     #[error("expected a private Store owned by the current user")]
     NotPrivate,
-    #[error("unrecognized or malformed afl/store@24 database")]
+    #[error("unrecognized or malformed afl/store@25 database")]
     Unrecognized,
     #[error("invalid {0}")]
     Invalid(&'static str),
@@ -555,7 +555,9 @@ impl Store {
                     return Err(Error::Budget);
                 }
                 tx.execute(
-                    "INSERT INTO operation_attempts VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                    "INSERT INTO operation_attempts
+                         (authority_id, effect_id, run_id, cost_microusd, tokens, launched)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0)",
                     params![
                         key.authority_instance_id,
                         key.effect_id,
@@ -589,16 +591,63 @@ impl Store {
     /// A committed entitlement may be claimed after restart. Once claimed it
     /// can only be reconciled, since the sender might already have gone out.
     pub(crate) fn claim_launch(&mut self, key: &EffectKey) -> Result<bool> {
+        self.claim_operation_launch(key, None)
+    }
+
+    pub(crate) fn claim_operation_launch(
+        &mut self,
+        key: &EffectKey,
+        watch_started_utc_ms: Option<i64>,
+    ) -> Result<bool> {
         let tx = self.writer()?;
         let claimed = tx.execute(
-            "UPDATE operation_attempts SET launched = 1
+            "UPDATE operation_attempts SET launched = 1, watch_started_utc_ms = ?3
              WHERE authority_id = ?1 AND effect_id = ?2 AND launched = 0
                AND EXISTS (SELECT 1 FROM effects JOIN operation_attempts USING (authority_id, effect_id)
                            WHERE authority_id = ?1 AND effect_id = ?2 AND state = 'reserved')",
-            params![key.authority_instance_id, key.effect_id],
+            params![key.authority_instance_id, key.effect_id, watch_started_utc_ms],
         )? == 1;
         tx.commit()?;
         Ok(claimed)
+    }
+
+    pub(crate) fn watch_attempt(
+        &self,
+        key: &EffectKey,
+    ) -> Result<(Option<i64>, Option<MonitorPollSchedule>)> {
+        let (started, retry): (Option<i64>, Option<Vec<u8>>) = self.connection().query_row(
+            "SELECT watch_started_utc_ms, watch_retry_at FROM operation_attempts
+             WHERE authority_id = ?1 AND effect_id = ?2",
+            params![key.authority_instance_id, key.effect_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let retry = retry
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| Error::Unrecognized))
+            .transpose()?;
+        Ok((started, retry))
+    }
+
+    pub(crate) fn record_watch_failure(
+        &mut self,
+        key: &EffectKey,
+        retry_at: &MonitorPollSchedule,
+    ) -> Result<()> {
+        let retry_at = serde_json::to_vec(retry_at).map_err(|_| Error::Unrecognized)?;
+        let tx = self.writer()?;
+        if tx.execute(
+            "UPDATE operation_attempts SET watch_retry_at = ?3
+             WHERE authority_id = ?1 AND effect_id = ?2 AND watch_started_utc_ms IS NOT NULL
+               AND watch_retry_at IS NULL
+               AND EXISTS (SELECT 1 FROM effects
+                           WHERE authority_id = ?1 AND effect_id = ?2
+                             AND state IN ('reserved', 'ambiguous'))",
+            params![key.authority_instance_id, key.effect_id, retry_at],
+        )? != 1
+        {
+            return Err(Error::Conflict("watch attempt failure"));
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub(crate) fn launch_recorded(&self, key: &EffectKey) -> Result<bool> {
@@ -657,6 +706,16 @@ impl Store {
         let saved = read_effect(&tx, key)?.ok_or(Error::Missing("effect reservation"))?;
         if &saved.request != effect {
             return Err(Error::Conflict("effect reservation"));
+        }
+        let watch_failed = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM operation_attempts
+                            WHERE authority_id = ?1 AND effect_id = ?2
+                              AND watch_retry_at IS NOT NULL)",
+            params![key.authority_instance_id, key.effect_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if watch_failed {
+            return Err(Error::Conflict("watch attempt already failed"));
         }
         if usage.is_some() && matches!(saved.state, EffectState::Completed(_)) {
             return Err(Error::Conflict("operation attempt already settled"));

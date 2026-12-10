@@ -2221,10 +2221,14 @@ workflow tick_issue {
 fn monitor_refuses_mutating_watch_operation_and_cleanup_nesting() {
     let mutating = r#"afl 1
 import "@af/git@1" as git
+import "@std/notify@1" as notify
+import "@std/exec@1" as exec
 workflow bad_watch {
   inputs {
     repo: git.RepoSlug within policy.allowed_repos
     sha: git.Sha
+    branch: git.Branch
+    tree: ArtifactRef
   }
   limits { max_active_wall: 10m, max_wall: 20m }
   monitor m {
@@ -2237,6 +2241,15 @@ workflow bad_watch {
 }
 "#;
     reject(mutating, "E0401");
+
+    for watch in [
+        r#"notify.send@1(recipient: policy.owners, message: "seen", timeout: 1m)"#,
+        "git.checkout_worktree@1(repo: in.repo, branch: in.branch, issue_number: 1, timeout: 1m)",
+        r#"exec.run@1(tree_ref: in.tree, profile: "checks", timeout: 1m)"#,
+    ] {
+        let source = mutating.replace("git.tag@1(repo: in.repo, sha: in.sha, timeout: 1m)", watch);
+        reject(&source, "E0401");
+    }
 
     let in_cleanup = r#"afl 1
 import "@af/git@1" as git

@@ -32,10 +32,10 @@ use super::{
 
 const NOTIFY: &str = "@std/notify@1.send@1";
 const RUN_PREFIX: &str = "run-exec-";
-const SCHEMA: &str = "afl/cli-execution@2";
+const SCHEMA: &str = "afl/cli-execution@3";
 static VALIDATOR: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
     let schema: Value = serde_json::from_str(include_str!(
-        "../../../../../schemas/afl-cli-execution-v2.json"
+        "../../../../../schemas/afl-cli-execution-v3.json"
     ))
     .expect("valid embedded AFL execution schema JSON");
     jsonschema::validator_for(&schema).expect("valid embedded AFL execution schema")
@@ -56,6 +56,8 @@ pub(super) struct Configuration {
     github_publication: BTreeMap<String, publication::Configuration>,
     #[serde(default)]
     clock_contracts: BTreeMap<String, ClockContract>,
+    #[serde(default)]
+    settlement_sources: BTreeMap<String, BTreeMap<String, PathBuf>>,
 }
 
 impl Configuration {
@@ -146,7 +148,11 @@ impl ConnectorConfiguration {
         Ok(OperationPin {
             adapter_digest: digest(&serde_json::to_vec(self).map_err(refused)?),
             authority_instance_id: self.authority_instance_id.clone(),
-            kind: DispatchKind::Local,
+            kind: if afl_ir::is_monitor_watch(operation) {
+                DispatchKind::ReadOnlyObservation
+            } else {
+                DispatchKind::Local
+            },
             ceiling: self.ceiling,
         })
     }
@@ -245,6 +251,29 @@ pub(super) struct BoundExecution {
     policy: ExecutionPolicy,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     clock_contracts: BTreeMap<String, ClockContract>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    settlement_sources: BTreeMap<String, PathBuf>,
+}
+
+fn monitor_settlement_names(value: &Value, names: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(fields) => {
+            if let Some(name) = fields.get("settled").and_then(Value::as_str) {
+                names.insert(name.to_owned());
+            }
+            for (key, child) in fields {
+                if key != "literal" {
+                    monitor_settlement_names(child, names);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                monitor_settlement_names(child, names);
+            }
+        }
+        _ => {}
+    }
 }
 
 impl BoundExecution {
@@ -260,7 +289,11 @@ impl BoundExecution {
         let mut operations = BTreeMap::new();
         let mut providers = BTreeMap::new();
         let mut clock_contracts = BTreeMap::new();
+        let mut settlement_names = BTreeSet::new();
         for op in &pin.program.ir().opcodes {
+            if op.op == "monitor" {
+                monitor_settlement_names(&op.operands["until"], &mut settlement_names);
+            }
             if op.op == "call" && op.operands["harness"] == "afl-harness@1" {
                 let Some(id) = provider::alias(&op.operands["args"]["provider"]) else {
                     return Err(refused(
@@ -339,6 +372,14 @@ impl BoundExecution {
                 providers,
             },
             clock_contracts,
+            settlement_sources: config
+                .settlement_sources
+                .get(&run.repository)
+                .into_iter()
+                .flatten()
+                .filter(|(name, _)| settlement_names.contains(*name))
+                .map(|(name, path)| (name.clone(), path.clone()))
+                .collect(),
         };
         let bytes = serde_json::to_vec(&binding).map_err(refused)?;
         Self::validate(&serde_json::from_slice(&bytes).map_err(refused)?)?;
@@ -365,7 +406,7 @@ impl BoundExecution {
 
     fn validate(value: &Value) -> Result<()> {
         if !VALIDATOR.is_valid(value) {
-            return Err(refused("invalid afl/cli-execution@2 declaration"));
+            return Err(refused("invalid afl/cli-execution@3 declaration"));
         }
         Ok(())
     }
@@ -396,7 +437,10 @@ impl BoundExecution {
             .operations
             .iter()
             .filter(|(operation, pinned)| {
-                pinned.kind == DispatchKind::Local && builtin_review(operation).is_none()
+                matches!(
+                    pinned.kind,
+                    DispatchKind::Local | DispatchKind::ReadOnlyObservation
+                ) && builtin_review(operation).is_none()
             })
             .map(|(id, pin)| (id.as_str(), pin))
             .partition(|(operation, _)| local_git::handles(operation));
@@ -497,6 +541,14 @@ impl BoundExecution {
                 }
             }
         }
+        let live_sources = config.settlement_sources.get(&run.repository);
+        if self
+            .settlement_sources
+            .iter()
+            .any(|(name, path)| live_sources.and_then(|sources| sources.get(name)) != Some(path))
+        {
+            return Err(refused("AFL settlement source differs from the signed run"));
+        }
         let runtime = Runtime {
             host,
             trust: &pin.trust,
@@ -508,6 +560,7 @@ impl BoundExecution {
             providers,
             publication,
             clock_contracts,
+            settlement_sources: &self.settlement_sources,
             response,
         };
         runtime.clock().map_err(refused)?;
@@ -526,6 +579,7 @@ pub(super) struct Runtime<'a> {
     providers: BTreeMap<&'a str, (provider::ProviderAdapter<'a>, OperationPin)>,
     publication: Option<publication::GitHubPublication<'a>>,
     clock_contracts: BTreeMap<&'a str, ClockContract>,
+    settlement_sources: &'a BTreeMap<String, PathBuf>,
     response: Option<(&'a DecisionKey, DecisionResponse)>,
 }
 
@@ -610,7 +664,12 @@ impl Host for Runtime<'_> {
             .as_ref()
             .and_then(|config| config.connectors.get(call.operation))
             .filter(|declaration| declaration.repositories.contains(&run.repository))
-            .filter(|_| call.pin.kind == DispatchKind::Local)
+            .filter(|_| {
+                matches!(
+                    call.pin.kind,
+                    DispatchKind::Local | DispatchKind::ReadOnlyObservation
+                )
+            })
             .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?;
         if call.operation == NOTIFY
             && (!declaration.notification_scope().is_some_and(|scope| {
@@ -659,6 +718,30 @@ impl Host for Runtime<'_> {
     fn clock_contract(&self, operation: &str) -> Option<ClockContract> {
         self.clock_contracts.get(operation).copied()
     }
+
+    fn settled_observation(&self, name: &str) -> reducer::Result<bool> {
+        let unavailable = || reducer::Error::SettlementUnavailable(name.into());
+        let path = self.settlement_sources.get(name).ok_or_else(unavailable)?;
+        if !path.is_absolute() || fs::canonicalize(path).ok().as_ref() != Some(path) {
+            return Err(unavailable());
+        }
+        #[cfg(not(test))]
+        host::check_root_directories(path).map_err(|_| unavailable())?;
+        let file = open_regular(path).map_err(|_| unavailable())?;
+        let metadata = file.metadata().map_err(|_| unavailable())?;
+        if metadata.mode() & 0o022 != 0 || (!cfg!(test) && metadata.uid() != 0) {
+            return Err(unavailable());
+        }
+        let mut bytes = Vec::new();
+        file.take(7)
+            .read_to_end(&mut bytes)
+            .map_err(|_| unavailable())?;
+        match bytes.as_slice() {
+            b"true" | b"true\n" => Ok(true),
+            b"false" | b"false\n" => Ok(false),
+            _ => Err(unavailable()),
+        }
+    }
 }
 
 impl ClockCalibration {
@@ -679,9 +762,12 @@ fn read_clock(utc_error_ms: u32) -> reducer::Result<ClockEvidence> {
         .and_then(|seconds| seconds.checked_mul(1_000))
         .and_then(|ms| ms.checked_add(u64::try_from(boot.tv_nsec).ok()? / 1_000_000))
         .ok_or(reducer::Error::Deadline)?;
-    let utc_upper_ms = super::now()
-        .ok()
-        .and_then(|ms| ms.checked_add(i64::from(utc_error_ms)))
+    let utc_ms = super::now().map_err(|_| reducer::Error::Deadline)?;
+    let utc_upper_ms = utc_ms
+        .checked_add(i64::from(utc_error_ms))
+        .ok_or(reducer::Error::Deadline)?;
+    let utc_lower_ms = utc_ms
+        .checked_sub(i64::from(utc_error_ms))
         .ok_or(reducer::Error::Deadline)?;
     let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map_err(|_| reducer::Error::Deadline)?;
@@ -689,6 +775,7 @@ fn read_clock(utc_error_ms: u32) -> reducer::Result<ClockEvidence> {
         boot_id: boot_id.trim().into(),
         boot_ms,
         utc_upper_ms,
+        utc_lower_ms,
     })
 }
 
@@ -711,14 +798,18 @@ fn read_clock(utc_error_ms: u32) -> reducer::Result<ClockEvidence> {
             ms.checked_add(nanos / 1_000_000)
         })
         .ok_or(reducer::Error::Deadline)?;
-    let utc_upper_ms = super::now()
-        .ok()
-        .and_then(|ms| ms.checked_add(i64::from(utc_error_ms)))
+    let utc_ms = super::now().map_err(|_| reducer::Error::Deadline)?;
+    let utc_upper_ms = utc_ms
+        .checked_add(i64::from(utc_error_ms))
+        .ok_or(reducer::Error::Deadline)?;
+    let utc_lower_ms = utc_ms
+        .checked_sub(i64::from(utc_error_ms))
         .ok_or(reducer::Error::Deadline)?;
     Ok(ClockEvidence {
         boot_id,
         boot_ms,
         utc_upper_ms,
+        utc_lower_ms,
     })
 }
 
@@ -862,6 +953,7 @@ mod tests {
                     boot_id: "fixture".into(),
                     boot_ms: 10,
                     utc_upper_ms: 20,
+                    utc_lower_ms: 20,
                 },
                 max_slew_ppm: 100,
                 run_ceiling: pin.ceiling,
@@ -869,6 +961,7 @@ mod tests {
                 providers: BTreeMap::new(),
             },
             clock_contracts: BTreeMap::new(),
+            settlement_sources: BTreeMap::new(),
         };
         let mut document = serde_json::to_value(binding).unwrap();
         BoundExecution::validate(&document).unwrap_or_else(|error| panic!("{}", error.message));
@@ -879,7 +972,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("@af/git@1.tag@1");
-        document["schema"] = json!("afl/cli-execution@1");
+        document["schema"] = json!("afl/cli-execution@2");
         assert!(BoundExecution::validate(&document).is_err());
     }
 
@@ -903,7 +996,7 @@ mod tests {
         let pin = OperationPin {
             adapter_digest: digest(b"watch fixture"),
             authority_instance_id: "watch:local/example".into(),
-            kind: DispatchKind::Local,
+            kind: DispatchKind::ReadOnlyObservation,
             ceiling: Allowance {
                 cost_microusd: 0,
                 tokens: 0,
@@ -918,6 +1011,7 @@ mod tests {
                     boot_id: "fixture".into(),
                     boot_ms: 10,
                     utc_upper_ms: 20,
+                    utc_lower_ms: 20,
                 },
                 max_slew_ppm: 100_500,
                 run_ceiling: pin.ceiling,
@@ -925,6 +1019,7 @@ mod tests {
                 providers: BTreeMap::new(),
             },
             clock_contracts: BTreeMap::from([(watch_op.into(), contract)]),
+            settlement_sources: BTreeMap::new(),
         };
         let document = serde_json::to_value(&binding).unwrap();
         BoundExecution::validate(&document).unwrap_or_else(|error| panic!("{}", error.message));
@@ -967,6 +1062,7 @@ mod tests {
             local_repositories: BTreeMap::new(),
             github_publication: BTreeMap::new(),
             clock_contracts: BTreeMap::new(),
+            settlement_sources: BTreeMap::new(),
         };
         assert!(
             required_without_evidence
@@ -1030,6 +1126,9 @@ protected_paths = []
         };
         let trust = VerifiedTrust::verify(&doc, &anchor, 1_796_000_000_000).unwrap();
         let host = host::Host::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("settled");
+        let sources = BTreeMap::from([("issue_settled".into(), path.clone())]);
         let runtime = Runtime {
             host: &host,
             trust: &trust,
@@ -1041,8 +1140,22 @@ protected_paths = []
             providers: BTreeMap::new(),
             publication: None,
             clock_contracts: BTreeMap::from([(watch_op, contract)]),
+            settlement_sources: &sources,
             response: None,
         };
+        assert!(matches!(
+            runtime.settled_observation("issue_settled"),
+            Err(reducer::Error::SettlementUnavailable(_))
+        ));
+        for (content, expected) in [("false\n", false), ("true", true)] {
+            fs::write(&path, content).unwrap();
+            assert_eq!(
+                runtime.settled_observation("issue_settled").unwrap(),
+                expected
+            );
+        }
+        fs::write(&path, "false\ntrailing").unwrap();
+        assert!(runtime.settled_observation("issue_settled").is_err());
         assert_eq!(runtime.clock_contract(watch_op), Some(contract));
         assert_eq!(runtime.clock_contract("@std/notify@1.send@1"), None);
         let enforced = check_retention_safety(&RetentionCheckInput {

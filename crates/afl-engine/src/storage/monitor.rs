@@ -1,4 +1,4 @@
-//! Durable two-phase `MonitorEpoch` persistence backed by `afl/store@24`.
+//! Durable two-phase `MonitorEpoch` persistence backed by `afl/store@25`.
 
 use rusqlite::{OptionalExtension, params};
 
@@ -222,6 +222,7 @@ impl Store {
     }
 
     /// Idempotently initializes a `MonitorEpoch` row anchored to the initial boot/UTC clock.
+    #[allow(clippy::too_many_arguments)]
     pub fn init_monitor_epoch(
         &mut self,
         run_id: &str,
@@ -230,6 +231,7 @@ impl Store {
         anchor_boot_id: &str,
         anchor_boot_ns: u64,
         anchor_utc_ms: i64,
+        cursor_utc_ms: i64,
     ) -> Result<MonitorEpochState> {
         non_empty(run_id, "run ID")?;
         non_empty(anchor_boot_id, "anchor boot_id")?;
@@ -246,7 +248,7 @@ impl Store {
             "INSERT INTO monitor_epochs (
                 run_id, frame_key, mode, phase, poll_count, diff_epoch, has_baseline,
                 anchor_boot_id, anchor_boot_ns, anchor_utc_ms, cursor_utc_ms
-            ) VALUES (?1, ?2, ?3, 'phase1_idle', 0, 0, 0, ?4, ?5, ?6, ?6)",
+            ) VALUES (?1, ?2, ?3, 'phase1_idle', 0, 0, 0, ?4, ?5, ?6, ?7)",
             params![
                 run_id,
                 frame_key.as_str(),
@@ -254,6 +256,7 @@ impl Store {
                 anchor_boot_id,
                 anchor_boot_ns_i64,
                 anchor_utc_ms,
+                cursor_utc_ms,
             ],
         )?;
         let state = read_epoch(&tx, run_id, frame_key)?.ok_or(Error::Missing("monitor epoch"))?;

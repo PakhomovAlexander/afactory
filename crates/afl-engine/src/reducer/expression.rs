@@ -116,7 +116,7 @@ impl Reducer {
                 }
                 let settled = match host {
                     Some(host) => host.settled_observation(name)?,
-                    None => false,
+                    None => return Err(Error::SettlementUnavailable(name.into())),
                 };
                 Ok(json!(settled))
             }

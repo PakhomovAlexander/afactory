@@ -2245,7 +2245,7 @@ workflow unavailable {{
         let Err(error) = execution::BoundExecution::open(&state, &run) else {
             panic!("reader accepted a provider declared as a local operation");
         };
-        assert_eq!(error.message, "invalid afl/cli-execution@2 declaration");
+        assert_eq!(error.message, "invalid afl/cli-execution@3 declaration");
     }
 
     fn can_confine() -> bool {
@@ -2697,6 +2697,78 @@ workflow review_fixture {
         );
         assert_eq!(f.json(&["resume", run], 0, None), started);
         assert_eq!(attempt(&f, run), saved);
+    }
+
+    #[test]
+    fn signed_cli_quiet_monitor_uses_the_admitted_settlement_source() {
+        let f = Fixture::new();
+        write_fixture_host(&f, "afl-https-inference", None);
+        let settlement = f.dir.path().join("issue-settled");
+        f.write("issue-settled", "false\n");
+        let host_path = f.dir.path().join("host.toml");
+        let mut host: toml::Table =
+            toml::from_str(&fs::read_to_string(&host_path).unwrap()).unwrap();
+        host["execution"].as_table_mut().unwrap().insert(
+            "settlement_sources".into(),
+            toml::Value::try_from(json!({"local/example": {"issue_settled": settlement}})).unwrap(),
+        );
+        fs::write(&host_path, toml::to_string(&host).unwrap()).unwrap();
+        f.write(
+            "policy.toml",
+            "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\n",
+        );
+        f.write("inputs.json", r#"{"repo":"local/example"}"#);
+        let pin = f.pin(
+            r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as github
+workflow unavailable {
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 20s, max_wall: 60s }
+  monitor issue {
+    watch: github.fetch_issue@2(repo: in.repo, issue_number: 1, timeout: 2s)
+    mode: on_diff
+    every: 100ms
+    max_polls: 2
+    max_events: 1
+    until: settled("issue_settled")
+  }
+  outputs { complete: true }
+}
+"#,
+            true,
+        );
+        let challenge = f.requester_challenge(&pin);
+        let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+        let preimage: Value = serde_json::from_str(canonical).unwrap();
+        let run = preimage["run"]["run_id"].as_str().unwrap();
+        let proof = sign(&f.starter, canonical.as_bytes());
+        let start = Fixture::signed_args(&pin, &challenge, &proof);
+        if !can_confine() {
+            assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+            let failure = f.json(&start, 3, None);
+            assert!(
+                failure["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no confirmed outcome")
+            );
+            return;
+        }
+
+        let waiting = f.json(&start, 0, None);
+        assert_eq!(waiting["status"], "waiting_monitor");
+        assert_eq!(attempt(&f, run).0, 1);
+
+        f.write("settlement-next", "true\n");
+        fs::rename(f.dir.path().join("settlement-next"), &settlement).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let done = f.json(&["resume", run], 0, None);
+        assert_eq!(done["status"], "succeeded");
+        assert_eq!(done["outputs"], json!({"complete": true}));
+        assert_eq!(attempt(&f, run).0, 2);
+        assert_eq!(f.json(&["resume", run], 0, None), done);
+        assert_eq!(attempt(&f, run).0, 2);
     }
 
     #[test]

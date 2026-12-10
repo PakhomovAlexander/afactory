@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AFL\0");
-const VERSION: i32 = 24;
+const VERSION: i32 = 25;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DECISIONS: &str = "CREATE TABLE decisions (
@@ -59,6 +59,10 @@ const OPERATION_ATTEMPTS: &str = "CREATE TABLE operation_attempts (
         cost_microusd INTEGER NOT NULL CHECK (cost_microusd >= 0),
         tokens INTEGER NOT NULL CHECK (tokens >= 0),
         launched INTEGER NOT NULL CHECK (launched IN (0, 1)),
+        watch_started_utc_ms INTEGER CHECK (
+            watch_started_utc_ms IS NULL OR (watch_started_utc_ms >= 0 AND launched = 1)
+        ),
+        watch_retry_at BLOB CHECK (watch_retry_at IS NULL OR watch_started_utc_ms IS NOT NULL),
         PRIMARY KEY (authority_id, effect_id),
         FOREIGN KEY (authority_id, effect_id) REFERENCES effects
     ) STRICT, WITHOUT ROWID";
@@ -110,7 +114,7 @@ const EFFECT_RECEIPT_INDEX: &str =
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE store_identity (
-        format TEXT PRIMARY KEY CHECK (format = 'afl/store@24')
+        format TEXT PRIMARY KEY CHECK (format = 'afl/store@25')
     ) STRICT, WITHOUT ROWID",
     "CREATE TABLE runs (
         run_id TEXT PRIMARY KEY CHECK (length(run_id) > 0),
@@ -659,6 +663,104 @@ mod tests {
     }
 
     #[test]
+    fn admitted_watch_attempts_replay_observation_time_and_definitive_failure() {
+        use crate::storage::{
+            Allowance, AttemptBudget, ConsumerBinding, EffectKey, EffectRequest, EffectState,
+            FrameKey, MonitorPollSchedule, Reservation, RunHeader,
+        };
+
+        let fixture = tempfile::tempdir().unwrap();
+        let location = Location::fixture_parent(fixture.path(), "store.sqlite").unwrap();
+        let mut store = create_admitted(&location).unwrap();
+        store
+            .record_run(
+                "run",
+                &RunHeader {
+                    pin_digest: "pin".into(),
+                    bytes: b"header".to_vec(),
+                },
+            )
+            .unwrap();
+        let watch = |id: &str| EffectRequest {
+            key: EffectKey {
+                authority_instance_id: "fixture".into(),
+                effect_id: id.into(),
+            },
+            run_id: "run".into(),
+            frame: FrameKey::new("fk1:issue#poll@0").unwrap(),
+            idempotency_key: id.into(),
+            consumer: ConsumerBinding {
+                op_id: "@af/github@2.fetch_issue@2".into(),
+                args_jcs: b"{}".to_vec(),
+            },
+        };
+        let ceiling = Allowance {
+            cost_microusd: 0,
+            tokens: 0,
+        };
+        let budget = AttemptBudget {
+            attempt: ceiling,
+            run: ceiling,
+        };
+        let failed = watch("failed");
+        let complete = watch("complete");
+        let retry_at = MonitorPollSchedule {
+            boot_id: "fixture".into(),
+            next_poll_boot_ns: 50_000_000,
+            next_poll_utc_ms: 1_050,
+        };
+
+        assert_eq!(
+            store.reserve_operation(&failed, budget).unwrap(),
+            Reservation::Send
+        );
+        assert!(
+            store
+                .claim_operation_launch(&failed.key, Some(1_000))
+                .unwrap()
+        );
+        store.note_unknown(&failed.key).unwrap();
+        store.record_watch_failure(&failed.key, &retry_at).unwrap();
+        assert!(matches!(
+            store.complete_operation(&failed, b"{}".to_vec(), None),
+            Err(Error::Conflict("watch attempt already failed"))
+        ));
+
+        assert_eq!(
+            store.reserve_operation(&complete, budget).unwrap(),
+            Reservation::Send
+        );
+        assert!(
+            store
+                .claim_operation_launch(&complete.key, Some(1_051))
+                .unwrap()
+        );
+        store
+            .complete_operation(&complete, b"{}".to_vec(), None)
+            .unwrap();
+        drop(store);
+
+        let mut reopened = open_admitted(&location).unwrap();
+        assert_eq!(
+            reopened.watch_attempt(&failed.key).unwrap(),
+            (Some(1_000), Some(retry_at))
+        );
+        assert_eq!(
+            reopened.reserve_operation(&complete, budget).unwrap(),
+            Reservation::Replay(EffectState::Completed(b"{}".to_vec()))
+        );
+        assert_eq!(
+            reopened.watch_attempt(&complete.key).unwrap(),
+            (Some(1_051), None)
+        );
+        assert!(
+            !reopened
+                .claim_operation_launch(&complete.key, Some(2_000))
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn admitted_cold_wal_refusal_preserves_store_files() {
         use std::fs;
 
@@ -769,7 +871,7 @@ mod compatibility {
     }
 
     #[test]
-    fn fresh_store_initializes_as_current_v24_and_replays_cleanly() {
+    fn fresh_store_initializes_as_current_and_replays_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("current.sqlite");
         let mut store = Store::create(&path).unwrap();

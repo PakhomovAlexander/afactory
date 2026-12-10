@@ -294,7 +294,7 @@ impl<'s> Compiler<'s> {
         let package = package.to_owned();
         let op = catalog::operation(&package, &name, &version)
             .ok_or_else(|| error("E0201", base.span, "unknown monitor watch operation"))?;
-        if op.remote_mutation {
+        if !op.monitor_watch {
             return Err(error(
                 "E0401",
                 watch_expr.span,

@@ -174,7 +174,11 @@ fn default_pin(max_slew_ppm: u32) -> ExecutionPolicy {
             OperationPin {
                 adapter_digest: digest_of(ch),
                 authority_instance_id: format!("auth-{op}"),
-                kind: DispatchKind::Local,
+                kind: if op == WATCH_OP {
+                    DispatchKind::ReadOnlyObservation
+                } else {
+                    DispatchKind::Local
+                },
                 ceiling: Allowance {
                     cost_microusd: 10,
                     tokens: 10,
@@ -187,6 +191,7 @@ fn default_pin(max_slew_ppm: u32) -> ExecutionPolicy {
             boot_id: "boot-monitor-1".into(),
             boot_ms: 0,
             utc_upper_ms: NOW_MS,
+            utc_lower_ms: NOW_MS,
         },
         max_slew_ppm,
         run_ceiling: Allowance {
@@ -281,7 +286,10 @@ impl Adapter for ScriptedAdapter {
             .lock()
             .unwrap()
             .push(format!("reconcile:{}", call.frame.as_str()));
-        Ok(Observation::Completed(queue.remove(0)?))
+        match queue.remove(0) {
+            Err(ReduceError::WatchReadFailed(_)) => Ok(Observation::ReadFailed),
+            result => result.map(Observation::Completed),
+        }
     }
 }
 
@@ -296,6 +304,7 @@ struct MonitorHost<'a> {
     notify: ScriptedAdapter,
     contract: Option<ClockContract>,
     settled_targets: Mutex<BTreeSet<String>>,
+    settlement_unavailable: bool,
     decision_response: Mutex<Option<DecisionResponse>>,
 }
 
@@ -317,6 +326,7 @@ impl<'a> MonitorHost<'a> {
             notify: ScriptedAdapter::new(notify_responses),
             contract: None,
             settled_targets: Mutex::new(BTreeSet::new()),
+            settlement_unavailable: false,
             decision_response: Mutex::new(None),
         }
     }
@@ -349,6 +359,7 @@ impl Host for MonitorHost<'_> {
             boot_id: self.boot_id.lock().unwrap().clone(),
             boot_ms,
             utc_upper_ms: self.pin.origin.utc_upper_ms + utc_delta,
+            utc_lower_ms: self.pin.origin.utc_lower_ms + utc_delta,
         })
     }
 
@@ -391,6 +402,9 @@ impl Host for MonitorHost<'_> {
     }
 
     fn settled_observation(&self, name: &str) -> Result<bool> {
+        if self.settlement_unavailable {
+            return Err(ReduceError::SettlementUnavailable(name.into()));
+        }
         Ok(self.settled_targets.lock().unwrap().contains(name))
     }
 }
@@ -1349,4 +1363,193 @@ workflow gated_tag {
         matches!(err, ReduceError::Approval(approval::Error::Expired)),
         "expected approval::Error::Expired when expiry falls between raw utc and conservative utc_hi, got {err:?}"
     );
+}
+
+#[test]
+fn delayed_resume_preserves_the_completed_watch_cursor_and_skips_elapsed_slots() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("watch_pr"), &fixture.anchor(), NOW_MS).unwrap();
+    let source = ON_DIFF_SOURCE
+        .replace("timeout: 1m", "timeout: 10s")
+        .replace("ev.title == \"ready\"", "settled(\"ready\")");
+    let program = compile_program(dir.path(), &source);
+    let mut pin = default_pin(100_500);
+    pin.origin.utc_lower_ms -= 20;
+    let inputs = json!({"repo": REPO, "issue_number": 42});
+    let policy = json!({"allowed_repos": [REPO]});
+    let path = dir.path().join("delayed.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    let run = admit_run(
+        &mut store,
+        &fixture,
+        &trust,
+        &program,
+        "watch_pr",
+        "run-delayed",
+        &inputs,
+        &policy,
+        &pin,
+    );
+    let contract = ClockContract {
+        max_clock_rate_error_ppm: 50_000,
+        max_skew_ms: 500,
+        worst_accept_delay_ms: 250,
+        timestamp_granularity_ms: 250,
+        min_retention_ms: 55_000,
+    };
+    let mut host = MonitorHost::new(&trust, &pin, vec![Ok(issue_payload("same"))], vec![]);
+    host.contract = Some(contract);
+    // The missing settlement source interrupts Phase 1 after the watch effect commits.
+    host.settlement_unavailable = true;
+    let err = program
+        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host)
+        .unwrap_err();
+    assert!(matches!(err, ReduceError::SettlementUnavailable(name) if name == "ready"));
+    let frame = FrameKey::new("fk1:issue_watch").unwrap();
+    assert_eq!(
+        store
+            .monitor_epoch(&run.run_id, &frame)
+            .unwrap()
+            .unwrap()
+            .poll_count,
+        0
+    );
+    assert_eq!(host.watch.call_frames(), vec!["fk1:issue_watch#poll@0"]);
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    let mut host = MonitorHost::new(&trust, &pin, vec![], vec![]);
+    host.contract = Some(contract);
+    host.advance_ms(25_000);
+    let outcome = program
+        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host)
+        .unwrap();
+    assert!(matches!(outcome, Outcome::WaitingMonitor(wait)
+        if wait.poll_count == 1 && wait.next_poll_at.next_poll_boot_ns == 30_000_000_000));
+    let epoch = store.monitor_epoch(&run.run_id, &frame).unwrap().unwrap();
+    assert_eq!(epoch.cursor_utc_ms, Some(NOW_MS - 20));
+    assert!(host.watch.call_frames().is_empty());
+
+    host.advance_ms(5_000);
+    let err = program
+        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host)
+        .unwrap_err();
+    assert!(matches!(err, ReduceError::Deadline));
+    assert!(host.watch.call_frames().is_empty());
+}
+
+#[test]
+fn watch_retry_requires_definitive_failure_and_keeps_backoff_across_restart() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("watch_pr"), &fixture.anchor(), NOW_MS).unwrap();
+    let source =
+        ON_DIFF_SOURCE.replace("timeout: 1m", "timeout: 30s, retries: 1, retry_backoff: 2s");
+    let program = compile_program(dir.path(), &source);
+    let pin = default_pin(100_500);
+    let inputs = json!({"repo": REPO, "issue_number": 42});
+    let policy = json!({"allowed_repos": [REPO]});
+    let path = dir.path().join("retry.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    let run = admit_run(
+        &mut store,
+        &fixture,
+        &trust,
+        &program,
+        "watch_pr",
+        "run-retry",
+        &inputs,
+        &policy,
+        &pin,
+    );
+
+    let host = MonitorHost::new(
+        &trust,
+        &pin,
+        vec![Err(ReduceError::Invalid("interrupted"))],
+        vec![],
+    );
+    assert!(matches!(
+        program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host),
+        Err(ReduceError::UncertainDispatch { .. })
+    ));
+    assert!(matches!(
+        program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host),
+        Err(ReduceError::UnknownOutcome(_))
+    ));
+    assert_eq!(host.watch.call_frames(), vec!["fk1:issue_watch#poll@0"]);
+
+    let host = MonitorHost::new(
+        &trust,
+        &pin,
+        vec![Err(ReduceError::WatchReadFailed("fixture".into()))],
+        vec![],
+    );
+    let outcome = program
+        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host)
+        .unwrap();
+    assert!(matches!(outcome, Outcome::WaitingMonitor(wait)
+        if wait.poll_count == 0 && wait.next_poll_at.next_poll_boot_ns == 2_000_000_000));
+    assert_eq!(
+        host.watch.call_frames(),
+        vec!["reconcile:fk1:issue_watch#poll@0"]
+    );
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    let host = MonitorHost::new(&trust, &pin, vec![Ok(issue_payload("same"))], vec![]);
+    host.advance_ms(1_999);
+    assert!(matches!(
+        program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host).unwrap(),
+        Outcome::WaitingMonitor(wait) if wait.poll_count == 0
+    ));
+    assert!(host.watch.call_frames().is_empty());
+    host.advance_ms(1);
+    let outcome = program
+        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host)
+        .unwrap();
+    assert!(matches!(outcome, Outcome::WaitingMonitor(wait)
+        if wait.poll_count == 1 && wait.next_poll_at.next_poll_boot_ns == 10_000_000_000));
+    assert_eq!(host.watch.call_frames(), vec!["fk1:issue_watch#poll@0"]);
+    let db = rusqlite::Connection::open(path).unwrap();
+    let attempts: i64 = db
+        .query_row("SELECT count(*) FROM operation_attempts", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(attempts, 2);
+}
+
+#[test]
+fn monitor_dispatch_requires_a_pinned_observation() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("watch_pr"), &fixture.anchor(), NOW_MS).unwrap();
+    let program = compile_program(dir.path(), ON_DIFF_SOURCE);
+    let mut pin = default_pin(100_500);
+    pin.operations.get_mut(WATCH_OP).unwrap().kind = DispatchKind::Local;
+    let inputs = json!({"repo": REPO, "issue_number": 42});
+    let policy = json!({"allowed_repos": [REPO]});
+    let mut store = Store::create(dir.path().join("refused.sqlite")).unwrap();
+    let run = admit_run(
+        &mut store,
+        &fixture,
+        &trust,
+        &program,
+        "watch_pr",
+        "run-unsafe-pin",
+        &inputs,
+        &policy,
+        &pin,
+    );
+    let host = MonitorHost::new(&trust, &pin, vec![], vec![]);
+    assert!(matches!(
+        program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host),
+        Err(ReduceError::Invalid("pinned watch operation declaration"))
+    ));
+    assert!(host.watch.call_frames().is_empty());
 }

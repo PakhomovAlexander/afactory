@@ -92,6 +92,7 @@ fn pin(operation: &str, tokens: u64) -> ExecutionPolicy {
             boot_id: "fixture-boot".into(),
             boot_ms: 0,
             utc_upper_ms: NOW,
+            utc_lower_ms: NOW,
         },
         max_slew_ppm: 100_500,
         run_ceiling: Allowance {

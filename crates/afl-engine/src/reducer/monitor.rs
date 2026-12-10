@@ -11,13 +11,11 @@
 //!   preventing cache aliasing across quiet polls and preserving exactly-once
 //!   diff-epoch processing across crashes.
 
-use std::time::Duration;
-
 use serde_json::Value;
 
 use super::{
     Control, Error, Journal, Reducer, Result, State, Step,
-    clock::{RetentionCheckInput, check_retention_safety, effective_local_ppm},
+    clock::{RetentionCheckInput, check_retention_safety, effective_local_ppm, err_local},
     effects::dispatch_watch_call,
     execution::ClockEvidence,
     expression::boolean,
@@ -134,6 +132,7 @@ impl Reducer {
                             &now.boot_id,
                             anchor_boot_ns,
                             now.utc_upper_ms,
+                            now.utc_lower_ms,
                         )?
                     }
                 }
@@ -144,16 +143,11 @@ impl Reducer {
                     return completed_control(&epoch);
                 }
                 MonitorPhase::Phase1Idle => {
-                    let (now, utc_hi, remaining) = {
-                        let j = journal.as_ref().expect("verified execution journal");
-                        let exec = j.execution.as_ref().expect("verified execution");
-                        let (utc_hi, remaining) = exec.time_utc_hi()?;
-                        let now = exec.host.clock()?;
-                        (now, utc_hi, remaining)
-                    };
-
+                    let j = journal.as_mut().expect("verified execution journal");
+                    let exec = j.execution.as_ref().expect("verified execution");
+                    exec.time()?;
                     if let Some(schedule) = &epoch.next_poll_at
-                        && !poll_is_due(schedule, &now)
+                        && !poll_is_due(schedule, &exec.host.clock()?)
                     {
                         return Err(Error::WaitingMonitor(MonitorWait {
                             frame_key: monitor_frame,
@@ -163,41 +157,34 @@ impl Reducer {
                         }));
                     }
 
-                    // Enforce per-op NTP slew + err_remote retention safety when declared.
-                    {
-                        let j = journal.as_ref().expect("verified execution journal");
-                        let exec = j.execution.as_ref().expect("verified execution");
-                        if let Some(contract) = exec.host.clock_contract(watch_op) {
-                            let cursor_utc_ms = epoch
-                                .cursor_utc_ms
-                                .or(epoch.anchor_utc_ms)
-                                .ok_or(Error::Deadline)?;
-                            let timing = &watch["timing"];
-                            let active_bound_ms = watch_active_bound_ms(timing)?;
-                            let cancel_grace_ms = timing["cancel_grace_ms"].as_u64().unwrap_or(0);
-                            let rho_local_ppm = effective_local_ppm(exec.pin.max_slew_ppm, 0)?;
-                            check_retention_safety(&RetentionCheckInput {
-                                cursor_utc_ms,
-                                now_utc_hi_ms: utc_hi,
-                                active_bound_ms,
-                                suspend_timeout_ms: 0,
-                                poll_jitter_ms: every_ms,
-                                reconcile_grace_ms: cancel_grace_ms,
-                                rho_local_ppm,
-                                contract,
-                            })?;
-                        }
-                    }
-
-                    let poll_frame = FrameKey::new(format!(
-                        "{}#poll@{}",
-                        monitor_frame.as_str(),
-                        epoch.poll_count
-                    ))?;
-                    let watch_value = {
-                        let j = journal.as_mut().expect("verified execution journal");
-                        dispatch_watch_call(self, watch, state, &poll_frame, j)?
-                    };
+                    let contract = exec.host.clock_contract(watch_op);
+                    let max_slew_ppm = exec.pin.max_slew_ppm;
+                    let (watch_value, cursor_utc_ms) = dispatch_watch_call(
+                        self,
+                        watch,
+                        state,
+                        &monitor_frame,
+                        &epoch,
+                        j,
+                        |utc_hi, retries| {
+                            if let Some(contract) = contract {
+                                let timing = &watch["timing"];
+                                check_retention_safety(&RetentionCheckInput {
+                                    cursor_utc_ms: epoch.cursor_utc_ms.ok_or(Error::Deadline)?,
+                                    now_utc_hi_ms: utc_hi,
+                                    active_bound_ms: watch_active_bound_ms(timing, retries)?,
+                                    suspend_timeout_ms: 0,
+                                    poll_jitter_ms: every_ms,
+                                    reconcile_grace_ms: timing["cancel_grace_ms"]
+                                        .as_u64()
+                                        .unwrap_or(0),
+                                    rho_local_ppm: effective_local_ppm(max_slew_ppm, 0)?,
+                                    contract,
+                                })?;
+                            }
+                            Ok(())
+                        },
+                    )?;
                     let ev_bytes = canonical(&watch_value)?;
                     let digest = hash(&ev_bytes);
 
@@ -224,7 +211,7 @@ impl Reducer {
                                         epoch.poll_count,
                                         true,
                                         &digest,
-                                        now.utc_upper_ms,
+                                        cursor_utc_ms,
                                         None,
                                         Some((MonitorOutcome::Succeeded, None)),
                                     )?;
@@ -241,7 +228,7 @@ impl Reducer {
                                         epoch.poll_count,
                                         true,
                                         &digest,
-                                        now.utc_upper_ms,
+                                        cursor_utc_ms,
                                         None,
                                         Some((outcome, Some(&reason))),
                                     )?;
@@ -250,20 +237,22 @@ impl Reducer {
 
                                 let next_poll_index =
                                     epoch.poll_count.checked_add(1).ok_or(Error::Deadline)?;
+                                let j = journal.as_mut().expect("verified execution journal");
+                                let exec = j.execution.as_ref().expect("verified execution");
+                                exec.time()?;
                                 let next_at = compute_next_poll_at(
                                     &epoch,
                                     next_poll_index,
                                     every_ms,
-                                    remaining,
+                                    &exec.host.clock()?,
                                 )?;
-                                let j = journal.as_mut().expect("verified execution journal");
                                 j.store.commit_monitor_quiet_poll(
                                     j.run_id,
                                     &monitor_frame,
                                     epoch.poll_count,
                                     true,
                                     &digest,
-                                    now.utc_upper_ms,
+                                    cursor_utc_ms,
                                     Some(&next_at),
                                     None,
                                 )?;
@@ -276,7 +265,7 @@ impl Reducer {
                                     epoch.poll_count,
                                     epoch.diff_epoch,
                                     &digest,
-                                    now.utc_upper_ms,
+                                    cursor_utc_ms,
                                     &digest,
                                     &ev_bytes,
                                 )?;
@@ -290,7 +279,7 @@ impl Reducer {
                                 epoch.poll_count,
                                 epoch.diff_epoch,
                                 &digest,
-                                now.utc_upper_ms,
+                                cursor_utc_ms,
                                 &digest,
                                 &ev_bytes,
                             )?;
@@ -388,15 +377,15 @@ impl Reducer {
                         return Ok(outcome_to_control(outcome, reason));
                     }
 
-                    let remaining = {
-                        let j = journal.as_ref().expect("verified execution journal");
-                        let exec = j.execution.as_ref().expect("verified execution");
-                        let (_, remaining) = exec.time()?;
-                        remaining
-                    };
-                    let next_at =
-                        compute_next_poll_at(&epoch, epoch.poll_count, every_ms, remaining)?;
                     let j = journal.as_mut().expect("verified execution journal");
+                    let exec = j.execution.as_ref().expect("verified execution");
+                    exec.time()?;
+                    let next_at = compute_next_poll_at(
+                        &epoch,
+                        epoch.poll_count,
+                        every_ms,
+                        &exec.host.clock()?,
+                    )?;
                     j.store.complete_monitor_phase2(
                         j.run_id,
                         &monitor_frame,
@@ -475,11 +464,11 @@ fn outcome_to_control(outcome: MonitorOutcome, reason: String) -> Control {
     }
 }
 
-fn poll_is_due(schedule: &MonitorPollSchedule, now: &ClockEvidence) -> bool {
+pub(super) fn poll_is_due(schedule: &MonitorPollSchedule, now: &ClockEvidence) -> bool {
     if now.boot_id == schedule.boot_id {
         now.boot_ms.saturating_mul(1_000_000) >= schedule.next_poll_boot_ns
     } else {
-        now.utc_upper_ms >= schedule.next_poll_utc_ms
+        now.utc_lower_ms >= schedule.next_poll_utc_ms
     }
 }
 
@@ -489,7 +478,7 @@ fn compute_next_poll_at(
     epoch: &MonitorEpochState,
     next_poll_index: u64,
     every_ms: u64,
-    _remaining: Duration,
+    now: &ClockEvidence,
 ) -> Result<MonitorPollSchedule> {
     let boot_id = epoch
         .anchor_boot_id
@@ -501,7 +490,18 @@ fn compute_next_poll_at(
     let anchor_utc_ms = epoch
         .anchor_utc_ms
         .ok_or(Error::Invalid("monitor anchor_utc_ms"))?;
+    let elapsed_ms = if now.boot_id == boot_id {
+        now.boot_ms
+            .checked_sub(anchor_boot_ns / 1_000_000)
+            .ok_or(Error::Deadline)?
+    } else {
+        now.utc_upper_ms.saturating_sub(anchor_utc_ms).max(0) as u64
+    };
+    let future_index = (elapsed_ms / every_ms)
+        .checked_add(1)
+        .ok_or(Error::Deadline)?;
     let offset_ms = next_poll_index
+        .max(future_index)
         .checked_mul(every_ms)
         .ok_or(Error::Deadline)?;
     let offset_ns = offset_ms.checked_mul(1_000_000).ok_or(Error::Deadline)?;
@@ -519,12 +519,34 @@ fn compute_next_poll_at(
     })
 }
 
-fn watch_active_bound_ms(timing: &Value) -> Result<u64> {
+pub(super) fn retry_poll_at(
+    now: &ClockEvidence,
+    delay_ms: u64,
+    max_slew_ppm: u32,
+) -> Result<MonitorPollSchedule> {
+    let utc_delay = delay_ms
+        .checked_add(err_local(delay_ms, effective_local_ppm(max_slew_ppm, 0)?)?)
+        .and_then(|delay| i64::try_from(delay).ok())
+        .ok_or(Error::Deadline)?;
+    Ok(MonitorPollSchedule {
+        boot_id: now.boot_id.clone(),
+        next_poll_boot_ns: now
+            .boot_ms
+            .checked_add(delay_ms)
+            .and_then(|ms| ms.checked_mul(1_000_000))
+            .ok_or(Error::Deadline)?,
+        next_poll_utc_ms: now
+            .utc_upper_ms
+            .checked_add(utc_delay)
+            .ok_or(Error::Deadline)?,
+    })
+}
+
+fn watch_active_bound_ms(timing: &Value, retries: u64) -> Result<u64> {
     let timeout_ms = timing["timeout_ms"]
         .as_u64()
         .filter(|ms| *ms > 0)
         .ok_or(Error::Invalid("watch timeout_ms"))?;
-    let retries = timing["retries"].as_u64().unwrap_or(0);
     let retry_backoff_ms = timing["retry_backoff_ms"].as_u64().unwrap_or(0);
     let cancel_grace_ms = timing["cancel_grace_ms"].as_u64().unwrap_or(0);
     let attempts = retries.checked_add(1).ok_or(Error::Deadline)?;

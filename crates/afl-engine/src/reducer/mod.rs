@@ -46,6 +46,10 @@ pub enum Error {
     Unavailable(String),
     #[error("AFL program, closure or input differs from the stored run pin")]
     PinMismatch,
+    #[error("AFL settlement observation unavailable for {0}")]
+    SettlementUnavailable(String),
+    #[error("AFL monitor watch failed at {0}")]
+    WatchReadFailed(String),
     #[error("AFL call outcome is unresolved at {0}")]
     UnknownOutcome(String),
     #[error("AFL dispatch at {frame} has no confirmed outcome: {source}")]
