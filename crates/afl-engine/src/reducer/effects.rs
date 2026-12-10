@@ -861,3 +861,137 @@ pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
         _ => return Err(invalid),
     })
 }
+
+/// Dispatches (or replays from durable `effects`) a single Phase-1 monitor `watch` call
+/// keyed on `poll_frame` (`<monitor>#poll@<poll_count>`).
+pub(super) fn dispatch_watch_call(
+    reducer: &Reducer,
+    watch: &Value,
+    state: &State,
+    poll_frame: &FrameKey,
+    journal: &mut Journal<'_, '_>,
+) -> Result<Value> {
+    let operation = string(&watch["operation"])?;
+    let Journal {
+        store,
+        execution: Some(exec),
+        ..
+    } = journal
+    else {
+        return Err(Error::AdapterUnavailable(operation.into()));
+    };
+
+    let pin = exec
+        .pin
+        .operations
+        .get(operation)
+        .ok_or_else(|| Error::AdapterUnavailable(operation.into()))?;
+    if pin.kind != DispatchKind::Local
+        || pin.authority_instance_id.is_empty()
+        || !af_contracts::is_digest(&pin.adapter_digest)
+    {
+        return Err(Error::Invalid("pinned watch operation declaration"));
+    }
+    let timeout_ms = watch["timing"]["timeout_ms"]
+        .as_u64()
+        .filter(|ms| *ms > 0)
+        .ok_or(Error::Invalid("watch timeout"))?;
+
+    let arguments = reducer.values(&watch["arguments"], state)?;
+    let mut call = Call {
+        frame: poll_frame,
+        operation,
+        arguments: &arguments,
+        provider: None,
+        pin,
+        timeout: Duration::from_millis(timeout_ms),
+        cancellation: exec.host.cancellation(),
+        tools: &[],
+        memory_bindings: Vec::new(),
+        memory_snapshots: Vec::new(),
+        read_only: true,
+        result_type: &watch["return_type"],
+    };
+
+    let (adapter, declaration) = exec.host.adapter(&call)?;
+    if declaration != call.pin {
+        return Err(Error::Invalid(
+            "live adapter differs from pinned declaration",
+        ));
+    }
+
+    let key = operation_key(exec, poll_frame, operation, call.pin)?;
+    let effect_id = key.effect_id.clone();
+    let consumer = consumer(&call, &watch["arguments"], exec, None)?;
+    let effect = EffectRequest {
+        key,
+        run_id: exec.run.run_id.clone(),
+        frame: poll_frame.clone(),
+        idempotency_key: effect_id,
+        consumer: (&consumer.binding(&exec.run)?).into(),
+    };
+    let budget = AttemptBudget {
+        attempt: call.pin.ceiling,
+        run: exec.run_ceiling,
+    };
+
+    let reserve = exec.with_admission(|_, _| Ok(store.reserve_operation(&effect, budget)?))?;
+    if let Reservation::Replay(EffectState::Completed(bytes)) = reserve {
+        let value: Value = serde_json::from_slice(&bytes)?;
+        bindable(&watch["return_type"], &value)?;
+        return Ok(value);
+    }
+
+    exec.authorize(&call)?;
+    let launch = exec.with_admission(|_, remaining| {
+        call.timeout = call.timeout.min(remaining);
+        if store.launch_recorded(&effect.key)? {
+            return Ok(false);
+        }
+        Ok(store.claim_launch(&effect.key)?)
+    })?;
+
+    let (value, usage) = if launch {
+        exec.with_admission(|_, remaining| {
+            exec.authorize(&call)?;
+            call.timeout = call.timeout.min(remaining);
+            Ok(())
+        })?;
+        match adapter.dispatch_with_usage(&call, &effect) {
+            Ok(value) => value,
+            Err(source) => {
+                store.note_unknown(&effect.key)?;
+                return Err(Error::UncertainDispatch {
+                    frame: poll_frame.as_str().into(),
+                    source: Box::new(source),
+                });
+            }
+        }
+    } else {
+        if let Some((_, EffectState::Completed(bytes))) = store.effect(&effect.key)? {
+            let value: Value = serde_json::from_slice(&bytes)?;
+            bindable(&watch["return_type"], &value)?;
+            return Ok(value);
+        }
+        match adapter.reconcile(&call, &effect)? {
+            Observation::Completed(value) => (value, None),
+            Observation::Unknown => {
+                store.note_unknown(&effect.key)?;
+                if let Some((_, EffectState::Completed(bytes))) = store.effect(&effect.key)? {
+                    let value: Value = serde_json::from_slice(&bytes)?;
+                    bindable(&watch["return_type"], &value)?;
+                    return Ok(value);
+                }
+                return Err(Error::UnknownOutcome(poll_frame.as_str().into()));
+            }
+        }
+    };
+
+    if let Err(err) = bindable(&watch["return_type"], &value) {
+        store.note_unknown(&effect.key)?;
+        return Err(err);
+    }
+    let bytes = canonical(&value)?;
+    store.complete_operation(&effect, bytes, usage)?;
+    Ok(value)
+}

@@ -22,11 +22,7 @@ fn quickstart_and_all_blueprints_parse() {
         (
             PODCAST,
             "produce_podcast_episode",
-            &[
-                DeferredFeature::Monitor,
-                DeferredFeature::Grant,
-                DeferredFeature::HookEvent,
-            ][..],
+            &[DeferredFeature::Grant, DeferredFeature::HookEvent][..],
         ),
         (
             PARQUET,

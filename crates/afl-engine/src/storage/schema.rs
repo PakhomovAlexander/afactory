@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AFL\0");
-const VERSION: i32 = 23;
+const VERSION: i32 = 24;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DECISIONS: &str = "CREATE TABLE decisions (
@@ -80,6 +80,28 @@ const MEMORY_STORE: &str = "CREATE TABLE memory_store (
         PRIMARY KEY (kind, scope_key, memory_name, run_key, seq, entry_key)
     ) STRICT, WITHOUT ROWID";
 
+const MONITOR_EPOCHS: &str = "CREATE TABLE monitor_epochs (
+        run_id TEXT NOT NULL REFERENCES runs,
+        frame_key TEXT NOT NULL CHECK (substr(frame_key, 1, 4) = 'fk1:' AND length(frame_key) > 4),
+        mode TEXT NOT NULL CHECK (mode IN ('on_diff', 'on_tick')),
+        phase TEXT NOT NULL CHECK (phase IN ('phase1_idle', 'phase2_running', 'completed')),
+        poll_count INTEGER NOT NULL CHECK (poll_count >= 0),
+        diff_epoch INTEGER NOT NULL CHECK (diff_epoch >= 0),
+        has_baseline INTEGER NOT NULL CHECK (has_baseline IN (0, 1)),
+        last_poll_digest TEXT,
+        ev_payload_ref TEXT,
+        ev_payload BLOB CHECK (ev_payload IS NULL OR length(ev_payload) > 0),
+        anchor_boot_id TEXT,
+        anchor_boot_ns INTEGER CHECK (anchor_boot_ns IS NULL OR anchor_boot_ns >= 0),
+        anchor_utc_ms INTEGER,
+        next_poll_boot_id TEXT,
+        next_poll_boot_ns INTEGER CHECK (next_poll_boot_ns IS NULL OR next_poll_boot_ns >= 0),
+        next_poll_utc_ms INTEGER,
+        outcome TEXT CHECK (outcome IS NULL OR outcome IN ('succeeded', 'cancelled', 'escalated')),
+        outcome_reason TEXT,
+        PRIMARY KEY (run_id, frame_key)
+    ) STRICT, WITHOUT ROWID";
+
 const DECISION_USE_INDEX: &str =
     "CREATE UNIQUE INDEX decision_use ON decision_uses (run_id, frame_key, step_id, nonce)";
 const EFFECT_RECEIPT_INDEX: &str =
@@ -87,7 +109,7 @@ const EFFECT_RECEIPT_INDEX: &str =
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE store_identity (
-        format TEXT PRIMARY KEY CHECK (format = 'afl/store@23')
+        format TEXT PRIMARY KEY CHECK (format = 'afl/store@24')
     ) STRICT, WITHOUT ROWID",
     "CREATE TABLE runs (
         run_id TEXT PRIMARY KEY CHECK (length(run_id) > 0),
@@ -121,6 +143,7 @@ const SCHEMA: &[&str] = &[
     DECISION_USE_INDEX,
     EFFECT_RECEIPT_INDEX,
     MEMORY_STORE,
+    MONITOR_EPOCHS,
 ];
 
 fn connect(path: &Path, flags: OpenFlags) -> Result<Connection> {
@@ -745,7 +768,7 @@ mod compatibility {
     }
 
     #[test]
-    fn fresh_store_initializes_as_current_v23_and_replays_cleanly() {
+    fn fresh_store_initializes_as_current_v24_and_replays_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("current.sqlite");
         let mut store = Store::create(&path).unwrap();

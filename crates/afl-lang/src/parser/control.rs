@@ -119,7 +119,6 @@ impl<'s> Parser<'s> {
             }
             "monitor" => {
                 self.bump();
-                self.defer(keyword.span, DeferredFeature::Monitor);
                 StatementKind::Monitor(self.monitor()?)
             }
             _ => return Err(self.expected("a statement")),
@@ -178,7 +177,7 @@ impl<'s> Parser<'s> {
             let comma = self.eat(Comma);
             if self.at(Newline) {
                 self.newlines();
-            } else if !(comma && self.property_ahead()) {
+            } else if !(comma && self.property_ahead() || self.at(RBrace)) {
                 return Err(self.expected("a newline after monitor properties"));
             }
         }

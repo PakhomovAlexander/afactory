@@ -11,6 +11,10 @@ use af_connector::{Connector, Invocation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub use super::clock::{
+    ClockContract, MIN_LINUX_SLEW_PPM, RetentionCheckInput, RetentionReport,
+    check_retention_safety, effective_local_ppm, err_local, err_remote,
+};
 use super::{Error, Program, Result};
 pub use crate::storage::Allowance;
 use crate::{
@@ -297,6 +301,20 @@ pub trait Host {
     fn memory_snapshot_limit(&self, _call: &Call<'_>) -> usize {
         1024 * 1024
     }
+
+    /// Optional per-operation remote clock contract for NTP slew + `err_remote` retention bounds.
+    fn clock_contract(&self, _operation: &str) -> Option<ClockContract> {
+        None
+    }
+
+    /// Optional external `until:` predicate override for monitor quiet polls and Phase-2 exits.
+    fn monitor_until_external(
+        &self,
+        _monitor_path: &str,
+        _poll_count: u64,
+    ) -> Result<Option<bool>> {
+        Ok(None)
+    }
 }
 
 pub struct PublicationCall<'a> {
@@ -502,9 +520,9 @@ impl Execution<'_> {
         if origin.boot_id.is_empty() || origin.boot_id != now.boot_id || origin.utc_upper_ms < 0 {
             return Err(Error::Deadline);
         }
-        let adjustment =
-            (u128::from(elapsed) * u128::from(self.pin.max_slew_ppm)).div_ceil(1_000_000);
-        let projected = i64::try_from(u128::from(elapsed) + adjustment)
+        let rho_local = effective_local_ppm(self.pin.max_slew_ppm, 0)?;
+        let adjustment = err_local(elapsed, rho_local)?;
+        let projected = i64::try_from(u128::from(elapsed) + u128::from(adjustment))
             .ok()
             .and_then(|elapsed| origin.utc_upper_ms.checked_add(elapsed))
             .ok_or(Error::Deadline)?;

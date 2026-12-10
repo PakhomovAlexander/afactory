@@ -14,6 +14,7 @@ pub mod decision_archive;
 mod expression;
 mod memory;
 mod model;
+mod monitor;
 pub mod package;
 mod steps;
 pub mod trust;
