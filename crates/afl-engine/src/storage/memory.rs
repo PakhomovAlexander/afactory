@@ -440,8 +440,9 @@ impl Store {
         Ok(entries)
     }
 
-    /// Returns all entries of an `EventLog<T>` Memory table ordered deterministically
-    /// by `(join_barrier_epoch, canonical_frame_key, local_seq, seq)`.
+    /// Returns all entries of an `EventLog<T>` Memory table in linearizable
+    /// committed `seq` order (concurrent barrier commits already assign `seq` in
+    /// canonical `(join_barrier_epoch, canonical_frame_key, local_seq)` order).
     pub fn memory_event_log_ordered(
         &self,
         scope: &MemoryScopeKey,
@@ -452,7 +453,7 @@ impl Store {
             "SELECT seq, join_barrier_epoch, canonical_frame_key, local_seq, value
              FROM memory_store
              WHERE kind = 'event_log' AND scope_key = ?1 AND memory_name = ?2 AND run_key = ''
-             ORDER BY join_barrier_epoch ASC, canonical_frame_key ASC, local_seq ASC, seq ASC",
+             ORDER BY seq ASC",
         )?;
         let rows = stmt.query_map(params![scope.as_str(), memory_name], decode_event)?;
         let mut entries = Vec::new();

@@ -124,6 +124,20 @@ impl Type {
             _ => false,
         }
     }
+
+    pub(crate) fn contains_entry_handle(&self) -> bool {
+        match self {
+            Self::Scalar(name) => name == "EntryHandle",
+            Self::List(item) | Self::Optional(item) => item.contains_entry_handle(),
+            Self::Tuple(items) | Self::Union(items) => {
+                items.iter().any(Self::contains_entry_handle)
+            }
+            Self::Record(fields) | Self::Schema(_, fields) => {
+                fields.values().any(Self::contains_entry_handle)
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -159,6 +173,8 @@ pub struct Value {
     pub(crate) traps: bool,
     #[serde(skip)]
     pub(crate) key_provenance: KeyProvenance,
+    #[serde(skip)]
+    pub(crate) escaped_entry_handle: bool,
 }
 
 impl Value {
@@ -173,6 +189,16 @@ impl Value {
             receipt: None,
             traps: false,
             key_provenance: KeyProvenance::None,
+            escaped_entry_handle: false,
+        }
+    }
+
+    pub(crate) fn mark_escaped_entry_handles(&mut self) {
+        if self.ty.contains_entry_handle() {
+            self.escaped_entry_handle = true;
+        }
+        for field in self.fields.values_mut() {
+            field.mark_escaped_entry_handles();
         }
     }
 
@@ -189,6 +215,7 @@ impl Value {
         let expression = json!({"record": fields.iter().map(|(name, value)| (name, &value.expression)).collect::<BTreeMap<_, _>>()});
         let mut value = Self::new(ty, trust, expression);
         value.traps = fields.values().any(|value| value.traps);
+        value.escaped_entry_handle = fields.values().any(|value| value.escaped_entry_handle);
         value.fields = fields;
         value
     }

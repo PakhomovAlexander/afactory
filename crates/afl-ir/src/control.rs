@@ -63,6 +63,13 @@ impl<'s> Compiler<'s> {
                             "let cannot copy a receipt or authority handle",
                         ));
                     }
+                    if value.escaped_entry_handle {
+                        return Err(error(
+                            "E0407",
+                            stmt.span,
+                            "arm-local EntryHandle cannot escape its concurrent arm",
+                        ));
+                    }
                     let path = join(prefix, name.kind);
                     self.emit(&path, "let", json!(value), stmt.span)?;
                     let value = under_pc(value, scope.pc).reference(&path);
@@ -289,6 +296,13 @@ impl<'s> Compiler<'s> {
                         "a block cannot export an authority handle",
                     ));
                 }
+                if value.escaped_entry_handle {
+                    return Err(error(
+                        "E0407",
+                        exit.span,
+                        "arm-local EntryHandle cannot escape its concurrent arm",
+                    ));
+                }
                 let op = if matches!(exit.kind, Exit::Yield(_)) {
                     "yield"
                 } else {
@@ -305,6 +319,13 @@ impl<'s> Compiler<'s> {
                         "E0305",
                         exit.span,
                         "revise exit state differs from initial state type",
+                    ));
+                }
+                if value.escaped_entry_handle {
+                    return Err(error(
+                        "E0407",
+                        exit.span,
+                        "arm-local EntryHandle cannot escape its concurrent arm",
                     ));
                 }
                 let op = if matches!(exit.kind, Exit::Continue(_)) {
@@ -640,6 +661,7 @@ impl<'s> Compiler<'s> {
                     "parallel arm cannot export an authority handle",
                 ));
             }
+            value.mark_escaped_entry_handles();
             let grace = arm
                 .kind
                 .optional
@@ -706,6 +728,13 @@ impl<'s> Compiler<'s> {
                 "E0305",
                 span,
                 "revise initial state must be a record without receipts",
+            ));
+        }
+        if initial.escaped_entry_handle {
+            return Err(error(
+                "E0407",
+                span,
+                "arm-local EntryHandle cannot escape its concurrent arm",
             ));
         }
         let (count, max) =
@@ -906,6 +935,13 @@ impl<'s> Compiler<'s> {
             Value::new(Type::list(item_type), trust, Json::Null)
         };
         if concurrent {
+            if value.ty.contains_entry_handle() {
+                return Err(error(
+                    "E0407",
+                    body.span,
+                    "concurrent for_each cannot export an arm-local EntryHandle",
+                ));
+            }
             crate::memory::check_concurrent_loop_accesses(&nested.memory_accesses)?;
             crate::memory::check_concurrent_loop_hook_accesses(
                 &nested.memory_accesses,
@@ -1034,7 +1070,9 @@ fn merge_values(prior: Option<Value>, value: Value, span: Span) -> Result<Value>
     let ty = unify(&prior.ty, &value.ty)
         .ok_or_else(|| error("E0201", span, "arm result types differ"))?;
     // A join forgets branch-local refinements and recomputes projections from the joined type.
-    Ok(Value::new(ty, prior.trust.meet(value.trust), Json::Null))
+    let mut merged = Value::new(ty, prior.trust.meet(value.trust), Json::Null);
+    merged.escaped_entry_handle = prior.escaped_entry_handle || value.escaped_entry_handle;
+    Ok(merged)
 }
 
 #[derive(Default)]

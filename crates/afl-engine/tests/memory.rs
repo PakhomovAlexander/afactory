@@ -600,7 +600,7 @@ workflow entity_mem {
 #[test]
 fn crash_before_join_replay_and_nested_barrier_preserve_local_seq_and_entry_handle() {
     let source = r#"afl 1
-subflow interleaved() -> EntryHandle {
+subflow interleaved() -> Bool {
   limits {
     max_active_wall: 10m
     max_wall: 10m
@@ -615,7 +615,8 @@ subflow interleaved() -> EntryHandle {
   }
   step e = call log.append_entry(idempotency_key: frame_key(), entry: "first", timeout: 1m)
   step p = call kv.put(key: frame_key(), value: "second", timeout: 1m)
-  emit e.handle
+  let _local_handle = e.handle
+  emit true
 }
 
 workflow interleaved_replay {
@@ -639,8 +640,7 @@ workflow interleaved_replay {
     }
   }
   outputs {
-    handle_a: par.a
-    handle_b: par.b.x.handle
+    ok: par.a
   }
 }
 "#;
@@ -648,7 +648,7 @@ workflow interleaved_replay {
     let program = compile(dir.path(), source);
     let run_id = "run-interleaved-replay";
 
-    // 1. Full run to capture pre-crash checkpoints and expected EntryHandles.
+    // 1. Full run to capture pre-crash checkpoints and expected committed entries.
     let path1 = dir.path().join("store1.sqlite");
     let mut store1 = Store::create(&path1).unwrap();
     let Outcome::Succeeded(out1) = program
@@ -657,32 +657,30 @@ workflow interleaved_replay {
     else {
         panic!("expected full run to succeed");
     };
-    let handle_a = out1["handle_a"].as_str().unwrap().to_string();
-    let handle_b = out1["handle_b"].as_str().unwrap().to_string();
+    assert_eq!(out1, json!({"ok": true}));
 
-    // Verify nested barrier promotion preserved handle_b on the full run.
+    // Verify nested barrier promotion preserved canonical (epoch, frame_key, local_seq) on full run.
     let scope = MemoryScopeKey::for_run(run_id).unwrap();
     let entries1 = store1.memory_event_log_ordered(&scope, "log").unwrap();
     assert_eq!(entries1.len(), 2);
-    let handles1: Vec<String> = entries1
+    let handles1: Vec<(u64, String, u64, Vec<u8>)> = entries1
         .iter()
         .map(|e| {
-            format!(
-                "{}:{}:{}",
+            (
                 e.join_barrier_epoch,
-                e.canonical_frame_key.as_str(),
-                e.local_seq
+                e.canonical_frame_key.as_str().to_string(),
+                e.local_seq,
+                e.payload.clone(),
             )
         })
         .collect();
-    assert!(
-        handles1.contains(&handle_a),
-        "full run missing handle_a {handle_a} in {handles1:?}"
-    );
-    assert!(
-        handles1.contains(&handle_b),
-        "full run missing handle_b {handle_b} in {handles1:?}"
-    );
+    // Both entries ("first" from arm `a` and "nested-append" from nested arm `b.x`) committed.
+    let payloads1: Vec<&str> = entries1
+        .iter()
+        .map(|e| std::str::from_utf8(&e.payload).unwrap())
+        .collect();
+    assert!(payloads1.contains(&r#""first""#));
+    assert!(payloads1.contains(&r#""nested-append""#));
 
     // 2. Simulate crash after arm `a` (which interleaved append(local_seq=0) then put(local_seq=1))
     //    was checkpointed, before arm `b` or the join barrier committed.
@@ -703,29 +701,24 @@ workflow interleaved_replay {
     let Outcome::Succeeded(out2) = program.resume(&mut store2, run_id).unwrap() else {
         panic!("expected resumed run to succeed");
     };
-    assert_eq!(out2["handle_a"], handle_a);
-    assert_eq!(out2["handle_b"], handle_b);
+    assert_eq!(out2, json!({"ok": true}));
 
     let entries2 = store2.memory_event_log_ordered(&scope, "log").unwrap();
     assert_eq!(entries2.len(), 2);
-    let handles2: Vec<String> = entries2
+    let handles2: Vec<(u64, String, u64, Vec<u8>)> = entries2
         .iter()
         .map(|e| {
-            format!(
-                "{}:{}:{}",
+            (
                 e.join_barrier_epoch,
-                e.canonical_frame_key.as_str(),
-                e.local_seq
+                e.canonical_frame_key.as_str().to_string(),
+                e.local_seq,
+                e.payload.clone(),
             )
         })
         .collect();
-    assert!(
-        handles2.contains(&handle_a),
-        "replayed run mutated handle_a: expected {handle_a} in {handles2:?}"
-    );
-    assert!(
-        handles2.contains(&handle_b),
-        "replayed run mutated handle_b: expected {handle_b} in {handles2:?}"
+    assert_eq!(
+        handles2, handles1,
+        "replayed run mutated committed (epoch, frame_key, local_seq) entries"
     );
 }
 
@@ -785,4 +778,145 @@ workflow concurrent_put_then_get {
             "val_b": {"some": "beta"},
         }))
     );
+}
+
+#[test]
+fn memory_event_log_ordered_preserves_committed_seq_across_sequential_barriers_and_runs() {
+    let (_dir, _path, mut store) = open_store_with_runs(&["run-1", "run-2"]);
+    let scope = MemoryScopeKey::for_entity("org-1", br#""shared-log""#).unwrap();
+
+    // 1. Sequential appends in reverse lexicographical frame-key order (`z` then `a`),
+    //    both with join_barrier_epoch = 0.
+    let s1 = store
+        .memory_event_log_append(&EventLogAppend {
+            run_id: "run-1",
+            scope: &scope,
+            memory_name: "events",
+            idempotency_key: "fk1:z#0",
+            join_barrier_epoch: 0,
+            canonical_frame_key: &FrameKey::new("fk1:z").unwrap(),
+            local_seq: 0,
+            payload: br#""seq-z""#.as_slice(),
+        })
+        .unwrap();
+    let s2 = store
+        .memory_event_log_append(&EventLogAppend {
+            run_id: "run-1",
+            scope: &scope,
+            memory_name: "events",
+            idempotency_key: "fk1:a#0",
+            join_barrier_epoch: 0,
+            canonical_frame_key: &FrameKey::new("fk1:a").unwrap(),
+            local_seq: 0,
+            payload: br#""seq-a""#.as_slice(),
+        })
+        .unwrap();
+    assert_eq!((s1.seq, s2.seq), (1, 2));
+
+    // 2. Concurrent barrier commit (outbox inputs reversed: arm_b before arm_a).
+    //    Commit assigns seq 3 -> arm_a, seq 4 -> arm_b.
+    let barrier1 = store
+        .commit_memory_barrier(&BarrierOutbox {
+            kv_puts: vec![],
+            event_appends: vec![
+                BarrierEventAppend {
+                    run_id: "run-1".into(),
+                    scope: scope.clone(),
+                    memory_name: "events".into(),
+                    idempotency_key: "fk1:par/arm_b#0".into(),
+                    join_barrier_epoch: 1,
+                    canonical_frame_key: FrameKey::new("fk1:par/arm_b").unwrap(),
+                    local_seq: 0,
+                    payload: br#""r1-bar-b""#.to_vec(),
+                },
+                BarrierEventAppend {
+                    run_id: "run-1".into(),
+                    scope: scope.clone(),
+                    memory_name: "events".into(),
+                    idempotency_key: "fk1:par/arm_a#0".into(),
+                    join_barrier_epoch: 1,
+                    canonical_frame_key: FrameKey::new("fk1:par/arm_a").unwrap(),
+                    local_seq: 0,
+                    payload: br#""r1-bar-a""#.to_vec(),
+                },
+            ],
+        })
+        .unwrap();
+    assert_eq!(
+        barrier1.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+
+    // 3. Post-barrier sequential append from run-1 (epoch 0 again, after epoch 1 barrier!).
+    let s5 = store
+        .memory_event_log_append(&EventLogAppend {
+            run_id: "run-1",
+            scope: &scope,
+            memory_name: "events",
+            idempotency_key: "fk1:b#0",
+            join_barrier_epoch: 0,
+            canonical_frame_key: &FrameKey::new("fk1:b").unwrap(),
+            local_seq: 0,
+            payload: br#""r1-post-seq-b""#.as_slice(),
+        })
+        .unwrap();
+    assert_eq!(s5.seq, 5);
+
+    // 4. Second run sharing the same entity log: sequential append then barrier commit.
+    let s6 = store
+        .memory_event_log_append(&EventLogAppend {
+            run_id: "run-2",
+            scope: &scope,
+            memory_name: "events",
+            idempotency_key: "fk1:a#0",
+            join_barrier_epoch: 0,
+            canonical_frame_key: &FrameKey::new("fk1:a").unwrap(),
+            local_seq: 0,
+            payload: br#""r2-seq-a""#.as_slice(),
+        })
+        .unwrap();
+    assert_eq!(s6.seq, 6);
+    let barrier2 = store
+        .commit_memory_barrier(&BarrierOutbox {
+            kv_puts: vec![],
+            event_appends: vec![BarrierEventAppend {
+                run_id: "run-2".into(),
+                scope: scope.clone(),
+                memory_name: "events".into(),
+                idempotency_key: "fk1:par/arm_a#0".into(),
+                join_barrier_epoch: 1,
+                canonical_frame_key: FrameKey::new("fk1:par/arm_a").unwrap(),
+                local_seq: 0,
+                payload: br#""r2-bar-a""#.to_vec(),
+            }],
+        })
+        .unwrap();
+    assert_eq!(barrier2[0].seq, 7);
+
+    let ordered = store.memory_event_log_ordered(&scope, "events").unwrap();
+    let ordered_seqs: Vec<u64> = ordered.iter().map(|e| e.seq).collect();
+    let ordered_payloads: Vec<&str> = ordered
+        .iter()
+        .map(|e| std::str::from_utf8(&e.payload).unwrap())
+        .collect();
+    assert_eq!(ordered_seqs, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(
+        ordered_payloads,
+        vec![
+            r#""seq-z""#,
+            r#""seq-a""#,
+            r#""r1-bar-a""#,
+            r#""r1-bar-b""#,
+            r#""r1-post-seq-b""#,
+            r#""r2-seq-a""#,
+            r#""r2-bar-a""#,
+        ]
+    );
+
+    // memory_event_log_recent returns the last N entries in chronological seq ASC order,
+    // matching memory_event_log_ordered exactly for the full log and for any suffix.
+    let recent_all = store.memory_event_log_recent(&scope, "events", 10).unwrap();
+    assert_eq!(recent_all, ordered);
+    let recent_tail = store.memory_event_log_recent(&scope, "events", 3).unwrap();
+    assert_eq!(recent_tail, ordered[4..]);
 }

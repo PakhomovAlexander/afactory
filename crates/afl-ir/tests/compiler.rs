@@ -515,11 +515,149 @@ workflow rw_foreach_par {
   step loop = for_each item in in.items with (max_items: 4, parallel: 2) {
     step r = call log.recent(limit: 1, timeout: 1m)
     step w = call log.append_entry(idempotency_key: frame_key(), entry: item, timeout: 1m)
-    yield w.handle
+    yield item
   }
 }
 "#,
         "E0407",
+    );
+    // 9b. Exporting a concurrent arm-local EntryHandle across its arm boundary -> E0407
+    // (direct yield, record/list/tuple wrappers, and parallel arm outputs/lets/subflows).
+    for yield_expr in [
+        "w.handle",
+        "{ h: w.handle }",
+        "[w.handle]",
+        "(w.handle, item)",
+    ] {
+        reject(
+            &format!(
+                r#"afl 1
+workflow foreach_escape_handle {{
+  inputs {{ items: List<Text> }}
+  limits {{
+    max_active_wall: 1h
+    max_wall: 2h
+  }}
+  memory log : EventLog<Text> {{
+    scope: run
+    min_trust: Untrusted
+  }}
+  step loop = for_each item in in.items with (max_items: 4, parallel: 2) {{
+    step w = call log.append_entry(idempotency_key: frame_key(), entry: item, timeout: 1m)
+    yield {yield_expr}
+  }}
+}}
+"#
+            ),
+            "E0407",
+        );
+    }
+    reject(
+        r#"afl 1
+workflow parallel_escape_handle_output {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call log.append_entry(idempotency_key: frame_key(), entry: "a", timeout: 1m)
+    b: call log.append_entry(idempotency_key: frame_key(), entry: "b", timeout: 1m)
+  }
+  outputs {
+    h: par.a.handle
+  }
+}
+"#,
+        "E0407",
+    );
+    reject(
+        r#"afl 1
+workflow parallel_escape_handle_let {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call log.append_entry(idempotency_key: frame_key(), entry: "a", timeout: 1m)
+    b: call log.append_entry(idempotency_key: frame_key(), entry: "b", timeout: 1m)
+  }
+  let escaped = par.a
+}
+"#,
+        "E0407",
+    );
+    reject(
+        r#"afl 1
+subflow append_and_return() -> EntryHandle {
+  limits {
+    max_active_wall: 10m
+    max_wall: 10m
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step w = call log.append_entry(idempotency_key: frame_key(), entry: "a", timeout: 1m)
+  emit w.handle
+}
+
+workflow parallel_escape_subflow_handle {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call append_and_return()
+    b: call log.append_entry(idempotency_key: frame_key(), entry: "b", timeout: 1m)
+  }
+  outputs {
+    h: par.a
+  }
+}
+"#,
+        "E0407",
+    );
+    // Sibling non-handle arm outputs remain readable even when another arm appends to EventLog.
+    verify(
+        r#"afl 1
+subflow ok_arm() -> Text {
+  limits {
+    max_active_wall: 10m
+    max_wall: 10m
+  }
+  emit "ok"
+}
+
+workflow parallel_sibling_output_ok {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call log.append_entry(idempotency_key: frame_key(), entry: "a", timeout: 1m)
+    b: call ok_arm()
+  }
+  outputs {
+    b: par.b
+  }
+}
+"#,
     );
     reject(
         r#"afl 1

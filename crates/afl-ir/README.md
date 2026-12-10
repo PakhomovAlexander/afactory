@@ -204,7 +204,7 @@ compiled IR under those constraints.
 
 ## Compiler output
 
-Compile writes an [`afl/compilation@2` document](../../schemas/afl-compilation-v2.json)
+Compile writes an [`afl/compilation@3` document](../../schemas/afl-compilation-v3.json)
 with `ir`, `source_map`, exact `source` text, the package `closure` and its
 `closure_digest`, and base64-encoded `package_files`. The package files contain
 the exact transitive descriptors and referenced artifacts. Check and validate

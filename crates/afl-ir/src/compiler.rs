@@ -514,6 +514,13 @@ impl<'s> Compiler<'s> {
                     "workflow outputs cannot export authority handles",
                 ));
             }
+            if values.escaped_entry_handle || values.ty.contains_entry_handle() {
+                return Err(error(
+                    "E0407",
+                    outputs.span,
+                    "workflow outputs cannot export an arm-local EntryHandle",
+                ));
+            }
             let values: Vec<_> = values
                 .fields
                 .into_iter()
