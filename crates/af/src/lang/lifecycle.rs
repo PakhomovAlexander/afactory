@@ -266,8 +266,12 @@ impl State {
         Ok(Self(path))
     }
 
+    fn store_path(&self) -> PathBuf {
+        self.0.join("runs.sqlite")
+    }
+
     fn store(&self, create: bool) -> Result<Store> {
-        let path = self.0.join("runs.sqlite");
+        let path = self.store_path();
         if create && !path.exists() {
             match Store::create(&path) {
                 Ok(store) => return Ok(store),
@@ -809,6 +813,20 @@ fn terminal<'a>(store: &Store, context: &'a RunContext) -> Result<Option<Status<
 }
 
 fn advance<'a>(
+    state: &State,
+    store: &mut Store,
+    context: &'a RunContext,
+    pin: &LoadedPin,
+    inputs: &Inputs,
+    host: &host::Host,
+    response: Option<(&DecisionKey, DecisionResponse)>,
+) -> Result<Status<'a>> {
+    let status = advance_transition(state, store, context, pin, inputs, host, response)?;
+    super::otlp::maybe_export_run_from_env(&state.store_path(), store, &context.run_id);
+    Ok(status)
+}
+
+fn advance_transition<'a>(
     state: &State,
     store: &mut Store,
     context: &'a RunContext,

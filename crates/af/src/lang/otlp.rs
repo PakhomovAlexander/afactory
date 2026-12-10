@@ -29,7 +29,6 @@ pub(crate) enum SpanKindTag {
     Step,
     Barrier,
     Decision,
-    Subrun,
 }
 
 impl SpanKindTag {
@@ -39,7 +38,6 @@ impl SpanKindTag {
             Self::Step => "step",
             Self::Barrier => "barrier",
             Self::Decision => "decision",
-            Self::Subrun => "subrun",
         }
     }
 }
@@ -47,6 +45,12 @@ impl SpanKindTag {
 /// Deterministic 32-hex-char W3C `traceId` derived from `(store_id, run_id)` via `af-telemetry`.
 pub(crate) fn run_trace_id(store_id: &str, run_id: &str) -> String {
     af_telemetry::trace::trace_id(store_id, run_id)
+}
+
+/// Canonical 16-hex-char W3C root `spanId` for an AFL run, identical whether exported
+/// independently or referenced as a parent/child subrun link.
+pub(crate) fn run_span_id(store_id: &str, run_id: &str) -> String {
+    entity_span_id(store_id, run_id, SpanKindTag::Run, run_id)
 }
 
 /// Deterministic 16-hex-char W3C `spanId` derived from `(store_id, run_id, kind, key)`.
@@ -57,6 +61,26 @@ pub(crate) fn entity_span_id(store_id: &str, run_id: &str, kind: SpanKindTag, ke
     );
     let digest = Sha256::digest(preimage.as_bytes());
     af_telemetry::trace::hex(&digest[..8])
+}
+
+fn is_afl_run_id(value: &str) -> bool {
+    value
+        .strip_prefix("run-")
+        .is_some_and(|hex| hex.len() == 32 && af_telemetry::redact::is_lower_hex(hex))
+}
+
+/// Redacts and bounds any untrusted run-derived string through the shared `af-redact` rules.
+fn sanitize_untrusted_attr(value: &str) -> String {
+    af_telemetry::redact::bounded_cli_line(value)
+}
+
+/// Preserves validated kernel/AFL identities and redacts anything else through `af-redact`.
+fn sanitize_identity_attr(value: &str) -> String {
+    if af_telemetry::redact::is_kernel_identity(value) || is_afl_run_id(value) {
+        value.to_string()
+    } else {
+        sanitize_untrusted_attr(value)
+    }
 }
 
 /// OTLP key-value attribute in OTLP/HTTP JSON encoding.
@@ -74,10 +98,24 @@ pub(crate) enum OtlpAnyValue {
 }
 
 impl OtlpAttribute {
-    fn str(key: impl Into<String>, value: impl Into<String>) -> Self {
+    fn static_str(key: impl Into<String>, value: &'static str) -> Self {
         Self {
             key: key.into(),
-            value: OtlpAnyValue::StringValue(value.into()),
+            value: OtlpAnyValue::StringValue(value.to_string()),
+        }
+    }
+
+    fn identity(key: impl Into<String>, value: &str) -> Self {
+        Self {
+            key: key.into(),
+            value: OtlpAnyValue::StringValue(sanitize_identity_attr(value)),
+        }
+    }
+
+    fn untrusted(key: impl Into<String>, value: &str) -> Self {
+        Self {
+            key: key.into(),
+            value: OtlpAnyValue::StringValue(sanitize_untrusted_attr(value)),
         }
     }
 
@@ -168,27 +206,21 @@ pub(crate) fn build_otlp_payload(
     snapshot: &RunSnapshot,
 ) -> ExportTraceServiceRequest {
     let run_trace = run_trace_id(store_id, &snapshot.run_id);
-    let run_span = entity_span_id(
-        store_id,
-        &snapshot.run_id,
-        SpanKindTag::Run,
-        &snapshot.run_id,
-    );
+    let run_span = run_span_id(store_id, &snapshot.run_id);
 
     let mut spans = Vec::new();
     let mut run_links = Vec::new();
 
-    // Link root run span to direct child subruns.
+    // Link root run span to direct child subruns using each child's canonical root run span ID.
     for child in &snapshot.subruns {
         let child_trace = run_trace_id(store_id, &child.run_id);
-        let child_span =
-            entity_span_id(store_id, &child.run_id, SpanKindTag::Subrun, &child.run_id);
+        let child_span = run_span_id(store_id, &child.run_id);
         run_links.push(OtlpSpanLink {
             trace_id: child_trace,
             span_id: child_span,
             attributes: vec![
-                OtlpAttribute::str("afl.link.relation", "parent_to_subrun"),
-                OtlpAttribute::str("afl.subrun.id", &child.run_id),
+                OtlpAttribute::static_str("afl.link.relation", "parent_to_subrun"),
+                OtlpAttribute::identity("afl.subrun.id", &child.run_id),
                 OtlpAttribute::int("afl.subrun.depth", i64::from(child.depth)),
             ],
         });
@@ -203,9 +235,9 @@ pub(crate) fn build_otlp_payload(
         start_time_unix_nano: "0".to_string(),
         end_time_unix_nano: "0".to_string(),
         attributes: vec![
-            OtlpAttribute::str("af.store_id", store_id),
-            OtlpAttribute::str("afl.run.id", &snapshot.run_id),
-            OtlpAttribute::str("afl.pin.digest", &snapshot.pin_digest),
+            OtlpAttribute::identity("af.store_id", store_id),
+            OtlpAttribute::identity("afl.run.id", &snapshot.run_id),
+            OtlpAttribute::identity("afl.pin.digest", &snapshot.pin_digest),
             OtlpAttribute::int("afl.checkpoints.count", snapshot.checkpoints.len() as i64),
             OtlpAttribute::int("afl.decisions.count", snapshot.decisions.len() as i64),
             OtlpAttribute::int("afl.barriers.count", snapshot.barriers.len() as i64),
@@ -259,8 +291,8 @@ pub(crate) fn build_otlp_payload(
         resource_spans: vec![OtlpResourceSpans {
             resource: OtlpResource {
                 attributes: vec![
-                    OtlpAttribute::str("service.name", "af"),
-                    OtlpAttribute::str("af.store_id", store_id),
+                    OtlpAttribute::static_str("service.name", "af"),
+                    OtlpAttribute::identity("af.store_id", store_id),
                 ],
             },
             scope_spans: vec![OtlpScopeSpans {
@@ -292,14 +324,17 @@ fn build_step_span(
         start_time_unix_nano: "0".to_string(),
         end_time_unix_nano: "0".to_string(),
         attributes: vec![
-            OtlpAttribute::str("afl.run.id", run_id),
-            OtlpAttribute::str("afl.frame_key", frame),
+            OtlpAttribute::identity("afl.run.id", run_id),
+            OtlpAttribute::untrusted("afl.frame_key", frame),
             OtlpAttribute::int("afl.checkpoint.bytes", cp.bytes.len() as i64),
         ],
         links: vec![OtlpSpanLink {
             trace_id: run_trace.to_string(),
             span_id: run_span.to_string(),
-            attributes: vec![OtlpAttribute::str("afl.link.relation", "step_to_run")],
+            attributes: vec![OtlpAttribute::static_str(
+                "afl.link.relation",
+                "step_to_run",
+            )],
         }],
     }
 }
@@ -321,7 +356,10 @@ fn build_barrier_span(
     let mut links = vec![OtlpSpanLink {
         trace_id: run_trace.to_string(),
         span_id: run_span.to_string(),
-        attributes: vec![OtlpAttribute::str("afl.link.relation", "barrier_to_run")],
+        attributes: vec![OtlpAttribute::static_str(
+            "afl.link.relation",
+            "barrier_to_run",
+        )],
     }];
     if let Some(frame) = &barrier.frame {
         let step_span = entity_span_id(store_id, run_id, SpanKindTag::Step, frame);
@@ -329,8 +367,8 @@ fn build_barrier_span(
             trace_id: run_trace.to_string(),
             span_id: step_span,
             attributes: vec![
-                OtlpAttribute::str("afl.link.relation", "barrier_to_step"),
-                OtlpAttribute::str("afl.frame_key", frame),
+                OtlpAttribute::static_str("afl.link.relation", "barrier_to_step"),
+                OtlpAttribute::untrusted("afl.frame_key", frame),
             ],
         });
     }
@@ -343,8 +381,8 @@ fn build_barrier_span(
         start_time_unix_nano: "0".to_string(),
         end_time_unix_nano: "0".to_string(),
         attributes: vec![
-            OtlpAttribute::str("afl.run.id", run_id),
-            OtlpAttribute::str("afl.barrier.name", &barrier.name),
+            OtlpAttribute::identity("afl.run.id", run_id),
+            OtlpAttribute::untrusted("afl.barrier.name", &barrier.name),
             OtlpAttribute::int("afl.barrier.epoch", barrier.epoch),
         ],
         links,
@@ -371,14 +409,14 @@ fn build_decision_span(
     };
 
     let mut attributes = vec![
-        OtlpAttribute::str("afl.run.id", run_id),
-        OtlpAttribute::str("afl.frame_key", frame),
-        OtlpAttribute::str("afl.decision.step_id", &decision.step_id),
-        OtlpAttribute::str("afl.decision.status", status_label),
-        OtlpAttribute::str("afl.decision.op_id", &decision.op_id),
+        OtlpAttribute::identity("afl.run.id", run_id),
+        OtlpAttribute::untrusted("afl.frame_key", frame),
+        OtlpAttribute::untrusted("afl.decision.step_id", &decision.step_id),
+        OtlpAttribute::static_str("afl.decision.status", status_label),
+        OtlpAttribute::untrusted("afl.decision.op_id", &decision.op_id),
     ];
     if let Some(receipt) = receipt_id {
-        attributes.push(OtlpAttribute::str("afl.decision.receipt_id", receipt));
+        attributes.push(OtlpAttribute::untrusted("afl.decision.receipt_id", receipt));
     }
 
     OtlpSpan {
@@ -394,14 +432,17 @@ fn build_decision_span(
             OtlpSpanLink {
                 trace_id: run_trace.to_string(),
                 span_id: run_span.to_string(),
-                attributes: vec![OtlpAttribute::str("afl.link.relation", "decision_to_run")],
+                attributes: vec![OtlpAttribute::static_str(
+                    "afl.link.relation",
+                    "decision_to_run",
+                )],
             },
             OtlpSpanLink {
                 trace_id: run_trace.to_string(),
                 span_id: step_span,
                 attributes: vec![
-                    OtlpAttribute::str("afl.link.relation", "decision_to_step"),
-                    OtlpAttribute::str("afl.frame_key", frame),
+                    OtlpAttribute::static_str("afl.link.relation", "decision_to_step"),
+                    OtlpAttribute::untrusted("afl.frame_key", frame),
                 ],
             },
         ],
@@ -417,54 +458,54 @@ fn append_subrun_spans(
     out: &mut Vec<OtlpSpan>,
 ) {
     let child_trace = run_trace_id(store_id, &node.run_id);
-    let child_span = entity_span_id(store_id, &node.run_id, SpanKindTag::Subrun, &node.run_id);
-
-    let parent_anchor_span = node
-        .parent_frame
-        .as_deref()
-        .map(|frame| entity_span_id(store_id, parent_run_id, SpanKindTag::Step, frame))
-        .unwrap_or_else(|| parent_run_span.to_string());
+    let child_span = run_span_id(store_id, &node.run_id);
 
     let mut links = vec![OtlpSpanLink {
         trace_id: parent_trace.to_string(),
-        span_id: parent_anchor_span,
+        span_id: parent_run_span.to_string(),
         attributes: vec![
-            OtlpAttribute::str("afl.link.relation", "subrun_to_parent"),
-            OtlpAttribute::str("afl.parent_run.id", parent_run_id),
+            OtlpAttribute::static_str("afl.link.relation", "subrun_to_parent"),
+            OtlpAttribute::identity("afl.parent_run.id", parent_run_id),
         ],
     }];
+    if let Some(frame) = node.parent_frame.as_deref() {
+        let parent_step_span = entity_span_id(store_id, parent_run_id, SpanKindTag::Step, frame);
+        links.push(OtlpSpanLink {
+            trace_id: parent_trace.to_string(),
+            span_id: parent_step_span,
+            attributes: vec![
+                OtlpAttribute::static_str("afl.link.relation", "subrun_to_parent_step"),
+                OtlpAttribute::untrusted("afl.parent_frame", frame),
+            ],
+        });
+    }
 
     for grandchild in &node.children {
         let grand_trace = run_trace_id(store_id, &grandchild.run_id);
-        let grand_span = entity_span_id(
-            store_id,
-            &grandchild.run_id,
-            SpanKindTag::Subrun,
-            &grandchild.run_id,
-        );
+        let grand_span = run_span_id(store_id, &grandchild.run_id);
         links.push(OtlpSpanLink {
             trace_id: grand_trace,
             span_id: grand_span,
             attributes: vec![
-                OtlpAttribute::str("afl.link.relation", "parent_to_subrun"),
-                OtlpAttribute::str("afl.subrun.id", &grandchild.run_id),
+                OtlpAttribute::static_str("afl.link.relation", "parent_to_subrun"),
+                OtlpAttribute::identity("afl.subrun.id", &grandchild.run_id),
                 OtlpAttribute::int("afl.subrun.depth", i64::from(grandchild.depth)),
             ],
         });
     }
 
     let mut attributes = vec![
-        OtlpAttribute::str("afl.run.id", &node.run_id),
-        OtlpAttribute::str("afl.parent_run.id", parent_run_id),
+        OtlpAttribute::identity("afl.run.id", &node.run_id),
+        OtlpAttribute::identity("afl.parent_run.id", parent_run_id),
         OtlpAttribute::int("afl.subrun.depth", i64::from(node.depth)),
         OtlpAttribute::int("afl.checkpoints.count", node.checkpoint_count as i64),
         OtlpAttribute::int("afl.decisions.pending", node.pending_decisions as i64),
     ];
     if let Some(pin) = &node.pin_digest {
-        attributes.push(OtlpAttribute::str("afl.pin.digest", pin));
+        attributes.push(OtlpAttribute::identity("afl.pin.digest", pin));
     }
     if let Some(frame) = &node.parent_frame {
-        attributes.push(OtlpAttribute::str("afl.parent_frame", frame));
+        attributes.push(OtlpAttribute::untrusted("afl.parent_frame", frame));
     }
 
     out.push(OtlpSpan {
@@ -639,6 +680,36 @@ pub(crate) fn maybe_export_from_env(store_path: &Path, snapshot: &RunSnapshot) {
     if !config.is_enabled() {
         return;
     }
+    maybe_export_with_config(&config, store_path, snapshot);
+}
+
+/// Best-effort hook for AFL lifecycle transitions (`start`, `resume`, `decide`): when env-configured,
+/// reads a read-only snapshot of `run_id` from `store` and synchronously exports OTLP Span Links.
+/// Strictly non-fatal: any telemetry error is reported to stderr without affecting command outcome.
+pub(crate) fn maybe_export_run_from_env(
+    store_path: &Path,
+    store: &afl_engine::storage::Store,
+    run_id: &str,
+) {
+    let config = OtlpExportConfig::from_env();
+    if !config.is_enabled() {
+        return;
+    }
+    let snapshot = match store.inspect_run(run_id) {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => {
+            eprintln!("af: AFL OTLP export skipped (run `{run_id}` not found)");
+            return;
+        }
+        Err(error) => {
+            eprintln!("af: AFL OTLP export skipped (inspect_run): {error}");
+            return;
+        }
+    };
+    maybe_export_with_config(&config, store_path, &snapshot);
+}
+
+fn maybe_export_with_config(config: &OtlpExportConfig, store_path: &Path, snapshot: &RunSnapshot) {
     let store_id = match af_telemetry::trace::store_id(store_path) {
         Ok(id) => id,
         Err(error) => {
@@ -646,7 +717,7 @@ pub(crate) fn maybe_export_from_env(store_path: &Path, snapshot: &RunSnapshot) {
             return;
         }
     };
-    match export_run_snapshot(&config, &store_id, snapshot) {
+    match export_run_snapshot(config, &store_id, snapshot) {
         Ok(ExportOutcome::Disabled) => {}
         Ok(ExportOutcome::Exported {
             span_count,
@@ -835,48 +906,74 @@ mod tests {
         let payload_2 = build_otlp_payload(&store_id, &snap);
         assert_eq!(payload_1, payload_2, "OTLP payload must be deterministic");
 
+        // Export the child run independently and verify its canonical root span ID matches
+        // the parent's subrun link and emitted subrun span byte-for-byte.
+        let child_snapshot = RunSnapshot {
+            run_id: "run-child-002".to_string(),
+            pin_digest: "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+                .to_string(),
+            header_bytes: b"{}".to_vec(),
+            checkpoints: Vec::new(),
+            effects: Vec::new(),
+            decisions: Vec::new(),
+            memory: Vec::new(),
+            barriers: Vec::new(),
+            grants: Vec::new(),
+            monitors: Vec::new(),
+            subruns: Vec::new(),
+        };
+        let child_independent = build_otlp_payload(&store_id, &child_snapshot);
+        let child_own_root = child_independent
+            .spans()
+            .iter()
+            .find(|s| s.name == "afl.run")
+            .unwrap();
+
         let spans = payload_1.spans();
         let parent_trace = run_trace_id(&store_id, "run-parent-001");
         let child_trace = run_trace_id(&store_id, "run-child-002");
-        let parent_run_span = entity_span_id(
-            &store_id,
-            "run-parent-001",
-            SpanKindTag::Run,
-            "run-parent-001",
-        );
+        let parent_run_span = run_span_id(&store_id, "run-parent-001");
         let spawn_step_span = entity_span_id(
             &store_id,
             "run-parent-001",
             SpanKindTag::Step,
             "fk1:workflow/spawn_child",
         );
-        let child_subrun_span = entity_span_id(
-            &store_id,
-            "run-child-002",
-            SpanKindTag::Subrun,
-            "run-child-002",
-        );
 
-        // Root run span links forward to child subrun.
+        // Root run span links forward to child's canonical root span ID.
         let run_span = spans.iter().find(|s| s.name == "afl.run").unwrap();
         assert_eq!(run_span.trace_id, parent_trace);
         assert_eq!(run_span.span_id, parent_run_span);
         assert!(run_span.links.iter().any(|l| {
-            l.trace_id == child_trace
-                && l.span_id == child_subrun_span
-                && l.attributes
-                    .contains(&OtlpAttribute::str("afl.link.relation", "parent_to_subrun"))
+            l.trace_id == child_own_root.trace_id
+                && l.span_id == child_own_root.span_id
+                && l.attributes.contains(&OtlpAttribute::static_str(
+                    "afl.link.relation",
+                    "parent_to_subrun",
+                ))
         }));
 
-        // Child subrun span lives under child_trace and links back to parent spawn step span.
+        // Child subrun span uses the exact same (trace_id, span_id) as independent export and
+        // links back to the parent's canonical root run span (plus parent step).
         let subrun_span = spans.iter().find(|s| s.name == "afl.subrun").unwrap();
         assert_eq!(subrun_span.trace_id, child_trace);
-        assert_eq!(subrun_span.span_id, child_subrun_span);
+        assert_eq!(subrun_span.trace_id, child_own_root.trace_id);
+        assert_eq!(subrun_span.span_id, child_own_root.span_id);
+        assert!(subrun_span.links.iter().any(|l| {
+            l.trace_id == parent_trace
+                && l.span_id == parent_run_span
+                && l.attributes.contains(&OtlpAttribute::static_str(
+                    "afl.link.relation",
+                    "subrun_to_parent",
+                ))
+        }));
         assert!(subrun_span.links.iter().any(|l| {
             l.trace_id == parent_trace
                 && l.span_id == spawn_step_span
-                && l.attributes
-                    .contains(&OtlpAttribute::str("afl.link.relation", "subrun_to_parent"))
+                && l.attributes.contains(&OtlpAttribute::static_str(
+                    "afl.link.relation",
+                    "subrun_to_parent_step",
+                ))
         }));
 
         // Barrier span links to both run and step frame.
@@ -950,11 +1047,178 @@ mod tests {
             outcome,
             ExportOutcome::Exported {
                 span_count: 6,
-                link_count: 8,
+                link_count: 9,
             }
         );
         let raw = std::fs::read_to_string(&out_file).unwrap();
         let parsed: ExportTraceServiceRequest = serde_json::from_str(raw.trim()).unwrap();
         assert_eq!(parsed, build_otlp_payload(&store_id, &snap));
+    }
+
+    #[test]
+    fn redacts_credential_like_attributes_in_file_and_http_otlp_sinks() {
+        let store_id = "d".repeat(64);
+        let ghp_secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD";
+        let sk_secret = "sk-proj-secret1234567890abcdefghijklmnop";
+        let bearer_secret = "Bearer eyJhbGciOiJIUzI1NiJ9.payload1234567890.sig1234567890";
+
+        let snap = RunSnapshot {
+            run_id: "run-redact-001".to_string(),
+            pin_digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                .to_string(),
+            header_bytes: b"{}".to_vec(),
+            checkpoints: vec![CheckpointRecord {
+                frame: FrameKey::new(format!("fk1:workflow/{bearer_secret}")).unwrap(),
+                bytes: b"{}".to_vec(),
+            }],
+            effects: Vec::new(),
+            decisions: vec![DecisionRecord {
+                frame: FrameKey::new("fk1:workflow/approve").unwrap(),
+                step_id: format!("step-{sk_secret}"),
+                nonce: "nonce-1".to_string(),
+                expires_at_ms: 1_900_000_000_000,
+                consuming_choice: "approve".to_string(),
+                op_id: format!("@af/git@1.open_pr?token={ghp_secret}"),
+                status: DecisionDisposition::Pending,
+            }],
+            memory: Vec::new(),
+            barriers: vec![BarrierRecord {
+                name: format!("barrier-{sk_secret}"),
+                epoch: 1,
+                frame: Some(format!("fk1:workflow/{bearer_secret}")),
+            }],
+            grants: Vec::new(),
+            monitors: Vec::new(),
+            subruns: Vec::new(),
+        };
+
+        // 1. File sink
+        let dir = tempfile::tempdir().unwrap();
+        let out_file = dir.path().join("redacted.ndjson");
+        export_run_snapshot(&OtlpExportConfig::file(out_file.clone()), &store_id, &snap)
+            .expect("file export succeeds");
+        let file_payload = std::fs::read_to_string(&out_file).unwrap();
+
+        // 2. HTTP sink via local loopback listener
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&req[..pos]);
+                    let content_len: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if req.len() >= pos + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let pos = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            String::from_utf8(req[pos + 4..].to_vec()).unwrap()
+        });
+
+        let endpoint = format!("http://{addr}/v1/traces");
+        export_run_snapshot(&OtlpExportConfig::http(endpoint, 2_000), &store_id, &snap)
+            .expect("http export succeeds");
+        let http_payload = server.join().unwrap();
+
+        for (label, body) in [("file", &file_payload), ("http", &http_payload)] {
+            for secret in [ghp_secret, sk_secret, bearer_secret] {
+                assert!(
+                    !body.contains(secret),
+                    "{label} OTLP payload leaked credential `{secret}`:\n{body}"
+                );
+            }
+            assert!(
+                body.contains(af_telemetry::redact::WITHHELD_LINE),
+                "{label} OTLP payload should contain redaction marker:\n{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_effect_child_run_id_is_not_exported_as_otlp_subrun() {
+        use afl_engine::storage::{
+            ConsumerBinding, EffectKey, EffectRequest, EffectState, RunHeader, Store,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("runs.sqlite");
+        let mut store = Store::create(&store_path).unwrap();
+        let pin = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+        store
+            .record_run(
+                "run-parent-otlp",
+                &RunHeader {
+                    pin_digest: pin.to_string(),
+                    bytes: br#"{"workflow":"parent"}"#.to_vec(),
+                },
+            )
+            .unwrap();
+        store
+            .record_run(
+                "some-other-run",
+                &RunHeader {
+                    pin_digest: pin.to_string(),
+                    bytes: br#"{"workflow":"unrelated"}"#.to_vec(),
+                },
+            )
+            .unwrap();
+        let eff = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: "auth-1".to_string(),
+                effect_id: "eff-1".to_string(),
+            },
+            run_id: "run-parent-otlp".to_string(),
+            frame: FrameKey::new("fk1:workflow/open_pr").unwrap(),
+            idempotency_key: "idem-1".to_string(),
+            consumer: ConsumerBinding {
+                op_id: "@af/git@1.open_pr".to_string(),
+                args_jcs: br#"{}"#.to_vec(),
+            },
+        };
+        let _ = store.reserve_effect(&eff).unwrap();
+        store
+            .record_reconciliation(
+                &eff,
+                &EffectState::Completed(br#"{"child_run_id":"some-other-run"}"#.to_vec()),
+            )
+            .unwrap();
+
+        let snap = store.inspect_run("run-parent-otlp").unwrap().unwrap();
+        assert!(snap.subruns.is_empty());
+        let payload = build_otlp_payload(&"e".repeat(64), &snap);
+        assert!(
+            payload.spans().iter().all(|s| s.name != "afl.subrun"),
+            "ordinary effect must not emit afl.subrun span"
+        );
+        let root = payload
+            .spans()
+            .iter()
+            .find(|s| s.name == "afl.run")
+            .unwrap();
+        assert!(
+            root.links.is_empty(),
+            "ordinary effect must not emit parent_to_subrun link"
+        );
     }
 }

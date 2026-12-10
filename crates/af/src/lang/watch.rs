@@ -569,12 +569,55 @@ mod tests {
             .unwrap();
 
         let scope = MemoryScopeKey::for_run(parent_id).unwrap();
-        let barrier_frame = FrameKey::new("fk1:workflow/barrier").unwrap();
-        let _epoch = store
-            .allocate_barrier_epoch(parent_id, &barrier_frame)
-            .unwrap();
+        let barrier_frame_1 = FrameKey::new("fk1:workflow/join_1").unwrap();
+        let barrier_frame_2 = FrameKey::new("fk1:workflow/join_2").unwrap();
+        assert_eq!(
+            store
+                .allocate_barrier_epoch(parent_id, &barrier_frame_1)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .allocate_barrier_epoch(parent_id, &barrier_frame_2)
+                .unwrap(),
+            2
+        );
         store
             .memory_kv_put(&scope, "lab_notes", b"k1", b"v1")
+            .unwrap();
+
+        // An unrelated run referenced by an ordinary effect must NOT appear as a child subrun.
+        store
+            .record_run(
+                "some-other-run",
+                &RunHeader {
+                    pin_digest: pin.to_string(),
+                    bytes: br#"{"workflow":"unrelated"}"#.to_vec(),
+                },
+            )
+            .unwrap();
+        let ordinary_eff = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: "auth-1".to_string(),
+                effect_id: "eff-ordinary".to_string(),
+            },
+            run_id: parent_id.to_string(),
+            frame: FrameKey::new("fk1:workflow/ordinary").unwrap(),
+            idempotency_key: "idem-ordinary".to_string(),
+            consumer: ConsumerBinding {
+                op_id: "@af/git@1.open_pr".to_string(),
+                args_jcs: br#"{"repo":"org/repo"}"#.to_vec(),
+            },
+        };
+        let _ = store.reserve_effect(&ordinary_eff).unwrap();
+        store
+            .record_reconciliation(
+                &ordinary_eff,
+                &afl_engine::storage::EffectState::Completed(
+                    br#"{"child_run_id":"some-other-run"}"#.to_vec(),
+                ),
+            )
             .unwrap();
 
         drop(store);
@@ -588,6 +631,22 @@ mod tests {
         assert!(rendered.contains("monitor     release_feed"));
         assert!(rendered.contains("name=lab_notes"));
         assert!(rendered.contains("run-live-child (depth=1"));
+        assert!(
+            !rendered.contains("some-other-run"),
+            "ordinary effect child_run_id must not appear as subrun:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("epoch=1  frame=fk1:workflow/join_1"),
+            "missing epoch=1 in watch output:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("epoch=2  frame=fk1:workflow/join_2"),
+            "missing epoch=2 in watch output:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("barrier     $barrier  epoch=0"),
+            "allocated barrier epoch must never render as 0:\n{rendered}"
+        );
 
         // Re-reading after watch must yield an identical snapshot (zero mutations).
         let after = load_snapshot(&store_path, parent_id).unwrap();

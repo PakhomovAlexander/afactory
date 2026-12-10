@@ -3486,3 +3486,95 @@ workflow unavailable {
         );
     }
 }
+
+#[test]
+fn lifecycle_start_exports_otlp_span_links_without_watch() {
+    let f = Fixture::new();
+    let pin = f.pin(SIMPLE, false);
+    f.write("inputs.json", r#"{"count": 2}"#);
+
+    let otlp_file = f.dir.path().join("lifecycle-otlp.ndjson");
+    let run_with_env = |extra_env: &[(&str, &str)]| {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--nocapture",
+            "--format",
+            "terse",
+            "--exact",
+            "lang::lifecycle::tests::fixture_process",
+        ])
+        .env(
+            "AF_TEST_AFL_ARGS",
+            serde_json::to_string(&Fixture::argv(&["start", &pin, "--inputs", "inputs.json"]))
+                .unwrap(),
+        )
+        .env("AF_TEST_AFL_HOST_FILE", f.dir.path().join("host.toml"))
+        .env("AF_TEST_AFL_STOP_AFTER_DECISION", "0")
+        .env("HOME", f.dir.path())
+        .env("XDG_STATE_HOME", f.dir.path().join("state"))
+        .env("XDG_CONFIG_HOME", f.dir.path().join("config"))
+        .env("XDG_CACHE_HOME", f.dir.path().join("cache"))
+        .env("XDG_DATA_HOME", f.dir.path().join("data"))
+        .env_remove("AF_AFL_OTLP_FILE")
+        .env_remove("AF_AFL_OTLP_ENDPOINT")
+        .current_dir(f.dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+
+    // 1. Unattended `af lang start` with AF_AFL_OTLP_FILE emits OTLP Span Links without `watch`.
+    let output = run_with_env(&[("AF_AFL_OTLP_FILE", otlp_file.to_str().unwrap())]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "start failed: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (_, document) = stdout
+        .split_once("\n{")
+        .unwrap_or_else(|| panic!("expected JSON from start: {stdout}"));
+    let started: Value = serde_json::from_str(&format!("{{{document}")).unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+
+    let raw = fs::read_to_string(&otlp_file).expect("OTLP file must be written on lifecycle start");
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 1, "expected 1 OTLP export line, got:\n{raw}");
+    let payload: crate::lang::otlp::ExportTraceServiceRequest =
+        serde_json::from_str(lines[0]).unwrap();
+    let run_span = payload
+        .spans()
+        .iter()
+        .find(|s| s.name == "afl.run")
+        .expect("missing afl.run span");
+    assert!(run_span.attributes.iter().any(|attr| {
+        attr.key == "afl.run.id"
+            && attr.value == crate::lang::otlp::OtlpAnyValue::StringValue(run_id.to_string())
+    }));
+    let step_span = payload
+        .spans()
+        .iter()
+        .find(|s| s.name == "afl.step")
+        .expect("missing afl.step span");
+    assert!(
+        step_span
+            .links
+            .iter()
+            .any(|link| link.trace_id == run_span.trace_id && link.span_id == run_span.span_id),
+        "expected step_to_run span link in lifecycle OTLP payload"
+    );
+
+    // 2. Telemetry misconfiguration must remain strictly non-fatal to the lifecycle command.
+    let bad_output = run_with_env(&[("AF_AFL_OTLP_ENDPOINT", "https://invalid.example/v1/traces")]);
+    assert_eq!(
+        bad_output.status.code(),
+        Some(0),
+        "OTLP export error must not fail `af lang start`: {}",
+        String::from_utf8_lossy(&bad_output.stderr)
+    );
+}

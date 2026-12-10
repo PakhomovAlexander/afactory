@@ -15,6 +15,9 @@ use super::{
 /// Maximum recursion depth when collecting child subruns (matches AFL `max_subrun_depth <= 4`).
 pub const MAX_SUBRUN_INSPECT_DEPTH: u8 = 4;
 
+const SPAWN_SUBRUN_OP_ID: &str = "@std/control@1.spawn_subrun@1";
+const SUBRUN_RECORD_SCHEMA: &str = "afl/subrun@1";
+
 /// A single durable checkpoint entry recorded for a run.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CheckpointRecord {
@@ -162,12 +165,46 @@ pub struct RunSnapshot {
     pub subruns: Vec<SubrunNode>,
 }
 
+struct ReadSnapshotTx<'a> {
+    conn: &'a rusqlite::Connection,
+    finished: bool,
+}
+
+impl<'a> ReadSnapshotTx<'a> {
+    fn begin(conn: &'a rusqlite::Connection) -> Result<Self> {
+        conn.execute_batch("BEGIN DEFERRED")?;
+        Ok(Self {
+            conn,
+            finished: false,
+        })
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.finished = true;
+        self.conn.execute_batch("COMMIT")?;
+        Ok(())
+    }
+}
+
+impl Drop for ReadSnapshotTx<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
 impl Store {
     /// Captures a read-only snapshot of `run_id` without modifying the database.
     ///
+    /// Executes all queries inside a single SQLite `BEGIN DEFERRED` read transaction so every
+    /// section of the snapshot observes the same committed database revision.
+    ///
     /// Returns `Ok(None)` when `run_id` is not present in the store.
     pub fn inspect_run(&self, run_id: &str) -> Result<Option<RunSnapshot>> {
+        let tx = ReadSnapshotTx::begin(self.connection())?;
         let Some(header) = read_run(self.connection(), run_id)? else {
+            tx.finish()?;
             return Ok(None);
         };
 
@@ -181,6 +218,7 @@ impl Store {
         let mut visited = BTreeSet::new();
         visited.insert(run_id.to_string());
         let subruns = self.collect_subruns(run_id, &checkpoints, &effects, 1, &mut visited)?;
+        tx.finish()?;
 
         Ok(Some(RunSnapshot {
             run_id: run_id.to_string(),
@@ -346,7 +384,7 @@ impl Store {
                     canonical_frame_key, local_seq, meta
              FROM memory_store
              WHERE run_id = ?1 OR scope_key = ?2
-             ORDER BY kind ASC, memory_name ASC, join_barrier_epoch ASC, seq ASC, local_seq ASC",
+             ORDER BY kind ASC, memory_name ASC, version ASC, join_barrier_epoch ASC, seq ASC, local_seq ASC",
         )?;
         let rows = stmt.query_map(params![run_id, run_scope.as_str()], |row| {
             Ok(MemoryRecord {
@@ -383,17 +421,26 @@ impl Store {
         let mut discovered: Vec<(String, Option<String>)> = Vec::new();
         let mut seen_local = BTreeSet::new();
 
-        // 1. Discover child_run_id references embedded in checkpoint/effect JSON payloads.
+        // 1. Discover child_run_id references only from runtime-owned subrun records:
+        //    - checkpoints carrying an explicit `afl/subrun@1` schema tag
+        //    - effects with `op_id == "@std/control@1.spawn_subrun@1"` or an `afl/subrun@1` body
         for cp in checkpoints {
-            if let Some(child_id) = extract_child_run_id(&cp.bytes)
+            if let Some(child_id) = extract_typed_subrun_child_id(&cp.bytes)
                 && seen_local.insert(child_id.clone())
             {
                 discovered.push((child_id, Some(cp.frame.as_str().to_string())));
             }
         }
         for eff in effects {
-            if let Some(bytes) = &eff.completed_bytes
-                && let Some(child_id) = extract_child_run_id(bytes)
+            let Some(bytes) = &eff.completed_bytes else {
+                continue;
+            };
+            let child_id = if eff.op_id == SPAWN_SUBRUN_OP_ID {
+                extract_spawn_subrun_child_id(bytes)
+            } else {
+                extract_typed_subrun_child_id(bytes)
+            };
+            if let Some(child_id) = child_id
                 && seen_local.insert(child_id.clone())
             {
                 discovered.push((child_id, Some(eff.frame.as_str().to_string())));
@@ -421,44 +468,46 @@ impl Store {
 
         let mut nodes = Vec::new();
         for (child_id, parent_frame) in discovered {
+            // Only accept subruns that actually exist in `runs` and whose stored parent linkage
+            // (if present) matches `parent_run_id`.
+            let Some(child_header) = read_run(self.connection(), &child_id)? else {
+                continue;
+            };
+            let stored_parent_frame = match extract_parent_link(&child_header.bytes) {
+                Some((stored_parent, stored_frame)) => {
+                    if stored_parent != parent_run_id {
+                        continue;
+                    }
+                    stored_frame
+                }
+                None => None,
+            };
             if !visited.insert(child_id.clone()) {
                 continue;
             }
-            if let Some(child_header) = read_run(self.connection(), &child_id)? {
-                let child_checkpoints = self.list_checkpoints(&child_id)?;
-                let child_effects = self.list_effects(&child_id)?;
-                let child_decisions = self.list_decisions(&child_id)?;
-                let pending_decisions = child_decisions
-                    .iter()
-                    .filter(|d| matches!(d.status, DecisionDisposition::Pending))
-                    .count();
-                let children = self.collect_subruns(
-                    &child_id,
-                    &child_checkpoints,
-                    &child_effects,
-                    depth + 1,
-                    visited,
-                )?;
-                nodes.push(SubrunNode {
-                    run_id: child_id,
-                    parent_frame,
-                    pin_digest: Some(child_header.pin_digest),
-                    depth,
-                    checkpoint_count: child_checkpoints.len(),
-                    pending_decisions,
-                    children,
-                });
-            } else {
-                nodes.push(SubrunNode {
-                    run_id: child_id,
-                    parent_frame,
-                    pin_digest: None,
-                    depth,
-                    checkpoint_count: 0,
-                    pending_decisions: 0,
-                    children: Vec::new(),
-                });
-            }
+            let child_checkpoints = self.list_checkpoints(&child_id)?;
+            let child_effects = self.list_effects(&child_id)?;
+            let child_decisions = self.list_decisions(&child_id)?;
+            let pending_decisions = child_decisions
+                .iter()
+                .filter(|d| matches!(d.status, DecisionDisposition::Pending))
+                .count();
+            let children = self.collect_subruns(
+                &child_id,
+                &child_checkpoints,
+                &child_effects,
+                depth + 1,
+                visited,
+            )?;
+            nodes.push(SubrunNode {
+                run_id: child_id,
+                parent_frame: parent_frame.or(stored_parent_frame),
+                pin_digest: Some(child_header.pin_digest),
+                depth,
+                checkpoint_count: child_checkpoints.len(),
+                pending_decisions,
+                children,
+            });
         }
         Ok(nodes)
     }
@@ -472,19 +521,26 @@ fn extract_barriers(
     let mut seen = BTreeSet::new();
 
     for rec in memory {
-        if rec.kind == "barrier_epoch" || rec.join_barrier_epoch > 0 {
-            let key = (
-                rec.memory_name.clone(),
-                rec.join_barrier_epoch,
-                rec.canonical_frame_key.clone(),
-            );
-            if seen.insert(key) {
-                barriers.push(BarrierRecord {
-                    name: rec.memory_name.clone(),
-                    epoch: rec.join_barrier_epoch,
-                    frame: rec.canonical_frame_key.clone(),
-                });
-            }
+        // `barrier_epoch` rows store their allocated epoch (>= 1) in `version`, whereas
+        // regular durable memory rows written at a join barrier record it in `join_barrier_epoch`.
+        let epoch = if rec.kind == "barrier_epoch" {
+            rec.version
+        } else if rec.join_barrier_epoch > 0 {
+            rec.join_barrier_epoch
+        } else {
+            continue;
+        };
+        let key = (
+            rec.memory_name.clone(),
+            epoch,
+            rec.canonical_frame_key.clone(),
+        );
+        if seen.insert(key) {
+            barriers.push(BarrierRecord {
+                name: rec.memory_name.clone(),
+                epoch,
+                frame: rec.canonical_frame_key.clone(),
+            });
         }
     }
 
@@ -584,7 +640,19 @@ fn extract_grants_and_monitors(
     (grants, monitors)
 }
 
-fn extract_child_run_id(bytes: &[u8]) -> Option<String> {
+fn extract_typed_subrun_child_id(bytes: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    if value.get("schema").and_then(|v| v.as_str()) != Some(SUBRUN_RECORD_SCHEMA) {
+        return None;
+    }
+    value
+        .get("child_run_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn extract_spawn_subrun_child_id(bytes: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     value
         .get("child_run_id")
@@ -607,4 +675,252 @@ fn extract_parent_link(bytes: &[u8]) -> Option<(String, Option<String>)> {
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     Some((parent, frame))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{ConsumerBinding, EffectRequest, RunHeader};
+
+    fn test_pin() -> String {
+        "sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef".to_string()
+    }
+
+    #[test]
+    fn ordinary_effect_or_checkpoint_child_run_id_is_not_treated_as_subrun() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("runs.sqlite");
+        let mut store = Store::create(&store_path).unwrap();
+        let pin = test_pin();
+
+        store
+            .record_run(
+                "run-parent",
+                &RunHeader {
+                    pin_digest: pin.clone(),
+                    bytes: br#"{"workflow":"parent"}"#.to_vec(),
+                },
+            )
+            .unwrap();
+        store
+            .record_run(
+                "some-other-run",
+                &RunHeader {
+                    pin_digest: pin.clone(),
+                    bytes: br#"{"workflow":"unrelated"}"#.to_vec(),
+                },
+            )
+            .unwrap();
+        store
+            .record_run(
+                "wrong-parent-child",
+                &RunHeader {
+                    pin_digest: pin.clone(),
+                    bytes: br#"{"workflow":"child","parent_run_id":"different-parent"}"#.to_vec(),
+                },
+            )
+            .unwrap();
+        store
+            .record_run(
+                "spawn-child",
+                &RunHeader {
+                    pin_digest: pin.clone(),
+                    bytes: br#"{"workflow":"child","parent_run_id":"run-parent"}"#.to_vec(),
+                },
+            )
+            .unwrap();
+        store
+            .record_run(
+                "typed-child",
+                &RunHeader {
+                    pin_digest: pin,
+                    bytes: br#"{"workflow":"child"}"#.to_vec(),
+                },
+            )
+            .unwrap();
+
+        // Ordinary effect returning arbitrary `child_run_id` must be ignored.
+        let ordinary_eff = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: "auth-1".to_string(),
+                effect_id: "eff-ordinary".to_string(),
+            },
+            run_id: "run-parent".to_string(),
+            frame: FrameKey::new("fk1:workflow/open_pr").unwrap(),
+            idempotency_key: "idem-ordinary".to_string(),
+            consumer: ConsumerBinding {
+                op_id: "@af/git@1.open_pr".to_string(),
+                args_jcs: br#"{}"#.to_vec(),
+            },
+        };
+        let _ = store.reserve_effect(&ordinary_eff).unwrap();
+        store
+            .record_reconciliation(
+                &ordinary_eff,
+                &EffectState::Completed(br#"{"child_run_id":"some-other-run"}"#.to_vec()),
+            )
+            .unwrap();
+
+        // Ordinary untyped checkpoint carrying `child_run_id` must be ignored.
+        store
+            .record_checkpoint(
+                "run-parent",
+                &FrameKey::new("fk1:workflow/ordinary_step").unwrap(),
+                br#"{"child_run_id":"some-other-run"}"#,
+            )
+            .unwrap();
+
+        // `spawn_subrun@1` pointing to a non-existent run must be ignored.
+        let ghost_eff = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: "auth-1".to_string(),
+                effect_id: "eff-ghost".to_string(),
+            },
+            run_id: "run-parent".to_string(),
+            frame: FrameKey::new("fk1:workflow/spawn_ghost").unwrap(),
+            idempotency_key: "idem-ghost".to_string(),
+            consumer: ConsumerBinding {
+                op_id: SPAWN_SUBRUN_OP_ID.to_string(),
+                args_jcs: br#"{}"#.to_vec(),
+            },
+        };
+        let _ = store.reserve_effect(&ghost_eff).unwrap();
+        store
+            .record_reconciliation(
+                &ghost_eff,
+                &EffectState::Completed(br#"{"child_run_id":"ghost-run"}"#.to_vec()),
+            )
+            .unwrap();
+
+        // `spawn_subrun@1` pointing to a run belonging to a different parent must be ignored.
+        let wrong_parent_eff = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: "auth-1".to_string(),
+                effect_id: "eff-wrong-parent".to_string(),
+            },
+            run_id: "run-parent".to_string(),
+            frame: FrameKey::new("fk1:workflow/spawn_wrong").unwrap(),
+            idempotency_key: "idem-wrong".to_string(),
+            consumer: ConsumerBinding {
+                op_id: SPAWN_SUBRUN_OP_ID.to_string(),
+                args_jcs: br#"{}"#.to_vec(),
+            },
+        };
+        let _ = store.reserve_effect(&wrong_parent_eff).unwrap();
+        store
+            .record_reconciliation(
+                &wrong_parent_eff,
+                &EffectState::Completed(br#"{"child_run_id":"wrong-parent-child"}"#.to_vec()),
+            )
+            .unwrap();
+
+        // Legitimate runtime-owned `spawn_subrun@1` effect.
+        let spawn_eff = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: "auth-1".to_string(),
+                effect_id: "eff-spawn".to_string(),
+            },
+            run_id: "run-parent".to_string(),
+            frame: FrameKey::new("fk1:workflow/spawn_legit").unwrap(),
+            idempotency_key: "idem-spawn".to_string(),
+            consumer: ConsumerBinding {
+                op_id: SPAWN_SUBRUN_OP_ID.to_string(),
+                args_jcs: br#"{}"#.to_vec(),
+            },
+        };
+        let _ = store.reserve_effect(&spawn_eff).unwrap();
+        store
+            .record_reconciliation(
+                &spawn_eff,
+                &EffectState::Completed(br#"{"child_run_id":"spawn-child"}"#.to_vec()),
+            )
+            .unwrap();
+
+        // Legitimate runtime-owned `afl/subrun@1` typed checkpoint.
+        store
+            .record_checkpoint(
+                "run-parent",
+                &FrameKey::new("fk1:workflow/typed_spawn").unwrap(),
+                br#"{"schema":"afl/subrun@1","child_run_id":"typed-child"}"#,
+            )
+            .unwrap();
+
+        let snapshot = store.inspect_run("run-parent").unwrap().unwrap();
+        let subrun_ids: Vec<&str> = snapshot.subruns.iter().map(|s| s.run_id.as_str()).collect();
+        assert_eq!(subrun_ids, vec!["spawn-child", "typed-child"]);
+    }
+
+    #[test]
+    fn allocated_barrier_epochs_report_monotonic_nonzero_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("runs.sqlite");
+        let mut store = Store::create(&store_path).unwrap();
+
+        store
+            .record_run(
+                "run-barrier",
+                &RunHeader {
+                    pin_digest: test_pin(),
+                    bytes: br#"{"workflow":"barriers"}"#.to_vec(),
+                },
+            )
+            .unwrap();
+
+        let f1 = FrameKey::new("fk1:workflow/join_a").unwrap();
+        let f2 = FrameKey::new("fk1:workflow/join_b").unwrap();
+        assert_eq!(store.allocate_barrier_epoch("run-barrier", &f1).unwrap(), 1);
+        assert_eq!(store.allocate_barrier_epoch("run-barrier", &f2).unwrap(), 2);
+
+        let snapshot = store.inspect_run("run-barrier").unwrap().unwrap();
+        assert_eq!(snapshot.barriers.len(), 2);
+        assert_eq!(snapshot.barriers[0].epoch, 1);
+        assert_eq!(
+            snapshot.barriers[0].frame.as_deref(),
+            Some("fk1:workflow/join_a")
+        );
+        assert_eq!(snapshot.barriers[1].epoch, 2);
+        assert_eq!(
+            snapshot.barriers[1].frame.as_deref(),
+            Some("fk1:workflow/join_b")
+        );
+        assert!(
+            snapshot.barriers.iter().all(|b| b.epoch > 0),
+            "allocated barrier epochs must never be zero: {:?}",
+            snapshot.barriers
+        );
+    }
+
+    #[test]
+    fn inspect_run_reads_consistent_snapshot_and_leaves_connection_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("runs.sqlite");
+        let mut store = Store::create(&store_path).unwrap();
+
+        store
+            .record_run(
+                "run-tx",
+                &RunHeader {
+                    pin_digest: test_pin(),
+                    bytes: br#"{"workflow":"tx"}"#.to_vec(),
+                },
+            )
+            .unwrap();
+
+        // Missing run inside read transaction must still close cleanly.
+        assert!(store.inspect_run("run-missing").unwrap().is_none());
+
+        // Existing run snapshot succeeds and leaves no open transaction blocking later writes.
+        let snap1 = store.inspect_run("run-tx").unwrap().unwrap();
+        assert_eq!(snap1.checkpoints.len(), 0);
+
+        store
+            .record_checkpoint(
+                "run-tx",
+                &FrameKey::new("fk1:workflow/step_1").unwrap(),
+                br#"{"ok":true}"#,
+            )
+            .unwrap();
+        let snap2 = store.inspect_run("run-tx").unwrap().unwrap();
+        assert_eq!(snap2.checkpoints.len(), 1);
+    }
 }
