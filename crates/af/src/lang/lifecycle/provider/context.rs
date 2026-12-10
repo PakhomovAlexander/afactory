@@ -3,11 +3,11 @@
 use std::{io::Read, path::Path};
 
 use af_connector::Error;
+#[cfg(test)]
+use afl_engine::{reducer::execution::capture_memory_snapshots, storage::Store};
 use afl_engine::{
-    reducer::execution::{
-        AgentMemoryBinding, AgentMemorySnapshot, capture_memory_snapshots, memory_snapshot_digest,
-    },
-    storage::{MemoryScopeKey, Store},
+    reducer::execution::{AgentMemoryBinding, AgentMemorySnapshot, memory_snapshot_digest},
+    storage::MemoryScopeKey,
 };
 use afl_ir::value::ArtifactRef;
 use serde_json::{Value, json};
