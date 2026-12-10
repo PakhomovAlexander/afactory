@@ -15,6 +15,15 @@ const SYNC_FILE_STEP_TOLERANCE_MS: u64 = 100;
 /// local `now_ms` (accounts for 1-second timestamp formatting resolution without masking
 /// backward wall-clock steps).
 const TIMEDATECTL_FUTURE_TOLERANCE_MS: u64 = 1_000;
+/// Worst-case RFC 5905 `|offset| + delay/2` quantization error from `timedatectl show-timesync`
+/// formatting `OriginateTimestamp`, `ReceiveTimestamp`, `TransmitTimestamp`, and
+/// `DestinationTimestamp` at 1-second resolution (`T_i in [t_i, t_i + 1000)` implies
+/// `|theta_true| + delta_true/2 = max(T2 - T1, T4 - T3) < max(t2 - t1, t4 - t3) + 1000`).
+const TIMEDATECTL_TIMESTAMP_QUANTIZATION_MS: u64 = 1_000;
+/// Minimum tolerated raw RFC 5905 peer delay `(t4 - t1) - (t3 - t2)` under 1-second truncation
+/// (`(f4 + f2) - (f1 + f3) in (-2000, +2000)`). Values below `-2000 ms` indicate an invalid
+/// exchange and fail closed.
+const TIMEDATECTL_MIN_RAW_DELAY_MS: i128 = -2_000;
 
 /// Conservative UTC clock interval `[lo_ms, hi_ms]` in Unix epoch milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -625,9 +634,13 @@ fn parse_timedatectl_timesync_half_uncertainty_ms(
     let mut has_ntp_message = false;
     let mut leap: Option<u8> = None;
     let mut ignored: Option<bool> = None;
+    let mut precision: Option<i8> = None;
     let mut root_delay_ms: Option<f64> = None;
     let mut root_dispersion_ms: Option<f64> = None;
     let mut ntp_jitter_ms: f64 = 0.0;
+    let mut origin_ts_ms: Option<u64> = None;
+    let mut recv_ts_ms: Option<u64> = None;
+    let mut xmit_ts_ms: Option<u64> = None;
     let mut dest_ts_ms: Option<u64> = None;
 
     for line in timesync_text.lines() {
@@ -673,6 +686,15 @@ fn parse_timedatectl_timesync_half_uncertainty_ms(
                                     }
                                 };
                             }
+                            "Precision" => {
+                                let parsed = val.parse::<i8>().map_err(|_| {
+                                    GatewayError::ClockUnsynchronized(
+                                        "timedatectl NTPMessage reported invalid Precision"
+                                            .to_string(),
+                                    )
+                                })?;
+                                precision = Some(parsed);
+                            }
                             "RootDelay" => {
                                 let parsed =
                                     parse_systemd_duration_ms_f64(val).ok_or_else(|| {
@@ -701,6 +723,36 @@ fn parse_timedatectl_timesync_half_uncertainty_ms(
                                                 .to_string(),
                                         )
                                     })?;
+                            }
+                            "OriginateTimestamp" => {
+                                let parsed =
+                                    parse_systemd_utc_timestamp_ms(val).ok_or_else(|| {
+                                        GatewayError::ClockUnsynchronized(
+                                            "timedatectl NTPMessage reported unparseable OriginateTimestamp"
+                                                .to_string(),
+                                        )
+                                    })?;
+                                origin_ts_ms = Some(parsed);
+                            }
+                            "ReceiveTimestamp" => {
+                                let parsed =
+                                    parse_systemd_utc_timestamp_ms(val).ok_or_else(|| {
+                                        GatewayError::ClockUnsynchronized(
+                                            "timedatectl NTPMessage reported unparseable ReceiveTimestamp"
+                                                .to_string(),
+                                        )
+                                    })?;
+                                recv_ts_ms = Some(parsed);
+                            }
+                            "TransmitTimestamp" => {
+                                let parsed =
+                                    parse_systemd_utc_timestamp_ms(val).ok_or_else(|| {
+                                        GatewayError::ClockUnsynchronized(
+                                            "timedatectl NTPMessage reported unparseable TransmitTimestamp"
+                                                .to_string(),
+                                        )
+                                    })?;
+                                xmit_ts_ms = Some(parsed);
                             }
                             "DestinationTimestamp" => {
                                 let parsed =
@@ -751,6 +803,23 @@ fn parse_timedatectl_timesync_half_uncertainty_ms(
             ));
         }
     }
+    let precision = precision.ok_or_else(|| {
+        GatewayError::ClockUnsynchronized("timedatectl NTPMessage missing Precision".to_string())
+    })?;
+    if precision > 0 {
+        return Err(GatewayError::ClockUnsynchronized(format!(
+            "timedatectl NTPMessage reported invalid positive Precision={precision}"
+        )));
+    }
+    let precision_ms_f64 = (2.0_f64.powi(i32::from(precision)) * 1_000.0).ceil();
+    if !precision_ms_f64.is_finite() || precision_ms_f64 < 0.0 || precision_ms_f64 > u64::MAX as f64
+    {
+        return Err(GatewayError::ClockUnsynchronized(
+            "timedatectl NTPMessage Precision bound out of range".to_string(),
+        ));
+    }
+    let precision_ms = precision_ms_f64 as u64;
+
     let root_delay_ms = root_delay_ms.ok_or_else(|| {
         GatewayError::ClockUnsynchronized("timedatectl NTPMessage missing RootDelay".to_string())
     })?;
@@ -759,14 +828,21 @@ fn parse_timedatectl_timesync_half_uncertainty_ms(
             "timedatectl NTPMessage missing RootDispersion".to_string(),
         )
     })?;
-    let root_distance_ms = root_delay_ms * 0.5 + root_dispersion_ms;
-    if let Some(max_ms) = root_dist_max_ms
-        && root_distance_ms > max_ms
-    {
-        return Err(GatewayError::ClockUnsynchronized(format!(
-            "timedatectl NTPMessage root distance ({root_distance_ms:.3} ms) exceeds RootDistanceMaxUSec ({max_ms:.3} ms)"
-        )));
-    }
+    let origin_ts_ms = origin_ts_ms.ok_or_else(|| {
+        GatewayError::ClockUnsynchronized(
+            "timedatectl NTPMessage missing OriginateTimestamp".to_string(),
+        )
+    })?;
+    let recv_ts_ms = recv_ts_ms.ok_or_else(|| {
+        GatewayError::ClockUnsynchronized(
+            "timedatectl NTPMessage missing ReceiveTimestamp".to_string(),
+        )
+    })?;
+    let xmit_ts_ms = xmit_ts_ms.ok_or_else(|| {
+        GatewayError::ClockUnsynchronized(
+            "timedatectl NTPMessage missing TransmitTimestamp".to_string(),
+        )
+    })?;
     let dest_ts_ms = dest_ts_ms.ok_or_else(|| {
         GatewayError::ClockUnsynchronized(
             "timedatectl NTPMessage missing DestinationTimestamp".to_string(),
@@ -777,6 +853,41 @@ fn parse_timedatectl_timesync_half_uncertainty_ms(
             "timedatectl show-timesync did not report PollIntervalUSec".to_string(),
         )
     })?;
+
+    // RFC 5905 Section 8: peer round-trip delay delta = (T4 - T1) - (T3 - T2) and
+    // local clock offset theta = ((T2 - T1) + (T3 - T4)) / 2.
+    let t1 = i128::from(origin_ts_ms);
+    let t2 = i128::from(recv_ts_ms);
+    let t3 = i128::from(xmit_ts_ms);
+    let t4 = i128::from(dest_ts_ms);
+    let raw_delay_ms = (t4 - t1) - (t3 - t2);
+    if raw_delay_ms < TIMEDATECTL_MIN_RAW_DELAY_MS {
+        return Err(GatewayError::ClockUnsynchronized(format!(
+            "timedatectl NTPMessage reported invalid negative peer delay ({raw_delay_ms} ms)"
+        )));
+    }
+    let clamped_delay_ms = u64::try_from(raw_delay_ms.max(0)).map_err(|_| {
+        GatewayError::ClockUnsynchronized(
+            "timedatectl NTPMessage peer delay out of range".to_string(),
+        )
+    })?;
+    let peer_delay_half_ms = clamped_delay_ms.div_ceil(2);
+    let raw_offset_ms =
+        u64::try_from(((t2 - t1) + (t3 - t4)).unsigned_abs().div_ceil(2)).map_err(|_| {
+            GatewayError::ClockUnsynchronized(
+                "timedatectl NTPMessage clock offset out of range".to_string(),
+            )
+        })?;
+
+    let root_distance_ms = root_delay_ms * 0.5 + root_dispersion_ms;
+    let sync_distance_ms = peer_delay_half_ms as f64 + root_distance_ms;
+    if let Some(max_ms) = root_dist_max_ms
+        && sync_distance_ms > max_ms
+    {
+        return Err(GatewayError::ClockUnsynchronized(format!(
+            "timedatectl NTPMessage sync distance ({sync_distance_ms:.3} ms) exceeds RootDistanceMaxUSec ({max_ms:.3} ms)"
+        )));
+    }
 
     if dest_ts_ms > now_ms {
         let ahead_ms = dest_ts_ms - now_ms;
@@ -806,7 +917,12 @@ fn parse_timedatectl_timesync_half_uncertainty_ms(
     let sample_drift_ms = err_local_ms(age_ms, max_slew_ppm).map_err(|_| {
         GatewayError::ClockUnsynchronized("timedatectl sample age slew bound overflow".to_string())
     })?;
-    Ok(measured_base_ms.saturating_add(sample_drift_ms))
+    Ok(raw_offset_ms
+        .saturating_add(peer_delay_half_ms)
+        .saturating_add(TIMEDATECTL_TIMESTAMP_QUANTIZATION_MS)
+        .saturating_add(precision_ms)
+        .saturating_add(measured_base_ms)
+        .saturating_add(sample_drift_ms))
 }
 
 /// Probe `timedatectl show` (timedated) and `timedatectl show-timesync` (timesyncd) on systemd
@@ -1197,13 +1313,92 @@ mod timedatectl_tests {
             HOST_CLOCK_MIN_SLEW_PPM,
         )
         .expect("synchronized timesyncd output must produce a conservative bound");
-        // ceil(12.345 / 2 + 15.678 + 1.250) = ceil(23.1005) = 24ms + err_local(2000ms, 100_500ppm)
+        // offset=0 + peer_delay_half=0 + quantization=1000ms + precision(-25)=1ms +
+        // ceil(12.345 / 2 + 15.678 + 1.250)=24ms + err_local(2000ms, 100_500ppm)
         let expected_drift = err_local_ms(2_000, HOST_CLOCK_MIN_SLEW_PPM).unwrap();
-        assert_eq!(bound, 24 + expected_drift);
+        assert_eq!(bound, 1_000 + 1 + 24 + expected_drift);
         assert!(
             bound * 2 <= DEFAULT_MAX_CLOCK_WIDTH_MS,
             "representative synchronized timesyncd full width ({} ms) must fit within default max_clock_width_ms ({DEFAULT_MAX_CLOCK_WIDTH_MS} ms)",
             bound * 2
+        );
+    }
+
+    #[test]
+    fn accounts_for_rfc5905_peer_delay_and_local_offset_in_timedatectl_bound() {
+        let show = "NTPSynchronized=yes\n";
+        let dest_ts_ms = parse_systemd_utc_timestamp_ms("Thu 2026-12-10 02:30:10 UTC").unwrap();
+        let now_ms = dest_ts_ms + 2_000;
+
+        // Large asymmetric peer delay: T4 - T1 = 10s, T3 - T2 = 0s -> delta = 10_000ms,
+        // peer_delay_half = 5_000ms.
+        let large_delay_timesync = concat!(
+            "RootDistanceMaxUSec=10s\n",
+            "PollIntervalUSec=32s\n",
+            "NTPMessage={ Leap=0, Precision=-25, RootDelay=12ms, RootDispersion=15ms, ",
+            "OriginateTimestamp=Thu 2026-12-10 02:30:00 UTC, ",
+            "ReceiveTimestamp=Thu 2026-12-10 02:30:05 UTC, ",
+            "TransmitTimestamp=Thu 2026-12-10 02:30:05 UTC, ",
+            "DestinationTimestamp=Thu 2026-12-10 02:30:10 UTC, ",
+            "Ignored=no, Jitter=1ms }\n",
+        );
+        let delay_bound = parse_timedatectl_timesync_half_uncertainty_ms(
+            show,
+            large_delay_timesync,
+            now_ms,
+            HOST_CLOCK_MIN_SLEW_PPM,
+        )
+        .expect("within 10s RootDistanceMaxUSec, returns widened bound");
+        assert!(
+            delay_bound >= 5_000,
+            "10s peer delay must widen half-uncertainty by >= 5000ms, got {delay_bound}ms"
+        );
+        assert!(
+            delay_bound * 2 > DEFAULT_MAX_CLOCK_WIDTH_MS,
+            "10s peer delay full width ({} ms) must exceed DEFAULT_MAX_CLOCK_WIDTH_MS ({DEFAULT_MAX_CLOCK_WIDTH_MS} ms)",
+            delay_bound * 2
+        );
+        // Same exchange with default 5s RootDistanceMaxUSec fails closed directly because
+        // peer_delay_half (5000ms) + root_distance (21ms) > 5000ms.
+        let capped_delay_timesync =
+            large_delay_timesync.replace("RootDistanceMaxUSec=10s", "RootDistanceMaxUSec=5s");
+        assert!(matches!(
+            parse_timedatectl_timesync_half_uncertainty_ms(
+                show,
+                &capped_delay_timesync,
+                now_ms,
+                HOST_CLOCK_MIN_SLEW_PPM,
+            ),
+            Err(GatewayError::ClockUnsynchronized(_))
+        ));
+
+        // Large local clock offset: T2 = T1 + 4s, T3 = T4 + 4s (T1 = T4 = 02:30:10, T2 = T3 = 02:30:14)
+        // -> delta = 0ms, |theta| = 4_000ms.
+        let large_offset_timesync = concat!(
+            "RootDistanceMaxUSec=5s\n",
+            "PollIntervalUSec=32s\n",
+            "NTPMessage={ Leap=0, Precision=-25, RootDelay=12ms, RootDispersion=15ms, ",
+            "OriginateTimestamp=Thu 2026-12-10 02:30:10 UTC, ",
+            "ReceiveTimestamp=Thu 2026-12-10 02:30:14 UTC, ",
+            "TransmitTimestamp=Thu 2026-12-10 02:30:14 UTC, ",
+            "DestinationTimestamp=Thu 2026-12-10 02:30:10 UTC, ",
+            "Ignored=no, Jitter=1ms }\n",
+        );
+        let offset_bound = parse_timedatectl_timesync_half_uncertainty_ms(
+            show,
+            large_offset_timesync,
+            now_ms,
+            HOST_CLOCK_MIN_SLEW_PPM,
+        )
+        .expect("large offset produces widened bound");
+        assert!(
+            offset_bound >= 4_000,
+            "4s local offset must widen half-uncertainty by >= 4000ms, got {offset_bound}ms"
+        );
+        assert!(
+            offset_bound * 2 > DEFAULT_MAX_CLOCK_WIDTH_MS,
+            "4s local offset full width ({} ms) must exceed DEFAULT_MAX_CLOCK_WIDTH_MS ({DEFAULT_MAX_CLOCK_WIDTH_MS} ms)",
+            offset_bound * 2
         );
     }
 
@@ -1214,8 +1409,20 @@ mod timedatectl_tests {
         let valid_timesync = concat!(
             "RootDistanceMaxUSec=5s\n",
             "PollIntervalUSec=32s\n",
-            "NTPMessage={ Leap=0, RootDelay=12ms, RootDispersion=15ms, ",
+            "NTPMessage={ Leap=0, Precision=-25, RootDelay=12ms, RootDispersion=15ms, ",
+            "OriginateTimestamp=Thu 2026-12-10 02:30:00 UTC, ",
+            "ReceiveTimestamp=Thu 2026-12-10 02:30:00 UTC, ",
+            "TransmitTimestamp=Thu 2026-12-10 02:30:00 UTC, ",
             "DestinationTimestamp=Thu 2026-12-10 02:30:00 UTC, Ignored=no, Jitter=1ms }\n",
+        );
+        assert!(
+            parse_timedatectl_timesync_half_uncertainty_ms(
+                "NTPSynchronized=yes\n",
+                valid_timesync,
+                fresh_now_ms,
+                HOST_CLOCK_MIN_SLEW_PPM,
+            )
+            .is_ok()
         );
 
         // NTPSynchronized=no
@@ -1286,6 +1493,52 @@ mod timedatectl_tests {
             parse_timedatectl_timesync_half_uncertainty_ms(
                 "NTPSynchronized=yes\n",
                 &wide_timesync,
+                fresh_now_ms,
+                HOST_CLOCK_MIN_SLEW_PPM,
+            ),
+            Err(GatewayError::ClockUnsynchronized(_))
+        ));
+        // Missing OriginateTimestamp / ReceiveTimestamp / TransmitTimestamp / Precision
+        for field in [
+            "OriginateTimestamp=Thu 2026-12-10 02:30:00 UTC, ",
+            "ReceiveTimestamp=Thu 2026-12-10 02:30:00 UTC, ",
+            "TransmitTimestamp=Thu 2026-12-10 02:30:00 UTC, ",
+            "Precision=-25, ",
+        ] {
+            let missing_field = valid_timesync.replace(field, "");
+            assert!(
+                matches!(
+                    parse_timedatectl_timesync_half_uncertainty_ms(
+                        "NTPSynchronized=yes\n",
+                        &missing_field,
+                        fresh_now_ms,
+                        HOST_CLOCK_MIN_SLEW_PPM,
+                    ),
+                    Err(GatewayError::ClockUnsynchronized(_))
+                ),
+                "missing `{field}` must fail closed"
+            );
+        }
+        // Positive Precision fails closed
+        let positive_precision = valid_timesync.replace("Precision=-25", "Precision=1");
+        assert!(matches!(
+            parse_timedatectl_timesync_half_uncertainty_ms(
+                "NTPSynchronized=yes\n",
+                &positive_precision,
+                fresh_now_ms,
+                HOST_CLOCK_MIN_SLEW_PPM,
+            ),
+            Err(GatewayError::ClockUnsynchronized(_))
+        ));
+        // Invalid negative peer delay (< -2000ms): T3 - T2 = 3s while T4 - T1 = 0s -> -3000ms
+        let neg_delay = valid_timesync.replace(
+            "TransmitTimestamp=Thu 2026-12-10 02:30:00 UTC",
+            "TransmitTimestamp=Thu 2026-12-10 02:30:03 UTC",
+        );
+        assert!(matches!(
+            parse_timedatectl_timesync_half_uncertainty_ms(
+                "NTPSynchronized=yes\n",
+                &neg_delay,
                 fresh_now_ms,
                 HOST_CLOCK_MIN_SLEW_PPM,
             ),
