@@ -468,6 +468,7 @@ impl Ir {
                     | "outputs"
                     | "context"
                     | "memory"
+                    | "monitor"
                     | "let"
                     | "require"
                     | "escalate"

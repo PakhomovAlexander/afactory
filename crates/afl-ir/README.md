@@ -33,7 +33,8 @@ document written by `compile`. For a compiled document, they check the IR and
 source digests, resolve the bound package closure, rerun the same static
 verifier on the embedded source, and compare the complete lowered IR and
 source spans. With built-in packages, the document can be checked by itself
-from a fresh directory. For local packages, carry the original relative package
+from a fresh directory, including for `on_tick` and `on_diff` monitors.
+For local packages, carry the original relative package
 tree alongside the document. The original source file, lock file, and AF Store
 are unnecessary for this check. All three commands accept flags on either side
 of the input path. The optimizer defaults to `none`.

@@ -1850,6 +1850,85 @@ fn simulation_preserves_static_error_exit_and_rejects_reversed_seeds() {
 }
 
 #[test]
+fn compiled_on_tick_monitor_round_trips_offline() {
+    compiled_monitor_round_trips_offline("on_tick", "");
+}
+
+#[test]
+fn compiled_on_diff_monitor_round_trips_offline() {
+    compiled_monitor_round_trips_offline("on_diff", "max_polls: 2");
+}
+
+fn compiled_monitor_round_trips_offline(mode: &str, polls: &str) {
+    let source = format!(
+        r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as github
+workflow watch_issue {{
+  inputs {{ repo: git.RepoSlug within policy.allowed_repos }}
+  limits {{ max_active_wall: 20s, max_wall: 60s }}
+  monitor issue {{
+    watch: github.fetch_issue@2(repo: in.repo, issue_number: 1, timeout: 2s)
+    mode: {mode}
+    every: 1s
+    {polls}
+    max_events: 1
+    until: ev.title == "closed"
+  }}
+  outputs {{ complete: true }}
+}}
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("monitor.afl"), source).unwrap();
+    let encoded = success(run_in_offline_directory(
+        dir.path(),
+        &["compile", "monitor.afl"],
+    ));
+    let mut compilation: Value = serde_json::from_str(&encoded).unwrap();
+    valid(&validator("afl-ir-v3.json"), &compilation["ir"]);
+    let monitor_index = compilation["ir"]["opcodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|op| op["op"] == "monitor" && op["path"] == "issue")
+        .expect("compiler-emitted monitor opcode");
+    assert_eq!(
+        compilation["ir"]["opcodes"][monitor_index]["operands"]["mode"],
+        mode
+    );
+
+    let detached = tempfile::tempdir().unwrap();
+    let path = detached.path().join("monitor.ir.json");
+    std::fs::write(&path, encoded).unwrap();
+    let inspect = |verb| {
+        let output =
+            run_in_offline_directory(detached.path(), &[verb, "monitor.ir.json", "--json"]);
+        let diagnostics: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), diagnostics)
+    };
+    let checked = inspect("check");
+    assert_eq!(inspect("validate"), checked);
+    assert_eq!(checked.0, Some(0), "{}", checked.1);
+    assert_eq!(checked.1["error_count"], 0);
+
+    let ir = &compilation["ir"];
+    let parsed = afl_ir::Ir::parse_identity(&ir.to_string()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), *ir);
+
+    compilation["ir"]["opcodes"][monitor_index]["op"] = "unknown_monitor".into();
+    rehash_ir(&mut compilation);
+    std::fs::write(&path, compilation.to_string()).unwrap();
+    let rejected = inspect("check");
+    assert_eq!(inspect("validate"), rejected);
+    assert_eq!(rejected.0, Some(1), "{}", rejected.1);
+    assert_eq!(
+        rejected.1["diagnostics"][0]["message"],
+        "invalid RC1 opcode"
+    );
+}
+
+#[test]
 fn check_and_validate_accept_identity_ir_and_refuse_tampered_or_open_documents() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
