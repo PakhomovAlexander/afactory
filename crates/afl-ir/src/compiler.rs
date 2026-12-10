@@ -161,7 +161,11 @@ pub(crate) struct Compiler<'s> {
 }
 
 pub(crate) fn check_rc1(program: &Program<'_>) -> Result<()> {
-    if let Some(feature) = program.deferred.first() {
+    if let Some(feature) = program
+        .deferred
+        .iter()
+        .find(|feature| feature.kind != DeferredFeature::Settled)
+    {
         return Err(error(
             "E0901",
             feature.span,

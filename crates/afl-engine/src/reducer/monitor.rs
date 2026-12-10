@@ -168,7 +168,10 @@ impl Reducer {
                         let j = journal.as_ref().expect("verified execution journal");
                         let exec = j.execution.as_ref().expect("verified execution");
                         if let Some(contract) = exec.host.clock_contract(watch_op) {
-                            let cursor_utc_ms = epoch.anchor_utc_ms.unwrap_or(now.utc_upper_ms);
+                            let cursor_utc_ms = epoch
+                                .cursor_utc_ms
+                                .or(epoch.anchor_utc_ms)
+                                .ok_or(Error::Deadline)?;
                             let timing = &watch["timing"];
                             let active_bound_ms = watch_active_bound_ms(timing)?;
                             let cancel_grace_ms = timing["cancel_grace_ms"].as_u64().unwrap_or(0);
@@ -207,8 +210,6 @@ impl Reducer {
 
                             if is_baseline || is_quiet {
                                 let external_until = self.eval_external_until(
-                                    step.path,
-                                    epoch.poll_count,
                                     until_expr,
                                     until_uses_event,
                                     state,
@@ -223,6 +224,7 @@ impl Reducer {
                                         epoch.poll_count,
                                         true,
                                         &digest,
+                                        now.utc_upper_ms,
                                         None,
                                         Some((MonitorOutcome::Succeeded, None)),
                                     )?;
@@ -239,6 +241,7 @@ impl Reducer {
                                         epoch.poll_count,
                                         true,
                                         &digest,
+                                        now.utc_upper_ms,
                                         None,
                                         Some((outcome, Some(&reason))),
                                     )?;
@@ -260,6 +263,7 @@ impl Reducer {
                                     epoch.poll_count,
                                     true,
                                     &digest,
+                                    now.utc_upper_ms,
                                     Some(&next_at),
                                     None,
                                 )?;
@@ -272,6 +276,7 @@ impl Reducer {
                                     epoch.poll_count,
                                     epoch.diff_epoch,
                                     &digest,
+                                    now.utc_upper_ms,
                                     &digest,
                                     &ev_bytes,
                                 )?;
@@ -285,6 +290,7 @@ impl Reducer {
                                 epoch.poll_count,
                                 epoch.diff_epoch,
                                 &digest,
+                                now.utc_upper_ms,
                                 &digest,
                                 &ev_bytes,
                             )?;
@@ -342,13 +348,8 @@ impl Reducer {
                         }
                     }
 
-                    let until_satisfied = self.eval_phase2_until(
-                        step.path,
-                        epoch.poll_count,
-                        until_expr,
-                        &phase2_state,
-                        journal,
-                    )?;
+                    let until_satisfied =
+                        self.eval_phase2_until(until_expr, &phase2_state, journal)?;
                     let completed_events =
                         epoch.diff_epoch.checked_add(1).ok_or(Error::Deadline)?;
                     let poll_exhausted = match mode {
@@ -410,45 +411,38 @@ impl Reducer {
 
     fn eval_external_until(
         &self,
-        monitor_path: &str,
-        poll_count: u64,
         until_expr: Option<&Value>,
         until_uses_event: bool,
         state: &State,
         journal: &Option<Journal<'_, '_>>,
     ) -> Result<bool> {
-        if let Some(j) = journal.as_ref()
-            && let Some(exec) = j.execution.as_ref()
-            && let Some(satisfied) = exec.host.monitor_until_external(monitor_path, poll_count)?
-        {
-            return Ok(satisfied);
+        let Some(expr) = until_expr else {
+            return Ok(false);
+        };
+        if until_uses_event {
+            return Ok(false);
         }
-        if let Some(expr) = until_expr
-            && !until_uses_event
-        {
-            return boolean(&self.eval(expr, state)?);
-        }
-        Ok(false)
+        let host = journal
+            .as_ref()
+            .and_then(|j| j.execution.as_ref())
+            .map(|exec| exec.host);
+        boolean(&self.eval_with_host(expr, state, host)?)
     }
 
     fn eval_phase2_until(
         &self,
-        monitor_path: &str,
-        poll_count: u64,
         until_expr: Option<&Value>,
         phase2_state: &State,
         journal: &Option<Journal<'_, '_>>,
     ) -> Result<bool> {
-        if let Some(j) = journal.as_ref()
-            && let Some(exec) = j.execution.as_ref()
-            && let Some(true) = exec.host.monitor_until_external(monitor_path, poll_count)?
-        {
-            return Ok(true);
-        }
-        if let Some(expr) = until_expr {
-            return boolean(&self.eval(expr, phase2_state)?);
-        }
-        Ok(false)
+        let Some(expr) = until_expr else {
+            return Ok(false);
+        };
+        let host = journal
+            .as_ref()
+            .and_then(|j| j.execution.as_ref())
+            .map(|exec| exec.host);
+        boolean(&self.eval_with_host(expr, phase2_state, host)?)
     }
 
     fn eval_exhaust(&self, exhaust: &Value, state: &State) -> Result<(MonitorOutcome, String)> {

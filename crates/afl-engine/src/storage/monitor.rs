@@ -103,6 +103,7 @@ pub struct MonitorEpochState {
     pub anchor_boot_id: Option<String>,
     pub anchor_boot_ns: Option<u64>,
     pub anchor_utc_ms: Option<i64>,
+    pub cursor_utc_ms: Option<i64>,
     pub next_poll_at: Option<MonitorPollSchedule>,
     pub outcome: Option<MonitorOutcome>,
     pub outcome_reason: Option<String>,
@@ -135,11 +136,12 @@ fn decode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<MonitorEpochSt
     let anchor_boot_id: Option<String> = row.get(8)?;
     let anchor_boot_ns_raw: Option<i64> = row.get(9)?;
     let anchor_utc_ms: Option<i64> = row.get(10)?;
-    let next_poll_boot_id: Option<String> = row.get(11)?;
-    let next_poll_boot_ns_raw: Option<i64> = row.get(12)?;
-    let next_poll_utc_ms: Option<i64> = row.get(13)?;
-    let outcome_raw: Option<String> = row.get(14)?;
-    let outcome_reason: Option<String> = row.get(15)?;
+    let cursor_utc_ms: Option<i64> = row.get(11)?;
+    let next_poll_boot_id: Option<String> = row.get(12)?;
+    let next_poll_boot_ns_raw: Option<i64> = row.get(13)?;
+    let next_poll_utc_ms: Option<i64> = row.get(14)?;
+    let outcome_raw: Option<String> = row.get(15)?;
+    let outcome_reason: Option<String> = row.get(16)?;
 
     Ok((|| {
         let mode = MonitorMode::parse(&mode_raw)?;
@@ -179,6 +181,7 @@ fn decode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<MonitorEpochSt
             anchor_boot_id,
             anchor_boot_ns,
             anchor_utc_ms,
+            cursor_utc_ms,
             next_poll_at,
             outcome,
             outcome_reason,
@@ -188,7 +191,7 @@ fn decode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<MonitorEpochSt
 
 const SELECT_EPOCH: &str = "SELECT mode, phase, poll_count, diff_epoch, has_baseline,
         last_poll_digest, ev_payload_ref, ev_payload,
-        anchor_boot_id, anchor_boot_ns, anchor_utc_ms,
+        anchor_boot_id, anchor_boot_ns, anchor_utc_ms, cursor_utc_ms,
         next_poll_boot_id, next_poll_boot_ns, next_poll_utc_ms,
         outcome, outcome_reason
     FROM monitor_epochs
@@ -242,8 +245,8 @@ impl Store {
         tx.execute(
             "INSERT INTO monitor_epochs (
                 run_id, frame_key, mode, phase, poll_count, diff_epoch, has_baseline,
-                anchor_boot_id, anchor_boot_ns, anchor_utc_ms
-            ) VALUES (?1, ?2, ?3, 'phase1_idle', 0, 0, 0, ?4, ?5, ?6)",
+                anchor_boot_id, anchor_boot_ns, anchor_utc_ms, cursor_utc_ms
+            ) VALUES (?1, ?2, ?3, 'phase1_idle', 0, 0, 0, ?4, ?5, ?6, ?6)",
             params![
                 run_id,
                 frame_key.as_str(),
@@ -268,6 +271,7 @@ impl Store {
         expected_poll_count: u64,
         has_baseline: bool,
         last_poll_digest: &str,
+        cursor_utc_ms: i64,
         next_poll_at: Option<&MonitorPollSchedule>,
         terminal: Option<(MonitorOutcome, Option<&str>)>,
     ) -> Result<MonitorEpochState> {
@@ -300,20 +304,22 @@ impl Store {
              SET poll_count = ?1,
                  has_baseline = ?2,
                  last_poll_digest = ?3,
-                 next_poll_boot_id = ?4,
-                 next_poll_boot_ns = ?5,
-                 next_poll_utc_ms = ?6,
-                 phase = ?7,
-                 outcome = ?8,
-                 outcome_reason = ?9
-             WHERE run_id = ?10
-               AND frame_key = ?11
+                 cursor_utc_ms = ?4,
+                 next_poll_boot_id = ?5,
+                 next_poll_boot_ns = ?6,
+                 next_poll_utc_ms = ?7,
+                 phase = ?8,
+                 outcome = ?9,
+                 outcome_reason = ?10
+             WHERE run_id = ?11
+               AND frame_key = ?12
                AND phase = 'phase1_idle'
-               AND poll_count = ?12",
+               AND poll_count = ?13",
             params![
                 next_i64,
                 i64::from(has_baseline),
                 last_poll_digest,
+                cursor_utc_ms,
                 next_boot_id,
                 next_boot_ns,
                 next_utc_ms,
@@ -344,6 +350,7 @@ impl Store {
         expected_poll_count: u64,
         expected_diff_epoch: u64,
         last_poll_digest: &str,
+        cursor_utc_ms: i64,
         ev_payload_ref: &str,
         ev_payload: &[u8],
     ) -> Result<MonitorEpochState> {
@@ -366,20 +373,22 @@ impl Store {
              SET poll_count = ?1,
                  has_baseline = 1,
                  last_poll_digest = ?2,
+                 cursor_utc_ms = ?3,
                  phase = 'phase2_running',
-                 ev_payload_ref = ?3,
-                 ev_payload = ?4,
+                 ev_payload_ref = ?4,
+                 ev_payload = ?5,
                  next_poll_boot_id = NULL,
                  next_poll_boot_ns = NULL,
                  next_poll_utc_ms = NULL
-             WHERE run_id = ?5
-               AND frame_key = ?6
+             WHERE run_id = ?6
+               AND frame_key = ?7
                AND phase = 'phase1_idle'
-               AND poll_count = ?7
-               AND diff_epoch = ?8",
+               AND poll_count = ?8
+               AND diff_epoch = ?9",
             params![
                 next_poll_i64,
                 last_poll_digest,
+                cursor_utc_ms,
                 ev_payload_ref,
                 ev_payload,
                 run_id,

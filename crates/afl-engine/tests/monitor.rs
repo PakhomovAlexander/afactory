@@ -21,8 +21,8 @@ use afl_engine::{
             effective_local_ppm, err_local, err_remote,
         },
         execution::{
-            Adapter, Allowance, Call, ClockEvidence, DispatchKind, ExecutionPolicy, Host,
-            Observation, OperationPin,
+            Adapter, Allowance, Call, ClockEvidence, DecisionResponse, DispatchKind,
+            ExecutionPolicy, Host, Observation, OperationPin,
         },
     },
     storage::{EffectRequest, FrameKey, MonitorPhase, Store},
@@ -288,13 +288,15 @@ impl Adapter for ScriptedAdapter {
 struct MonitorHost<'a> {
     trust: &'a VerifiedTrust,
     pin: &'a ExecutionPolicy,
+    boot_id: Mutex<String>,
     boot_ms: AtomicU64,
     utc_offset_ms: AtomicU64,
     cancel: AtomicBool,
     watch: ScriptedAdapter,
     notify: ScriptedAdapter,
     contract: Option<ClockContract>,
-    external_until_at_poll: Option<u64>,
+    settled_targets: Mutex<BTreeSet<String>>,
+    decision_response: Mutex<Option<DecisionResponse>>,
 }
 
 impl<'a> MonitorHost<'a> {
@@ -307,19 +309,31 @@ impl<'a> MonitorHost<'a> {
         Self {
             trust,
             pin,
+            boot_id: Mutex::new(pin.origin.boot_id.clone()),
             boot_ms: AtomicU64::new(0),
             utc_offset_ms: AtomicU64::new(0),
             cancel: AtomicBool::new(false),
             watch: ScriptedAdapter::new(watch_responses),
             notify: ScriptedAdapter::new(notify_responses),
             contract: None,
-            external_until_at_poll: None,
+            settled_targets: Mutex::new(BTreeSet::new()),
+            decision_response: Mutex::new(None),
         }
     }
 
     fn advance_ms(&self, delta_ms: u64) {
         self.boot_ms.fetch_add(delta_ms, Ordering::SeqCst);
         self.utc_offset_ms.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+
+    fn reboot(&self, new_boot_id: &str, utc_offset_ms: u64) {
+        *self.boot_id.lock().unwrap() = new_boot_id.to_owned();
+        self.boot_ms.store(0, Ordering::SeqCst);
+        self.utc_offset_ms.store(utc_offset_ms, Ordering::SeqCst);
+    }
+
+    fn mark_settled(&self, name: &str) {
+        self.settled_targets.lock().unwrap().insert(name.to_owned());
     }
 }
 
@@ -332,7 +346,7 @@ impl Host for MonitorHost<'_> {
         let boot_ms = self.boot_ms.load(Ordering::SeqCst);
         let utc_delta = self.utc_offset_ms.load(Ordering::SeqCst) as i64;
         Ok(ClockEvidence {
-            boot_id: self.pin.origin.boot_id.clone(),
+            boot_id: self.boot_id.lock().unwrap().clone(),
             boot_ms,
             utc_upper_ms: self.pin.origin.utc_upper_ms + utc_delta,
         })
@@ -354,7 +368,7 @@ impl Host for MonitorHost<'_> {
             .ok_or_else(|| ReduceError::AdapterUnavailable(call.operation.into()))?;
         let adapter: &dyn Adapter = match call.operation {
             WATCH_OP => &self.watch,
-            NOTIFY_OP => &self.notify,
+            NOTIFY_OP | "@af/git@1.tag@1" => &self.notify,
             _ => return Err(ReduceError::AdapterUnavailable(call.operation.into())),
         };
         Ok((adapter, pin))
@@ -362,6 +376,10 @@ impl Host for MonitorHost<'_> {
 
     fn authorize(&self, _run: &RunContext, _call: &Call<'_>) -> Result<()> {
         Ok(())
+    }
+
+    fn decision(&self, _prepared: &approval::PreparedDecision) -> Result<Option<DecisionResponse>> {
+        Ok(self.decision_response.lock().unwrap().take())
     }
 
     fn clock_contract(&self, operation: &str) -> Option<ClockContract> {
@@ -372,10 +390,8 @@ impl Host for MonitorHost<'_> {
         }
     }
 
-    fn monitor_until_external(&self, _monitor_path: &str, poll_count: u64) -> Result<Option<bool>> {
-        Ok(self
-            .external_until_at_poll
-            .map(|target| poll_count >= target))
+    fn settled_observation(&self, name: &str) -> Result<bool> {
+        Ok(self.settled_targets.lock().unwrap().contains(name))
     }
 }
 
@@ -608,9 +624,38 @@ fn crash_during_phase2_resumes_exactly_once_without_repolling_phase1() {
 fn external_until_terminates_immediately_on_quiet_poll() {
     let dir = private_tempdir();
     let fixture = TrustFixture::new();
-    let trust =
-        VerifiedTrust::verify(&fixture.document("watch_pr"), &fixture.anchor(), NOW_MS).unwrap();
-    let program = compile_program(dir.path(), ON_DIFF_SOURCE);
+    let trust = VerifiedTrust::verify(
+        &fixture.document("watch_settled"),
+        &fixture.anchor(),
+        NOW_MS,
+    )
+    .unwrap();
+    let settled_source = r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as github
+
+workflow watch_settled {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    issue_number: Int
+  }
+  limits {
+    max_active_wall: 10m
+    max_wall: 20m
+  }
+  monitor issue_watch {
+    watch: github.fetch_issue@2(repo: in.repo, issue_number: in.issue_number, timeout: 1m)
+    mode: on_diff
+    every: 10s
+    max_polls: 3
+    max_events: 2
+    until: settled("pr_merged")
+    on_exhaust: escalate("issue never settled")
+  }
+  outputs { done: true }
+}
+"#;
+    let program = compile_program(dir.path(), settled_source);
     let pin = default_pin(100_500);
     let inputs = json!({"repo": REPO, "issue_number": 9});
     let policy = json!({"allowed_repos": [REPO]});
@@ -621,33 +666,96 @@ fn external_until_terminates_immediately_on_quiet_poll() {
         &fixture,
         &trust,
         &program,
-        "watch_pr",
+        "watch_settled",
         "run-ext-until",
         &inputs,
         &policy,
         &pin,
     );
 
-    // Poll 0 baseline "v0", then Poll 1 quiet "v0" with external until firing at poll_count >= 1.
-    let mut host = MonitorHost::new(
+    // Poll 0 baseline "v0" with "pr_merged" unsettled -> waits.
+    let host = MonitorHost::new(
         &trust,
         &pin,
         vec![Ok(issue_payload("v0")), Ok(issue_payload("v0"))],
         vec![],
     );
-    host.external_until_at_poll = Some(1);
-
     let out0 = program
         .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host)
         .unwrap();
     assert!(matches!(out0, Outcome::WaitingMonitor(w) if w.poll_count == 1));
 
+    // Mark "pr_merged" durably settled before quiet poll 1 -> terminates immediately!
+    host.mark_settled("pr_merged");
     host.advance_ms(10_000);
     let out1 = program
         .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host)
         .unwrap();
     assert_eq!(out1, Outcome::Succeeded(json!({"done": true})));
     assert!(host.notify.call_frames().is_empty());
+
+    // A monitor WITHOUT `until:` MUST NOT be prematurely completed even if the host has settled observations!
+    let no_until_source = r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as github
+
+workflow watch_no_until {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    issue_number: Int
+  }
+  limits {
+    max_active_wall: 10m
+    max_wall: 20m
+  }
+  monitor issue_watch {
+    watch: github.fetch_issue@2(repo: in.repo, issue_number: in.issue_number, timeout: 1m)
+    mode: on_diff
+    every: 10s
+    max_polls: 1
+    max_events: 1
+    on_exhaust: escalate("no until clause")
+  }
+  outputs { done: true }
+}
+"#;
+    let dir2 = private_tempdir();
+    let trust2 = VerifiedTrust::verify(
+        &fixture.document("watch_no_until"),
+        &fixture.anchor(),
+        NOW_MS,
+    )
+    .unwrap();
+    let program2 = compile_program(dir2.path(), no_until_source);
+    let mut store2 = Store::create(dir2.path().join("store2.sqlite")).unwrap();
+    let run2 = admit_run(
+        &mut store2,
+        &fixture,
+        &trust2,
+        &program2,
+        "watch_no_until",
+        "run-no-until",
+        &inputs,
+        &policy,
+        &pin,
+    );
+    let host2 = MonitorHost::new(
+        &trust2,
+        &pin,
+        vec![Ok(issue_payload("v0")), Ok(issue_payload("v0"))],
+        vec![],
+    );
+    host2.mark_settled("pr_merged");
+    host2.mark_settled("issue_watch");
+    let wait = program2
+        .execute(&mut store2, &run2.run_id, &inputs, &policy, &pin, &host2)
+        .unwrap();
+    assert!(matches!(wait, Outcome::WaitingMonitor(w) if w.poll_count == 1));
+    host2.advance_ms(10_000);
+    let final_out = program2
+        .execute(&mut store2, &run2.run_id, &inputs, &policy, &pin, &host2)
+        .unwrap();
+    assert_eq!(final_out, Outcome::Escalated("no until clause".into()));
 }
 
 #[test]
@@ -884,4 +992,361 @@ fn crash_before_diff_commit_reconciles_without_redispatch_and_exhaustion_escalat
         Outcome::Escalated("issue never became ready".into())
     );
     assert!(host_ex.notify.call_frames().is_empty());
+}
+
+#[test]
+fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("watch_pr"), &fixture.anchor(), NOW_MS).unwrap();
+    let program = compile_program(dir.path(), ON_DIFF_SOURCE);
+    let pin = default_pin(100_500);
+    let inputs = json!({"repo": REPO, "issue_number": 77});
+    let policy = json!({"allowed_repos": [REPO]});
+    let store_path = dir.path().join("store-reboot.sqlite");
+    let mut store = Store::create(&store_path).unwrap();
+    let run = admit_run(
+        &mut store,
+        &fixture,
+        &trust,
+        &program,
+        "watch_pr",
+        "run-reboot",
+        &inputs,
+        &policy,
+        &pin,
+    );
+
+    // Poll 0 baseline on initial boot ("boot-monitor-1") at t=0.
+    let host0 = MonitorHost::new(&trust, &pin, vec![Ok(issue_payload("v0"))], vec![]);
+    let out0 = program
+        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host0)
+        .unwrap();
+    assert!(matches!(out0, Outcome::WaitingMonitor(w) if w.poll_count == 1));
+    drop(store);
+
+    // Reboot to "boot-monitor-2" (boot_ms resets to 0) at UTC + 4s (< 10s next_poll_utc_ms):
+    // must resume cleanly without Deadline error and stay WaitingMonitor!
+    let mut store2 = Store::open(&store_path).unwrap();
+    let host_early = MonitorHost::new(&trust, &pin, vec![], vec![]);
+    host_early.reboot("boot-monitor-2", 4_000);
+    let out_early = program
+        .execute(
+            &mut store2,
+            &run.run_id,
+            &inputs,
+            &policy,
+            &pin,
+            &host_early,
+        )
+        .unwrap();
+    assert!(matches!(out_early, Outcome::WaitingMonitor(w) if w.poll_count == 1));
+    assert!(host_early.watch.call_frames().is_empty());
+
+    // On the new boot_id, if UTC elapsed + slew margin exceeds max_wall (20m = 1_200_000ms),
+    // must still fail closed with Error::Deadline!
+    let host_late = MonitorHost::new(&trust, &pin, vec![], vec![]);
+    host_late.reboot("boot-monitor-2", 1_100_000);
+    let err_late = program
+        .execute(&mut store2, &run.run_id, &inputs, &policy, &pin, &host_late)
+        .unwrap_err();
+    assert!(matches!(err_late, ReduceError::Deadline));
+
+    // At UTC + 10s on "boot-monitor-2", poll 1 is due via UTC fallback and completes!
+    let host_due = MonitorHost::new(
+        &trust,
+        &pin,
+        vec![Ok(issue_payload("ready"))],
+        vec![Ok(json!({})), Ok(json!({}))],
+    );
+    host_due.reboot("boot-monitor-2", 10_000);
+    let out_due = program
+        .execute(&mut store2, &run.run_id, &inputs, &policy, &pin, &host_due)
+        .unwrap();
+    assert_eq!(out_due, Outcome::Succeeded(json!({"done": true})));
+    assert_eq!(host_due.watch.call_frames(), vec!["fk1:issue_watch#poll@1"]);
+}
+
+#[test]
+fn retention_cursor_advances_across_polls_and_fails_on_stale_gap() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("watch_pr"), &fixture.anchor(), NOW_MS).unwrap();
+    let source = r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as github
+
+workflow watch_pr {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    issue_number: Int
+  }
+  limits {
+    max_active_wall: 10m
+    max_wall: 20m
+  }
+  monitor issue_watch {
+    watch: github.fetch_issue@2(repo: in.repo, issue_number: in.issue_number, timeout: 10s)
+    mode: on_diff
+    every: 10s
+    max_polls: 5
+    max_events: 2
+    until: ev.title == "ready"
+    on_exhaust: escalate("exhausted")
+  }
+  outputs { done: true }
+}
+"#;
+    let program = compile_program(dir.path(), source);
+    let pin = default_pin(100_500);
+    let inputs = json!({"repo": REPO, "issue_number": 88});
+    let policy = json!({"allowed_repos": [REPO]});
+    let mut store = Store::create(dir.path().join("store-cursor.sqlite")).unwrap();
+    let run = admit_run(
+        &mut store,
+        &fixture,
+        &trust,
+        &program,
+        "watch_pr",
+        "run-cursor-fresh",
+        &inputs,
+        &policy,
+        &pin,
+    );
+
+    // Active bound = 10s, 2*every = 20s -> inflated ~33.4s + c_op 1s = 34.4s.
+    // With 10s gap between polls: span ~44.4s + err_remote(5%) ~46.7s < 55s min_retention_ms!
+    // After 5 polls (total age from creation = 50s + 34.4s = 84.4s > 55s!), it MUST still succeed
+    // because cursor_utc_ms advances on every durable poll!
+    let contract = ClockContract {
+        max_clock_rate_error_ppm: 50_000,
+        max_skew_ms: 500,
+        worst_accept_delay_ms: 250,
+        timestamp_granularity_ms: 250,
+        min_retention_ms: 55_000,
+    };
+    let mut host = MonitorHost::new(
+        &trust,
+        &pin,
+        vec![
+            Ok(issue_payload("v0")),
+            Ok(issue_payload("v0")),
+            Ok(issue_payload("v0")),
+            Ok(issue_payload("v0")),
+            Ok(issue_payload("v0")),
+            Ok(issue_payload("ready")),
+        ],
+        vec![],
+    );
+    host.contract = Some(contract);
+
+    for poll in 0..5u64 {
+        let out = program
+            .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host)
+            .unwrap();
+        assert!(matches!(out, Outcome::WaitingMonitor(w) if w.poll_count == poll + 1));
+        host.advance_ms(10_000);
+    }
+    // Total elapsed from monitor creation is now 50s, well past min_retention_ms when combined
+    // with active_bound + 2*every, yet gap since poll 4 cursor is only 10s -> succeeds!
+    let out_final = program
+        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host)
+        .unwrap();
+    assert_eq!(out_final, Outcome::Succeeded(json!({"done": true})));
+
+    // Now verify that a STALE gap exceeding min_retention_ms since the last poll still fails closed!
+    let mut store_stale = Store::create(dir.path().join("store-stale.sqlite")).unwrap();
+    let run_stale = admit_run(
+        &mut store_stale,
+        &fixture,
+        &trust,
+        &program,
+        "watch_pr",
+        "run-cursor-stale",
+        &inputs,
+        &policy,
+        &pin,
+    );
+    let mut host_stale = MonitorHost::new(
+        &trust,
+        &pin,
+        vec![Ok(issue_payload("v0")), Ok(issue_payload("v0"))],
+        vec![],
+    );
+    host_stale.contract = Some(contract);
+    let out0 = program
+        .execute(
+            &mut store_stale,
+            &run_stale.run_id,
+            &inputs,
+            &policy,
+            &pin,
+            &host_stale,
+        )
+        .unwrap();
+    assert!(matches!(out0, Outcome::WaitingMonitor(w) if w.poll_count == 1));
+    // Stall for 30s (> remaining retention budget of ~20s) -> must fail closed with Deadline!
+    host_stale.advance_ms(30_000);
+    let err = program
+        .execute(
+            &mut store_stale,
+            &run_stale.run_id,
+            &inputs,
+            &policy,
+            &pin,
+            &host_stale,
+        )
+        .unwrap_err();
+    assert!(matches!(err, ReduceError::Deadline));
+}
+
+#[test]
+fn approval_freshness_rejects_expiry_between_raw_utc_and_conservative_utc_hi() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let bob = SigningKey::from_bytes(&[33; 32]);
+    let bob_principal = "principal:bob@example.test";
+    let body = format!(
+        r#"
+schema = "afl-trust/1"
+serial = 1
+expires_at = "2027-06-01T00:00:00Z"
+
+[principals."{ALICE}"]
+pubkey = "{}"
+
+[principals."{bob_principal}"]
+pubkey = "{}"
+
+[owners]
+maintainers = ["{ALICE}", "{bob_principal}"]
+
+[identity_directory]
+
+[requester_delegates]
+
+[packages."@af/git@1"]
+allowed_ops = ["tag"]
+allowed_effect_classes = ["reconcilable_mutation"]
+protected_paths = []
+
+[workflows.gated_tag]
+repositories = ["{REPO}"]
+allowed_ops = ["@af/git@1.tag@1"]
+allow_self_approval = false
+quorum_group = "maintainers"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+"#,
+        pubkey(&fixture.alice),
+        pubkey(&bob),
+    );
+    let bytes = VerifiedTrust::signing_bytes(&body).unwrap();
+    let root_sig = sign_proof("root", &fixture.root, &bytes);
+    let admin_sig = sign_proof("admin", &fixture.admin, &bytes);
+    let trust_doc = format!(
+        r#"root_signatures = [{{ signer = "root", signature = "{}" }}]
+policy_admin_signatures = [{{ signer = "admin", signature = "{}" }}]
+{body}"#,
+        root_sig.signature, admin_sig.signature
+    );
+    let trust = VerifiedTrust::verify(&trust_doc, &fixture.anchor(), NOW_MS).unwrap();
+
+    let source = r#"afl 1
+import "@af/git@1" as git
+
+workflow gated_tag {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    target_sha: git.Sha
+  }
+  limits {
+    max_active_wall: 10m
+    max_wall: 20m
+  }
+  step gate = decide(
+    choice: ["approve", "reject"],
+    authorized_choices: ["approve"],
+    quorum: 1 of policy.maintainers,
+    expires: 105s,
+    bind: [in.repo, in.target_sha]
+  )
+  require gate is "approve" else cancel("declined")
+  step tag = call git.tag@1(
+    repo: in.repo,
+    sha: in.target_sha,
+    endorse_with: gate,
+    timeout: 30s
+  )
+  outputs { done: true }
+}
+"#;
+    let program = compile_program(dir.path(), source);
+    let mut pin = default_pin(100_500);
+    pin.operations.insert(
+        "@af/git@1.tag@1".into(),
+        OperationPin {
+            adapter_digest: digest_of('c'),
+            authority_instance_id: "auth-git-tag".into(),
+            kind: DispatchKind::RemoteMutation,
+            ceiling: Allowance {
+                cost_microusd: 10,
+                tokens: 10,
+            },
+        },
+    );
+    let inputs = json!({"repo": REPO, "target_sha": "a".repeat(40)});
+    let policy = json!({"allowed_repos": [REPO]});
+    let mut store = Store::create(dir.path().join("store-approval.sqlite")).unwrap();
+    let run = admit_run(
+        &mut store,
+        &fixture,
+        &trust,
+        &program,
+        "gated_tag",
+        "run-approval-slew",
+        &inputs,
+        &policy,
+        &pin,
+    );
+
+    // Step 1: at t=0, prepare decision expiring at NOW_MS + 105_000ms.
+    let host0 = MonitorHost::new(&trust, &pin, vec![], vec![]);
+    let out0 = program
+        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host0)
+        .unwrap();
+    let Outcome::Waiting(key) = out0 else {
+        panic!("expected Outcome::Waiting, got {out0:?}");
+    };
+
+    // Inspect prepared decision and sign it with bob (distinct from requester alice).
+    let (prepared, _) = approval::inspect(&store, &key).unwrap();
+    let signing_bytes = prepared.signing_bytes("approve").unwrap();
+    let proof = sign_proof(bob_principal, &bob, &signing_bytes);
+    let signed = approval::SignedDecision {
+        schema: "afl/signed-decision@3".into(),
+        canonical_preimage_jcs: String::from_utf8(signing_bytes).unwrap(),
+        signatures: vec![proof],
+    };
+
+    // Advance boot + UTC by 100_000ms:
+    // raw utc = NOW_MS + 100_000 < expires_at_ms (NOW_MS + 105_000),
+    // BUT conservative utc_hi = NOW_MS + 100_000 + err_local(100_000, 100_500) = NOW_MS + 111_173 > expires_at_ms!
+    // Admission.now_ms MUST use conservative utc_hi and reject the expired decision!
+    let host1 = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
+    host1.advance_ms(100_000);
+    *host1.decision_response.lock().unwrap() = Some(DecisionResponse {
+        choice: "approve".into(),
+        receipt: signed,
+    });
+    let err = program
+        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host1)
+        .unwrap_err();
+    assert!(
+        matches!(err, ReduceError::Approval(approval::Error::Expired)),
+        "expected approval::Error::Expired when expiry falls between raw utc and conservative utc_hi, got {err:?}"
+    );
 }

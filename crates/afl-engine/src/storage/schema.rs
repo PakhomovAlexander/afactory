@@ -94,6 +94,7 @@ const MONITOR_EPOCHS: &str = "CREATE TABLE monitor_epochs (
         anchor_boot_id TEXT,
         anchor_boot_ns INTEGER CHECK (anchor_boot_ns IS NULL OR anchor_boot_ns >= 0),
         anchor_utc_ms INTEGER,
+        cursor_utc_ms INTEGER,
         next_poll_boot_id TEXT,
         next_poll_boot_ns INTEGER CHECK (next_poll_boot_ns IS NULL OR next_poll_boot_ns >= 0),
         next_poll_utc_ms INTEGER,

@@ -307,13 +307,9 @@ pub trait Host {
         None
     }
 
-    /// Optional external `until:` predicate override for monitor quiet polls and Phase-2 exits.
-    fn monitor_until_external(
-        &self,
-        _monitor_path: &str,
-        _poll_count: u64,
-    ) -> Result<Option<bool>> {
-        Ok(None)
+    /// Optional durable external `settled(...)` / `<name>.settled` observation for monitor `until:` predicates.
+    fn settled_observation(&self, _name: &str) -> Result<bool> {
+        Ok(false)
     }
 }
 
@@ -321,6 +317,7 @@ pub struct PublicationCall<'a> {
     pub call: &'a Call<'a>,
     pub gate: Option<&'a FrameKey>,
     pub deadline: Instant,
+    pub dispatched_at_ms: i64,
 }
 
 pub trait PublicationAdapter {
@@ -513,25 +510,48 @@ impl Execution<'_> {
     fn clock_bounds(&self) -> Result<(i64, i64, Duration)> {
         let now = self.host.clock()?;
         let origin = &self.pin.origin;
-        let elapsed = now
-            .boot_ms
-            .checked_sub(origin.boot_ms)
-            .ok_or(Error::Deadline)?;
-        if origin.boot_id.is_empty() || origin.boot_id != now.boot_id || origin.utc_upper_ms < 0 {
+        if origin.boot_id.is_empty()
+            || now.boot_id.is_empty()
+            || origin.utc_upper_ms < 0
+            || now.utc_upper_ms < 0
+        {
             return Err(Error::Deadline);
         }
         let rho_local = effective_local_ppm(self.pin.max_slew_ppm, 0)?;
-        let adjustment = err_local(elapsed, rho_local)?;
-        let projected_hi = i64::try_from(u128::from(elapsed) + u128::from(adjustment))
-            .ok()
-            .and_then(|elapsed| origin.utc_upper_ms.checked_add(elapsed))
-            .ok_or(Error::Deadline)?;
-        let utc_hi = projected_hi.max(now.utc_upper_ms);
-        let raw_projected = i64::try_from(elapsed)
-            .ok()
-            .and_then(|elapsed| origin.utc_upper_ms.checked_add(elapsed))
-            .ok_or(Error::Deadline)?;
-        let utc = raw_projected.max(now.utc_upper_ms);
+        let (utc, utc_hi) = if origin.boot_id == now.boot_id {
+            let elapsed = now
+                .boot_ms
+                .checked_sub(origin.boot_ms)
+                .ok_or(Error::Deadline)?;
+            let adjustment = err_local(elapsed, rho_local)?;
+            let projected_hi = i64::try_from(u128::from(elapsed) + u128::from(adjustment))
+                .ok()
+                .and_then(|elapsed| origin.utc_upper_ms.checked_add(elapsed))
+                .ok_or(Error::Deadline)?;
+            let utc_hi = projected_hi.max(now.utc_upper_ms);
+            let raw_projected = i64::try_from(elapsed)
+                .ok()
+                .and_then(|elapsed| origin.utc_upper_ms.checked_add(elapsed))
+                .ok_or(Error::Deadline)?;
+            let utc = raw_projected.max(now.utc_upper_ms);
+            (utc, utc_hi)
+        } else {
+            // Post-reboot recovery: boot_ms reset across boots, so compute conservative
+            // elapsed time from persisted UTC upper bounds plus local slew margin.
+            let elapsed_utc = u64::try_from(
+                now.utc_upper_ms
+                    .checked_sub(origin.utc_upper_ms)
+                    .ok_or(Error::Deadline)?,
+            )
+            .map_err(|_| Error::Deadline)?;
+            let adjustment = err_local(elapsed_utc, rho_local)?;
+            let projected_hi = i64::try_from(u128::from(elapsed_utc) + u128::from(adjustment))
+                .ok()
+                .and_then(|elapsed| origin.utc_upper_ms.checked_add(elapsed))
+                .ok_or(Error::Deadline)?;
+            let utc_hi = projected_hi.max(now.utc_upper_ms);
+            (now.utc_upper_ms, utc_hi)
+        };
         let remaining = self
             .wall_ms
             .checked_sub(utc_hi.abs_diff(origin.utc_upper_ms))
@@ -554,7 +574,7 @@ impl Execution<'_> {
         &self,
         action: impl FnOnce(&Admission<'_>, Duration) -> Result<T>,
     ) -> Result<T> {
-        let (now_ms, utc_hi, remaining) = self.clock_bounds()?;
+        let (_, utc_hi, remaining) = self.clock_bounds()?;
         let revoked = self.host.revoked()?;
         let trust = self.host.trust();
         check_run(&self.run, trust, &revoked, utc_hi)?;
@@ -569,7 +589,7 @@ impl Execution<'_> {
             &Admission {
                 trust,
                 revoked: &revoked,
-                now_ms,
+                now_ms: utc_hi,
             },
             remaining,
         )

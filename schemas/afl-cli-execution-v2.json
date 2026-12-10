@@ -48,6 +48,10 @@
           }
         }
       }
+    },
+    "clock_contracts": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/clock_contract" }
     }
   },
   "$defs": {
@@ -76,6 +80,24 @@
         "authority_instance_id": { "type": "string", "minLength": 1 },
         "kind": { "enum": ["local", "provider", "remote_mutation"] },
         "ceiling": { "$ref": "#/$defs/allowance" }
+      }
+    },
+    "clock_contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_clock_rate_error_ppm",
+        "max_skew_ms",
+        "worst_accept_delay_ms",
+        "timestamp_granularity_ms",
+        "min_retention_ms"
+      ],
+      "properties": {
+        "max_clock_rate_error_ppm": { "type": "integer", "minimum": 0, "maximum": 999999 },
+        "max_skew_ms": { "type": "integer", "minimum": 0 },
+        "worst_accept_delay_ms": { "type": "integer", "minimum": 0 },
+        "timestamp_granularity_ms": { "type": "integer", "minimum": 0 },
+        "min_retention_ms": { "type": "integer", "minimum": 1 }
       }
     }
   }

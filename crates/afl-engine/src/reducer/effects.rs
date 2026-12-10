@@ -168,12 +168,14 @@ impl Reducer {
             spec.consumer = consumer(&call, &binding["args"], exec, None)?;
             None
         };
+        let (dispatched_at_ms, _) = exec.time()?;
         let call = PublicationCall {
             call: &call,
             gate: gate.as_ref(),
             deadline: Instant::now()
                 .checked_add(call.timeout)
                 .ok_or(Error::Deadline)?,
+            dispatched_at_ms,
         };
         let Some(prepared) =
             self.request_decision(ops, &spec, duration, journal, |store, admission, record| {
@@ -315,6 +317,7 @@ impl Reducer {
                 .as_ref()
                 .ok_or(Error::Invalid("publication requires signed approval"))?;
             let gate = publication_gate(ops, state, &call)?;
+            let (dispatched_at_ms, _) = exec.time()?;
             let value = exec.with_admission(|admission, remaining| {
                 call.timeout = call.timeout.min(remaining);
                 sink.publish(
@@ -325,6 +328,7 @@ impl Reducer {
                         deadline: Instant::now()
                             .checked_add(call.timeout)
                             .ok_or(Error::Deadline)?,
+                        dispatched_at_ms,
                     },
                     crate::publication::Approval {
                         key,

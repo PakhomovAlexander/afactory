@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::{Error, Reducer, Result, State};
+use super::{Error, Reducer, Result, State, execution::Host};
 
 impl Reducer {
     pub(super) fn values(&self, members: &Value, state: &State) -> Result<Value> {
@@ -14,6 +14,15 @@ impl Reducer {
     }
 
     pub(super) fn eval(&self, expression: &Value, state: &State) -> Result<Value> {
+        self.eval_with_host(expression, state, None)
+    }
+
+    pub(super) fn eval_with_host(
+        &self,
+        expression: &Value,
+        state: &State,
+        host: Option<&dyn Host>,
+    ) -> Result<Value> {
         let invalid = Error::Invalid("expression");
         let fields = expression
             .as_object()
@@ -24,15 +33,15 @@ impl Reducer {
             .ok_or(Error::Invalid("empty expression"))?;
         // Multi-field expressions use named operands rather than a positional tuple.
         if let Some(operator) = expression["binary"].as_str() {
-            let lhs = self.eval(&expression["lhs"], state)?;
+            let lhs = self.eval_with_host(&expression["lhs"], state, host)?;
             if (operator == "and" && !boolean(&lhs)?) || (operator == "or" && boolean(&lhs)?) {
                 return Ok(lhs);
             }
-            let rhs = self.eval(&expression["rhs"], state)?;
+            let rhs = self.eval_with_host(&expression["rhs"], state, host)?;
             return binary(operator, &lhs, &rhs);
         }
         if let Some(operator) = expression["unary"].as_str() {
-            let arg = self.eval(&expression["arg"], state)?;
+            let arg = self.eval_with_host(&expression["arg"], state, host)?;
             return match operator {
                 "not" => Ok(json!(!boolean(&arg)?)),
                 "negate" => checked(integer(&arg)?.checked_neg()),
@@ -77,29 +86,40 @@ impl Reducer {
                 let [base, index] = pair else {
                     return Err(invalid);
                 };
-                let base = self.eval(base, state)?;
+                let base = self.eval_with_host(base, state, host)?;
                 let item = match kind.as_str() {
                     "member" => base.get(index.as_str().ok_or(Error::Invalid("member name"))?),
                     "tuple_index" => base.get(position(index)?),
-                    _ => base.get(position(&self.eval(index, state)?)?),
+                    _ => base.get(position(&self.eval_with_host(index, state, host)?)?),
                 };
                 item.cloned()
                     .ok_or(Error::Invalid("member or index out of range"))
             }
             "list" | "tuple" => array(value)?
                 .iter()
-                .map(|item| self.eval(item, state))
+                .map(|item| self.eval_with_host(item, state, host))
                 .collect::<Result<Vec<_>>>()
                 .map(Value::Array),
             "record" => value
                 .as_object()
                 .ok_or(Error::Invalid("record expression"))?
                 .iter()
-                .map(|(name, value)| Ok((name.clone(), self.eval(value, state)?)))
+                .map(|(name, value)| Ok((name.clone(), self.eval_with_host(value, state, host)?)))
                 .collect::<Result<serde_json::Map<_, _>>>()
                 .map(Value::Object),
-            "some" => Ok(json!({"some": self.eval(value, state)?})),
+            "some" => Ok(json!({"some": self.eval_with_host(value, state, host)?})),
             "frame_key" if value == &json!(true) => Ok(json!(state.frame(&state.path)?.as_str())),
+            "settled" => {
+                let name = value.as_str().ok_or(Error::Invalid("settled target"))?;
+                if name.is_empty() {
+                    return Err(Error::Invalid("settled target"));
+                }
+                let settled = match host {
+                    Some(host) => host.settled_observation(name)?,
+                    None => false,
+                };
+                Ok(json!(settled))
+            }
             _ => Err(invalid),
         }
     }

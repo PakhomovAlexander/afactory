@@ -16,7 +16,7 @@ use afl_engine::{
     reducer::{
         self,
         execution::{
-            Adapter, Allowance, Call, ClockEvidence, DecisionResponse, DispatchKind,
+            Adapter, Allowance, Call, ClockContract, ClockEvidence, DecisionResponse, DispatchKind,
             ExecutionPolicy, Host, OperationPin, PublicationAdapter, builtin_review,
         },
     },
@@ -54,6 +54,43 @@ pub(super) struct Configuration {
     local_repositories: BTreeMap<String, local_git::Configuration>,
     #[serde(default)]
     github_publication: BTreeMap<String, publication::Configuration>,
+    #[serde(default)]
+    clock_contracts: BTreeMap<String, ClockContract>,
+}
+
+impl Configuration {
+    fn clock_contract_for(
+        &self,
+        operation: &str,
+        repository: &str,
+    ) -> Result<Option<ClockContract>> {
+        let connector = self
+            .connectors
+            .get(operation)
+            .filter(|connector| connector.repositories.contains(repository));
+        let from_connector = connector.and_then(|c| c.clock_contract);
+        let from_map = self.clock_contracts.get(operation).copied();
+        let contract = match (from_connector, from_map) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(refused("conflicting AFL clock contracts for operation"));
+            }
+            (Some(c), _) | (_, Some(c)) => Some(validate_clock_contract(c)?),
+            (None, None) => None,
+        };
+        if connector.is_some_and(|c| c.require_clock_contract) && contract.is_none() {
+            return Err(refused(
+                "AFL monitor operation declares a retention contract requirement without evidence",
+            ));
+        }
+        Ok(contract)
+    }
+}
+
+fn validate_clock_contract(contract: ClockContract) -> Result<ClockContract> {
+    if contract.min_retention_ms == 0 || contract.max_clock_rate_error_ppm >= 1_000_000 {
+        return Err(refused("invalid AFL clock contract"));
+    }
+    Ok(contract)
 }
 
 #[derive(Deserialize)]
@@ -74,6 +111,10 @@ pub(super) struct ConnectorConfiguration {
     pub(super) operation: ToolDescriptor,
     pub(super) result_schema: Value,
     pub(super) ceiling: Allowance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) clock_contract: Option<ClockContract>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) require_clock_contract: bool,
 }
 
 impl ConnectorConfiguration {
@@ -202,6 +243,8 @@ pub(super) struct BoundExecution {
     pin_digest: String,
     random_id: String,
     policy: ExecutionPolicy,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    clock_contracts: BTreeMap<String, ClockContract>,
 }
 
 impl BoundExecution {
@@ -216,6 +259,7 @@ impl BoundExecution {
         };
         let mut operations = BTreeMap::new();
         let mut providers = BTreeMap::new();
+        let mut clock_contracts = BTreeMap::new();
         for op in &pin.program.ir().opcodes {
             if op.op == "call" && op.operands["harness"] == "afl-harness@1" {
                 let Some(id) = provider::alias(&op.operands["args"]["provider"]) else {
@@ -238,12 +282,19 @@ impl BoundExecution {
                     );
                 }
             }
-            let Some(operation) = op.operands["operation"]
-                .as_str()
-                .filter(|_| op.op == "call" && op.operands["harness"].is_null())
-            else {
+            let operation = if op.op == "call" && op.operands["harness"].is_null() {
+                op.operands["operation"].as_str()
+            } else if op.op == "monitor" {
+                op.operands["watch"]["operation"].as_str()
+            } else {
+                None
+            };
+            let Some(operation) = operation else {
                 continue;
             };
+            if let Some(contract) = config.clock_contract_for(operation, &run.repository)? {
+                clock_contracts.insert(operation.to_owned(), contract);
+            }
             if afl_ir::is_remote_mutation(operation) {
                 if let Some(registration) = config
                     .github_publication
@@ -287,6 +338,7 @@ impl BoundExecution {
                 operations,
                 providers,
             },
+            clock_contracts,
         };
         let bytes = serde_json::to_vec(&binding).map_err(refused)?;
         Self::validate(&serde_json::from_slice(&bytes).map_err(refused)?)?;
@@ -426,6 +478,25 @@ impl BoundExecution {
                 Ok((id.as_str(), (config.adapter(id, pin, local_git)?, live)))
             })
             .collect::<Result<_>>()?;
+        let mut clock_contracts = BTreeMap::new();
+        for (operation, pinned_contract) in &self.clock_contracts {
+            let valid = validate_clock_contract(*pinned_contract)?;
+            let live = config.clock_contract_for(operation, &run.repository)?;
+            if live != Some(valid) {
+                return Err(refused("AFL clock contract differs from the signed run"));
+            }
+            clock_contracts.insert(operation.as_str(), valid);
+        }
+        for op in &pin.program.ir().opcodes {
+            if op.op == "monitor"
+                && let Some(operation) = op.operands["watch"]["operation"].as_str()
+            {
+                let live = config.clock_contract_for(operation, &run.repository)?;
+                if live != self.clock_contracts.get(operation).copied() {
+                    return Err(refused("AFL clock contract differs from the signed run"));
+                }
+            }
+        }
         let runtime = Runtime {
             host,
             trust: &pin.trust,
@@ -436,6 +507,7 @@ impl BoundExecution {
             local_operations,
             providers,
             publication,
+            clock_contracts,
             response,
         };
         runtime.clock().map_err(refused)?;
@@ -453,6 +525,7 @@ pub(super) struct Runtime<'a> {
     local_operations: BTreeMap<&'a str, &'a OperationPin>,
     providers: BTreeMap<&'a str, (provider::ProviderAdapter<'a>, OperationPin)>,
     publication: Option<publication::GitHubPublication<'a>>,
+    clock_contracts: BTreeMap<&'a str, ClockContract>,
     response: Option<(&'a DecisionKey, DecisionResponse)>,
 }
 
@@ -581,6 +654,10 @@ impl Host for Runtime<'_> {
         call.provider
             .and_then(|id| self.providers.get(id))
             .map_or(1024 * 1024, |(adapter, _)| adapter.max_request_bytes())
+    }
+
+    fn clock_contract(&self, operation: &str) -> Option<ClockContract> {
+        self.clock_contracts.get(operation).copied()
     }
 }
 
@@ -791,6 +868,7 @@ mod tests {
                 operations: BTreeMap::from([(OPEN.into(), pin.clone()), (MERGE.into(), pin)]),
                 providers: BTreeMap::new(),
             },
+            clock_contracts: BTreeMap::new(),
         };
         let mut document = serde_json::to_value(binding).unwrap();
         BoundExecution::validate(&document).unwrap_or_else(|error| panic!("{}", error.message));
@@ -803,5 +881,178 @@ mod tests {
             .remove("@af/git@1.tag@1");
         document["schema"] = json!("afl/cli-execution@1");
         assert!(BoundExecution::validate(&document).is_err());
+    }
+
+    #[test]
+    fn clock_contract_binding_and_runtime_enforcement() {
+        use afl_engine::{
+            approval::{KeyQuorum, Proof, TrustAnchor},
+            reducer::clock::{RetentionCheckInput, check_retention_safety},
+        };
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let watch_op = "@af/github@2.fetch_issue@2";
+        let contract = ClockContract {
+            max_clock_rate_error_ppm: 50_000,
+            max_skew_ms: 1_000,
+            worst_accept_delay_ms: 500,
+            timestamp_granularity_ms: 500,
+            min_retention_ms: 50_000,
+        };
+        let pin = OperationPin {
+            adapter_digest: digest(b"watch fixture"),
+            authority_instance_id: "watch:local/example".into(),
+            kind: DispatchKind::Local,
+            ceiling: Allowance {
+                cost_microusd: 0,
+                tokens: 0,
+            },
+        };
+        let binding = BoundExecution {
+            schema: SCHEMA.into(),
+            pin_digest: digest(b"fixture pin"),
+            random_id: format!("run-{}", "b".repeat(32)),
+            policy: ExecutionPolicy {
+                origin: ClockEvidence {
+                    boot_id: "fixture".into(),
+                    boot_ms: 10,
+                    utc_upper_ms: 20,
+                },
+                max_slew_ppm: 100_500,
+                run_ceiling: pin.ceiling,
+                operations: BTreeMap::from([(watch_op.into(), pin)]),
+                providers: BTreeMap::new(),
+            },
+            clock_contracts: BTreeMap::from([(watch_op.into(), contract)]),
+        };
+        let document = serde_json::to_value(&binding).unwrap();
+        BoundExecution::validate(&document).unwrap_or_else(|error| panic!("{}", error.message));
+
+        // Missing retention contract evidence when required must fail closed.
+        let required_without_evidence = Configuration {
+            clock: ClockCalibration {
+                max_slew_ppm: 100_500,
+                utc_error_ms: 25,
+            },
+            run_ceiling: Allowance {
+                cost_microusd: 0,
+                tokens: 0,
+            },
+            connectors: BTreeMap::from([(
+                watch_op.into(),
+                ConnectorConfiguration {
+                    executable: PathBuf::from("/usr/bin/true"),
+                    executable_digest: digest(b"true"),
+                    authority_instance_id: "watch:local/example".into(),
+                    repositories: BTreeSet::from(["org/app".into()]),
+                    protocol: Protocol::rc1(digest(b"schemas"), digest(b"wit")).unwrap(),
+                    operation: ToolDescriptor {
+                        name: watch_op.into(),
+                        args_schema_digest: digest(b"{}"),
+                        args_schema: serde_json::Map::new(),
+                        effect_class: EffectClass::ReadOnly,
+                        max_result_bytes: 1024,
+                    },
+                    result_schema: json!({"type": "object"}),
+                    ceiling: Allowance {
+                        cost_microusd: 0,
+                        tokens: 0,
+                    },
+                    clock_contract: None,
+                    require_clock_contract: true,
+                },
+            )]),
+            providers: BTreeMap::new(),
+            local_repositories: BTreeMap::new(),
+            github_publication: BTreeMap::new(),
+            clock_contracts: BTreeMap::new(),
+        };
+        assert!(
+            required_without_evidence
+                .clock_contract_for(watch_op, "org/app")
+                .is_err()
+        );
+
+        // Runtime::clock_contract surfaces the pinned contract and enforces retention safety.
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let pubkey = format!(
+            "ed25519:{}",
+            af_contracts::hex::encode(key.verifying_key().as_bytes())
+        );
+        let body = format!(
+            r#"schema = "afl-trust/1"
+serial = 1
+expires_at = "2100-01-01T00:00:00Z"
+packages = {{}}
+
+[principals."principal:test"]
+pubkey = "{pubkey}"
+
+[owners]
+test = ["principal:test"]
+
+[workflows.test]
+repositories = ["org/app"]
+allowed_ops = ["{watch_op}"]
+allow_self_approval = true
+sole_operator = "principal:test"
+quorum_group = "test"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+"#
+        );
+        let signing_bytes = VerifiedTrust::signing_bytes(&body).unwrap();
+        let proof = Proof {
+            signer: "root".into(),
+            signature: format!(
+                "ed25519:{}",
+                URL_SAFE_NO_PAD.encode(key.sign(&signing_bytes).to_bytes())
+            ),
+        };
+        let doc = format!(
+            "root_signatures = [{{ signer = \"root\", signature = \"{}\" }}]\n\
+             policy_admin_signatures = [{{ signer = \"root\", signature = \"{}\" }}]\n\
+             {body}",
+            proof.signature, proof.signature
+        );
+        let quorum = KeyQuorum {
+            keys: BTreeMap::from([("root".into(), pubkey)]),
+            threshold: 1,
+        };
+        let anchor = TrustAnchor {
+            minimum_serial: 1,
+            roots: quorum.clone(),
+            policy_admins: quorum,
+        };
+        let trust = VerifiedTrust::verify(&doc, &anchor, 1_796_000_000_000).unwrap();
+        let host = host::Host::default();
+        let runtime = Runtime {
+            host: &host,
+            trust: &trust,
+            max_slew_ppm: 100_500,
+            cancellation: AtomicBool::new(false),
+            connectors: BTreeMap::new(),
+            local_git: None,
+            local_operations: BTreeMap::new(),
+            providers: BTreeMap::new(),
+            publication: None,
+            clock_contracts: BTreeMap::from([(watch_op, contract)]),
+            response: None,
+        };
+        assert_eq!(runtime.clock_contract(watch_op), Some(contract));
+        assert_eq!(runtime.clock_contract("@std/notify@1.send@1"), None);
+        let enforced = check_retention_safety(&RetentionCheckInput {
+            cursor_utc_ms: 1_796_000_000_000,
+            now_utc_hi_ms: 1_796_000_000_000,
+            active_bound_ms: 60_000,
+            suspend_timeout_ms: 0,
+            poll_jitter_ms: 10_000,
+            reconcile_grace_ms: 0,
+            rho_local_ppm: 100_500,
+            contract: runtime.clock_contract(watch_op).unwrap(),
+        });
+        assert!(matches!(enforced, Err(reducer::Error::Deadline)));
     }
 }

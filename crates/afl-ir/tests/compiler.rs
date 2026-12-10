@@ -2260,3 +2260,60 @@ workflow bad_cleanup {
 "#;
     reject(in_cleanup, "E0701");
 }
+
+#[test]
+fn monitor_admits_settled_predicates_in_until() {
+    let source = r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as github
+
+workflow watch_settled {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    issue_number: Int
+  }
+  limits { max_active_wall: 10m, max_wall: 20m }
+  monitor by_call {
+    watch: github.fetch_issue@2(repo: in.repo, issue_number: in.issue_number, timeout: 1m)
+    mode: on_diff
+    every: 10s
+    max_polls: 3
+    max_events: 1
+    until: settled("pr_merged")
+  }
+  monitor by_member {
+    watch: github.fetch_issue@2(repo: in.repo, issue_number: in.issue_number, timeout: 1m)
+    mode: on_diff
+    every: 10s
+    max_polls: 3
+    max_events: 1
+    until: ticket.settled
+  }
+  outputs { ok: true }
+}
+"#;
+    let compiled = compile("watch_settled.afl", source).unwrap();
+    let by_call = compiled
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "monitor" && op.path == "by_call")
+        .expect("by_call monitor opcode");
+    assert_eq!(
+        by_call.operands["until"],
+        serde_json::json!({"settled": "pr_merged"})
+    );
+    assert_eq!(by_call.operands["until_uses_event"], false);
+
+    let by_member = compiled
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "monitor" && op.path == "by_member")
+        .expect("by_member monitor opcode");
+    assert_eq!(
+        by_member.operands["until"],
+        serde_json::json!({"settled": "ticket"})
+    );
+    assert_eq!(by_member.operands["until_uses_event"], false);
+}
