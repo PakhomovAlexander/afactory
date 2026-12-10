@@ -17,10 +17,10 @@ use afl_engine::{
         self,
         execution::{
             Adapter, Allowance, Call, ClockContract, ClockEvidence, DecisionResponse, DispatchKind,
-            ExecutionPolicy, Host, OperationPin, PublicationAdapter, builtin_review,
+            ExecutionPolicy, Host, Observation, OperationPin, PublicationAdapter, builtin_review,
         },
     },
-    storage::DecisionKey,
+    storage::{DecisionKey, EffectRequest},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -223,6 +223,48 @@ impl ConnectorConfiguration {
         self.verify_executable()?;
         let operation = Operation::new(self.operation.clone(), result).map_err(refused)?;
         Connector::new(self.executable.clone(), self.protocol.clone(), [operation]).map_err(refused)
+    }
+}
+
+struct InstalledConnector {
+    connector: Connector,
+    effect_class: EffectClass,
+}
+
+impl Adapter for InstalledConnector {
+    fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
+        #[cfg(test)]
+        if call.pin.kind == DispatchKind::ReadOnlyObservation {
+            stop_monitor_fixture("before-dispatch");
+        }
+        let result = self.connector.dispatch(call, effect)?;
+        #[cfg(test)]
+        if call.pin.kind == DispatchKind::ReadOnlyObservation {
+            stop_monitor_fixture("after-result");
+        }
+        Ok(result)
+    }
+
+    fn reconcile(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Observation> {
+        // The signed declaration pins both purity and the executable. A pure
+        // watch can recompute its result with the same arguments in confinement,
+        // without mounts, permits or another effect reservation.
+        if self.effect_class == EffectClass::Pure
+            && call.pin.kind == DispatchKind::ReadOnlyObservation
+        {
+            self.connector
+                .dispatch(call, effect)
+                .map(Observation::Completed)
+        } else {
+            Ok(Observation::Unknown)
+        }
+    }
+}
+
+#[cfg(test)]
+fn stop_monitor_fixture(point: &str) {
+    if std::env::var("AF_TEST_AFL_STOP_MONITOR_WATCH").as_deref() == Ok(point) {
+        std::process::exit(75);
     }
 }
 
@@ -502,7 +544,11 @@ impl BoundExecution {
                 if &live != pinned {
                     return Err(refused("AFL local connector differs from the signed run"));
                 }
-                Ok((operation, (declaration.connector()?, live)))
+                let connector = InstalledConnector {
+                    connector: declaration.connector()?,
+                    effect_class: declaration.operation.effect_class,
+                };
+                Ok((operation, (connector, live)))
             })
             .collect::<Result<_>>()?;
         let providers = self
@@ -573,7 +619,7 @@ pub(super) struct Runtime<'a> {
     trust: &'a VerifiedTrust,
     max_slew_ppm: u32,
     pub(super) cancellation: AtomicBool,
-    connectors: BTreeMap<&'a str, (Connector, OperationPin)>,
+    connectors: BTreeMap<&'a str, (InstalledConnector, OperationPin)>,
     local_git: Option<local_git::LocalGit<'a>>,
     local_operations: BTreeMap<&'a str, &'a OperationPin>,
     providers: BTreeMap<&'a str, (provider::ProviderAdapter<'a>, OperationPin)>,
@@ -720,6 +766,8 @@ impl Host for Runtime<'_> {
     }
 
     fn settled_observation(&self, name: &str) -> reducer::Result<bool> {
+        #[cfg(test)]
+        stop_monitor_fixture("before-phase2-closeout");
         let unavailable = || reducer::Error::SettlementUnavailable(name.into());
         let path = self.settlement_sources.get(name).ok_or_else(unavailable)?;
         if !path.is_absolute() || fs::canonicalize(path).ok().as_ref() != Some(path) {

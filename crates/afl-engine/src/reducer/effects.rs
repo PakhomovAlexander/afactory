@@ -1007,7 +1007,16 @@ pub(super) fn dispatch_watch_call(
                 if let Some((_, EffectState::Completed(bytes))) = store.effect(&effect.key)? {
                     return replay(&bytes, started);
                 }
-                (adapter.reconcile(&call, &effect)?, None)
+                match adapter.reconcile(&call, &effect) {
+                    Ok(observation) => (observation, None),
+                    Err(source) => {
+                        store.note_unknown(&effect.key)?;
+                        return Err(Error::UncertainDispatch {
+                            frame: poll_frame.as_str().into(),
+                            source: Box::new(source),
+                        });
+                    }
+                }
             };
 
             match observation {
@@ -1037,7 +1046,7 @@ pub(super) fn dispatch_watch_call(
             return Err(Error::WatchReadFailed(poll_frame.as_str().into()));
         }
         exec.time()?;
-        if !poll_is_due(&retry_at, &exec.host.clock()?) {
+        if !poll_is_due(&retry_at, &exec.host.clock()?)? {
             return Err(Error::WaitingMonitor(MonitorWait {
                 frame_key: monitor_frame.clone(),
                 poll_count: epoch.poll_count,

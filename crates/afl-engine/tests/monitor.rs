@@ -1015,7 +1015,8 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
     let trust =
         VerifiedTrust::verify(&fixture.document("watch_pr"), &fixture.anchor(), NOW_MS).unwrap();
     let program = compile_program(dir.path(), ON_DIFF_SOURCE);
-    let pin = default_pin(100_500);
+    let mut pin = default_pin(100_500);
+    pin.origin.utc_lower_ms -= 1;
     let inputs = json!({"repo": REPO, "issue_number": 77});
     let policy = json!({"allowed_repos": [REPO]});
     let store_path = dir.path().join("store-reboot.sqlite");
@@ -1037,14 +1038,52 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
     let out0 = program
         .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host0)
         .unwrap();
-    assert!(matches!(out0, Outcome::WaitingMonitor(w) if w.poll_count == 1));
+    assert!(
+        matches!(out0, Outcome::WaitingMonitor(w) if w.poll_count == 1
+        && w.next_poll_at.next_poll_utc_ms == NOW_MS + 11_118)
+    );
     drop(store);
 
-    // Reboot to "boot-monitor-2" (boot_ms resets to 0) at UTC + 4s (< 10s next_poll_utc_ms):
-    // must resume cleanly without Deadline error and stay WaitingMonitor!
+    let charges = || {
+        rusqlite::Connection::open(&store_path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*), sum(cost_microusd), sum(tokens)
+                 FROM operation_attempts JOIN effects USING (run_id, authority_id, effect_id)
+                 WHERE op_id = ?1",
+                [WATCH_OP],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    assert_eq!(charges(), (1, 10, 10));
+
+    // A slow boot clock can need 11,118 ms of UTC to cover 10,000 boot ms.
+    // The corrected UTC upper bound reaches that deadline first. Only the
+    // lower bound can authorize the next poll.
     let mut store2 = Store::open(&store_path).unwrap();
     let host_early = MonitorHost::new(&trust, &pin, vec![], vec![]);
-    host_early.reboot("boot-monitor-2", 4_000);
+    host_early.advance_ms(11_118);
+    host_early.boot_ms.store(9_999, Ordering::SeqCst);
+    let slow = program
+        .execute(
+            &mut store2,
+            &run.run_id,
+            &inputs,
+            &policy,
+            &pin,
+            &host_early,
+        )
+        .unwrap();
+    assert!(matches!(slow, Outcome::WaitingMonitor(w) if w.poll_count == 1));
+    assert_eq!(charges(), (1, 10, 10));
+    host_early.reboot("boot-monitor-2", 11_118);
     let out_early = program
         .execute(
             &mut store2,
@@ -1057,6 +1096,7 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
         .unwrap();
     assert!(matches!(out_early, Outcome::WaitingMonitor(w) if w.poll_count == 1));
     assert!(host_early.watch.call_frames().is_empty());
+    assert_eq!(charges(), (1, 10, 10));
 
     // On the new boot_id, if UTC elapsed + slew margin exceeds max_wall (20m = 1_200_000ms),
     // must still fail closed with Error::Deadline!
@@ -1067,19 +1107,68 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
         .unwrap_err();
     assert!(matches!(err_late, ReduceError::Deadline));
 
-    // At UTC + 10s on "boot-monitor-2", poll 1 is due via UTC fallback and completes!
+    drop(store2);
+    let mut store2 = Store::open(&store_path).unwrap();
+    let host_due = MonitorHost::new(&trust, &pin, vec![Ok(issue_payload("v0"))], vec![]);
+    host_due.reboot("boot-monitor-2", 11_119);
+    let out_due = program
+        .execute(&mut store2, &run.run_id, &inputs, &policy, &pin, &host_due)
+        .unwrap();
+    assert!(
+        matches!(out_due, Outcome::WaitingMonitor(w) if w.poll_count == 2
+        && w.next_poll_at.next_poll_boot_ns == 20_000_000_000
+        && w.next_poll_at.next_poll_utc_ms == NOW_MS + 22_235)
+    );
+    assert_eq!(host_due.watch.call_frames(), vec!["fk1:issue_watch#poll@1"]);
+    assert_eq!(charges(), (2, 20, 20));
+
+    // Resume late enough to skip the 30s cadence. The 40s slot uses the slew
+    // margin for the entire 40s offset from the original anchor.
+    let host_delayed = MonitorHost::new(&trust, &pin, vec![Ok(issue_payload("v0"))], vec![]);
+    host_delayed.reboot("boot-monitor-2", 35_000);
+    let out_delayed = program
+        .execute(
+            &mut store2,
+            &run.run_id,
+            &inputs,
+            &policy,
+            &pin,
+            &host_delayed,
+        )
+        .unwrap();
+    assert!(
+        matches!(out_delayed, Outcome::WaitingMonitor(w) if w.poll_count == 3
+        && w.next_poll_at.next_poll_boot_ns == 40_000_000_000
+        && w.next_poll_at.next_poll_utc_ms == NOW_MS + 44_470)
+    );
+    assert_eq!(
+        host_delayed.watch.call_frames(),
+        vec!["fk1:issue_watch#poll@2"]
+    );
+    assert_eq!(charges(), (3, 30, 30));
+    drop(store2);
+
+    let mut store2 = Store::open(&store_path).unwrap();
     let host_due = MonitorHost::new(
         &trust,
         &pin,
         vec![Ok(issue_payload("ready"))],
         vec![Ok(json!({})), Ok(json!({}))],
     );
-    host_due.reboot("boot-monitor-2", 10_000);
+    host_due.reboot("boot-monitor-3", 44_470);
+    let waiting = program
+        .execute(&mut store2, &run.run_id, &inputs, &policy, &pin, &host_due)
+        .unwrap();
+    assert!(matches!(waiting, Outcome::WaitingMonitor(w) if w.poll_count == 3));
+    assert_eq!(charges(), (3, 30, 30));
+    assert!(host_due.watch.call_frames().is_empty());
+    host_due.advance_ms(1);
     let out_due = program
         .execute(&mut store2, &run.run_id, &inputs, &policy, &pin, &host_due)
         .unwrap();
     assert_eq!(out_due, Outcome::Succeeded(json!({"done": true})));
-    assert_eq!(host_due.watch.call_frames(), vec!["fk1:issue_watch#poll@1"]);
+    assert_eq!(host_due.watch.call_frames(), vec!["fk1:issue_watch#poll@3"]);
+    assert_eq!(charges(), (4, 40, 40));
 }
 
 #[test]

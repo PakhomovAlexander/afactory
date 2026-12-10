@@ -15,7 +15,10 @@ use serde_json::Value;
 
 use super::{
     Control, Error, Journal, Reducer, Result, State, Step,
-    clock::{RetentionCheckInput, check_retention_safety, effective_local_ppm, err_local},
+    clock::{
+        RetentionCheckInput, check_retention_safety, effective_local_ppm, elapsed_local,
+        inflate_local,
+    },
     effects::dispatch_watch_call,
     execution::ClockEvidence,
     expression::boolean,
@@ -123,6 +126,7 @@ impl Reducer {
                     None => {
                         let _ = exec.time()?;
                         let now = exec.host.clock()?;
+                        validate_poll_clock(&now)?;
                         let anchor_boot_ns =
                             now.boot_ms.checked_mul(1_000_000).ok_or(Error::Deadline)?;
                         j.store.init_monitor_epoch(
@@ -147,7 +151,7 @@ impl Reducer {
                     let exec = j.execution.as_ref().expect("verified execution");
                     exec.time()?;
                     if let Some(schedule) = &epoch.next_poll_at
-                        && !poll_is_due(schedule, &exec.host.clock()?)
+                        && !poll_is_due(schedule, &exec.host.clock()?)?
                     {
                         return Err(Error::WaitingMonitor(MonitorWait {
                             frame_key: monitor_frame,
@@ -245,6 +249,7 @@ impl Reducer {
                                     next_poll_index,
                                     every_ms,
                                     &exec.host.clock()?,
+                                    exec.pin.max_slew_ppm,
                                 )?;
                                 j.store.commit_monitor_quiet_poll(
                                     j.run_id,
@@ -385,6 +390,7 @@ impl Reducer {
                         epoch.poll_count,
                         every_ms,
                         &exec.host.clock()?,
+                        exec.pin.max_slew_ppm,
                     )?;
                     j.store.complete_monitor_phase2(
                         j.run_id,
@@ -464,11 +470,22 @@ fn outcome_to_control(outcome: MonitorOutcome, reason: String) -> Control {
     }
 }
 
-pub(super) fn poll_is_due(schedule: &MonitorPollSchedule, now: &ClockEvidence) -> bool {
+fn validate_poll_clock(now: &ClockEvidence) -> Result<()> {
+    if now.boot_id.is_empty() || now.utc_lower_ms < 0 || now.utc_upper_ms < now.utc_lower_ms {
+        return Err(Error::Deadline);
+    }
+    Ok(())
+}
+
+pub(super) fn poll_is_due(schedule: &MonitorPollSchedule, now: &ClockEvidence) -> Result<bool> {
+    validate_poll_clock(now)?;
     if now.boot_id == schedule.boot_id {
-        now.boot_ms.saturating_mul(1_000_000) >= schedule.next_poll_boot_ns
+        Ok(
+            now.boot_ms.checked_mul(1_000_000).ok_or(Error::Deadline)?
+                >= schedule.next_poll_boot_ns,
+        )
     } else {
-        now.utc_lower_ms >= schedule.next_poll_utc_ms
+        Ok(now.utc_lower_ms >= schedule.next_poll_utc_ms)
     }
 }
 
@@ -479,7 +496,10 @@ fn compute_next_poll_at(
     next_poll_index: u64,
     every_ms: u64,
     now: &ClockEvidence,
+    max_slew_ppm: u32,
 ) -> Result<MonitorPollSchedule> {
+    validate_poll_clock(now)?;
+    let rho_local = effective_local_ppm(max_slew_ppm, 0)?;
     let boot_id = epoch
         .anchor_boot_id
         .clone()
@@ -495,7 +515,16 @@ fn compute_next_poll_at(
             .checked_sub(anchor_boot_ns / 1_000_000)
             .ok_or(Error::Deadline)?
     } else {
-        now.utc_upper_ms.saturating_sub(anchor_utc_ms).max(0) as u64
+        // Select the next slot on the same inflated cadence used by the UTC
+        // due check. A slow boot clock must not cause an extra skipped slot.
+        let utc_elapsed = now
+            .utc_upper_ms
+            .checked_sub(anchor_utc_ms)
+            .ok_or(Error::Deadline)?;
+        elapsed_local(
+            u64::try_from(utc_elapsed).map_err(|_| Error::Deadline)?,
+            rho_local,
+        )
     };
     let future_index = (elapsed_ms / every_ms)
         .checked_add(1)
@@ -505,12 +534,13 @@ fn compute_next_poll_at(
         .checked_mul(every_ms)
         .ok_or(Error::Deadline)?;
     let offset_ns = offset_ms.checked_mul(1_000_000).ok_or(Error::Deadline)?;
-    let offset_i64 = i64::try_from(offset_ms).map_err(|_| Error::Deadline)?;
+    let utc_offset =
+        i64::try_from(inflate_local(offset_ms, rho_local)?).map_err(|_| Error::Deadline)?;
     let next_poll_boot_ns = anchor_boot_ns
         .checked_add(offset_ns)
         .ok_or(Error::Deadline)?;
     let next_poll_utc_ms = anchor_utc_ms
-        .checked_add(offset_i64)
+        .checked_add(utc_offset)
         .ok_or(Error::Deadline)?;
     Ok(MonitorPollSchedule {
         boot_id,
@@ -524,10 +554,12 @@ pub(super) fn retry_poll_at(
     delay_ms: u64,
     max_slew_ppm: u32,
 ) -> Result<MonitorPollSchedule> {
-    let utc_delay = delay_ms
-        .checked_add(err_local(delay_ms, effective_local_ppm(max_slew_ppm, 0)?)?)
-        .and_then(|delay| i64::try_from(delay).ok())
-        .ok_or(Error::Deadline)?;
+    validate_poll_clock(now)?;
+    let utc_delay = i64::try_from(inflate_local(
+        delay_ms,
+        effective_local_ppm(max_slew_ppm, 0)?,
+    )?)
+    .map_err(|_| Error::Deadline)?;
     Ok(MonitorPollSchedule {
         boot_id: now.boot_id.clone(),
         next_poll_boot_ns: now
@@ -561,4 +593,65 @@ fn watch_active_bound_ms(timing: &Value, retries: u64) -> Result<u64> {
                 .and_then(|backoff| all.checked_add(backoff))
         })
         .ok_or(Error::Deadline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_poll_deadlines_refuse_invalid_clock_and_overflow() {
+        let epoch = MonitorEpochState {
+            mode: MonitorMode::OnDiff,
+            phase: MonitorPhase::Phase1Idle,
+            poll_count: 0,
+            diff_epoch: 0,
+            has_baseline: false,
+            last_poll_digest: None,
+            ev_payload_ref: None,
+            ev_payload: None,
+            anchor_boot_id: Some("anchor".into()),
+            anchor_boot_ns: Some(0),
+            anchor_utc_ms: Some(i64::MAX - 10_000),
+            cursor_utc_ms: None,
+            next_poll_at: None,
+            outcome: None,
+            outcome_reason: None,
+        };
+        let now = ClockEvidence {
+            boot_id: "anchor".into(),
+            boot_ms: 0,
+            utc_lower_ms: i64::MAX - 10_000,
+            utc_upper_ms: i64::MAX - 10_000,
+        };
+        assert!(matches!(
+            compute_next_poll_at(&epoch, 1, 10_000, &now, 100_500),
+            Err(Error::Deadline)
+        ));
+        assert!(matches!(
+            compute_next_poll_at(&epoch, u64::MAX, 2, &now, 100_500),
+            Err(Error::Deadline)
+        ));
+        assert!(matches!(
+            compute_next_poll_at(&epoch, 1, u64::MAX, &now, 100_500),
+            Err(Error::Deadline)
+        ));
+        assert!(matches!(
+            compute_next_poll_at(&epoch, 1, 1, &now, 1_000_000),
+            Err(Error::Deadline)
+        ));
+        let schedule = compute_next_poll_at(&epoch, 1, 1, &now, 100_500).unwrap();
+        let mut invalid = now;
+        invalid.boot_ms = u64::MAX;
+        assert!(matches!(
+            poll_is_due(&schedule, &invalid),
+            Err(Error::Deadline)
+        ));
+        invalid.boot_id = "reboot".into();
+        invalid.utc_lower_ms = i64::MAX;
+        assert!(matches!(
+            poll_is_due(&schedule, &invalid),
+            Err(Error::Deadline)
+        ));
+    }
 }

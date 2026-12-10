@@ -91,10 +91,17 @@ pub fn err_remote(span_ms: u64, rho_remote_ppm: u32) -> Result<u64> {
     err_rate(span_ms, rho_remote_ppm)
 }
 
-fn inflate_local(duration_ms: u64, rho_local_ppm: u32) -> Result<u64> {
+pub(super) fn inflate_local(duration_ms: u64, rho_local_ppm: u32) -> Result<u64> {
     duration_ms
         .checked_add(err_local(duration_ms, rho_local_ppm)?)
         .ok_or(Error::Deadline)
+}
+
+/// Largest boot-clock offset whose inflated UTC deadline has elapsed.
+pub(super) fn elapsed_local(utc_ms: u64, rho_local_ppm: u32) -> u64 {
+    let elapsed = u128::from(utc_ms) * u128::from(PPM_DENOMINATOR - rho_local_ppm)
+        / u128::from(PPM_DENOMINATOR);
+    elapsed as u64
 }
 
 /// Evaluates the exact §7.2 retention safety inequality:
