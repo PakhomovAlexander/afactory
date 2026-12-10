@@ -1,6 +1,8 @@
 # ADR-0236: Scope class builds to their execution
 
-**Status:** accepted (2026-10-27).
+**Status:** accepted (2026-10-27); partially superseded for audited
+non-Rust-only `--profile task` diffs by
+[ADR-2026-12-10-diff-aware-local-task-gate](2026-12-10-diff-aware-local-task-gate.md).
 
 ## Context
 

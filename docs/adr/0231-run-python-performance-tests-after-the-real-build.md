@@ -1,7 +1,9 @@
 # ADR-0231: Run Python performance tests after the real build
 
 **Status:** accepted (2026-10-26); selected-class build scope refined by
-[ADR-0236](0236-scope-class-builds-to-their-execution.md).
+[ADR-0236](0236-scope-class-builds-to-their-execution.md); partially superseded
+for audited non-Rust-only `--profile task` diffs by
+[ADR-2026-12-10-diff-aware-local-task-gate](2026-12-10-diff-aware-local-task-gate.md).
 
 ## Context
 

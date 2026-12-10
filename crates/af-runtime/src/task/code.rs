@@ -746,6 +746,56 @@ fn wall_stop(
     })
 }
 
+/// Newline-delimited list of repository-relative paths changed between the Task's root baseline
+/// Snapshot and the candidate Snapshot (omitted when no distinct baseline exists, or when the
+/// serialized list exceeds [`MAX_CHANGED_FILES_ENV_BYTES`] or contains control characters).
+const CHECK_CHANGED_FILES_LIST_ENV: &str = "AF_CHECK_CHANGED_FILES_LIST";
+const MAX_CHANGED_FILES_ENV_BYTES: usize = 32 * 1024;
+
+fn encode_changed_files_env(paths: &[String]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut decoded_paths = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let decoded = String::from_utf8(af_source_git::decode_path(raw)).ok()?;
+        if decoded.is_empty() || decoded.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0)) {
+            return None;
+        }
+        decoded_paths.push(decoded);
+    }
+    let joined = decoded_paths.join("\n");
+    (joined.len() <= MAX_CHANGED_FILES_ENV_BYTES).then_some(joined)
+}
+
+fn changed_paths_between(
+    baseline: &af_source_git::Manifest,
+    candidate: &af_source_git::Manifest,
+) -> Vec<String> {
+    let base: BTreeMap<&str, &af_source_git::Entry> = baseline
+        .entries
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    let cand: BTreeMap<&str, &af_source_git::Entry> = candidate
+        .entries
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    let mut changed = BTreeSet::new();
+    for (path, entry) in &base {
+        if cand.get(path) != Some(entry) {
+            changed.insert((*path).to_owned());
+        }
+    }
+    for (path, entry) in &cand {
+        if base.get(path) != Some(entry) {
+            changed.insert((*path).to_owned());
+        }
+    }
+    changed.into_iter().collect()
+}
+
 /// The Task's captured source for `candidate`: its root ancestor along `parent_snapshot_id`,
 /// or the candidate itself when it has no parent.
 fn root_snapshot(
@@ -1415,6 +1465,13 @@ impl CodeTaskDomain {
         let cluster_input = self.take_cluster_input(input);
         let source = input.inputs.get("source").ok_or("Check needs source")?;
         let (snapshot_id, snapshot, manifest) = source_snapshot(cas, source)?;
+        let changed_files = match root_snapshot(cas, &snapshot_id, &snapshot) {
+            Ok((root_id, root_manifest)) if root_id != snapshot_id => {
+                let paths = changed_paths_between(&root_manifest, &manifest);
+                (!paths.is_empty()).then_some(paths)
+            }
+            _ => None,
+        };
         // The pipeline chose the remote checks (ADR-0140); their target is settled before any
         // check starts: a mapping that no longer names the plan's destination, or a Task whose
         // Store identity cannot be read, ends the Attempt here.
@@ -1577,6 +1634,9 @@ impl CodeTaskDomain {
                 .iter()
                 .flat_map(RustupHome::environment)
                 .fold(runner, |runner, (key, value)| runner.with_env(key, value));
+            if let Some(list) = changed_files.as_deref().and_then(encode_changed_files_env) {
+                runner = runner.with_env(CHECK_CHANGED_FILES_LIST_ENV, list);
+            }
             if let Some(file) = &cluster_input {
                 runner = runner.with_local_env(
                     CLUSTER_ARTIFACT_INPUT_ENV,

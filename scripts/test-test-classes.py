@@ -2311,6 +2311,63 @@ class TaskGateConfig(unittest.TestCase):
             self.assertEqual(missing.returncode, 2)
             self.assertIn('missing AF_TASK_GATE_SKIP_STEPS_FILE', missing.stderr)
 
+    def test_non_rust_only_diff_classifier_is_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            changed = Path(directory) / 'changed-files.txt'
+            changed.write_text(
+                'changelog.d/local-task-gate-non-rust-skip.md\n.markdownlint-cli2.jsonc\n',
+                encoding='utf-8',
+            )
+            self.assertTrue(tc.non_rust_only_diff(changed))
+            for rust_or_unknown in (
+                'crates/af/src/main.rs',
+                'Cargo.toml',
+                'scripts/vendor/devrec/src/main.rs',
+                'scripts/performance/perflab/af_wire_versions.tsv',
+                'scripts/project-backlog-github.py',
+                'scripts/backlog-open-issues.py',
+                'scripts/project-backlog-jira.py',
+                'scripts/backlog-check-triage.py',
+                'scripts/telemetry-overhead.py',
+                'scripts/telemetry-invocation-cost.py',
+                'scripts/ci-health-github.py',
+                'docs/agents.md',
+                'docs/tasks.md',
+                'docs/README.md',
+                'docs/50%25-off.md',
+                'docs/50%-off.md',
+                'docs/bad%FF.md',
+                'docs/a%2F..%2Fescape.md',
+                'docs/design/afl-v1/scenarios/af-dev-issue.afl',
+                'schemas/doctor-v3.json',
+                'Makefile',
+                '../escape.py',
+                '',
+            ):
+                changed.write_text((rust_or_unknown + '\n') if rust_or_unknown else '', encoding='utf-8')
+                self.assertFalse(tc.non_rust_only_diff(changed), rust_or_unknown)
+            self.assertFalse(tc.non_rust_only_diff(Path(directory) / 'missing.txt'))
+            self.assertFalse(tc.non_rust_only_diff(None))
+            key = 'AF_TEST_CHANGED_FILES_LIST_UNIT'
+            old = os.environ.get(key)
+            try:
+                os.environ[key] = 'changelog.d/local-task-gate-non-rust-skip.md\n.markdownlint-cli2.jsonc'
+                self.assertTrue(tc.non_rust_only_diff_env(key))
+                os.environ[key] = 'changelog.d/local-task-gate-non-rust-skip.md\ncrates/af/src/main.rs'
+                self.assertFalse(tc.non_rust_only_diff_env(key))
+                os.environ[key] = ''
+                self.assertFalse(tc.non_rust_only_diff_env(key))
+                os.environ.pop(key, None)
+                self.assertFalse(tc.non_rust_only_diff_env(key))
+            finally:
+                if old is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = old
+            self.assertIn('test-backlog-check-triage.py', tc.RUST_BINARY_DEPENDENT_SCRIPTS)
+            self.assertIn('test-durability-report-collection-quorum.py', tc.RUST_BINARY_DEPENDENT_SCRIPTS)
+            self.assertNotIn('test-adr.py', tc.RUST_BINARY_DEPENDENT_SCRIPTS)
+
 
 if __name__ == '__main__':
     unittest.main()

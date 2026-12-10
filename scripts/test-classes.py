@@ -887,7 +887,125 @@ def build_inventory(plan, kind, out, build_scope):
                            stdout=stream, check=True, cwd=ROOT)
 
 
-def run_class(plan, kind, out, threads, build_scope='class', *, development_preflight=False):
+# Strictly Rust-independent documentation, changelog, and lint-config paths (fail-closed).
+# All `scripts/` files stay fail-closed because Rust tests invoke scripts with transitive imports.
+NON_RUST_DOC_PREFIXES = ('changelog.d/', 'docs/', '.github/ISSUE_TEMPLATE/')
+NON_RUST_EXACT_FILES = frozenset({
+    '.markdownlint.json', '.markdownlint-cli2.jsonc', '.markdownlintignore',
+    '.github/PULL_REQUEST_TEMPLATE.md',
+})
+RUST_CONSUMED_PREFIXES = ('docs/design/afl-v1/scenarios/',)
+RUST_CONSUMED_EXACT_FILES = frozenset({'docs/agents.md'})
+# Class-level Python suites that invoke the compiled candidate `target/debug/af` binary or
+# `cargo`. Under `--skip-rust` (audited non-Rust-only diffs), they are explicitly recorded as
+# NOT RUN rather than failing on a cold target or executing against an unverified warm binary.
+RUST_BINARY_DEPENDENT_SCRIPTS = frozenset({
+    'test-backlog-check-triage.py',
+    'test-devrec-records.py',
+    'test-durability-report-collection-quorum.py',
+    'test-durability-report-collection.py',
+    'test-worker-development.py',
+})
+
+
+def _referenced_by_rust(path, root=ROOT):
+    """Fail-closed scan: return True if any `.rs` file under `crates/` mentions `path` or its filename."""
+    crates_dir = Path(root) / 'crates'
+    if not crates_dir.is_dir():
+        return True
+    name = Path(path).name
+    needles = (path, name) if name else (path,)
+    try:
+        for rs_file in crates_dir.rglob('*.rs'):
+            text = rs_file.read_text(encoding='utf-8', errors='ignore')
+            if any(needle in text for needle in needles):
+                return True
+    except OSError:
+        return True
+    return False
+
+
+def _decode_manifest_path(path):
+    """Decode percent-encoded manifest path bytes to UTF-8.
+
+    Returns None (fail-closed) if a `%XX` escape decodes to invalid UTF-8 or control characters.
+    If `%` is not followed by two hex digits, it is kept as a literal `%` (already-decoded path).
+    """
+    if '%' not in path:
+        return path
+    out = bytearray()
+    i = 0
+    raw = path.encode('utf-8')
+    n = len(raw)
+    while i < n:
+        if raw[i] == 0x25 and i + 2 < n:
+            hex_pair = raw[i + 1:i + 3]
+            try:
+                byte = int(hex_pair, 16)
+            except ValueError:
+                out.append(raw[i])
+                i += 1
+                continue
+            if byte in (0, 0x0A, 0x0D):
+                return None
+            out.append(byte)
+            i += 3
+        else:
+            out.append(raw[i])
+            i += 1
+    try:
+        return out.decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+
+
+def is_non_rust_path(path, root=ROOT):
+    """Return True only when `path` is proven independent of Rust builds and tests (fail-closed)."""
+    decoded = _decode_manifest_path(path.strip())
+    if decoded is None:
+        return False
+    normalized = decoded.replace('\\', '/')
+    while normalized.startswith('./'):
+        normalized = normalized[2:]
+    if not normalized or normalized.startswith('/') or '..' in normalized.split('/'):
+        return False
+    if normalized in RUST_CONSUMED_EXACT_FILES or normalized.startswith(RUST_CONSUMED_PREFIXES):
+        return False
+    if normalized in NON_RUST_EXACT_FILES:
+        return not _referenced_by_rust(normalized, root=root)
+    if normalized.startswith(NON_RUST_DOC_PREFIXES) and normalized.endswith('.md'):
+        return not _referenced_by_rust(normalized, root=root)
+    return False
+
+
+def non_rust_only_diff_lines(lines, root=ROOT):
+    """Fail-closed check: True only when `lines` has >=1 paths, all non-Rust."""
+    cleaned = [line.strip() for line in lines if line.strip()]
+    return bool(cleaned) and all(is_non_rust_path(p, root=root) for p in cleaned)
+
+
+def non_rust_only_diff(changed_files_path, root=ROOT):
+    """Fail-closed check: True only when `changed_files_path` lists >=1 paths, all non-Rust."""
+    if not changed_files_path:
+        return False
+    try:
+        lines = Path(changed_files_path).read_text(encoding='utf-8').splitlines()
+    except OSError:
+        return False
+    return non_rust_only_diff_lines(lines, root=root)
+
+
+def non_rust_only_diff_env(env_name, root=ROOT):
+    """Fail-closed check: True only when env var `env_name` lists >=1 paths, all non-Rust."""
+    if not env_name:
+        return False
+    raw = os.environ.get(env_name, '')
+    if not raw or '\0' in raw:
+        return False
+    return non_rust_only_diff_lines(raw.splitlines(), root=root)
+
+
+def run_class(plan, kind, out, threads, build_scope='class', *, development_preflight=False, skip_rust=False):
     validate_plan(plan)
     audit_source()
     if kind not in plan['selected']:
@@ -899,13 +1017,16 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
     # Ownership is mandatory even for a single selected class, before any Cargo process.
     call([sys.executable, 'scripts/test-class-python.py', 'test-gate-owner.py',
           str(out / 'test-gate-owner.py.xml')], 'gate-owner', 'preflight')
-    # Every class audits the whole inventory, even if its own selection is small.
-    call([sys.executable, str(Path(__file__)), 'build-inventory',
-          '--plan', str(out / 'plan.json'), '--class', kind, '--build-scope', build_scope,
-          '--output', str(out)], 'class-build', 'build')
-    entries = partition(read(out / 'nextest-list.json'))
-    write(out / 'inventory.json', entries)
-    expression = filterset(entries, [kind])
+    entries = None
+    expression = None
+    if not skip_rust:
+        # Every class audits the whole inventory, even if its own selection is small.
+        call([sys.executable, str(Path(__file__)), 'build-inventory',
+              '--plan', str(out / 'plan.json'), '--class', kind, '--build-scope', build_scope,
+              '--output', str(out)], 'class-build', 'build')
+        entries = partition(read(out / 'nextest-list.json'))
+        write(out / 'inventory.json', entries)
+        expression = filterset(entries, [kind])
     failure = None
     def rust_run(arguments, label, destination, expected):
         shared = (Path(os.environ['AF_GATE_NEXTEST_RUN']) / 'store/ci/junit.xml'
@@ -932,9 +1053,13 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
             raise ValueError(f'{label}: execution inventory mismatch; missing={sorted(expected - observed)}; '
                              f'extra={sorted(observed - expected)}')
 
+    skipped_binary_scripts = []
     try:
         for script, primary in catalog()['scripts'].items():
             if primary == kind and script not in catalog()['always_on_scripts']:
+                if skip_rust and script in RUST_BINARY_DEPENDENT_SCRIPTS:
+                    skipped_binary_scripts.append(script)
+                    continue
                 call([sys.executable, 'scripts/test-class-python.py', script,
                       str(out / (script + '.xml'))], Path(script).stem)
         if kind == 'perf':
@@ -942,36 +1067,54 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
             mode = '--development-preflight' if development_preflight else '--preflight'
             call([sys.executable, 'scripts/performance/cli.py', 'harness-digest', mode],
                  'performance-kernel-harness')
-        expected = {(e['binary'], e['test']) for e in entries if e['class'] == kind and not e['ignored']}
-        if not expected:
-            raise ValueError(f'{kind}: no runnable Rust tests')
-        rust_run(['-E', expression], f'rust-{kind}', out / 'rust.xml', expected)
-        if kind == 'perf':
-            for label, features, expression in PERF_VARIANTS:
-                feature_entries = partition(read(out / f'feature-{label}-list.json'))
-                binary, pattern = FEATURE_SELECTORS[label]
-                expected = {(e['binary'], e['test']) for e in feature_entries
-                            if e['binary'] == binary and pattern in e['test'] and not e['ignored']}
-                if not expected:
-                    raise ValueError(f'feature-{label}: no runnable tests')
-                if any(e['class'] != 'perf' for e in feature_entries if (e['binary'], e['test']) in expected):
-                    raise ValueError(f'feature-{label}: selector crosses the primary class catalog')
-                rust_run(['--features', features, '-E', expression], f'feature-{label}',
-                         out / f'feature-{label}.xml', expected)
+        if not skip_rust:
+            expected = {(e['binary'], e['test']) for e in entries if e['class'] == kind and not e['ignored']}
+            if not expected:
+                raise ValueError(f'{kind}: no runnable Rust tests')
+            rust_run(['-E', expression], f'rust-{kind}', out / 'rust.xml', expected)
+            if kind == 'perf':
+                for label, features, expression in PERF_VARIANTS:
+                    feature_entries = partition(read(out / f'feature-{label}-list.json'))
+                    binary, pattern = FEATURE_SELECTORS[label]
+                    expected = {(e['binary'], e['test']) for e in feature_entries
+                                if e['binary'] == binary and pattern in e['test'] and not e['ignored']}
+                    if not expected:
+                        raise ValueError(f'feature-{label}: no runnable tests')
+                    if any(e['class'] != 'perf' for e in feature_entries if (e['binary'], e['test']) in expected):
+                        raise ValueError(f'feature-{label}: selector crosses the primary class catalog')
+                    rust_run(['--features', features, '-E', expression], f'feature-{label}',
+                             out / f'feature-{label}.xml', expected)
     except subprocess.CalledProcessError as error:
         failure = error
     finally:
         result = report(plan, sorted(out.glob('*.xml')), inventory=entries,
                         provenance={'sha': plan['sha'], 'run_id': os.getenv('GITHUB_RUN_ID')})
+        if skip_rust:
+            result['rust'] = {
+                'state': 'NOT RUN',
+                'reason': 'non-Rust-only diff',
+                'skipped_binary_scripts': sorted(skipped_binary_scripts),
+            }
         write(out / 'report.json', result)
         if os.getenv('GITHUB_STEP_SUMMARY'):
             with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as stream:
                 stream.write(summary(result))
     if failure:
         raise failure
-    write(out / 'receipt.json', {'schema': RECEIPT, 'plan': plan,
-                                 'platform': os.getenv('RUNNER_OS', sys.platform),
-                                 'class': kind, 'status': 'success'})
+    if skip_rust:
+        # Do not emit a full `af.test-class-receipt/3` when Rust tests were omitted; record
+        # the omission in a dedicated sidecar so receipt consumers never misread it.
+        write(out / 'rust-skipped.json', {
+            'schema': 'af.test-class-rust-skipped/1',
+            'class': kind,
+            'state': 'NOT RUN',
+            'reason': 'non-Rust-only diff',
+            'skipped_binary_scripts': sorted(skipped_binary_scripts),
+        })
+    else:
+        write(out / 'receipt.json', {'schema': RECEIPT, 'plan': plan,
+                                     'platform': os.getenv('RUNNER_OS', sys.platform),
+                                     'class': kind, 'status': 'success'})
 
 
 def main():
@@ -1012,6 +1155,7 @@ def main():
     run.add_argument('--threads', type=int, default=max(4, (os.cpu_count() or 4) // 2))
     run.add_argument('--build-scope', choices=('class', 'plan'), default='class')
     run.add_argument('--development-preflight', action='store_true')
+    run.add_argument('--skip-rust', action='store_true')
     build = sub.add_parser('build-inventory')
     build.add_argument('--plan', required=True)
     build.add_argument('--output', required=True)
@@ -1021,6 +1165,11 @@ def main():
     execute.add_argument('--plan', required=True)
     execute.add_argument('--threads', type=int, default=4)
     execute.add_argument('--development-preflight', action='store_true')
+    execute.add_argument('--skip-rust', action='store_true')
+    non_rust = sub.add_parser('non-rust-only')
+    non_rust_source = non_rust.add_mutually_exclusive_group(required=True)
+    non_rust_source.add_argument('--changed-files')
+    non_rust_source.add_argument('--changed-files-env')
     release = sub.add_parser('release-plan')
     release.add_argument('--annotation', required=True)
     release.add_argument('--sha', required=True)
@@ -1099,7 +1248,12 @@ def main():
         write(args.output, partition(read(args.path)))
     elif args.command == 'run':
         run_class(read(args.plan), args.kind, Path(args.output).resolve(), args.threads,
-                  args.build_scope, development_preflight=args.development_preflight)
+                  args.build_scope, development_preflight=args.development_preflight,
+                  skip_rust=args.skip_rust)
+    elif args.command == 'non-rust-only':
+        if args.changed_files_env is not None:
+            return 0 if non_rust_only_diff_env(args.changed_files_env) else 1
+        return 0 if non_rust_only_diff(args.changed_files) else 1
     elif args.command == 'build-inventory':
         build_inventory(read(args.plan), args.kind, Path(args.output), args.build_scope)
     elif args.command == 'execute':
@@ -1112,9 +1266,11 @@ def main():
                        '--threads', str(args.threads), '--build-scope', 'plan']
             if args.development_preflight and kind == 'perf':
                 command.append('--development-preflight')
+            if args.skip_rust:
+                command.append('--skip-rust')
             call(command, 'class-' + kind)
             print(summary(read(evidence_root / kind / 'report.json')))
-        if 'e2e' in plan['selected']:
+        if 'e2e' in plan['selected'] and not args.skip_rust:
             call(['make', 'review-kernel-container-probes'], 'container-probes')
     elif args.command == 'release-plan':
         write(args.output, release_plan(Path(args.annotation).read_text(), args.sha, args.version))
