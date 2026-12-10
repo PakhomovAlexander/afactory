@@ -2721,13 +2721,15 @@ workflow review_fixture {
     }
 
     impl InstalledWatchFixture {
-        fn new(effect_class: &str, remote_error: bool, retries: bool) -> Self {
+        fn new(effect_class: &str, failure_usage: Option<(i64, i64)>) -> Self {
             let fixture = Fixture::new();
             write_fixture_host(&fixture, "afl-https-inference", None);
             let worker = fixture.dir.path().join("monitor-worker");
             let mut cc = Command::new("cc");
-            if remote_error {
-                cc.arg("-DFIXTURE_MONITOR_ERROR");
+            if let Some((cost, tokens)) = failure_usage {
+                cc.arg("-DFIXTURE_MONITOR_ERROR")
+                    .arg(format!("-DFIXTURE_MONITOR_ERROR_COST=\"{cost}\""))
+                    .arg(format!("-DFIXTURE_MONITOR_ERROR_TOKENS=\"{tokens}\""));
             } else {
                 cc.arg("-DFIXTURE_MONITOR_RECEIPT");
             }
@@ -2785,7 +2787,7 @@ workflow unavailable {
   outputs { complete: true }
 }
 "#;
-            let workflow = if retries {
+            let workflow = if failure_usage.is_some() {
                 workflow.replace(
                     "issue_number: 1, timeout: 2s",
                     "issue_number: 1, timeout: 2s, retries: 1, retry_backoff: 3s",
@@ -2873,7 +2875,7 @@ workflow unavailable {
         for effect_class in ["pure", "read_only"] {
             let mut observed_titles = std::collections::BTreeSet::new();
             for stop in ["before-dispatch", "after-result", "after-unrecorded-result"] {
-                let f = InstalledWatchFixture::new(effect_class, false, false);
+                let f = InstalledWatchFixture::new(effect_class, None);
                 let run = f.start(stop, 75);
                 let resume = ["resume", &run];
                 let db = rusqlite::Connection::open(f.path()).unwrap();
@@ -3005,12 +3007,12 @@ workflow unavailable {
         if std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none() && !can_confine() {
             return;
         }
-        let stale = InstalledWatchFixture::new("pure", false, false);
+        let stale = InstalledWatchFixture::new("pure", None);
         let stale_run = stale.start("after-unrecorded-result", 75);
         let stale_id = attempt(&stale.fixture, &stale_run).3;
         let stale_proof = fs::read(stale.receipt(&stale_id)).unwrap();
 
-        let f = InstalledWatchFixture::new("pure", false, false);
+        let f = InstalledWatchFixture::new("pure", None);
         let run = f.start("after-unrecorded-result", 75);
         let initial = attempt(&f.fixture, &run);
         let idle = f.epoch(&run);
@@ -3059,12 +3061,13 @@ workflow unavailable {
         if std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none() && !can_confine() {
             return;
         }
-        for (stop, start_exit) in [
-            ("", 0),
-            ("after-result", 75),
-            ("after-unrecorded-error", 75),
+        for (stop, start_exit, (cost, tokens)) in [
+            ("", 0, (4, 2)),
+            ("after-result", 75, (4, 2)),
+            ("after-unrecorded-error", 75, (4, 2)),
+            ("after-unrecorded-error", 75, (0, 0)),
         ] {
-            let f = InstalledWatchFixture::new("pure", true, true);
+            let f = InstalledWatchFixture::new("pure", Some((cost, tokens)));
             let run = f.start(stop, start_exit);
             let resume = ["resume", &run];
             let initial = f.epoch(&run);
@@ -3094,7 +3097,12 @@ workflow unavailable {
                     proof["receipt"]["reply"]["outcome"]["status"],
                     "read_failed"
                 );
-                assert_eq!(attempt(&f.fixture, &run).1, 7);
+                assert_eq!(
+                    proof["receipt"]["reply"]["usage"],
+                    json!({"cost_microusd": cost, "tokens": tokens})
+                );
+                let held = attempt(&f.fixture, &run);
+                assert_eq!((held.0, held.1, held.2), (1, 7, 3));
                 let missing_retry: Option<Vec<u8>> = db
                     .query_row(
                         "SELECT watch_retry_at FROM operation_attempts WHERE effect_id = ?1",
@@ -3109,6 +3117,18 @@ workflow unavailable {
             };
             assert_eq!(f.run(&resume, "", 0)["status"], "waiting_monitor");
             let original = backoff();
+            let charged = attempt(&f.fixture, &run);
+            assert_eq!(
+                (
+                    charged.0,
+                    charged.1,
+                    charged.2,
+                    charged.3.as_str(),
+                    &charged.4
+                ),
+                (1, cost, tokens, invocation.as_str(), &None)
+            );
+            assert_eq!(f.invocations(), ["fk1:issue#poll@0"]);
             let retry: afl_engine::storage::MonitorPollSchedule =
                 serde_json::from_slice(&original).unwrap();
             if let Some(completion) = completion {
@@ -3119,8 +3139,7 @@ workflow unavailable {
                 );
             }
             assert_eq!(f.run(&resume, "", 0)["status"], "waiting_monitor");
-            let charged = attempt(&f.fixture, &run);
-            assert_eq!((charged.0, charged.1, charged.2), (1, 4, 2));
+            assert_eq!(attempt(&f.fixture, &run), charged);
             assert_eq!(f.invocations(), ["fk1:issue#poll@0"]);
             assert_eq!(backoff(), original);
             assert_eq!(f.epoch(&run), initial);
@@ -3137,17 +3156,22 @@ workflow unavailable {
                     .unwrap()
                     .contains("monitor watch failed")
             );
-            assert_eq!(f.run(&resume, "", 1), terminal);
             assert_eq!(
                 f.invocations(),
                 ["fk1:issue#poll@0", "fk1:issue#poll@0#attempt@1"]
             );
             let saved = attempt(&f.fixture, &run);
-            assert_eq!((saved.0, saved.1, saved.2, saved.4), (2, 8, 4, None));
+            assert_eq!(
+                (saved.0, saved.1, saved.2, &saved.4),
+                (2, cost * 2, tokens * 2, &None)
+            );
+            assert_eq!(f.run(&resume, "", 1), terminal);
+            assert_eq!(attempt(&f.fixture, &run), saved);
+            assert_eq!(f.invocations().len(), 2);
             assert_eq!(f.epoch(&run), initial);
             assert_eq!(backoff(), original);
             eprintln!(
-                "installed watch error {stop} start_exit={start_exit} resume_exits=0,0,1,1 invocation={invocation} watch_invocations=2 phase2_deliveries=0 poll_count=0 usage=8/4"
+                "installed watch error {stop:?} start_exit={start_exit} resume_exits=0,0,1,1 invocation={invocation} watch_invocations=1,1,2,2 phase2_deliveries=0 poll_count=0 usage_per_attempt={cost}/{tokens}"
             );
         }
     }
@@ -3157,7 +3181,7 @@ workflow unavailable {
         if std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none() && !can_confine() {
             return;
         }
-        let mut f = InstalledWatchFixture::new("pure", false, false);
+        let mut f = InstalledWatchFixture::new("pure", None);
         f.pin = f.fixture.pin(READ_WORKFLOW, true);
         let first = f.start("before-dispatch", 0);
         let second = f.start("before-dispatch", 0);

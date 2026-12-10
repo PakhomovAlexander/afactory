@@ -26,7 +26,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{io, path::Path};
 
 /// On-disk format identity.
-pub const STORE_ID: &str = "afl/store@26";
+pub const STORE_ID: &str = "afl/store@27";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -40,7 +40,7 @@ pub enum Error {
     AlreadyExists,
     #[error("expected a private Store owned by the current user")]
     NotPrivate,
-    #[error("unrecognized or malformed afl/store@26 database")]
+    #[error("unrecognized or malformed afl/store@27 database")]
     Unrecognized,
     #[error("invalid {0}")]
     Invalid(&'static str),
@@ -535,7 +535,7 @@ impl Store {
             let key = &effect.key;
             let existing: Option<(i64, i64)> = tx
                 .query_row(
-                    "SELECT cost_microusd, tokens FROM operation_attempts
+                    "SELECT reserved_cost_microusd, reserved_tokens FROM operation_attempts
                  WHERE authority_id = ?1 AND effect_id = ?2",
                     params![key.authority_instance_id, key.effect_id],
                     |row| Ok((row.get(0)?, row.get(1)?)),
@@ -546,7 +546,8 @@ impl Store {
                 i64::try_from(budget.attempt.tokens).map_err(|_| Error::Budget)?,
             );
             if let Some(saved) = &recorded {
-                // Completed attempts carry the settled charge when usage was known.
+                // Unresolved attempts retain their original reservation even after a
+                // definitive watch failure has settled the charge.
                 if existing.is_none()
                     || (!matches!(saved.state, EffectState::Completed(_))
                         && existing != Some(amount))
@@ -567,8 +568,9 @@ impl Store {
                 }
                 tx.execute(
                     "INSERT INTO operation_attempts
-                         (authority_id, effect_id, run_id, cost_microusd, tokens, launched)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                         (authority_id, effect_id, run_id, cost_microusd, tokens,
+                          reserved_cost_microusd, reserved_tokens, launched)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?4, ?5, 0)",
                     params![
                         key.authority_instance_id,
                         key.effect_id,

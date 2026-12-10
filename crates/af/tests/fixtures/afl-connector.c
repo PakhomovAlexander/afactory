@@ -76,7 +76,8 @@ int main(int argc, char **argv) {
 #ifdef FIXTURE_MONITOR_ERROR
         send_frame("{\"method\":\"watch.result@1\",\"params\":{"
             "\"outcome\":{\"status\":\"read_failed\"},"
-            "\"usage\":{\"cost_microusd\":4,\"tokens\":2}}}");
+            "\"usage\":{\"cost_microusd\":" FIXTURE_MONITOR_ERROR_COST
+            ",\"tokens\":" FIXTURE_MONITOR_ERROR_TOKENS "}}}");
         return 0;
 #endif
         const char *title = "Read-only connector answered";

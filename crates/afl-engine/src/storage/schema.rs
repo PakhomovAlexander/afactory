@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AFL\0");
-const VERSION: i32 = 26;
+const VERSION: i32 = 27;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DECISIONS: &str = "CREATE TABLE decisions (
@@ -58,6 +58,8 @@ const OPERATION_ATTEMPTS: &str = "CREATE TABLE operation_attempts (
         run_id TEXT NOT NULL REFERENCES runs,
         cost_microusd INTEGER NOT NULL CHECK (cost_microusd >= 0),
         tokens INTEGER NOT NULL CHECK (tokens >= 0),
+        reserved_cost_microusd INTEGER NOT NULL CHECK (reserved_cost_microusd >= cost_microusd),
+        reserved_tokens INTEGER NOT NULL CHECK (reserved_tokens >= tokens),
         launched INTEGER NOT NULL CHECK (launched IN (0, 1)),
         watch_started_utc_ms INTEGER CHECK (
             watch_started_utc_ms IS NULL OR (watch_started_utc_ms >= 0 AND launched = 1)
@@ -127,7 +129,7 @@ const EFFECT_RECEIPT_INDEX: &str =
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE store_identity (
-        format TEXT PRIMARY KEY CHECK (format = 'afl/store@26')
+        format TEXT PRIMARY KEY CHECK (format = 'afl/store@27')
     ) STRICT, WITHOUT ROWID",
     "CREATE TABLE runs (
         run_id TEXT PRIMARY KEY CHECK (length(run_id) > 0),
@@ -831,6 +833,175 @@ mod tests {
     }
 
     #[test]
+    fn failed_watch_replays_original_reservation_and_settles_usage_once() {
+        use crate::storage::{
+            Allowance, AttemptBudget, ConsumerBinding, EffectKey, EffectRequest, EffectState,
+            FrameKey, MonitorPollSchedule, Reservation, RunHeader,
+        };
+
+        let allowance = |cost_microusd, tokens| Allowance {
+            cost_microusd,
+            tokens,
+        };
+        let budget = AttemptBudget {
+            attempt: allowance(7, 5),
+            run: allowance(14, 10),
+        };
+        let retry = MonitorPollSchedule {
+            boot_id: "fixture".into(),
+            next_poll_boot_ns: 50_000_000,
+            next_poll_utc_ms: 1_050,
+        };
+        let effect = |id: &str| EffectRequest {
+            key: EffectKey {
+                authority_instance_id: "fixture".into(),
+                effect_id: id.into(),
+            },
+            run_id: "run".into(),
+            frame: FrameKey::new("fk1:issue#poll@0").unwrap(),
+            idempotency_key: id.into(),
+            consumer: ConsumerBinding {
+                op_id: "@af/github@2.fetch_issue@2".into(),
+                args_jcs: b"{}".to_vec(),
+            },
+        };
+        let failed = effect("failed");
+        let totals = |store: &Store| -> (i64, i64, i64, i64) {
+            store
+                .connection()
+                .query_row(
+                    "SELECT count(*), sum(launched), sum(cost_microusd), sum(tokens)
+                     FROM operation_attempts WHERE run_id = 'run'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap()
+        };
+
+        for state in [EffectState::Reserved, EffectState::Ambiguous] {
+            for usage in [
+                None,
+                Some(budget.attempt),
+                Some(allowance(4, 2)),
+                Some(allowance(0, 0)),
+                Some(allowance(7, 0)),
+                Some(allowance(0, 5)),
+            ] {
+                let fixture = tempfile::tempdir().unwrap();
+                let location = Location::fixture_parent(fixture.path(), "store.sqlite").unwrap();
+                let mut store = create_admitted(&location).unwrap();
+                store
+                    .record_run(
+                        "run",
+                        &RunHeader {
+                            pin_digest: "pin".into(),
+                            bytes: b"header".to_vec(),
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(
+                    store.reserve_operation(&failed, budget).unwrap(),
+                    Reservation::Send
+                );
+                assert!(
+                    store
+                        .claim_operation_launch(&failed.key, Some(1_000))
+                        .unwrap()
+                );
+                assert!(store.claim_watch_dispatch(&failed.key).unwrap());
+                if state == EffectState::Ambiguous {
+                    store.note_unknown(&failed.key).unwrap();
+                }
+                for over_cap in [allowance(8, 0), allowance(0, 6)] {
+                    assert!(matches!(
+                        store.record_watch_failure(&failed.key, &retry, Some(over_cap)),
+                        Err(Error::Conflict("watch attempt failure"))
+                    ));
+                    assert_eq!(totals(&store), (1, 1, 7, 5));
+                    assert!(store.watch_attempt(&failed.key).unwrap().retry_at.is_none());
+                    assert_eq!(store.effect(&failed.key).unwrap().unwrap().1, state);
+                }
+                store
+                    .record_watch_failure(&failed.key, &retry, usage)
+                    .unwrap();
+                let charged = usage.unwrap_or(budget.attempt);
+                let expected = (
+                    1,
+                    1,
+                    i64::try_from(charged.cost_microusd).unwrap(),
+                    i64::try_from(charged.tokens).unwrap(),
+                );
+                assert_eq!(totals(&store), expected);
+                drop(store);
+
+                for _ in 0..2 {
+                    let mut reopened = open_admitted(&location).unwrap();
+                    assert_eq!(
+                        reopened.reserve_operation(&failed, budget).unwrap(),
+                        Reservation::Replay(state.clone())
+                    );
+                    let saved = reopened.watch_attempt(&failed.key).unwrap();
+                    assert_eq!(
+                        (saved.started, saved.retry_at.as_ref()),
+                        (Some(1_000), Some(&retry))
+                    );
+                    assert!(saved.result.is_none());
+                    assert!(
+                        !reopened
+                            .claim_operation_launch(&failed.key, Some(2_000))
+                            .unwrap()
+                    );
+                    assert!(!reopened.claim_watch_dispatch(&failed.key).unwrap());
+                    for attempt in [allowance(6, 5), allowance(7, 4), charged] {
+                        if attempt != budget.attempt {
+                            assert!(matches!(
+                                reopened.reserve_operation(
+                                    &failed,
+                                    AttemptBudget { attempt, ..budget }
+                                ),
+                                Err(Error::Conflict("operation attempt"))
+                            ));
+                        }
+                    }
+                    assert!(matches!(
+                        reopened.record_watch_failure(&failed.key, &retry, usage),
+                        Err(Error::Conflict("watch attempt failure"))
+                    ));
+                    assert_eq!(totals(&reopened), expected);
+                }
+
+                let mut reopened = open_admitted(&location).unwrap();
+                let next = effect("next");
+                let remaining = allowance(14 - charged.cost_microusd, 10 - charged.tokens);
+                for attempt in [
+                    allowance(remaining.cost_microusd + 1, remaining.tokens),
+                    allowance(remaining.cost_microusd, remaining.tokens + 1),
+                ] {
+                    assert!(matches!(
+                        reopened.reserve_operation(&next, AttemptBudget { attempt, ..budget }),
+                        Err(Error::Budget)
+                    ));
+                    assert_eq!(totals(&reopened), expected);
+                    assert!(reopened.effect(&next.key).unwrap().is_none());
+                }
+                assert_eq!(
+                    reopened
+                        .reserve_operation(
+                            &next,
+                            AttemptBudget {
+                                attempt: remaining,
+                                ..budget
+                            }
+                        )
+                        .unwrap(),
+                    Reservation::Send
+                );
+                assert_eq!(totals(&reopened), (2, 1, 14, 10));
+            }
+        }
+    }
+
+    #[test]
     fn admitted_cold_wal_refusal_preserves_store_files() {
         use std::fs;
 
@@ -975,7 +1146,7 @@ mod compatibility {
         let path = fixture.path().join("store.sqlite");
         drop(Store::create(&path).unwrap());
         let connection = Connection::open(&path).unwrap();
-        connection.pragma_update(None, "user_version", 25).unwrap();
+        connection.pragma_update(None, "user_version", 26).unwrap();
         drop(connection);
         let before = std::fs::read(&path).unwrap();
         assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));
