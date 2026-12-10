@@ -213,56 +213,191 @@ pub fn parse_request_head(raw: &[u8]) -> Result<RequestHead> {
     })
 }
 
+/// Maximum allowed byte length of a single HTTP/1.1 chunk size line (excluding CRLF).
+pub const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
+/// Maximum allowed total byte length of HTTP/1.1 chunked trailer headers.
+pub const MAX_CHUNK_TRAILER_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkedState {
+    SizeLine,
+    Data { remaining: usize },
+    DataCrlf,
+    Trailers { consumed_bytes: usize },
+    Done,
+}
+
+/// Incremental HTTP/1.1 chunked transfer-encoding decoder.
+///
+/// Consumes completed chunk headers, payload bytes, CRLFs, and trailers from the caller's
+/// wire buffer into the decoded body buffer while strictly enforcing:
+/// - `decoded.len() <= max_body_bytes`
+/// - individual chunk size line length `<= MAX_CHUNK_LINE_BYTES`
+/// - total trailer header bytes `<= max_trailer_bytes`
+#[derive(Debug, Clone)]
+pub struct ChunkedDecoder {
+    max_body_bytes: usize,
+    max_trailer_bytes: usize,
+    state: ChunkedState,
+    decoded: Vec<u8>,
+}
+
+impl ChunkedDecoder {
+    pub fn new(max_body_bytes: usize, max_trailer_bytes: usize) -> Self {
+        Self {
+            max_body_bytes,
+            max_trailer_bytes,
+            state: ChunkedState::SizeLine,
+            decoded: Vec::new(),
+        }
+    }
+
+    /// Consume as many complete bytes as possible from `wire`.
+    ///
+    /// Returns `Ok(true)` once the terminating `0\r\n...\r\n` chunk and trailers are complete,
+    /// `Ok(false)` when more wire bytes are needed, or an error immediately upon protocol
+    /// violation or limit exceedance.
+    pub fn decode(&mut self, wire: &mut Vec<u8>) -> Result<bool> {
+        let mut cursor = 0usize;
+        let result = loop {
+            match self.state {
+                ChunkedState::SizeLine => {
+                    if let Some(rel_end) = wire[cursor..].windows(2).position(|w| w == b"\r\n") {
+                        if rel_end > MAX_CHUNK_LINE_BYTES {
+                            break Err(GatewayError::BadRequest(
+                                "chunk size line exceeds maximum length".to_string(),
+                            ));
+                        }
+                        let Ok(size_line) = std::str::from_utf8(&wire[cursor..cursor + rel_end])
+                        else {
+                            break Err(GatewayError::BadRequest(
+                                "chunk size line must be ASCII".to_string(),
+                            ));
+                        };
+                        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+                        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            break Err(GatewayError::BadRequest("invalid chunk size".to_string()));
+                        }
+                        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+                            break Err(GatewayError::BadRequest("invalid chunk size".to_string()));
+                        };
+                        cursor += rel_end + 2;
+
+                        if chunk_len == 0 {
+                            self.state = ChunkedState::Trailers { consumed_bytes: 0 };
+                        } else {
+                            let new_len = self.decoded.len().saturating_add(chunk_len);
+                            if new_len > self.max_body_bytes {
+                                break Err(GatewayError::PayloadTooLarge {
+                                    limit_bytes: self.max_body_bytes,
+                                    actual_bytes: new_len,
+                                });
+                            }
+                            self.state = ChunkedState::Data {
+                                remaining: chunk_len,
+                            };
+                        }
+                    } else {
+                        if wire.len() - cursor > MAX_CHUNK_LINE_BYTES + 1 {
+                            break Err(GatewayError::BadRequest(
+                                "chunk size line exceeds maximum length".to_string(),
+                            ));
+                        }
+                        break Ok(false);
+                    }
+                }
+                ChunkedState::Data { remaining } => {
+                    let avail = wire.len() - cursor;
+                    if avail == 0 {
+                        break Ok(false);
+                    }
+                    let take = avail.min(remaining);
+                    self.decoded.extend_from_slice(&wire[cursor..cursor + take]);
+                    cursor += take;
+                    let left = remaining - take;
+                    if left == 0 {
+                        self.state = ChunkedState::DataCrlf;
+                    } else {
+                        self.state = ChunkedState::Data { remaining: left };
+                        break Ok(false);
+                    }
+                }
+                ChunkedState::DataCrlf => {
+                    if wire.len() - cursor < 2 {
+                        break Ok(false);
+                    }
+                    if &wire[cursor..cursor + 2] != b"\r\n" {
+                        break Err(GatewayError::BadRequest(
+                            "missing CRLF after chunk payload".to_string(),
+                        ));
+                    }
+                    cursor += 2;
+                    self.state = ChunkedState::SizeLine;
+                }
+                ChunkedState::Trailers { consumed_bytes } => {
+                    if let Some(rel_end) = wire[cursor..].windows(2).position(|w| w == b"\r\n") {
+                        if rel_end == 0 {
+                            cursor += 2;
+                            self.state = ChunkedState::Done;
+                            break Ok(true);
+                        }
+                        let new_consumed = consumed_bytes.saturating_add(rel_end + 2);
+                        if new_consumed > self.max_trailer_bytes {
+                            break Err(GatewayError::HeadersTooLarge {
+                                limit_bytes: self.max_trailer_bytes,
+                            });
+                        }
+                        cursor += rel_end + 2;
+                        self.state = ChunkedState::Trailers {
+                            consumed_bytes: new_consumed,
+                        };
+                    } else {
+                        let pending = wire.len() - cursor;
+                        if consumed_bytes.saturating_add(pending) > self.max_trailer_bytes + 2 {
+                            break Err(GatewayError::HeadersTooLarge {
+                                limit_bytes: self.max_trailer_bytes,
+                            });
+                        }
+                        break Ok(false);
+                    }
+                }
+                ChunkedState::Done => break Ok(true),
+            }
+        };
+
+        if cursor > 0 {
+            if cursor >= wire.len() {
+                wire.clear();
+            } else {
+                wire.drain(..cursor);
+            }
+        }
+        result
+    }
+
+    /// Take the decoded body bytes out of the decoder.
+    pub fn take_body(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.decoded)
+    }
+
+    /// Consume the decoder and return the decoded body bytes.
+    pub fn into_body(self) -> Vec<u8> {
+        self.decoded
+    }
+}
+
 /// Incrementally decode an HTTP/1.1 chunked body while strictly enforcing `max_body_bytes`.
 ///
 /// Returns `Ok(Some(body))` once the terminating `0\r\n...\r\n` chunk is complete,
 /// `Ok(None)` if more wire bytes are needed, or `Err(PayloadTooLarge)` as soon as the
 /// decoded payload would exceed `max_body_bytes`.
 pub fn try_decode_chunked(buf: &[u8], max_body_bytes: usize) -> Result<Option<Vec<u8>>> {
-    let mut cursor = 0usize;
-    let mut out = Vec::new();
-    loop {
-        let Some(rel_end) = buf[cursor..].windows(2).position(|w| w == b"\r\n") else {
-            return Ok(None);
-        };
-        let size_line = std::str::from_utf8(&buf[cursor..cursor + rel_end])
-            .map_err(|_| GatewayError::BadRequest("chunk size line must be ASCII".to_string()))?;
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| GatewayError::BadRequest("invalid chunk size".to_string()))?;
-        cursor += rel_end + 2;
-
-        if chunk_len == 0 {
-            // Require trailing CRLF after the final empty chunk (ignoring optional trailer headers).
-            if buf.len() < cursor + 2 {
-                return Ok(None);
-            }
-            if &buf[cursor..cursor + 2] == b"\r\n" {
-                return Ok(Some(out));
-            }
-            if buf[cursor..].windows(4).any(|w| w == b"\r\n\r\n") {
-                return Ok(Some(out));
-            }
-            return Ok(None);
-        }
-
-        let new_len = out.len().saturating_add(chunk_len);
-        if new_len > max_body_bytes {
-            return Err(GatewayError::PayloadTooLarge {
-                limit_bytes: max_body_bytes,
-                actual_bytes: new_len,
-            });
-        }
-        if buf.len() < cursor + chunk_len + 2 {
-            return Ok(None);
-        }
-        if &buf[cursor + chunk_len..cursor + chunk_len + 2] != b"\r\n" {
-            return Err(GatewayError::BadRequest(
-                "missing CRLF after chunk payload".to_string(),
-            ));
-        }
-        out.extend_from_slice(&buf[cursor..cursor + chunk_len]);
-        cursor += chunk_len + 2;
+    let mut decoder = ChunkedDecoder::new(max_body_bytes, MAX_CHUNK_TRAILER_BYTES);
+    let mut wire = buf.to_vec();
+    if decoder.decode(&mut wire)? {
+        Ok(Some(decoder.into_body()))
+    } else {
+        Ok(None)
     }
 }
 

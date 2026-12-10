@@ -2,8 +2,8 @@
 
 use crate::error::{GatewayError, Result};
 use crate::http::{
-    BodyFraming, HttpRequest, HttpResponse, RequestHead, find_header_end, parse_request_head,
-    try_decode_chunked,
+    BodyFraming, ChunkedDecoder, HttpRequest, HttpResponse, MAX_CHUNK_TRAILER_BYTES, RequestHead,
+    find_header_end, parse_request_head,
 };
 use crate::service::GatewayService;
 use mio::net::{TcpListener, TcpStream};
@@ -117,6 +117,17 @@ impl GatewayServer {
     }
 }
 
+enum BodyState {
+    ContentLength {
+        expected: usize,
+        buf: Vec<u8>,
+    },
+    Chunked {
+        wire: Vec<u8>,
+        decoder: ChunkedDecoder,
+    },
+}
+
 enum ConnPhase {
     ReadHeaders {
         buf: Vec<u8>,
@@ -124,7 +135,7 @@ enum ConnPhase {
     ReadBody {
         head: RequestHead,
         body_limit: usize,
-        buf: Vec<u8>,
+        body: BodyState,
     },
     InFlight,
     WriteResponse {
@@ -407,10 +418,25 @@ fn drive_connection(
                                     );
                                 }
                                 let leftover = buf[header_end..].to_vec();
+                                let body = match head.framing {
+                                    BodyFraming::ContentLength(expected) => {
+                                        BodyState::ContentLength {
+                                            expected,
+                                            buf: leftover,
+                                        }
+                                    }
+                                    BodyFraming::Chunked => BodyState::Chunked {
+                                        wire: leftover,
+                                        decoder: ChunkedDecoder::new(
+                                            body_limit,
+                                            max_header_bytes.min(MAX_CHUNK_TRAILER_BYTES),
+                                        ),
+                                    },
+                                };
                                 conn.phase = ConnPhase::ReadBody {
                                     head,
                                     body_limit,
-                                    buf: leftover,
+                                    body,
                                 };
                                 // Immediately check if the body is already complete in `leftover`.
                                 if let Some(done) =
@@ -442,8 +468,15 @@ fn drive_connection(
                 let read_result = read_nonblocking(&mut conn.stream, &mut chunk);
                 match read_result {
                     ReadOutcome::Bytes(n) => {
-                        if let ConnPhase::ReadBody { buf, .. } = &mut conn.phase {
-                            buf.extend_from_slice(&chunk[..n]);
+                        if let ConnPhase::ReadBody { body, .. } = &mut conn.phase {
+                            match body {
+                                BodyState::ContentLength { buf, .. } => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                }
+                                BodyState::Chunked { wire, .. } => {
+                                    wire.extend_from_slice(&chunk[..n]);
+                                }
+                            }
                         }
                         if let Some(done) = try_finish_body(conn, service, pool, registry, token) {
                             return done;
@@ -480,20 +513,23 @@ fn try_finish_body(
     let ConnPhase::ReadBody {
         head,
         body_limit,
-        buf,
-    } = &conn.phase
+        body,
+    } = &mut conn.phase
     else {
         return None;
     };
 
-    let body = match head.framing {
-        BodyFraming::ContentLength(expected) => {
+    let decoded_body = match body {
+        BodyState::ContentLength { expected, buf } => {
             if buf.len() > *body_limit {
                 let err = GatewayError::PayloadTooLarge {
                     limit_bytes: *body_limit,
                     actual_bytes: buf.len(),
                 };
-                service.record_transport_error(&head.method, &head.path, &head.headers, &err);
+                let method = head.method.clone();
+                let path = head.path.clone();
+                let headers = head.headers.clone();
+                service.record_transport_error(&method, &path, &headers, &err);
                 return Some(switch_to_write(
                     conn,
                     HttpResponse::from_error(&err),
@@ -501,32 +537,19 @@ fn try_finish_body(
                     token,
                 ));
             }
-            if buf.len() < expected {
+            if buf.len() < *expected {
                 return None;
             }
-            buf[..expected].to_vec()
+            buf[..*expected].to_vec()
         }
-        BodyFraming::Chunked => match try_decode_chunked(buf, *body_limit) {
-            Ok(Some(decoded)) => decoded,
-            Ok(None) => {
-                // Guard against unbounded chunk-header overhead when no complete chunk arrives.
-                if buf.len() > body_limit.saturating_add(16 * 1024) {
-                    let err = GatewayError::PayloadTooLarge {
-                        limit_bytes: *body_limit,
-                        actual_bytes: buf.len(),
-                    };
-                    service.record_transport_error(&head.method, &head.path, &head.headers, &err);
-                    return Some(switch_to_write(
-                        conn,
-                        HttpResponse::from_error(&err),
-                        registry,
-                        token,
-                    ));
-                }
-                return None;
-            }
+        BodyState::Chunked { wire, decoder } => match decoder.decode(wire) {
+            Ok(true) => decoder.take_body(),
+            Ok(false) => return None,
             Err(err) => {
-                service.record_transport_error(&head.method, &head.path, &head.headers, &err);
+                let method = head.method.clone();
+                let path = head.path.clone();
+                let headers = head.headers.clone();
+                service.record_transport_error(&method, &path, &headers, &err);
                 return Some(switch_to_write(
                     conn,
                     HttpResponse::from_error(&err),
@@ -542,7 +565,7 @@ fn try_finish_body(
         path: head.path.clone(),
         query: head.query.clone(),
         headers: head.headers.clone(),
-        body,
+        body: decoded_body,
     };
     if pool.try_submit(WorkerJob { token, req }) {
         if conn.registered {

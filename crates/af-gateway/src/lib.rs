@@ -434,8 +434,9 @@ mod tests {
             .expect("probe usage")
             .unregistered_stored_bytes;
 
+        let wait_token_bytes = ("orphan_tok".len() as u64) + crate::store::RECORD_OVERHEAD_BYTES;
         let capacity = StorageCapacity {
-            max_total_stored_bytes: one_record_bytes * 2 + 16,
+            max_total_stored_bytes: one_record_bytes * 2 + wait_token_bytes + 16,
             max_unregistered_stored_bytes: one_record_bytes + 8,
         };
 
@@ -491,7 +492,7 @@ mod tests {
 
         // Registering orphan_tok frees unregistered capacity while preserving rec1 until its horizon.
         store
-            .register_wait_token("orphan_tok", 2_000, 10_000)
+            .register_wait_token("orphan_tok", 2_000, 10_000, capacity.max_total_stored_bytes)
             .expect("register horizon");
         assert_eq!(
             store
@@ -726,6 +727,124 @@ mod tests {
         assert!(matches!(
             boot_back,
             Err(GatewayError::ClockUnsynchronized(_))
+        ));
+    }
+
+    #[test]
+    fn store_accounts_wait_tokens_toward_total_capacity_and_allows_existing_extension() {
+        use crate::store::RECORD_OVERHEAD_BYTES;
+
+        let mut store = GatewayStore::open_in_memory().expect("store");
+        let tok1 = "wait_tok_one";
+        let tok2 = "wait_tok_two";
+        let tok1_bytes = (tok1.len() as u64) + RECORD_OVERHEAD_BYTES;
+        let tok2_bytes = (tok2.len() as u64) + RECORD_OVERHEAD_BYTES;
+        // Budget fits exactly tok1, not tok1 + tok2.
+        let max_total = tok1_bytes;
+
+        store
+            .register_wait_token(tok1, 1_000, 5_000, max_total)
+            .expect("first wait token fits");
+        let usage = store.storage_usage().expect("usage after tok1");
+        assert_eq!(usage.total_stored_bytes, tok1_bytes);
+        assert_eq!(usage.unregistered_stored_bytes, 0);
+
+        // Inserting a second new wait_token must fail with CapacityExhausted.
+        let err = store.register_wait_token(tok2, 1_000, 5_000, max_total);
+        assert!(matches!(
+            err,
+            Err(GatewayError::CapacityExhausted {
+                scope: "total",
+                current_bytes,
+                incoming_bytes,
+                limit_bytes,
+            }) if current_bytes == tok1_bytes
+                && incoming_bytes == tok2_bytes
+                && limit_bytes == max_total
+        ));
+
+        // Extending the ALREADY-EXISTING wait_token's horizon must still succeed at capacity
+        // and keep total_stored_bytes unchanged.
+        store
+            .register_wait_token(tok1, 2_000, 9_000, max_total)
+            .expect("extending existing wait token succeeds at capacity");
+        let usage_after_ext = store.storage_usage().expect("usage after ext");
+        assert_eq!(usage_after_ext.total_stored_bytes, tok1_bytes);
+
+        // Pruning before the extended horizon retains tok1; pruning after removes it and frees capacity.
+        assert_eq!(store.prune_expired(8_999).expect("prune before"), 0);
+        assert_eq!(
+            store.storage_usage().expect("usage").total_stored_bytes,
+            tok1_bytes
+        );
+        assert_eq!(store.prune_expired(9_001).expect("prune after"), 1);
+        assert_eq!(
+            store
+                .storage_usage()
+                .expect("usage after prune")
+                .total_stored_bytes,
+            0
+        );
+
+        // After pruning, tok2 can now be registered within max_total.
+        store
+            .register_wait_token(tok2, 10_000, 15_000, max_total)
+            .expect("tok2 fits after tok1 pruned");
+        assert_eq!(
+            store
+                .storage_usage()
+                .expect("usage tok2")
+                .total_stored_bytes,
+            tok2_bytes
+        );
+    }
+
+    #[test]
+    fn incremental_chunked_decoder_handles_many_small_chunks_and_bounds_lines_and_trailers() {
+        use crate::http::{ChunkedDecoder, MAX_CHUNK_LINE_BYTES};
+
+        // 5,000 1-byte chunks -> 30,005 wire bytes, 5,000 decoded bytes.
+        let mut raw = Vec::new();
+        for i in 0..5_000usize {
+            raw.extend_from_slice(b"1\r\n");
+            raw.push(b'a' + (i % 26) as u8);
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"0\r\nX-Trailer: ok\r\n\r\n");
+
+        let mut decoder = ChunkedDecoder::new(8_192, 1_024);
+        let mut wire = Vec::new();
+        let mut done = false;
+        for piece in raw.chunks(13) {
+            wire.extend_from_slice(piece);
+            done = decoder.decode(&mut wire).expect("incremental decode");
+            // Completed chunks are drained immediately so wire buffer stays tiny.
+            assert!(
+                wire.len() <= 32,
+                "wire buffer should remain small, got {}",
+                wire.len()
+            );
+        }
+        assert!(done);
+        let body = decoder.into_body();
+        assert_eq!(body.len(), 5_000);
+        assert_eq!(body[0], b'a');
+        assert_eq!(body[4_999], b'a' + (4_999 % 26) as u8);
+
+        // Oversized chunk size line fails closed with BadRequest.
+        let mut line_decoder = ChunkedDecoder::new(8_192, 1_024);
+        let mut long_line = vec![b'0'; MAX_CHUNK_LINE_BYTES + 16];
+        assert!(matches!(
+            line_decoder.decode(&mut long_line),
+            Err(GatewayError::BadRequest(_))
+        ));
+
+        // Oversized trailer section fails closed with HeadersTooLarge.
+        let mut trailer_decoder = ChunkedDecoder::new(8_192, 64);
+        let mut big_trailers = format!("0\r\nX-Big: {}\r\n\r\n", "v".repeat(128)).into_bytes();
+        assert!(matches!(
+            trailer_decoder.decode(&mut big_trailers),
+            Err(GatewayError::HeadersTooLarge { limit_bytes: 64 })
         ));
     }
 }

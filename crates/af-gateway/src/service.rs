@@ -203,6 +203,7 @@ impl GatewayService {
             host_wait_token,
             horizon.deadline_anchor_utc_hi_ms,
             retain_until,
+            self.config.max_total_stored_bytes,
         )?;
         Ok(retain_until)
     }

@@ -2202,3 +2202,194 @@ fn runtime_list_request_tampering_with_pagination_query_returns_401() {
 
     handle.shutdown().expect("shutdown");
 }
+
+#[test]
+fn http_wait_token_registrations_enforce_total_storage_capacity_and_allow_extension() {
+    let t0 = 10_000_000u64;
+    let clock = Arc::new(TestClock::new(UtcInterval::new(t0, t0 + 100)));
+    let store = GatewayStore::open_in_memory().expect("store");
+    let tok1 = "wait_tok_cap_1";
+    let tok2 = "wait_tok_cap_2";
+    let tok1_bytes = (tok1.len() as u64) + af_gateway::store::RECORD_OVERHEAD_BYTES;
+
+    let mut cfg = test_config();
+    // Exact budget for 1 wait_tokens row; a 2nd distinct token MUST fail with 507.
+    cfg.max_total_stored_bytes = tok1_bytes;
+    cfg.max_unregistered_stored_bytes = tok1_bytes;
+
+    let service = GatewayService::new(cfg, clock.clone(), store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    let horizon1 = serde_json::json!({
+        "deadline_anchor_utc_hi_ms": t0 + 10_000,
+        "reconcile_timeout_ms": 1_000,
+        "cancel_grace_ms": 1_000,
+        "grace_g_ms": 1_000,
+        "max_slew_ppm": 100_500,
+        "max_clock_width_ms": 2_000
+    });
+    let h1_bytes = serde_json::to_vec(&horizon1).expect("horizon1 json");
+
+    // 1. Registering first wait token succeeds and counts toward total_stored_bytes.
+    let (st1, _, body1) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes(
+            "POST",
+            &format!("/v1/tokens/{tok1}/horizon"),
+            t0 + 50,
+            None,
+            &[],
+            &h1_bytes,
+        ),
+    );
+    assert_eq!(st1, 200);
+    let ack1: serde_json::Value = serde_json::from_slice(&body1).expect("ack1 json");
+    let retain1 = ack1["retention_until_utc_ms"].as_u64().unwrap();
+    let usage1 = service.storage_usage().expect("usage1");
+    assert_eq!(usage1.total_stored_bytes, tok1_bytes);
+    assert_eq!(usage1.unregistered_stored_bytes, 0);
+
+    // 2. Registering a second distinct wait token exceeds max_total_stored_bytes -> 507.
+    let (st2, _, body2) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes(
+            "POST",
+            &format!("/v1/tokens/{tok2}/horizon"),
+            t0 + 55,
+            None,
+            &[],
+            &h1_bytes,
+        ),
+    );
+    assert_eq!(st2, 507);
+    let err2: serde_json::Value = serde_json::from_slice(&body2).expect("507 json");
+    assert_eq!(err2["code"], "capacity_exhausted");
+
+    // 3. Extending the ALREADY-EXISTING wait token's horizon still succeeds at capacity!
+    let horizon_ext = serde_json::json!({
+        "deadline_anchor_utc_hi_ms": t0 + 25_000,
+        "reconcile_timeout_ms": 1_000,
+        "cancel_grace_ms": 1_000,
+        "grace_g_ms": 1_000,
+        "max_slew_ppm": 100_500,
+        "max_clock_width_ms": 2_000
+    });
+    let hext_bytes = serde_json::to_vec(&horizon_ext).expect("horizon ext json");
+    let (st_ext, _, body_ext) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes(
+            "POST",
+            &format!("/v1/tokens/{tok1}/horizon"),
+            t0 + 60,
+            None,
+            &[],
+            &hext_bytes,
+        ),
+    );
+    assert_eq!(st_ext, 200);
+    let ack_ext: serde_json::Value = serde_json::from_slice(&body_ext).expect("ack ext json");
+    let retain_ext = ack_ext["retention_until_utc_ms"].as_u64().unwrap();
+    assert!(retain_ext > retain1);
+    assert_eq!(
+        service
+            .storage_usage()
+            .expect("usage after ext")
+            .total_stored_bytes,
+        tok1_bytes
+    );
+
+    // 4. Pruning past the extended horizon removes tok1 and frees capacity so tok2 succeeds.
+    clock.set(UtcInterval::new(retain_ext + 1, retain_ext + 101));
+    assert_eq!(service.prune_expired().expect("prune expired token"), 1);
+    assert_eq!(
+        service
+            .storage_usage()
+            .expect("usage after prune")
+            .total_stored_bytes,
+        0
+    );
+
+    let (st2_ok, _, _) = send_raw_http(
+        addr,
+        &build_signed_runtime_request_bytes(
+            "POST",
+            &format!("/v1/tokens/{tok2}/horizon"),
+            retain_ext + 50,
+            None,
+            &[],
+            &h1_bytes,
+        ),
+    );
+    assert_eq!(st2_ok, 200);
+
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn http_chunked_upload_with_many_small_chunks_succeeds_without_wire_overhead_413() {
+    let t0 = 11_000_000u64;
+    let clock = Arc::new(TestClock::new(UtcInterval::new(t0, t0 + 100)));
+    let store = GatewayStore::open_in_memory().expect("store");
+    let mut cfg = test_config();
+    cfg.max_upload_bytes = 8_192;
+
+    let service = GatewayService::new(cfg, clock, store).expect("service");
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = handle.local_addr();
+
+    // Valid 5,000-byte payload split into 5,000 1-byte chunks -> 30,005 wire bytes,
+    // which exceeds max_upload_bytes + 16 KiB (24,576) if buffered raw on the wire,
+    // but decodes cleanly to 5,000 <= 8,192 bytes when decoded incrementally.
+    let payload: Vec<u8> = (0..5_000usize).map(|i| b'a' + (i % 26) as u8).collect();
+    let path = "/v1/uploads/many_chunks_tok";
+    let sig = sign_request(
+        TEST_SECRET,
+        "POST",
+        path,
+        t0 + 50,
+        Some("chunk-5000"),
+        Some("application/octet-stream"),
+        &payload,
+    );
+
+    let mut raw = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n{HEADER_DELIVERY_ID}: chunk-5000\r\n{HEADER_TIMESTAMP_MS}: {}\r\n{HEADER_SIGNATURE}: {sig}\r\n\r\n",
+        t0 + 50
+    )
+    .into_bytes();
+    for &b in &payload {
+        raw.extend_from_slice(b"1\r\n");
+        raw.push(b);
+        raw.extend_from_slice(b"\r\n");
+    }
+    raw.extend_from_slice(b"0\r\n\r\n");
+
+    let (status, _, body) = send_raw_http(addr, &raw);
+    assert_eq!(
+        status,
+        201,
+        "expected 201 Created for valid 5000x1-byte chunked upload, got {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let ack: serde_json::Value = serde_json::from_slice(&body).expect("ack json");
+    assert_eq!(ack["size_bytes"], 5_000);
+    assert_eq!(
+        ack["payload_sha256"],
+        format!("sha256:{}", sha256_hex(&payload))
+    );
+
+    let uploads = service
+        .list_uploads("many_chunks_tok", false)
+        .expect("list uploads");
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0].payload, payload);
+
+    handle.shutdown().expect("shutdown");
+}

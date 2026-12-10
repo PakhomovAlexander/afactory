@@ -237,15 +237,41 @@ impl GatewayStore {
 
     /// Register or extend a `host_wait_token` retention horizon (and extend any early callbacks
     /// that already arrived for that token).
+    ///
+    /// Inserting a new `wait_tokens` row atomically enforces
+    /// `total_stored_bytes + new_row_bytes <= max_total_stored_bytes`. Updating or extending an
+    /// already-existing `wait_tokens` row is always permitted even when storage is at capacity.
     pub fn register_wait_token(
         &mut self,
         host_wait_token: &str,
         deadline_anchor_utc_hi_ms: u64,
         retention_until_utc_ms: u64,
+        max_total_stored_bytes: u64,
     ) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let already_exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM wait_tokens WHERE host_wait_token = ?1",
+                params![host_wait_token],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !already_exists {
+            let incoming_bytes =
+                (host_wait_token.len() as u64).saturating_add(RECORD_OVERHEAD_BYTES);
+            let usage = query_storage_usage(&tx)?;
+            if usage.total_stored_bytes.saturating_add(incoming_bytes) > max_total_stored_bytes {
+                return Err(GatewayError::CapacityExhausted {
+                    scope: "total",
+                    current_bytes: usage.total_stored_bytes,
+                    incoming_bytes,
+                    limit_bytes: max_total_stored_bytes,
+                });
+            }
+        }
         let anchor_i64 = u64_to_i64(deadline_anchor_utc_hi_ms);
         let retain_i64 = u64_to_i64(retention_until_utc_ms);
         tx.execute(
@@ -997,12 +1023,17 @@ impl GatewayStore {
         removed += tx.execute(
             "DELETE FROM wait_tokens
              WHERE retention_until_utc_ms < ?1
-               AND host_wait_token NOT IN (
-                   SELECT host_wait_token FROM buffered_callbacks
-                   UNION
-                   SELECT host_wait_token FROM uploads
-                   UNION
-                   SELECT host_wait_token FROM redeliveries
+               AND NOT EXISTS (
+                   SELECT 1 FROM buffered_callbacks bc
+                    WHERE bc.host_wait_token = wait_tokens.host_wait_token
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM uploads u
+                    WHERE u.host_wait_token = wait_tokens.host_wait_token
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM redeliveries r
+                    WHERE r.host_wait_token = wait_tokens.host_wait_token
                )",
             params![cutoff],
         )?;
@@ -1081,6 +1112,15 @@ fn query_storage_usage(conn: &Connection) -> Result<StorageUsage> {
         |r| r.get(0),
     )?;
 
+    let total_wait_tokens: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(
+            LENGTH(CAST(host_wait_token AS BLOB))
+            + ?1
+        ), 0) FROM wait_tokens",
+        params![overhead],
+        |r| r.get(0),
+    )?;
+
     let unreg_callbacks: i64 = conn.query_row(
         "SELECT COALESCE(SUM(
             LENGTH(CAST(callback_id AS BLOB))
@@ -1131,7 +1171,8 @@ fn query_storage_usage(conn: &Connection) -> Result<StorageUsage> {
 
     let total_stored_bytes = i64_to_u64(total_callbacks)
         .saturating_add(i64_to_u64(total_uploads))
-        .saturating_add(i64_to_u64(total_redeliveries));
+        .saturating_add(i64_to_u64(total_redeliveries))
+        .saturating_add(i64_to_u64(total_wait_tokens));
     let unregistered_stored_bytes = i64_to_u64(unreg_callbacks)
         .saturating_add(i64_to_u64(unreg_uploads))
         .saturating_add(i64_to_u64(unreg_redeliveries));
