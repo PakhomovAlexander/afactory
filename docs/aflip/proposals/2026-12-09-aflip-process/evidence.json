@@ -1,0 +1,67 @@
+{
+  "checks": "sha256:1703f50154bcad17f1db872019c639b178f1de426611a78bd3bb54e653a3e730",
+  "design_plan": "sha256:d6e17bdb69311c86a93165e97ead6b19a8ea1615b928cc9c742b9b6bf2eeff2b",
+  "design_result": "sha256:6e4370cede79769538225dad2bb72f75125e08ec842445a96279c263875cfed9",
+  "design_task": "aflip-adoption-design-20261209-r04",
+  "proposal": "AFLIP-2026-12-09-aflip-process",
+  "requirements": "sha256:d03af2b1c0ad3a94a33dea21a48d9fdd5771dfd16447f3a9438db89ac8739f7c",
+  "reviews": {
+    "evaluation": {
+      "artifact": "sha256:66ba3e00e4578904446b995794bfbc083e625310fd03fd31f7c8202cc8eb830d",
+      "challenges": [
+        "sha256:73110a47375e34a61fcf93afe2ece2a7a9ca1d8ac8d4e882ac80d6f0f68d84e2",
+        "sha256:a0622c929bb7498cf915c91590e746ce23aefce50d9b9768485dec92e8356b72"
+      ],
+      "outcome": "passed",
+      "role": "verify"
+    },
+    "kimi": {
+      "artifact": "sha256:a0622c929bb7498cf915c91590e746ce23aefce50d9b9768485dec92e8356b72",
+      "outcome": "passed",
+      "role": "kimi_challenger"
+    },
+    "terra": {
+      "artifact": "sha256:73110a47375e34a61fcf93afe2ece2a7a9ca1d8ac8d4e882ac80d6f0f68d84e2",
+      "outcome": "passed",
+      "role": "terra_challenger"
+    }
+  },
+  "sealed_document": "sha256:de7fe4f7c528dfefbc6ee2cf2e1b9dd0a42840aa1fb91362397d420a1d49260d",
+  "source_commit": "3e054867a12942b6f225a089f0d3e0cacab4bd96",
+  "subject_sha256": "sha256:9d363339055b070672d50b429a08e50de98589a16e85dcfb8a6244f220286fc8",
+  "verification": "sha256:08d4e89306699696f51cb24ca96e49b4152903c6337dd82507696263c9440ff1",
+  "workspace_assent": {
+    "attribution": "The source records the user-role reply in the AF owner’s account-scoped workspace conversation. The conversation establishes no independently authenticated GitHub login.",
+    "decision": {
+      "by": "Human directing the AF owner’s workspace conversation",
+      "disposition": "accepted",
+      "effective_when": "The verified adoption pull request merges.",
+      "scope": "AFLIP charter as Afactory policy"
+    },
+    "proposal": "AFLIP-2026-12-09-aflip-process",
+    "schema": "aflip-conversation-decision/1",
+    "source": {
+      "account_scoped": true,
+      "commitment": {
+        "algorithm": "SHA-256",
+        "encoding": "UTF-8 of compact JSON array of [UTC timestamp, role, complete visible message] in chronological order, unescaped non-ASCII, no trailing newline",
+        "sha256": "7e68ecdef61cde360a1441419c51bcb7546062ebd5d32932c698f0dc4fed5ecf"
+      },
+      "intervening_user_messages": 0,
+      "kind": "account-scoped workspace conversation",
+      "question": {
+        "message_sha256": "1f2d098df836e38330b0dbd205649dc0338f9caf7d64f4ac3ab6ba1135d61f14",
+        "role": "assistant",
+        "text": "Do you adopt `AFLIP-2026-12-09-aflip-process` as Afactory policy, effective when the verified PR merges?",
+        "utc": "2026-12-09T18:00:00.576Z"
+      },
+      "reply": {
+        "message_sha256": "8a798890fe93817163b10b5f7bd2ca4d25d84c52739a645a889c173eee7d9d3d",
+        "role": "user",
+        "statement": "yes",
+        "utc": "2026-12-09T19:17:24.763Z"
+      }
+    },
+    "subject_sha256": "sha256:9d363339055b070672d50b429a08e50de98589a16e85dcfb8a6244f220286fc8"
+  }
+}

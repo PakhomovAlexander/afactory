@@ -45,6 +45,7 @@ any af command ([design](design/tui.md)).
 
 ## Understand the design
 
+- [AFL Improvement Proposals](aflip/README.md) explain how to find and propose changes to AFL.
 - [Architecture](architecture.md) and [accepted decisions](adr/README.md) explain the
   boundaries and tests that enforce them.
 - [Vocabulary](../CONTEXT.md), [values](values.md), [non-goals](non-goals.md) and

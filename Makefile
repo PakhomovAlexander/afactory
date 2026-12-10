@@ -132,7 +132,7 @@ release-check:
 # request description check against the `af task report` renderer's fixture (ADR-0142),
 # performance schema parity (ADR-0162), and the guarded kernel experiments' protected-harness
 # digest against the staged policy and any installed guarded measure (ADR-0185).
-preflight-check:
+preflight-check: aflip-check
 	$(CI_STEP) --stage preflight ci-disk python3 scripts/test-ci-disk.py
 	$(CI_STEP) --stage preflight adr-catalog python3 scripts/test-adr.py
 	$(CI_STEP) --stage preflight task-preflight python3 scripts/test-task-preflight.py
@@ -151,6 +151,11 @@ preflight-check:
 	$(CI_STEP) --stage preflight workspace-fixtures python3 scripts/test-workspace-fixtures.py
 	$(CI_STEP) --stage preflight performance-schemas python3 scripts/performance/schemas.py
 	$(CI_STEP) --stage preflight performance-kernel-harness python3 scripts/performance/cli.py harness-digest $(_HARNESS_CHECK)
+
+.PHONY: aflip-check
+aflip-check:
+	$(CI_STEP) --stage preflight aflip-registry python3 -I -B docs/aflip/aflip.py check --json
+	$(CI_STEP) --stage preflight aflip-registry-tests python3 -I -B docs/aflip/test_aflip.py -v
 
 # Credential-free GitHub adapter and manual merge watcher integration belong after the Rust build/test
 # receipt. Selective gates run the same script in its audited e2e class.
@@ -175,7 +180,7 @@ perf-python-tests: test
 .PHONY: base-check check-fast check-full check-classes task-gate-check test-plan perf-feature-tests perf-kernel-measure
 TEST_PLAN ?= target/test-classes/plan.json
 TEST_LABEL_FILE ?=
-base-check: release-check
+base-check: release-check aflip-check
 	$(CI_STEP) --stage preflight gate-owner python3 scripts/test-class-python.py test-gate-owner.py "$(BASE_EVIDENCE)/test-gate-owner.py.xml"
 	$(CI_STEP) --stage preflight test-classes python3 scripts/test-class-python.py test-test-classes.py "$(BASE_EVIDENCE)/test-test-classes.py.xml"
 	$(CI_STEP) --stage preflight test-catalog python3 scripts/test-classes.py audit

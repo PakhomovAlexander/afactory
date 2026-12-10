@@ -9,6 +9,9 @@
 
 ---
 
+Find proposed changes and their review and availability records in the
+[AFL Improvement Proposal registry](../../aflip/README.md).
+
 ## 1. Core Values & Public Philosophy
 
 AFL is a **public, domain-agnostic, agent-native language for Durable Agent-Native Pipelines**. It is NOT a general-purpose scripting language; five hard invariants are enforced directly in its syntax, type system, and pre-run verifier:
