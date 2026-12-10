@@ -195,6 +195,36 @@ impl Store {
         read_kv(self.connection(), scope, memory_name, key)
     }
 
+    /// Reads all current entries from a `KeyValue<K, V>` Memory table in
+    /// deterministic `entry_key` ascending order.
+    pub fn memory_kv_entries(
+        &self,
+        scope: &MemoryScopeKey,
+        memory_name: &str,
+    ) -> Result<Vec<(Vec<u8>, KvEntry)>> {
+        validate_memory_name(memory_name)?;
+        let mut stmt = self.connection().prepare(
+            "SELECT entry_key, value, version FROM memory_store
+             WHERE kind = 'kv' AND scope_key = ?1 AND memory_name = ?2
+               AND run_key = '' AND seq = 0
+             ORDER BY entry_key ASC",
+        )?;
+        let rows = stmt.query_map(params![scope.as_str(), memory_name], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (key, value, version) = row?;
+            let version = u64::try_from(version).map_err(|_| Error::Unrecognized)?;
+            entries.push((key, KvEntry { value, version }));
+        }
+        Ok(entries)
+    }
+
     /// Durably allocates or replays a monotonic join-barrier epoch (`>= 1`) for
     /// `(run_id, barrier_frame_key)` so resume always observes the exact original epoch.
     pub fn allocate_barrier_epoch(

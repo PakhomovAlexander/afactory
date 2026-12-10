@@ -522,12 +522,20 @@ impl<'s> Compiler<'s> {
             .unwrap_or(false);
         let mut agent_memories = Vec::new();
         let mut seen_memory_paths = std::collections::BTreeSet::new();
+        let mut memory_trust = Trust::TaskOutput;
         if let Some(memory) = props.get("memory") {
             if props.contains_key("tools") {
                 return Err(error(
                     "E0407",
                     memory.span,
                     "agent tools and memory are mutually exclusive",
+                ));
+            }
+            if !read_only {
+                return Err(error(
+                    "E0407",
+                    memory.span,
+                    "writable agent memory bindings are not supported; set read_only: true",
                 ));
             }
             for item in list(Some(*memory), memory.span, "E0407")? {
@@ -539,47 +547,14 @@ impl<'s> Compiler<'s> {
                 if !seen_memory_paths.insert(binding.path.clone()) {
                     return Err(error("E0407", item.span, "duplicate agent memory"));
                 }
-                if !read_only && scope.optional_arm {
-                    return Err(error(
-                        "E0407",
-                        item.span,
-                        "writable agent memory is forbidden inside optional parallel arms",
-                    ));
-                }
-                if !read_only && scope.concurrent_depth > 0 {
-                    return Err(error(
-                        "E0407",
-                        item.span,
-                        "writable agent memory is forbidden inside concurrent blocks",
-                    ));
-                }
-                if !read_only
-                    && !binding
-                        .scope_trust
-                        .meet(Trust::TaskOutput)
-                        .meet(scope.pc)
-                        .satisfies(binding.min_trust)
-                {
-                    return Err(error(
-                        "E0401",
-                        item.span,
-                        "writable agent memory requires min_trust satisfied by TaskOutput and pc",
-                    ));
-                }
+                memory_trust = memory_trust
+                    .meet(binding.min_trust)
+                    .meet(binding.scope_trust);
                 scope.memory_accesses.push(crate::memory::MemoryAccess {
                     memory: binding.identity.clone(),
                     kind: crate::memory::MemoryAccessKind::Read,
                     span: item.span,
                 });
-                if !read_only {
-                    scope.memory_accesses.push(crate::memory::MemoryAccess {
-                        memory: binding.identity.clone(),
-                        kind: crate::memory::MemoryAccessKind::KvBlindPut {
-                            disjoint_key: false,
-                        },
-                        span: item.span,
-                    });
-                }
                 let kind = match binding.kind {
                     crate::memory::MemoryKind::KeyValue { .. } => "key_value",
                     crate::memory::MemoryKind::EventLog { .. } => "event_log",
@@ -668,7 +643,7 @@ impl<'s> Compiler<'s> {
         let bound = timing.bound(span, true)?;
         let completion = args
             .values()
-            .fold(Trust::TaskOutput, |trust, arg| trust.meet(arg.trust));
+            .fold(memory_trust, |trust, arg| trust.meet(arg.trust));
         let mut operands = json!({
             "operation": "@std/agent@1.run@1", "harness": "afl-harness@1", "args": args,
             "timing": timing, "pc_entry": scope.pc, "completion": completion, "result_type": schema,

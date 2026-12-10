@@ -912,9 +912,9 @@ workflow provider_call {
     timeout: 1m
     result_schema: "@std/agent@1/ReviewReport"
   }
-  agent writer {
+  agent reader_kv {
     provider: env.local
-    read_only: false
+    read_only: true
     memory: [kv_run]
     timeout: 1m
     result_schema: "@std/agent@1/ReviewReport"
@@ -925,8 +925,8 @@ workflow provider_call {
     on_overflow: fail
   }
   step r = agent.run(agent: reader, context: ctx)
-  step w = agent.run(agent: writer, context: ctx)
-  outputs { blockers: r.blockers + w.blockers }
+  step r2 = agent.run(agent: reader_kv, context: ctx)
+  outputs { blockers: r.blockers + r2.blockers }
 }
 "#;
 
@@ -1040,22 +1040,22 @@ workflow provider_call {
             read_only: true,
         },
     ];
-    let expected_writer = vec![AgentMemoryBinding {
+    let expected_reader_kv = vec![AgentMemoryBinding {
         name: "kv_run".into(),
         scope_key: run_scope.as_str().into(),
         kind: "key_value".into(),
         min_trust: "TaskOutput".into(),
-        read_only: false,
+        read_only: true,
     }];
 
     let dispatched = host.dispatched.borrow();
     assert_eq!(dispatched.len(), 2);
     assert_eq!(dispatched[0], expected_reader);
-    assert_eq!(dispatched[1], expected_writer);
+    assert_eq!(dispatched[1], expected_reader_kv);
 
     // Every authorize call (admission + launch veto) also saw the resolved bindings.
     let authorized = host.authorized.borrow();
     assert!(authorized.len() >= 2);
     assert!(authorized.contains(&expected_reader));
-    assert!(authorized.contains(&expected_writer));
+    assert!(authorized.contains(&expected_reader_kv));
 }

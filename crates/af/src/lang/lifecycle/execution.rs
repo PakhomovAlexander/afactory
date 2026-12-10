@@ -423,7 +423,10 @@ impl BoundExecution {
                 if &live != pinned {
                     return Err(refused("AFL provider differs from the signed run"));
                 }
-                Ok((id.as_str(), (config.adapter(id, pin, local_git)?, live)))
+                Ok((
+                    id.as_str(),
+                    (config.adapter(id, pin, local_git, state)?, live),
+                ))
             })
             .collect::<Result<_>>()?;
         let runtime = Runtime {
@@ -454,6 +457,13 @@ pub(super) struct Runtime<'a> {
     providers: BTreeMap<&'a str, (provider::ProviderAdapter<'a>, OperationPin)>,
     publication: Option<publication::GitHubPublication<'a>>,
     response: Option<(&'a DecisionKey, DecisionResponse)>,
+}
+
+#[cfg(test)]
+impl<'a> Runtime<'a> {
+    pub(super) fn provider_adapter(&self, id: &str) -> Option<&provider::ProviderAdapter<'a>> {
+        self.providers.get(id).map(|(adapter, _)| adapter)
+    }
 }
 
 impl Host for Runtime<'_> {

@@ -1773,10 +1773,10 @@ workflow writable_agent_memory_in_parallel {
         "E0407",
     );
 
-    // Writable agent memory targeting VerifiedOp memory -> E0401.
+    // Writable agent memory (read_only omitted / false) -> E0407.
     reject(
         r#"afl 1
-workflow writable_agent_memory_verified_op {
+workflow writable_agent_memory_rejected {
   limits {
     max_active_wall: 1h
     max_wall: 2h
@@ -1784,7 +1784,7 @@ workflow writable_agent_memory_verified_op {
   }
   memory kv : KeyValue<Text, Text> {
     scope: run
-    min_trust: VerifiedOp
+    min_trust: TaskOutput
   }
   agent writer {
     provider: env.local
@@ -1801,6 +1801,177 @@ workflow writable_agent_memory_verified_op {
   outputs { blockers: r.blockers }
 }
 "#,
+        "E0407",
+    );
+}
+
+#[test]
+fn agent_memory_bindings_propagate_memory_and_scope_trust_to_results() {
+    // 1. Agent bound to an Untrusted memory produces an Untrusted result, so
+    //    attempting to write its summary into a TaskOutput memory is rejected (E0401).
+    reject(
+        r#"afl 1
+workflow agent_untrusted_memory_launder {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory src : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  memory sink : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  agent reader {
+    provider: env.local
+    read_only: true
+    memory: [src]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: ["check"]
+    max_tokens: 16
+    on_overflow: fail
+  }
+  step r = agent.run(agent: reader, context: ctx)
+  step w = call sink.put(key: "k", value: r.summary)
+  outputs { version: w.version }
+}
+"#,
         "E0401",
     );
+
+    // 2. Same workflow writing into an Untrusted sink succeeds, and IR completion is Untrusted.
+    let artifact = verify(
+        r#"afl 1
+workflow agent_untrusted_memory_bounded {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory src : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  memory sink : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  agent reader {
+    provider: env.local
+    read_only: true
+    memory: [src]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: ["check"]
+    max_tokens: 16
+    on_overflow: fail
+  }
+  step r = agent.run(agent: reader, context: ctx)
+  step w = call sink.put(key: "k", value: r.summary)
+  outputs { version: w.version }
+}
+"#,
+    );
+    let call_op = artifact
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "call" && op.operands["operation"] == "@std/agent@1.run@1")
+        .expect("agent call op emitted");
+    assert_eq!(call_op.operands["completion"], "Untrusted");
+
+    // 3. Agent bound to a VerifiedOp entity-scoped memory whose entity selector is Untrusted
+    //    produces an Untrusted result and cannot write into a TaskOutput memory (E0401).
+    reject(
+        r#"afl 1
+workflow agent_untrusted_entity_scope_launder {
+  inputs {
+    untrusted_id: Text
+  }
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory log_ent : EventLog<Text> {
+    scope: entity(in.untrusted_id)
+    min_trust: VerifiedOp
+  }
+  memory sink : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  agent reader {
+    provider: env.local
+    read_only: true
+    memory: [log_ent]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: ["check"]
+    max_tokens: 16
+    on_overflow: fail
+  }
+  step r = agent.run(agent: reader, context: ctx)
+  step w = call sink.put(key: "k", value: r.summary)
+  outputs { version: w.version }
+}
+"#,
+        "E0401",
+    );
+
+    // 4. Agent bound to a TaskOutput run-scoped memory preserves TaskOutput result trust.
+    let trusted = verify(
+        r#"afl 1
+workflow agent_task_output_memory_ok {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory src : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  memory sink : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  agent reader {
+    provider: env.local
+    read_only: true
+    memory: [src]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: ["check"]
+    max_tokens: 16
+    on_overflow: fail
+  }
+  step r = agent.run(agent: reader, context: ctx)
+  step w = call sink.put(key: "k", value: r.summary)
+  outputs { version: w.version }
+}
+"#,
+    );
+    let trusted_call = trusted
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "call" && op.operands["operation"] == "@std/agent@1.run@1")
+        .expect("agent call op emitted");
+    assert_eq!(trusted_call.operands["completion"], "TaskOutput");
 }

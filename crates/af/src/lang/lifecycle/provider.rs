@@ -22,13 +22,14 @@ use afl_engine::{
         self,
         execution::{Adapter, Allowance, Call, DispatchKind, OperationPin},
     },
-    storage::EffectRequest,
+    storage::{EffectRequest, MemoryScopeKey},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    LoadedPin, Result, digest, execution::ConnectorConfiguration, local_git::LocalGit, refused,
+    LoadedPin, Result, State, digest, execution::ConnectorConfiguration, local_git::LocalGit,
+    refused,
 };
 use crate::lang::config::{BudgetEnforcement, Provider};
 
@@ -240,6 +241,7 @@ impl Configuration {
         id: &'a str,
         pin: &'a LoadedPin,
         local_git: Option<LocalGit<'a>>,
+        state: &'a State,
     ) -> Result<ProviderAdapter<'a>> {
         let settings = pin
             .environment
@@ -278,6 +280,7 @@ impl Configuration {
             config: self,
             settings,
             local_git,
+            state,
             connector,
             bearer,
             signer,
@@ -311,6 +314,7 @@ pub(super) struct ProviderAdapter<'a> {
     config: &'a Configuration,
     settings: &'a Provider,
     local_git: Option<LocalGit<'a>>,
+    state: &'a State,
     connector: Connector,
     bearer: String,
     signer: minisign::SecretKey,
@@ -339,7 +343,11 @@ impl ProviderAdapter<'_> {
         }
         if !call.read_only
             || !call.tools.is_empty()
-            || !call.memory_bindings.is_empty()
+            || !call.memory_bindings.iter().all(|binding| {
+                binding.read_only
+                    && MemoryScopeKey::parse(&binding.scope_key).is_ok()
+                    && matches!(binding.kind.as_str(), "key_value" | "event_log")
+            })
             || !call.arguments["context"]["mounts"]
                 .as_object()
                 .is_some_and(|mounts| mounts.is_empty() || self.config.model_route().is_some())
@@ -350,7 +358,8 @@ impl ProviderAdapter<'_> {
         if let Some(route) = self.config.model_route() {
             messages(
                 call.arguments,
-                self.config.has_declared_context(call.arguments),
+                self.config.has_declared_context(call.arguments)
+                    || !call.memory_bindings.is_empty(),
             )?;
             let input = call.arguments["context"]["max_tokens"]
                 .as_u64()
@@ -424,6 +433,7 @@ impl Adapter for ProviderAdapter<'_> {
                 self.local_git.as_ref(),
             )?;
         }
+        self.materialize_memory_context(call, &mut arguments)?;
         let output = self.output_tokens(call)?;
         if self.config.model_route().is_some() {
             arguments["max_output_tokens"] = Value::from(output);
@@ -433,6 +443,27 @@ impl Adapter for ProviderAdapter<'_> {
 }
 
 impl ProviderAdapter<'_> {
+    pub(super) fn materialize_memory_context(
+        &self,
+        call: &Call<'_>,
+        arguments: &mut Value,
+    ) -> reducer::Result<()> {
+        if call.memory_bindings.is_empty() {
+            return Ok(());
+        }
+        let store = self
+            .state
+            .store(false)
+            .map_err(|_| Error::MountUnavailable)?;
+        context::append_memory_snapshots(
+            arguments,
+            &call.memory_bindings,
+            &store,
+            self.config.max_request_bytes,
+        )?;
+        Ok(())
+    }
+
     fn turn(
         &self,
         call: &Call<'_>,
