@@ -264,7 +264,9 @@ workflow quick_pr_check {
   offset whose slew-inflated UTC projection from the persisted origin upper bound has been reached
   by the current UTC lower bound. A reading before the origin supplies no positive lower bound
   on elapsed time. Signed authority, admission and remote retention continue to use the
-  conservative UTC upper bound.
+  conservative UTC upper bound. The Store commits elapsed wall time and the highest observed
+  UTC upper bound before applying expiry checks. Time observed on subsequent boots adds to the
+  recorded elapsed floor, and a backward adjustment cannot revive expired signed authority.
 - **Exact Retention Check with `err_remote`:** Let `lo` = last durable cursor timestamp in UTC ms, `utc_hi(now)` = conservative upper UTC bound including host clock error, **`A = timeout * (1 + retries) + max_retry_backoff_sum + reconcile_active_bound`** (where `reconcile_active_bound = (retries + 1) * (reconcile_timeout + cancel_grace)` for every `reconcilable_mutation` op, `0` otherwise), `S` = suspend/poll worst-case jitter, `G` = reconciliation grace window, `W_susp` = `suspend_timeout` (`0` unless `execution_mode == "suspend_wait"`), `C_op = max_skew_ms + worst_accept_delay_ms + timestamp_granularity_ms` from `clock_contract`, and **`err_local(d) = ceil(d * rho_local / (1 - rho_local))`**. For sync-time-bounded remote services, `span = (utc_hi(now) - lo + C_op) + A + err_local(A) + W_susp + err_local(W_susp) + 2S + err_local(2S) + G + err_local(G)` and `err_remote(span) = ceil(span * rho_remote / (1 - rho_remote))`; retention safety requires:
   `span + err_remote(span) < min_retention_ms`.
 - **`MonitorEpoch` Diff, `next_poll_at` & Quiet-Poll Durability:**

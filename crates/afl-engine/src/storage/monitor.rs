@@ -1,4 +1,4 @@
-//! Durable two-phase `MonitorEpoch` persistence backed by `afl/store@27`.
+//! Durable two-phase `MonitorEpoch` persistence.
 
 use rusqlite::{OptionalExtension, params};
 

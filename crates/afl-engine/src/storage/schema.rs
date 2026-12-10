@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AFL\0");
-const VERSION: i32 = 27;
+const VERSION: i32 = 28;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DECISIONS: &str = "CREATE TABLE decisions (
@@ -129,12 +129,19 @@ const EFFECT_RECEIPT_INDEX: &str =
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE store_identity (
-        format TEXT PRIMARY KEY CHECK (format = 'afl/store@27')
+        format TEXT PRIMARY KEY CHECK (format = 'afl/store@28')
     ) STRICT, WITHOUT ROWID",
     "CREATE TABLE runs (
         run_id TEXT PRIMARY KEY CHECK (length(run_id) > 0),
         pin_digest TEXT NOT NULL CHECK (length(pin_digest) > 0),
         header BLOB NOT NULL
+    ) STRICT, WITHOUT ROWID",
+    "CREATE TABLE run_clocks (
+        run_id TEXT PRIMARY KEY REFERENCES runs,
+        boot_id TEXT NOT NULL CHECK (length(boot_id) > 0),
+        boot_ms INTEGER NOT NULL CHECK (boot_ms >= 0),
+        elapsed_ms INTEGER NOT NULL CHECK (elapsed_ms >= 0),
+        utc_upper_ms INTEGER NOT NULL CHECK (utc_upper_ms >= 0)
     ) STRICT, WITHOUT ROWID",
     REQUESTER_CHALLENGES,
     "CREATE TABLE checkpoints (
@@ -1127,11 +1134,39 @@ mod compatibility {
             .unwrap();
         let fk = FrameKey::new("fk1:step-1").unwrap();
         store.record_checkpoint("run-1", &fk, b"ckpt").unwrap();
+        store
+            .update_run_clock("run-1", |_| {
+                Ok::<_, Error>((
+                    super::super::RunClock {
+                        boot_id: "boot-1".into(),
+                        boot_ms: 800,
+                        elapsed_ms: 300,
+                        utc_upper_ms: 10_000,
+                    },
+                    (),
+                ))
+            })
+            .unwrap();
+        assert_eq!(store.record_run_utc_upper("run-1", 10_001).unwrap(), 10_001);
         drop(store);
 
-        let reopened = Store::open(&path).unwrap();
+        let mut reopened = Store::open(&path).unwrap();
         assert_eq!(reopened.run("run-1").unwrap().unwrap().bytes, b"header");
         assert_eq!(reopened.checkpoint("run-1", &fk).unwrap().unwrap(), b"ckpt");
+        assert_eq!(
+            reopened.record_run_utc_upper("run-1", 9_999).unwrap(),
+            10_001
+        );
+        reopened
+            .update_run_clock("run-1", |saved| {
+                let saved = saved.unwrap();
+                assert_eq!(saved.boot_id, "boot-1");
+                assert_eq!(saved.boot_ms, 800);
+                assert_eq!(saved.elapsed_ms, 300);
+                assert_eq!(saved.utc_upper_ms, 10_001);
+                Ok::<_, Error>((saved.clone(), ()))
+            })
+            .unwrap();
         let conn = Connection::open(&path).unwrap();
         let ver: i32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -1146,7 +1181,7 @@ mod compatibility {
         let path = fixture.path().join("store.sqlite");
         drop(Store::create(&path).unwrap());
         let connection = Connection::open(&path).unwrap();
-        connection.pragma_update(None, "user_version", 26).unwrap();
+        connection.pragma_update(None, "user_version", 27).unwrap();
         drop(connection);
         let before = std::fs::read(&path).unwrap();
         assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));

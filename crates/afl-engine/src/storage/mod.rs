@@ -26,7 +26,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{io, path::Path};
 
 /// On-disk format identity.
-pub const STORE_ID: &str = "afl/store@27";
+pub const STORE_ID: &str = "afl/store@28";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -40,7 +40,7 @@ pub enum Error {
     AlreadyExists,
     #[error("expected a private Store owned by the current user")]
     NotPrivate,
-    #[error("unrecognized or malformed afl/store@27 database")]
+    #[error("unrecognized or malformed afl/store@28 database")]
     Unrecognized,
     #[error("invalid {0}")]
     Invalid(&'static str),
@@ -215,6 +215,14 @@ pub(crate) struct WatchResult {
     pub usage: Option<Allowance>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RunClock {
+    pub boot_id: String,
+    pub boot_ms: i64,
+    pub elapsed_ms: i64,
+    pub utc_upper_ms: i64,
+}
+
 impl Store {
     /// Creates a fresh private file in a caller-controlled directory on a local
     /// filesystem. An existing path is refused, including an existing AFL Store.
@@ -254,6 +262,66 @@ impl Store {
 
     pub fn run(&self, run_id: &str) -> Result<Option<RunHeader>> {
         read_run(self.connection(), run_id)
+    }
+
+    /// Retain the host's UTC observation before rechecking trust on an executing run.
+    pub fn record_run_utc_upper(&mut self, run_id: &str, observed_ms: i64) -> Result<i64> {
+        if observed_ms < 0 {
+            return Err(Error::Invalid("run UTC sample"));
+        }
+        let tx = self.writer()?;
+        let retained = tx
+            .query_row(
+                "UPDATE run_clocks SET utc_upper_ms = max(utc_upper_ms, ?2)
+                 WHERE run_id = ?1 RETURNING utc_upper_ms",
+                params![run_id, observed_ms],
+                |row| row.get(0),
+            )
+            .optional()?;
+        tx.commit()?;
+        Ok(retained.unwrap_or(observed_ms))
+    }
+
+    pub(crate) fn update_run_clock<T, E: From<Error>>(
+        &mut self,
+        run_id: &str,
+        advance: impl FnOnce(Option<&RunClock>) -> std::result::Result<(RunClock, T), E>,
+    ) -> std::result::Result<(RunClock, T), E> {
+        let tx = self.writer()?;
+        let saved = tx
+            .query_row(
+                "SELECT boot_id, boot_ms, elapsed_ms, utc_upper_ms FROM run_clocks WHERE run_id = ?1",
+                [run_id],
+                |row| {
+                    Ok(RunClock {
+                        boot_id: row.get(0)?,
+                        boot_ms: row.get(1)?,
+                        elapsed_ms: row.get(2)?,
+                        utc_upper_ms: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Error::from)?;
+        let (clock, observation) = advance(saved.as_ref())?;
+        if saved.as_ref() != Some(&clock) {
+            tx.execute(
+                "INSERT INTO run_clocks VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (run_id) DO UPDATE SET boot_id = excluded.boot_id,
+                    boot_ms = excluded.boot_ms, elapsed_ms = excluded.elapsed_ms,
+                    utc_upper_ms = excluded.utc_upper_ms",
+                params![
+                    run_id,
+                    clock.boot_id,
+                    clock.boot_ms,
+                    clock.elapsed_ms,
+                    clock.utc_upper_ms
+                ],
+            )
+            .map_err(Error::from)?;
+        }
+        tx.commit().map_err(Error::from)?;
+        Ok((clock, observation))
     }
 
     pub fn record_checkpoint(

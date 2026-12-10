@@ -1424,8 +1424,7 @@ workflow unavailable {
         f.dir.path().join("trust.toml"),
         Some(f.dir.path().join("policy.toml")),
         None,
-        &host,
-        false,
+        |trust| host.verify(trust, false, now()?),
     )
     .unwrap_or_else(|e| panic!("LoadedPin::load failed: {}", e.message));
     let encoded_pin = serde_json::to_vec(&pin.pin).unwrap();

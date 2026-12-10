@@ -101,7 +101,7 @@ impl Reducer {
             ..
         } = journal.as_mut().expect("decision journal");
         if let Some(exec) = execution {
-            return exec.with_admission(|admission, _| {
+            return exec.with_admission(store, |store, admission, _| {
                 settle(store, prepared, admission, Some(exec.host))
             });
         }
@@ -134,7 +134,8 @@ impl Reducer {
                 })
             };
             if let Some(exec) = &entry.execution {
-                return exec.with_admission(|admission, _| prepare(entry.store, admission));
+                return exec
+                    .with_admission(entry.store, |store, admission, _| prepare(store, admission));
             }
             let admission = entry
                 .admission

@@ -49,6 +49,7 @@ impl Reducer {
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let Some(Journal {
+            store,
             execution: Some(exec),
             ..
         }) = journal
@@ -136,7 +137,7 @@ impl Reducer {
                 memory_snapshots: Vec::new(),
             },
         };
-        match exec.with_admission(|admission, _| {
+        match exec.with_admission(store, |_, admission, _| {
             Ok(approval::check_spec_quorum(&spec, &exec.run, admission)?)
         }) {
             Ok(()) => {}
@@ -148,7 +149,7 @@ impl Reducer {
         let arguments = self.values(&binding["args"], state)?;
         let consumer_frame = spec.consumer.frame.clone();
         let mut call = make_call(exec, *target, state, &consumer_frame, &arguments)?;
-        let (_, remaining) = exec.time()?;
+        let (_, remaining) = exec.time(store)?;
         call.timeout = call.timeout.min(remaining);
         exec.authorize(&call)?;
         let publication = exec.host.publication(&call);
@@ -169,7 +170,7 @@ impl Reducer {
             spec.consumer = consumer(&call, &binding["args"], exec, None)?;
             None
         };
-        let (dispatched_at_ms, _) = exec.time()?;
+        let (dispatched_at_ms, _) = exec.time(store)?;
         let call = PublicationCall {
             call: &call,
             gate: gate.as_ref(),
@@ -202,7 +203,7 @@ impl Reducer {
         }) else {
             return Err(Error::Waiting(key));
         };
-        exec.with_admission(|admission, _| {
+        exec.with_admission(store, |store, admission, _| {
             let approved =
                 prepared.verify(&response.choice, &response.receipt, &exec.run, admission)?;
             if !approved {
@@ -318,8 +319,8 @@ impl Reducer {
                 .as_ref()
                 .ok_or(Error::Invalid("publication requires signed approval"))?;
             let gate = publication_gate(ops, state, &call)?;
-            let (dispatched_at_ms, _) = exec.time()?;
-            let value = exec.with_admission(|admission, remaining| {
+            let (dispatched_at_ms, _) = exec.time(store)?;
+            let value = exec.with_admission(store, |store, admission, remaining| {
                 call.timeout = call.timeout.min(remaining);
                 sink.publish(
                     store,
@@ -391,7 +392,7 @@ impl Reducer {
             attempt: call.pin.ceiling,
             run: exec.run_ceiling,
         };
-        let reserve = exec.with_admission(|admission, _| {
+        let reserve = exec.with_admission(store, |store, admission, _| {
             let Some((key, response)) = &endorsement else {
                 return Ok(store.reserve_operation(&effect, budget)?);
             };
@@ -421,7 +422,7 @@ impl Reducer {
         }
 
         exec.authorize(&call)?;
-        let launch = exec.with_admission(|admission, remaining| {
+        let launch = exec.with_admission(store, |store, admission, remaining| {
             call.timeout = call.timeout.min(remaining);
             if store.launch_recorded(&effect.key)? {
                 return Ok(false);
@@ -434,7 +435,7 @@ impl Reducer {
         })?;
         let (value, usage) = match (adapter, launch) {
             (Some(adapter), true) => {
-                exec.with_admission(|admission, remaining| {
+                exec.with_admission(store, |store, admission, remaining| {
                     exec.authorize(&call)?;
                     call.timeout = call.timeout.min(remaining);
                     if let Some((key, response)) = &endorsement {
@@ -497,7 +498,7 @@ impl Reducer {
             (None, _) => {
                 // These deterministic reads can be recomputed after a crash
                 // between claiming the launch and recording completion.
-                let (value, evidence) = exec.with_admission(|_, _| {
+                let (value, evidence) = exec.with_admission(store, |store, _, _| {
                     exec.authorize(&call)?;
                     super::review::dispatch(ops, state, store, exec, &call)
                 })?;
@@ -964,7 +965,9 @@ pub(super) fn dispatch_watch_call(
             consumer: (&binding).into(),
         };
 
-        let reserve = exec.with_admission(|_, _| Ok(store.reserve_operation(&effect, budget)?))?;
+        let reserve = exec.with_admission(store, |store, _, _| {
+            Ok(store.reserve_operation(&effect, budget)?)
+        })?;
         let saved = store.watch_attempt(&effect.key)?;
         if let Reservation::Replay(EffectState::Completed(bytes)) = reserve {
             adapter.discard_watch_evidence(&effect);
@@ -982,7 +985,7 @@ pub(super) fn dispatch_watch_call(
         };
         if saved.started.is_none() {
             let now = exec.host.clock()?;
-            let prepared = exec.with_admission(|admission, remaining| {
+            let prepared = exec.with_admission(store, |store, admission, remaining| {
                 admit(admission, remaining)?;
                 Ok(store.claim_operation_launch(&effect.key, Some(now.utc_lower_ms))?)
             })?;
@@ -1009,10 +1012,11 @@ pub(super) fn dispatch_watch_call(
                 return replay(&bytes, started);
             }
 
-            let (timeout, dispatch) = exec.with_admission(|admission, remaining| {
-                let timeout = admit(admission, remaining)?;
-                Ok((timeout, store.claim_watch_dispatch(&effect.key)?))
-            })?;
+            let (timeout, dispatch) =
+                exec.with_admission(store, |store, admission, remaining| {
+                    let timeout = admit(admission, remaining)?;
+                    Ok((timeout, store.claim_watch_dispatch(&effect.key)?))
+                })?;
             call.timeout = timeout;
             let observed = if dispatch {
                 adapter.dispatch_watch(&call, &effect, started)
@@ -1081,7 +1085,7 @@ pub(super) fn dispatch_watch_call(
         if attempt == retries {
             return Err(Error::WatchReadFailed(poll_frame.as_str().into()));
         }
-        exec.time()?;
+        exec.time(store)?;
         if !poll_is_due(&retry_at, &exec.host.clock()?)? {
             return Err(Error::WaitingMonitor(MonitorWait {
                 frame_key: monitor_frame.clone(),

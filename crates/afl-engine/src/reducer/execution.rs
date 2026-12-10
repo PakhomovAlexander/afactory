@@ -25,7 +25,7 @@ use crate::{
         encoding::{canonical, hash},
         requester::{check_run, read_run},
     },
-    storage::{EffectRequest, FrameKey, Store},
+    storage::{EffectRequest, FrameKey, RunClock, Store},
 };
 
 /// Calibrated conservative UTC bounds and a sleep-aware boot reading.
@@ -542,7 +542,7 @@ impl Program {
             wall_ms,
             run_ceiling,
         };
-        execution.check_live()?;
+        execution.with_admission(store, |_, _, _| Ok(()))?;
         state.values.insert(
             "run".into(),
             json!({
@@ -559,7 +559,7 @@ impl Program {
 }
 
 impl Execution<'_> {
-    fn clock_bounds(&self) -> Result<(i64, i64, Duration)> {
+    fn observe_clock(&self, saved: Option<&RunClock>) -> Result<(RunClock, i64)> {
         let now = self.host.clock()?;
         let origin = &self.pin.origin;
         if origin.boot_id.is_empty()
@@ -572,7 +572,8 @@ impl Execution<'_> {
             return Err(Error::Deadline);
         }
         let rho_local = effective_local_ppm(self.pin.max_slew_ppm, 0)?;
-        let (utc, utc_hi, elapsed) = if origin.boot_id == now.boot_id {
+        let on_origin_boot = origin.boot_id == now.boot_id;
+        let (utc, utc_hi, elapsed) = if on_origin_boot {
             let elapsed = now
                 .boot_ms
                 .checked_sub(origin.boot_ms)
@@ -607,24 +608,67 @@ impl Execution<'_> {
                 elapsed_local(utc_lower_elapsed, rho_local),
             )
         };
+        let boot_ms = i64::try_from(now.boot_ms).map_err(|_| Error::Deadline)?;
+        let mut elapsed_ms = i64::try_from(elapsed).map_err(|_| Error::Deadline)?;
+        let mut utc_upper_ms = utc_hi;
+        if let Some(saved) = saved {
+            let boot_elapsed = if saved.boot_id == now.boot_id {
+                boot_ms
+                    .checked_sub(saved.boot_ms)
+                    .filter(|elapsed| *elapsed >= 0)
+                    .ok_or(Error::Deadline)?
+            } else if on_origin_boot {
+                return Err(Error::Deadline);
+            } else {
+                // The new boot's uptime occurred after the saved observation.
+                boot_ms
+            };
+            elapsed_ms = elapsed_ms.max(
+                saved
+                    .elapsed_ms
+                    .checked_add(boot_elapsed)
+                    .ok_or(Error::Deadline)?,
+            );
+            utc_upper_ms = utc_upper_ms.max(saved.utc_upper_ms);
+        } else if !on_origin_boot {
+            elapsed_ms = elapsed_ms.max(boot_ms);
+        }
+        Ok((
+            RunClock {
+                boot_id: now.boot_id,
+                boot_ms,
+                elapsed_ms,
+                utc_upper_ms,
+            },
+            utc,
+        ))
+    }
+
+    fn clock_bounds(&self, store: &mut Store) -> Result<(i64, i64, Duration)> {
+        // Commit the evidence before applying either deadline so a refusal also
+        // survives reopen.
+        let (clock, utc) =
+            store.update_run_clock(&self.run.run_id, |saved| self.observe_clock(saved))?;
+        let elapsed = u64::try_from(clock.elapsed_ms).map_err(|_| Error::Deadline)?;
         let remaining = self
             .wall_ms
             .checked_sub(elapsed)
             .filter(|ms| *ms > 0)
             .ok_or(Error::Deadline)?;
-        Ok((utc, utc_hi, Duration::from_millis(remaining)))
+        Ok((utc, clock.utc_upper_ms, Duration::from_millis(remaining)))
     }
 
-    pub(super) fn time(&self) -> Result<(i64, Duration)> {
-        let (utc, _, remaining) = self.clock_bounds()?;
+    pub(super) fn time(&self, store: &mut Store) -> Result<(i64, Duration)> {
+        let (utc, _, remaining) = self.clock_bounds(store)?;
         Ok((utc, remaining))
     }
 
     pub(super) fn with_admission<T>(
         &self,
-        action: impl FnOnce(&Admission<'_>, Duration) -> Result<T>,
+        store: &mut Store,
+        action: impl FnOnce(&mut Store, &Admission<'_>, Duration) -> Result<T>,
     ) -> Result<T> {
-        let (_, utc_hi, remaining) = self.clock_bounds()?;
+        let (_, utc_hi, remaining) = self.clock_bounds(store)?;
         let revoked = self.host.revoked()?;
         let trust = self.host.trust();
         check_run(&self.run, trust, &revoked, utc_hi)?;
@@ -636,6 +680,7 @@ impl Execution<'_> {
             return Err(Error::Deadline);
         }
         action(
+            store,
             &Admission {
                 trust,
                 revoked: &revoked,
@@ -643,10 +688,6 @@ impl Execution<'_> {
             },
             remaining,
         )
-    }
-
-    fn check_live(&self) -> Result<()> {
-        self.with_admission(|_, _| Ok(()))
     }
 
     pub(super) fn authorize(&self, call: &Call<'_>) -> Result<()> {

@@ -124,7 +124,7 @@ impl Reducer {
                 match j.store.monitor_epoch(j.run_id, &monitor_frame)? {
                     Some(existing) => existing,
                     None => {
-                        let _ = exec.time()?;
+                        let _ = exec.time(j.store)?;
                         let now = exec.host.clock()?;
                         validate_poll_clock(&now)?;
                         let anchor_boot_ns =
@@ -149,7 +149,7 @@ impl Reducer {
                 MonitorPhase::Phase1Idle => {
                     let j = journal.as_mut().expect("verified execution journal");
                     let exec = j.execution.as_ref().expect("verified execution");
-                    exec.time()?;
+                    exec.time(j.store)?;
                     if let Some(schedule) = &epoch.next_poll_at
                         && !poll_is_due(schedule, &exec.host.clock()?)?
                     {
@@ -243,7 +243,7 @@ impl Reducer {
                                     epoch.poll_count.checked_add(1).ok_or(Error::Deadline)?;
                                 let j = journal.as_mut().expect("verified execution journal");
                                 let exec = j.execution.as_ref().expect("verified execution");
-                                exec.time()?;
+                                exec.time(j.store)?;
                                 let next_at = compute_next_poll_at(
                                     &epoch,
                                     next_poll_index,
@@ -384,7 +384,7 @@ impl Reducer {
 
                     let j = journal.as_mut().expect("verified execution journal");
                     let exec = j.execution.as_ref().expect("verified execution");
-                    exec.time()?;
+                    exec.time(j.store)?;
                     let next_at = compute_next_poll_at(
                         &epoch,
                         epoch.poll_count,
