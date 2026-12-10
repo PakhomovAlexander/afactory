@@ -693,7 +693,7 @@ mod tests {
         let sync_file = dir.path().join("clock-sync.json");
         std::fs::write(
             &sync_file,
-            r#"{"synchronized":true,"utc_half_uncertainty_ms":50,"observed_unix_ms":1000000,"observed_boottime_ms":500000}"#,
+            r#"{"synchronized":true,"utc_half_uncertainty_ms":50,"observed_unix_ms":1000000,"observed_boottime_ms":500000,"boot_id":"boot-a"}"#,
         )
         .expect("write sync file");
 
@@ -707,12 +707,14 @@ mod tests {
         // Over 1_000 ms elapsed:
         // - at 100_500 ppm: err_local = ceil(1000 * 100_500 / 899_500) = 112 ms -> half = 162 ms (width = 324 ms)
         // - at 500_000 ppm: err_local = ceil(1000 * 500_000 / 500_000) = 1_000 ms -> half = 1_050 ms (width = 2_100 ms)
-        let default_slew =
-            SystemClock::probe_sync_file_at(&sync_file, 30_000, 100_500, 1_001_000, 501_000)
-                .expect("default slew interval");
-        let wide_slew =
-            SystemClock::probe_sync_file_at(&sync_file, 30_000, 500_000, 1_001_000, 501_000)
-                .expect("wide slew interval");
+        let default_slew = SystemClock::probe_sync_file_at(
+            &sync_file, 30_000, 100_500, 1_001_000, 501_000, "boot-a",
+        )
+        .expect("default slew interval");
+        let wide_slew = SystemClock::probe_sync_file_at(
+            &sync_file, 30_000, 500_000, 1_001_000, 501_000, "boot-a",
+        )
+        .expect("wide slew interval");
 
         assert_eq!(default_slew, UtcInterval::new(1_000_838, 1_001_162));
         assert_eq!(wide_slew, UtcInterval::new(999_950, 1_002_050));
@@ -727,11 +729,18 @@ mod tests {
         let unanchored = dir.path().join("unanchored.json");
         std::fs::write(
             &unanchored,
-            r#"{"synchronized":true,"utc_half_uncertainty_ms":50,"observed_unix_ms":1000000}"#,
+            r#"{"synchronized":true,"utc_half_uncertainty_ms":50,"observed_unix_ms":1000000,"boot_id":"boot-a"}"#,
         )
         .expect("write unanchored");
         assert!(matches!(
-            SystemClock::probe_sync_file_at(&unanchored, 30_000, 100_500, 1_000_100, 500_100),
+            SystemClock::probe_sync_file_at(
+                &unanchored,
+                30_000,
+                100_500,
+                1_000_100,
+                500_100,
+                "boot-a",
+            ),
             Err(GatewayError::ClockUnsynchronized(_))
         ));
 
@@ -740,27 +749,131 @@ mod tests {
         let anchored = dir.path().join("anchored.json");
         std::fs::write(
             &anchored,
-            r#"{"synchronized":true,"utc_half_uncertainty_ms":50,"observed_unix_ms":1000000,"observed_boottime_ms":500000}"#,
+            r#"{"synchronized":true,"utc_half_uncertainty_ms":50,"observed_unix_ms":1000000,"observed_boottime_ms":500000,"boot_id":"boot-a"}"#,
         )
         .expect("write anchored");
-        let stepped =
-            SystemClock::probe_sync_file_at(&anchored, 30_000, 100_500, 1_002_100, 500_100);
+        let stepped = SystemClock::probe_sync_file_at(
+            &anchored, 30_000, 100_500, 1_002_100, 500_100, "boot-a",
+        );
         assert!(matches!(stepped, Err(GatewayError::ClockUnsynchronized(_))));
 
         // 3. Backward wall-clock step -> MUST fail closed.
         let wall_back =
-            SystemClock::probe_sync_file_at(&anchored, 30_000, 100_500, 999_900, 500_100);
+            SystemClock::probe_sync_file_at(&anchored, 30_000, 100_500, 999_900, 500_100, "boot-a");
         assert!(matches!(
             wall_back,
             Err(GatewayError::ClockUnsynchronized(_))
         ));
 
         // 4. Boot clock reset (host reboot) -> MUST fail closed.
-        let boot_back = SystemClock::probe_sync_file_at(&anchored, 30_000, 100_500, 1_000_100, 100);
+        let boot_back =
+            SystemClock::probe_sync_file_at(&anchored, 30_000, 100_500, 1_000_100, 100, "boot-a");
         assert!(matches!(
             boot_back,
             Err(GatewayError::ClockUnsynchronized(_))
         ));
+    }
+
+    #[test]
+    fn system_clock_sync_file_fails_closed_on_reboot_boot_id_mismatch_and_empty_boot_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Verify current_boot_id() returns a stable, non-empty trimmed host boot identifier.
+        let host_boot_id = SystemClock::current_boot_id().expect("host boot_id");
+        assert!(!host_boot_id.is_empty());
+        assert_eq!(host_boot_id, host_boot_id.trim());
+        assert_eq!(
+            SystemClock::current_boot_id().expect("cached host boot_id"),
+            host_boot_id
+        );
+
+        // 1. Reboot where the new boot clock (1000 ms) exceeds prior-boot observed_boottime_ms
+        //    (500 ms) and wall-clock age matches boot-clock age (500 ms) -> MUST fail closed on
+        //    boot_id mismatch.
+        let prior_boot = dir.path().join("prior-boot.json");
+        std::fs::write(
+            &prior_boot,
+            r#"{"synchronized":true,"utc_half_uncertainty_ms":50,"observed_unix_ms":1000000,"observed_boottime_ms":500,"boot_id":"boot-old"}"#,
+        )
+        .expect("write prior boot sync file");
+        assert!(
+            SystemClock::probe_sync_file_at(
+                &prior_boot,
+                30_000,
+                100_500,
+                1_000_500,
+                1_000,
+                "boot-old",
+            )
+            .is_ok(),
+            "matching boot_id with consistent boot/wall ages must succeed"
+        );
+        let rebooted = SystemClock::probe_sync_file_at(
+            &prior_boot,
+            30_000,
+            100_500,
+            1_000_500,
+            1_000,
+            "boot-new",
+        );
+        assert!(
+            matches!(rebooted, Err(GatewayError::ClockUnsynchronized(_))),
+            "prior-boot sync file must fail closed after reboot even when now_boottime_ms > observed_boottime_ms"
+        );
+
+        // 2. Missing boot_id field -> MUST fail closed.
+        let missing_boot_id = dir.path().join("missing-boot-id.json");
+        std::fs::write(
+            &missing_boot_id,
+            r#"{"synchronized":true,"utc_half_uncertainty_ms":50,"observed_unix_ms":1000000,"observed_boottime_ms":500}"#,
+        )
+        .expect("write missing boot_id");
+        assert!(matches!(
+            SystemClock::probe_sync_file_at(
+                &missing_boot_id,
+                30_000,
+                100_500,
+                1_000_500,
+                1_000,
+                "boot-new",
+            ),
+            Err(GatewayError::ClockUnsynchronized(_))
+        ));
+
+        // 3. Empty or whitespace-only boot_id -> MUST fail closed.
+        for bad_boot_id in ["", "   \n\t "] {
+            let empty_boot_id = dir.path().join("empty-boot-id.json");
+            std::fs::write(
+                &empty_boot_id,
+                format!(
+                    r#"{{"synchronized":true,"utc_half_uncertainty_ms":50,"observed_unix_ms":1000000,"observed_boottime_ms":500,"boot_id":{}}}"#,
+                    serde_json::to_string(bad_boot_id).expect("json string")
+                ),
+            )
+            .expect("write empty boot_id");
+            assert!(matches!(
+                SystemClock::probe_sync_file_at(
+                    &empty_boot_id,
+                    30_000,
+                    100_500,
+                    1_000_500,
+                    1_000,
+                    bad_boot_id,
+                ),
+                Err(GatewayError::ClockUnsynchronized(_))
+            ));
+            assert!(matches!(
+                SystemClock::probe_sync_file_at(
+                    &empty_boot_id,
+                    30_000,
+                    100_500,
+                    1_000_500,
+                    1_000,
+                    "boot-new",
+                ),
+                Err(GatewayError::ClockUnsynchronized(_))
+            ));
+        }
     }
 
     #[test]

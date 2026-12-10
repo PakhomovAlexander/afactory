@@ -1103,10 +1103,11 @@ fn clock_sync_loss_and_recovery_fail_closed_across_healthz_ingress_and_pruning()
         .expect("epoch")
         .as_millis() as u64;
     let boot_ms = SystemClock::current_boottime_ms().expect("boottime");
+    let boot_id = SystemClock::current_boot_id().expect("boot_id");
     std::fs::write(
         &sync_file,
         format!(
-            r#"{{"synchronized":false,"utc_half_uncertainty_ms":50,"observed_unix_ms":{now_ms},"observed_boottime_ms":{boot_ms}}}"#
+            r#"{{"synchronized":false,"utc_half_uncertainty_ms":50,"observed_unix_ms":{now_ms},"observed_boottime_ms":{boot_ms},"boot_id":"{boot_id}"}}"#
         ),
     )
     .expect("write unsynced");
@@ -1119,7 +1120,7 @@ fn clock_sync_loss_and_recovery_fail_closed_across_healthz_ingress_and_pruning()
     std::fs::write(
         &sync_file,
         format!(
-            r#"{{"synchronized":true,"utc_half_uncertainty_ms":50,"observed_unix_ms":{now_ms}}}"#
+            r#"{{"synchronized":true,"utc_half_uncertainty_ms":50,"observed_unix_ms":{now_ms},"boot_id":"{boot_id}"}}"#
         ),
     )
     .expect("write unanchored");
@@ -1131,7 +1132,7 @@ fn clock_sync_loss_and_recovery_fail_closed_across_healthz_ingress_and_pruning()
     std::fs::write(
         &sync_file,
         format!(
-            r#"{{"synchronized":true,"utc_half_uncertainty_ms":50,"observed_unix_ms":{now_ms},"observed_boottime_ms":{boot_ms}}}"#
+            r#"{{"synchronized":true,"utc_half_uncertainty_ms":50,"observed_unix_ms":{now_ms},"observed_boottime_ms":{boot_ms},"boot_id":"{boot_id}"}}"#
         ),
     )
     .expect("write synced");

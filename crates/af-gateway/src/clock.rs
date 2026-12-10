@@ -5,7 +5,7 @@ use crate::error::{GatewayError, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum permitted non-step sampling skew between wall clock and suspend-aware boot clock
@@ -179,8 +179,9 @@ pub trait ClockSource: Send + Sync {
 
 /// JSON document format for a host-maintained clock synchronization status file.
 ///
-/// Requires `observed_boottime_ms` (suspend-aware host boot clock in milliseconds) so stale
-/// observations cannot be masked by a subsequent wall-clock step.
+/// Requires `boot_id` (current host boot identity) and `observed_boottime_ms` (suspend-aware host
+/// boot clock in milliseconds) so observations from a prior boot or across a wall-clock step
+/// cannot be accepted.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SyncStatusFile {
@@ -188,6 +189,7 @@ struct SyncStatusFile {
     utc_half_uncertainty_ms: u64,
     observed_unix_ms: u64,
     observed_boottime_ms: u64,
+    pub boot_id: String,
 }
 
 /// Production host UTC clock source that establishes a live conservative uncertainty bound
@@ -273,16 +275,85 @@ impl SystemClock {
             .ok_or_else(|| GatewayError::ClockUnsynchronized("boot clock overflow".to_string()))
     }
 
-    /// Evaluate a sync-file observation against explicit wall-clock and suspend-aware boot-clock
-    /// readings, failing closed on staleness, unanchored files, backward jumps, or wall-clock steps.
+    /// Read the host's current boot identifier, cached once per process.
+    pub fn current_boot_id() -> Result<String> {
+        static BOOT_ID: OnceLock<String> = OnceLock::new();
+        if let Some(id) = BOOT_ID.get() {
+            return Ok(id.clone());
+        }
+        let id = Self::read_host_boot_id()?;
+        let _ = BOOT_ID.set(id.clone());
+        Ok(id)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_host_boot_id() -> Result<String> {
+        let raw = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|err| {
+            GatewayError::ClockUnsynchronized(format!("cannot read host boot_id: {err}"))
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(GatewayError::ClockUnsynchronized(
+                "host boot_id from /proc/sys/kernel/random/boot_id is empty".to_string(),
+            ));
+        }
+        Ok(trimmed.to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read_host_boot_id() -> Result<String> {
+        let output = Command::new("sysctl")
+            .args(["-n", "kern.bootsessionuuid"])
+            .output()
+            .map_err(|err| {
+                GatewayError::ClockUnsynchronized(format!(
+                    "failed to execute sysctl for host boot_id: {err}"
+                ))
+            })?;
+        if !output.status.success() {
+            return Err(GatewayError::ClockUnsynchronized(
+                "sysctl kern.bootsessionuuid exited non-zero".to_string(),
+            ));
+        }
+        let raw = std::str::from_utf8(&output.stdout).map_err(|_| {
+            GatewayError::ClockUnsynchronized(
+                "sysctl kern.bootsessionuuid returned non-UTF-8 output".to_string(),
+            )
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(GatewayError::ClockUnsynchronized(
+                "sysctl kern.bootsessionuuid returned empty boot_id".to_string(),
+            ));
+        }
+        Ok(trimmed.to_string())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn read_host_boot_id() -> Result<String> {
+        Err(GatewayError::ClockUnsynchronized(
+            "host boot_id unavailable on this platform".to_string(),
+        ))
+    }
+
+    /// Evaluate a sync-file observation against explicit wall-clock, suspend-aware boot-clock,
+    /// and host `boot_id` readings, failing closed on staleness, unanchored files, reboots,
+    /// backward jumps, or wall-clock steps.
     pub fn probe_sync_file_at(
         path: &Path,
         max_age_ms: u64,
         max_slew_ppm: u64,
         now_unix_ms: u64,
         now_boottime_ms: u64,
+        current_boot_id: &str,
     ) -> Result<UtcInterval> {
         validate_max_slew_ppm(max_slew_ppm)?;
+        let current_boot_id = current_boot_id.trim();
+        if current_boot_id.is_empty() {
+            return Err(GatewayError::ClockUnsynchronized(
+                "host boot_id must not be empty".to_string(),
+            ));
+        }
         let raw = std::fs::read_to_string(path).map_err(|err| {
             GatewayError::ClockUnsynchronized(format!("cannot read clock sync status file: {err}"))
         })?;
@@ -293,6 +364,17 @@ impl SystemClock {
             return Err(GatewayError::ClockUnsynchronized(
                 "host clock sync status reports synchronized=false".to_string(),
             ));
+        }
+        let status_boot_id = status.boot_id.trim();
+        if status_boot_id.is_empty() {
+            return Err(GatewayError::ClockUnsynchronized(
+                "clock sync status file has empty boot_id".to_string(),
+            ));
+        }
+        if status_boot_id != current_boot_id {
+            return Err(GatewayError::ClockUnsynchronized(format!(
+                "host rebooted since sync observation (boot_id mismatch: observed={status_boot_id}, current={current_boot_id})"
+            )));
         }
         let Some(boot_age_ms) = now_boottime_ms.checked_sub(status.observed_boottime_ms) else {
             return Err(GatewayError::ClockUnsynchronized(
@@ -986,6 +1068,7 @@ impl ClockSource for SystemClock {
         match &self.mode {
             SystemClockMode::HostNtp => Self::probe_host_ntp(self.max_slew_ppm),
             SystemClockMode::SyncFile { path, max_age_ms } => {
+                let current_boot_id = Self::current_boot_id()?;
                 let started = std::time::Instant::now();
                 let now_boottime_ms = Self::current_boottime_ms()?;
                 let now_unix_ms = Self::current_unix_ms()?;
@@ -995,6 +1078,7 @@ impl ClockSource for SystemClock {
                     self.max_slew_ppm,
                     now_unix_ms,
                     now_boottime_ms,
+                    &current_boot_id,
                 )?;
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let elapsed_slew = err_local_ms(elapsed_ms, self.max_slew_ppm).unwrap_or(u64::MAX);
