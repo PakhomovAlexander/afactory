@@ -11,6 +11,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Maximum permitted non-step sampling skew between wall clock and suspend-aware boot clock
 /// beyond conservative slew (`err_local_ms(boot_age_ms, max_slew_ppm)`).
 const SYNC_FILE_STEP_TOLERANCE_MS: u64 = 100;
+/// Maximum tolerated forward lead of a systemd `NTPMessage` `DestinationTimestamp` ahead of
+/// local `now_ms` (accounts for 1-second timestamp formatting resolution without masking
+/// backward wall-clock steps).
+const TIMEDATECTL_FUTURE_TOLERANCE_MS: u64 = 1_000;
 
 /// Conservative UTC clock interval `[lo_ms, hi_ms]` in Unix epoch milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,16 +324,11 @@ impl SystemClock {
 
     fn probe_host_ntp(max_slew_ppm: u64) -> Result<UtcInterval> {
         let started = std::time::Instant::now();
-        let half_opt = if let Some(h) = probe_chronyc_half_uncertainty_ms()? {
-            Some(h)
-        } else {
-            probe_timedatectl_half_uncertainty_ms(max_slew_ppm)?
-        };
-        let Some(probe_half_ms) = half_opt else {
-            return Err(GatewayError::ClockUnsynchronized(
-                "no verified host NTP uncertainty source (chronyc/timedatectl or --clock-sync-file) is available".to_string(),
-            ));
-        };
+        let probe_half_ms =
+            select_host_ntp_half_uncertainty_ms(probe_chronyc_half_uncertainty_ms, || {
+                let probe_now_ms = Self::current_unix_ms()?;
+                probe_timedatectl_half_uncertainty_ms(probe_now_ms, max_slew_ppm)
+            })?;
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         // Sample wall clock AFTER the probe and conservatively widen half-uncertainty by the full
         // probe duration plus configured slew over that interval.
@@ -339,6 +338,43 @@ impl SystemClock {
             .saturating_add(elapsed_ms)
             .saturating_add(elapsed_slew);
         Ok(UtcInterval::centered(now_ms, total_half_ms))
+    }
+}
+
+/// Select the first verified host NTP half-uncertainty source: prefer `chronyc`, and fall back to
+/// `timedatectl` whenever `chronyc` is either not installed (`Ok(None)`) or cannot reach a
+/// synchronized `chronyd` (`Err(_)`). Fail closed with a combined error if neither source yields a
+/// verified synchronized bound.
+fn select_host_ntp_half_uncertainty_ms<FChronyc, FTimedatectl>(
+    probe_chronyc: FChronyc,
+    probe_timedatectl: FTimedatectl,
+) -> Result<u64>
+where
+    FChronyc: FnOnce() -> Result<Option<u64>>,
+    FTimedatectl: FnOnce() -> Result<Option<u64>>,
+{
+    let chronyc_err = match probe_chronyc() {
+        Ok(Some(half_ms)) => return Ok(half_ms),
+        Ok(None) => None,
+        Err(err) => Some(err),
+    };
+    match probe_timedatectl() {
+        Ok(Some(half_ms)) => Ok(half_ms),
+        Ok(None) => match chronyc_err {
+            Some(ch_err) => Err(GatewayError::ClockUnsynchronized(format!(
+                "chronyc failed ({ch_err}); timedatectl unavailable"
+            ))),
+            None => Err(GatewayError::ClockUnsynchronized(
+                "no verified host NTP uncertainty source (chronyc/timedatectl or --clock-sync-file) is available"
+                    .to_string(),
+            )),
+        },
+        Err(td_err) => match chronyc_err {
+            Some(ch_err) => Err(GatewayError::ClockUnsynchronized(format!(
+                "chronyc failed ({ch_err}); timedatectl failed ({td_err})"
+            ))),
+            None => Err(td_err),
+        },
     }
 }
 
@@ -402,14 +438,14 @@ fn probe_chronyc_half_uncertainty_ms() -> Result<Option<u64>> {
 }
 
 /// Parse a systemd duration string (e.g. `"5s"`, `"500ms"`, `"2500us"`, `"2min 4s"`, or raw
-/// integer microseconds) into milliseconds, rounding up conservatively.
-fn parse_systemd_duration_ms(raw: &str) -> Option<u64> {
+/// integer microseconds) into floating-point milliseconds.
+fn parse_systemd_duration_ms_f64(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     if let Ok(us) = trimmed.parse::<u64>() {
-        return Some(us.div_ceil(1000));
+        return Some((us as f64) / 1000.0);
     }
     let mut total_ms: f64 = 0.0;
     let mut matched = false;
@@ -423,6 +459,8 @@ fn parse_systemd_duration_ms(raw: &str) -> Option<u64> {
             (s, 60_000.0)
         } else if let Some(s) = token.strip_suffix('h') {
             (s, 3_600_000.0)
+        } else if let Some(s) = token.strip_suffix('d') {
+            (s, 86_400_000.0)
         } else if let Some(s) = token.strip_suffix('s') {
             (s, 1000.0)
         } else {
@@ -434,17 +472,141 @@ fn parse_systemd_duration_ms(raw: &str) -> Option<u64> {
         }
         total_ms += val * mult_ms;
     }
-    if !matched || !total_ms.is_finite() || total_ms < 0.0 || total_ms > u64::MAX as f64 {
+    if !matched || !total_ms.is_finite() || total_ms < 0.0 {
         return None;
     }
-    Some(total_ms.ceil() as u64)
+    Some(total_ms)
+}
+
+/// Parse a systemd duration string into milliseconds, rounding up conservatively.
+fn parse_systemd_duration_ms(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Ok(us) = trimmed.parse::<u64>() {
+        return Some(us.div_ceil(1000));
+    }
+    let total_ms = parse_systemd_duration_ms_f64(trimmed)?;
+    let ceiled = total_ms.ceil();
+    if !ceiled.is_finite() || ceiled < 0.0 || ceiled > u64::MAX as f64 {
+        return None;
+    }
+    Some(ceiled as u64)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> Option<u32> {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap_year(year) { 29 } else { 28 }),
+        _ => None,
+    }
+}
+
+/// Parse a standard systemd UTC timestamp (e.g. `"Thu 2026-12-10 02:30:00 UTC"` or
+/// `"2026-12-10 02:30:00.123 UTC"`) into Unix epoch milliseconds.
+///
+/// Rejects non-UTC timezones, pre-1970 dates, and invalid calendar dates (including non-leap-year
+/// Feb 29).
+fn parse_systemd_utc_timestamp_ms(raw: &str) -> Option<u64> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let (date_str, time_str, tz_str) = match tokens.as_slice() {
+        [weekday, date, time, tz] => {
+            if !matches!(
+                *weekday,
+                "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun"
+            ) {
+                return None;
+            }
+            (*date, *time, *tz)
+        }
+        [date, time, tz] => (*date, *time, *tz),
+        _ => return None,
+    };
+    if tz_str != "UTC" {
+        return None;
+    }
+
+    let mut date_parts = date_str.split('-');
+    let year_s = date_parts.next()?;
+    let month_s = date_parts.next()?;
+    let day_s = date_parts.next()?;
+    if date_parts.next().is_some() || year_s.len() != 4 || month_s.len() != 2 || day_s.len() != 2 {
+        return None;
+    }
+    let year: i64 = year_s.parse().ok()?;
+    let month: u32 = month_s.parse().ok()?;
+    let day: u32 = day_s.parse().ok()?;
+    if year < 1970 {
+        return None;
+    }
+    let max_day = days_in_month(year, month)?;
+    if day == 0 || day > max_day {
+        return None;
+    }
+
+    let (hms_str, frac_ms) = match time_str.split_once('.') {
+        Some((hms, frac)) => {
+            if frac.is_empty() || frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let mut ms_val: u64 = 0;
+            for idx in 0..3 {
+                let digit = frac
+                    .as_bytes()
+                    .get(idx)
+                    .map(|b| u64::from(b - b'0'))
+                    .unwrap_or(0);
+                ms_val = ms_val * 10 + digit;
+            }
+            (hms, ms_val)
+        }
+        None => (time_str, 0),
+    };
+    let mut time_parts = hms_str.split(':');
+    let hour_s = time_parts.next()?;
+    let minute_s = time_parts.next()?;
+    let second_s = time_parts.next()?;
+    if time_parts.next().is_some()
+        || hour_s.len() != 2
+        || minute_s.len() != 2
+        || second_s.len() != 2
+    {
+        return None;
+    }
+    let hour: u64 = hour_s.parse().ok()?;
+    let minute: u64 = minute_s.parse().ok()?;
+    let second: u64 = second_s.parse().ok()?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+
+    // Howard Hinnant's Gregorian civil-to-days conversion (days since 1970-01-01).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    let days_u64 = u64::try_from(days).ok()?;
+
+    days_u64
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?
+        .checked_mul(1_000)?
+        .checked_add(frac_ms)
 }
 
 /// Parse `timedatectl show` (timedated) and `timedatectl show-timesync` (timesyncd) outputs into a
-/// conservative UTC half-uncertainty bound in milliseconds.
+/// conservative UTC half-uncertainty bound in milliseconds relative to `now_ms`.
 fn parse_timedatectl_timesync_half_uncertainty_ms(
     show_text: &str,
     timesync_text: &str,
+    now_ms: u64,
     max_slew_ppm: u64,
 ) -> Result<u64> {
     let mut synced = false;
@@ -458,39 +620,156 @@ fn parse_timedatectl_timesync_half_uncertainty_ms(
             "timedatectl reports NTPSynchronized=no".to_string(),
         ));
     }
-    let mut root_dist_ms: Option<u64> = None;
+    let mut root_dist_max_ms: Option<f64> = None;
     let mut poll_interval_ms: Option<u64> = None;
     let mut has_ntp_message = false;
-    let mut ntp_jitter_ms: u64 = 0;
+    let mut leap: Option<u8> = None;
+    let mut ignored: Option<bool> = None;
+    let mut root_delay_ms: Option<f64> = None;
+    let mut root_dispersion_ms: Option<f64> = None;
+    let mut ntp_jitter_ms: f64 = 0.0;
+    let mut dest_ts_ms: Option<u64> = None;
+
     for line in timesync_text.lines() {
         if let Some(v) = line.strip_prefix("RootDistanceMaxUSec=") {
-            root_dist_ms = parse_systemd_duration_ms(v);
+            let parsed = parse_systemd_duration_ms_f64(v).ok_or_else(|| {
+                GatewayError::ClockUnsynchronized(
+                    "timedatectl show-timesync reported invalid RootDistanceMaxUSec".to_string(),
+                )
+            })?;
+            root_dist_max_ms = Some(parsed);
         } else if let Some(v) = line.strip_prefix("PollIntervalUSec=") {
             poll_interval_ms = parse_systemd_duration_ms(v);
         } else if let Some(v) = line.strip_prefix("NTPMessage=") {
             let trimmed = v.trim();
-            if trimmed.starts_with('{') && trimmed.contains("RootDelay=") {
-                has_ntp_message = true;
-                for part in trimmed.trim_matches(|c| c == '{' || c == '}').split(',') {
-                    let part = part.trim();
-                    if let Some(j) = part.strip_prefix("Jitter=")
-                        && let Some(ms) = parse_systemd_duration_ms(j)
-                    {
-                        ntp_jitter_ms = ms;
+            if let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                let inner = inner.trim();
+                if !inner.is_empty() {
+                    has_ntp_message = true;
+                    for part in inner.split(',') {
+                        let Some((k, val)) = part.trim().split_once('=') else {
+                            continue;
+                        };
+                        let k = k.trim();
+                        let val = val.trim();
+                        match k {
+                            "Leap" => {
+                                let parsed = val.parse::<u8>().map_err(|_| {
+                                    GatewayError::ClockUnsynchronized(
+                                        "timedatectl NTPMessage reported invalid Leap".to_string(),
+                                    )
+                                })?;
+                                leap = Some(parsed);
+                            }
+                            "Ignored" => {
+                                ignored = match val {
+                                    "no" => Some(false),
+                                    "yes" => Some(true),
+                                    _ => {
+                                        return Err(GatewayError::ClockUnsynchronized(
+                                            "timedatectl NTPMessage reported invalid Ignored flag"
+                                                .to_string(),
+                                        ));
+                                    }
+                                };
+                            }
+                            "RootDelay" => {
+                                let parsed =
+                                    parse_systemd_duration_ms_f64(val).ok_or_else(|| {
+                                        GatewayError::ClockUnsynchronized(
+                                            "timedatectl NTPMessage reported invalid RootDelay"
+                                                .to_string(),
+                                        )
+                                    })?;
+                                root_delay_ms = Some(parsed);
+                            }
+                            "RootDispersion" => {
+                                let parsed =
+                                    parse_systemd_duration_ms_f64(val).ok_or_else(|| {
+                                        GatewayError::ClockUnsynchronized(
+                                            "timedatectl NTPMessage reported invalid RootDispersion"
+                                                .to_string(),
+                                        )
+                                    })?;
+                                root_dispersion_ms = Some(parsed);
+                            }
+                            "Jitter" => {
+                                ntp_jitter_ms =
+                                    parse_systemd_duration_ms_f64(val).ok_or_else(|| {
+                                        GatewayError::ClockUnsynchronized(
+                                            "timedatectl NTPMessage reported invalid Jitter"
+                                                .to_string(),
+                                        )
+                                    })?;
+                            }
+                            "DestinationTimestamp" => {
+                                let parsed =
+                                    parse_systemd_utc_timestamp_ms(val).ok_or_else(|| {
+                                        GatewayError::ClockUnsynchronized(
+                                            "timedatectl NTPMessage reported unparseable DestinationTimestamp"
+                                                .to_string(),
+                                        )
+                                    })?;
+                                dest_ts_ms = Some(parsed);
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
         }
     }
+
     if !has_ntp_message {
         return Err(GatewayError::ClockUnsynchronized(
             "timedatectl show-timesync reports no synchronized NTPMessage".to_string(),
         ));
     }
-    let base_ms = root_dist_ms.ok_or_else(|| {
+    match ignored {
+        Some(false) => {}
+        Some(true) => {
+            return Err(GatewayError::ClockUnsynchronized(
+                "timedatectl NTPMessage reports Ignored=yes".to_string(),
+            ));
+        }
+        None => {
+            return Err(GatewayError::ClockUnsynchronized(
+                "timedatectl NTPMessage missing Ignored field".to_string(),
+            ));
+        }
+    }
+    match leap {
+        Some(l) if l < 3 => {}
+        Some(l) => {
+            return Err(GatewayError::ClockUnsynchronized(format!(
+                "timedatectl NTPMessage reports unsynchronized Leap={l}"
+            )));
+        }
+        None => {
+            return Err(GatewayError::ClockUnsynchronized(
+                "timedatectl NTPMessage missing Leap field".to_string(),
+            ));
+        }
+    }
+    let root_delay_ms = root_delay_ms.ok_or_else(|| {
+        GatewayError::ClockUnsynchronized("timedatectl NTPMessage missing RootDelay".to_string())
+    })?;
+    let root_dispersion_ms = root_dispersion_ms.ok_or_else(|| {
         GatewayError::ClockUnsynchronized(
-            "timedatectl show-timesync did not report a numeric RootDistanceMaxUSec bound"
-                .to_string(),
+            "timedatectl NTPMessage missing RootDispersion".to_string(),
+        )
+    })?;
+    let root_distance_ms = root_delay_ms * 0.5 + root_dispersion_ms;
+    if let Some(max_ms) = root_dist_max_ms
+        && root_distance_ms > max_ms
+    {
+        return Err(GatewayError::ClockUnsynchronized(format!(
+            "timedatectl NTPMessage root distance ({root_distance_ms:.3} ms) exceeds RootDistanceMaxUSec ({max_ms:.3} ms)"
+        )));
+    }
+    let dest_ts_ms = dest_ts_ms.ok_or_else(|| {
+        GatewayError::ClockUnsynchronized(
+            "timedatectl NTPMessage missing DestinationTimestamp".to_string(),
         )
     })?;
     let poll_ms = poll_interval_ms.ok_or_else(|| {
@@ -498,22 +777,44 @@ fn parse_timedatectl_timesync_half_uncertainty_ms(
             "timedatectl show-timesync did not report PollIntervalUSec".to_string(),
         )
     })?;
-    // Account conservatively for drift accumulated up to one full poll interval at max_slew_ppm
-    // plus RootDistanceMaxUSec and reported jitter.
-    let poll_drift_ms = err_local_ms(poll_ms, max_slew_ppm).map_err(|_| {
-        GatewayError::ClockUnsynchronized(
-            "timedatectl poll interval slew bound overflow".to_string(),
-        )
+
+    if dest_ts_ms > now_ms {
+        let ahead_ms = dest_ts_ms - now_ms;
+        if ahead_ms > TIMEDATECTL_FUTURE_TOLERANCE_MS {
+            return Err(GatewayError::ClockUnsynchronized(format!(
+                "wall clock stepped backward relative to NTPMessage DestinationTimestamp (ahead_ms={ahead_ms})"
+            )));
+        }
+    }
+    let age_ms = now_ms.saturating_sub(dest_ts_ms);
+    if age_ms > poll_ms {
+        return Err(GatewayError::ClockUnsynchronized(format!(
+            "timedatectl NTPMessage is stale (age_ms={age_ms} > poll_interval_ms={poll_ms})"
+        )));
+    }
+
+    let measured_base_f64 = (root_distance_ms + ntp_jitter_ms).ceil();
+    if !measured_base_f64.is_finite()
+        || measured_base_f64 < 0.0
+        || measured_base_f64 > u64::MAX as f64
+    {
+        return Err(GatewayError::ClockUnsynchronized(
+            "timedatectl measured uncertainty bound out of range".to_string(),
+        ));
+    }
+    let measured_base_ms = measured_base_f64 as u64;
+    let sample_drift_ms = err_local_ms(age_ms, max_slew_ppm).map_err(|_| {
+        GatewayError::ClockUnsynchronized("timedatectl sample age slew bound overflow".to_string())
     })?;
-    Ok(base_ms
-        .saturating_add(ntp_jitter_ms)
-        .saturating_add(poll_drift_ms))
+    Ok(measured_base_ms.saturating_add(sample_drift_ms))
 }
 
 /// Probe `timedatectl show` (timedated) and `timedatectl show-timesync` (timesyncd) on systemd
 /// hosts.
-fn probe_timedatectl_half_uncertainty_ms(max_slew_ppm: u64) -> Result<Option<u64>> {
+fn probe_timedatectl_half_uncertainty_ms(now_ms: u64, max_slew_ppm: u64) -> Result<Option<u64>> {
     let show_output = match Command::new("timedatectl")
+        .env("TZ", "UTC")
+        .env("LC_ALL", "C")
         .args(["show", "-p", "NTPSynchronized"])
         .output()
     {
@@ -531,6 +832,8 @@ fn probe_timedatectl_half_uncertainty_ms(max_slew_ppm: u64) -> Result<Option<u64
         ));
     }
     let timesync_output = Command::new("timedatectl")
+        .env("TZ", "UTC")
+        .env("LC_ALL", "C")
         .args([
             "show-timesync",
             "-p",
@@ -553,8 +856,12 @@ fn probe_timedatectl_half_uncertainty_ms(max_slew_ppm: u64) -> Result<Option<u64
     }
     let show_text = String::from_utf8_lossy(&show_output.stdout);
     let timesync_text = String::from_utf8_lossy(&timesync_output.stdout);
-    let half_ms =
-        parse_timedatectl_timesync_half_uncertainty_ms(&show_text, &timesync_text, max_slew_ppm)?;
+    let half_ms = parse_timedatectl_timesync_half_uncertainty_ms(
+        &show_text,
+        &timesync_text,
+        now_ms,
+        max_slew_ppm,
+    )?;
     Ok(Some(half_ms))
 }
 
@@ -792,7 +1099,82 @@ impl ClockSource for TestClock {
 #[cfg(test)]
 mod timedatectl_tests {
     use super::*;
+    use crate::config::DEFAULT_MAX_CLOCK_WIDTH_MS;
     const HOST_CLOCK_MIN_SLEW_PPM: u64 = 100_500;
+
+    #[test]
+    fn parses_systemd_utc_timestamps_including_leap_years() {
+        assert_eq!(
+            parse_systemd_utc_timestamp_ms("Thu 1970-01-01 00:00:00 UTC"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_systemd_utc_timestamp_ms("Tue 2000-02-29 12:34:56 UTC"),
+            Some((11_016 * 86_400 + 12 * 3_600 + 34 * 60 + 56) * 1_000)
+        );
+        assert_eq!(
+            parse_systemd_utc_timestamp_ms("Thu 2024-02-29 00:00:00.25 UTC"),
+            Some(1_709_164_800_250)
+        );
+        assert_eq!(
+            parse_systemd_utc_timestamp_ms("2026-12-10 02:30:00 UTC"),
+            parse_systemd_utc_timestamp_ms("Thu 2026-12-10 02:30:00 UTC")
+        );
+        // Reject non-leap Feb 29, non-UTC timezone, invalid dates, pre-epoch.
+        assert_eq!(
+            parse_systemd_utc_timestamp_ms("Sun 2026-02-29 00:00:00 UTC"),
+            None
+        );
+        assert_eq!(
+            parse_systemd_utc_timestamp_ms("Mon 2100-02-29 00:00:00 UTC"),
+            None
+        );
+        assert_eq!(
+            parse_systemd_utc_timestamp_ms("Thu 2026-12-10 02:30:00 PST"),
+            None
+        );
+        assert_eq!(
+            parse_systemd_utc_timestamp_ms("Wed 1969-12-31 23:59:59 UTC"),
+            None
+        );
+    }
+
+    #[test]
+    fn host_ntp_falls_back_to_timedatectl_when_chronyc_errors() {
+        let bound = select_host_ntp_half_uncertainty_ms(
+            || {
+                Err(GatewayError::ClockUnsynchronized(
+                    "chronyc tracking exited non-zero".to_string(),
+                ))
+            },
+            || Ok(Some(248)),
+        )
+        .expect("stopped chronyd must fall back to timedatectl");
+        assert_eq!(bound, 248);
+
+        let err = select_host_ntp_half_uncertainty_ms(
+            || {
+                Err(GatewayError::ClockUnsynchronized(
+                    "chronyc tracking exited non-zero".to_string(),
+                ))
+            },
+            || {
+                Err(GatewayError::ClockUnsynchronized(
+                    "timedatectl reports NTPSynchronized=no".to_string(),
+                ))
+            },
+        )
+        .expect_err("failing both chronyc and timedatectl must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("chronyc"),
+            "combined error must mention chronyc: {msg}"
+        );
+        assert!(
+            msg.contains("timedatectl"),
+            "combined error must mention timedatectl: {msg}"
+        );
+    }
 
     #[test]
     fn parses_synchronized_systemd_timesyncd_output_conservatively() {
@@ -806,37 +1188,105 @@ mod timedatectl_tests {
             "TransmitTimestamp=Thu 2026-12-10 02:30:00 UTC, DestinationTimestamp=Thu 2026-12-10 02:30:00 UTC, ",
             "Ignored=no, PacketCount=12, Jitter=1.250ms }\n",
         );
-        let bound =
-            parse_timedatectl_timesync_half_uncertainty_ms(show, timesync, HOST_CLOCK_MIN_SLEW_PPM)
-                .expect("synchronized timesyncd output must produce a conservative bound");
-        // 5000ms root distance + 2ms jitter (ceil 1.25ms) + err_local(64_000ms, 100_500ppm)
-        let expected_drift = err_local_ms(64_000, HOST_CLOCK_MIN_SLEW_PPM).unwrap();
-        assert_eq!(bound, 5000 + 2 + expected_drift);
+        let dest_ts_ms = parse_systemd_utc_timestamp_ms("Thu 2026-12-10 02:30:00 UTC").unwrap();
+        let now_ms = dest_ts_ms + 2_000;
+        let bound = parse_timedatectl_timesync_half_uncertainty_ms(
+            show,
+            timesync,
+            now_ms,
+            HOST_CLOCK_MIN_SLEW_PPM,
+        )
+        .expect("synchronized timesyncd output must produce a conservative bound");
+        // ceil(12.345 / 2 + 15.678 + 1.250) = ceil(23.1005) = 24ms + err_local(2000ms, 100_500ppm)
+        let expected_drift = err_local_ms(2_000, HOST_CLOCK_MIN_SLEW_PPM).unwrap();
+        assert_eq!(bound, 24 + expected_drift);
+        assert!(
+            bound * 2 <= DEFAULT_MAX_CLOCK_WIDTH_MS,
+            "representative synchronized timesyncd full width ({} ms) must fit within default max_clock_width_ms ({DEFAULT_MAX_CLOCK_WIDTH_MS} ms)",
+            bound * 2
+        );
     }
 
     #[test]
-    fn rejects_unsynchronized_or_incomplete_systemd_timesyncd_output() {
-        let timesync = "RootDistanceMaxUSec=5s\nPollIntervalUSec=32s\nNTPMessage={ RootDelay=1ms, Jitter=0us }\n";
+    fn rejects_unsynchronized_stale_ignored_or_stepped_systemd_timesyncd_output() {
+        let dest_ts_ms = parse_systemd_utc_timestamp_ms("Thu 2026-12-10 02:30:00 UTC").unwrap();
+        let fresh_now_ms = dest_ts_ms + 2_000;
+        let valid_timesync = concat!(
+            "RootDistanceMaxUSec=5s\n",
+            "PollIntervalUSec=32s\n",
+            "NTPMessage={ Leap=0, RootDelay=12ms, RootDispersion=15ms, ",
+            "DestinationTimestamp=Thu 2026-12-10 02:30:00 UTC, Ignored=no, Jitter=1ms }\n",
+        );
+
+        // NTPSynchronized=no
         assert!(matches!(
             parse_timedatectl_timesync_half_uncertainty_ms(
                 "NTPSynchronized=no\n",
-                timesync,
+                valid_timesync,
+                fresh_now_ms,
                 HOST_CLOCK_MIN_SLEW_PPM,
             ),
             Err(GatewayError::ClockUnsynchronized(_))
         ));
+        // Empty NTPMessage
         assert!(matches!(
             parse_timedatectl_timesync_half_uncertainty_ms(
                 "NTPSynchronized=yes\n",
                 "RootDistanceMaxUSec=5s\nPollIntervalUSec=32s\nNTPMessage={}\n",
+                fresh_now_ms,
                 HOST_CLOCK_MIN_SLEW_PPM,
             ),
             Err(GatewayError::ClockUnsynchronized(_))
         ));
+        // Stale DestinationTimestamp (missed polls: age 33s > PollIntervalUSec 32s)
         assert!(matches!(
             parse_timedatectl_timesync_half_uncertainty_ms(
                 "NTPSynchronized=yes\n",
-                "PollIntervalUSec=32s\nNTPMessage={ RootDelay=1ms }\n",
+                valid_timesync,
+                dest_ts_ms + 33_000,
+                HOST_CLOCK_MIN_SLEW_PPM,
+            ),
+            Err(GatewayError::ClockUnsynchronized(_))
+        ));
+        // Wall clock stepped backward (DestinationTimestamp > now_ms + 1000ms)
+        assert!(matches!(
+            parse_timedatectl_timesync_half_uncertainty_ms(
+                "NTPSynchronized=yes\n",
+                valid_timesync,
+                dest_ts_ms - 1_500,
+                HOST_CLOCK_MIN_SLEW_PPM,
+            ),
+            Err(GatewayError::ClockUnsynchronized(_))
+        ));
+        // Ignored=yes
+        let ignored_timesync = valid_timesync.replace("Ignored=no", "Ignored=yes");
+        assert!(matches!(
+            parse_timedatectl_timesync_half_uncertainty_ms(
+                "NTPSynchronized=yes\n",
+                &ignored_timesync,
+                fresh_now_ms,
+                HOST_CLOCK_MIN_SLEW_PPM,
+            ),
+            Err(GatewayError::ClockUnsynchronized(_))
+        ));
+        // Leap=3 (unsynchronized)
+        let leap3_timesync = valid_timesync.replace("Leap=0", "Leap=3");
+        assert!(matches!(
+            parse_timedatectl_timesync_half_uncertainty_ms(
+                "NTPSynchronized=yes\n",
+                &leap3_timesync,
+                fresh_now_ms,
+                HOST_CLOCK_MIN_SLEW_PPM,
+            ),
+            Err(GatewayError::ClockUnsynchronized(_))
+        ));
+        // Root distance exceeds RootDistanceMaxUSec
+        let wide_timesync = valid_timesync.replace("RootDispersion=15ms", "RootDispersion=6s");
+        assert!(matches!(
+            parse_timedatectl_timesync_half_uncertainty_ms(
+                "NTPSynchronized=yes\n",
+                &wide_timesync,
+                fresh_now_ms,
                 HOST_CLOCK_MIN_SLEW_PPM,
             ),
             Err(GatewayError::ClockUnsynchronized(_))
