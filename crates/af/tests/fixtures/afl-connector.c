@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(condition) do { if (!(condition)) _exit(__LINE__); } while (0)
@@ -52,7 +53,11 @@ int main(int argc, char **argv) {
     return 0;
 #else
     if (strstr(frame, "@std/notify@1.send@1")) {
+#ifdef FIXTURE_MONITOR_CLOCK
+        CHECK(strstr(frame, "\"message\":\"monitor snapshot "));
+#else
         CHECK(strstr(frame, "\"message\":\"fixture\""));
+#endif
         CHECK(strstr(frame, "\"recipient\":[\"principal:approver\"]"));
         send_frame("{\"method\":\"result\",\"params\":{}}");
         return 0;
@@ -68,11 +73,25 @@ int main(int argc, char **argv) {
         } else {
             CHECK(strstr(frame, "\"issue_number\":1"));
         }
+#ifdef FIXTURE_MONITOR_ERROR
+        send_frame("{\"method\":\"error\",\"params\":\"fixture watch read failed\"}");
+        return 0;
+#endif
+        const char *title = "Read-only connector answered";
+#ifdef FIXTURE_MONITOR_CLOCK
+        struct timespec now;
+        CHECK(clock_gettime(CLOCK_REALTIME, &now) == 0);
+        char clock_title[64];
+        int title_length = snprintf(clock_title, sizeof clock_title, "monitor snapshot %lld.%09ld",
+            (long long)now.tv_sec, now.tv_nsec);
+        CHECK(title_length > 0 && (size_t)title_length < sizeof clock_title);
+        title = clock_title;
+#endif
         int length = snprintf(frame, sizeof frame, "{\"method\":\"result\",\"params\":{"
             "\"author\":\"%s\",\"editors\":[\"%s\"],"
-            "\"title\":\"Read-only connector answered\","
+            "\"title\":\"%s\","
             "\"requirements_ref\":\"artifact:sha256:9f4673dd2a46453eaa1b52b53c2ac2b52c9e6b654488a99f2af33b124d1367d4@text/markdown:4200\"}}",
-            author, editor);
+            author, editor, title);
         CHECK(length > 0 && (size_t)length < sizeof frame);
         send_frame(frame);
         return 0;

@@ -1574,7 +1574,9 @@ fn watch_retry_requires_definitive_failure_and_keeps_backoff_across_restart() {
     let host = MonitorHost::new(
         &trust,
         &pin,
-        vec![Err(ReduceError::WatchReadFailed("fixture".into()))],
+        vec![Err(ReduceError::Connector(af_connector::Error::Remote(
+            "fixture".into(),
+        )))],
         vec![],
     );
     let outcome = program

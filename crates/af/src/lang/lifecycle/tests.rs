@@ -2714,46 +2714,58 @@ workflow review_fixture {
         assert_eq!(attempt(&f, run), saved);
     }
 
-    #[test]
-    fn signed_cli_monitor_recovers_only_pure_installed_connector_watches() {
-        use afl_engine::storage::{FrameKey, MonitorPhase, Store};
+    struct InstalledWatchFixture {
+        fixture: Fixture,
+        pin: String,
+        log: PathBuf,
+    }
 
-        let confined = can_confine();
-        if !confined {
-            assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
-        }
-        for effect_class in ["pure", "read_only"] {
-            for stop in ["before-dispatch", "after-result"] {
-                if stop == "after-result" && !confined {
-                    continue;
-                }
-                let f = Fixture::new();
-                write_fixture_host(&f, "afl-https-inference", None);
-                let host_path = f.dir.path().join("host.toml");
-                let mut host: toml::Table =
-                    toml::from_str(&fs::read_to_string(&host_path).unwrap()).unwrap();
-                let watch = &mut host["execution"]["connectors"][READ];
-                watch["operation"]["effect_class"] = toml::Value::String(effect_class.into());
-                watch["ceiling"]["cost_microusd"] = toml::Value::Integer(7);
-                watch["ceiling"]["tokens"] = toml::Value::Integer(3);
-                f.write("settled", "true\n");
-                host["execution"].as_table_mut().unwrap().insert(
-                    "settlement_sources".into(),
-                    toml::Value::try_from(
-                        json!({"local/example": {"recovered": f.dir.path().join("settled")}}),
-                    )
-                    .unwrap(),
-                );
-                fs::write(host_path, toml::to_string(&host).unwrap()).unwrap();
-                f.write(
-                    "policy.toml",
-                    "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\n",
-                );
-                f.write("inputs.json", r#"{"repo":"local/example"}"#);
-                let pin = f.pin(
-                    r#"afl 1
+    impl InstalledWatchFixture {
+        fn new(effect_class: &str, remote_error: bool, retries: bool) -> Self {
+            let fixture = Fixture::new();
+            write_fixture_host(&fixture, "afl-https-inference", None);
+            let worker = fixture.dir.path().join("monitor-worker");
+            let mut cc = Command::new("cc");
+            if remote_error {
+                cc.arg("-DFIXTURE_MONITOR_ERROR");
+            }
+            assert!(
+                cc.arg("-DFIXTURE_MONITOR_CLOCK")
+                    .arg(fixture.dir.path().join("connector.c"))
+                    .arg("-o")
+                    .arg(&worker)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+
+            fixture.write("settled", "true\n");
+            let host_path = fixture.dir.path().join("host.toml");
+            let mut host: Value = toml::from_str(&fs::read_to_string(&host_path).unwrap()).unwrap();
+            for operation in [READ, LOCAL] {
+                let configured = &mut host["execution"]["connectors"][operation];
+                configured["executable"] = json!(worker.canonicalize().unwrap());
+                configured["executable_digest"] = json!(digest(&fs::read(&worker).unwrap()));
+            }
+            let watch = &mut host["execution"]["connectors"][READ];
+            watch["operation"]["effect_class"] = json!(effect_class);
+            watch["ceiling"] = json!({"cost_microusd":7,"tokens":3});
+            let notify = &mut host["execution"]["connectors"][LOCAL]["operation"];
+            notify["args_schema"]["properties"]["message"] = json!({"type":"string"});
+            notify["args_schema_digest"] =
+                json!(af_connector::schema_digest(&notify["args_schema"]).unwrap());
+            host["execution"]["settlement_sources"] =
+                json!({"local/example": {"recovered": fixture.dir.path().join("settled")}});
+            fs::write(host_path, toml::to_string(&host).unwrap()).unwrap();
+            fixture.write(
+                "policy.toml",
+                "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\n",
+            );
+            fixture.write("inputs.json", r#"{"repo":"local/example"}"#);
+            let workflow = r#"afl 1
 import "@af/git@1" as git
 import "@af/github@2" as github
+import "@std/notify@1" as notify
 workflow unavailable {
   inputs { repo: git.RepoSlug within policy.allowed_repos }
   limits { max_active_wall: 20s, max_wall: 60s, max_cost_usd: 1 }
@@ -2764,143 +2776,317 @@ workflow unavailable {
     max_polls: 1
     max_events: 1
     until: settled("recovered")
+    on_event(ev) {
+      step deliver = call notify.send@1(recipient: policy.reviewers, message: ev.title, timeout: 2s)
+    }
   }
   outputs { complete: true }
 }
-"#,
-                    true,
-                );
-                let challenge = f.requester_challenge(&pin);
-                let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
-                let preimage: Value = serde_json::from_str(canonical).unwrap();
-                let run = preimage["run"]["run_id"].as_str().unwrap();
-                let proof = sign(&f.starter, canonical.as_bytes());
-                let start = Fixture::signed_args(&pin, &challenge, &proof);
-                let stopped = f
-                    .command(&start)
-                    .env("AF_TEST_AFL_STOP_MONITOR_WATCH", stop)
-                    .output()
-                    .unwrap();
-                assert_eq!(
-                    stopped.status.code(),
-                    Some(75),
-                    "{effect_class} {stop}: {stopped:?}"
-                );
+"#;
+            let workflow = if retries {
+                workflow.replace(
+                    "issue_number: 1, timeout: 2s",
+                    "issue_number: 1, timeout: 2s, retries: 1, retry_backoff: 3s",
+                )
+            } else {
+                workflow.to_owned()
+            };
+            let pin = fixture.pin(&workflow, true);
+            let log = fixture.dir.path().join("invocations");
+            Self { fixture, pin, log }
+        }
 
-                let path = f.dir.path().join("state/afl/runs.sqlite");
-                let frame = FrameKey::new("fk1:issue").unwrap();
-                let epoch = || {
-                    Store::open(&path)
-                        .unwrap()
-                        .monitor_epoch(run, &frame)
-                        .unwrap()
-                        .unwrap()
-                };
-                let saved = attempt(&f, run);
-                assert_eq!((saved.0, saved.1, saved.2, &saved.4), (1, 7, 3, &None));
-                let db = rusqlite::Connection::open(&path).unwrap();
-                let launch = || {
+        fn run(&self, args: &[&str], stop: &str, exit: i32) -> Value {
+            let output = self
+                .fixture
+                .command(args)
+                .env("AF_TEST_AFL_MONITOR_INVOCATIONS", &self.log)
+                .env("AF_TEST_AFL_STOP_MONITOR_WATCH", stop)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(exit),
+                "{args:?} {stop}: {output:?}"
+            );
+            if exit == 75 {
+                return Value::Null;
+            }
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let (_, document) = stdout.split_once("\n{").unwrap();
+            serde_json::from_str(&format!("{{{document}")).unwrap()
+        }
+
+        fn start(&self, stop: &str, exit: i32) -> String {
+            let challenge = self.fixture.requester_challenge(&self.pin);
+            let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+            let preimage: Value = serde_json::from_str(canonical).unwrap();
+            let proof = sign(&self.fixture.starter, canonical.as_bytes());
+            self.run(
+                &Fixture::signed_args(&self.pin, &challenge, &proof),
+                stop,
+                exit,
+            );
+            preimage["run"]["run_id"].as_str().unwrap().into()
+        }
+
+        fn path(&self) -> PathBuf {
+            self.fixture.dir.path().join("state/afl/runs.sqlite")
+        }
+
+        fn epoch(&self, run: &str) -> afl_engine::storage::MonitorEpochState {
+            afl_engine::storage::Store::open(self.path())
+                .unwrap()
+                .monitor_epoch(
+                    run,
+                    &afl_engine::storage::FrameKey::new("fk1:issue").unwrap(),
+                )
+                .unwrap()
+                .unwrap()
+        }
+
+        fn invocations(&self) -> Vec<String> {
+            match fs::read_to_string(&self.log) {
+                Ok(log) => log.lines().map(str::to_owned).collect(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => panic!("cannot read invocation log: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn signed_cli_monitor_recovers_original_installed_watch_receipt() {
+        use afl_engine::storage::MonitorPhase;
+
+        if std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none() && !can_confine() {
+            return;
+        }
+        for effect_class in ["pure", "read_only"] {
+            for stop in ["before-dispatch", "after-result", "after-unrecorded-result"] {
+                let f = InstalledWatchFixture::new(effect_class, false, false);
+                let run = f.start(stop, 75);
+                let resume = ["resume", &run];
+                let db = rusqlite::Connection::open(f.path()).unwrap();
+                let launch = |db: &rusqlite::Connection| {
                     db.query_row(
-                        "SELECT launched, watch_started_utc_ms, state FROM operation_attempts
-                     JOIN effects USING (run_id, authority_id, effect_id) WHERE run_id = ?1",
-                        [run],
-                        |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, i64>(1)?,
-                                row.get::<_, String>(2)?,
-                            ))
-                        },
+                        "SELECT effect_id, watch_dispatched, watch_started_utc_ms, watch_result, state,
+                                watch_cost_microusd, watch_tokens
+                         FROM operation_attempts JOIN effects USING (run_id, authority_id, effect_id)
+                         WHERE run_id = ?1 AND frame_key = 'fk1:issue#poll@0'",
+                        [&run],
+                        |row| Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, Option<Vec<u8>>>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, Option<i64>>(5)?,
+                            row.get::<_, Option<i64>>(6)?,
+                        )),
                     )
                     .unwrap()
                 };
-                let started = launch();
-                assert_eq!((started.0, started.2.as_str()), (1, "reserved"));
-                let idle = epoch();
+                let initial = launch(&db);
+                assert_eq!(initial.1, i64::from(stop != "before-dispatch"));
+                assert_eq!(initial.3.is_some(), stop == "after-result");
+                assert_eq!(
+                    (initial.4.as_str(), initial.5, initial.6),
+                    ("reserved", None, None)
+                );
+                assert_eq!(f.invocations().len(), usize::from(initial.1 != 0));
+                let idle = f.epoch(&run);
                 assert_eq!(idle.phase, MonitorPhase::Phase1Idle);
                 assert_eq!(
                     (idle.poll_count, idle.diff_epoch, &idle.last_poll_digest),
                     (0, 0, &None)
                 );
-
-                if effect_class == "read_only" {
+                let saved = attempt(&f.fixture, &run);
+                assert_eq!(
+                    (saved.0, saved.1, saved.2, &saved.3, &saved.4),
+                    (1, 7, 3, &initial.0, &None)
+                );
+                if stop == "after-unrecorded-result" {
                     for _ in 0..2 {
-                        let failure = f.json(&["resume", run], 3, None);
+                        let failure = f.run(&resume, "", 3);
                         assert!(
                             failure["error"]
                                 .as_str()
                                 .unwrap()
                                 .contains("outcome is unresolved")
                         );
-                        assert_eq!(attempt(&f, run), saved);
-                        assert_eq!(epoch(), idle);
-                        assert_eq!(launch(), (1, started.1, "ambiguous".into()));
+                        assert_eq!(f.epoch(&run), idle);
+                        assert_eq!(attempt(&f.fixture, &run), saved);
+                        assert_eq!(launch(&db).4, "ambiguous");
+                        assert_eq!(f.invocations(), ["fk1:issue#poll@0"]);
                     }
-                    continue;
-                }
-
-                if !confined {
-                    let failure = f.json(&["resume", run], 3, None);
-                    assert!(
-                        failure["error"]
-                            .as_str()
-                            .unwrap()
-                            .contains("no confirmed outcome")
+                    eprintln!(
+                        "installed watch {effect_class} {stop} start_exit=75 resume_exits=3,3 watch_invocations=1 phase2_deliveries=0"
                     );
-                    assert_eq!(launch(), (1, started.1, "ambiguous".into()));
-                    assert_eq!(attempt(&f, run), saved);
-                    assert_eq!(epoch(), idle);
                     continue;
                 }
 
-                // Observe the committed Phase-1 payload before Phase 2 evaluates settlement.
-                let expected = br#"{"author":"principal:approver","editors":["principal:approver"],"requirements_ref":"artifact:sha256:9f4673dd2a46453eaa1b52b53c2ac2b52c9e6b654488a99f2af33b124d1367d4@text/markdown:4200","title":"Read-only connector answered"}"#;
-                let expected_digest = digest(expected);
+                if stop == "before-dispatch" {
+                    f.run(&resume, "after-result", 75);
+                    assert_eq!(f.epoch(&run), idle);
+                    assert_eq!(attempt(&f.fixture, &run), saved);
+                }
+                let captured = launch(&db);
+                assert_eq!(
+                    (&captured.0, captured.1, captured.2),
+                    (&initial.0, 1, initial.2)
+                );
+                assert_eq!((captured.5, captured.6), (None, None));
+                let expected = captured.3.unwrap();
+                let event: Value = serde_json::from_slice(&expected).unwrap();
+                assert!(
+                    event["title"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("monitor snapshot ")
+                );
+                let expected_digest = digest(&expected);
+                assert_eq!(f.invocations(), ["fk1:issue#poll@0"]);
+
                 for _ in 0..2 {
-                    let stopped = f
-                        .command(&["resume", run])
-                        .env("AF_TEST_AFL_STOP_MONITOR_WATCH", "before-phase2-closeout")
-                        .output()
-                        .unwrap();
-                    assert_eq!(
-                        stopped.status.code(),
-                        Some(75),
-                        "{effect_class} {stop}: {stopped:?}"
-                    );
-                    let completed = attempt(&f, run);
-                    assert_eq!(
-                        (completed.0, completed.1, completed.2, &completed.3),
-                        (1, 7, 3, &saved.3)
-                    );
-                    assert_eq!(completed.4.as_deref(), Some(expected.as_slice()));
-                    assert_eq!(launch(), (1, started.1, "completed".into()));
-                    let phase = epoch();
+                    f.run(&resume, "before-phase2-closeout", 75);
+                    let phase = f.epoch(&run);
                     assert_eq!(phase.phase, MonitorPhase::Phase2Running);
                     assert_eq!(
                         (phase.poll_count, phase.diff_epoch, phase.cursor_utc_ms),
-                        (1, 0, Some(started.1))
+                        (1, 0, Some(initial.2))
                     );
-                    assert_eq!(
-                        phase.last_poll_digest.as_deref(),
-                        Some(expected_digest.as_str())
-                    );
+                    assert_eq!(phase.last_poll_digest.as_ref(), Some(&expected_digest));
                     assert_eq!(phase.ev_payload_ref, phase.last_poll_digest);
                     assert_eq!(phase.ev_payload.as_deref(), Some(expected.as_slice()));
+                    assert_eq!(
+                        f.invocations(),
+                        ["fk1:issue#poll@0", "fk1:issue@0/on_event/deliver"]
+                    );
+                    let (result, args, state, cost, tokens): (Vec<u8>, Vec<u8>, String, i64, i64) = db
+                        .query_row(
+                            "SELECT watch.result, delivery.args_jcs, delivery.state, a.cost_microusd, a.tokens
+                             FROM effects watch JOIN operation_attempts a USING (run_id, authority_id, effect_id)
+                             JOIN effects delivery USING (run_id)
+                             WHERE watch.effect_id = ?1 AND delivery.frame_key = 'fk1:issue@0/on_event/deliver'",
+                            [&initial.0],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                        )
+                        .unwrap();
+                    assert_eq!(result, expected);
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&args).unwrap()["business_args"]["message"],
+                        event["title"]
+                    );
+                    assert_eq!((state.as_str(), cost, tokens), ("completed", 7, 3));
                 }
-                let done = f.json(&["resume", run], 0, None);
-                assert_eq!(done["status"], "succeeded");
+                let done = f.run(&resume, "", 0);
                 assert_eq!(done["outputs"], json!({"complete": true}));
-                let phase = epoch();
-                assert_eq!(
-                    (phase.phase, phase.poll_count, phase.diff_epoch),
-                    (MonitorPhase::Completed, 1, 1)
+                let phase = f.epoch(&run);
+                assert_eq!(phase.phase, MonitorPhase::Completed);
+                assert_eq!((phase.poll_count, phase.diff_epoch), (1, 1));
+                let completed = attempt(&f.fixture, &run);
+                assert_eq!((completed.0, completed.1, completed.2), (2, 7, 3));
+                assert_eq!(f.run(&resume, "", 0), done);
+                assert_eq!(attempt(&f.fixture, &run), completed);
+                assert_eq!(f.epoch(&run), phase);
+                assert_eq!(f.invocations().len(), 2);
+                eprintln!(
+                    "installed watch {effect_class} {stop} stop_exit=75 terminal_exits=0,0 watch_invocations=1 phase2_deliveries=1 cursor={} digest={expected_digest} usage=unknown reservation=7/3",
+                    initial.2
                 );
-                let completed = attempt(&f, run);
-                assert_eq!(f.json(&["resume", run], 0, None), done);
-                assert_eq!(attempt(&f, run), completed);
-                assert_eq!(epoch(), phase);
             }
         }
+    }
+
+    #[test]
+    fn signed_cli_monitor_recovers_installed_watch_failures_with_the_original_retry_cap() {
+        use afl_engine::storage::MonitorPhase;
+
+        if std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none() && !can_confine() {
+            return;
+        }
+        for (stop, start_exit) in [("", 0), ("after-result", 75)] {
+            let f = InstalledWatchFixture::new("pure", true, true);
+            let run = f.start(stop, start_exit);
+            let resume = ["resume", &run];
+            let initial = f.epoch(&run);
+            assert_eq!(initial.phase, MonitorPhase::Phase1Idle);
+            assert_eq!(
+                (
+                    initial.poll_count,
+                    initial.diff_epoch,
+                    &initial.last_poll_digest
+                ),
+                (0, 0, &None)
+            );
+            let db = rusqlite::Connection::open(f.path()).unwrap();
+            let backoff = || {
+                db.query_row(
+                "SELECT watch_retry_at FROM operation_attempts JOIN effects USING (run_id, authority_id, effect_id)
+                 WHERE run_id = ?1 AND frame_key = 'fk1:issue#poll@0'",
+                [&run],
+                |row| row.get::<_, Vec<u8>>(0),
+            ).unwrap()
+            };
+            let original = backoff();
+            let retry: afl_engine::storage::MonitorPollSchedule =
+                serde_json::from_slice(&original).unwrap();
+            assert_eq!(f.run(&resume, "", 0)["status"], "waiting_monitor");
+            assert_eq!(f.invocations(), ["fk1:issue#poll@0"]);
+            assert_eq!(backoff(), original);
+            assert_eq!(f.epoch(&run), initial);
+            let current = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+            let now = current.tv_sec as u64 * 1_000_000_000 + current.tv_nsec as u64;
+            std::thread::sleep(Duration::from_nanos(
+                retry.next_poll_boot_ns.saturating_sub(now) + 1_000_000,
+            ));
+            let terminal = f.run(&resume, "", 1);
+            assert_eq!(terminal["status"], "failed");
+            assert!(
+                terminal["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("monitor watch failed")
+            );
+            assert_eq!(f.run(&resume, "", 1), terminal);
+            assert_eq!(
+                f.invocations(),
+                ["fk1:issue#poll@0", "fk1:issue#poll@0#attempt@1"]
+            );
+            let saved = attempt(&f.fixture, &run);
+            assert_eq!((saved.0, saved.1, saved.2, saved.4), (2, 14, 6, None));
+            assert_eq!(f.epoch(&run), initial);
+            assert_eq!(backoff(), original);
+            eprintln!(
+                "installed watch error start_exit={start_exit} resume_exits=0,1,1 watch_invocations=2 phase2_deliveries=0 poll_count=0"
+            );
+        }
+    }
+
+    #[test]
+    fn signed_cli_installed_watch_operation_is_an_ordinary_call_outside_monitor() {
+        if std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none() && !can_confine() {
+            return;
+        }
+        let mut f = InstalledWatchFixture::new("pure", false, false);
+        f.pin = f.fixture.pin(READ_WORKFLOW, true);
+        let first = f.start("before-dispatch", 0);
+        let second = f.start("before-dispatch", 0);
+        let title = |run| {
+            let saved = attempt(&f.fixture, run);
+            assert_eq!((saved.0, saved.1, saved.2), (1, 7, 3));
+            let value: Value = serde_json::from_slice(&saved.4.unwrap()).unwrap();
+            value["title"].clone()
+        };
+        assert_ne!(title(&first), title(&second));
+        for run in [&first, &second] {
+            let done = f.run(&["resume", run], "after-result", 0);
+            assert_eq!(done["outputs"]["title"], title(run));
+        }
+        assert_eq!(f.invocations(), ["fk1:issue", "fk1:issue"]);
+        eprintln!(
+            "ordinary installed calls start_exits=0,0 resume_exits=0,0 invocations=2 changing_result=true"
+        );
     }
 
     #[test]

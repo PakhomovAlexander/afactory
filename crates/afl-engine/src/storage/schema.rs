@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AFL\0");
-const VERSION: i32 = 25;
+const VERSION: i32 = 26;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DECISIONS: &str = "CREATE TABLE decisions (
@@ -62,7 +62,20 @@ const OPERATION_ATTEMPTS: &str = "CREATE TABLE operation_attempts (
         watch_started_utc_ms INTEGER CHECK (
             watch_started_utc_ms IS NULL OR (watch_started_utc_ms >= 0 AND launched = 1)
         ),
-        watch_retry_at BLOB CHECK (watch_retry_at IS NULL OR watch_started_utc_ms IS NOT NULL),
+        watch_dispatched INTEGER CHECK (
+            (watch_dispatched IS NULL) = (watch_started_utc_ms IS NULL)
+            AND (watch_dispatched IS NULL OR watch_dispatched IN (0, 1))
+        ),
+        watch_retry_at BLOB CHECK (
+            watch_retry_at IS NULL OR (watch_dispatched IS 1 AND watch_result IS NULL)
+        ),
+        watch_result BLOB CHECK (watch_result IS NULL OR watch_dispatched IS 1),
+        watch_cost_microusd INTEGER CHECK (
+            watch_cost_microusd IS NULL OR (watch_result IS NOT NULL AND watch_cost_microusd >= 0)
+        ),
+        watch_tokens INTEGER CHECK (
+            (watch_tokens IS NULL) = (watch_cost_microusd IS NULL) AND (watch_tokens IS NULL OR watch_tokens >= 0)
+        ),
         PRIMARY KEY (authority_id, effect_id),
         FOREIGN KEY (authority_id, effect_id) REFERENCES effects
     ) STRICT, WITHOUT ROWID";
@@ -114,7 +127,7 @@ const EFFECT_RECEIPT_INDEX: &str =
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE store_identity (
-        format TEXT PRIMARY KEY CHECK (format = 'afl/store@25')
+        format TEXT PRIMARY KEY CHECK (format = 'afl/store@26')
     ) STRICT, WITHOUT ROWID",
     "CREATE TABLE runs (
         run_id TEXT PRIMARY KEY CHECK (length(run_id) > 0),
@@ -695,12 +708,15 @@ mod tests {
             },
         };
         let ceiling = Allowance {
-            cost_microusd: 0,
-            tokens: 0,
+            cost_microusd: 7,
+            tokens: 5,
         };
         let budget = AttemptBudget {
             attempt: ceiling,
-            run: ceiling,
+            run: Allowance {
+                cost_microusd: 14,
+                tokens: 10,
+            },
         };
         let failed = watch("failed");
         let complete = watch("complete");
@@ -720,6 +736,9 @@ mod tests {
                 .unwrap()
         );
         store.note_unknown(&failed.key).unwrap();
+        assert!(store.claim_watch_dispatch(&failed.key).unwrap());
+        assert!(!store.claim_watch_dispatch(&failed.key).unwrap());
+        store.note_unknown(&failed.key).unwrap();
         store.record_watch_failure(&failed.key, &retry_at).unwrap();
         assert!(matches!(
             store.complete_operation(&failed, b"{}".to_vec(), None),
@@ -735,24 +754,49 @@ mod tests {
                 .claim_operation_launch(&complete.key, Some(1_051))
                 .unwrap()
         );
-        store
-            .complete_operation(&complete, b"{}".to_vec(), None)
-            .unwrap();
         drop(store);
 
         let mut reopened = open_admitted(&location).unwrap();
+        let failure = reopened.watch_attempt(&failed.key).unwrap();
         assert_eq!(
-            reopened.watch_attempt(&failed.key).unwrap(),
+            (failure.started, failure.retry_at),
             (Some(1_000), Some(retry_at))
         );
+        assert!(failure.result.is_none());
+        assert!(!reopened.claim_watch_dispatch(&failed.key).unwrap());
+        assert!(reopened.claim_watch_dispatch(&complete.key).unwrap());
+        let usage = Allowance {
+            cost_microusd: 2,
+            tokens: 3,
+        };
+        reopened
+            .record_watch_result(&complete.key, b"{}", Some(usage))
+            .unwrap();
+        drop(reopened);
+
+        let mut reopened = open_admitted(&location).unwrap();
+        assert!(!reopened.claim_watch_dispatch(&complete.key).unwrap());
+        let saved = reopened.watch_attempt(&complete.key).unwrap();
+        assert_eq!((saved.started, saved.retry_at), (Some(1_051), None));
+        let receipt = saved.result.unwrap();
+        assert_eq!(receipt.bytes, b"{}");
+        assert_eq!(receipt.usage, Some(usage));
+        reopened
+            .complete_operation(&complete, receipt.bytes, receipt.usage)
+            .unwrap();
         assert_eq!(
             reopened.reserve_operation(&complete, budget).unwrap(),
             Reservation::Replay(EffectState::Completed(b"{}".to_vec()))
         );
-        assert_eq!(
-            reopened.watch_attempt(&complete.key).unwrap(),
-            (Some(1_051), None)
-        );
+        let charge = reopened
+            .connection()
+            .query_row(
+                "SELECT cost_microusd, tokens FROM operation_attempts WHERE effect_id = 'complete'",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(charge, (2, 3));
         assert!(
             !reopened
                 .claim_operation_launch(&complete.key, Some(2_000))
@@ -897,6 +941,19 @@ mod compatibility {
             .unwrap();
         assert_eq!(ver, VERSION);
         assert_eq!(validate_layout(&conn).unwrap(), Layout::Current);
+    }
+
+    #[test]
+    fn refuses_previous_store_version_without_reopening_it_for_writes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("store.sqlite");
+        drop(Store::create(&path).unwrap());
+        let connection = Connection::open(&path).unwrap();
+        connection.pragma_update(None, "user_version", 25).unwrap();
+        drop(connection);
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]

@@ -965,57 +965,69 @@ pub(super) fn dispatch_watch_call(
         };
 
         let reserve = exec.with_admission(|_, _| Ok(store.reserve_operation(&effect, budget)?))?;
-        let (started, retry_at) = store.watch_attempt(&effect.key)?;
+        let saved = store.watch_attempt(&effect.key)?;
         if let Reservation::Replay(EffectState::Completed(bytes)) = reserve {
             return replay(
                 &bytes,
-                started.ok_or(Error::Invalid("watch observation time"))?,
+                saved
+                    .started
+                    .ok_or(Error::Invalid("watch observation time"))?,
             );
         }
-        let retry_at = if let Some(at) = retry_at {
-            at
-        } else {
+        let admit = |admission: &approval::Admission<'_>, remaining| -> Result<Duration> {
+            check_retention(admission.now_ms, retries - attempt)?;
+            exec.authorize(&call)?;
+            Ok(Duration::from_millis(timeout_ms).min(remaining))
+        };
+        if saved.started.is_none() {
             let now = exec.host.clock()?;
-            let launch = exec.with_admission(|admission, remaining| {
-                check_retention(admission.now_ms, retries - attempt)?;
-                exec.authorize(&call)?;
-                call.timeout = Duration::from_millis(timeout_ms).min(remaining);
-                if started.is_some() {
-                    return Ok(false);
-                }
+            let prepared = exec.with_admission(|admission, remaining| {
+                admit(admission, remaining)?;
                 Ok(store.claim_operation_launch(&effect.key, Some(now.utc_lower_ms))?)
             })?;
-            let (started, _) = store.watch_attempt(&effect.key)?;
-            let started = started.ok_or(Error::Invalid("watch observation time"))?;
+            if prepared {
+                adapter.watch_prepared();
+            }
+        }
+        let saved = store.watch_attempt(&effect.key)?;
+        let retry_at = if let Some(at) = saved.retry_at {
+            at
+        } else {
+            let started = saved
+                .started
+                .ok_or(Error::Invalid("watch observation time"))?;
+            if let Some(result) = saved.result {
+                let observation = replay(&result.bytes, started)?;
+                store.complete_operation(&effect, result.bytes, result.usage)?;
+                return Ok(observation);
+            }
+            if let Some((_, EffectState::Completed(bytes))) = store.effect(&effect.key)? {
+                return replay(&bytes, started);
+            }
 
-            let (observation, usage) = if launch {
-                match adapter.dispatch_with_usage(&call, &effect) {
-                    Ok((value, usage)) => (Observation::Completed(value), usage),
-                    Err(
-                        Error::WatchReadFailed(_)
-                        | Error::Connector(af_connector::Error::Remote(_)),
-                    ) => (Observation::ReadFailed, None),
-                    Err(source) => {
-                        store.note_unknown(&effect.key)?;
-                        return Err(Error::UncertainDispatch {
-                            frame: poll_frame.as_str().into(),
-                            source: Box::new(source),
-                        });
-                    }
-                }
+            let (timeout, dispatch) = exec.with_admission(|admission, remaining| {
+                let timeout = admit(admission, remaining)?;
+                Ok((timeout, store.claim_watch_dispatch(&effect.key)?))
+            })?;
+            call.timeout = timeout;
+            let observed = if dispatch {
+                adapter
+                    .dispatch_watch(&call, &effect)
+                    .map(|(value, usage)| (Observation::Completed(value), usage))
             } else {
-                if let Some((_, EffectState::Completed(bytes))) = store.effect(&effect.key)? {
-                    return replay(&bytes, started);
-                }
-                match adapter.reconcile(&call, &effect) {
-                    Ok(observation) => (observation, None),
-                    Err(source) => {
-                        store.note_unknown(&effect.key)?;
-                        return Err(Error::UncertainDispatch {
-                            frame: poll_frame.as_str().into(),
-                            source: Box::new(source),
-                        });
-                    }
+                adapter.reconcile(&call, &effect).map(|value| (value, None))
+            };
+            let (observation, usage) = match observed {
+                Ok(value) => value,
+                Err(
+                    Error::WatchReadFailed(_) | Error::Connector(af_connector::Error::Remote(_)),
+                ) => (Observation::ReadFailed, None),
+                Err(source) => {
+                    store.note_unknown(&effect.key)?;
+                    return Err(Error::UncertainDispatch {
+                        frame: poll_frame.as_str().into(),
+                        source: Box::new(source),
+                    });
                 }
             };
 
@@ -1025,7 +1037,16 @@ pub(super) fn dispatch_watch_call(
                         store.note_unknown(&effect.key)?;
                         return Err(err);
                     }
-                    store.complete_operation(&effect, canonical(&value)?, usage)?;
+                    if usage.is_some_and(|amount| {
+                        amount.cost_microusd > pin.ceiling.cost_microusd
+                            || amount.tokens > pin.ceiling.tokens
+                    }) {
+                        return Err(crate::storage::Error::Budget.into());
+                    }
+                    let bytes = canonical(&value)?;
+                    store.record_watch_result(&effect.key, &bytes, usage)?;
+                    adapter.watch_receipt_recorded();
+                    store.complete_operation(&effect, bytes, usage)?;
                     return Ok((value, started));
                 }
                 Observation::Unknown => {
@@ -1038,6 +1059,7 @@ pub(super) fn dispatch_watch_call(
                 Observation::ReadFailed => {
                     let at = retry_poll_at(&exec.host.clock()?, backoff_ms, exec.pin.max_slew_ppm)?;
                     store.record_watch_failure(&effect.key, &at)?;
+                    adapter.watch_receipt_recorded();
                     at
                 }
             }

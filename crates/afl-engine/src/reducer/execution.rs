@@ -357,6 +357,19 @@ pub trait Adapter {
         self.dispatch(call, effect).map(|value| (value, None))
     }
 
+    /// Monitor watches have a separate dispatch path from ordinary calls.
+    fn dispatch_watch(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+    ) -> Result<(Value, Option<Allowance>)> {
+        self.dispatch_with_usage(call, effect)
+    }
+
+    fn watch_prepared(&self) {}
+
+    fn watch_receipt_recorded(&self) {}
+
     fn reconcile(&self, _call: &Call<'_>, _effect: &EffectRequest) -> Result<Observation> {
         Ok(Observation::Unknown)
     }

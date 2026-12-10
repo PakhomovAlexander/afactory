@@ -17,7 +17,7 @@ use afl_engine::{
         self,
         execution::{
             Adapter, Allowance, Call, ClockContract, ClockEvidence, DecisionResponse, DispatchKind,
-            ExecutionPolicy, Host, Observation, OperationPin, PublicationAdapter, builtin_review,
+            ExecutionPolicy, Host, OperationPin, PublicationAdapter, builtin_review,
         },
     },
     storage::{DecisionKey, EffectRequest},
@@ -228,36 +228,44 @@ impl ConnectorConfiguration {
 
 struct InstalledConnector {
     connector: Connector,
-    effect_class: EffectClass,
 }
 
 impl Adapter for InstalledConnector {
     fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
         #[cfg(test)]
-        if call.pin.kind == DispatchKind::ReadOnlyObservation {
-            stop_monitor_fixture("before-dispatch");
+        if let Some(path) = std::env::var_os("AF_TEST_AFL_MONITOR_INVOCATIONS") {
+            use std::io::Write;
+            let mut log = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(afl_engine::storage::Error::from)?;
+            writeln!(log, "{}", effect.frame.as_str()).map_err(afl_engine::storage::Error::from)?;
         }
-        let result = self.connector.dispatch(call, effect)?;
-        #[cfg(test)]
-        if call.pin.kind == DispatchKind::ReadOnlyObservation {
-            stop_monitor_fixture("after-result");
-        }
-        Ok(result)
+        self.connector.dispatch(call, effect)
     }
 
-    fn reconcile(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Observation> {
-        // The signed declaration pins both purity and the executable. A pure
-        // watch can recompute its result with the same arguments in confinement,
-        // without mounts, permits or another effect reservation.
-        if self.effect_class == EffectClass::Pure
-            && call.pin.kind == DispatchKind::ReadOnlyObservation
-        {
-            self.connector
-                .dispatch(call, effect)
-                .map(Observation::Completed)
-        } else {
-            Ok(Observation::Unknown)
+    #[cfg(test)]
+    fn dispatch_watch(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+    ) -> reducer::Result<(Value, Option<Allowance>)> {
+        let result = self.dispatch_with_usage(call, effect);
+        if result.is_ok() {
+            stop_monitor_fixture("after-unrecorded-result");
         }
+        result
+    }
+
+    #[cfg(test)]
+    fn watch_prepared(&self) {
+        stop_monitor_fixture("before-dispatch");
+    }
+
+    #[cfg(test)]
+    fn watch_receipt_recorded(&self) {
+        stop_monitor_fixture("after-result");
     }
 }
 
@@ -546,7 +554,6 @@ impl BoundExecution {
                 }
                 let connector = InstalledConnector {
                     connector: declaration.connector()?,
-                    effect_class: declaration.operation.effect_class,
                 };
                 Ok((operation, (connector, live)))
             })

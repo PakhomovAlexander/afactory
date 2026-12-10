@@ -26,7 +26,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{io, path::Path};
 
 /// On-disk format identity.
-pub const STORE_ID: &str = "afl/store@25";
+pub const STORE_ID: &str = "afl/store@26";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -40,7 +40,7 @@ pub enum Error {
     AlreadyExists,
     #[error("expected a private Store owned by the current user")]
     NotPrivate,
-    #[error("unrecognized or malformed afl/store@25 database")]
+    #[error("unrecognized or malformed afl/store@26 database")]
     Unrecognized,
     #[error("invalid {0}")]
     Invalid(&'static str),
@@ -202,6 +202,17 @@ impl Drop for Store {
             self.lease.close(conn, &self.location, &self.identity);
         }
     }
+}
+
+pub(crate) struct WatchAttempt {
+    pub started: Option<i64>,
+    pub retry_at: Option<MonitorPollSchedule>,
+    pub result: Option<WatchResult>,
+}
+
+pub(crate) struct WatchResult {
+    pub bytes: Vec<u8>,
+    pub usage: Option<Allowance>,
 }
 
 impl Store {
@@ -601,7 +612,8 @@ impl Store {
     ) -> Result<bool> {
         let tx = self.writer()?;
         let claimed = tx.execute(
-            "UPDATE operation_attempts SET launched = 1, watch_started_utc_ms = ?3
+            "UPDATE operation_attempts SET launched = 1, watch_started_utc_ms = ?3,
+                watch_dispatched = CASE WHEN ?3 IS NOT NULL THEN 0 END
              WHERE authority_id = ?1 AND effect_id = ?2 AND launched = 0
                AND EXISTS (SELECT 1 FROM effects JOIN operation_attempts USING (authority_id, effect_id)
                            WHERE authority_id = ?1 AND effect_id = ?2 AND state = 'reserved')",
@@ -611,20 +623,82 @@ impl Store {
         Ok(claimed)
     }
 
-    pub(crate) fn watch_attempt(
-        &self,
-        key: &EffectKey,
-    ) -> Result<(Option<i64>, Option<MonitorPollSchedule>)> {
-        let (started, retry): (Option<i64>, Option<Vec<u8>>) = self.connection().query_row(
-            "SELECT watch_started_utc_ms, watch_retry_at FROM operation_attempts
-             WHERE authority_id = ?1 AND effect_id = ?2",
+    /// Only the process that moves a durably unsent watch to dispatched can send.
+    pub(crate) fn claim_watch_dispatch(&mut self, key: &EffectKey) -> Result<bool> {
+        let tx = self.writer()?;
+        let claimed = tx.execute(
+            "UPDATE operation_attempts SET watch_dispatched = 1
+             WHERE authority_id = ?1 AND effect_id = ?2 AND watch_dispatched = 0
+               AND EXISTS (SELECT 1 FROM effects
+                           WHERE authority_id = ?1 AND effect_id = ?2 AND state = 'reserved')",
             params![key.authority_instance_id, key.effect_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+        )? == 1;
+        tx.commit()?;
+        Ok(claimed)
+    }
+
+    pub(crate) fn watch_attempt(&self, key: &EffectKey) -> Result<WatchAttempt> {
+        let (started, retry, bytes, cost, tokens) = self.connection().query_row(
+            "SELECT watch_started_utc_ms, watch_retry_at, watch_result, watch_cost_microusd, watch_tokens
+             FROM operation_attempts WHERE authority_id = ?1 AND effect_id = ?2",
+            params![key.authority_instance_id, key.effect_id],
+            |row| Ok((
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, Option<Vec<u8>>>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+            )),
         )?;
-        let retry = retry
-            .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| Error::Unrecognized))
-            .transpose()?;
-        Ok((started, retry))
+        let usage = match (cost, tokens) {
+            (Some(cost), Some(tokens)) => Some(Allowance {
+                cost_microusd: cost.try_into().map_err(|_| Error::Unrecognized)?,
+                tokens: tokens.try_into().map_err(|_| Error::Unrecognized)?,
+            }),
+            (None, None) => None,
+            _ => return Err(Error::Unrecognized),
+        };
+        Ok(WatchAttempt {
+            started,
+            retry_at: retry
+                .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| Error::Unrecognized))
+                .transpose()?,
+            result: bytes.map(|bytes| WatchResult { bytes, usage }),
+        })
+    }
+
+    /// Journal the original result before settling the operation. A restart
+    /// can finish settlement without consulting the executable again.
+    pub(crate) fn record_watch_result(
+        &mut self,
+        key: &EffectKey,
+        result: &[u8],
+        usage: Option<Allowance>,
+    ) -> Result<()> {
+        let (cost, tokens) = if let Some(usage) = usage {
+            (
+                Some(i64::try_from(usage.cost_microusd).map_err(|_| Error::Budget)?),
+                Some(i64::try_from(usage.tokens).map_err(|_| Error::Budget)?),
+            )
+        } else {
+            (None, None)
+        };
+        let tx = self.writer()?;
+        if tx.execute(
+            "UPDATE operation_attempts SET watch_result = ?3, watch_cost_microusd = ?4, watch_tokens = ?5
+             WHERE authority_id = ?1 AND effect_id = ?2 AND watch_dispatched = 1
+               AND watch_result IS NULL AND watch_retry_at IS NULL
+               AND (cost_microusd >= ?4 AND tokens >= ?5 OR ?4 IS NULL)
+               AND EXISTS (SELECT 1 FROM effects
+                           WHERE authority_id = ?1 AND effect_id = ?2
+                             AND state IN ('reserved', 'ambiguous'))",
+            params![key.authority_instance_id, key.effect_id, result, cost, tokens],
+        )? != 1
+        {
+            return Err(Error::Conflict("watch result receipt"));
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub(crate) fn record_watch_failure(
@@ -636,8 +710,8 @@ impl Store {
         let tx = self.writer()?;
         if tx.execute(
             "UPDATE operation_attempts SET watch_retry_at = ?3
-             WHERE authority_id = ?1 AND effect_id = ?2 AND watch_started_utc_ms IS NOT NULL
-               AND watch_retry_at IS NULL
+             WHERE authority_id = ?1 AND effect_id = ?2 AND watch_dispatched = 1
+               AND watch_retry_at IS NULL AND watch_result IS NULL
                AND EXISTS (SELECT 1 FROM effects
                            WHERE authority_id = ?1 AND effect_id = ?2
                              AND state IN ('reserved', 'ambiguous'))",
@@ -664,7 +738,7 @@ impl Store {
             "UPDATE effects SET state = 'ambiguous'
              WHERE authority_id = ?1 AND effect_id = ?2 AND state = 'reserved'
                AND EXISTS (SELECT 1 FROM operation_attempts
-                           WHERE authority_id = ?1 AND effect_id = ?2 AND launched = 1)",
+                           WHERE authority_id = ?1 AND effect_id = ?2 AND launched = 1 AND watch_dispatched IS NOT 0)",
             params![key.authority_instance_id, key.effect_id],
         )?;
         tx.commit()?;
