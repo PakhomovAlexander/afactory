@@ -1108,7 +1108,9 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
             &host_early,
         )
         .unwrap();
-    assert!(matches!(slow, Outcome::WaitingMonitor(w) if w.poll_count == 1));
+    assert_eq!(slow, out0);
+    assert!(host_early.watch.call_frames().is_empty());
+    assert!(host_early.notify.call_frames().is_empty());
     assert_eq!(accounting(), (1, 10, 10, 2, 1));
     drop(store2);
 
@@ -1143,7 +1145,7 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
             &host_early,
         )
         .unwrap();
-    assert!(matches!(out_early, Outcome::WaitingMonitor(w) if w.poll_count == 1));
+    assert_eq!(out_early, out0);
     assert!(host_early.watch.call_frames().is_empty());
     assert!(host_early.notify.call_frames().is_empty());
     assert_eq!(accounting(), (1, 10, 10, 2, 1));
@@ -1180,7 +1182,7 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
         )
         .unwrap();
     assert!(
-        matches!(out_delayed, Outcome::WaitingMonitor(w) if w.poll_count == 3
+        matches!(&out_delayed, Outcome::WaitingMonitor(w) if w.poll_count == 3
         && w.next_poll_at.next_poll_boot_ns == 40_000_000_000
         && w.next_poll_at.next_poll_utc_ms == 10_000 + 44_470)
     );
@@ -1203,9 +1205,10 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
     let waiting = program
         .execute(&mut store2, &run.run_id, &inputs, &policy, &pin, &host_due)
         .unwrap();
-    assert!(matches!(waiting, Outcome::WaitingMonitor(w) if w.poll_count == 3));
+    assert_eq!(waiting, out_delayed);
     assert_eq!(accounting(), (3, 30, 30, 6, 3));
     assert!(host_due.watch.call_frames().is_empty());
+    assert!(host_due.notify.call_frames().is_empty());
     host_due.advance_ms(1);
     let out_due = program
         .execute(&mut store2, &run.run_id, &inputs, &policy, &pin, &host_due)
@@ -1228,6 +1231,7 @@ fn reboot_resumes_waiting_monitor_via_utc_fallback_and_enforces_max_wall() {
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
+    assert_eq!(invocations.len(), 4);
     eprintln!(
         "reboot monitor origin_upper_ms=10000 backwards_upper_ms=9999 utc_offsets_ms=11118,11119,44470 at_boundary=waiting,poll,waiting final=succeeded poll_count=4 watch_invocations={} phase2_deliveries={phase2_deliveries} invocation_ids={invocations:?}",
         invocations.len()
@@ -1299,8 +1303,31 @@ fn pending_monitor_uses_original_wall_deadline_on_both_boot_paths() {
             }
             assert!(host.notify.call_frames().is_empty());
         }
+
+        // After the observed deadline, reopen with a clock that would have been
+        // within the original allowance on either boot path.
+        let mut store = Store::open(&store_path).unwrap();
+        let rolled_back = MonitorHost::new(&trust, &pin, vec![], vec![]);
+        if reboot {
+            rolled_back.reboot("boot-after-wall-expiry", 1_100_000);
+        } else {
+            rolled_back.advance_ms(1_100_000);
+        }
+        assert!(matches!(
+            program.execute(
+                &mut store,
+                &run.run_id,
+                &inputs,
+                &policy,
+                &pin,
+                &rolled_back
+            ),
+            Err(ReduceError::Deadline)
+        ));
+        assert!(rolled_back.watch.call_frames().is_empty());
+        assert!(rolled_back.notify.call_frames().is_empty());
         eprintln!(
-            "wall deadline reboot={reboot} offset_ms=1100000 watch_timeout_ms={timeout_at_1100000} boundary_ms={boundary} before=one_poll_at_1ms exact=deadline after=deadline"
+            "wall deadline reboot={reboot} offset_ms=1100000 watch_timeout_ms={timeout_at_1100000} boundary_ms={boundary} before=one_poll_at_1ms exact=deadline after=deadline rollback_after_reopen=deadline"
         );
     }
 }

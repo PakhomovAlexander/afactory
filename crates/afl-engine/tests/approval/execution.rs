@@ -189,6 +189,7 @@ impl Host for TestHost<'_> {
         match self.mode {
             "elapsed" => clock.boot_ms += 360_001,
             "late" => clock.boot_ms += 130_000,
+            "rebooted" => clock.boot_id = "fixture-reboot".into(),
             _ => {}
         }
         Ok(clock)
@@ -495,28 +496,58 @@ fn concurrent_resume_sends_one_call_and_keeps_unresolved_outcomes_explicit() {
 fn pin_budget_deadline_and_signed_denial_refuse_before_dispatch() {
     let dir = tempdir().unwrap();
     let path = dir.path();
-    let limited = pin(REMOTE, 1);
-    let (program, mut store) = setup(path, REMOTE_SOURCE, REMOTE, &limited);
+    let allowed = pin(REMOTE, 2);
+    let (program, mut store) = setup(path, REMOTE_SOURCE, REMOTE, &allowed);
     let changed_source = pinned(
         path,
         Some(&REMOTE_SOURCE.replace("Tag declined", "Changed source")),
     );
-    let host = TestHost::new(path, &limited, "resume");
+    let host = TestHost::new(path, &allowed, "resume");
     assert!(matches!(
         execute(&changed_source, &mut store, &host, REMOTE),
         Err(ReduceError::PinMismatch)
     ));
-    let changed = pin(REMOTE, 2);
-    let host = TestHost::new(path, &changed, "resume");
+    let limited = pin(REMOTE, 1);
+    let host = TestHost::new(path, &limited, "resume");
     assert!(matches!(
         execute(&program, &mut store, &host, REMOTE),
         Err(ReduceError::PinMismatch)
     ));
-    let host = TestHost::new(path, &limited, "elapsed");
+    let host = TestHost::new(path, &allowed, "elapsed");
     assert!(matches!(
         execute(&program, &mut store, &host, REMOTE),
         Err(ReduceError::Deadline)
     ));
+    assert_remote(path, 0, false);
+
+    // Neither a same-boot rollback nor a reboot at the original UTC can
+    // erase the elapsed time, even with signed approval and dispatch budget.
+    drop(store);
+    for mode in ["pending", "rebooted"] {
+        let mut store = Store::open(path.join("store.sqlite")).unwrap();
+        let host = TestHost::new(path, &allowed, mode);
+        let result = execute(&program, &mut store, &host, REMOTE);
+        assert!(
+            matches!(result, Err(ReduceError::Deadline)),
+            "{mode}: {result:?}"
+        );
+        assert!(
+            store
+                .current_decision_key(
+                    "run_reference",
+                    &FrameKey::new("fk1:approve").unwrap(),
+                    "approve",
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_remote(path, 0, false);
+    }
+
+    // Exercise decision and budget admission on a new, unexpired run.
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let (program, mut store) = setup(path, REMOTE_SOURCE, REMOTE, &limited);
     let host = TestHost::new(path, &limited, "pending");
     assert!(matches!(
         execute(&program, &mut store, &host, REMOTE),
