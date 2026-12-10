@@ -323,7 +323,7 @@ impl SystemClock {
         let half_opt = if let Some(h) = probe_chronyc_half_uncertainty_ms()? {
             Some(h)
         } else {
-            probe_timedatectl_half_uncertainty_ms()?
+            probe_timedatectl_half_uncertainty_ms(max_slew_ppm)?
         };
         let Some(probe_half_ms) = half_opt else {
             return Err(GatewayError::ClockUnsynchronized(
@@ -401,10 +401,120 @@ fn probe_chronyc_half_uncertainty_ms() -> Result<Option<u64>> {
     Ok(Some(half_ms as u64))
 }
 
-/// Probe `timedatectl show -p NTPSynchronized -p RootDistanceMaxUSec` on systemd hosts.
-fn probe_timedatectl_half_uncertainty_ms() -> Result<Option<u64>> {
-    let output = match Command::new("timedatectl")
-        .args(["show", "-p", "NTPSynchronized", "-p", "RootDistanceMaxUSec"])
+/// Parse a systemd duration string (e.g. `"5s"`, `"500ms"`, `"2500us"`, `"2min 4s"`, or raw
+/// integer microseconds) into milliseconds, rounding up conservatively.
+fn parse_systemd_duration_ms(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(us) = trimmed.parse::<u64>() {
+        return Some(us.div_ceil(1000));
+    }
+    let mut total_ms: f64 = 0.0;
+    let mut matched = false;
+    for token in trimmed.split_whitespace() {
+        matched = true;
+        let (num_str, mult_ms) = if let Some(s) = token.strip_suffix("ms") {
+            (s, 1.0)
+        } else if let Some(s) = token.strip_suffix("us") {
+            (s, 0.001)
+        } else if let Some(s) = token.strip_suffix("min") {
+            (s, 60_000.0)
+        } else if let Some(s) = token.strip_suffix('h') {
+            (s, 3_600_000.0)
+        } else if let Some(s) = token.strip_suffix('s') {
+            (s, 1000.0)
+        } else {
+            return None;
+        };
+        let val = num_str.parse::<f64>().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
+        total_ms += val * mult_ms;
+    }
+    if !matched || !total_ms.is_finite() || total_ms < 0.0 || total_ms > u64::MAX as f64 {
+        return None;
+    }
+    Some(total_ms.ceil() as u64)
+}
+
+/// Parse `timedatectl show` (timedated) and `timedatectl show-timesync` (timesyncd) outputs into a
+/// conservative UTC half-uncertainty bound in milliseconds.
+fn parse_timedatectl_timesync_half_uncertainty_ms(
+    show_text: &str,
+    timesync_text: &str,
+    max_slew_ppm: u64,
+) -> Result<u64> {
+    let mut synced = false;
+    for line in show_text.lines() {
+        if let Some(v) = line.strip_prefix("NTPSynchronized=") {
+            synced = v.trim() == "yes";
+        }
+    }
+    if !synced {
+        return Err(GatewayError::ClockUnsynchronized(
+            "timedatectl reports NTPSynchronized=no".to_string(),
+        ));
+    }
+    let mut root_dist_ms: Option<u64> = None;
+    let mut poll_interval_ms: Option<u64> = None;
+    let mut has_ntp_message = false;
+    let mut ntp_jitter_ms: u64 = 0;
+    for line in timesync_text.lines() {
+        if let Some(v) = line.strip_prefix("RootDistanceMaxUSec=") {
+            root_dist_ms = parse_systemd_duration_ms(v);
+        } else if let Some(v) = line.strip_prefix("PollIntervalUSec=") {
+            poll_interval_ms = parse_systemd_duration_ms(v);
+        } else if let Some(v) = line.strip_prefix("NTPMessage=") {
+            let trimmed = v.trim();
+            if trimmed.starts_with('{') && trimmed.contains("RootDelay=") {
+                has_ntp_message = true;
+                for part in trimmed.trim_matches(|c| c == '{' || c == '}').split(',') {
+                    let part = part.trim();
+                    if let Some(j) = part.strip_prefix("Jitter=")
+                        && let Some(ms) = parse_systemd_duration_ms(j)
+                    {
+                        ntp_jitter_ms = ms;
+                    }
+                }
+            }
+        }
+    }
+    if !has_ntp_message {
+        return Err(GatewayError::ClockUnsynchronized(
+            "timedatectl show-timesync reports no synchronized NTPMessage".to_string(),
+        ));
+    }
+    let base_ms = root_dist_ms.ok_or_else(|| {
+        GatewayError::ClockUnsynchronized(
+            "timedatectl show-timesync did not report a numeric RootDistanceMaxUSec bound"
+                .to_string(),
+        )
+    })?;
+    let poll_ms = poll_interval_ms.ok_or_else(|| {
+        GatewayError::ClockUnsynchronized(
+            "timedatectl show-timesync did not report PollIntervalUSec".to_string(),
+        )
+    })?;
+    // Account conservatively for drift accumulated up to one full poll interval at max_slew_ppm
+    // plus RootDistanceMaxUSec and reported jitter.
+    let poll_drift_ms = err_local_ms(poll_ms, max_slew_ppm).map_err(|_| {
+        GatewayError::ClockUnsynchronized(
+            "timedatectl poll interval slew bound overflow".to_string(),
+        )
+    })?;
+    Ok(base_ms
+        .saturating_add(ntp_jitter_ms)
+        .saturating_add(poll_drift_ms))
+}
+
+/// Probe `timedatectl show` (timedated) and `timedatectl show-timesync` (timesyncd) on systemd
+/// hosts.
+fn probe_timedatectl_half_uncertainty_ms(max_slew_ppm: u64) -> Result<Option<u64>> {
+    let show_output = match Command::new("timedatectl")
+        .args(["show", "-p", "NTPSynchronized"])
         .output()
     {
         Ok(out) => out,
@@ -415,40 +525,36 @@ fn probe_timedatectl_half_uncertainty_ms() -> Result<Option<u64>> {
             )));
         }
     };
-    if !output.status.success() {
+    if !show_output.status.success() {
         return Err(GatewayError::ClockUnsynchronized(
             "timedatectl show exited non-zero".to_string(),
         ));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut synced = false;
-    let mut root_dist_ms: Option<u64> = None;
-    for line in text.lines() {
-        if let Some(v) = line.strip_prefix("NTPSynchronized=") {
-            synced = v.trim() == "yes";
-        } else if let Some(v) = line.strip_prefix("RootDistanceMaxUSec=") {
-            let trimmed = v.trim();
-            if let Some(secs_str) = trimmed.strip_suffix('s')
-                && let Ok(secs) = secs_str.parse::<f64>()
-                && secs.is_finite()
-                && secs >= 0.0
-            {
-                root_dist_ms = Some((secs * 1000.0).ceil() as u64);
-            } else if let Ok(us) = trimmed.parse::<u64>() {
-                root_dist_ms = Some(us.div_ceil(1000));
-            }
-        }
-    }
-    if !synced {
+    let timesync_output = Command::new("timedatectl")
+        .args([
+            "show-timesync",
+            "-p",
+            "RootDistanceMaxUSec",
+            "-p",
+            "PollIntervalUSec",
+            "-p",
+            "NTPMessage",
+        ])
+        .output()
+        .map_err(|err| {
+            GatewayError::ClockUnsynchronized(format!(
+                "failed to execute timedatectl show-timesync: {err}"
+            ))
+        })?;
+    if !timesync_output.status.success() {
         return Err(GatewayError::ClockUnsynchronized(
-            "timedatectl reports NTPSynchronized=no".to_string(),
+            "timedatectl show-timesync exited non-zero".to_string(),
         ));
     }
-    let half_ms = root_dist_ms.ok_or_else(|| {
-        GatewayError::ClockUnsynchronized(
-            "timedatectl did not report a numeric RootDistanceMaxUSec bound".to_string(),
-        )
-    })?;
+    let show_text = String::from_utf8_lossy(&show_output.stdout);
+    let timesync_text = String::from_utf8_lossy(&timesync_output.stdout);
+    let half_ms =
+        parse_timedatectl_timesync_half_uncertainty_ms(&show_text, &timesync_text, max_slew_ppm)?;
     Ok(Some(half_ms))
 }
 
@@ -680,5 +786,60 @@ impl ClockSource for TestClock {
             Ok(interval) => Ok(*interval),
             Err(reason) => Err(GatewayError::ClockUnsynchronized(reason.clone())),
         }
+    }
+}
+
+#[cfg(test)]
+mod timedatectl_tests {
+    use super::*;
+    const HOST_CLOCK_MIN_SLEW_PPM: u64 = 100_500;
+
+    #[test]
+    fn parses_synchronized_systemd_timesyncd_output_conservatively() {
+        let show = "NTPSynchronized=yes\n";
+        let timesync = concat!(
+            "RootDistanceMaxUSec=5s\n",
+            "PollIntervalUSec=1min 4s\n",
+            "NTPMessage={ Leap=0, Version=4, Mode=4, Stratum=2, Precision=-25, ",
+            "RootDelay=12.345ms, RootDispersion=15.678ms, Reference=C0A80101, ",
+            "OriginateTimestamp=Thu 2026-12-10 02:30:00 UTC, ReceiveTimestamp=Thu 2026-12-10 02:30:00 UTC, ",
+            "TransmitTimestamp=Thu 2026-12-10 02:30:00 UTC, DestinationTimestamp=Thu 2026-12-10 02:30:00 UTC, ",
+            "Ignored=no, PacketCount=12, Jitter=1.250ms }\n",
+        );
+        let bound =
+            parse_timedatectl_timesync_half_uncertainty_ms(show, timesync, HOST_CLOCK_MIN_SLEW_PPM)
+                .expect("synchronized timesyncd output must produce a conservative bound");
+        // 5000ms root distance + 2ms jitter (ceil 1.25ms) + err_local(64_000ms, 100_500ppm)
+        let expected_drift = err_local_ms(64_000, HOST_CLOCK_MIN_SLEW_PPM).unwrap();
+        assert_eq!(bound, 5000 + 2 + expected_drift);
+    }
+
+    #[test]
+    fn rejects_unsynchronized_or_incomplete_systemd_timesyncd_output() {
+        let timesync = "RootDistanceMaxUSec=5s\nPollIntervalUSec=32s\nNTPMessage={ RootDelay=1ms, Jitter=0us }\n";
+        assert!(matches!(
+            parse_timedatectl_timesync_half_uncertainty_ms(
+                "NTPSynchronized=no\n",
+                timesync,
+                HOST_CLOCK_MIN_SLEW_PPM,
+            ),
+            Err(GatewayError::ClockUnsynchronized(_))
+        ));
+        assert!(matches!(
+            parse_timedatectl_timesync_half_uncertainty_ms(
+                "NTPSynchronized=yes\n",
+                "RootDistanceMaxUSec=5s\nPollIntervalUSec=32s\nNTPMessage={}\n",
+                HOST_CLOCK_MIN_SLEW_PPM,
+            ),
+            Err(GatewayError::ClockUnsynchronized(_))
+        ));
+        assert!(matches!(
+            parse_timedatectl_timesync_half_uncertainty_ms(
+                "NTPSynchronized=yes\n",
+                "PollIntervalUSec=32s\nNTPMessage={ RootDelay=1ms }\n",
+                HOST_CLOCK_MIN_SLEW_PPM,
+            ),
+            Err(GatewayError::ClockUnsynchronized(_))
+        ));
     }
 }
