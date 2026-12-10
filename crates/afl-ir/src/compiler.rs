@@ -380,7 +380,8 @@ impl<'s> Compiler<'s> {
                     }
                     (
                         "Int" | "Text" | "Bool" | "Duration" | "Bytes" | "Uri" | "Principal"
-                        | "Digest" | "Identifier" | "ArtifactRef" | "Timestamp" | "Size",
+                        | "Digest" | "Identifier" | "ArtifactRef" | "Timestamp" | "Size"
+                        | "EntryHandle",
                         [],
                     ) => Type::scalar(&name),
                     (_, []) => {
@@ -513,6 +514,13 @@ impl<'s> Compiler<'s> {
                     "workflow outputs cannot export authority handles",
                 ));
             }
+            if values.escaped_entry_handle || values.ty.contains_entry_handle() {
+                return Err(error(
+                    "E0407",
+                    outputs.span,
+                    "workflow outputs cannot export an arm-local EntryHandle",
+                ));
+            }
             let values: Vec<_> = values
                 .fields
                 .into_iter()
@@ -531,7 +539,7 @@ impl<'s> Compiler<'s> {
             body.span,
         )?;
         let mut ir = Ir {
-            schema: "afl/ir@1".into(),
+            schema: "afl/ir@2".into(),
             afl_version: 1,
             workflow_id: name.into(),
             ir_digest: String::new(),

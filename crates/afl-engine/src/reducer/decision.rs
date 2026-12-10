@@ -86,6 +86,7 @@ impl Reducer {
                 op_id: STRUCTURAL_DECISION_OP.into(),
                 args: BTreeMap::from([("bindings".into(), Bindable::List(bindings))]),
                 git: None,
+                memory_snapshots: Vec::new(),
             },
         };
         let Some(prepared) =

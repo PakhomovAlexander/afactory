@@ -73,7 +73,6 @@ impl<'s> Parser<'s> {
             }
             "memory" => {
                 self.bump();
-                self.defer(keyword.span, DeferredFeature::Memory);
                 let name = self.identifier()?;
                 self.expect(Colon, "':'")?;
                 let ty = self.ty()?;

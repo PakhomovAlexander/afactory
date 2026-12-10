@@ -456,6 +456,13 @@ pub(super) struct Runtime<'a> {
     response: Option<(&'a DecisionKey, DecisionResponse)>,
 }
 
+#[cfg(test)]
+impl<'a> Runtime<'a> {
+    pub(super) fn provider_adapter(&self, id: &str) -> Option<&provider::ProviderAdapter<'a>> {
+        self.providers.get(id).map(|(adapter, _)| adapter)
+    }
+}
+
 impl Host for Runtime<'_> {
     fn trust(&self) -> &VerifiedTrust {
         self.trust
@@ -568,6 +575,12 @@ impl Host for Runtime<'_> {
             choice: response.choice.clone(),
             receipt: response.receipt.clone(),
         }))
+    }
+
+    fn memory_snapshot_limit(&self, call: &Call<'_>) -> usize {
+        call.provider
+            .and_then(|id| self.providers.get(id))
+            .map_or(1024 * 1024, |(adapter, _)| adapter.max_request_bytes())
     }
 }
 

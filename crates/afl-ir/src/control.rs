@@ -63,6 +63,13 @@ impl<'s> Compiler<'s> {
                             "let cannot copy a receipt or authority handle",
                         ));
                     }
+                    if value.escaped_entry_handle {
+                        return Err(error(
+                            "E0407",
+                            stmt.span,
+                            "arm-local EntryHandle cannot escape its concurrent arm",
+                        ));
+                    }
                     let path = join(prefix, name.kind);
                     self.emit(&path, "let", json!(value), stmt.span)?;
                     let value = under_pc(value, scope.pc).reference(&path);
@@ -85,6 +92,15 @@ impl<'s> Compiler<'s> {
                     let path = join(prefix, name.kind);
                     let value = self.context(scope, &path, properties, stmt.span)?;
                     bind(scope, name, value)?;
+                    (path.clone(), path, Bound::default())
+                }
+                StatementKind::Memory {
+                    name,
+                    ty,
+                    properties,
+                } => {
+                    let path = join(prefix, name.kind);
+                    self.memory_decl(scope, &path, name, ty, properties, stmt.span)?;
                     (path.clone(), path, Bound::default())
                 }
                 StatementKind::Agent(agent) => {
@@ -155,6 +171,8 @@ impl<'s> Compiler<'s> {
                     nested.pc = Trust::Untrusted;
                     nested.restrict_decisions = true;
                     nested.loop_depth += 1;
+                    nested.memory_accesses.clear();
+                    nested.hook_accesses.clear();
                     let mut target = None;
                     let mut predicate = Json::Null;
                     match filter {
@@ -203,6 +221,8 @@ impl<'s> Compiler<'s> {
                     self.emit(&path, "hook", operands, stmt.span)?;
                     let (_, cost, _) = self.block(&mut nested, &path, body)?;
                     self.hook_bounds.insert(path, cost);
+                    scope.hook_accesses.push(nested.memory_accesses);
+                    scope.hook_accesses.extend(nested.hook_accesses);
                     continue;
                 }
                 _ => {
@@ -219,6 +239,7 @@ impl<'s> Compiler<'s> {
             previous = Some(exit);
             bound = bound.add(cost, stmt.span)?;
         }
+        crate::memory::check_hook_accesses(&scope.memory_accesses, &scope.hook_accesses)?;
         Ok(bound)
     }
 
@@ -275,6 +296,13 @@ impl<'s> Compiler<'s> {
                         "a block cannot export an authority handle",
                     ));
                 }
+                if value.escaped_entry_handle {
+                    return Err(error(
+                        "E0407",
+                        exit.span,
+                        "arm-local EntryHandle cannot escape its concurrent arm",
+                    ));
+                }
                 let op = if matches!(exit.kind, Exit::Yield(_)) {
                     "yield"
                 } else {
@@ -291,6 +319,13 @@ impl<'s> Compiler<'s> {
                         "E0305",
                         exit.span,
                         "revise exit state differs from initial state type",
+                    ));
+                }
+                if value.escaped_entry_handle {
+                    return Err(error(
+                        "E0407",
+                        exit.span,
+                        "arm-local EntryHandle cannot escape its concurrent arm",
                     ));
                 }
                 let op = if matches!(exit.kind, Exit::Continue(_)) {
@@ -351,6 +386,7 @@ impl<'s> Compiler<'s> {
             .iter()
             .map(|arm| (Some(&arm.kind.guard), &arm.kind.body))
             .chain(dispatch.fallback.iter().map(|body| (None, body.as_ref())));
+        let prior_access_count = scope.memory_accesses.len();
         for (index, (guard, body)) in arms.enumerate() {
             if seen.all {
                 return Err(error("E0301", body.span, "unreachable dispatch arm"));
@@ -360,6 +396,8 @@ impl<'s> Compiler<'s> {
             nested.back_edge = None;
             nested.pc = fallthrough;
             nested.dependent_continuation = false;
+            nested.memory_accesses.clear();
+            nested.hook_accesses.clear();
             let guard = match guard {
                 Some(Guard::When(condition)) => {
                     let value =
@@ -399,6 +437,14 @@ impl<'s> Compiler<'s> {
             continuation = continuation.meet(nested.pc);
             dependent |= nested.dependent_continuation;
             spent.extend(nested.spent);
+            if scope.concurrent_depth > 0 {
+                crate::memory::check_read_after_write_in_barrier(
+                    &scope.memory_accesses[..prior_access_count],
+                    &nested.memory_accesses,
+                )?;
+            }
+            scope.memory_accesses.extend(nested.memory_accesses);
+            scope.hook_accesses.extend(nested.hook_accesses);
             wire_arms.push(json!({"body": arm_path, "guard": guard}));
         }
         if (mode != ExitMode::Statement || dispatch.kind == DispatchKind::Match)
@@ -604,9 +650,16 @@ impl<'s> Compiler<'s> {
         let mut bound = Bound::default();
         let mut pc = scope.pc;
         let mut wire_arms = Vec::new();
+        let mut arm_accesses = Vec::new();
+        let mut arm_hook_accesses = Vec::new();
         for arm in arms {
             let arm_path = join(path, arm.kind.name.kind);
             let mut nested = scope.clone();
+            nested.memory_accesses.clear();
+            nested.hook_accesses.clear();
+            nested.deferred_outbox = true;
+            nested.concurrent_depth = scope.concurrent_depth + 1;
+            nested.optional_arm = scope.optional_arm || arm.kind.optional.is_some();
             let (mut value, mut cost) = self.step(&mut nested, &arm_path, &arm.kind.step)?;
             if !value.ty.bindable() {
                 return Err(error(
@@ -615,6 +668,7 @@ impl<'s> Compiler<'s> {
                     "parallel arm cannot export an authority handle",
                 ));
             }
+            value.mark_escaped_entry_handles();
             let grace = arm
                 .kind
                 .optional
@@ -646,7 +700,24 @@ impl<'s> Compiler<'s> {
             // This serial upper bound is valid for any allowed lane schedule.
             bound = bound.add(cost, arm.span)?;
             fields.insert(arm.kind.name.kind.into(), value);
+            arm_accesses.push(nested.memory_accesses);
+            arm_hook_accesses.push(nested.hook_accesses);
             wire_arms.push(json!({"path": arm_path, "grace_ms": grace}));
+        }
+        crate::memory::check_parallel_accesses(&arm_accesses)?;
+        crate::memory::check_parallel_hook_accesses(&arm_accesses, &arm_hook_accesses)?;
+        let prior_access_count = scope.memory_accesses.len();
+        for accesses in arm_accesses {
+            if scope.concurrent_depth > 0 {
+                crate::memory::check_read_after_write_in_barrier(
+                    &scope.memory_accesses[..prior_access_count],
+                    &accesses,
+                )?;
+            }
+            scope.memory_accesses.extend(accesses);
+        }
+        for hooks in arm_hook_accesses {
+            scope.hook_accesses.extend(hooks);
         }
         scope.depend_on(pc);
         scope.spent.extend(spent);
@@ -671,6 +742,13 @@ impl<'s> Compiler<'s> {
                 "E0305",
                 span,
                 "revise initial state must be a record without receipts",
+            ));
+        }
+        if initial.escaped_entry_handle {
+            return Err(error(
+                "E0407",
+                span,
+                "arm-local EntryHandle cannot escape its concurrent arm",
             ));
         }
         let (count, max) =
@@ -724,6 +802,20 @@ impl<'s> Compiler<'s> {
         if max > 0 {
             scope.depend_on(nested.pc);
         }
+        if scope.concurrent_depth > 0 {
+            crate::memory::check_read_after_write_in_barrier(
+                &scope.memory_accesses,
+                &nested.memory_accesses,
+            )?;
+            if max > 1 {
+                crate::memory::check_read_after_write_in_barrier(
+                    &nested.memory_accesses,
+                    &nested.memory_accesses,
+                )?;
+            }
+        }
+        scope.memory_accesses.extend(nested.memory_accesses);
+        scope.hook_accesses.extend(nested.hook_accesses);
         let result = if let Some(value) = value.filter(|_| max > 0) {
             merge_values(Some(initial), value, span)?
         } else {
@@ -812,7 +904,14 @@ impl<'s> Compiler<'s> {
             None
         };
         let selector = source.trust.meet(count.trust);
+        let concurrent = accumulator.is_none() && parallel.unwrap_or(1) > 1;
         let mut nested = loop_scope(scope, selector);
+        nested.memory_accesses.clear();
+        nested.hook_accesses.clear();
+        if concurrent {
+            nested.deferred_outbox = true;
+            nested.concurrent_depth = scope.concurrent_depth + 1;
+        }
         bind(
             &mut nested,
             item,
@@ -861,6 +960,34 @@ impl<'s> Compiler<'s> {
             let (item_type, trust) = value.map_or((Type::Empty, Trust::Top), |v| (v.ty, v.trust));
             Value::new(Type::list(item_type), trust, Json::Null)
         };
+        if concurrent {
+            if value.ty.contains_entry_handle() {
+                return Err(error(
+                    "E0407",
+                    body.span,
+                    "concurrent for_each cannot export an arm-local EntryHandle",
+                ));
+            }
+            crate::memory::check_concurrent_loop_accesses(&nested.memory_accesses)?;
+            crate::memory::check_concurrent_loop_hook_accesses(
+                &nested.memory_accesses,
+                &nested.hook_accesses,
+            )?;
+        }
+        if scope.concurrent_depth > 0 {
+            crate::memory::check_read_after_write_in_barrier(
+                &scope.memory_accesses,
+                &nested.memory_accesses,
+            )?;
+            if !concurrent && max > 1 {
+                crate::memory::check_read_after_write_in_barrier(
+                    &nested.memory_accesses,
+                    &nested.memory_accesses,
+                )?;
+            }
+        }
+        scope.memory_accesses.extend(nested.memory_accesses);
+        scope.hook_accesses.extend(nested.hook_accesses);
         scope.depend_on(if max == 0 { selector } else { nested.pc });
         Ok((
             under_pc(value, scope.pc).reference(path),
@@ -945,6 +1072,8 @@ fn loop_scope(scope: &Scope, selector: Trust) -> Scope {
     nested.loop_depth += 1;
     nested.pc = scope.pc.meet(selector);
     nested.back_edge = None;
+    nested.memory_accesses.clear();
+    nested.hook_accesses.clear();
     nested
 }
 
@@ -979,7 +1108,9 @@ fn merge_values(prior: Option<Value>, value: Value, span: Span) -> Result<Value>
     let ty = unify(&prior.ty, &value.ty)
         .ok_or_else(|| error("E0201", span, "arm result types differ"))?;
     // A join forgets branch-local refinements and recomputes projections from the joined type.
-    Ok(Value::new(ty, prior.trust.meet(value.trust), Json::Null))
+    let mut merged = Value::new(ty, prior.trust.meet(value.trust), Json::Null);
+    merged.escaped_entry_handle = prior.escaped_entry_handle || value.escaped_entry_handle;
+    Ok(merged)
 }
 
 #[derive(Default)]

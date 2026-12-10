@@ -124,6 +124,36 @@ impl Type {
             _ => false,
         }
     }
+
+    pub(crate) fn contains_entry_handle(&self) -> bool {
+        match self {
+            Self::Scalar(name) => name == "EntryHandle",
+            Self::List(item) | Self::Optional(item) => item.contains_entry_handle(),
+            Self::Tuple(items) | Self::Union(items) => {
+                items.iter().any(Self::contains_entry_handle)
+            }
+            Self::Record(fields) | Self::Schema(_, fields) => {
+                fields.values().any(Self::contains_entry_handle)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum KeyProvenance {
+    #[default]
+    None,
+    RunId,
+    FrameKey {
+        concurrent_depth: usize,
+    },
+    RunDisjoint {
+        concurrent_depth: usize,
+    },
+    EntityDisjoint {
+        concurrent_depth: usize,
+    },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -141,6 +171,10 @@ pub struct Value {
     pub(crate) receipt: Option<String>,
     #[serde(skip)]
     pub(crate) traps: bool,
+    #[serde(skip)]
+    pub(crate) key_provenance: KeyProvenance,
+    #[serde(skip)]
+    pub(crate) escaped_entry_handle: bool,
 }
 
 impl Value {
@@ -154,6 +188,17 @@ impl Value {
             range: None,
             receipt: None,
             traps: false,
+            key_provenance: KeyProvenance::None,
+            escaped_entry_handle: false,
+        }
+    }
+
+    pub(crate) fn mark_escaped_entry_handles(&mut self) {
+        if self.ty.contains_entry_handle() {
+            self.escaped_entry_handle = true;
+        }
+        for field in self.fields.values_mut() {
+            field.mark_escaped_entry_handles();
         }
     }
 
@@ -170,6 +215,7 @@ impl Value {
         let expression = json!({"record": fields.iter().map(|(name, value)| (name, &value.expression)).collect::<BTreeMap<_, _>>()});
         let mut value = Self::new(ty, trust, expression);
         value.traps = fields.values().any(|value| value.traps);
+        value.escaped_entry_handle = fields.values().any(|value| value.escaped_entry_handle);
         value.fields = fields;
         value
     }
@@ -250,6 +296,12 @@ impl Bound {
 #[derive(Clone)]
 pub(crate) struct Scope {
     pub values: BTreeMap<String, Value>,
+    pub memories: BTreeMap<String, crate::memory::MemoryBinding>,
+    pub memory_accesses: Vec<crate::memory::MemoryAccess>,
+    pub hook_accesses: Vec<Vec<crate::memory::MemoryAccess>>,
+    pub deferred_outbox: bool,
+    pub concurrent_depth: usize,
+    pub optional_arm: bool,
     pub pc: Trust,
     pub dependent_continuation: bool,
     pub spent: BTreeSet<String>,
@@ -280,6 +332,12 @@ impl Default for Scope {
     fn default() -> Self {
         Self {
             values: BTreeMap::new(),
+            memories: BTreeMap::new(),
+            memory_accesses: Vec::new(),
+            hook_accesses: Vec::new(),
+            deferred_outbox: false,
+            concurrent_depth: 0,
+            optional_arm: false,
             pc: Trust::Top,
             dependent_continuation: false,
             spent: BTreeSet::new(),
@@ -385,8 +443,8 @@ impl Ir {
     }
 
     pub fn check_identity(&mut self) -> std::result::Result<(), String> {
-        if self.schema != "afl/ir@1" || self.afl_version != 1 || self.opt_mode != "none" {
-            return Err("expected afl/ir@1 in identity mode".into());
+        if self.schema != "afl/ir@2" || self.afl_version != 1 || self.opt_mode != "none" {
+            return Err("expected afl/ir@2 in identity mode".into());
         }
         if self.inputs.iter().any(|field| {
             !closed_fields(field, &["name", "type", "range", "within", "default"])
@@ -409,6 +467,7 @@ impl Ir {
                     | "limits"
                     | "outputs"
                     | "context"
+                    | "memory"
                     | "let"
                     | "require"
                     | "escalate"

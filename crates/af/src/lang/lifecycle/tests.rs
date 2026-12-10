@@ -933,6 +933,7 @@ fn show_diff_prints_only_the_exact_verified_patch_bytes() {
                     cumulative_diff_digest: patch_id.clone(),
                     changed_paths: vec!["answer".into()],
                 }),
+                memory_snapshots: Vec::new(),
             },
         },
         &Admission {
@@ -1248,6 +1249,336 @@ protected_paths = []
     let missing_group = f.run(&args, None);
     assert!(!missing_group.status.success());
     assert!(String::from_utf8_lossy(&missing_group.stdout).contains("sec_lead"));
+}
+
+#[test]
+fn provider_adapter_authorizes_and_materializes_read_only_memory_bindings() {
+    use afl_engine::{
+        reducer::execution::{AgentMemoryBinding, Call, Host, capture_memory_snapshots},
+        storage::{EventLogAppend, MemoryScopeKey, RunHeader},
+    };
+    use std::{os::unix::fs::PermissionsExt, sync::atomic::AtomicBool, time::Duration};
+
+    let f = Fixture::new();
+    let harness = f.dir.path().join("dummy-harness");
+    fs::write(&harness, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&harness, fs::Permissions::from_mode(0o755)).unwrap();
+    let secret = f.dir.path().join("signer.key");
+    let keys = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    fs::write(&secret, keys.sk.to_box(None).unwrap().into_string()).unwrap();
+    let public_key = keys.pk.to_box().unwrap().into_string();
+    let bearer = f.dir.path().join("bearer");
+    fs::write(&bearer, "fixture-bearer").unwrap();
+    for file in [&secret, &bearer] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let env = r#"schema = "afl-env/1"
+[runtime]
+max_slew_ppm = 100500
+[providers.fixture]
+backend = "afl-https-inference"
+endpoint = "https://fixture.invalid/inference"
+model = "fixture-model"
+reasoning_effort = "low"
+max_attempt_cost_usd = 0.25
+budget_enforcement = "hard"
+credential_ref = "fixture://afl"
+"#;
+    let workflow = r#"afl 1
+workflow unavailable {
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_wall: 5m
+    max_active_wall: 4m
+    max_cost_usd: 1
+  }
+  memory kv_run : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  memory log_ent : EventLog<Text> {
+    scope: entity("e1")
+    min_trust: VerifiedOp
+  }
+  agent reader {
+    provider: env.fixture
+    read_only: true
+    memory: [kv_run, log_ent]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: ["check memory"]
+    max_tokens: 100
+    on_overflow: fail
+  }
+  step response = agent.run(agent: reader, context: ctx)
+  outputs { value: response.blockers }
+}
+"#;
+    f.write("env.toml", env);
+    f.write("workflow.afl", workflow);
+    f.json(&["pkg", "lock", "workflow.afl"], 0, None);
+    f.write(
+        "policy.toml",
+        "schema = \"afl/policy@9\"\norg_ns = \"org:acme\"\n",
+    );
+    f.write("inputs.json", "{}");
+
+    let args_schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["provider", "context", "model"],
+        "properties": {
+            "provider": {"const": "fixture"},
+            "context": {"type": "object"},
+            "model": {"const": "fixture-model"}
+        }
+    });
+    let result_schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["blockers", "summary"],
+        "properties": {
+            "blockers": {"type": "integer"},
+            "summary": {"type": "string"}
+        }
+    });
+    let schema_id = af_connector::schema_digest(&json!({})).unwrap();
+    let uid = nix::unistd::geteuid().as_raw().to_string();
+    let root_pub = public(&f.root);
+    let host_json = json!({
+        "anchor": {
+            "minimum_serial": 1,
+            "roots": {
+                "threshold": 1,
+                "keys": { "root": root_pub }
+            },
+            "policy_admins": {
+                "threshold": 1,
+                "keys": { "root": root_pub }
+            }
+        },
+        "actors": {
+            (uid): STARTER
+        },
+        "execution": {
+            "clock": {"max_slew_ppm": 100500, "utc_error_ms": 20},
+            "run_ceiling": {"cost_microusd": 250000, "tokens": 120},
+            "providers": {
+                "fixture": {
+                    "harness": {
+                        "executable": harness.canonicalize().unwrap(),
+                        "executable_digest": digest(&fs::read(&harness).unwrap()),
+                        "authority_instance_id": "local-fixture",
+                        "repositories": ["local/example"],
+                        "protocol": af_connector::protocol::Protocol::rc1(schema_id.clone(), schema_id).unwrap(),
+                        "operation": {
+                            "name": "@std/agent@1.run@1",
+                            "args_schema_digest": af_connector::schema_digest(&args_schema).unwrap(),
+                            "args_schema": args_schema,
+                            "effect_class": "inference",
+                            "max_result_bytes": 512
+                        },
+                        "result_schema": result_schema,
+                        "ceiling": {"cost_microusd": 250000, "tokens": 120}
+                    },
+                    "environment_digest": digest(env.as_bytes()),
+                    "endpoint": {
+                        "hostname": "fixture.invalid",
+                        "address": "127.0.0.1",
+                        "port": 443,
+                        "path": "/inference"
+                    },
+                    "credential_ref": "fixture://afl",
+                    "bearer_file": bearer.canonicalize().unwrap(),
+                    "minisign_secret_key": secret.canonicalize().unwrap(),
+                    "minisign_public_key": public_key,
+                    "max_request_bytes": 4096,
+                    "max_response_bytes": 512,
+                    "max_output_tokens": 16,
+                    "hard_cost_cap_microusd": 250000
+                }
+            }
+        }
+    });
+    let host: host::Host = serde_json::from_value(host_json).unwrap();
+    let state_dir = f.dir.path().join("state-mem");
+    fs::create_dir(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let state = State(state_dir);
+
+    let pin = LoadedPin::load(
+        f.dir.path().join("workflow.afl"),
+        f.dir.path().join("env.toml"),
+        f.dir.path().join("trust.toml"),
+        Some(f.dir.path().join("policy.toml")),
+        None,
+        &host,
+        false,
+    )
+    .unwrap_or_else(|e| panic!("LoadedPin::load failed: {}", e.message));
+    let encoded_pin = serde_json::to_vec(&pin.pin).unwrap();
+    let pin_id = digest(&encoded_pin);
+    state.put("pin", &pin_id, &encoded_pin).ok().unwrap();
+    let inputs = Inputs::parse("{}".into()).ok().unwrap();
+    let mut run = pin.context(&pin_id, &inputs, &host, None).ok().unwrap();
+    execution::BoundExecution::bind(&state, &mut run, &pin, &host)
+        .ok()
+        .unwrap();
+
+    let mut store = state.store(true).ok().unwrap();
+    store
+        .record_run(
+            &run.run_id,
+            &RunHeader {
+                pin_digest: run.pin_digest.clone(),
+                bytes: Vec::new(),
+            },
+        )
+        .unwrap();
+    let run_scope = MemoryScopeKey::for_run(&run.run_id).unwrap();
+    let ent_scope = MemoryScopeKey::for_entity("org:acme", br#""e1""#).unwrap();
+    store
+        .memory_kv_put(&run_scope, "kv_run", br#""k1""#, br#""v1""#)
+        .unwrap();
+    store
+        .memory_event_log_append(&EventLogAppend {
+            run_id: &run.run_id,
+            scope: &ent_scope,
+            memory_name: "log_ent",
+            idempotency_key: "ev-1",
+            join_barrier_epoch: 0,
+            canonical_frame_key: &FrameKey::new("fk1:/step").unwrap(),
+            local_seq: 0,
+            payload: br#""audit-entry""#,
+        })
+        .unwrap();
+
+    let bound = execution::BoundExecution::open(&state, &run)
+        .ok()
+        .unwrap()
+        .expect("bound execution");
+    let runtime = bound.runtime(&state, &host, &pin, &run, None).ok().unwrap();
+    let provider_pin = &bound.policy().providers["fixture"];
+    let frame = FrameKey::new("fk1:/response").unwrap();
+    let cancel = AtomicBool::new(false);
+    let base_args = json!({
+        "provider": "fixture",
+        "model": "fixture-model",
+        "context": {
+            "include": ["check memory"],
+            "mounts": {},
+            "max_tokens": 100
+        }
+    });
+    let bindings = vec![
+        AgentMemoryBinding {
+            name: "kv_run".into(),
+            scope_key: run_scope.as_str().into(),
+            kind: "key_value".into(),
+            min_trust: "TaskOutput".into(),
+            read_only: true,
+        },
+        AgentMemoryBinding {
+            name: "log_ent".into(),
+            scope_key: ent_scope.as_str().into(),
+            kind: "event_log".into(),
+            min_trust: "VerifiedOp".into(),
+            read_only: true,
+        },
+    ];
+    let snapshots_v1 = capture_memory_snapshots(&store, &bindings, 4096).unwrap();
+    let result_type = json!({"kind": "schema", "value": ["@std/agent@1/ReviewReport"]});
+    let call = Call {
+        frame: &frame,
+        operation: "@std/agent@1.run@1",
+        arguments: &base_args,
+        provider: Some("fixture"),
+        pin: provider_pin,
+        timeout: Duration::from_secs(60),
+        tools: &[],
+        memory_bindings: bindings.clone(),
+        memory_snapshots: snapshots_v1.clone(),
+        read_only: true,
+        result_type: &result_type,
+        cancellation: &cancel,
+    };
+
+    // Installed Runtime / ProviderAdapter authorizes read-only durable memory bindings.
+    assert!(runtime.authorize(&run, &call).is_ok());
+
+    // Writable memory binding is rejected fail-closed.
+    let mut writable_bindings = bindings.clone();
+    writable_bindings[0].read_only = false;
+    let writable_call = Call {
+        memory_bindings: writable_bindings,
+        ..call
+    };
+    assert!(runtime.authorize(&run, &writable_call).is_err());
+
+    // Materialized read-only snapshot is rendered strictly from already-captured snapshots.
+    let adapter = runtime.provider_adapter("fixture").unwrap();
+    let mut args_v1 = base_args.clone();
+    let call_v1 = Call {
+        memory_bindings: bindings.clone(),
+        memory_snapshots: snapshots_v1.clone(),
+        ..writable_call
+    };
+    adapter
+        .materialize_memory_context(&call_v1, &mut args_v1)
+        .unwrap();
+    let include_v1 = args_v1["context"]["include"].as_array().unwrap();
+    assert_eq!(include_v1.len(), 3);
+    assert!(include_v1[1].as_str().unwrap().contains("\"key\":\"k1\""));
+    assert!(include_v1[1].as_str().unwrap().contains("\"value\":\"v1\""));
+    assert!(
+        include_v1[2]
+            .as_str()
+            .unwrap()
+            .contains("\"payload\":\"audit-entry\"")
+    );
+    let digest_v1 = af_connector::schema_digest(&args_v1).unwrap();
+
+    // Mutating live SQLite does NOT change what ProviderAdapter materializes for call_v1.
+    store
+        .memory_kv_put(&run_scope, "kv_run", br#""k1""#, br#""v2""#)
+        .unwrap();
+    let mut args_v1_replay = base_args.clone();
+    adapter
+        .materialize_memory_context(&call_v1, &mut args_v1_replay)
+        .unwrap();
+    assert_eq!(
+        af_connector::schema_digest(&args_v1_replay).unwrap(),
+        digest_v1
+    );
+
+    // Missing or tampered snapshots fail closed.
+    let missing_snap_call = Call {
+        memory_snapshots: Vec::new(),
+        ..call_v1
+    };
+    assert!(
+        adapter
+            .materialize_memory_context(&missing_snap_call, &mut base_args.clone())
+            .is_err()
+    );
+
+    // Fresh pre-reservation capture observes the new "v2" state and produces a new digest.
+    let snapshots_v2 = capture_memory_snapshots(&store, &bindings, 4096).unwrap();
+    let call_v2 = Call {
+        memory_snapshots: snapshots_v2,
+        ..missing_snap_call
+    };
+    let mut args_v2 = base_args.clone();
+    adapter
+        .materialize_memory_context(&call_v2, &mut args_v2)
+        .unwrap();
+    let digest_v2 = af_connector::schema_digest(&args_v2).unwrap();
+    assert_ne!(digest_v1, digest_v2);
 }
 
 #[cfg(target_os = "linux")]

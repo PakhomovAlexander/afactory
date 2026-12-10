@@ -4,9 +4,15 @@
 //! a conservative host time for expiry checks. The approval module authenticates
 //! decisions before they can reach the atomic reservation transaction.
 
+mod memory;
 mod path;
 mod schema;
 mod wal;
+
+pub use memory::{
+    BarrierEventAppend, BarrierKvPut, BarrierOutbox, CasPutRequest, CasPutResult, EventLogAppend,
+    EventLogAppendResult, EventLogEntry, KvEntry, MemoryScopeKey,
+};
 
 #[cfg(test)]
 mod tests;
@@ -16,7 +22,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{io, path::Path};
 
 /// On-disk format identity.
-pub const STORE_ID: &str = "afl/store@20";
+pub const STORE_ID: &str = "afl/store@23";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -24,11 +30,13 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("AFL attempt exceeds the pinned run reservation")]
     Budget,
+    #[error("memory snapshot exceeds byte budget")]
+    BudgetExceeded,
     #[error("Store path or SQLite sidecar already exists")]
     AlreadyExists,
     #[error("expected a private Store owned by the current user")]
     NotPrivate,
-    #[error("unrecognized or malformed afl/store@20 database")]
+    #[error("unrecognized or malformed afl/store@23 database")]
     Unrecognized,
     #[error("invalid {0}")]
     Invalid(&'static str),
@@ -49,7 +57,7 @@ pub enum Error {
 }
 
 /// Run-independent spelling produced by the reducer for a structural frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FrameKey(String);
 
 impl FrameKey {

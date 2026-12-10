@@ -307,6 +307,7 @@ impl Binding<'_> {
                 cumulative_diff_digest: git.diff_digest.clone(),
                 changed_paths: git.changed_paths.clone(),
             }),
+            memory_snapshots: Vec::new(),
         })
     }
 }

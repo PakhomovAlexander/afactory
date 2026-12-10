@@ -10,7 +10,7 @@ const MISSING: &str = include_str!("../../../afl-ir/tests/fixtures/missing-autho
 fn frozen_workflows_reach_the_public_stage_one_boundary() {
     let dir = tempfile::tempdir().unwrap();
     let diagnostics = validator("afl-diagnostics-v1.json");
-    let compilation = validator("afl-compilation-v2.json");
+    let compilation = validator("afl-compilation-v3.json");
     for (name, source, supported) in [
         (
             "af-dev-issue",
@@ -340,10 +340,10 @@ fn check_and_compile_quickstart_are_offline() {
     let fresh = tempfile::tempdir().unwrap();
     std::fs::write(fresh.path().join("quick.ir.json"), &compile.stdout).unwrap();
     let compile: Value = serde_json::from_str(&out(&compile)).unwrap();
-    valid(&validator("afl-compilation-v2.json"), &compile);
-    valid(&validator("afl-ir-v1.json"), &compile["ir"]);
+    valid(&validator("afl-compilation-v3.json"), &compile);
+    valid(&validator("afl-ir-v2.json"), &compile["ir"]);
     valid(&validator("afl-sourcemap-v1.json"), &compile["source_map"]);
-    assert_eq!(compile["ir"]["schema"], "afl/ir@1");
+    assert_eq!(compile["ir"]["schema"], "afl/ir@2");
     assert_eq!(
         compile["source_map"]["source_digest"],
         check["source_digest"]
@@ -680,7 +680,7 @@ native_deps_cas = []
     success(check());
     let compiled = success(lang(root, &["compile", "workflow/quick.afl"]));
     let compiled: Value = serde_json::from_str(&compiled).unwrap();
-    let schema = validator("afl-compilation-v2.json");
+    let schema = validator("afl-compilation-v3.json");
     valid(&schema, &compiled);
     let portable = tempfile::tempdir().unwrap();
     let detached = portable.path().join("quick.ir.json");
@@ -717,16 +717,18 @@ native_deps_cas = []
             "closed form",
         );
     }
-    let mut old = compiled.clone();
-    old["schema"] = "afl/compilation@1".into();
-    assert!(!schema.is_valid(&old));
-    write_portable(&old);
-    for verb in ["check", "validate"] {
-        refuses(
-            lang(portable.path(), &[verb, "quick.ir.json"]),
-            1,
-            "expected afl/compilation@2",
-        );
+    for legacy in ["afl/compilation@1", "afl/compilation@2"] {
+        let mut old = compiled.clone();
+        old["schema"] = legacy.into();
+        assert!(!schema.is_valid(&old));
+        write_portable(&old);
+        for verb in ["check", "validate"] {
+            refuses(
+                lang(portable.path(), &[verb, "quick.ir.json"]),
+                1,
+                "expected afl/compilation@3",
+            );
+        }
     }
     for (document, message) in [
         (missing, "missing embedded package file"),
@@ -1211,7 +1213,7 @@ fn compiled_review_merges_reserve_reconciliation_in_gate6() {
             &["compile", "review.afl", "--json"],
         )))
         .unwrap();
-        valid(&validator("afl-compilation-v2.json"), &artifact);
+        valid(&validator("afl-compilation-v3.json"), &artifact);
         artifact
     };
     let bound = |artifact: &Value, reconcile_ms| {
@@ -3293,7 +3295,7 @@ fn pure_workflow_without_limits_compiles_and_simulates() {
     std::fs::write(root.join("pure.afl"), source).unwrap();
     let compiled: Value =
         serde_json::from_str(&success(lang(root, &["compile", "pure.afl"]))).unwrap();
-    valid(&validator("afl-compilation-v2.json"), &compiled);
+    valid(&validator("afl-compilation-v3.json"), &compiled);
     assert!(
         compiled["ir"]["opcodes"]
             .as_array()
@@ -3704,7 +3706,7 @@ fn signed_policy_binds_each_mutation_to_protected_patterns_and_required_groups()
         std::fs::write(root.join("fixture.ir.json"), &encoded).unwrap();
         success(run("check", "fixture.ir.json"));
         let document: Value = serde_json::from_str(&encoded).unwrap();
-        valid(&validator("afl-compilation-v2.json"), &document);
+        valid(&validator("afl-compilation-v3.json"), &document);
         let ir = afl_ir::Ir::parse_identity(&document["ir"].to_string()).unwrap();
         let mut ops = ir.opcodes.into_iter();
         let vote = ops.find(|op| op.op == "decide").unwrap();
@@ -4477,7 +4479,7 @@ fn compile_and_simulate_values(source: &str, inputs: Value, expected: Value) {
     std::fs::write(root.join("values.afl"), source).unwrap();
     let compilation: Value =
         serde_json::from_str(&success(lang(root, &["compile", "values.afl"]))).unwrap();
-    valid(&validator("afl-compilation-v2.json"), &compilation);
+    valid(&validator("afl-compilation-v3.json"), &compilation);
 
     let mut suite = simulated_call_suite(
         "values.afl",
@@ -4776,7 +4778,7 @@ workflow urls {
     .unwrap();
     let output = lang(root, &["compile", "urls.afl", "--json"]);
     let compilation: Value = serde_json::from_str(&success(output)).unwrap();
-    valid(&validator("afl-compilation-v2.json"), &compilation);
+    valid(&validator("afl-compilation-v3.json"), &compilation);
     for (url, allowed) in [
         ("https://data.example/etl/daily/file.parquet", true),
         ("https://other.example/etl/file.parquet", false),
@@ -5136,7 +5138,7 @@ workflow exhaustion {
         std::fs::write(root.join("revise.afl"), source.replace("ACTION", action)).unwrap();
         let compilation: Value =
             serde_json::from_str(&success(lang(root, &["compile", "revise.afl"]))).unwrap();
-        valid(&validator("afl-compilation-v2.json"), &compilation);
+        valid(&validator("afl-compilation-v3.json"), &compilation);
         for early in [false, true] {
             let (status, outputs, detail) = if early {
                 ("succeeded", json!({"result": 7}), None)
@@ -5198,7 +5200,7 @@ workflow optional_yield {
     std::fs::write(root.join("items.afl"), source).unwrap();
     let compilation: Value =
         serde_json::from_str(&success(lang(root, &["compile", "items.afl"]))).unwrap();
-    valid(&validator("afl-compilation-v2.json"), &compilation);
+    valid(&validator("afl-compilation-v3.json"), &compilation);
     assert_eq!(
         compilation["ir"]["outputs"][0]["value"]["ty"],
         json!({"kind": "list", "value": {"kind": "empty"}})
@@ -5746,7 +5748,7 @@ workflow spend {{
         "quorum: 2 of policy.owners, expires: 7ms, max_pauses: 2",
     );
     let compiled: Value = serde_json::from_str(&success(two_pauses)).unwrap();
-    valid(&validator("afl-compilation-v2.json"), &compiled);
+    valid(&validator("afl-compilation-v3.json"), &compiled);
     let limits = compiled["ir"]["opcodes"]
         .as_array()
         .unwrap()

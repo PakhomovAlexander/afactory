@@ -6,6 +6,7 @@ mod decision;
 mod effects;
 pub mod execution;
 mod expression;
+mod memory;
 mod review;
 
 use std::collections::BTreeMap;
@@ -17,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     approval,
-    storage::{self, DecisionKey, FrameKey, RunHeader, Store},
+    storage::{self, BarrierOutbox, DecisionKey, FrameKey, RunHeader, Store},
 };
 use expression::{array, boolean};
 
@@ -121,7 +122,7 @@ impl Program {
         let mut state = self.bind_with_env(inputs, policy, env)?;
         state.values.insert(
             "run".into(),
-            json!({"started_by": run.started_by, "requested_by": run.on_behalf_of}),
+            json!({"id": run_id, "started_by": run.started_by, "requested_by": run.on_behalf_of}),
         );
         state.values.insert(
             "$owners".into(),
@@ -223,6 +224,17 @@ impl Program {
                 return Err(Error::Invalid("--policy required for policy owner groups"));
             }
             visit(&opcode.operands, policy, env)?;
+            if opcode.op == "memory"
+                && opcode.operands["scope"]["kind"].as_str() == Some("entity")
+                && policy
+                    .get("org_ns")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+            {
+                return Err(Error::Invalid(
+                    "entity-scoped memory requires non-empty policy.org_ns tenant identity",
+                ));
+            }
         }
         for input in &self.ir.inputs {
             visit(input, policy, env)?;
@@ -270,6 +282,10 @@ impl Program {
         admission: Option<&approval::Admission<'_>>,
         execution: Option<execution::Execution<'_>>,
     ) -> Result<Outcome> {
+        state
+            .values
+            .entry("run".into())
+            .or_insert_with(|| json!({"id": run_id}));
         let ops: Vec<_> = self
             .ir
             .opcodes
@@ -287,6 +303,8 @@ impl Program {
             admission,
             cleanups: Vec::new(),
             decision_hooks: Vec::new(),
+            barriers: Vec::new(),
+            pending_barrier_commit: None,
         });
         let result = Reducer.block(&ops, "", &mut state, &mut journal);
         let control = match result {
@@ -449,9 +467,55 @@ enum Control {
 struct Checkpoint {
     schema: String,
     control: Control,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deferred_writes: Option<crate::storage::BarrierOutbox>,
 }
 
-const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@1";
+const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@2";
+
+struct BarrierScope {
+    epoch: u64,
+    next_seq: u64,
+    outbox: BarrierOutbox,
+}
+
+impl BarrierScope {
+    fn new(epoch: u64) -> Self {
+        Self {
+            epoch,
+            next_seq: 0,
+            outbox: BarrierOutbox::default(),
+        }
+    }
+
+    fn new_nested(parent: &Self) -> Self {
+        Self {
+            epoch: parent.epoch,
+            next_seq: parent.next_seq,
+            outbox: BarrierOutbox::default(),
+        }
+    }
+
+    fn next_local_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
+    }
+
+    /// Restores or promotes deferred writes verbatim without mutating their
+    /// original `local_seq` or `join_barrier_epoch`, preserving `EntryHandle`
+    /// identity across checkpoint replay and nested barrier promotion.
+    fn restore_outbox(&mut self, outbox: BarrierOutbox) {
+        for put in outbox.kv_puts {
+            self.next_seq = self.next_seq.max(put.local_seq.saturating_add(1));
+            self.outbox.kv_puts.push(put);
+        }
+        for append in outbox.event_appends {
+            self.next_seq = self.next_seq.max(append.local_seq.saturating_add(1));
+            self.outbox.event_appends.push(append);
+        }
+    }
+}
 
 struct Journal<'a, 'host> {
     store: &'a mut Store,
@@ -460,6 +524,8 @@ struct Journal<'a, 'host> {
     execution: Option<execution::Execution<'host>>,
     cleanups: Vec<(String, State)>,
     decision_hooks: Vec<(String, State)>,
+    barriers: Vec<BarrierScope>,
+    pending_barrier_commit: Option<crate::storage::BarrierOutbox>,
 }
 
 #[derive(Clone, Copy)]
@@ -547,28 +613,62 @@ impl Reducer {
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let key = state.frame(step.path)?;
-        if let Some(journal) = journal.as_ref()
+        if let Some(journal) = journal.as_mut()
             && let Some(bytes) = journal.store.checkpoint(journal.run_id, &key)?
         {
             let checkpoint: Checkpoint = serde_json::from_slice(&bytes)?;
             if checkpoint.schema != CHECKPOINT_SCHEMA {
                 return Err(Error::Invalid("checkpoint schema"));
             }
+            if let (Some(outbox), Some(barrier)) =
+                (checkpoint.deferred_writes, journal.barriers.last_mut())
+            {
+                barrier.restore_outbox(outbox);
+            }
             return Ok(checkpoint.control);
         }
+        let barrier_snapshot = journal
+            .as_ref()
+            .and_then(|j| j.barriers.last())
+            .map(|b| (b.outbox.kv_puts.len(), b.outbox.event_appends.len()));
         let mut state = state.clone();
         state.path = step.path.into();
         let control = self.step(ops, step, &mut state, journal)?;
         if let Some(journal) = journal {
+            let deferred_writes = if let (Some((kv_before, ev_before)), Some(barrier)) =
+                (barrier_snapshot, journal.barriers.last())
+            {
+                let kv_puts = barrier.outbox.kv_puts[kv_before..].to_vec();
+                let event_appends = barrier.outbox.event_appends[ev_before..].to_vec();
+                if kv_puts.is_empty() && event_appends.is_empty() {
+                    None
+                } else {
+                    Some(crate::storage::BarrierOutbox {
+                        kv_puts,
+                        event_appends,
+                    })
+                }
+            } else {
+                None
+            };
             let checkpoint = Checkpoint {
                 schema: CHECKPOINT_SCHEMA.into(),
                 control,
+                deferred_writes,
             };
-            journal.store.record_checkpoint(
-                journal.run_id,
-                &key,
-                &serde_json::to_vec(&checkpoint)?,
-            )?;
+            let bytes = serde_json::to_vec(&checkpoint)?;
+            if let Some(outbox) = journal.pending_barrier_commit.take() {
+                journal.store.commit_memory_barrier_with_checkpoint(
+                    &outbox,
+                    journal.run_id,
+                    &key,
+                    &bytes,
+                )?;
+            } else {
+                journal
+                    .store
+                    .record_checkpoint(journal.run_id, &key, &bytes)?;
+            }
             return Ok(checkpoint.control);
         }
         Ok(control)
@@ -589,6 +689,7 @@ impl Reducer {
         let expression = || self.eval(&args["expression"], state);
         Ok(match opcode {
             "policy" | "limits" => Control::Next,
+            "memory" => self.memory_decl(args, state, journal)?,
             "let" => Control::Bind(expression()?),
             "context" if journal.as_ref().is_some_and(|j| j.execution.is_some()) => {
                 Control::Bind(self.context(args, state)?)
@@ -624,32 +725,77 @@ impl Reducer {
             "branch" | "match" => bind_emit(self.dispatch(ops, args, state, journal)?),
             "parallel" => {
                 let mut results = serde_json::Map::new();
-                for arm in array(&args["arms"])? {
-                    let arm_path = string(&arm["path"])?;
-                    let arm_step = ops
-                        .iter()
-                        .find(|op| op.path == arm_path)
-                        .ok_or(Error::Invalid("parallel arm"))?;
-                    let outcome = self.frame(ops, *arm_step, state, journal)?;
-                    match outcome {
-                        Control::Bind(value) => {
-                            let name = arm_path
-                                .rsplit('/')
-                                .next()
-                                .ok_or(Error::Invalid("arm name"))?;
-                            let value = if arm["grace_ms"].is_null() {
-                                value
-                            } else {
-                                json!({"some": value})
-                            };
-                            results.insert(name.into(), value);
+                let pushed_barrier = if let Some(journal) = journal.as_mut() {
+                    let scope = if let Some(parent) = journal.barriers.last() {
+                        BarrierScope::new_nested(parent)
+                    } else {
+                        let barrier_frame = state.frame(path)?;
+                        let epoch = journal
+                            .store
+                            .allocate_barrier_epoch(journal.run_id, &barrier_frame)?;
+                        BarrierScope::new(epoch)
+                    };
+                    journal.barriers.push(scope);
+                    true
+                } else {
+                    false
+                };
+                let arms_result: Result<std::result::Result<(), Control>> = (|| {
+                    for arm in array(&args["arms"])? {
+                        let arm_path = string(&arm["path"])?;
+                        let arm_step = ops
+                            .iter()
+                            .find(|op| op.path == arm_path)
+                            .ok_or(Error::Invalid("parallel arm"))?;
+                        let outcome = self.frame(ops, *arm_step, state, journal)?;
+                        match outcome {
+                            Control::Bind(value) => {
+                                let name = arm_path
+                                    .rsplit('/')
+                                    .next()
+                                    .ok_or(Error::Invalid("arm name"))?;
+                                let value = if arm["grace_ms"].is_null() {
+                                    value
+                                } else {
+                                    json!({"some": value})
+                                };
+                                results.insert(name.into(), value);
+                            }
+                            exit => return Ok(Err(exit)),
                         }
-                        exit => return Ok(exit),
                     }
+                    Ok(Ok(()))
+                })();
+                let barrier = if pushed_barrier {
+                    journal.as_mut().and_then(|j| j.barriers.pop())
+                } else {
+                    None
+                };
+                match arms_result? {
+                    Ok(()) => {
+                        if let (Some(barrier), Some(journal)) = (barrier, journal.as_mut()) {
+                            if let Some(parent) = journal.barriers.last_mut() {
+                                parent.restore_outbox(barrier.outbox);
+                            } else if !barrier.outbox.kv_puts.is_empty()
+                                || !barrier.outbox.event_appends.is_empty()
+                            {
+                                journal.pending_barrier_commit = Some(barrier.outbox);
+                            }
+                        }
+                        Control::Bind(Value::Object(results))
+                    }
+                    Err(exit) => return Ok(exit),
                 }
-                Control::Bind(Value::Object(results))
             }
+            "for_each" => self.for_each(ops, path, args, state, journal)?,
             "revise" => self.revise(ops, path, args, state, journal)?,
+            "call"
+                if args["operation"]
+                    .as_str()
+                    .is_some_and(|op| op.starts_with("@std/memory@1.")) =>
+            {
+                return self.memory_op(step, state, journal);
+            }
             "call" => return self.effect(ops, step, state, journal),
             "decide" if args["consumer_binding"].is_null() => {
                 self.structural_decision(ops, step, state, journal)?
@@ -733,6 +879,85 @@ impl Reducer {
         match string(&args["on_exhaust"])? {
             "emit_state" => Ok(Control::Bind(value)),
             action => failure_exit(action, "revise iteration bound exhausted"),
+        }
+    }
+
+    fn for_each(
+        &self,
+        ops: &[Step<'_>],
+        path: &str,
+        args: &Value,
+        state: &State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
+        let items_val = self.eval(&args["source"]["expression"], state)?;
+        let items = items_val
+            .as_array()
+            .ok_or(Error::Invalid("for_each source"))?;
+        let max_items = self.eval(&args["max_items"]["expression"], state)?;
+        let max_items = max_items
+            .as_u64()
+            .filter(|count| {
+                args["upper_bound"]
+                    .as_u64()
+                    .is_some_and(|max| *count <= max)
+            })
+            .ok_or(Error::Invalid("for_each max_items bound"))?;
+        if (items.len() as u64) > max_items {
+            return Err(Error::Invalid("for_each source exceeds max_items"));
+        }
+        let concurrent = args["parallel"].as_u64().unwrap_or(1) > 1;
+        let pushed_barrier = if concurrent && let Some(journal) = journal.as_mut() {
+            let scope = if let Some(parent) = journal.barriers.last() {
+                BarrierScope::new_nested(parent)
+            } else {
+                let barrier_frame = state.frame(path)?;
+                let epoch = journal
+                    .store
+                    .allocate_barrier_epoch(journal.run_id, &barrier_frame)?;
+                BarrierScope::new(epoch)
+            };
+            journal.barriers.push(scope);
+            true
+        } else {
+            false
+        };
+        let mut results = Vec::with_capacity(items.len());
+        let loop_result: Result<std::result::Result<(), Control>> = (|| {
+            for (idx, item) in items.iter().enumerate() {
+                let mut nested = state.clone();
+                nested.epochs.push((path.into(), idx as u64));
+                nested.values.insert(format!("{path}/$item"), item.clone());
+                match self.block(ops, path, &mut nested, journal)? {
+                    Control::Emit(val) => results.push(val),
+                    Control::Next => {}
+                    exit @ (Control::Cancelled(_) | Control::Escalated(_)) => {
+                        return Ok(Err(exit));
+                    }
+                    _ => return Err(Error::Invalid("for_each exit")),
+                }
+            }
+            Ok(Ok(()))
+        })();
+        let barrier = if pushed_barrier {
+            journal.as_mut().and_then(|j| j.barriers.pop())
+        } else {
+            None
+        };
+        match loop_result? {
+            Ok(()) => {
+                if let (Some(barrier), Some(journal)) = (barrier, journal.as_mut()) {
+                    if let Some(parent) = journal.barriers.last_mut() {
+                        parent.restore_outbox(barrier.outbox);
+                    } else if !barrier.outbox.kv_puts.is_empty()
+                        || !barrier.outbox.event_appends.is_empty()
+                    {
+                        journal.pending_barrier_commit = Some(barrier.outbox);
+                    }
+                }
+                Ok(Control::Bind(Value::Array(results)))
+            }
+            Err(exit) => Ok(exit),
         }
     }
 }

@@ -64,7 +64,7 @@ fn checkpoints_each_iteration_and_resumes_exact_bindings_in_another_process() {
             .unwrap()
             .unwrap_or_else(|| panic!("missing frame {path}"));
         validate(
-            include_str!("../../../schemas/afl-structural-checkpoint-v1.json"),
+            include_str!("../../../schemas/afl-structural-checkpoint-v2.json"),
             &checkpoint,
         );
     }
@@ -186,4 +186,99 @@ workflow notifications {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn refuses_structural_checkpoint_v1_and_replays_v2_with_deferred_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(
+        dir.path(),
+        r#"afl 1
+workflow parallel_mem {
+  limits { max_wall: 5m, max_active_wall: 5m }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step par = parallel(max_concurrency: 2, fail_fast: true) {
+    a: call kv.put(key: frame_key(), value: "va", timeout: 1m)
+    b: call log.append_entry(idempotency_key: frame_key(), entry: "eb", timeout: 1m)
+  }
+  step hist = call log.recent(limit: 5, timeout: 1m)
+  outputs {
+    summary: hist.summary
+  }
+}
+"#,
+    );
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+
+    // 1. Run to completion and validate @2 checkpoints (including deferred_writes).
+    let outcome = program
+        .start(&mut store, "run-v2", &json!({}), &json!({}))
+        .unwrap();
+    assert_eq!(outcome, Outcome::Succeeded(json!({"summary": "#1:\"eb\""})));
+
+    let arm_a = store
+        .checkpoint("run-v2", &FrameKey::new("fk1:par/a").unwrap())
+        .unwrap()
+        .expect("arm a checkpoint");
+    validate(
+        include_str!("../../../schemas/afl-structural-checkpoint-v2.json"),
+        &arm_a,
+    );
+    let arm_a_json: serde_json::Value = serde_json::from_slice(&arm_a).unwrap();
+    assert_eq!(arm_a_json["schema"], "afl/structural-checkpoint@2");
+    assert_eq!(
+        arm_a_json["deferred_writes"]["kv_puts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let arm_b = store
+        .checkpoint("run-v2", &FrameKey::new("fk1:par/b").unwrap())
+        .unwrap()
+        .expect("arm b checkpoint");
+    validate(
+        include_str!("../../../schemas/afl-structural-checkpoint-v2.json"),
+        &arm_b,
+    );
+    let arm_b_json: serde_json::Value = serde_json::from_slice(&arm_b).unwrap();
+    assert_eq!(arm_b_json["schema"], "afl/structural-checkpoint@2");
+    assert_eq!(
+        arm_b_json["deferred_writes"]["event_appends"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Replaying the completed @2 run succeeds deterministically.
+    assert_eq!(
+        program.resume(&mut store, "run-v2").unwrap(),
+        Outcome::Succeeded(json!({"summary": "#1:\"eb\""}))
+    );
+
+    // 2. Fail closed on a legacy `afl/structural-checkpoint@1` persisted checkpoint.
+    let header = store.run("run-v2").unwrap().unwrap();
+    store.record_run("run-v1", &header).unwrap();
+    let legacy_v1 = serde_json::to_vec(&json!({
+        "schema": "afl/structural-checkpoint@1",
+        "control": { "transition": "next" }
+    }))
+    .unwrap();
+    store
+        .record_checkpoint("run-v1", &FrameKey::new("fk1:kv").unwrap(), &legacy_v1)
+        .unwrap();
+    assert!(matches!(
+        program.resume(&mut store, "run-v1"),
+        Err(Error::Invalid("checkpoint schema"))
+    ));
 }

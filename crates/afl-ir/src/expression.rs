@@ -5,7 +5,7 @@ use serde_json::{Value as Json, json};
 
 use crate::catalog;
 use crate::compiler::{Compiler, decode, expect, magnitude, properties};
-use crate::model::Scope;
+use crate::model::{KeyProvenance, Scope};
 use crate::{Result, Trust, Type, Value, error};
 
 impl<'s> Compiler<'s> {
@@ -15,6 +15,13 @@ impl<'s> Compiler<'s> {
         let mut value = self.name(scope, first)?;
         for member in parts {
             value = self.member(value, member)?;
+        }
+        if value.escaped_entry_handle {
+            return Err(error(
+                "E0407",
+                path.span,
+                "arm-local EntryHandle cannot escape its concurrent arm",
+            ));
         }
         Ok(value)
     }
@@ -27,6 +34,10 @@ impl<'s> Compiler<'s> {
         match name.kind {
             "policy" | "env" => {}
             "run" => {
+                let mut run_id =
+                    Value::new(Type::scalar("Identifier"), Trust::VerifiedOp, Json::Null);
+                run_id.key_provenance = KeyProvenance::RunId;
+                fields.insert("id".into(), run_id);
                 for name in ["started_by", "requested_by"] {
                     fields.insert(
                         name.into(),
@@ -91,6 +102,7 @@ impl<'s> Compiler<'s> {
             json!({"member": [base.expression, json!(member.kind)]}),
         );
         value.traps = base.traps;
+        value.escaped_entry_handle = base.escaped_entry_handle && value.ty.contains_entry_handle();
         Ok(value)
     }
 
@@ -100,6 +112,13 @@ impl<'s> Compiler<'s> {
         let mut fields = BTreeMap::new();
         for prop in props {
             let value = self.expr(scope, &prop.kind.value)?;
+            if value.escaped_entry_handle {
+                return Err(error(
+                    "E0407",
+                    prop.span,
+                    "arm-local EntryHandle cannot escape its concurrent arm",
+                ));
+            }
             fields.insert(prop.kind.name.kind.into(), value);
         }
         Ok(Value::record(fields))
@@ -112,6 +131,13 @@ impl<'s> Compiler<'s> {
         ty: &Type,
     ) -> Result<Value> {
         let mut value = self.expr(scope, expression)?;
+        if value.escaped_entry_handle {
+            return Err(error(
+                "E0407",
+                expression.span,
+                "arm-local EntryHandle cannot escape its concurrent arm",
+            ));
+        }
         // Domain literals compile with a typed decoder; validation happens before use.
         if let (Type::Scalar(domain), Some(text)) = (ty, value.expression["literal"].as_str())
             && string_domain(domain)
@@ -174,7 +200,17 @@ impl<'s> Compiler<'s> {
             ExpressionKind::Tuple(items) | ExpressionKind::List(items) => {
                 let values = items
                     .iter()
-                    .map(|item| self.expr(scope, item))
+                    .map(|item| {
+                        let value = self.expr(scope, item)?;
+                        if value.escaped_entry_handle {
+                            return Err(error(
+                                "E0407",
+                                item.span,
+                                "arm-local EntryHandle cannot escape its concurrent arm",
+                            ));
+                        }
+                        Ok(value)
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 let tuple = matches!(expression.kind, ExpressionKind::Tuple(_));
                 let ty = if tuple {
@@ -189,18 +225,48 @@ impl<'s> Compiler<'s> {
                     Type::list(ty)
                 };
                 let mut result = aggregate(&values, ty);
+                if tuple {
+                    result.key_provenance = match values.as_slice() {
+                        [first, ..] => match first.key_provenance {
+                            KeyProvenance::FrameKey { concurrent_depth } => {
+                                KeyProvenance::RunDisjoint { concurrent_depth }
+                            }
+                            KeyProvenance::RunId => match values.get(1).map(|v| v.key_provenance) {
+                                Some(KeyProvenance::FrameKey { concurrent_depth }) => {
+                                    KeyProvenance::EntityDisjoint { concurrent_depth }
+                                }
+                                _ => KeyProvenance::None,
+                            },
+                            _ => KeyProvenance::None,
+                        },
+                        _ => KeyProvenance::None,
+                    };
+                }
                 result.expression = json!({(if tuple {"tuple"} else {"list"}): values.iter().map(|v| &v.expression).collect::<Vec<_>>()});
                 result
             }
             ExpressionKind::Record(props) => self.record(scope, props)?,
             ExpressionKind::Intrinsic { name, argument } => match (name.kind, argument) {
-                ("frame_key", None) => Value::new(
-                    Type::scalar("Identifier"),
-                    Trust::VerifiedOp,
-                    json!({"frame_key": true}),
-                ),
+                ("frame_key", None) => {
+                    let mut value = Value::new(
+                        Type::scalar("Identifier"),
+                        Trust::VerifiedOp,
+                        json!({"frame_key": true}),
+                    );
+                    value.key_provenance = KeyProvenance::FrameKey {
+                        concurrent_depth: scope.concurrent_depth,
+                    };
+                    value
+                }
                 ("some", Some(inner)) => {
                     let inner = self.expr(scope, inner)?;
+                    if inner.escaped_entry_handle {
+                        return Err(error(
+                            "E0407",
+                            span,
+                            "arm-local EntryHandle cannot escape its concurrent arm",
+                        ));
+                    }
                     let mut result = Value::new(
                         Type::Optional(Box::new(inner.ty)),
                         inner.trust,
@@ -284,6 +350,8 @@ impl<'s> Compiler<'s> {
                                 json!({"tuple_index": [value.expression, json!(n)]}),
                             );
                             item.traps = value.traps;
+                            item.escaped_entry_handle =
+                                value.escaped_entry_handle && item.ty.contains_entry_handle();
                             item
                         }
                         Postfix::Index(index) => {
@@ -301,6 +369,8 @@ impl<'s> Compiler<'s> {
                                 json!({"index": [value.expression, index.expression]}),
                             );
                             item.traps = true;
+                            item.escaped_entry_handle =
+                                value.escaped_entry_handle && item.ty.contains_entry_handle();
                             item
                         }
                         Postfix::Call(_) => {
@@ -337,6 +407,13 @@ impl<'s> Compiler<'s> {
         span: Span,
     ) -> Result<Value> {
         use BinaryOperator::*;
+        if lhs.escaped_entry_handle || rhs.escaped_entry_handle {
+            return Err(error(
+                "E0407",
+                span,
+                "arm-local EntryHandle cannot escape its concurrent arm",
+            ));
+        }
         let ints = lhs.ty == Type::scalar("Int") && rhs.ty == Type::scalar("Int");
         let boolean = Type::scalar("Bool");
         let text = Type::scalar("Text");
@@ -519,6 +596,7 @@ fn aggregate(items: &[Value], ty: Type) -> Value {
         Json::Null,
     );
     value.traps = items.iter().any(|item| item.traps);
+    value.escaped_entry_handle = items.iter().any(|item| item.escaped_entry_handle);
     value
 }
 

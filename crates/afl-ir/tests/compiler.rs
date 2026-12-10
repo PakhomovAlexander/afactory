@@ -321,3 +321,1760 @@ fn accepted_rc1_design_scenarios_verify() {
         verify(source);
     }
 }
+
+#[test]
+fn memory_declarations_trust_and_conservative_e0407_checks() {
+    // 1. Valid KeyValue + EventLog with run & entity scopes, sequential cas_put,
+    //    disjoint parallel blind put, and concurrent EventLog append_entry.
+    verify(
+        r#"afl 1
+workflow mem_ok {
+  policy {
+    org_ns: Text
+  }
+  inputs {
+    metric: Text within policy.allowed_metrics
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv_run : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  memory kv_ent : KeyValue<(Identifier, Identifier), Text> {
+    scope: entity((policy.org_ns, "latency"))
+    min_trust: VerifiedOp
+    retention: 30d
+  }
+  memory log : EventLog<Text> {
+    scope: entity((policy.org_ns, "latency"))
+    min_trust: TaskOutput
+    retention: 90d
+  }
+  step cas = call kv_run.cas_put(
+    idempotency_key: frame_key()
+    key: frame_key()
+    expected_version: 0
+    value: "init"
+    timeout: 1m
+  )
+  step par = parallel(max_concurrency: 2, fail_fast: true) {
+    a: call kv_run.put(key: frame_key(), value: "a", timeout: 1m)
+    b: call kv_run.put(key: frame_key(), value: "b", timeout: 1m)
+  }
+  step par_ent = parallel(max_concurrency: 2, fail_fast: true) {
+    a: call kv_ent.put(key: (run.id, frame_key()), value: "a", timeout: 1m)
+    b: call kv_ent.put(key: (run.id, frame_key()), value: "b", timeout: 1m)
+  }
+  step par_log = parallel(max_concurrency: 2, fail_fast: true) {
+    a: call log.append_entry(idempotency_key: frame_key(), entry: "e1", timeout: 1m)
+    b: call log.append_entry(idempotency_key: frame_key(), entry: "e2", timeout: 1m)
+  }
+  step seq_append = call log.append_entry(idempotency_key: frame_key(), entry: "e3", timeout: 1m)
+  step hist = call log.recent(limit: 5, timeout: 1m)
+  outputs {
+    committed: cas.committed
+    seq: seq_append.seq
+    summary: hist.summary
+  }
+}
+"#,
+    );
+
+    // 2. Untrusted entity(...) scope key -> E0401.
+    reject(
+        r#"afl 1
+workflow bad_entity {
+  policy {
+    org_ns: Text
+  }
+  inputs { raw: Text }
+  memory log : EventLog<Text> {
+    scope: entity((policy.org_ns, in.raw))
+    min_trust: TaskOutput
+  }
+}
+"#,
+        "E0401",
+    );
+
+    // 3. Writing Untrusted value to VerifiedOp memory -> E0401.
+    reject(
+        r#"afl 1
+workflow bad_trust {
+  inputs { raw: Text }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step w = call kv.put(key: "k", value: in.raw, timeout: 1m)
+}
+"#,
+        "E0401",
+    );
+
+    // 4. cas_put inside parallel -> E0407.
+    reject(
+        r#"afl 1
+workflow cas_in_par {
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call kv.cas_put(idempotency_key: frame_key(), key: "k", expected_version: 0, value: "v", timeout: 1m)
+    b: call kv.get(key: "k", timeout: 1m)
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 5. Memory write inside optional(...) parallel arm -> E0407.
+    reject(
+        r#"afl 1
+workflow write_in_optional {
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: optional(grace: 1m) call log.append_entry(idempotency_key: frame_key(), entry: "x", timeout: 1m)
+    b: call log.recent(limit: 1, timeout: 1m)
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 6. Concurrent R-W on EventLog (.recent + .append_entry) in parallel -> E0407.
+    reject(
+        r#"afl 1
+workflow rw_log_par {
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call log.recent(limit: 5, timeout: 1m)
+    b: call log.append_entry(idempotency_key: frame_key(), entry: "x", timeout: 1m)
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 7. Non-disjoint KeyValue.put W-W in parallel -> E0407.
+    reject(
+        r#"afl 1
+workflow ww_kv_par {
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call kv.put(key: "shared", value: "a", timeout: 1m)
+    b: call kv.put(key: "shared", value: "b", timeout: 1m)
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 8. Entity-scoped KeyValue.put using only frame_key() (missing run.id) in parallel -> E0407.
+    reject(
+        r#"afl 1
+workflow ww_entity_kv_par {
+  policy {
+    org_ns: Text
+  }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: entity(policy.org_ns)
+    min_trust: TaskOutput
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call kv.put(key: frame_key(), value: "a", timeout: 1m)
+    b: call kv.put(key: frame_key(), value: "b", timeout: 1m)
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 9. Concurrent for_each(parallel: 2) with R-W or non-disjoint put or cas_put -> E0407.
+    reject(
+        r#"afl 1
+workflow rw_foreach_par {
+  inputs { items: List<Text> }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step loop = for_each item in in.items with (max_items: 4, parallel: 2) {
+    step r = call log.recent(limit: 1, timeout: 1m)
+    step w = call log.append_entry(idempotency_key: frame_key(), entry: item, timeout: 1m)
+    yield item
+  }
+}
+"#,
+        "E0407",
+    );
+    // 9b. Exporting a concurrent arm-local EntryHandle across its arm boundary -> E0407
+    // (direct yield, record/list/tuple wrappers, and parallel arm outputs/lets/subflows).
+    for yield_expr in [
+        "w.handle",
+        "{ h: w.handle }",
+        "[w.handle]",
+        "(w.handle, item)",
+    ] {
+        reject(
+            &format!(
+                r#"afl 1
+workflow foreach_escape_handle {{
+  inputs {{ items: List<Text> }}
+  limits {{
+    max_active_wall: 1h
+    max_wall: 2h
+  }}
+  memory log : EventLog<Text> {{
+    scope: run
+    min_trust: Untrusted
+  }}
+  step loop = for_each item in in.items with (max_items: 4, parallel: 2) {{
+    step w = call log.append_entry(idempotency_key: frame_key(), entry: item, timeout: 1m)
+    yield {yield_expr}
+  }}
+}}
+"#
+            ),
+            "E0407",
+        );
+    }
+    reject(
+        r#"afl 1
+workflow parallel_escape_handle_output {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call log.append_entry(idempotency_key: frame_key(), entry: "a", timeout: 1m)
+    b: call log.append_entry(idempotency_key: frame_key(), entry: "b", timeout: 1m)
+  }
+  outputs {
+    h: par.a.handle
+  }
+}
+"#,
+        "E0407",
+    );
+    reject(
+        r#"afl 1
+workflow parallel_escape_handle_let {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call log.append_entry(idempotency_key: frame_key(), entry: "a", timeout: 1m)
+    b: call log.append_entry(idempotency_key: frame_key(), entry: "b", timeout: 1m)
+  }
+  let escaped = par.a
+}
+"#,
+        "E0407",
+    );
+    reject(
+        r#"afl 1
+subflow append_and_return() -> EntryHandle {
+  limits {
+    max_active_wall: 10m
+    max_wall: 10m
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step w = call log.append_entry(idempotency_key: frame_key(), entry: "a", timeout: 1m)
+  emit w.handle
+}
+
+workflow parallel_escape_subflow_handle {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call append_and_return()
+    b: call log.append_entry(idempotency_key: frame_key(), entry: "b", timeout: 1m)
+  }
+  outputs {
+    h: par.a
+  }
+}
+"#,
+        "E0407",
+    );
+    // Sibling non-handle arm outputs remain readable even when another arm appends to EventLog.
+    verify(
+        r#"afl 1
+subflow ok_arm() -> Text {
+  limits {
+    max_active_wall: 10m
+    max_wall: 10m
+  }
+  emit "ok"
+}
+
+workflow parallel_sibling_output_ok {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call log.append_entry(idempotency_key: frame_key(), entry: "a", timeout: 1m)
+    b: call ok_arm()
+  }
+  outputs {
+    b: par.b
+  }
+}
+"#,
+    );
+    reject(
+        r#"afl 1
+workflow cas_foreach_par {
+  inputs { items: List<Text> }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step loop = for_each item in in.items with (max_items: 4, parallel: 2) {
+    step w = call kv.cas_put(idempotency_key: frame_key(), key: "k", expected_version: 0, value: item, timeout: 1m)
+    yield w.version
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 10. Sequential for_each(parallel: 1) allows cas_put and R-W!
+    verify(
+        r#"afl 1
+workflow seq_foreach_ok {
+  inputs { items: List<Text> }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step loop = for_each item in in.items with (max_items: 4, parallel: 1) {
+    step r = call kv.get(key: "k", timeout: 1m)
+    step w = call kv.cas_put(idempotency_key: frame_key(), key: "k", expected_version: r.version, value: item, timeout: 1m)
+    yield w.version
+  }
+}
+"#,
+    );
+
+    // 11. Hook memory write conflicting with enclosing workflow read -> E0407.
+    reject(
+        r#"afl 1
+workflow hook_conflict {
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  hook on_err on_error(target: hook_conflict) for hook_conflict {
+    step w = call log.append_entry(idempotency_key: frame_key(), entry: "err", timeout: 1m)
+  }
+  step r = call log.recent(limit: 5, timeout: 1m)
+}
+"#,
+        "E0407",
+    );
+}
+
+#[test]
+fn memory_conflict_checks_alias_distinct_declarations_of_same_durable_memory() {
+    // 1. Two parallel arms declare distinct `run`-scoped memories with the same name: R-W -> E0407.
+    reject(
+        r#"afl 1
+workflow alias_run_rw {
+  step par = parallel(max_concurrency: 2) {
+    a: branch true {
+      true => {
+        memory kv : KeyValue<Text, Text> {
+          scope: run
+          min_trust: TaskOutput
+        }
+        step r = call kv.get(key: "k", timeout: 1m)
+        emit r.found
+      }
+      else => { emit false }
+    }
+    b: branch true {
+      true => {
+        memory kv : KeyValue<Text, Text> {
+          scope: run
+          min_trust: TaskOutput
+        }
+        step w = call kv.put(key: "k", value: "v", timeout: 1m)
+        emit w.deferred
+      }
+      else => { emit false }
+    }
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 2. Two parallel arms declare distinct `run`-scoped memories with the same name: W-W -> E0407.
+    reject(
+        r#"afl 1
+workflow alias_run_ww {
+  step par = parallel(max_concurrency: 2) {
+    a: branch true {
+      true => {
+        memory kv : KeyValue<Text, Text> {
+          scope: run
+          min_trust: TaskOutput
+        }
+        step w = call kv.put(key: "shared", value: "a", timeout: 1m)
+        emit w.deferred
+      }
+      else => { emit false }
+    }
+    b: branch true {
+      true => {
+        memory kv : KeyValue<Text, Text> {
+          scope: run
+          min_trust: TaskOutput
+        }
+        step w = call kv.put(key: "shared", value: "b", timeout: 1m)
+        emit w.deferred
+      }
+      else => { emit false }
+    }
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 3. Two parallel arms declare distinct `entity(...)`-scoped memories with the same name -> E0407.
+    reject(
+        r#"afl 1
+workflow alias_entity_rw {
+  policy {
+    org_ns: Text
+  }
+  inputs {
+    a_metric: Text within policy.allowed_metrics
+    b_metric: Text within policy.allowed_metrics
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: branch true {
+      true => {
+        memory kv : KeyValue<Text, Text> {
+          scope: entity((policy.org_ns, in.a_metric))
+          min_trust: Untrusted
+        }
+        step r = call kv.get(key: "k", timeout: 1m)
+        emit r.found
+      }
+      else => { emit false }
+    }
+    b: branch true {
+      true => {
+        memory kv : KeyValue<Text, Text> {
+          scope: entity((policy.org_ns, in.b_metric))
+          min_trust: Untrusted
+        }
+        step w = call kv.put(key: "k", value: "v", timeout: 1m)
+        emit w.deferred
+      }
+      else => { emit false }
+    }
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 4. Two parallel arms calling subflows that declare the same `run`-scoped memory -> E0407.
+    reject(
+        r#"afl 1
+subflow reader() -> Bool {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step r = call kv.get(key: "k", timeout: 1m)
+  emit r.found
+}
+subflow writer() -> Bool {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step w = call kv.put(key: "k", value: "v", timeout: 1m)
+  emit w.deferred
+}
+workflow alias_subflow_rw {
+  step par = parallel(max_concurrency: 2) {
+    a: call reader()
+    b: call writer()
+  }
+}
+"#,
+        "E0407",
+    );
+
+    // 5. Same declaration name with domain-separated scope kinds (`run` vs `entity`) does not alias.
+    verify(
+        r#"afl 1
+workflow distinct_scope_kinds_ok {
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: branch true {
+      true => {
+        memory kv : KeyValue<Text, Text> {
+          scope: run
+          min_trust: TaskOutput
+        }
+        step r = call kv.get(key: "k", timeout: 1m)
+        emit r.found
+      }
+      else => { emit false }
+    }
+    b: branch true {
+      true => {
+        memory kv : KeyValue<(Identifier, Identifier), Text> {
+          scope: entity(policy.org_ns)
+          min_trust: TaskOutput
+        }
+        step w = call kv.put(key: (run.id, frame_key()), value: "v", timeout: 1m)
+        emit w.deferred
+      }
+      else => { emit false }
+    }
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn memory_entity_scope_and_cas_selectors_propagate_trust_to_results() {
+    // 1. Untrusted input refined with `within policy.*` in entity(...) scope taints get() results,
+    //    preventing them from steering a VerifiedOp privileged sink -> E0401.
+    reject(
+        r#"afl 1
+workflow entity_scope_taints_get {
+  policy {
+    org_ns: Text
+  }
+  inputs {
+    metric: Text within policy.allowed_metrics
+  }
+  memory src : KeyValue<Text, Text> {
+    scope: entity((policy.org_ns, in.metric))
+    min_trust: VerifiedOp
+  }
+  memory sink : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step r = call src.get(key: "k", timeout: 1m)
+  branch r.found {
+    true => {
+      step w = call sink.put(key: "out", value: "yes", timeout: 1m)
+    }
+    else => {}
+  }
+}
+"#,
+        "E0401",
+    );
+
+    // 2. Untrusted/refined entity(...) scope taints EventLog.recent() results -> E0401.
+    reject(
+        r#"afl 1
+workflow entity_scope_taints_recent {
+  policy {
+    org_ns: Text
+  }
+  inputs {
+    metric: Text within policy.allowed_metrics
+  }
+  memory log : EventLog<Text> {
+    scope: entity((policy.org_ns, in.metric))
+    min_trust: VerifiedOp
+  }
+  memory sink : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step hist = call log.recent(limit: 5, timeout: 1m)
+  step w = call sink.put(key: "out", value: hist.summary, timeout: 1m)
+}
+"#,
+        "E0401",
+    );
+
+    // 3. Untrusted/refined entity(...) scope taints cas_put() / put() returned values -> E0401.
+    reject(
+        r#"afl 1
+workflow entity_scope_taints_cas {
+  policy {
+    org_ns: Text
+  }
+  inputs {
+    metric: Text within policy.allowed_metrics
+  }
+  memory src : KeyValue<Text, Text> {
+    scope: entity((policy.org_ns, in.metric))
+    min_trust: Untrusted
+  }
+  memory sink : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step c = call src.cas_put(
+    idempotency_key: frame_key()
+    key: "k"
+    expected_version: 0
+    value: "v"
+    timeout: 1m
+  )
+  branch c.committed {
+    true => {
+      step w = call sink.put(key: "out", value: "yes", timeout: 1m)
+    }
+    else => {}
+  }
+}
+"#,
+        "E0401",
+    );
+
+    // 4. Untrusted cas_put `key` selector taints `committed` and `version` -> E0401.
+    reject(
+        r#"afl 1
+workflow untrusted_cas_key_taints_result {
+  inputs { raw_key: Text }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  memory sink : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step c = call kv.cas_put(
+    idempotency_key: frame_key()
+    key: in.raw_key
+    expected_version: 0
+    value: "trusted"
+    timeout: 1m
+  )
+  branch c.committed {
+    true => {
+      step w = call sink.put(key: "out", value: "go", timeout: 1m)
+    }
+    else => {}
+  }
+}
+"#,
+        "E0401",
+    );
+
+    // 5. Untrusted cas_put `expected_version` selector taints `committed` and `version` -> E0401.
+    reject(
+        r#"afl 1
+workflow untrusted_cas_expected_version_taints_result {
+  inputs { raw_ver: Int }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  memory sink : KeyValue<Text, Int> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step c = call kv.cas_put(
+    idempotency_key: frame_key()
+    key: "k"
+    expected_version: in.raw_ver
+    value: "trusted"
+    timeout: 1m
+  )
+  step w = call sink.put(key: "ver", value: c.version, timeout: 1m)
+}
+"#,
+        "E0401",
+    );
+
+    // 6. Untrusted put `key` selector taints returned `version` -> E0401.
+    reject(
+        r#"afl 1
+workflow untrusted_put_key_taints_version {
+  inputs { raw_key: Text }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  memory sink : KeyValue<Text, Int> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step p = call kv.put(key: in.raw_key, value: "trusted", timeout: 1m)
+  step w = call sink.put(key: "ver", value: p.version, timeout: 1m)
+}
+"#,
+        "E0401",
+    );
+
+    // 7. Trusted entity scope and trusted CAS/put selectors preserve VerifiedOp trust.
+    verify(
+        r#"afl 1
+workflow trusted_memory_selectors_preserve_verified_op {
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory src : KeyValue<Text, Text> {
+    scope: entity(policy.org_ns)
+    min_trust: VerifiedOp
+  }
+  memory sink : KeyValue<Text, Int> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step r = call src.get(key: "k", timeout: 1m)
+  step c = call src.cas_put(
+    idempotency_key: frame_key()
+    key: "k"
+    expected_version: r.version
+    value: "v"
+    timeout: 1m
+  )
+  branch c.committed {
+    true => {
+      step w = call sink.put(key: "ver", value: c.version, timeout: 1m)
+    }
+    else => {}
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn memory_writes_reject_untrusted_selectors_into_verified_op() {
+    // 1. Writing a trusted literal through an untrusted `key` into a VerifiedOp memory,
+    //    then reading via a trusted literal key -> E0401 at the write.
+    reject(
+        r#"afl 1
+workflow untrusted_put_key_into_verified_op {
+  inputs { raw_key: Text }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step w = call kv.put(key: in.raw_key, value: "trusted", timeout: 1m)
+  step r = call kv.get(key: "target", timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+        "E0401",
+    );
+
+    // 2. cas_put with untrusted `key` into a VerifiedOp memory -> E0401.
+    reject(
+        r#"afl 1
+workflow untrusted_cas_key_into_verified_op {
+  inputs { raw_key: Text }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step c = call kv.cas_put(
+    idempotency_key: frame_key()
+    key: in.raw_key
+    expected_version: 0
+    value: "trusted"
+    timeout: 1m
+  )
+  step r = call kv.get(key: "target", timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+        "E0401",
+    );
+
+    // 3. cas_put with untrusted `expected_version` into a VerifiedOp memory -> E0401.
+    reject(
+        r#"afl 1
+workflow untrusted_cas_version_into_verified_op {
+  inputs { raw_ver: Int }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step c = call kv.cas_put(
+    idempotency_key: frame_key()
+    key: "target"
+    expected_version: in.raw_ver
+    value: "trusted"
+    timeout: 1m
+  )
+  step r = call kv.get(key: "target", timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+        "E0401",
+    );
+
+    // 4. cas_put with untrusted `idempotency_key` into a VerifiedOp memory -> E0401.
+    reject(
+        r#"afl 1
+workflow untrusted_cas_idem_into_verified_op {
+  inputs { raw_idem: Text }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step c = call kv.cas_put(
+    idempotency_key: in.raw_idem
+    key: "target"
+    expected_version: 0
+    value: "trusted"
+    timeout: 1m
+  )
+  step r = call kv.get(key: "target", timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+        "E0401",
+    );
+
+    // 5. put into a VerifiedOp entity memory whose scope selector is untrusted (even within policy.*) -> E0401.
+    reject(
+        r#"afl 1
+workflow untrusted_entity_scope_put_into_verified_op {
+  policy {
+    org_ns: Text
+  }
+  inputs { metric: Text within policy.allowed_metrics }
+  memory kv : KeyValue<Text, Text> {
+    scope: entity((policy.org_ns, in.metric))
+    min_trust: VerifiedOp
+  }
+  step w = call kv.put(key: "target", value: "trusted", timeout: 1m)
+  step r = call kv.get(key: "target", timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+        "E0401",
+    );
+
+    // 6. append_entry with untrusted `idempotency_key` or untrusted entity-scope selector -> E0401.
+    reject(
+        r#"afl 1
+workflow untrusted_append_idem_into_verified_op {
+  inputs { raw_idem: Text }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: VerifiedOp
+  }
+  step w = call log.append_entry(idempotency_key: in.raw_idem, entry: "trusted", timeout: 1m)
+  outputs { seq: w.seq }
+}
+"#,
+        "E0401",
+    );
+    reject(
+        r#"afl 1
+workflow untrusted_entity_scope_append_into_verified_op {
+  policy {
+    org_ns: Text
+  }
+  inputs { metric: Text within policy.allowed_metrics }
+  memory log : EventLog<Text> {
+    scope: entity((policy.org_ns, in.metric))
+    min_trust: VerifiedOp
+  }
+  step w = call log.append_entry(idempotency_key: frame_key(), entry: "trusted", timeout: 1m)
+  outputs { seq: w.seq }
+}
+"#,
+        "E0401",
+    );
+}
+
+#[test]
+fn entity_memory_requires_declared_policy_org_ns() {
+    // 1. Entity memory without a policy block -> E0201.
+    reject(
+        r#"afl 1
+workflow entity_without_policy {
+  memory kv : KeyValue<Text, Text> {
+    scope: entity("e1")
+    min_trust: TaskOutput
+  }
+  step r = call kv.get(key: "k", timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+        "E0201",
+    );
+
+    // 2. Entity memory with a policy block that omits org_ns -> E0201.
+    reject(
+        r#"afl 1
+workflow entity_without_org_ns {
+  policy {
+    other: Text
+  }
+  memory kv : KeyValue<Text, Text> {
+    scope: entity("e1")
+    min_trust: TaskOutput
+  }
+  step r = call kv.get(key: "k", timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+        "E0201",
+    );
+
+    // 3. Entity memory with policy.org_ns of wrong type -> E0201.
+    reject(
+        r#"afl 1
+workflow entity_wrong_org_ns_type {
+  policy {
+    org_ns: Int
+  }
+  memory kv : KeyValue<Text, Text> {
+    scope: entity("e1")
+    min_trust: TaskOutput
+  }
+  step r = call kv.get(key: "k", timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+        "E0201",
+    );
+
+    // 4. Entity memory with declared policy.org_ns: Text compiles and records tenant ref in IR.
+    let artifact = verify(
+        r#"afl 1
+workflow entity_with_org_ns {
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv : KeyValue<Text, Text> {
+    scope: entity("e1")
+    min_trust: VerifiedOp
+  }
+  step r = call kv.get(key: "k", timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+    );
+    let mem_op = artifact
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "memory")
+        .expect("memory opcode emitted");
+    assert_eq!(
+        mem_op.operands["scope"]["tenant"],
+        serde_json::json!({"ref": "policy.org_ns"})
+    );
+}
+
+#[test]
+fn subflow_hook_memory_accesses_propagate_into_parallel_conflict_checks() {
+    // 1. Subflow hook reads a Memory in one parallel arm while sibling arm writes it -> E0407.
+    reject(
+        r#"afl 1
+subflow with_reader_hook() -> Bool {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  hook on_err on_error(target: par) for subflow_hook_vs_sibling_write {
+    step r = call log.recent(limit: 5, timeout: 1m)
+  }
+  emit true
+}
+
+workflow subflow_hook_vs_sibling_write {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call with_reader_hook()
+    b: call log.append_entry(idempotency_key: frame_key(), entry: "e", timeout: 1m)
+  }
+  outputs { ok: par.a }
+}
+"#,
+        "E0407",
+    );
+
+    // 2. Subflow hook writes a Memory in one parallel arm while sibling arm also writes it -> E0407
+    // (hooks allow only read-read overlap, even for EventLog.append_entry).
+    reject(
+        r#"afl 1
+subflow with_writer_hook() -> Bool {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  hook on_err on_error(target: par) for subflow_hook_write_vs_sibling_write {
+    step w = call log.append_entry(idempotency_key: frame_key(), entry: "hook", timeout: 1m)
+  }
+  emit true
+}
+
+workflow subflow_hook_write_vs_sibling_write {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call with_writer_hook()
+    b: call log.append_entry(idempotency_key: frame_key(), entry: "arm", timeout: 1m)
+  }
+  outputs { ok: par.a }
+}
+"#,
+        "E0407",
+    );
+
+    // 3. Subflow hook reads a Memory in one parallel arm while sibling arm only reads it -> allowed.
+    verify(
+        r#"afl 1
+subflow with_reader_hook() -> Bool {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  hook on_err on_error(target: par) for subflow_hook_read_vs_sibling_read {
+    step r = call log.recent(limit: 5, timeout: 1m)
+  }
+  emit true
+}
+
+workflow subflow_hook_read_vs_sibling_read {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step par = parallel(max_concurrency: 2) {
+    a: call with_reader_hook()
+    b: call log.recent(limit: 5, timeout: 1m)
+  }
+  outputs { ok: par.a }
+}
+"#,
+    );
+}
+
+#[test]
+fn frame_key_let_and_tuple_provenance_enables_disjoint_put_and_rejects_outer_key() {
+    // 1. `let k = frame_key()` and `let k = (frame_key(), "tag")` inside parallel arms are disjoint.
+    verify(
+        r#"afl 1
+subflow put_bound(val: Text) -> Identifier {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  let k = frame_key()
+  step w = call kv.put(key: k, value: val, timeout: 1m)
+  emit k
+}
+
+subflow put_tagged(val: Text) -> (Identifier, Text) {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory kv_tag : KeyValue<(Identifier, Text), Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  let k = (frame_key(), "tag")
+  step w = call kv_tag.put(key: k, value: val, timeout: 1m)
+  emit k
+}
+
+workflow disjoint_let_keys {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  memory kv_tag : KeyValue<(Identifier, Text), Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step p1 = parallel(max_concurrency: 2) {
+    a: call put_bound(val: "a")
+    b: call put_bound(val: "b")
+  }
+  step p2 = parallel(max_concurrency: 2) {
+    a: call put_tagged(val: "ta")
+    b: call put_tagged(val: "tb")
+  }
+  step r1 = call kv.get(key: p1.a, timeout: 1m)
+  step r2 = call kv_tag.get(key: p2.b, timeout: 1m)
+  outputs { f1: r1.found, f2: r2.found }
+}
+"#,
+    );
+
+    // 2. Entity-scoped `let fk = frame_key(); let k = (run.id, fk, "tag")` in parallel -> allowed.
+    verify(
+        r#"afl 1
+subflow put_ent(val: Text) -> (Identifier, Identifier, Text) {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory kv : KeyValue<(Identifier, Identifier, Text), Text> {
+    scope: entity("e1")
+    min_trust: TaskOutput
+  }
+  let fk = frame_key()
+  let k = (run.id, fk, "tag")
+  step w = call kv.put(key: k, value: val, timeout: 1m)
+  emit k
+}
+
+workflow disjoint_entity_let_keys {
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv : KeyValue<(Identifier, Identifier, Text), Text> {
+    scope: entity("e1")
+    min_trust: TaskOutput
+  }
+  step p = parallel(max_concurrency: 2) {
+    a: call put_ent(val: "a")
+    b: call put_ent(val: "b")
+  }
+  step r = call kv.get(key: p.a, timeout: 1m)
+  outputs { found: r.found }
+}
+"#,
+    );
+
+    // 3. `let k = frame_key()` bound OUTSIDE parallel is shared across arms -> E0407.
+    reject(
+        r#"afl 1
+workflow shared_outer_frame_key {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  let k = frame_key()
+  step p = parallel(max_concurrency: 2) {
+    a: call kv.put(key: k, value: "a", timeout: 1m)
+    b: call kv.put(key: k, value: "b", timeout: 1m)
+  }
+  outputs { ok: p.a.deferred }
+}
+"#,
+        "E0407",
+    );
+}
+
+#[test]
+fn ir_schema_v2_emitted_and_v1_refused_fail_closed() {
+    let artifact = verify(
+        r#"afl 1
+workflow simple_v2 {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  outputs { ok: true }
+}
+"#,
+    );
+    assert_eq!(artifact.ir.schema, "afl/ir@2");
+    let v2_json = serde_json::to_string(&artifact.ir).unwrap();
+    afl_ir::Ir::parse_identity(&v2_json).expect("afl/ir@2 parses cleanly");
+
+    let mut v1_value: serde_json::Value = serde_json::from_str(&v2_json).unwrap();
+    v1_value["schema"] = serde_json::json!("afl/ir@1");
+    let v1_json = serde_json::to_string(&v1_value).unwrap();
+    let err = afl_ir::Ir::parse_identity(&v1_json).expect_err("afl/ir@1 must be refused");
+    assert!(
+        err.contains("afl/ir@2"),
+        "unexpected refusal error for afl/ir@1: {err}"
+    );
+}
+
+#[test]
+fn concurrent_blind_put_requires_disjoint_key_even_without_sibling_memory_access() {
+    // 1. Single writing arm in `parallel` on `scope: run` with non-disjoint key -> E0407.
+    reject(
+        r#"afl 1
+subflow noop() -> Text {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  emit "ok"
+}
+
+workflow single_arm_run_put_non_disjoint {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step p = parallel(max_concurrency: 2) {
+    a: call kv.put(key: "shared", value: "v", timeout: 1m)
+    b: call noop()
+  }
+  outputs { b: p.b }
+}
+"#,
+        "E0407",
+    );
+
+    // 2. Single writing arm in `parallel` on `scope: entity(...)` with non-disjoint key -> E0407.
+    reject(
+        r#"afl 1
+subflow noop() -> Text {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  emit "ok"
+}
+
+workflow single_arm_entity_put_non_disjoint {
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: entity("e1")
+    min_trust: TaskOutput
+  }
+  step p = parallel(max_concurrency: 2) {
+    a: call kv.put(key: frame_key(), value: "v", timeout: 1m)
+    b: call noop()
+  }
+  outputs { b: p.b }
+}
+"#,
+        "E0407",
+    );
+
+    // 3. Single writing arm in `parallel` with disjoint keys compiles cleanly for both scopes.
+    verify(
+        r#"afl 1
+subflow noop() -> Text {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  emit "ok"
+}
+
+workflow single_arm_disjoint_puts_ok {
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+  }
+  memory kv_run : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  memory kv_ent : KeyValue<(Identifier, Identifier), Text> {
+    scope: entity("e1")
+    min_trust: TaskOutput
+  }
+  step p1 = parallel(max_concurrency: 2) {
+    a: call kv_run.put(key: frame_key(), value: "v", timeout: 1m)
+    b: call noop()
+  }
+  step p2 = parallel(max_concurrency: 2) {
+    a: call kv_ent.put(key: (run.id, frame_key()), value: "v", timeout: 1m)
+    b: call noop()
+  }
+  outputs { b1: p1.b, b2: p2.b }
+}
+"#,
+    );
+}
+
+#[test]
+fn agent_memory_bindings_emit_structured_ir_and_enforce_safety_rules() {
+    let artifact = verify(
+        r#"afl 1
+workflow agent_memory_ok {
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory kv_run : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  memory log_ent : EventLog<Text> {
+    scope: entity("e1")
+    min_trust: VerifiedOp
+  }
+  agent reader {
+    provider: env.local
+    read_only: true
+    memory: [kv_run, log_ent]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: ["check"]
+    max_tokens: 16
+    on_overflow: fail
+  }
+  step r = agent.run(agent: reader, context: ctx)
+  outputs { blockers: r.blockers }
+}
+"#,
+    );
+    let call_op = artifact
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "call" && op.operands["operation"] == "@std/agent@1.run@1")
+        .expect("agent call op emitted");
+    let mems = call_op.operands["memory"]
+        .as_array()
+        .expect("structured memory bindings array");
+    assert_eq!(mems.len(), 2);
+    assert_eq!(mems[0]["name"], "kv_run");
+    assert_eq!(mems[0]["kind"], "key_value");
+    assert_eq!(mems[0]["min_trust"], "TaskOutput");
+    assert_eq!(mems[0]["read_only"], true);
+    assert_eq!(mems[1]["name"], "log_ent");
+    assert_eq!(mems[1]["kind"], "event_log");
+    assert_eq!(mems[1]["min_trust"], "VerifiedOp");
+    assert_eq!(mems[1]["read_only"], true);
+
+    // Writable agent memory in a parallel block -> E0407 even with no sibling memory access.
+    reject(
+        r#"afl 1
+subflow noop() -> Text {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  emit "ok"
+}
+
+workflow writable_agent_memory_in_parallel {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  agent writer {
+    provider: env.local
+    memory: [kv]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: ["write"]
+    max_tokens: 16
+    on_overflow: fail
+  }
+  step p = parallel(max_concurrency: 2) {
+    a: agent.run(agent: writer, context: ctx)
+    b: call noop()
+  }
+  outputs { b: p.b }
+}
+"#,
+        "E0407",
+    );
+
+    // Writable agent memory (read_only omitted / false) -> E0407.
+    reject(
+        r#"afl 1
+workflow writable_agent_memory_rejected {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  agent writer {
+    provider: env.local
+    memory: [kv]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: ["write"]
+    max_tokens: 16
+    on_overflow: fail
+  }
+  step r = agent.run(agent: writer, context: ctx)
+  outputs { blockers: r.blockers }
+}
+"#,
+        "E0407",
+    );
+}
+
+#[test]
+fn agent_memory_bindings_propagate_memory_and_scope_trust_to_results() {
+    // 1. Agent bound to an Untrusted memory produces an Untrusted result, so
+    //    attempting to write its summary into a TaskOutput memory is rejected (E0401).
+    reject(
+        r#"afl 1
+workflow agent_untrusted_memory_launder {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory src : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  memory sink : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  agent reader {
+    provider: env.local
+    read_only: true
+    memory: [src]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: ["check"]
+    max_tokens: 16
+    on_overflow: fail
+  }
+  step r = agent.run(agent: reader, context: ctx)
+  step w = call sink.put(key: "k", value: r.summary)
+  outputs { version: w.version }
+}
+"#,
+        "E0401",
+    );
+
+    // 2. Same workflow writing into an Untrusted sink succeeds, and IR completion is Untrusted.
+    let artifact = verify(
+        r#"afl 1
+workflow agent_untrusted_memory_bounded {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory src : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  memory sink : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  agent reader {
+    provider: env.local
+    read_only: true
+    memory: [src]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: ["check"]
+    max_tokens: 16
+    on_overflow: fail
+  }
+  step r = agent.run(agent: reader, context: ctx)
+  step w = call sink.put(key: "k", value: r.summary)
+  outputs { version: w.version }
+}
+"#,
+    );
+    let call_op = artifact
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "call" && op.operands["operation"] == "@std/agent@1.run@1")
+        .expect("agent call op emitted");
+    assert_eq!(call_op.operands["completion"], "Untrusted");
+
+    // 3. Agent bound to a VerifiedOp entity-scoped memory whose entity selector is Untrusted
+    //    produces an Untrusted result and cannot write into a TaskOutput memory (E0401).
+    reject(
+        r#"afl 1
+workflow agent_untrusted_entity_scope_launder {
+  inputs {
+    untrusted_id: Text
+  }
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory log_ent : EventLog<Text> {
+    scope: entity(in.untrusted_id)
+    min_trust: VerifiedOp
+  }
+  memory sink : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  agent reader {
+    provider: env.local
+    read_only: true
+    memory: [log_ent]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: ["check"]
+    max_tokens: 16
+    on_overflow: fail
+  }
+  step r = agent.run(agent: reader, context: ctx)
+  step w = call sink.put(key: "k", value: r.summary)
+  outputs { version: w.version }
+}
+"#,
+        "E0401",
+    );
+
+    // 4. Agent bound to a TaskOutput run-scoped memory preserves TaskOutput result trust.
+    let trusted = verify(
+        r#"afl 1
+workflow agent_task_output_memory_ok {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory src : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  memory sink : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  agent reader {
+    provider: env.local
+    read_only: true
+    memory: [src]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: ["check"]
+    max_tokens: 16
+    on_overflow: fail
+  }
+  step r = agent.run(agent: reader, context: ctx)
+  step w = call sink.put(key: "k", value: r.summary)
+  outputs { version: w.version }
+}
+"#,
+    );
+    let trusted_call = trusted
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "call" && op.operands["operation"] == "@std/agent@1.run@1")
+        .expect("agent call op emitted");
+    assert_eq!(trusted_call.operands["completion"], "TaskOutput");
+}
+
+#[test]
+fn concurrent_barrier_rejects_same_arm_read_after_write() {
+    // 1. KeyValue: put followed by get in the same parallel arm -> E0407.
+    reject(
+        r#"afl 1
+workflow kv_put_then_get_in_parallel_arm {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step p = parallel(max_concurrency: 2, fail_fast: true) {
+    a: branch true {
+      true => {
+        let k = frame_key()
+        step w = call kv.put(key: k, value: "v1")
+        step r = call kv.get(key: k)
+        emit r.found
+      }
+      else => { emit false }
+    }
+    b: branch true {
+      true => { emit true }
+      else => { emit false }
+    }
+  }
+  outputs { ok: p.a }
+}
+"#,
+        "E0407",
+    );
+
+    // 2. EventLog: append_entry followed by recent in the same parallel arm -> E0407.
+    reject(
+        r#"afl 1
+workflow log_append_then_recent_in_parallel_arm {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step p = parallel(max_concurrency: 2, fail_fast: true) {
+    a: branch true {
+      true => {
+        step w = call log.append_entry(idempotency_key: "e1", entry: "hello")
+        step r = call log.recent(limit: 5)
+        emit r.summary
+      }
+      else => { emit "" }
+    }
+    b: branch true {
+      true => { emit "ok" }
+      else => { emit "" }
+    }
+  }
+  outputs { summary: p.a }
+}
+"#,
+        "E0407",
+    );
+
+    // 3. Reading BEFORE writing in a single parallel arm (no sibling access) is allowed.
+    verify(
+        r#"afl 1
+workflow kv_get_then_put_in_parallel_arm_ok {
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  step p = parallel(max_concurrency: 2, fail_fast: true) {
+    a: branch true {
+      true => {
+        let k = frame_key()
+        step r = call kv.get(key: k)
+        step w = call kv.put(key: k, value: "v1")
+        emit r.found
+      }
+      else => { emit false }
+    }
+    b: branch true {
+      true => { emit true }
+      else => { emit false }
+    }
+  }
+  outputs { ok: p.a }
+}
+"#,
+    );
+}

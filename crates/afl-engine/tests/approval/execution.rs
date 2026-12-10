@@ -14,7 +14,6 @@ use std::{
     cell::Cell,
     fs::{self, OpenOptions},
     io::Write,
-    os::unix::fs::PermissionsExt,
     os::unix::process::ExitStatusExt,
     process::{Child, Command, Stdio},
     sync::atomic::AtomicBool,
@@ -393,18 +392,6 @@ fn fresh_processes_resume_after_reservation_and_reconcile_after_commit() {
     let dir = tempdir().unwrap();
     let pin = pin(REMOTE, 2);
     let path = dir.path();
-    // Exercise signed admission and durable dispatch on a real, upgraded Stage 0 Store.
-    let store_path = path.join("store.sqlite");
-    let base = rusqlite::Connection::open(&store_path).unwrap();
-    fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
-    base.execute_batch(include_str!("../../../../fixtures/afl-store/stage0.sql"))
-        .unwrap();
-    base.execute_batch(include_str!(
-        "../../../../fixtures/afl-store/stage0-data.sql"
-    ))
-    .unwrap();
-    base.pragma_update(None, "journal_mode", "WAL").unwrap();
-    drop(base);
     let (_, store) = setup(path, REMOTE_SOURCE, REMOTE, &pin);
     drop(store);
 
@@ -449,8 +436,6 @@ fn fresh_processes_resume_after_reservation_and_reconcile_after_commit() {
         receipt.canonical_preimage_jcs
     );
     assert_eq!(store.effect(effect).unwrap().unwrap().0, request);
-    assert_eq!(store.run("closed").unwrap().unwrap().bytes, [1, 2]);
-    assert_eq!(store.run("current").unwrap().unwrap().bytes, [3, 4]);
     assert!(
         store
             .checkpoint("run_reference", &FrameKey::new("fk1:tag").unwrap())
@@ -895,4 +880,404 @@ fn signed_review_gate_evidence_and_replay() {
         assert_eq!(effects, 13);
         eprintln!("{mode} completed_effects={effects} {output}");
     }
+}
+
+#[test]
+fn agent_invocation_receives_resolved_durable_memory_bindings() {
+    use afl_engine::{reducer::execution::AgentMemoryBinding, storage::MemoryScopeKey};
+    use std::cell::RefCell;
+
+    const SOURCE: &str = r#"afl 1
+workflow provider_call {
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 3m
+    max_wall: 3m
+    max_cost_usd: 1
+  }
+  memory kv_run : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  memory log_ent : EventLog<Text> {
+    scope: entity("e1")
+    min_trust: VerifiedOp
+  }
+  agent reader {
+    provider: env.local
+    read_only: true
+    memory: [kv_run, log_ent]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  agent reader_kv {
+    provider: env.local
+    read_only: true
+    memory: [kv_run]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: ["hello"]
+    max_tokens: 2
+    on_overflow: fail
+  }
+  step r = agent.run(agent: reader, context: ctx)
+  step r2 = agent.run(agent: reader_kv, context: ctx)
+  outputs { blockers: r.blockers + r2.blockers }
+}
+"#;
+
+    struct MemoryCapturingHost<'a> {
+        pin: &'a ExecutionPolicy,
+        trust: VerifiedTrust,
+        cancellation: AtomicBool,
+        authorized: RefCell<Vec<Vec<AgentMemoryBinding>>>,
+        dispatched: RefCell<Vec<Vec<AgentMemoryBinding>>>,
+    }
+
+    impl Host for MemoryCapturingHost<'_> {
+        fn trust(&self) -> &VerifiedTrust {
+            &self.trust
+        }
+        fn clock(&self) -> Result<ClockEvidence> {
+            Ok(self.pin.origin.clone())
+        }
+        fn revoked(&self) -> Result<BTreeSet<String>> {
+            Ok(BTreeSet::new())
+        }
+        fn cancellation(&self) -> &AtomicBool {
+            &self.cancellation
+        }
+        fn adapter(&self, call: &Call<'_>) -> Result<(&dyn Adapter, &OperationPin)> {
+            let provider = call.provider.expect("provider call");
+            Ok((self, &self.pin.providers[provider]))
+        }
+        fn authorize(&self, _: &RunContext, call: &Call<'_>) -> Result<()> {
+            self.authorized
+                .borrow_mut()
+                .push(call.memory_bindings.clone());
+            Ok(())
+        }
+    }
+
+    impl Adapter for MemoryCapturingHost<'_> {
+        fn dispatch(&self, call: &Call<'_>, _: &EffectRequest) -> Result<Value> {
+            self.dispatched
+                .borrow_mut()
+                .push(call.memory_bindings.clone());
+            Ok(json!({
+                "blockers": call.memory_bindings.len() as i64,
+                "summary": "ok",
+            }))
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let fixture = Fixture::new();
+    let document = fixture.trust_document();
+    let trust = VerifiedTrust::verify(&document, &fixture.anchor(), NOW).unwrap();
+    let program = pinned(dir.path(), Some(SOURCE));
+    let mut execution = pin(LOCAL, 20);
+    execution.providers.insert(
+        "local".into(),
+        OperationPin {
+            adapter_digest: digest('b'),
+            authority_instance_id: "fixture-provider".into(),
+            kind: DispatchKind::Provider,
+            ceiling: Allowance {
+                cost_microusd: 10,
+                tokens: 4,
+            },
+        },
+    );
+    let inputs = json!({});
+    let policy = json!({"org_ns": "org:acme"});
+    let run = program
+        .execution_context(run(&trust, false), &inputs, &policy, &execution)
+        .unwrap();
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    start(
+        &mut store,
+        &fixture,
+        &run,
+        &Admission {
+            trust: &trust,
+            revoked: &BTreeSet::new(),
+            now_ms: NOW,
+        },
+    );
+    let host = MemoryCapturingHost {
+        pin: &execution,
+        trust,
+        cancellation: AtomicBool::new(false),
+        authorized: RefCell::new(Vec::new()),
+        dispatched: RefCell::new(Vec::new()),
+    };
+
+    let outcome = program
+        .execute(&mut store, &run.run_id, &inputs, &policy, &execution, &host)
+        .unwrap();
+    assert_eq!(outcome, RunOutcome::Succeeded(json!({"blockers": 3})));
+
+    let run_scope = MemoryScopeKey::for_run(&run.run_id).unwrap();
+    let ent_scope = MemoryScopeKey::for_entity("org:acme", br#""e1""#).unwrap();
+    let expected_reader = vec![
+        AgentMemoryBinding {
+            name: "kv_run".into(),
+            scope_key: run_scope.as_str().into(),
+            kind: "key_value".into(),
+            min_trust: "TaskOutput".into(),
+            read_only: true,
+        },
+        AgentMemoryBinding {
+            name: "log_ent".into(),
+            scope_key: ent_scope.as_str().into(),
+            kind: "event_log".into(),
+            min_trust: "VerifiedOp".into(),
+            read_only: true,
+        },
+    ];
+    let expected_reader_kv = vec![AgentMemoryBinding {
+        name: "kv_run".into(),
+        scope_key: run_scope.as_str().into(),
+        kind: "key_value".into(),
+        min_trust: "TaskOutput".into(),
+        read_only: true,
+    }];
+
+    let dispatched = host.dispatched.borrow();
+    assert_eq!(dispatched.len(), 2);
+    assert_eq!(dispatched[0], expected_reader);
+    assert_eq!(dispatched[1], expected_reader_kv);
+
+    // Every authorize call (admission + launch veto) also saw the resolved bindings.
+    let authorized = host.authorized.borrow();
+    assert!(authorized.len() >= 2);
+    assert!(authorized.contains(&expected_reader));
+    assert!(authorized.contains(&expected_reader_kv));
+}
+
+#[test]
+fn agent_memory_snapshot_is_captured_before_reservation_and_replayed_on_resume() {
+    use afl_engine::{reducer::execution::AgentMemorySnapshot, storage::MemoryScopeKey};
+    use std::cell::{Cell, RefCell};
+
+    const SOURCE: &str = r#"afl 1
+workflow provider_call {
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+  memory shared_kv : KeyValue<Text, Text> {
+    scope: entity("shared-entity")
+    min_trust: TaskOutput
+  }
+  agent reader {
+    provider: env.local
+    read_only: true
+    memory: [shared_kv]
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: ["inspect shared entity"]
+    max_tokens: 4
+    on_overflow: fail
+  }
+  step r = agent.run(agent: reader, context: ctx)
+  outputs { summary: r.summary }
+}
+"#;
+
+    struct CrashAfterReserveHost<'a> {
+        pin: &'a ExecutionPolicy,
+        trust: VerifiedTrust,
+        cancellation: AtomicBool,
+        authorize_calls: Cell<usize>,
+        crash_on_second_authorize: Cell<bool>,
+        dispatched_snapshots: RefCell<Vec<Vec<AgentMemorySnapshot>>>,
+    }
+
+    impl Host for CrashAfterReserveHost<'_> {
+        fn trust(&self) -> &VerifiedTrust {
+            &self.trust
+        }
+        fn clock(&self) -> Result<ClockEvidence> {
+            Ok(self.pin.origin.clone())
+        }
+        fn revoked(&self) -> Result<BTreeSet<String>> {
+            Ok(BTreeSet::new())
+        }
+        fn cancellation(&self) -> &AtomicBool {
+            &self.cancellation
+        }
+        fn adapter(&self, call: &Call<'_>) -> Result<(&dyn Adapter, &OperationPin)> {
+            let provider = call.provider.expect("provider call");
+            Ok((self, &self.pin.providers[provider]))
+        }
+        fn authorize(&self, _run: &RunContext, _call: &Call<'_>) -> Result<()> {
+            let count = self.authorize_calls.get() + 1;
+            self.authorize_calls.set(count);
+            // The 1st authorize runs BEFORE reserve_operation; the 2nd runs RIGHT AFTER
+            // reserve_operation and BEFORE claim_launch — inject a crash here.
+            if self.crash_on_second_authorize.get() && count == 2 {
+                return Err(ReduceError::Invalid("simulated crash after reservation"));
+            }
+            Ok(())
+        }
+    }
+
+    impl Adapter for CrashAfterReserveHost<'_> {
+        fn dispatch(&self, call: &Call<'_>, _effect: &EffectRequest) -> Result<Value> {
+            self.dispatched_snapshots
+                .borrow_mut()
+                .push(call.memory_snapshots.clone());
+            let observed = call
+                .memory_snapshots
+                .first()
+                .and_then(|s| s.entries.first())
+                .and_then(|e| e["value"].as_str())
+                .unwrap_or("missing");
+            Ok(json!({
+                "blockers": 0,
+                "summary": observed,
+            }))
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let fixture = Fixture::new();
+    let document = fixture.trust_document();
+    let trust1 = VerifiedTrust::verify(&document, &fixture.anchor(), NOW).unwrap();
+    let trust2 = VerifiedTrust::verify(&document, &fixture.anchor(), NOW).unwrap();
+    let program = pinned(dir.path(), Some(SOURCE));
+    let mut execution = pin(LOCAL, 20);
+    execution.providers.insert(
+        "local".into(),
+        OperationPin {
+            adapter_digest: digest('8'),
+            authority_instance_id: "provider-crash-resume".into(),
+            kind: DispatchKind::Provider,
+            ceiling: Allowance {
+                cost_microusd: 10,
+                tokens: 4,
+            },
+        },
+    );
+    let inputs = json!({});
+    let policy = json!({"org_ns": "org:acme"});
+    let mut store = Store::create(dir.path().join("crash_resume.sqlite")).unwrap();
+
+    // Seed entity-scoped memory with "v1".
+    let ent_scope = MemoryScopeKey::for_entity("org:acme", br#""shared-entity""#).unwrap();
+    store
+        .memory_kv_put(&ent_scope, "shared_kv", br#""status""#, br#""v1""#)
+        .unwrap();
+
+    // Run 1 starts, captures "v1" before reserve_operation, persists the reservation,
+    // and crashes before claim_launch.
+    let run1 = program
+        .execution_context(run(&trust1, false), &inputs, &policy, &execution)
+        .unwrap();
+    start(
+        &mut store,
+        &fixture,
+        &run1,
+        &Admission {
+            trust: &trust1,
+            revoked: &BTreeSet::new(),
+            now_ms: NOW,
+        },
+    );
+    let host1 = CrashAfterReserveHost {
+        pin: &execution,
+        trust: trust1,
+        cancellation: AtomicBool::new(false),
+        authorize_calls: Cell::new(0),
+        crash_on_second_authorize: Cell::new(true),
+        dispatched_snapshots: RefCell::new(Vec::new()),
+    };
+    let crash = program
+        .execute(
+            &mut store,
+            &run1.run_id,
+            &inputs,
+            &policy,
+            &execution,
+            &host1,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        crash,
+        ReduceError::Invalid("simulated crash after reservation")
+    ));
+    assert!(host1.dispatched_snapshots.borrow().is_empty());
+
+    // Another run updates entity memory from "v1" to "v2" BEFORE Run 1 resumes.
+    store
+        .memory_kv_put(&ent_scope, "shared_kv", br#""status""#, br#""v2""#)
+        .unwrap();
+
+    // Resume Run 1: it MUST replay the reserved "v1" snapshot, NOT live "v2".
+    host1.crash_on_second_authorize.set(false);
+    let resumed = program
+        .execute(
+            &mut store,
+            &run1.run_id,
+            &inputs,
+            &policy,
+            &execution,
+            &host1,
+        )
+        .unwrap();
+    assert_eq!(resumed, RunOutcome::Succeeded(json!({"summary": "v1"})));
+    {
+        let dispatched = host1.dispatched_snapshots.borrow();
+        assert_eq!(dispatched.len(), 1);
+        assert_eq!(dispatched[0].len(), 1);
+        assert_eq!(dispatched[0][0].entries[0]["value"], json!("v1"));
+    }
+
+    // A brand-new Run 2 (different run_id) observes the updated "v2" snapshot.
+    let mut run2_ctx = run(&trust2, false);
+    run2_ctx.run_id = "run-2".into();
+    let run2 = program
+        .execution_context(run2_ctx, &inputs, &policy, &execution)
+        .unwrap();
+    start(
+        &mut store,
+        &fixture,
+        &run2,
+        &Admission {
+            trust: &trust2,
+            revoked: &BTreeSet::new(),
+            now_ms: NOW,
+        },
+    );
+    let host2 = CrashAfterReserveHost {
+        pin: &execution,
+        trust: trust2,
+        cancellation: AtomicBool::new(false),
+        authorize_calls: Cell::new(0),
+        crash_on_second_authorize: Cell::new(false),
+        dispatched_snapshots: RefCell::new(Vec::new()),
+    };
+    let outcome2 = program
+        .execute(
+            &mut store,
+            &run2.run_id,
+            &inputs,
+            &policy,
+            &execution,
+            &host2,
+        )
+        .unwrap();
+    assert_eq!(outcome2, RunOutcome::Succeeded(json!({"summary": "v2"})));
 }

@@ -12,6 +12,7 @@ mod compiler;
 mod control;
 pub mod decision_archive;
 mod expression;
+mod memory;
 mod model;
 pub mod package;
 mod steps;

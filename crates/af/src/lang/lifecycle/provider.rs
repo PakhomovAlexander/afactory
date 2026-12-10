@@ -22,7 +22,7 @@ use afl_engine::{
         self,
         execution::{Adapter, Allowance, Call, DispatchKind, OperationPin},
     },
-    storage::EffectRequest,
+    storage::{EffectRequest, MemoryScopeKey},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -317,6 +317,10 @@ pub(super) struct ProviderAdapter<'a> {
 }
 
 impl ProviderAdapter<'_> {
+    pub(super) fn max_request_bytes(&self) -> usize {
+        self.config.max_request_bytes
+    }
+
     pub(super) fn authorize(
         &self,
         trust: &VerifiedTrust,
@@ -339,6 +343,11 @@ impl ProviderAdapter<'_> {
         }
         if !call.read_only
             || !call.tools.is_empty()
+            || !call.memory_bindings.iter().all(|binding| {
+                binding.read_only
+                    && MemoryScopeKey::parse(&binding.scope_key).is_ok()
+                    && matches!(binding.kind.as_str(), "key_value" | "event_log")
+            })
             || !call.arguments["context"]["mounts"]
                 .as_object()
                 .is_some_and(|mounts| mounts.is_empty() || self.config.model_route().is_some())
@@ -349,7 +358,8 @@ impl ProviderAdapter<'_> {
         if let Some(route) = self.config.model_route() {
             messages(
                 call.arguments,
-                self.config.has_declared_context(call.arguments),
+                self.config.has_declared_context(call.arguments)
+                    || !call.memory_bindings.is_empty(),
             )?;
             let input = call.arguments["context"]["max_tokens"]
                 .as_u64()
@@ -423,6 +433,7 @@ impl Adapter for ProviderAdapter<'_> {
                 self.local_git.as_ref(),
             )?;
         }
+        self.materialize_memory_context(call, &mut arguments)?;
         let output = self.output_tokens(call)?;
         if self.config.model_route().is_some() {
             arguments["max_output_tokens"] = Value::from(output);
@@ -432,6 +443,20 @@ impl Adapter for ProviderAdapter<'_> {
 }
 
 impl ProviderAdapter<'_> {
+    pub(super) fn materialize_memory_context(
+        &self,
+        call: &Call<'_>,
+        arguments: &mut Value,
+    ) -> reducer::Result<()> {
+        context::append_captured_memory_snapshots(
+            arguments,
+            &call.memory_bindings,
+            &call.memory_snapshots,
+            self.config.max_request_bytes,
+        )?;
+        Ok(())
+    }
+
     fn turn(
         &self,
         call: &Call<'_>,
