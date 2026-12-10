@@ -1,0 +1,43 @@
+{
+  "observation_date": "2026-12-09",
+  "af_binary": {
+    "version": "0.15.4-rc.1",
+    "sha256": "1c9d9d1f0b4e314d51295990970c824b39c1e5cfe7ad8698d8dc4dd885c712c6"
+  },
+  "checkout": "080d1e2f5",
+  "execution_mode": "symbolic_local_mocks",
+  "suite": "af-dev-issue.afl.sim.json",
+  "focused_case": "protected_path_approved_with_ci_owner",
+  "probe": "Replace the checks_digest argument at rev.verify_goal@1 with dev_loop.diff_digest. Run af lang validate and af lang test at seed 1. Add mocks.eval_gate.expect_input.checks_digest to the focused case, using the check producer’s digest, and compare the two sources.",
+  "observations": {
+    "original": {
+      "expression": "dev_loop.checks_digest",
+      "sourceDigest": "sha256:de7ab55add9ffa0d114c4a3bd20cca1dc9f9054b0421a66c47d4912e1f2d2a15",
+      "validationErrors": 0,
+      "suitePassed": 10,
+      "suiteFailed": 0,
+      "case": "protected_path_approved_with_ci_owner",
+      "assertionPassed": true,
+      "errorCode": null,
+      "expectedChecksDigest": "sha256:f7392f83611cccda413d87249fde5e160e776816ac055007d776181fbf17e9b4",
+      "fixtureChecksDigest": "sha256:f7392f83611cccda413d87249fde5e160e776816ac055007d776181fbf17e9b4",
+      "fixtureDiffDigest": "sha256:b14910c07b8aae30e86296b6886200faf3b272e176870834423768b2be7db859",
+      "seed": 1
+    },
+    "substituted": {
+      "expression": "dev_loop.diff_digest",
+      "sourceDigest": "sha256:5ec5e75d04f71166bb1b17a26a1e630ceff43bda1797dced76f5a187b199f450",
+      "validationErrors": 0,
+      "suitePassed": 10,
+      "suiteFailed": 0,
+      "case": "protected_path_approved_with_ci_owner",
+      "assertionPassed": false,
+      "errorCode": "E0805",
+      "expectedChecksDigest": "sha256:f7392f83611cccda413d87249fde5e160e776816ac055007d776181fbf17e9b4",
+      "fixtureChecksDigest": "sha256:f7392f83611cccda413d87249fde5e160e776816ac055007d776181fbf17e9b4",
+      "fixtureDiffDigest": "sha256:b14910c07b8aae30e86296b6886200faf3b272e176870834423768b2be7db859",
+      "seed": 1
+    }
+  },
+  "scope": "Offline validation and simulation on the named macOS release candidate."
+}

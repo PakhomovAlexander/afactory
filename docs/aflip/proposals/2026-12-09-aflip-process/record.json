@@ -1,0 +1,19 @@
+{
+  "schema": "aflip/1",
+  "id": "AFLIP-2026-12-09-aflip-process",
+  "title": "How AFL evolves",
+  "kind": "process",
+  "status": "review",
+  "steward": "Codex (draft author)",
+  "next_action": "Verify the recorded workspace decision and its issuer’s project-owner or delegated authority against existing project records.",
+  "requires": [],
+  "supersedes": [],
+  "review": {
+    "evaluation": "evidence.json#/reviews/evaluation",
+    "kimi": "evidence.json#/reviews/kimi",
+    "subject_sha256": "sha256:9d363339055b070672d50b429a08e50de98589a16e85dcfb8a6244f220286fc8",
+    "terra": "evidence.json#/reviews/terra"
+  },
+  "decision": null,
+  "availability": []
+}

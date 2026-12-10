@@ -1,0 +1,14 @@
+{
+  "schema": "aflip/1",
+  "id": "AFLIP-YYYY-MM-DD-your-topic",
+  "title": "Proposal title",
+  "kind": "language",
+  "status": "draft",
+  "steward": "Replace with the author or responsible contributor",
+  "next_action": "Replace with the next concrete action",
+  "requires": [],
+  "supersedes": [],
+  "review": null,
+  "decision": null,
+  "availability": []
+}

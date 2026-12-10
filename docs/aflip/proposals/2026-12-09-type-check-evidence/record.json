@@ -1,0 +1,14 @@
+{
+  "schema": "aflip/1",
+  "id": "AFLIP-2026-12-09-type-check-evidence",
+  "title": "Type check evidence for the selected candidate",
+  "kind": "language",
+  "status": "draft",
+  "steward": "Codex (draft author)",
+  "next_action": "Resolve how the reference loop represents an unchecked candidate and specify the CLI diagnostic before requesting design review.",
+  "requires": [],
+  "supersedes": [],
+  "review": null,
+  "decision": null,
+  "availability": []
+}

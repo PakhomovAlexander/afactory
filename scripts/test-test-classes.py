@@ -52,6 +52,10 @@ def copy_catalog_sources(root):
     shutil.copyfile(ROOT / 'rust-toolchain.toml', root / 'rust-toolchain.toml')
 
 
+def copy_aflip_sources(root):
+    shutil.copytree(ROOT / 'docs/aflip', root / 'docs/aflip')
+
+
 def setUpModule():
     # Every test reads a test-local, empty quarantine file unless it is about quarantine, so
     # the suite passes whatever entries the shipped file holds. The `test-classes.py`
@@ -844,7 +848,12 @@ if mode == 'malformed':
     def test_full_gate_build_precedes_python_tests_with_real_step_receipts(self):
         # Keep the actual wrapper, Make graph and receipt writer. Only expensive payloads
         # are stand-ins; never run a nested real gate from this preflight regression.
-        preflight = ['ci-disk', 'adr-catalog', 'task-preflight', 'prereqs', 'gate-owner', 'nextest-gate', 'stress-proof',
+        aflip_steps = {
+            'aflip-registry': ['python3', '-I', '-B', 'docs/aflip/aflip.py', 'check', '--json'],
+            'aflip-registry-tests': ['python3', '-I', '-B', 'docs/aflip/test_aflip.py', '-v'],
+        }
+        preflight = [*aflip_steps, 'ci-disk', 'adr-catalog', 'task-preflight', 'prereqs',
+                     'gate-owner', 'nextest-gate', 'stress-proof',
                      'test-time-report', 'provider-auth-host', 'pi-host', 'task-wake-probes', 'pr-report', 'pr-lines',
                      'test-classes', 'test-catalog', 'workspace-fixtures', 'performance-schemas',
                      'performance-kernel-harness']
@@ -862,6 +871,7 @@ if mode == 'malformed':
             scripts = root / 'scripts'
             scripts.mkdir()
             shutil.copy2(ROOT / 'Makefile', root / 'Makefile')
+            copy_aflip_sources(root)
             for name in ('verify.sh', 'verify-body.sh', 'gate-owner.py', 'ci-step.py'):
                 shutil.copy2(ROOT / 'scripts' / name, scripts / name)
             # All command paths required by the full Make entry must exist in the fixture.
@@ -949,7 +959,7 @@ if mode == 'malformed':
                             if not status:
                                 wanted += [(label, 'release') for label in release]
                                 wanted += [(label, 'preflight') for label in
-                                           ('gate-owner', 'test-classes', 'test-catalog')]
+                                           (*aflip_steps, 'gate-owner', 'test-classes', 'test-catalog')]
                                 wanted += [(label, 'lint') for label in lint]
                                 wanted += [(f'class-{kind}', 'tests') for kind in
                                            ('functional', 'e2e', 'uix')]
@@ -958,6 +968,10 @@ if mode == 'malformed':
                                       else expected if entry == 'check'
                                       else [('test-build', 'build'), ('test', 'tests')])
                         self.assertEqual([(r['label'], r['stage']) for r in records], wanted)
+                        aflip_commands = {r['label']: r['command'] for r in records
+                                          if r['label'] in aflip_steps}
+                        reached_preflight = entry == 'check' or (entry == 'fast' and not status)
+                        self.assertEqual(aflip_commands, aflip_steps if reached_preflight else {})
                         build = next(r for r in records if r['label'] == 'test-build')
                         self.assertEqual(build['command'], ['cargo', 'test', '--locked', '--no-run'])
                         self.assertEqual(build['exit_code'], status)
@@ -993,6 +1007,7 @@ if mode == 'malformed':
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             shutil.copy2(ROOT / 'Makefile', root / 'Makefile')
+            copy_aflip_sources(root)
             shutil.copyfile(ROOT / 'rust-toolchain.toml', root / 'rust-toolchain.toml')
             shutil.copytree(ROOT / 'scripts', root / 'scripts')
             for directory in ('.config', 'schemas', '.github'):
@@ -1246,6 +1261,7 @@ ET.ElementTree(root).write(path, encoding='unicode')
             scripts = source / 'scripts'
             scripts.mkdir(parents=True)
             shutil.copyfile(ROOT / 'Makefile', source / 'Makefile')
+            copy_aflip_sources(source)
             for name in ('ci-step.py', 'test-class-python.py'):
                 shutil.copyfile(ROOT / 'scripts' / name, scripts / name)
             # Keep the real workflow/Make/timing entrypoints; stand in for the expensive payloads.
@@ -1283,7 +1299,8 @@ ET.ElementTree(root).write(path, encoding='unicode')
             self.assertEqual([r['label'] for r in records], ['fmt', 'lint', 'lint-diagnostic-features',
                              'contract-inventory', 'contract-inventory-tests', 'release-harness', 'release-contract', 'release-contract-tests', 'dev-release-tests', 'release-resolution',
                              'changelog-notes-tests', 'changelog-notes', 'quarantine-scan-tests', 'af-pin-tests', 'af-pin',
-                             'telemetry-contract', 'gate-owner', 'test-classes', 'test-catalog', 'cli-smoke', 'release-smoke'])
+                             'telemetry-contract', 'aflip-registry', 'aflip-registry-tests',
+                             'gate-owner', 'test-classes', 'test-catalog', 'cli-smoke', 'release-smoke'])
             self.assertTrue(all(r['schema'] == 'af.ci-step/1' and r['exit_code'] == 0
                                 and r['elapsed_seconds'] >= 0 and r['started_at'] for r in records))
             self.assertEqual([json.loads(line)[0] for line in calls.read_text().splitlines()],
@@ -1298,6 +1315,7 @@ ET.ElementTree(root).write(path, encoding='unicode')
             scripts = source / 'scripts'
             scripts.mkdir(parents=True)
             shutil.copy2(ROOT / 'Makefile', source / 'Makefile')
+            copy_aflip_sources(source)
             for name in ('ci-step.py', 'test-class-python.py'):
                 shutil.copy2(ROOT / 'scripts' / name, scripts / name)
             # Exercise all real Make recipes that invoke the recorder with tiny unittest inputs.
@@ -1314,8 +1332,9 @@ ET.ElementTree(root).write(path, encoding='unicode')
             files = [p for p in source.rglob('*') if p.is_file()]
             for p in files:
                 p.chmod(0o444)
-            scripts.chmod(0o555)
-            source.chmod(0o555)
+            directories = [source, *(p for p in source.rglob('*') if p.is_dir())]
+            for directory in directories:
+                directory.chmod(0o555)
             try:
                 with self.assertRaises(PermissionError):
                     (source / 'forbidden').write_text('no')
@@ -1331,15 +1350,15 @@ ET.ElementTree(root).write(path, encoding='unicode')
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(len(list((output / 'base-evidence').glob('*.xml'))), 9)
                 records = [json.loads(line) for line in metrics.read_text().splitlines()]
-                self.assertEqual(len(records), 16)
+                self.assertEqual(len(records), 18)
                 self.assertTrue(all(r['exit_code'] == 0 for r in records))
                 after = {str(p.relative_to(source)): p.read_bytes() for p in source.rglob('*') if p.is_file()}
                 self.assertEqual(before, after)
                 self.assertFalse((source / 'target').exists())
                 self.assertEqual(list(source.rglob('__pycache__')), [])
             finally:
-                source.chmod(0o755)
-                scripts.chmod(0o755)
+                for directory in directories:
+                    directory.chmod(0o755)
                 for p in files:
                     p.chmod(0o644)
 
@@ -2142,6 +2161,7 @@ class TaskGateConfig(unittest.TestCase):
             scripts = root / 'scripts'
             scripts.mkdir()
             shutil.copyfile(ROOT / 'Makefile', root / 'Makefile')
+            copy_aflip_sources(root)
             for name in ('verify.sh', 'verify-body.sh', 'gate-owner.py', 'ci-step.py',
                          'test-class-python.py'):
                 shutil.copyfile(ROOT / 'scripts' / name, scripts / name)
@@ -2255,6 +2275,7 @@ class TaskGateConfig(unittest.TestCase):
             scripts = root / 'scripts'
             scripts.mkdir()
             shutil.copyfile(ROOT / 'Makefile', root / 'Makefile')
+            copy_aflip_sources(root)
             for name in ('ci-step.py', 'test-class-python.py'):
                 shutil.copyfile(ROOT / 'scripts' / name, scripts / name)
             sample = ('import unittest\nclass Case(unittest.TestCase):\n'
@@ -2290,6 +2311,8 @@ class TaskGateConfig(unittest.TestCase):
             self.assertIn('release/dev-release-tests: NOT RUN', result.stdout)
             labels = [json.loads(line)['label'] for line in metrics.read_text().splitlines()]
             self.assertNotIn('dev-release-tests', labels)
+            self.assertIn('aflip-registry', labels)
+            self.assertIn('aflip-registry-tests', labels)
             # Direct release-check and base-check must still run dev-release-tests even with the file set.
             for direct in ('release-check', 'base-check'):
                 failed = subprocess.run(['make', direct], cwd=root, env=env,
