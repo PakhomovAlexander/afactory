@@ -5,7 +5,7 @@ use crate::error::{GatewayError, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum permitted non-step sampling skew between wall clock and suspend-aware boot clock
@@ -192,6 +192,19 @@ struct SyncStatusFile {
     pub boot_id: String,
 }
 
+/// Monotonic boot-clock anchor for a verified `timedatectl show-timesync` NTP exchange.
+///
+/// Prevents a forward or backward wall-clock step smaller than `PollIntervalUSec` from being
+/// misclassified as elapsed sample age against a previously observed `DestinationTimestamp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TimedatectlAnchor {
+    dest_ts_ms: u64,
+    observed_boottime_ms: u64,
+    observed_wall_ms: u64,
+    anchored_half_ms: u64,
+    initial_age_ms: u64,
+}
+
 /// Production host UTC clock source that establishes a live conservative uncertainty bound
 /// from either a host-maintained sync status file or host NTP tooling (`chronyc` / `timedatectl`),
 /// failing closed whenever synchronization is lost or cannot be verified.
@@ -199,6 +212,7 @@ struct SyncStatusFile {
 pub struct SystemClock {
     mode: SystemClockMode,
     max_slew_ppm: u64,
+    timedatectl_anchor: Arc<Mutex<Option<TimedatectlAnchor>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -224,6 +238,7 @@ impl SystemClock {
         Ok(Self {
             mode: SystemClockMode::HostNtp,
             max_slew_ppm,
+            timedatectl_anchor: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -242,6 +257,7 @@ impl SystemClock {
                 max_age_ms,
             },
             max_slew_ppm,
+            timedatectl_anchor: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -413,44 +429,53 @@ impl SystemClock {
         Ok(UtcInterval::new(lo_ms, hi_ms))
     }
 
-    fn probe_host_ntp(max_slew_ppm: u64) -> Result<UtcInterval> {
+    fn probe_host_ntp(&self) -> Result<UtcInterval> {
         let started = std::time::Instant::now();
-        let probe_half_ms =
-            select_host_ntp_half_uncertainty_ms(probe_chronyc_half_uncertainty_ms, || {
-                let probe_now_ms = Self::current_unix_ms()?;
-                probe_timedatectl_half_uncertainty_ms(probe_now_ms, max_slew_ppm)
-            })?;
+        let mut interval = select_host_ntp_interval(
+            || {
+                let Some(half_ms) = probe_chronyc_half_uncertainty_ms()? else {
+                    return Ok(None);
+                };
+                let now_ms = Self::current_unix_ms()?;
+                Ok(Some(UtcInterval::centered(now_ms, half_ms)))
+            },
+            || probe_timedatectl_interval(&self.timedatectl_anchor, self.max_slew_ppm),
+        )?;
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        // Sample wall clock AFTER the probe and conservatively widen half-uncertainty by the full
-        // probe duration plus configured slew over that interval.
-        let now_ms = Self::current_unix_ms()?;
-        let elapsed_slew = err_local_ms(elapsed_ms, max_slew_ppm).unwrap_or(u64::MAX);
-        let total_half_ms = probe_half_ms
+        // Conservatively widen the returned interval by the full probe duration plus configured
+        // slew over that interval.
+        let elapsed_slew = err_local_ms(elapsed_ms, self.max_slew_ppm).unwrap_or(u64::MAX);
+        interval.lo_ms = interval
+            .lo_ms
+            .saturating_sub(elapsed_ms)
+            .saturating_sub(elapsed_slew);
+        interval.hi_ms = interval
+            .hi_ms
             .saturating_add(elapsed_ms)
             .saturating_add(elapsed_slew);
-        Ok(UtcInterval::centered(now_ms, total_half_ms))
+        Ok(interval)
     }
 }
 
-/// Select the first verified host NTP half-uncertainty source: prefer `chronyc`, and fall back to
+/// Select the first verified host NTP UTC interval source: prefer `chronyc`, and fall back to
 /// `timedatectl` whenever `chronyc` is either not installed (`Ok(None)`) or cannot reach a
 /// synchronized `chronyd` (`Err(_)`). Fail closed with a combined error if neither source yields a
 /// verified synchronized bound.
-fn select_host_ntp_half_uncertainty_ms<FChronyc, FTimedatectl>(
+fn select_host_ntp_interval<FChronyc, FTimedatectl>(
     probe_chronyc: FChronyc,
     probe_timedatectl: FTimedatectl,
-) -> Result<u64>
+) -> Result<UtcInterval>
 where
-    FChronyc: FnOnce() -> Result<Option<u64>>,
-    FTimedatectl: FnOnce() -> Result<Option<u64>>,
+    FChronyc: FnOnce() -> Result<Option<UtcInterval>>,
+    FTimedatectl: FnOnce() -> Result<Option<UtcInterval>>,
 {
     let chronyc_err = match probe_chronyc() {
-        Ok(Some(half_ms)) => return Ok(half_ms),
+        Ok(Some(interval)) => return Ok(interval),
         Ok(None) => None,
         Err(err) => Some(err),
     };
     match probe_timedatectl() {
-        Ok(Some(half_ms)) => Ok(half_ms),
+        Ok(Some(interval)) => Ok(interval),
         Ok(None) => match chronyc_err {
             Some(ch_err) => Err(GatewayError::ClockUnsynchronized(format!(
                 "chronyc failed ({ch_err}); timedatectl unavailable"
@@ -692,14 +717,20 @@ fn parse_systemd_utc_timestamp_ms(raw: &str) -> Option<u64> {
         .checked_add(frac_ms)
 }
 
+/// Parsed, validated `timedatectl show` / `timedatectl show-timesync` NTP exchange summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TimedatectlSample {
+    dest_ts_ms: u64,
+    poll_interval_ms: u64,
+    base_half_ms: u64,
+}
+
 /// Parse `timedatectl show` (timedated) and `timedatectl show-timesync` (timesyncd) outputs into a
-/// conservative UTC half-uncertainty bound in milliseconds relative to `now_ms`.
-fn parse_timedatectl_timesync_half_uncertainty_ms(
+/// validated NTP exchange summary with conservative base half-uncertainty at `DestinationTimestamp`.
+fn parse_timedatectl_timesync_sample(
     show_text: &str,
     timesync_text: &str,
-    now_ms: u64,
-    max_slew_ppm: u64,
-) -> Result<u64> {
+) -> Result<TimedatectlSample> {
     let mut synced = false;
     for line in show_text.lines() {
         if let Some(v) = line.strip_prefix("NTPSynchronized=") {
@@ -971,21 +1002,6 @@ fn parse_timedatectl_timesync_half_uncertainty_ms(
         )));
     }
 
-    if dest_ts_ms > now_ms {
-        let ahead_ms = dest_ts_ms - now_ms;
-        if ahead_ms > TIMEDATECTL_FUTURE_TOLERANCE_MS {
-            return Err(GatewayError::ClockUnsynchronized(format!(
-                "wall clock stepped backward relative to NTPMessage DestinationTimestamp (ahead_ms={ahead_ms})"
-            )));
-        }
-    }
-    let age_ms = now_ms.saturating_sub(dest_ts_ms);
-    if age_ms > poll_ms {
-        return Err(GatewayError::ClockUnsynchronized(format!(
-            "timedatectl NTPMessage is stale (age_ms={age_ms} > poll_interval_ms={poll_ms})"
-        )));
-    }
-
     let measured_base_f64 = (root_distance_ms + ntp_jitter_ms).ceil();
     if !measured_base_f64.is_finite()
         || measured_base_f64 < 0.0
@@ -996,20 +1012,104 @@ fn parse_timedatectl_timesync_half_uncertainty_ms(
         ));
     }
     let measured_base_ms = measured_base_f64 as u64;
-    let sample_drift_ms = err_local_ms(age_ms, max_slew_ppm).map_err(|_| {
-        GatewayError::ClockUnsynchronized("timedatectl sample age slew bound overflow".to_string())
-    })?;
-    Ok(raw_offset_ms
+    let base_half_ms = raw_offset_ms
         .saturating_add(peer_delay_half_ms)
         .saturating_add(TIMEDATECTL_TIMESTAMP_QUANTIZATION_MS)
         .saturating_add(precision_ms)
-        .saturating_add(measured_base_ms)
-        .saturating_add(sample_drift_ms))
+        .saturating_add(measured_base_ms);
+    Ok(TimedatectlSample {
+        dest_ts_ms,
+        poll_interval_ms: poll_ms,
+        base_half_ms,
+    })
+}
+
+/// Evaluate `timedatectl show` / `timedatectl show-timesync` output against explicit wall-clock
+/// and suspend-aware boot-clock readings and a per-clock monotonic anchor.
+///
+/// When `DestinationTimestamp` matches the anchored exchange, enforces a suspend-aware boot-clock
+/// vs wall-clock discontinuity check (failing closed on forward/backward wall steps or backward
+/// boot clock) and anchors the returned UTC interval to `anchor.observed_wall_ms + boot_elapsed_ms`
+/// widened by `err_local_ms(boot_elapsed_ms, max_slew_ppm)` rather than trusting a stepped wall
+/// clock. When `DestinationTimestamp` is new, validates freshness and records a new anchor.
+fn evaluate_timedatectl_timesync(
+    show_text: &str,
+    timesync_text: &str,
+    now_wall_ms: u64,
+    now_boottime_ms: u64,
+    max_slew_ppm: u64,
+    anchor: &mut Option<TimedatectlAnchor>,
+) -> Result<UtcInterval> {
+    let sample = parse_timedatectl_timesync_sample(show_text, timesync_text)?;
+    if let Some(prev) = *anchor
+        && prev.dest_ts_ms == sample.dest_ts_ms
+    {
+        let Some(boot_elapsed_ms) = now_boottime_ms.checked_sub(prev.observed_boottime_ms) else {
+            return Err(GatewayError::ClockUnsynchronized(
+                "boot clock moved backward relative to anchored timedatectl NTPMessage".to_string(),
+            ));
+        };
+        let boot_slew_ms = err_local_ms(boot_elapsed_ms, max_slew_ppm).map_err(|_| {
+            GatewayError::ClockUnsynchronized("timedatectl anchor slew bound overflow".to_string())
+        })?;
+        let wall_delta_ms = i128::from(now_wall_ms) - i128::from(prev.observed_wall_ms);
+        let discrepancy_ms = wall_delta_ms.abs_diff(i128::from(boot_elapsed_ms));
+        let max_allowed_step_ms =
+            u128::from(boot_slew_ms.saturating_add(SYNC_FILE_STEP_TOLERANCE_MS));
+        if discrepancy_ms > max_allowed_step_ms {
+            return Err(GatewayError::ClockUnsynchronized(format!(
+                "wall-clock step detected against anchored timedatectl NTPMessage (wall_delta_ms={wall_delta_ms}, boot_elapsed_ms={boot_elapsed_ms}, max_allowed_diff_ms={max_allowed_step_ms})"
+            )));
+        }
+        let wall_age_ms = now_wall_ms.saturating_sub(sample.dest_ts_ms);
+        let boot_total_age_ms = prev.initial_age_ms.saturating_add(boot_elapsed_ms);
+        let effective_age_ms = wall_age_ms.max(boot_total_age_ms);
+        if effective_age_ms > sample.poll_interval_ms {
+            return Err(GatewayError::ClockUnsynchronized(format!(
+                "timedatectl NTPMessage is stale (age_ms={effective_age_ms} > poll_interval_ms={})",
+                sample.poll_interval_ms
+            )));
+        }
+        let anchored_now_ms = prev.observed_wall_ms.saturating_add(boot_elapsed_ms);
+        let total_half_ms = prev.anchored_half_ms.saturating_add(boot_slew_ms);
+        return Ok(UtcInterval::centered(anchored_now_ms, total_half_ms));
+    }
+
+    if sample.dest_ts_ms > now_wall_ms {
+        let ahead_ms = sample.dest_ts_ms - now_wall_ms;
+        if ahead_ms > TIMEDATECTL_FUTURE_TOLERANCE_MS {
+            return Err(GatewayError::ClockUnsynchronized(format!(
+                "wall clock stepped backward relative to NTPMessage DestinationTimestamp (ahead_ms={ahead_ms})"
+            )));
+        }
+    }
+    let age_ms = now_wall_ms.saturating_sub(sample.dest_ts_ms);
+    if age_ms > sample.poll_interval_ms {
+        return Err(GatewayError::ClockUnsynchronized(format!(
+            "timedatectl NTPMessage is stale (age_ms={age_ms} > poll_interval_ms={})",
+            sample.poll_interval_ms
+        )));
+    }
+    let sample_drift_ms = err_local_ms(age_ms, max_slew_ppm).map_err(|_| {
+        GatewayError::ClockUnsynchronized("timedatectl sample age slew bound overflow".to_string())
+    })?;
+    let anchored_half_ms = sample.base_half_ms.saturating_add(sample_drift_ms);
+    *anchor = Some(TimedatectlAnchor {
+        dest_ts_ms: sample.dest_ts_ms,
+        observed_boottime_ms: now_boottime_ms,
+        observed_wall_ms: now_wall_ms,
+        anchored_half_ms,
+        initial_age_ms: age_ms,
+    });
+    Ok(UtcInterval::centered(now_wall_ms, anchored_half_ms))
 }
 
 /// Probe `timedatectl show` (timedated) and `timedatectl show-timesync` (timesyncd) on systemd
-/// hosts.
-fn probe_timedatectl_half_uncertainty_ms(now_ms: u64, max_slew_ppm: u64) -> Result<Option<u64>> {
+/// hosts, anchoring each `NTPMessage` `DestinationTimestamp` to the suspend-aware boot clock.
+fn probe_timedatectl_interval(
+    anchor: &Mutex<Option<TimedatectlAnchor>>,
+    max_slew_ppm: u64,
+) -> Result<Option<UtcInterval>> {
     let show_output = match Command::new("timedatectl")
         .env("TZ", "UTC")
         .env("LC_ALL", "C")
@@ -1052,21 +1152,28 @@ fn probe_timedatectl_half_uncertainty_ms(now_ms: u64, max_slew_ppm: u64) -> Resu
             "timedatectl show-timesync exited non-zero".to_string(),
         ));
     }
+    let now_boottime_ms = SystemClock::current_boottime_ms()?;
+    let now_wall_ms = SystemClock::current_unix_ms()?;
     let show_text = String::from_utf8_lossy(&show_output.stdout);
     let timesync_text = String::from_utf8_lossy(&timesync_output.stdout);
-    let half_ms = parse_timedatectl_timesync_half_uncertainty_ms(
+    let mut anchor_guard = anchor.lock().map_err(|_| {
+        GatewayError::ClockUnsynchronized("timedatectl anchor lock poisoned".to_string())
+    })?;
+    let interval = evaluate_timedatectl_timesync(
         &show_text,
         &timesync_text,
-        now_ms,
+        now_wall_ms,
+        now_boottime_ms,
         max_slew_ppm,
+        &mut anchor_guard,
     )?;
-    Ok(Some(half_ms))
+    Ok(Some(interval))
 }
 
 impl ClockSource for SystemClock {
     fn utc_interval(&self) -> Result<UtcInterval> {
         match &self.mode {
-            SystemClockMode::HostNtp => Self::probe_host_ntp(self.max_slew_ppm),
+            SystemClockMode::HostNtp => self.probe_host_ntp(),
             SystemClockMode::SyncFile { path, max_age_ms } => {
                 let current_boot_id = Self::current_boot_id()?;
                 let started = std::time::Instant::now();
@@ -1302,6 +1409,24 @@ mod timedatectl_tests {
     use crate::config::DEFAULT_MAX_CLOCK_WIDTH_MS;
     const HOST_CLOCK_MIN_SLEW_PPM: u64 = 100_500;
 
+    fn parse_timedatectl_timesync_half_uncertainty_ms(
+        show_text: &str,
+        timesync_text: &str,
+        now_ms: u64,
+        max_slew_ppm: u64,
+    ) -> Result<u64> {
+        let mut anchor = None;
+        let interval = evaluate_timedatectl_timesync(
+            show_text,
+            timesync_text,
+            now_ms,
+            100_000,
+            max_slew_ppm,
+            &mut anchor,
+        )?;
+        Ok(interval.width_ms().expect("non-inverted interval") / 2)
+    }
+
     #[test]
     fn parses_systemd_utc_timestamps_including_leap_years() {
         assert_eq!(
@@ -1341,18 +1466,19 @@ mod timedatectl_tests {
 
     #[test]
     fn host_ntp_falls_back_to_timedatectl_when_chronyc_errors() {
-        let bound = select_host_ntp_half_uncertainty_ms(
+        let fallback_interval = UtcInterval::centered(1_700_000_000_000, 248);
+        let interval = select_host_ntp_interval(
             || {
                 Err(GatewayError::ClockUnsynchronized(
                     "chronyc tracking exited non-zero".to_string(),
                 ))
             },
-            || Ok(Some(248)),
+            || Ok(Some(fallback_interval)),
         )
         .expect("stopped chronyd must fall back to timedatectl");
-        assert_eq!(bound, 248);
+        assert_eq!(interval, fallback_interval);
 
-        let err = select_host_ntp_half_uncertainty_ms(
+        let err = select_host_ntp_interval(
             || {
                 Err(GatewayError::ClockUnsynchronized(
                     "chronyc tracking exited non-zero".to_string(),
@@ -1628,5 +1754,123 @@ mod timedatectl_tests {
             ),
             Err(GatewayError::ClockUnsynchronized(_))
         ));
+    }
+
+    #[test]
+    fn timedatectl_anchor_fails_closed_on_forward_wall_step_and_recovers_on_fresh_exchange() {
+        let show = "NTPSynchronized=yes\n";
+        let initial_timesync = concat!(
+            "RootDistanceMaxUSec=5s\n",
+            "PollIntervalUSec=32s\n",
+            "NTPMessage={ Leap=0, Precision=-25, RootDelay=12ms, RootDispersion=15ms, ",
+            "OriginateTimestamp=Thu 2026-12-10 02:30:00 UTC, ",
+            "ReceiveTimestamp=Thu 2026-12-10 02:30:00 UTC, ",
+            "TransmitTimestamp=Thu 2026-12-10 02:30:00 UTC, ",
+            "DestinationTimestamp=Thu 2026-12-10 02:30:00 UTC, Ignored=no, Jitter=1ms }\n",
+        );
+        let dest_ts_ms = parse_systemd_utc_timestamp_ms("Thu 2026-12-10 02:30:00 UTC").unwrap();
+        let wall_t0 = dest_ts_ms + 500;
+        let boot_b0 = 1_000_000_u64;
+        let mut anchor = None;
+
+        // 1. Observe a fresh NTPMessage at wall=T, boot=B -> establishes monotonic anchor.
+        let initial = evaluate_timedatectl_timesync(
+            show,
+            initial_timesync,
+            wall_t0,
+            boot_b0,
+            HOST_CLOCK_MIN_SLEW_PPM,
+            &mut anchor,
+        )
+        .expect("fresh NTPMessage must succeed and record anchor");
+        let saved_anchor = anchor.expect("anchor must be populated");
+        assert_eq!(saved_anchor.dest_ts_ms, dest_ts_ms);
+        assert_eq!(saved_anchor.observed_wall_ms, wall_t0);
+        assert_eq!(saved_anchor.observed_boottime_ms, boot_b0);
+        assert_eq!(
+            initial,
+            UtcInterval::centered(wall_t0, saved_anchor.anchored_half_ms)
+        );
+
+        // 2. Normal monotonic progression (+50ms wall, +50ms boot) stays anchored to boot clock.
+        let progressed = evaluate_timedatectl_timesync(
+            show,
+            initial_timesync,
+            wall_t0 + 50,
+            boot_b0 + 50,
+            HOST_CLOCK_MIN_SLEW_PPM,
+            &mut anchor,
+        )
+        .expect("consistent wall/boot progression must succeed");
+        let expected_slew = err_local_ms(50, HOST_CLOCK_MIN_SLEW_PPM).unwrap();
+        assert_eq!(
+            progressed,
+            UtcInterval::centered(wall_t0 + 50, saved_anchor.anchored_half_ms + expected_slew)
+        );
+
+        // 3. Forward wall-clock step (+2000ms wall while boot advances only +50ms) with the SAME
+        // DestinationTimestamp (< PollIntervalUSec) MUST fail closed instead of shifting forward!
+        let step_err = evaluate_timedatectl_timesync(
+            show,
+            initial_timesync,
+            wall_t0 + 2_000,
+            boot_b0 + 50,
+            HOST_CLOCK_MIN_SLEW_PPM,
+            &mut anchor,
+        )
+        .expect_err("2s forward wall step against anchored NTPMessage must fail closed");
+        assert!(
+            matches!(step_err, GatewayError::ClockUnsynchronized(ref msg) if msg.contains("wall-clock step detected")),
+            "expected ClockUnsynchronized wall-clock step error, got: {step_err:?}"
+        );
+        // Anchor remains intact until a fresh DestinationTimestamp arrives.
+        assert_eq!(anchor, Some(saved_anchor));
+
+        // Backward boot clock against the anchored exchange also fails closed.
+        let backward_boot_err = evaluate_timedatectl_timesync(
+            show,
+            initial_timesync,
+            wall_t0 + 50,
+            boot_b0 - 1,
+            HOST_CLOCK_MIN_SLEW_PPM,
+            &mut anchor,
+        )
+        .expect_err("backward boot clock must fail closed");
+        assert!(matches!(
+            backward_boot_err,
+            GatewayError::ClockUnsynchronized(_)
+        ));
+
+        // 4. Receive a fresh NTPMessage with a newer DestinationTimestamp after the step ->
+        // re-anchors and recovers cleanly.
+        let fresh_timesync = concat!(
+            "RootDistanceMaxUSec=5s\n",
+            "PollIntervalUSec=32s\n",
+            "NTPMessage={ Leap=0, Precision=-25, RootDelay=12ms, RootDispersion=15ms, ",
+            "OriginateTimestamp=Thu 2026-12-10 02:30:05 UTC, ",
+            "ReceiveTimestamp=Thu 2026-12-10 02:30:05 UTC, ",
+            "TransmitTimestamp=Thu 2026-12-10 02:30:05 UTC, ",
+            "DestinationTimestamp=Thu 2026-12-10 02:30:05 UTC, Ignored=no, Jitter=1ms }\n",
+        );
+        let new_dest_ts_ms = parse_systemd_utc_timestamp_ms("Thu 2026-12-10 02:30:05 UTC").unwrap();
+        let wall_t2 = new_dest_ts_ms + 200;
+        let boot_b2 = boot_b0 + 5_000;
+        let recovered = evaluate_timedatectl_timesync(
+            show,
+            fresh_timesync,
+            wall_t2,
+            boot_b2,
+            HOST_CLOCK_MIN_SLEW_PPM,
+            &mut anchor,
+        )
+        .expect("fresh NTPMessage with newer DestinationTimestamp must recover cleanly");
+        let new_anchor = anchor.expect("new anchor must be recorded");
+        assert_eq!(new_anchor.dest_ts_ms, new_dest_ts_ms);
+        assert_eq!(new_anchor.observed_wall_ms, wall_t2);
+        assert_eq!(new_anchor.observed_boottime_ms, boot_b2);
+        assert_eq!(
+            recovered,
+            UtcInterval::centered(wall_t2, new_anchor.anchored_half_ms)
+        );
     }
 }
