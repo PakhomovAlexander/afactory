@@ -266,6 +266,7 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
         ),
         ("af lang status", Some(json!([]))),
         ("af lang wait", Some(json!([]))),
+        ("af lang watch", Some(json!([]))),
         (
             "af lang decide",
             Some(json!([{"state": "store", "when": "--choice"}])),
