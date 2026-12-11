@@ -2235,17 +2235,25 @@ workflow unavailable {{
             .get("execution", &format!("sha256:{commitment}"))
             .ok()
             .unwrap();
-        let mut invalid: Value = serde_json::from_str(&saved).unwrap();
+        let current: Value = serde_json::from_str(&saved).unwrap();
+        let validator = validator("cli-execution-v3");
+        assert!(validator.is_valid(&current));
+
+        let mut invalid = current.clone();
         invalid["policy"]["providers"]["fixture"]["kind"] = json!("local");
-        assert!(!validator("cli-execution-v2").is_valid(&invalid));
-        let bytes = serde_json::to_vec(&invalid).unwrap();
-        let id = digest(&bytes);
-        state.put("execution", &id, &bytes).ok().unwrap();
-        run.run_id = format!("run-exec-{}", id.strip_prefix("sha256:").unwrap());
-        let Err(error) = execution::BoundExecution::open(&state, &run) else {
-            panic!("reader accepted a provider declared as a local operation");
-        };
-        assert_eq!(error.message, "invalid afl/cli-execution@3 declaration");
+        let mut retired = current;
+        retired["schema"] = json!("afl/cli-execution@2");
+        for declaration in [invalid, retired] {
+            assert!(!validator.is_valid(&declaration));
+            let bytes = serde_json::to_vec(&declaration).unwrap();
+            let id = digest(&bytes);
+            state.put("execution", &id, &bytes).ok().unwrap();
+            run.run_id = format!("run-exec-{}", id.strip_prefix("sha256:").unwrap());
+            let Err(error) = execution::BoundExecution::open(&state, &run) else {
+                panic!("reader accepted an invalid execution declaration: {declaration}");
+            };
+            assert_eq!(error.message, "invalid afl/cli-execution@3 declaration");
+        }
     }
 
     fn can_confine() -> bool {
@@ -2742,6 +2750,22 @@ workflow unavailable {
         let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
         let preimage: Value = serde_json::from_str(canonical).unwrap();
         let run = preimage["run"]["run_id"].as_str().unwrap();
+        let state = State(f.dir.path().join("state/afl"));
+        let commitment = run.strip_prefix("run-exec-").unwrap();
+        let saved = state
+            .get("execution", &format!("sha256:{commitment}"))
+            .ok()
+            .unwrap();
+        let declaration: Value = serde_json::from_str(&saved).unwrap();
+        validate("cli-execution-v3", &declaration);
+        assert_eq!(
+            declaration["policy"]["operations"][READ]["kind"],
+            "read_only_observation"
+        );
+        assert_eq!(
+            declaration["settlement_sources"]["issue_settled"],
+            json!(settlement)
+        );
         let proof = sign(&f.starter, canonical.as_bytes());
         let start = Fixture::signed_args(&pin, &challenge, &proof);
         if !can_confine() {
@@ -2870,7 +2894,7 @@ workflow unavailable {
                 .ok()
                 .unwrap();
             validate(
-                "cli-execution-v2",
+                "cli-execution-v3",
                 &serde_json::from_str(&saved_plan).unwrap(),
             );
             let start = Fixture::signed_args(&pin, &challenge, &proof);

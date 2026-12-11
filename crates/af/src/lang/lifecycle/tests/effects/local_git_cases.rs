@@ -547,9 +547,7 @@ fn signed_git_sandbox_only_ceiling_refuses_reference_before_pin_or_run() {
 
 #[test]
 fn signed_frozen_issue_reaches_development_only_for_trusted_author_and_editor() {
-    if !require_confinement() {
-        return;
-    }
+    let confined = require_confinement();
     let f = Fixture::new();
     let repo = Repository::new(&f);
     configure_host(&f, Some(&repo), true);
@@ -562,16 +560,19 @@ fn signed_frozen_issue_reaches_development_only_for_trusted_author_and_editor() 
             &json!({"repo":"local/example","issue_number":issue}).to_string(),
         );
         let exit = i32::from(issue == 1);
-        let (run, status) = signed_start(&f, &pin, exit);
-        let status = status.unwrap();
+        let challenge = f.requester_challenge(&pin);
+        let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+        let preimage: Value = serde_json::from_str(canonical).unwrap();
+        let run = preimage["run"]["run_id"].as_str().unwrap().to_owned();
         let execution_id = format!("sha256:{}", run.strip_prefix("run-exec-").unwrap());
         let state = State(f.dir.path().join("state/afl"));
         let execution: Value =
             serde_json::from_str(&state.get("execution", &execution_id).ok().unwrap()).unwrap();
+        validate("cli-execution-v3", &execution);
         let operations = execution["policy"]["operations"].as_object().unwrap();
         assert_eq!(operations.len(), 7);
+        assert_eq!(operations[READ]["kind"], "read_only_observation");
         for operation in [
-            READ,
             CHECKOUT,
             SEAL,
             CHECK,
@@ -581,6 +582,11 @@ fn signed_frozen_issue_reaches_development_only_for_trusted_author_and_editor() 
         ] {
             assert_eq!(operations[operation]["kind"], "local");
         }
+        if !confined {
+            return;
+        }
+        let proof = sign(&f.starter, canonical.as_bytes());
+        let status = f.json(&Fixture::signed_args(&pin, &challenge, &proof), exit, None);
         let sql = store(&f);
         let saved: BTreeMap<String, Vec<u8>> = sql
             .prepare("SELECT frame_key, result FROM effects WHERE run_id = ?1")
