@@ -154,6 +154,16 @@ pub(crate) fn derive_status(snapshot: &RunSnapshot) -> &'static str {
             _ => "completed",
         };
     }
+    // A structural denial can settle the active decision before the reducer checkpoints it.
+    if snapshot.decisions.iter().any(|decision| {
+        matches!(decision.status, DecisionDisposition::Denied)
+            && !snapshot
+                .checkpoints
+                .iter()
+                .any(|cp| cp.frame == decision.frame)
+    }) {
+        return "cancelled";
+    }
     if snapshot
         .decisions
         .iter()
@@ -507,7 +517,6 @@ mod tests {
         let mut store = Store::create(&store_path).unwrap();
 
         let parent_id = "run-live-parent";
-        let child_id = "run-live-child";
         let pin = "sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
 
         store
@@ -519,22 +528,6 @@ mod tests {
                 },
             )
             .unwrap();
-        store
-            .record_run(
-                child_id,
-                &RunHeader {
-                    pin_digest: pin.to_string(),
-                    bytes: serde_json::json!({
-                        "workflow": "child",
-                        "parent_run_id": parent_id,
-                        "parent_frame": "fk1:workflow/spawn_child"
-                    })
-                    .to_string()
-                    .into_bytes(),
-                },
-            )
-            .unwrap();
-
         store
             .record_checkpoint(
                 parent_id,
@@ -556,14 +549,6 @@ mod tests {
                 br#"{"kind":"monitor","name":"release_feed","state":"polling"}"#,
             )
             .unwrap();
-        store
-            .record_checkpoint(
-                child_id,
-                &FrameKey::new("fk1:child/step_1").unwrap(),
-                br#"{"ok":true}"#,
-            )
-            .unwrap();
-
         let _ = store
             .reserve_effect(&EffectRequest {
                 key: EffectKey {
@@ -634,7 +619,7 @@ mod tests {
             .record_reconciliation(
                 &ordinary_eff,
                 &afl_engine::storage::EffectState::Completed(
-                    br#"{"child_run_id":"some-other-run"}"#.to_vec(),
+                    br#"{"schema":"afl/subrun@1","child_run_id":"some-other-run"}"#.to_vec(),
                 ),
             )
             .unwrap();
@@ -643,6 +628,7 @@ mod tests {
 
         let before = load_snapshot(&store_path, parent_id).unwrap();
         let rendered = render_snapshot(&before);
+        assert!(rendered.contains("\nStatus: running\n"));
         assert!(rendered.contains("Run:    run-live-parent"));
         assert!(rendered.contains("fk1:workflow/step_a"));
         assert!(rendered.contains("@af/git@1.open_pr"));
@@ -654,7 +640,7 @@ mod tests {
         assert!(rendered.contains("\n[Barriers] (2)\n"));
         assert!(rendered.contains(r"barrier_fake\u{a}\u{1b}[2J"));
         assert!(!rendered.contains('\x1b'));
-        assert!(rendered.contains("run-live-child (depth=1"));
+        assert!(rendered.contains("\n[Subruns] (0 direct)\n"));
         assert!(
             !rendered.contains("some-other-run"),
             "ordinary effect child_run_id must not appear as subrun:\n{rendered}"

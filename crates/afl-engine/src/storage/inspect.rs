@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 
 use rusqlite::params;
+use sha2::{Digest, Sha256};
 
 use super::{
     DecisionKey, DecisionStatus, EffectKey, EffectState, FrameKey, MemoryScopeKey, Result, Store,
@@ -16,7 +17,6 @@ use super::{
 pub const MAX_SUBRUN_INSPECT_DEPTH: u8 = 4;
 
 const SPAWN_SUBRUN_OP_ID: &str = "@std/control@1.spawn_subrun@1";
-const SUBRUN_RECORD_SCHEMA: &str = "afl/subrun@1";
 
 /// A single durable checkpoint entry recorded for a run.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -224,7 +224,7 @@ impl Store {
 
         let mut visited = BTreeSet::new();
         visited.insert(run_id.to_string());
-        let subruns = self.collect_subruns(run_id, &checkpoints, &effects, 1, &mut visited)?;
+        let subruns = self.collect_subruns(run_id, &effects, 1, &mut visited)?;
         tx.finish()?;
 
         Ok(Some(RunSnapshot {
@@ -417,7 +417,6 @@ impl Store {
     fn collect_subruns(
         &self,
         parent_run_id: &str,
-        checkpoints: &[CheckpointRecord],
         effects: &[EffectRecord],
         depth: u8,
         visited: &mut BTreeSet<String>,
@@ -426,136 +425,76 @@ impl Store {
             return Ok(Vec::new());
         }
 
-        let mut discovered: Vec<(String, Option<String>)> = Vec::new();
-        let mut seen_local = BTreeSet::new();
-
-        // 1. Discover child_run_id references only from runtime-owned subrun records:
-        //    - checkpoints carrying an explicit `afl/subrun@1` schema tag
-        //    - effects with `op_id == "@std/control@1.spawn_subrun@1"` or an `afl/subrun@1` body
-        for cp in checkpoints {
-            if let Some(child_id) = extract_typed_subrun_child_id(&cp.bytes)
-                && seen_local.insert(child_id.clone())
-            {
-                discovered.push((child_id, Some(cp.frame.as_str().to_string())));
-            }
-        }
-        for eff in effects {
-            let Some(bytes) = &eff.completed_bytes else {
+        let mut nodes = Vec::new();
+        for effect in effects.iter().filter(|effect| {
+            effect.op_id == SPAWN_SUBRUN_OP_ID && effect.state == EffectStateKind::Completed
+        }) {
+            let Some(result) = effect
+                .completed_bytes
+                .as_deref()
+                .and_then(|bytes| serde_json::from_slice::<SpawnSubrunResult>(bytes).ok())
+            else {
                 continue;
             };
-            let child_id = if eff.op_id == SPAWN_SUBRUN_OP_ID {
-                extract_spawn_subrun_child_id(bytes)
-            } else {
-                extract_typed_subrun_child_id(bytes)
-            };
-            if let Some(child_id) = child_id
-                && seen_local.insert(child_id.clone())
-            {
-                discovered.push((child_id, Some(eff.frame.as_str().to_string())));
+            let child_id = result.child_run_id;
+            if child_id != bound_subrun_id(parent_run_id, &effect.frame) {
+                continue;
             }
-        }
-
-        // 2. Discover runs whose header JSON records `parent_run_id == parent_run_id`.
-        let mut stmt = self
-            .connection()
-            .prepare("SELECT run_id, header FROM runs WHERE run_id <> ?1 ORDER BY run_id ASC")?;
-        let rows = stmt.query_map([parent_run_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })?;
-        for row in rows {
-            let (candidate_id, header_bytes) = row?;
-            if let Some((parent, frame)) = extract_parent_link(&header_bytes)
-                && parent == parent_run_id
-                && seen_local.insert(candidate_id.clone())
-            {
-                discovered.push((candidate_id, frame));
-            }
-        }
-
-        discovered.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let mut nodes = Vec::new();
-        for (child_id, parent_frame) in discovered {
-            // Only accept subruns that actually exist in `runs` and whose stored parent linkage
-            // (if present) matches `parent_run_id`.
             let Some(child_header) = read_run(self.connection(), &child_id)? else {
                 continue;
             };
-            let stored_parent_frame = match extract_parent_link(&child_header.bytes) {
-                Some((stored_parent, stored_frame)) => {
-                    if stored_parent != parent_run_id {
-                        continue;
-                    }
-                    stored_frame
-                }
-                None => None,
+            let Ok(binding) = serde_json::from_slice::<SubrunParent>(&child_header.bytes) else {
+                continue;
             };
-            if !visited.insert(child_id.clone()) {
+            if binding.parent_run_id != parent_run_id
+                || binding.parent_frame != effect.frame.as_str()
+                || !visited.insert(child_id.clone())
+            {
                 continue;
             }
-            let child_checkpoints = self.list_checkpoints(&child_id)?;
-            let child_effects = self.list_effects(&child_id)?;
-            let child_decisions = self.list_decisions(&child_id)?;
-            let pending_decisions = child_decisions
+
+            let checkpoint_count = self.list_checkpoints(&child_id)?.len();
+            let pending_decisions = self
+                .list_decisions(&child_id)?
                 .iter()
                 .filter(|d| matches!(d.status, DecisionDisposition::Pending))
                 .count();
-            let children = self.collect_subruns(
-                &child_id,
-                &child_checkpoints,
-                &child_effects,
-                depth + 1,
-                visited,
-            )?;
+            let child_effects = self.list_effects(&child_id)?;
+            let children = self.collect_subruns(&child_id, &child_effects, depth + 1, visited)?;
             nodes.push(SubrunNode {
                 run_id: child_id,
-                parent_frame: parent_frame.or(stored_parent_frame),
+                parent_frame: Some(binding.parent_frame),
                 pin_digest: Some(child_header.pin_digest),
                 depth,
-                checkpoint_count: child_checkpoints.len(),
+                checkpoint_count,
                 pending_decisions,
                 children,
             });
         }
+        nodes.sort_by(|a, b| a.run_id.cmp(&b.run_id));
         Ok(nodes)
     }
 }
 
-fn extract_typed_subrun_child_id(bytes: &[u8]) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    if value.get("schema").and_then(|v| v.as_str()) != Some(SUBRUN_RECORD_SCHEMA) {
-        return None;
-    }
-    value
-        .get("child_run_id")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
+// These read-only projections are only used together, when the stored host effect
+// and the child header agree on the identity derived from the parent and frame.
+#[derive(serde::Deserialize)]
+struct SpawnSubrunResult {
+    child_run_id: String,
 }
 
-fn extract_spawn_subrun_child_id(bytes: &[u8]) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    value
-        .get("child_run_id")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
+#[derive(serde::Deserialize)]
+struct SubrunParent {
+    parent_run_id: String,
+    parent_frame: String,
 }
 
-fn extract_parent_link(bytes: &[u8]) -> Option<(String, Option<String>)> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let parent = value
-        .get("parent_run_id")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let frame = value
-        .get("parent_frame")
-        .or_else(|| value.get("parent_frame_key"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    Some((parent, frame))
+fn bound_subrun_id(parent_run_id: &str, frame: &FrameKey) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"afl/subrun@1");
+    hash.update(parent_run_id.as_bytes());
+    hash.update(frame.as_str().as_bytes());
+    af_contracts::hex::encode(&hash.finalize())
 }
 
 #[cfg(test)]
@@ -568,167 +507,81 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_effect_or_checkpoint_child_run_id_is_not_treated_as_subrun() {
+    fn subrun_requires_a_bound_host_effect_and_matching_child_header() {
         let dir = tempfile::tempdir().unwrap();
-        let store_path = dir.path().join("runs.sqlite");
-        let mut store = Store::create(&store_path).unwrap();
+        let mut store = Store::create(dir.path().join("runs.sqlite")).unwrap();
+        let parent = "run-parent";
         let pin = test_pin();
-
-        store
-            .record_run(
-                "run-parent",
-                &RunHeader {
-                    pin_digest: pin.clone(),
-                    bytes: br#"{"workflow":"parent"}"#.to_vec(),
-                },
-            )
-            .unwrap();
-        store
-            .record_run(
-                "some-other-run",
-                &RunHeader {
-                    pin_digest: pin.clone(),
-                    bytes: br#"{"workflow":"unrelated"}"#.to_vec(),
-                },
-            )
-            .unwrap();
-        store
-            .record_run(
-                "wrong-parent-child",
-                &RunHeader {
-                    pin_digest: pin.clone(),
-                    bytes: br#"{"workflow":"child","parent_run_id":"different-parent"}"#.to_vec(),
-                },
-            )
-            .unwrap();
-        store
-            .record_run(
-                "spawn-child",
-                &RunHeader {
-                    pin_digest: pin.clone(),
-                    bytes: br#"{"workflow":"child","parent_run_id":"run-parent"}"#.to_vec(),
-                },
-            )
-            .unwrap();
-        store
-            .record_run(
-                "typed-child",
-                &RunHeader {
-                    pin_digest: pin,
-                    bytes: br#"{"workflow":"child"}"#.to_vec(),
-                },
-            )
-            .unwrap();
-
-        // Ordinary effect returning arbitrary `child_run_id` must be ignored.
-        let ordinary_eff = EffectRequest {
-            key: EffectKey {
-                authority_instance_id: "auth-1".to_string(),
-                effect_id: "eff-ordinary".to_string(),
-            },
-            run_id: "run-parent".to_string(),
-            frame: FrameKey::new("fk1:workflow/open_pr").unwrap(),
-            idempotency_key: "idem-ordinary".to_string(),
-            consumer: ConsumerBinding {
-                op_id: "@af/git@1.open_pr".to_string(),
-                args_jcs: br#"{}"#.to_vec(),
-            },
+        let header = |value: serde_json::Value| RunHeader {
+            pin_digest: pin.clone(),
+            bytes: serde_json::to_vec(&value).unwrap(),
         };
-        let _ = store.reserve_effect(&ordinary_eff).unwrap();
         store
-            .record_reconciliation(
-                &ordinary_eff,
-                &EffectState::Completed(br#"{"child_run_id":"some-other-run"}"#.to_vec()),
-            )
+            .record_run(parent, &header(serde_json::json!({})))
             .unwrap();
 
-        // Ordinary untyped checkpoint carrying `child_run_id` must be ignored.
-        store
-            .record_checkpoint(
-                "run-parent",
-                &FrameKey::new("fk1:workflow/ordinary_step").unwrap(),
-                br#"{"child_run_id":"some-other-run"}"#,
-            )
+        for (name, op, stored_parent, stored_frame) in [
+            ("genuine", SPAWN_SUBRUN_OP_ID, parent, "fk1:genuine"),
+            ("wrong-frame", SPAWN_SUBRUN_OP_ID, parent, "fk1:other"),
+            (
+                "wrong-parent",
+                SPAWN_SUBRUN_OP_ID,
+                "other-parent",
+                "fk1:wrong-parent",
+            ),
+            ("ordinary", "@af/git@1.open_pr@1", parent, "fk1:ordinary"),
+            ("header-only", "", parent, "fk1:header-only"),
+        ] {
+            let frame = FrameKey::new(format!("fk1:{name}")).unwrap();
+            let child_id = bound_subrun_id(parent, &frame);
+            store
+                .record_run(
+                    &child_id,
+                    &header(serde_json::json!({
+                        "parent_run_id": stored_parent,
+                        "parent_frame": stored_frame
+                    })),
+                )
+                .unwrap();
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "schema": "afl/subrun@1",
+                "child_run_id": child_id
+            }))
             .unwrap();
+            store.record_checkpoint(parent, &frame, &bytes).unwrap();
+            if !op.is_empty() {
+                let request = EffectRequest {
+                    key: EffectKey {
+                        authority_instance_id: "auth".into(),
+                        effect_id: name.into(),
+                    },
+                    run_id: parent.into(),
+                    frame,
+                    idempotency_key: name.into(),
+                    consumer: ConsumerBinding {
+                        op_id: op.into(),
+                        args_jcs: b"{}".to_vec(),
+                    },
+                };
+                assert_eq!(
+                    store.reserve_effect(&request).unwrap(),
+                    crate::storage::Reservation::Send
+                );
+                store
+                    .record_reconciliation(&request, &EffectState::Completed(bytes))
+                    .unwrap();
+            }
+        }
 
-        // `spawn_subrun@1` pointing to a non-existent run must be ignored.
-        let ghost_eff = EffectRequest {
-            key: EffectKey {
-                authority_instance_id: "auth-1".to_string(),
-                effect_id: "eff-ghost".to_string(),
-            },
-            run_id: "run-parent".to_string(),
-            frame: FrameKey::new("fk1:workflow/spawn_ghost").unwrap(),
-            idempotency_key: "idem-ghost".to_string(),
-            consumer: ConsumerBinding {
-                op_id: SPAWN_SUBRUN_OP_ID.to_string(),
-                args_jcs: br#"{}"#.to_vec(),
-            },
+        let snapshot = store.inspect_run(parent).unwrap().unwrap();
+        let [child] = snapshot.subruns.as_slice() else {
+            panic!("expected a single bound subrun: {:?}", snapshot.subruns);
         };
-        let _ = store.reserve_effect(&ghost_eff).unwrap();
-        store
-            .record_reconciliation(
-                &ghost_eff,
-                &EffectState::Completed(br#"{"child_run_id":"ghost-run"}"#.to_vec()),
-            )
-            .unwrap();
-
-        // `spawn_subrun@1` pointing to a run belonging to a different parent must be ignored.
-        let wrong_parent_eff = EffectRequest {
-            key: EffectKey {
-                authority_instance_id: "auth-1".to_string(),
-                effect_id: "eff-wrong-parent".to_string(),
-            },
-            run_id: "run-parent".to_string(),
-            frame: FrameKey::new("fk1:workflow/spawn_wrong").unwrap(),
-            idempotency_key: "idem-wrong".to_string(),
-            consumer: ConsumerBinding {
-                op_id: SPAWN_SUBRUN_OP_ID.to_string(),
-                args_jcs: br#"{}"#.to_vec(),
-            },
-        };
-        let _ = store.reserve_effect(&wrong_parent_eff).unwrap();
-        store
-            .record_reconciliation(
-                &wrong_parent_eff,
-                &EffectState::Completed(br#"{"child_run_id":"wrong-parent-child"}"#.to_vec()),
-            )
-            .unwrap();
-
-        // Legitimate runtime-owned `spawn_subrun@1` effect.
-        let spawn_eff = EffectRequest {
-            key: EffectKey {
-                authority_instance_id: "auth-1".to_string(),
-                effect_id: "eff-spawn".to_string(),
-            },
-            run_id: "run-parent".to_string(),
-            frame: FrameKey::new("fk1:workflow/spawn_legit").unwrap(),
-            idempotency_key: "idem-spawn".to_string(),
-            consumer: ConsumerBinding {
-                op_id: SPAWN_SUBRUN_OP_ID.to_string(),
-                args_jcs: br#"{}"#.to_vec(),
-            },
-        };
-        let _ = store.reserve_effect(&spawn_eff).unwrap();
-        store
-            .record_reconciliation(
-                &spawn_eff,
-                &EffectState::Completed(br#"{"child_run_id":"spawn-child"}"#.to_vec()),
-            )
-            .unwrap();
-
-        // Legitimate runtime-owned `afl/subrun@1` typed checkpoint.
-        store
-            .record_checkpoint(
-                "run-parent",
-                &FrameKey::new("fk1:workflow/typed_spawn").unwrap(),
-                br#"{"schema":"afl/subrun@1","child_run_id":"typed-child"}"#,
-            )
-            .unwrap();
-
-        let snapshot = store.inspect_run("run-parent").unwrap().unwrap();
-        let subrun_ids: Vec<&str> = snapshot.subruns.iter().map(|s| s.run_id.as_str()).collect();
-        assert_eq!(subrun_ids, vec!["spawn-child", "typed-child"]);
+        assert_eq!(child.parent_frame.as_deref(), Some("fk1:genuine"));
+        assert_eq!(
+            child.run_id,
+            bound_subrun_id(parent, &FrameKey::new("fk1:genuine").unwrap())
+        );
     }
 
     #[test]

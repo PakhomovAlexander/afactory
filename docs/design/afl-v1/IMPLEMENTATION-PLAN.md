@@ -187,7 +187,25 @@ Each stage below advances via **self-hosted `af-dev-issue.afl` PRs**, keeping al
   - Cluster Etcd `v2` slot coordinator (`/af/v2/runs/<id>/slots/<slot_id>` `< 1 KiB`, window-anchored active batch receipts `/af/v2/runs/<id>/receipts/<for_batch_id>/<batch_idx>` where `last_compacted_cursor` advances **strictly inside the same atomic Etcd `Txn`** that folds and deletes each `<= 64`-key slice so live keys NEVER exceed `buffer_batches`, encoded `sub_receipts[]` capped at `<= 64 KiB`, Etcd v3 MVCC compaction & revision headroom budget, root header `<= 192 KiB`, depth-partitioned `0..4` quotas).
   - `@std/control@1.spawn_subrun` (`max_subrun_depth <= 4`, deterministic idempotent `child_run_id = SHA256("afl/subrun@1" || parent_run_id || FrameKey@1)` recorded atomically under parent fence w/ deadline/cancel propagation, reserved return slot capacity on `SubrunSuspended` preventing cross-parent same-depth starvation cycles, atomic per-depth slot/byte/worker fit checks, full loop-multiplicity parent reacquisition + child admission wait in Gate 6, split child active vs suspended wall accounting in `E0701`).
   - Durable 4-state live migration cutover (`CutoverPending -> Reconciling -> Committed | AbortedUnfenced`) + committed-prefix IR/arg equivalence checker (`verify_migration()`, `af lang restart --pin --from`), paid-key COW index, sync OTLP Span Links, TUI live view.
+  - `af lang watch` finishes when a durable denial settles the active decision. Watch and OTLP
+    use the same read-only subrun projection, requiring the completed host spawn effect,
+    deterministic child ID and matching child header. Missing spawn evidence leaves the child absent.
   - Pre-LSP 2-week paired coding-agent `edit_file` + `afl/diagnostics@1` bake-off + full Appendix A CI parser-closure doctest suite.
 - **What It Adds:** Multi-node horizontal scaling, bounded recursive workflow composition, and safe hot-upgrading of live multi-week runs.
 - **Why Unnecessary for RC1:** Single-host runs finish in hours; re-running from latest PR head avoids live IR migration complexity in RC1.
 - **Verifiable Acceptance Criteria:** Dedicated Etcd integration + fault-injection suite testing saturated depth tiers, stale owners, orphaned children, and crashes at every transition of 4-state live cutover (including unsettled external `E_idem`); 500-seed cluster chaos (`af lang test scenarios/*.afl.sim.json --faults --seed 1..500` + dedicated `spawn_subrun`/cutover suites) passes 100%; zero regressions in `afl-*` zero-telemetry or sync core checks.
+
+#### Stage 7D OTLP interoperability check
+
+Set `AF_TEST_AFL_OTLP_PYTHON` to a provisioned Python interpreter with `opentelemetry-proto`
+and `protobuf` 6.31 or newer installed. The offline Rust gate runs the lifecycle and Store fixture without
+those Python packages. This separate test invokes the OpenTelemetry Protobuf decoder.
+
+```sh
+cargo nextest run --workspace --locked --profile ci --run-ignored only \
+  -E 'test(/::lifecycle_otlp_interoperates_with_opentelemetry_proto$/)'
+```
+
+The test decodes bytes from the CLI HTTP export and verifies the resource, span timestamps
+and identity, and the bound child link. It also checks rejection of a timestamp outside the
+Protobuf uint64 range.

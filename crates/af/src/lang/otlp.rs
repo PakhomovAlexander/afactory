@@ -1628,7 +1628,9 @@ mod tests {
         store
             .record_reconciliation(
                 &eff,
-                &EffectState::Completed(br#"{"child_run_id":"some-other-run"}"#.to_vec()),
+                &EffectState::Completed(
+                    br#"{"schema":"afl/subrun@1","child_run_id":"some-other-run"}"#.to_vec(),
+                ),
             )
             .unwrap();
 
