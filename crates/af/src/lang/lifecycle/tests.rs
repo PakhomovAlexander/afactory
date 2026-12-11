@@ -3592,7 +3592,10 @@ fn attribute<'a>(attributes: &'a [Value], key: &str) -> &'a str {
 }
 
 fn decode_with_otlp_proto(python: &std::ffi::OsStr, body: &str) -> Output {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/decode-afl-otlp.py");
+    let root = std::env::var_os("AF_WORKSPACE_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    let script = root.join("crates/af/tests/fixtures/decode-afl-otlp.py");
     let mut child = Command::new(python)
         .arg("-I")
         .arg(script)

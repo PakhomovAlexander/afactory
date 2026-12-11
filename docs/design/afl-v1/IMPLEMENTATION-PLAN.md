@@ -200,7 +200,8 @@ Each stage below advances via **self-hosted `af-dev-issue.afl` PRs**, keeping al
 The offline gate always runs the lifecycle and Store assertions. For the required Stage 7D
 qualification, set `AF_TEST_AFL_OTLP_PYTHON` to a provisioned interpreter with
 `opentelemetry-proto` and `protobuf` 6.31 or newer installed. Run this from the repository root
-and retain the output with the candidate's verification evidence.
+and retain the output with the candidate's verification evidence. When set, `AF_WORKSPACE_ROOT`
+must point to the checkout whose decoder fixture the test should use.
 
 ```sh
 (

@@ -529,7 +529,12 @@ mod tests {
                 "other-parent",
                 "fk1:wrong-parent",
             ),
-            ("ordinary", "@af/git@1.open_pr@1", parent, "fk1:ordinary"),
+            (
+                "ordinary",
+                "@af/github@2.fetch_issue@2",
+                parent,
+                "fk1:ordinary",
+            ),
             ("header-only", "", parent, "fk1:header-only"),
         ] {
             let frame = FrameKey::new(format!("fk1:{name}")).unwrap();
