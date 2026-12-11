@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -176,7 +176,7 @@ fn emit(machine: bool, document: &impl Serialize, human: &str) -> Result<()> {
     if machine {
         println!("{}", serde_json::to_string(document).map_err(invalid)?);
     } else {
-        println!("{}", crate::terminal_text(human));
+        println!("{}", crate::terminal_lines(human));
     }
     Ok(())
 }
@@ -660,6 +660,7 @@ fn start_run(args: &Start, host: &host::Host, state: &State) -> Result<()> {
         return Err(refused("host policy requires --inputs-signature"));
     }
     let mut store = state.store(true)?;
+    let export = super::otlp::Export::observe(&mut store);
     approval::check_run(&context, &pin.trust, &host.revoked_principals, now()?).map_err(refused)?;
     if let (Some(nonce), Some(signature)) = (&args.requester_nonce, &args.requester_signature) {
         let challenge = approval::inspect_auth_challenge(&store, nonce).map_err(refused)?;
@@ -700,7 +701,8 @@ fn start_run(args: &Start, host: &host::Host, state: &State) -> Result<()> {
         )
         .map_err(refused)?;
     }
-    advance(state, &mut store, &context, &pin, &inputs, host, None)?.execution_result(args.json)
+    advance(state, &mut store, &context, &pin, &inputs, host, None)?
+        .execution_result(args.json, state, &store, export)
 }
 
 pub(super) fn start(args: &Start) -> i32 {
@@ -761,8 +763,19 @@ impl<'a> Status<'a> {
         }
     }
 
-    fn execution_result(&self, machine: bool) -> Result<()> {
+    fn execution_result(
+        &self,
+        machine: bool,
+        state: &State,
+        store: &Store,
+        export: Option<super::otlp::Export>,
+    ) -> Result<()> {
         self.emit(machine)?;
+        if let Some(export) = export
+            && io::stdout().lock().flush().is_ok()
+        {
+            export.send(&state.store_path(), store, self.run_id);
+        }
         if self.status == "failed" {
             return Err(Failure {
                 exit: 1,
@@ -813,20 +826,6 @@ fn terminal<'a>(store: &Store, context: &'a RunContext) -> Result<Option<Status<
 }
 
 fn advance<'a>(
-    state: &State,
-    store: &mut Store,
-    context: &'a RunContext,
-    pin: &LoadedPin,
-    inputs: &Inputs,
-    host: &host::Host,
-    response: Option<(&DecisionKey, DecisionResponse)>,
-) -> Result<Status<'a>> {
-    let status = advance_transition(state, store, context, pin, inputs, host, response)?;
-    super::otlp::maybe_export_run_from_env(&state.store_path(), store, &context.run_id);
-    Ok(status)
-}
-
-fn advance_transition<'a>(
     state: &State,
     store: &mut Store,
     context: &'a RunContext,
@@ -937,6 +936,7 @@ pub(super) fn resume(args: &Resume) -> i32 {
     let run = || {
         let state = State::locate(false)?;
         let mut store = state.store(false)?;
+        let export = super::otlp::Export::observe(&mut store);
         let host = host::Host::load()?;
         let (context, pin, inputs) = run_pin(
             &state,
@@ -945,8 +945,12 @@ pub(super) fn resume(args: &Resume) -> i32 {
             &host,
             args.allow_unsafe_local_trust,
         )?;
-        advance(&state, &mut store, &context, &pin, &inputs, &host, None)?
-            .execution_result(args.run.json)
+        advance(&state, &mut store, &context, &pin, &inputs, &host, None)?.execution_result(
+            args.run.json,
+            &state,
+            &store,
+            export,
+        )
     };
     finish("resume", &args.run.run_id, args.run.json, run())
 }

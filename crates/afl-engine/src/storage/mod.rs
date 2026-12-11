@@ -191,11 +191,30 @@ struct StoredEffect {
     receipt_id: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+pub enum DecisionChange {
+    Pending,
+    Revoked,
+    Denied,
+    Consumed,
+}
+
+/// A structural transition observed after its transaction commits on this handle.
+pub enum RunCommit<'a> {
+    Admission,
+    Checkpoint(&'a FrameKey),
+    Barrier(&'a FrameKey),
+    Decision(&'a DecisionKey, DecisionChange),
+}
+
+type RunObserver = Box<dyn FnMut(&str, RunCommit<'_>) + Send>;
+
 pub struct Store {
     conn: Option<Connection>,
     location: path::Location,
     identity: FileStat,
     lease: schema::LiveLease,
+    observer: Option<RunObserver>,
 }
 
 impl Drop for Store {
@@ -229,17 +248,31 @@ impl Store {
         schema::open(path.as_ref())
     }
 
+    /// Observes new commits on this handle. Replaying an existing record emits no notification.
+    /// The observer cannot participate in the transaction or supply execution authority.
+    pub fn observe_commits(&mut self, observer: impl FnMut(&str, RunCommit<'_>) + Send + 'static) {
+        self.observer = Some(Box::new(observer));
+    }
+
+    fn observe(&mut self, run: &str, commit: RunCommit<'_>) {
+        if let Some(observer) = &mut self.observer {
+            observer(run, commit);
+        }
+    }
+
     pub fn record_run(&mut self, run_id: &str, header: &RunHeader) -> Result<()> {
         let tx = self.writer()?;
-        if tx.execute(
+        let inserted = tx.execute(
             "INSERT INTO runs VALUES (?1, ?2, ?3) ON CONFLICT (run_id) DO NOTHING",
             params![run_id, header.pin_digest, header.bytes],
-        )? == 0
-            && read_run(&tx, run_id)?.as_ref() != Some(header)
-        {
+        )? != 0;
+        if !inserted && read_run(&tx, run_id)?.as_ref() != Some(header) {
             return Err(Error::Conflict("run header"));
         }
         tx.commit()?;
+        if inserted {
+            self.observe(run_id, RunCommit::Admission);
+        }
         Ok(())
     }
 
@@ -254,13 +287,17 @@ impl Store {
         bytes: &[u8],
     ) -> Result<()> {
         let tx = self.writer()?;
-        if tx.execute(
+        let inserted = tx.execute(
             "INSERT INTO checkpoints VALUES (?1, ?2, ?3) ON CONFLICT (run_id, frame_key) DO NOTHING",
             params![run_id, frame.as_str(), bytes],
-        )? == 0 && read_checkpoint(&tx, run_id, frame)?.as_deref() != Some(bytes) {
+        )? != 0;
+        if !inserted && read_checkpoint(&tx, run_id, frame)?.as_deref() != Some(bytes) {
             return Err(Error::Conflict("checkpoint"));
         }
         tx.commit()?;
+        if inserted {
+            self.observe(run_id, RunCommit::Checkpoint(frame));
+        }
         Ok(())
     }
 
@@ -275,8 +312,9 @@ impl Store {
     ) -> Result<()> {
         let tx = self.writer()?;
         let key = &decision.key;
-        if let Some((saved, _)) = read_decision(&tx, key)? {
-            if saved != *decision || read_preimage(&tx, key)?.as_deref() != Some(preimage) {
+        let existing = read_decision(&tx, key)?;
+        if let Some((saved, _)) = &existing {
+            if saved != decision || read_preimage(&tx, key)?.as_deref() != Some(preimage) {
                 return Err(Error::Conflict("decision instance"));
             }
         } else if tx.execute(
@@ -298,6 +336,12 @@ impl Store {
             return Err(Error::Conflict("current decision"));
         }
         tx.commit()?;
+        if existing.is_none() {
+            self.observe(
+                &key.run_id,
+                RunCommit::Decision(key, DecisionChange::Pending),
+            );
+        }
         Ok(())
     }
 
@@ -401,16 +445,17 @@ impl Store {
             return Err(Error::Conflict("run header"));
         }
         tx.commit()?;
+        self.observe(run_id, RunCommit::Admission);
         Ok(())
     }
 
     /// Retires an unused decision and retains its nonce as a tombstone.
     pub fn revoke_decision(&mut self, key: &DecisionKey) -> Result<()> {
         let tx = self.writer()?;
-        match read_decision(&tx, key)?
+        let status = read_decision(&tx, key)?
             .ok_or(Error::Missing("decision"))?
-            .1
-        {
+            .1;
+        match status {
             DecisionStatus::Consumed { .. } => return Err(Error::ReceiptUsed),
             DecisionStatus::Revoked | DecisionStatus::Denied => {}
             DecisionStatus::Pending => {
@@ -422,6 +467,12 @@ impl Store {
             }
         }
         tx.commit()?;
+        if status == DecisionStatus::Pending {
+            self.observe(
+                &key.run_id,
+                RunCommit::Decision(key, DecisionChange::Revoked),
+            );
+        }
         Ok(())
     }
 
@@ -454,6 +505,10 @@ impl Store {
             ],
         )?;
         tx.commit()?;
+        self.observe(
+            &key.run_id,
+            RunCommit::Decision(key, DecisionChange::Denied),
+        );
         Ok(())
     }
 
@@ -574,6 +629,15 @@ impl Store {
         }
 
         tx.commit()?;
+        if recorded.is_none()
+            && let Some((receipt, _)) = endorsement
+        {
+            let key = &receipt.decision;
+            self.observe(
+                &key.run_id,
+                RunCommit::Decision(key, DecisionChange::Consumed),
+            );
+        }
         Ok(match recorded {
             Some(saved) => Reservation::Replay(saved.state),
             None => Reservation::Send,

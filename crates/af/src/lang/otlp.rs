@@ -6,24 +6,27 @@
 //! Correlates AFL runs, steps, barriers, decisions, and recursive subruns using deterministic
 //! W3C TraceContext trace/span IDs derived via `af_telemetry::trace`.
 
-use std::fs::OpenOptions;
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use afl_engine::storage::{
-    BarrierRecord, CheckpointRecord, DecisionDisposition, DecisionRecord, RunSnapshot, SubrunNode,
+    BarrierRecord, CheckpointRecord, DecisionChange, DecisionDisposition, DecisionRecord,
+    RunCommit, RunSnapshot, Store, SubrunNode,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const SCOPE_NAME: &str = "af.lang.otlp";
 const SCOPE_VERSION: &str = env!("CARGO_PKG_VERSION");
-const DEFAULT_HTTP_TIMEOUT_MS: u64 = 2_000;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_RESPONSE_HEADERS: usize = 4096;
 
 /// Kind discriminator for deterministic AFL span ID derivation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SpanKindTag {
     Run,
     Step,
@@ -199,11 +202,129 @@ impl ExportTraceServiceRequest {
     }
 }
 
+/// Only observations from the current CLI invocation. Absence means there is no time evidence.
+#[derive(Default)]
+struct SpanTimes(HashMap<(String, SpanKindTag, String), u64>);
+
+impl SpanTimes {
+    fn record(&mut self, run: &str, kind: SpanKindTag, key: &str, time: u64) {
+        self.0.insert((run.to_owned(), kind, key.to_owned()), time);
+    }
+
+    fn get(&self, run: &str, kind: SpanKindTag, key: &str) -> Option<u64> {
+        self.0.get(&(run.to_owned(), kind, key.to_owned())).copied()
+    }
+}
+
+fn decision_key(frame: &str, step: &str, nonce: &str, state: &str) -> String {
+    // Frame data can contain delimiters. The length prefixes preserve tuple identity.
+    format!(
+        "{}:{frame}{}:{step}{}:{nonce}{state}",
+        frame.len(),
+        step.len(),
+        nonce.len()
+    )
+}
+
+fn decision_state(status: &DecisionDisposition) -> &'static str {
+    match status {
+        DecisionDisposition::Pending => "pending",
+        DecisionDisposition::Revoked => "revoked",
+        DecisionDisposition::Denied => "denied",
+        DecisionDisposition::Consumed { .. } => "consumed",
+    }
+}
+
+pub(super) struct Export {
+    endpoint: String,
+    times: Arc<Mutex<SpanTimes>>,
+}
+
+impl Export {
+    pub(super) fn observe(store: &mut Store) -> Option<Self> {
+        let endpoint = std::env::var("AF_AFL_OTLP_ENDPOINT")
+            .ok()?
+            .trim()
+            .to_owned();
+        if endpoint.is_empty() {
+            return None;
+        }
+        let times = Arc::new(Mutex::new(SpanTimes::default()));
+        let observations = Arc::clone(&times);
+        store.observe_commits(move |run, commit| {
+            let Some(time) = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
+                .filter(|time| *time > 0)
+            else {
+                return;
+            };
+            let Ok(mut times) = observations.lock() else {
+                return;
+            };
+            match commit {
+                RunCommit::Admission => times.record(run, SpanKindTag::Run, run, time),
+                RunCommit::Checkpoint(frame) => {
+                    times.record(run, SpanKindTag::Step, frame.as_str(), time)
+                }
+                RunCommit::Barrier(frame) => {
+                    times.record(run, SpanKindTag::Barrier, frame.as_str(), time)
+                }
+                RunCommit::Decision(key, change) => times.record(
+                    run,
+                    SpanKindTag::Decision,
+                    &decision_key(
+                        key.frame.as_str(),
+                        &key.step_id,
+                        &key.nonce,
+                        match change {
+                            DecisionChange::Pending => "pending",
+                            DecisionChange::Revoked => "revoked",
+                            DecisionChange::Denied => "denied",
+                            DecisionChange::Consumed => "consumed",
+                        },
+                    ),
+                    time,
+                ),
+            }
+        });
+        Some(Self { endpoint, times })
+    }
+
+    pub(super) fn send(self, store_path: &Path, store: &Store, run_id: &str) {
+        if let Err(error) = self.try_send(store_path, store, run_id) {
+            eprintln!("af: AFL OTLP export problem (command unaffected): {error}");
+        }
+    }
+
+    fn try_send(self, store_path: &Path, store: &Store, run_id: &str) -> Result<(), String> {
+        let times = self.times.lock().map_err(|error| error.to_string())?;
+        if times.0.is_empty() {
+            return Ok(());
+        }
+        let snapshot = store
+            .inspect_run(run_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "run was not found".to_owned())?;
+        let store_id =
+            af_telemetry::trace::store_id(store_path).map_err(|error| error.to_string())?;
+        let payload = build_otlp_payload(&store_id, &snapshot, &times);
+        if !payload.spans().is_empty() {
+            let body = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+            post_otlp_http(&self.endpoint, HTTP_TIMEOUT, &body)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+}
+
 /// Builds a deterministic OTLP trace export payload with Span Links correlating the run, its
 /// steps/checkpoints, barriers, decisions, and recursive subruns.
-pub(crate) fn build_otlp_payload(
+fn build_otlp_payload(
     store_id: &str,
     snapshot: &RunSnapshot,
+    times: &SpanTimes,
 ) -> ExportTraceServiceRequest {
     let run_trace = run_trace_id(store_id, &snapshot.run_id);
     let run_span = run_span_id(store_id, &snapshot.run_id);
@@ -226,54 +347,79 @@ pub(crate) fn build_otlp_payload(
         });
     }
 
-    spans.push(OtlpSpan {
-        trace_id: run_trace.clone(),
-        span_id: run_span.clone(),
-        parent_span_id: None,
-        name: "afl.run".to_string(),
-        kind: 1, // SPAN_KIND_INTERNAL
-        start_time_unix_nano: "0".to_string(),
-        end_time_unix_nano: "0".to_string(),
-        attributes: vec![
-            OtlpAttribute::identity("af.store_id", store_id),
-            OtlpAttribute::identity("afl.run.id", &snapshot.run_id),
-            OtlpAttribute::identity("afl.pin.digest", &snapshot.pin_digest),
-            OtlpAttribute::int("afl.checkpoints.count", snapshot.checkpoints.len() as i64),
-            OtlpAttribute::int("afl.decisions.count", snapshot.decisions.len() as i64),
-            OtlpAttribute::int("afl.barriers.count", snapshot.barriers.len() as i64),
-            OtlpAttribute::int("afl.subruns.count", snapshot.subruns.len() as i64),
-        ],
-        links: run_links,
-    });
+    if let Some(start) = times.get(&snapshot.run_id, SpanKindTag::Run, &snapshot.run_id) {
+        let end = times
+            .get(&snapshot.run_id, SpanKindTag::Step, "fk1:$cli_terminal")
+            .filter(|end| *end >= start)
+            .unwrap_or(start);
+        spans.push(OtlpSpan {
+            trace_id: run_trace.clone(),
+            span_id: run_span.clone(),
+            parent_span_id: None,
+            name: "afl.run".to_string(),
+            kind: 1, // SPAN_KIND_INTERNAL
+            start_time_unix_nano: start.to_string(),
+            end_time_unix_nano: end.to_string(),
+            attributes: vec![
+                OtlpAttribute::identity("af.store_id", store_id),
+                OtlpAttribute::identity("afl.run.id", &snapshot.run_id),
+                OtlpAttribute::identity("afl.pin.digest", &snapshot.pin_digest),
+                OtlpAttribute::int("afl.checkpoints.count", snapshot.checkpoints.len() as i64),
+                OtlpAttribute::int("afl.decisions.count", snapshot.decisions.len() as i64),
+                OtlpAttribute::int("afl.barriers.count", snapshot.barriers.len() as i64),
+                OtlpAttribute::int("afl.subruns.count", snapshot.subruns.len() as i64),
+            ],
+            links: run_links,
+        });
+    }
 
     for cp in &snapshot.checkpoints {
-        spans.push(build_step_span(
-            store_id,
-            &snapshot.run_id,
-            &run_trace,
-            &run_span,
-            cp,
-        ));
+        if let Some(time) = times.get(&snapshot.run_id, SpanKindTag::Step, cp.frame.as_str()) {
+            spans.push(build_step_span(
+                store_id,
+                &snapshot.run_id,
+                &run_trace,
+                &run_span,
+                cp,
+                time,
+            ));
+        }
     }
 
     for barrier in &snapshot.barriers {
-        spans.push(build_barrier_span(
-            store_id,
-            &snapshot.run_id,
-            &run_trace,
-            &run_span,
-            barrier,
-        ));
+        if let Some(time) = barrier
+            .frame
+            .as_deref()
+            .and_then(|frame| times.get(&snapshot.run_id, SpanKindTag::Barrier, frame))
+        {
+            spans.push(build_barrier_span(
+                store_id,
+                &snapshot.run_id,
+                &run_trace,
+                &run_span,
+                barrier,
+                time,
+            ));
+        }
     }
 
     for decision in &snapshot.decisions {
-        spans.push(build_decision_span(
-            store_id,
-            &snapshot.run_id,
-            &run_trace,
-            &run_span,
-            decision,
-        ));
+        let key = decision_key(
+            decision.frame.as_str(),
+            &decision.step_id,
+            &decision.nonce,
+            decision_state(&decision.status),
+        );
+        if let Some(time) = times.get(&snapshot.run_id, SpanKindTag::Decision, &key) {
+            spans.push(build_decision_span(
+                store_id,
+                &snapshot.run_id,
+                &run_trace,
+                &run_span,
+                decision,
+                time,
+            ));
+        }
     }
 
     for child in &snapshot.subruns {
@@ -283,6 +429,7 @@ pub(crate) fn build_otlp_payload(
             &run_trace,
             &run_span,
             child,
+            times,
             &mut spans,
         );
     }
@@ -312,6 +459,7 @@ fn build_step_span(
     run_trace: &str,
     run_span: &str,
     cp: &CheckpointRecord,
+    time: u64,
 ) -> OtlpSpan {
     let frame = cp.frame.as_str();
     let span_id = entity_span_id(store_id, run_id, SpanKindTag::Step, frame);
@@ -321,8 +469,8 @@ fn build_step_span(
         parent_span_id: Some(run_span.to_string()),
         name: "afl.step".to_string(),
         kind: 1,
-        start_time_unix_nano: "0".to_string(),
-        end_time_unix_nano: "0".to_string(),
+        start_time_unix_nano: time.to_string(),
+        end_time_unix_nano: time.to_string(),
         attributes: vec![
             OtlpAttribute::identity("afl.run.id", run_id),
             OtlpAttribute::untrusted("afl.frame_key", frame),
@@ -345,6 +493,7 @@ fn build_barrier_span(
     run_trace: &str,
     run_span: &str,
     barrier: &BarrierRecord,
+    time: u64,
 ) -> OtlpSpan {
     let key = format!(
         "{}:{}:{}",
@@ -378,8 +527,8 @@ fn build_barrier_span(
         parent_span_id: Some(run_span.to_string()),
         name: "afl.barrier".to_string(),
         kind: 1,
-        start_time_unix_nano: "0".to_string(),
-        end_time_unix_nano: "0".to_string(),
+        start_time_unix_nano: time.to_string(),
+        end_time_unix_nano: time.to_string(),
         attributes: vec![
             OtlpAttribute::identity("afl.run.id", run_id),
             OtlpAttribute::untrusted("afl.barrier.name", &barrier.name),
@@ -395,28 +544,30 @@ fn build_decision_span(
     run_trace: &str,
     run_span: &str,
     decision: &DecisionRecord,
+    time: u64,
 ) -> OtlpSpan {
     let frame = decision.frame.as_str();
-    let key = format!("{frame}:{}:{}", decision.step_id, decision.nonce);
+    let key = decision_key(
+        frame,
+        &decision.step_id,
+        &decision.nonce,
+        decision_state(&decision.status),
+    );
     let span_id = entity_span_id(store_id, run_id, SpanKindTag::Decision, &key);
     let step_span = entity_span_id(store_id, run_id, SpanKindTag::Step, frame);
-
-    let (status_label, receipt_id) = match &decision.status {
-        DecisionDisposition::Pending => ("pending", None),
-        DecisionDisposition::Revoked => ("revoked", None),
-        DecisionDisposition::Denied => ("denied", None),
-        DecisionDisposition::Consumed { receipt_id, .. } => ("consumed", Some(receipt_id.as_str())),
-    };
 
     let mut attributes = vec![
         OtlpAttribute::identity("afl.run.id", run_id),
         OtlpAttribute::untrusted("afl.frame_key", frame),
         OtlpAttribute::untrusted("afl.decision.step_id", &decision.step_id),
-        OtlpAttribute::static_str("afl.decision.status", status_label),
+        OtlpAttribute::static_str("afl.decision.status", decision_state(&decision.status)),
         OtlpAttribute::untrusted("afl.decision.op_id", &decision.op_id),
     ];
-    if let Some(receipt) = receipt_id {
-        attributes.push(OtlpAttribute::untrusted("afl.decision.receipt_id", receipt));
+    if let DecisionDisposition::Consumed { receipt_id, .. } = &decision.status {
+        attributes.push(OtlpAttribute::untrusted(
+            "afl.decision.receipt_id",
+            receipt_id,
+        ));
     }
 
     OtlpSpan {
@@ -425,8 +576,8 @@ fn build_decision_span(
         parent_span_id: Some(run_span.to_string()),
         name: "afl.decision".to_string(),
         kind: 1,
-        start_time_unix_nano: "0".to_string(),
-        end_time_unix_nano: "0".to_string(),
+        start_time_unix_nano: time.to_string(),
+        end_time_unix_nano: time.to_string(),
         attributes,
         links: vec![
             OtlpSpanLink {
@@ -455,6 +606,7 @@ fn append_subrun_spans(
     parent_trace: &str,
     parent_run_span: &str,
     node: &SubrunNode,
+    times: &SpanTimes,
     out: &mut Vec<OtlpSpan>,
 ) {
     let child_trace = run_trace_id(store_id, &node.run_id);
@@ -508,17 +660,19 @@ fn append_subrun_spans(
         attributes.push(OtlpAttribute::untrusted("afl.parent_frame", frame));
     }
 
-    out.push(OtlpSpan {
-        trace_id: child_trace.clone(),
-        span_id: child_span.clone(),
-        parent_span_id: None,
-        name: "afl.subrun".to_string(),
-        kind: 1,
-        start_time_unix_nano: "0".to_string(),
-        end_time_unix_nano: "0".to_string(),
-        attributes,
-        links,
-    });
+    if let Some(time) = times.get(&node.run_id, SpanKindTag::Run, &node.run_id) {
+        out.push(OtlpSpan {
+            trace_id: child_trace.clone(),
+            span_id: child_span.clone(),
+            parent_span_id: None,
+            name: "afl.subrun".to_string(),
+            kind: 1,
+            start_time_unix_nano: time.to_string(),
+            end_time_unix_nano: time.to_string(),
+            attributes,
+            links,
+        });
+    }
 
     for grandchild in &node.children {
         append_subrun_spans(
@@ -527,296 +681,224 @@ fn append_subrun_spans(
             &child_trace,
             &child_span,
             grandchild,
+            times,
             out,
         );
     }
 }
 
-/// Sink configuration for synchronous OTLP Span Links export.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OtlpSink {
-    Disabled,
-    File(PathBuf),
-    Http { endpoint: String, timeout_ms: u64 },
-}
-
-/// Configuration for synchronous OTLP export. Defaults to disabled (strict no-op).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OtlpExportConfig {
-    pub(crate) sink: OtlpSink,
-}
-
-impl OtlpExportConfig {
-    pub(crate) fn disabled() -> Self {
-        Self {
-            sink: OtlpSink::Disabled,
-        }
-    }
-
-    pub(crate) fn file(path: PathBuf) -> Self {
-        Self {
-            sink: OtlpSink::File(path),
-        }
-    }
-
-    pub(crate) fn http(endpoint: impl Into<String>, timeout_ms: u64) -> Self {
-        Self {
-            sink: OtlpSink::Http {
-                endpoint: endpoint.into(),
-                timeout_ms,
-            },
-        }
-    }
-
-    pub(crate) fn is_enabled(&self) -> bool {
-        !matches!(self.sink, OtlpSink::Disabled)
-    }
-
-    /// Reads optional OTLP export configuration from environment variables.
-    ///
-    /// - `AF_AFL_OTLP_FILE`: append one OTLP/HTTP JSON payload line to this file.
-    /// - `AF_AFL_OTLP_ENDPOINT`: synchronous `http://host:port/v1/traces` collector URL.
-    ///
-    /// When neither is set (or empty), returns `disabled()` (strict no-op).
-    pub(crate) fn from_env() -> Self {
-        if let Ok(path) = std::env::var("AF_AFL_OTLP_FILE")
-            && !path.trim().is_empty()
-        {
-            return Self::file(PathBuf::from(path));
-        }
-        if let Ok(endpoint) = std::env::var("AF_AFL_OTLP_ENDPOINT")
-            && !endpoint.trim().is_empty()
-        {
-            return Self::http(endpoint.trim(), DEFAULT_HTTP_TIMEOUT_MS);
-        }
-        Self::disabled()
-    }
-}
-
-/// Outcome of a synchronous OTLP export attempt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ExportOutcome {
-    Disabled,
-    Exported {
-        span_count: usize,
-        link_count: usize,
-    },
-}
-
-/// Fail-closed error returned when OTLP export is enabled but misconfigured or unreachable.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OtlpError {
-    InvalidConfig(String),
-    Io(String),
+#[derive(Debug)]
+enum OtlpError {
+    InvalidConfig(&'static str),
+    Io(std::io::Error),
+    Deadline,
     HttpStatus(u16),
 }
 
 impl std::fmt::Display for OtlpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidConfig(msg) => write!(f, "invalid OTLP export configuration: {msg}"),
-            Self::Io(msg) => write!(f, "OTLP export I/O error: {msg}"),
+            Self::InvalidConfig(message) => {
+                write!(f, "invalid OTLP export configuration: {message}")
+            }
+            Self::Io(error) => write!(f, "OTLP export I/O error: {error}"),
+            Self::Deadline => write!(f, "OTLP export deadline elapsed"),
             Self::HttpStatus(code) => write!(f, "OTLP collector rejected batch with HTTP {code}"),
         }
     }
 }
 
-/// Exports a run snapshot synchronously according to `config`.
-///
-/// When `config` is disabled, performs zero I/O and returns `Ok(ExportOutcome::Disabled)`.
-/// When enabled with invalid configuration or unreachable sink, fails closed with `Err(OtlpError)`.
-pub(crate) fn export_run_snapshot(
-    config: &OtlpExportConfig,
-    store_id: &str,
-    snapshot: &RunSnapshot,
-) -> Result<ExportOutcome, OtlpError> {
-    if !config.is_enabled() {
-        return Ok(ExportOutcome::Disabled);
-    }
-
-    let payload = build_otlp_payload(store_id, snapshot);
-    let span_count = payload.spans().len();
-    let link_count: usize = payload.spans().iter().map(|s| s.links.len()).sum();
-    let body = serde_json::to_vec(&payload)
-        .map_err(|error| OtlpError::Io(format!("serialize OTLP JSON: {error}")))?;
-
-    match &config.sink {
-        OtlpSink::Disabled => Ok(ExportOutcome::Disabled),
-        OtlpSink::File(path) => {
-            if path.as_os_str().is_empty() {
-                return Err(OtlpError::InvalidConfig("empty OTLP file path".to_string()));
-            }
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .map_err(|error| OtlpError::Io(format!("open {}: {error}", path.display())))?;
-            file.write_all(&body)
-                .and_then(|()| file.write_all(b"\n"))
-                .and_then(|()| file.flush())
-                .map_err(|error| OtlpError::Io(format!("write {}: {error}", path.display())))?;
-            Ok(ExportOutcome::Exported {
-                span_count,
-                link_count,
-            })
-        }
-        OtlpSink::Http {
-            endpoint,
-            timeout_ms,
-        } => {
-            post_otlp_http(endpoint, *timeout_ms, &body)?;
-            Ok(ExportOutcome::Exported {
-                span_count,
-                link_count,
-            })
+impl From<std::io::Error> for OtlpError {
+    fn from(error: std::io::Error) -> Self {
+        match error.kind() {
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => Self::Deadline,
+            _ => Self::Io(error),
         }
     }
 }
 
-/// Best-effort hook for CLI commands: exports when env-configured and reports telemetry-only
-/// problems to stderr without affecting command exit codes (ADR-0153 clause 7).
-pub(crate) fn maybe_export_from_env(store_path: &Path, snapshot: &RunSnapshot) {
-    let config = OtlpExportConfig::from_env();
-    if !config.is_enabled() {
-        return;
+fn parse_http_endpoint(endpoint: &str) -> Result<(&str, &str, u16, &str), OtlpError> {
+    let rest = endpoint
+        .strip_prefix("http://")
+        .ok_or(OtlpError::InvalidConfig(
+            "only plain http:// OTLP/HTTP endpoints are supported",
+        ))?;
+    if rest
+        .bytes()
+        .any(|byte| !byte.is_ascii_graphic() || byte == b'#')
+    {
+        return Err(OtlpError::InvalidConfig("malformed HTTP endpoint"));
     }
-    maybe_export_with_config(&config, store_path, snapshot);
-}
-
-/// Best-effort hook for AFL lifecycle transitions (`start`, `resume`, `decide`): when env-configured,
-/// reads a read-only snapshot of `run_id` from `store` and synchronously exports OTLP Span Links.
-/// Strictly non-fatal: any telemetry error is reported to stderr without affecting command outcome.
-pub(crate) fn maybe_export_run_from_env(
-    store_path: &Path,
-    store: &afl_engine::storage::Store,
-    run_id: &str,
-) {
-    let config = OtlpExportConfig::from_env();
-    if !config.is_enabled() {
-        return;
-    }
-    let snapshot = match store.inspect_run(run_id) {
-        Ok(Some(snapshot)) => snapshot,
-        Ok(None) => {
-            eprintln!("af: AFL OTLP export skipped (run `{run_id}` not found)");
-            return;
-        }
-        Err(error) => {
-            eprintln!("af: AFL OTLP export skipped (inspect_run): {error}");
-            return;
-        }
-    };
-    maybe_export_with_config(&config, store_path, &snapshot);
-}
-
-fn maybe_export_with_config(config: &OtlpExportConfig, store_path: &Path, snapshot: &RunSnapshot) {
-    let store_id = match af_telemetry::trace::store_id(store_path) {
-        Ok(id) => id,
-        Err(error) => {
-            eprintln!("af: AFL OTLP export skipped (store_id): {error}");
-            return;
-        }
-    };
-    match export_run_snapshot(config, &store_id, snapshot) {
-        Ok(ExportOutcome::Disabled) => {}
-        Ok(ExportOutcome::Exported {
-            span_count,
-            link_count,
-        }) => {
-            tracing::debug!(
-                run_id = %snapshot.run_id,
-                span_count,
-                link_count,
-                "exported AFL OTLP span links"
-            );
-        }
-        Err(error) => {
-            eprintln!("af: AFL OTLP export problem (command unaffected): {error}");
-        }
-    }
-}
-
-fn parse_http_endpoint(endpoint: &str) -> Result<(String, u16, String), OtlpError> {
-    let rest = endpoint.strip_prefix("http://").ok_or_else(|| {
-        OtlpError::InvalidConfig(
-            "only plain http:// OTLP/HTTP endpoints are supported by the sync exporter".to_string(),
-        )
-    })?;
-    if rest.is_empty() || rest.contains('\r') || rest.contains('\n') || rest.contains(' ') {
-        return Err(OtlpError::InvalidConfig(
-            "malformed HTTP endpoint".to_string(),
-        ));
-    }
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
-        None => (rest, "/v1/traces".to_string()),
-    };
-    if authority.is_empty() {
-        return Err(OtlpError::InvalidConfig(
-            "missing host in endpoint".to_string(),
-        ));
-    }
-    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-        let port: u16 = p
-            .parse()
-            .map_err(|_| OtlpError::InvalidConfig(format!("invalid port `{p}`")))?;
-        (h.to_string(), port)
+    let (authority, path) = rest
+        .find('/')
+        .map_or((rest, "/v1/traces"), |idx| (&rest[..idx], &rest[idx..]));
+    let (host, port) = if let Some(ipv6) = authority.strip_prefix('[') {
+        let (host, port) = ipv6
+            .split_once(']')
+            .ok_or(OtlpError::InvalidConfig("invalid IPv6 host"))?;
+        host.parse::<std::net::Ipv6Addr>()
+            .map_err(|_| OtlpError::InvalidConfig("invalid IPv6 host"))?;
+        let port = if port.is_empty() {
+            "80"
+        } else {
+            port.strip_prefix(':')
+                .ok_or(OtlpError::InvalidConfig("invalid IPv6 authority"))?
+        };
+        (host, port)
     } else {
-        (authority.to_string(), 80)
+        let (host, port) = authority.split_once(':').unwrap_or((authority, "80"));
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+        {
+            return Err(OtlpError::InvalidConfig("invalid HTTP host"));
+        }
+        (host, port)
     };
-    if host.is_empty() {
-        return Err(OtlpError::InvalidConfig(
-            "empty host in endpoint".to_string(),
-        ));
-    }
-    Ok((host, port, path))
+    let port = port
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or(OtlpError::InvalidConfig("invalid HTTP port"))?;
+    Ok((authority, host, port, path))
 }
 
-fn post_otlp_http(endpoint: &str, timeout_ms: u64, body: &[u8]) -> Result<(), OtlpError> {
-    let (host, port, path) = parse_http_endpoint(endpoint)?;
-    let timeout = Duration::from_millis(timeout_ms.max(1));
-    let addr = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|error| OtlpError::Io(format!("resolve {host}:{port}: {error}")))?
-        .next()
-        .ok_or_else(|| OtlpError::Io(format!("no address resolved for {host}:{port}")))?;
+fn remaining(deadline: Instant) -> Result<Duration, OtlpError> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or(OtlpError::Deadline)
+}
 
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|error| OtlpError::Io(format!("connect {addr}: {error}")))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .and_then(|()| stream.set_read_timeout(Some(timeout)))
-        .map_err(|error| OtlpError::Io(format!("configure socket timeout: {error}")))?;
+fn resolve(host: &str, port: u16, deadline: Instant) -> Result<Vec<SocketAddr>, OtlpError> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let host = host.to_owned();
+    resolve_until(deadline, move || {
+        (host.as_str(), port)
+            .to_socket_addrs()
+            .map(Iterator::collect)
+    })
+}
 
+fn resolve_until(
+    deadline: Instant,
+    resolver: impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> Result<Vec<SocketAddr>, OtlpError> {
+    // System DNS can block. The resolver owns no socket or request body and cannot
+    // continue the export if the caller stops waiting.
+    let (send, receive) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("afl-otlp-resolve".into())
+        .spawn(move || {
+            let _ = send.send(resolver());
+        })?;
+    match receive.recv_timeout(remaining(deadline)?) {
+        Ok(result) => Ok(result?),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(OtlpError::Deadline),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(std::io::Error::other("resolver stopped").into())
+        }
+    }
+}
+
+fn post_otlp_http(endpoint: &str, timeout: Duration, body: &[u8]) -> Result<(), OtlpError> {
+    let deadline = Instant::now() + timeout;
+    let (authority, host, port, path) = parse_http_endpoint(endpoint)?;
+    let mut error = std::io::Error::other("no collector address resolved");
+    let mut connected = None;
+    for addr in resolve(host, port, deadline)? {
+        match TcpStream::connect_timeout(&addr, remaining(deadline)?) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(failure) => error = failure,
+        }
+    }
+    let mut stream = connected.ok_or(error)?;
     let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream
-        .write_all(request.as_bytes())
-        .and_then(|()| stream.write_all(body))
-        .and_then(|()| stream.flush())
-        .map_err(|error| OtlpError::Io(format!("send OTLP request: {error}")))?;
+    for mut bytes in [request.as_bytes(), body] {
+        while !bytes.is_empty() {
+            stream.set_write_timeout(Some(remaining(deadline)?))?;
+            match stream.write(bytes) {
+                Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()),
+                Ok(written) => bytes = &bytes[written..],
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
 
-    let mut response = Vec::new();
-    stream
-        .take(4096)
-        .read_to_end(&mut response)
-        .map_err(|error| OtlpError::Io(format!("read OTLP response: {error}")))?;
+    let mut response = [0; MAX_RESPONSE_HEADERS];
+    let mut len = 0;
+    while !response[..len].windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+        if len == response.len() {
+            return Err(std::io::Error::other("collector response headers exceeded limit").into());
+        }
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        match stream.read(&mut response[len..]) {
+            Ok(0) => {
+                return Err(std::io::Error::other("incomplete collector response headers").into());
+            }
+            Ok(read) => len += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    remaining(deadline)?;
 
-    let status_line = std::str::from_utf8(&response)
-        .ok()
-        .and_then(|s| s.lines().next())
-        .ok_or_else(|| OtlpError::Io("empty or non-UTF8 HTTP response".to_string()))?;
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
+    let status = response[..len]
+        .split(|&byte| byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    let status = std::str::from_utf8(status).unwrap_or_default();
+    let code: u16 = status
+        .strip_prefix("HTTP/1.1 ")
+        .or_else(|| status.strip_prefix("HTTP/1.0 "))
+        .and_then(|fields| fields.split_ascii_whitespace().next())
+        .filter(|code| code.len() == 3)
         .and_then(|code| code.parse().ok())
-        .ok_or_else(|| OtlpError::Io(format!("malformed HTTP status line: {status_line}")))?;
-    if !(200..300).contains(&status_code) {
-        return Err(OtlpError::HttpStatus(status_code));
+        .ok_or_else(|| std::io::Error::other("invalid collector HTTP status line"))?;
+    if !(200..300).contains(&code) {
+        return Err(OtlpError::HttpStatus(code));
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn read_test_request(stream: &mut TcpStream) -> String {
+    use std::io::{BufRead, BufReader};
+
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "POST /v1/traces HTTP/1.1\r\n");
+    let mut length = None;
+    let mut json = false;
+    loop {
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.strip_prefix("Content-Length: ") {
+            length = Some(value.trim().parse().unwrap());
+        }
+        json |= line == "Content-Type: application/json\r\n";
+    }
+    assert!(json, "OTLP/HTTP JSON content type");
+    let mut body = vec![0; length.unwrap()];
+    reader.read_exact(&mut body).unwrap();
+    String::from_utf8(body).unwrap()
 }
 
 #[cfg(test)]
@@ -875,6 +957,50 @@ mod tests {
         }
     }
 
+    fn sample_times(snapshot: &RunSnapshot) -> SpanTimes {
+        let mut times = SpanTimes::default();
+        let run = &snapshot.run_id;
+        times.record(run, SpanKindTag::Run, run, 1_700_000_000_000_000_001);
+        for (index, cp) in snapshot.checkpoints.iter().enumerate() {
+            times.record(
+                run,
+                SpanKindTag::Step,
+                cp.frame.as_str(),
+                1_700_000_000_000_000_002 + index as u64,
+            );
+        }
+        for barrier in &snapshot.barriers {
+            times.record(
+                run,
+                SpanKindTag::Barrier,
+                barrier.frame.as_deref().unwrap(),
+                1_700_000_000_000_000_010,
+            );
+        }
+        for decision in &snapshot.decisions {
+            times.record(
+                run,
+                SpanKindTag::Decision,
+                &decision_key(
+                    decision.frame.as_str(),
+                    &decision.step_id,
+                    &decision.nonce,
+                    decision_state(&decision.status),
+                ),
+                1_700_000_000_000_000_020,
+            );
+        }
+        for node in &snapshot.subruns {
+            times.record(
+                &node.run_id,
+                SpanKindTag::Run,
+                &node.run_id,
+                1_700_000_000_000_000_030,
+            );
+        }
+        times
+    }
+
     #[test]
     fn deterministic_trace_and_span_id_derivation() {
         let store_id = "a".repeat(64);
@@ -902,8 +1028,8 @@ mod tests {
     fn parent_child_span_link_correlation_across_steps_barriers_decisions_and_subruns() {
         let store_id = "b".repeat(64);
         let snap = sample_snapshot();
-        let payload_1 = build_otlp_payload(&store_id, &snap);
-        let payload_2 = build_otlp_payload(&store_id, &snap);
+        let payload_1 = build_otlp_payload(&store_id, &snap, &sample_times(&snap));
+        let payload_2 = build_otlp_payload(&store_id, &snap, &sample_times(&snap));
         assert_eq!(payload_1, payload_2, "OTLP payload must be deterministic");
 
         // Export the child run independently and verify its canonical root span ID matches
@@ -922,7 +1048,8 @@ mod tests {
             monitors: Vec::new(),
             subruns: Vec::new(),
         };
-        let child_independent = build_otlp_payload(&store_id, &child_snapshot);
+        let child_independent =
+            build_otlp_payload(&store_id, &child_snapshot, &sample_times(&child_snapshot));
         let child_own_root = child_independent
             .spans()
             .iter()
@@ -1014,49 +1141,79 @@ mod tests {
     }
 
     #[test]
-    fn disabled_exporter_is_strict_noop_and_invalid_config_fails_closed() {
-        let store_id = "c".repeat(64);
+    fn missing_timestamps_omit_spans_and_invalid_endpoint_is_refused() {
         let snap = sample_snapshot();
-
-        // Disabled -> strict no-op.
-        let outcome = export_run_snapshot(&OtlpExportConfig::disabled(), &store_id, &snap)
-            .expect("disabled export must succeed as no-op");
-        assert_eq!(outcome, ExportOutcome::Disabled);
-
-        // Unsupported scheme -> fail-closed InvalidConfig.
-        let err = export_run_snapshot(
-            &OtlpExportConfig::http("https://collector.invalid/v1/traces", 500),
-            &store_id,
-            &snap,
-        )
-        .unwrap_err();
-        assert!(matches!(err, OtlpError::InvalidConfig(_)));
-
-        // Empty file path -> fail-closed InvalidConfig.
-        let err = export_run_snapshot(&OtlpExportConfig::file(PathBuf::new()), &store_id, &snap)
-            .unwrap_err();
-        assert!(matches!(err, OtlpError::InvalidConfig(_)));
-
-        // Valid file sink -> writes parseable OTLP JSON deterministically.
-        let dir = tempfile::tempdir().unwrap();
-        let out_file = dir.path().join("otlp.ndjson");
-        let outcome =
-            export_run_snapshot(&OtlpExportConfig::file(out_file.clone()), &store_id, &snap)
-                .expect("file export succeeds");
-        assert_eq!(
-            outcome,
-            ExportOutcome::Exported {
-                span_count: 6,
-                link_count: 9,
-            }
+        let store_id = "c".repeat(64);
+        assert!(
+            build_otlp_payload(&store_id, &snap, &SpanTimes::default())
+                .spans()
+                .is_empty()
         );
-        let raw = std::fs::read_to_string(&out_file).unwrap();
-        let parsed: ExportTraceServiceRequest = serde_json::from_str(raw.trim()).unwrap();
-        assert_eq!(parsed, build_otlp_payload(&store_id, &snap));
+        let mut times = SpanTimes::default();
+        times.record(
+            &snap.run_id,
+            SpanKindTag::Barrier,
+            "fk1:workflow/fetch",
+            1_700_000_000_000_000_010,
+        );
+        let payload = build_otlp_payload(&store_id, &snap, &times);
+        let [barrier] = payload.spans() else {
+            panic!("expected only the timed barrier")
+        };
+        assert_eq!(barrier.name, "afl.barrier");
+        assert_eq!(barrier.start_time_unix_nano, "1700000000000000010");
+        assert_eq!(barrier.start_time_unix_nano, barrier.end_time_unix_nano);
+        assert!(matches!(
+            post_otlp_http(
+                "https://collector.invalid/v1/traces",
+                Duration::from_secs(1),
+                b"{}"
+            ),
+            Err(OtlpError::InvalidConfig(_))
+        ));
+        assert_eq!(
+            parse_http_endpoint("http://[::1]:4318").unwrap(),
+            ("[::1]:4318", "::1", 4318, "/v1/traces")
+        );
     }
 
     #[test]
-    fn redacts_credential_like_attributes_in_file_and_http_otlp_sinks() {
+    fn resolution_must_return_within_the_export_deadline() {
+        let (finish, wait) = mpsc::channel();
+        let result = resolve_until(Instant::now() + Duration::from_millis(20), move || {
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            Ok(Vec::new())
+        });
+        assert!(matches!(result, Err(OtlpError::Deadline)));
+        let _ = finish.send(());
+    }
+
+    #[test]
+    fn collector_cannot_extend_deadline_with_partial_headers() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (finish, wait) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(read_test_request(&mut stream), "{}");
+            let started = Instant::now();
+            while wait.recv_timeout(Duration::from_millis(10)).is_err() {
+                if started.elapsed() > Duration::from_secs(3) || stream.write_all(b"H").is_err() {
+                    break;
+                }
+            }
+        });
+        let started = Instant::now();
+        let error = post_otlp_http(&endpoint, Duration::from_millis(250), b"{}").unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(matches!(error, OtlpError::Deadline), "{error}");
+        let _ = finish.send(());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn redacts_credential_like_attributes_in_http_otlp_sink() {
         let store_id = "d".repeat(64);
         let ghp_secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD";
         let sk_secret = "sk-proj-secret1234567890abcdefghijklmnop";
@@ -1092,66 +1249,32 @@ mod tests {
             subruns: Vec::new(),
         };
 
-        // 1. File sink
-        let dir = tempfile::tempdir().unwrap();
-        let out_file = dir.path().join("redacted.ndjson");
-        export_run_snapshot(&OtlpExportConfig::file(out_file.clone()), &store_id, &snap)
-            .expect("file export succeeds");
-        let file_payload = std::fs::read_to_string(&out_file).unwrap();
-
-        // 2. HTTP sink via local loopback listener
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut req = Vec::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                let n = stream.read(&mut buf).unwrap();
-                if n == 0 {
-                    break;
-                }
-                req.extend_from_slice(&buf[..n]);
-                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&req[..pos]);
-                    let content_len: usize = headers
-                        .lines()
-                        .find_map(|line| {
-                            let (k, v) = line.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse().ok())
-                                .flatten()
-                        })
-                        .unwrap_or(0);
-                    if req.len() >= pos + 4 + content_len {
-                        break;
-                    }
-                }
-            }
+            let body = read_test_request(&mut stream);
             stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
                 .unwrap();
-            let pos = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-            String::from_utf8(req[pos + 4..].to_vec()).unwrap()
+            body
         });
-
-        let endpoint = format!("http://{addr}/v1/traces");
-        export_run_snapshot(&OtlpExportConfig::http(endpoint, 2_000), &store_id, &snap)
-            .expect("http export succeeds");
-        let http_payload = server.join().unwrap();
-
-        for (label, body) in [("file", &file_payload), ("http", &http_payload)] {
-            for secret in [ghp_secret, sk_secret, bearer_secret] {
-                assert!(
-                    !body.contains(secret),
-                    "{label} OTLP payload leaked credential `{secret}`:\n{body}"
-                );
-            }
-            assert!(
-                body.contains(af_telemetry::redact::WITHHELD_LINE),
-                "{label} OTLP payload should contain redaction marker:\n{body}"
-            );
+        let payload = build_otlp_payload(&store_id, &snap, &sample_times(&snap));
+        post_otlp_http(
+            &format!("http://{addr}"),
+            HTTP_TIMEOUT,
+            &serde_json::to_vec(&payload).unwrap(),
+        )
+        .unwrap();
+        let body = server.join().unwrap();
+        for secret in [ghp_secret, sk_secret, bearer_secret] {
+            assert!(!body.contains(secret), "OTLP payload leaked credential");
         }
+        assert!(body.contains(af_telemetry::redact::WITHHELD_LINE));
+        assert_eq!(
+            serde_json::from_str::<ExportTraceServiceRequest>(&body).unwrap(),
+            payload
+        );
     }
 
     #[test]
@@ -1206,7 +1329,7 @@ mod tests {
 
         let snap = store.inspect_run("run-parent-otlp").unwrap().unwrap();
         assert!(snap.subruns.is_empty());
-        let payload = build_otlp_payload(&"e".repeat(64), &snap);
+        let payload = build_otlp_payload(&"e".repeat(64), &snap, &sample_times(&snap));
         assert!(
             payload.spans().iter().all(|s| s.name != "afl.subrun"),
             "ordinary effect must not emit afl.subrun span"

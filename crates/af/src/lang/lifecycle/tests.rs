@@ -3487,94 +3487,185 @@ workflow unavailable {
     }
 }
 
+fn stage_7d_command(f: &Fixture, args: &[&str]) -> Command {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--nocapture",
+        "--format",
+        "terse",
+        "--exact",
+        "lang::lifecycle::tests::fixture_process",
+    ])
+    .env("AF_TEST_AFL_ARGS", serde_json::to_string(args).unwrap())
+    .env("AF_TEST_AFL_HOST_FILE", f.dir.path().join("host.toml"))
+    .env("AF_TEST_AFL_STOP_AFTER_DECISION", "0")
+    .env("HOME", f.dir.path())
+    .env("XDG_STATE_HOME", f.dir.path().join("state"))
+    .env("XDG_CONFIG_HOME", f.dir.path().join("config"))
+    .env("XDG_CACHE_HOME", f.dir.path().join("cache"))
+    .env("XDG_DATA_HOME", f.dir.path().join("data"))
+    .env_remove("AF_AFL_OTLP_ENDPOINT")
+    .current_dir(f.dir.path())
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    cmd
+}
+
 #[test]
-fn lifecycle_start_exports_otlp_span_links_without_watch() {
+fn lifecycle_start_exports_otlp_span_links_after_flushing_result() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
     let f = Fixture::new();
     let pin = f.pin(SIMPLE, false);
     f.write("inputs.json", r#"{"count": 2}"#);
 
-    let otlp_file = f.dir.path().join("lifecycle-otlp.ndjson");
-    let run_with_env = |extra_env: &[(&str, &str)]| {
-        let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.args([
-            "--nocapture",
-            "--format",
-            "terse",
-            "--exact",
-            "lang::lifecycle::tests::fixture_process",
-        ])
-        .env(
-            "AF_TEST_AFL_ARGS",
-            serde_json::to_string(&Fixture::argv(&["start", &pin, "--inputs", "inputs.json"]))
-                .unwrap(),
-        )
-        .env("AF_TEST_AFL_HOST_FILE", f.dir.path().join("host.toml"))
-        .env("AF_TEST_AFL_STOP_AFTER_DECISION", "0")
-        .env("HOME", f.dir.path())
-        .env("XDG_STATE_HOME", f.dir.path().join("state"))
-        .env("XDG_CONFIG_HOME", f.dir.path().join("config"))
-        .env("XDG_CACHE_HOME", f.dir.path().join("cache"))
-        .env("XDG_DATA_HOME", f.dir.path().join("data"))
-        .env_remove("AF_AFL_OTLP_FILE")
-        .env_remove("AF_AFL_OTLP_ENDPOINT")
-        .current_dir(f.dir.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-        for (k, v) in extra_env {
-            cmd.env(k, v);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1/traces", listener.local_addr().unwrap());
+    let removed_file = f.dir.path().join("telemetry.ndjson");
+    let mut command = stage_7d_command(
+        &f,
+        &Fixture::argv(&["start", &pin, "--inputs", "inputs.json"]),
+    );
+    command.env("AF_AFL_OTLP_FILE", &removed_file);
+    let start = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let mut child = command
+        .env("AF_AFL_OTLP_ENDPOINT", &endpoint)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline && child.try_wait().unwrap().is_none(),
+                    "start never posted OTLP"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("accept OTLP: {error}"),
         }
-        cmd.output().unwrap()
     };
+    stream.set_nonblocking(false).unwrap();
+    let body = crate::lang::otlp::read_test_request(&mut stream);
 
-    // 1. Unattended `af lang start` with AF_AFL_OTLP_FILE emits OTLP Span Links without `watch`.
-    let output = run_with_env(&[("AF_AFL_OTLP_FILE", otlp_file.to_str().unwrap())]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "start failed: {stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let (_, document) = stdout
-        .split_once("\n{")
-        .unwrap_or_else(|| panic!("expected JSON from start: {stdout}"));
-    let started: Value = serde_json::from_str(&format!("{{{document}")).unwrap();
-    let run_id = started["run_id"].as_str().unwrap();
+    // Read the real CLI result while the receiver still holds its HTTP acknowledgement.
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let status = stdout
+        .by_ref()
+        .lines()
+        .map(|line| line.unwrap())
+        .find_map(|line| serde_json::from_str::<Value>(&line).ok())
+        .expect("printed lifecycle result");
+    assert_eq!(status["status"], "succeeded");
+    assert!(child.try_wait().unwrap().is_none());
+    stream
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("AFL OTLP export problem"));
+    assert!(!removed_file.exists());
 
-    let raw = fs::read_to_string(&otlp_file).expect("OTLP file must be written on lifecycle start");
-    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-    assert_eq!(lines.len(), 1, "expected 1 OTLP export line, got:\n{raw}");
-    let payload: crate::lang::otlp::ExportTraceServiceRequest =
-        serde_json::from_str(lines[0]).unwrap();
-    let run_span = payload
-        .spans()
-        .iter()
-        .find(|s| s.name == "afl.run")
-        .expect("missing afl.run span");
-    assert!(run_span.attributes.iter().any(|attr| {
-        attr.key == "afl.run.id"
-            && attr.value == crate::lang::otlp::OtlpAnyValue::StringValue(run_id.to_string())
-    }));
-    let step_span = payload
-        .spans()
-        .iter()
-        .find(|s| s.name == "afl.step")
-        .expect("missing afl.step span");
+    // Check the received OTLP wire fields independently of the exporter structs.
+    let payload: Value = serde_json::from_str(&body).unwrap();
+    let spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap();
+    let end = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    for span in spans {
+        let began = span["startTimeUnixNano"]
+            .as_str()
+            .unwrap()
+            .parse::<u128>()
+            .unwrap();
+        let ended = span["endTimeUnixNano"]
+            .as_str()
+            .unwrap()
+            .parse::<u128>()
+            .unwrap();
+        assert!(start <= began && began <= ended && ended <= end);
+        assert_eq!(span["traceId"].as_str().unwrap().len(), 32);
+        assert_eq!(span["spanId"].as_str().unwrap().len(), 16);
+    }
+    let run = spans.iter().find(|span| span["name"] == "afl.run").unwrap();
     assert!(
-        step_span
-            .links
+        run["attributes"]
+            .as_array()
+            .unwrap()
             .iter()
-            .any(|link| link.trace_id == run_span.trace_id && link.span_id == run_span.span_id),
-        "expected step_to_run span link in lifecycle OTLP payload"
+            .any(|attribute| {
+                attribute["key"] == "afl.run.id"
+                    && attribute["value"]["stringValue"] == status["run_id"]
+            })
     );
+    assert!(spans.iter().any(|span| {
+        span["name"] == "afl.step"
+            && span["links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|link| link["traceId"] == run["traceId"] && link["spanId"] == run["spanId"])
+    }));
+}
 
-    // 2. Telemetry misconfiguration must remain strictly non-fatal to the lifecycle command.
-    let bad_output = run_with_env(&[("AF_AFL_OTLP_ENDPOINT", "https://invalid.example/v1/traces")]);
-    assert_eq!(
-        bad_output.status.code(),
-        Some(0),
-        "OTLP export error must not fail `af lang start`: {}",
-        String::from_utf8_lossy(&bad_output.stderr)
+#[test]
+fn stage_7d_export_refusal_preserves_result_and_watch_prints_lifecycle_lines() {
+    let f = Fixture::new();
+    let pin = f.pin(SIMPLE, false);
+    f.write("inputs.json", r#"{"count": 2}"#);
+    let removed_file = f.dir.path().join("telemetry.ndjson");
+    let output = stage_7d_command(
+        &f,
+        &Fixture::argv(&["start", &pin, "--inputs", "inputs.json"]),
+    )
+    .env("AF_AFL_OTLP_FILE", &removed_file)
+    .env("AF_AFL_OTLP_ENDPOINT", "https://invalid.example/v1/traces")
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "start failed with {}: {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
     );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid OTLP export configuration"));
+    assert!(!removed_file.exists());
+    let text = String::from_utf8(output.stdout).unwrap();
+    let status: Value = text
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap();
+    assert_eq!(status["status"], "succeeded");
+    let run_id = status["run_id"].as_str().unwrap();
+    for args in [
+        vec!["lang", "watch", run_id, "--once"],
+        vec!["lang", "watch", run_id],
+    ] {
+        let output = stage_7d_command(&f, &args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let human = String::from_utf8(output.stdout).unwrap();
+        assert!(human.contains("\nStatus: succeeded\n"));
+        assert!(human.contains("\n[Barriers] (0)\n"));
+        if !args.contains(&"--once") {
+            assert!(human.contains("\nRun reached terminal state `succeeded`.\n"));
+        }
+    }
 }

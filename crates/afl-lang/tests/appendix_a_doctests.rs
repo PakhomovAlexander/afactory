@@ -55,6 +55,12 @@ fn extract_appendix_a_ebnf(spec: &str) -> String {
         .find("## Appendix A.")
         .expect("Appendix A heading present in LANGUAGE-SPEC.md");
     let appendix = &spec[appendix_start..];
+    let appendix = appendix.lines().next().map_or(appendix, |heading| {
+        let after_heading = &appendix[heading.len()..];
+        after_heading
+            .split_once("\n## ")
+            .map_or(after_heading, |(body, _)| body)
+    });
     let blocks = extract_fenced_blocks(appendix, "ebnf");
     assert_eq!(
         blocks.len(),
@@ -64,33 +70,49 @@ fn extract_appendix_a_ebnf(spec: &str) -> String {
     blocks.into_iter().next().unwrap().1
 }
 
-/// Parses `Name := rhs ;` rules from the Appendix A EBNF block, stripping `(* ... *)` comments.
+/// Parses rules while keeping quoted terminals and character classes opaque.
 fn parse_ebnf_rules(ebnf: &str) -> BTreeMap<String, String> {
-    let mut stripped = String::with_capacity(ebnf.len());
-    let bytes = ebnf.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'(' && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b')') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-        } else {
-            stripped.push(bytes[i] as char);
-            i += 1;
-        }
-    }
-
     let mut rules = BTreeMap::new();
-    for raw_rule in stripped.split(';') {
-        let rule = raw_rule.trim();
-        if rule.is_empty() {
+    let mut rule = String::new();
+    let mut input = ebnf;
+    while let Some(first) = input.chars().next() {
+        if let Some(comment) = input.strip_prefix("(*") {
+            let (_, tail) = comment.split_once("*)").expect("unterminated EBNF comment");
+            rule.push(' ');
+            input = tail;
             continue;
         }
-        let Some((lhs, rhs)) = rule.split_once(":=") else {
-            panic!("malformed EBNF rule without `:=`: {rule:?}");
+        let end = match first {
+            '"' | '\'' => Some(first),
+            '[' => Some(']'),
+            _ => None,
         };
+        if let Some(end) = end {
+            let mut escaped = false;
+            let close = input
+                .char_indices()
+                .skip(1)
+                .find_map(|(idx, ch)| {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == end {
+                        return Some(idx + ch.len_utf8());
+                    } else {
+                        escaped = ch == '\\';
+                    }
+                    None
+                })
+                .expect("unterminated EBNF terminal");
+            rule.push_str(&input[..close]);
+            input = &input[close..];
+            continue;
+        }
+        input = &input[first.len_utf8()..];
+        if first != ';' {
+            rule.push(first);
+            continue;
+        }
+        let (lhs, rhs) = rule.split_once(":=").expect("missing := in EBNF rule");
         let name = lhs.trim().to_string();
         assert!(
             !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
@@ -100,8 +122,23 @@ fn parse_ebnf_rules(ebnf: &str) -> BTreeMap<String, String> {
             rules.insert(name.clone(), rhs.trim().to_string()).is_none(),
             "duplicate EBNF rule for {name}"
         );
+        rule.clear();
     }
+    assert!(rule.trim().is_empty(), "unterminated EBNF rule: {rule}");
     rules
+}
+
+#[test]
+fn appendix_a_reader_preserves_quoted_punctuation_and_skips_comments() {
+    let rules = parse_ebnf_rules(
+        r#"Program := Token EOF ; (* ignored ; rule *) Token := "(*;*)" | [;] | 'é' ;"#,
+    );
+    assert_eq!(rules["Token"], r#""(*;*)" | [;] | 'é'"#);
+    assert_eq!(
+        referenced_symbols(&rules["Program"]),
+        BTreeSet::from(["Token".to_owned()])
+    );
+    assert!(referenced_symbols(&rules["Token"]).is_empty());
 }
 
 /// Extracts non-terminal references from an EBNF RHS, ignoring quoted terminals and `[...]` classes.

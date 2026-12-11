@@ -225,6 +225,7 @@ fn open_admitted(location: &Location) -> Result<Store> {
         location: location.clone(),
         identity,
         lease,
+        observer: None,
     })
 }
 

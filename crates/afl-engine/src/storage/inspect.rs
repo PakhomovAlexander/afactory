@@ -113,7 +113,7 @@ pub struct MemoryRecord {
     pub meta: String,
 }
 
-/// Summary of a join barrier observed in checkpoints or durable memory.
+/// Summary of an allocated join-barrier epoch.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct BarrierRecord {
     pub name: String,
@@ -121,7 +121,7 @@ pub struct BarrierRecord {
     pub frame: Option<String>,
 }
 
-/// Summary of a durable grant or monitor observed in checkpoints/effects.
+/// Summary of a grant or monitor backed by a typed runtime record.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ResourceRecord {
     pub kind: ResourceKind,
@@ -212,8 +212,15 @@ impl Store {
         let effects = self.list_effects(run_id)?;
         let decisions = self.list_decisions(run_id)?;
         let memory = self.list_memory_records(run_id)?;
-        let barriers = extract_barriers(&checkpoints, &memory);
-        let (grants, monitors) = extract_grants_and_monitors(&checkpoints, &effects);
+        let barriers = memory
+            .iter()
+            .filter(|record| record.kind == "barrier_epoch")
+            .map(|record| BarrierRecord {
+                name: record.memory_name.clone(),
+                epoch: record.version,
+                frame: record.canonical_frame_key.clone(),
+            })
+            .collect();
 
         let mut visited = BTreeSet::new();
         visited.insert(run_id.to_string());
@@ -229,8 +236,9 @@ impl Store {
             decisions,
             memory,
             barriers,
-            grants,
-            monitors,
+            // The runtime currently persists no typed grant or monitor transitions.
+            grants: Vec::new(),
+            monitors: Vec::new(),
             subruns,
         }))
     }
@@ -513,133 +521,6 @@ impl Store {
     }
 }
 
-fn extract_barriers(
-    checkpoints: &[CheckpointRecord],
-    memory: &[MemoryRecord],
-) -> Vec<BarrierRecord> {
-    let mut barriers = Vec::new();
-    let mut seen = BTreeSet::new();
-
-    for rec in memory {
-        // `barrier_epoch` rows store their allocated epoch (>= 1) in `version`, whereas
-        // regular durable memory rows written at a join barrier record it in `join_barrier_epoch`.
-        let epoch = if rec.kind == "barrier_epoch" {
-            rec.version
-        } else if rec.join_barrier_epoch > 0 {
-            rec.join_barrier_epoch
-        } else {
-            continue;
-        };
-        let key = (
-            rec.memory_name.clone(),
-            epoch,
-            rec.canonical_frame_key.clone(),
-        );
-        if seen.insert(key) {
-            barriers.push(BarrierRecord {
-                name: rec.memory_name.clone(),
-                epoch,
-                frame: rec.canonical_frame_key.clone(),
-            });
-        }
-    }
-
-    for cp in checkpoints {
-        let frame_str = cp.frame.as_str();
-        if (frame_str.contains("/barrier") || frame_str.contains("#barrier"))
-            && seen.insert((frame_str.to_string(), 0, Some(frame_str.to_string())))
-        {
-            barriers.push(BarrierRecord {
-                name: frame_str.to_string(),
-                epoch: 0,
-                frame: Some(frame_str.to_string()),
-            });
-        }
-    }
-
-    barriers
-}
-
-fn extract_grants_and_monitors(
-    checkpoints: &[CheckpointRecord],
-    effects: &[EffectRecord],
-) -> (Vec<ResourceRecord>, Vec<ResourceRecord>) {
-    let mut grants = Vec::new();
-    let mut monitors = Vec::new();
-
-    for cp in checkpoints {
-        let frame = cp.frame.as_str();
-        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&cp.bytes) {
-            if let Some(kind) = json.get("kind").and_then(|v| v.as_str()) {
-                let name = json
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(frame)
-                    .to_string();
-                let state = json
-                    .get("state")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("recorded")
-                    .to_string();
-                if kind.contains("grant") {
-                    grants.push(ResourceRecord {
-                        kind: ResourceKind::Grant,
-                        frame: frame.to_string(),
-                        name,
-                        state,
-                    });
-                    continue;
-                }
-                if kind.contains("monitor") {
-                    monitors.push(ResourceRecord {
-                        kind: ResourceKind::Monitor,
-                        frame: frame.to_string(),
-                        name,
-                        state,
-                    });
-                    continue;
-                }
-            }
-        }
-        if frame.contains("grant") {
-            grants.push(ResourceRecord {
-                kind: ResourceKind::Grant,
-                frame: frame.to_string(),
-                name: frame.to_string(),
-                state: "checkpointed".to_string(),
-            });
-        } else if frame.contains("monitor") || frame.contains("#poll") {
-            monitors.push(ResourceRecord {
-                kind: ResourceKind::Monitor,
-                frame: frame.to_string(),
-                name: frame.to_string(),
-                state: "checkpointed".to_string(),
-            });
-        }
-    }
-
-    for eff in effects {
-        let state = format!("{:?}", eff.state).to_lowercase();
-        if eff.op_id.contains("grant") {
-            grants.push(ResourceRecord {
-                kind: ResourceKind::Grant,
-                frame: eff.frame.as_str().to_string(),
-                name: eff.op_id.clone(),
-                state,
-            });
-        } else if eff.op_id.contains("monitor") {
-            monitors.push(ResourceRecord {
-                kind: ResourceKind::Monitor,
-                frame: eff.frame.as_str().to_string(),
-                name: eff.op_id.clone(),
-                state,
-            });
-        }
-    }
-
-    (grants, monitors)
-}
-
 fn extract_typed_subrun_child_id(bytes: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     if value.get("schema").and_then(|v| v.as_str()) != Some(SUBRUN_RECORD_SCHEMA) {
@@ -871,7 +752,32 @@ mod tests {
         assert_eq!(store.allocate_barrier_epoch("run-barrier", &f1).unwrap(), 1);
         assert_eq!(store.allocate_barrier_epoch("run-barrier", &f2).unwrap(), 2);
 
+        let scope = MemoryScopeKey::for_run("run-barrier").unwrap();
+        let item = FrameKey::new("fk1:workflow/join_a/item").unwrap();
+        for (seq, name) in ["first_log", "second_log"].into_iter().enumerate() {
+            store
+                .memory_event_log_append(&super::super::EventLogAppend {
+                    run_id: "run-barrier",
+                    scope: &scope,
+                    memory_name: name,
+                    idempotency_key: name,
+                    join_barrier_epoch: 1,
+                    canonical_frame_key: &item,
+                    local_seq: seq as u64,
+                    payload: b"{}",
+                })
+                .unwrap();
+        }
+
         let snapshot = store.inspect_run("run-barrier").unwrap().unwrap();
+        assert_eq!(
+            snapshot
+                .memory
+                .iter()
+                .filter(|row| row.join_barrier_epoch == 1)
+                .count(),
+            2
+        );
         assert_eq!(snapshot.barriers.len(), 2);
         assert_eq!(snapshot.barriers[0].epoch, 1);
         assert_eq!(

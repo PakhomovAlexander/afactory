@@ -65,6 +65,95 @@ fn effect() -> EffectRequest {
     }
 }
 
+#[test]
+fn commit_observer_reports_transitions_and_ignores_replay_and_refusal() {
+    use super::{DecisionChange, RunCommit};
+
+    let dir = tempdir().unwrap();
+    let mut store = Store::create(dir.path().join("run.sqlite")).unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    store.observe_commits(move |run, event| {
+        assert_eq!(run, "run-1");
+        let event = match event {
+            RunCommit::Admission => "admitted",
+            RunCommit::Checkpoint(key) => {
+                assert_eq!(key, &frame());
+                "checkpoint"
+            }
+            RunCommit::Barrier(key) => {
+                assert_eq!(key, &frame());
+                "barrier"
+            }
+            RunCommit::Decision(key, change) => {
+                assert_eq!(key, &decision().key);
+                match change {
+                    DecisionChange::Pending => "decision pending",
+                    DecisionChange::Consumed => "decision consumed",
+                    _ => panic!("unexpected decision transition"),
+                }
+            }
+        };
+        send.send(event).unwrap();
+    });
+    store.record_run("run-1", &header()).unwrap();
+    store.record_run("run-1", &header()).unwrap();
+    assert!(
+        store
+            .record_checkpoint("missing", &frame(), b"bad")
+            .is_err()
+    );
+    assert_eq!(store.allocate_barrier_epoch("run-1", &frame()).unwrap(), 1);
+    assert_eq!(store.allocate_barrier_epoch("run-1", &frame()).unwrap(), 1);
+    let decision = decision();
+    store
+        .record_pending_decision(&decision, b"preimage")
+        .unwrap();
+    store
+        .record_pending_decision(&decision, b"preimage")
+        .unwrap();
+    assert!(
+        store
+            .consume_and_reserve(&receipt(&decision), &effect(), 501, None)
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .consume_and_reserve(&receipt(&decision), &effect(), 100, None)
+            .unwrap(),
+        Reservation::Send
+    );
+    assert!(matches!(
+        store
+            .consume_and_reserve(&receipt(&decision), &effect(), 100, None)
+            .unwrap(),
+        Reservation::Replay(_)
+    ));
+    store.record_checkpoint("run-1", &frame(), b"ok").unwrap();
+    store.record_checkpoint("run-1", &frame(), b"ok").unwrap();
+    assert!(
+        store
+            .record_checkpoint("run-1", &frame(), b"conflict")
+            .is_err()
+    );
+    let outbox = super::BarrierOutbox::default();
+    for checkpoint in [b"next".as_slice(), b"next"] {
+        store
+            .commit_memory_barrier_with_checkpoint(&outbox, "run-1", &frame(), checkpoint)
+            .unwrap();
+    }
+    assert_eq!(
+        receive.try_iter().collect::<Vec<_>>(),
+        [
+            "admitted",
+            "barrier",
+            "decision pending",
+            "decision consumed",
+            "checkpoint",
+            "checkpoint"
+        ]
+    );
+}
+
 fn replay_across_spellings(first: &Path, second: &Path) {
     let mut store = Store::create(first).unwrap();
     store.record_run("run-1", &header()).unwrap();

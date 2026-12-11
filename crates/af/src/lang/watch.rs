@@ -52,7 +52,6 @@ pub(crate) fn run(args: &WatchArgs) -> i32 {
     if args.once || args.json {
         return match load_snapshot(&store_path, &args.run_id) {
             Ok(snapshot) => {
-                super::otlp::maybe_export_from_env(&store_path, &snapshot);
                 emit_snapshot(&snapshot, args.json);
                 0
             }
@@ -73,12 +72,11 @@ pub(crate) fn run(args: &WatchArgs) -> i32 {
                     if is_tty {
                         let _ = write!(out, "\x1b[2J\x1b[H");
                     }
-                    let _ = writeln!(out, "{}", crate::terminal_text(&rendered));
+                    let _ = write!(out, "{rendered}");
                     let status = derive_status(&snapshot);
                     if is_terminal_status(status) {
                         let _ = writeln!(out, "Run reached terminal state `{status}`.");
                         let _ = out.flush();
-                        super::otlp::maybe_export_from_env(&store_path, &snapshot);
                         return 0;
                     }
                     if is_tty {
@@ -135,7 +133,7 @@ fn emit_snapshot(snapshot: &RunSnapshot, json: bool) {
         }
     } else {
         let rendered = render_snapshot(snapshot);
-        println!("{}", crate::terminal_text(&rendered));
+        print!("{rendered}");
     }
 }
 
@@ -177,11 +175,12 @@ fn is_terminal_status(status: &str) -> bool {
 pub(crate) fn render_snapshot(snapshot: &RunSnapshot) -> String {
     let mut out = String::new();
     let status = derive_status(snapshot);
+    let safe = crate::terminal_text;
 
     let _ = writeln!(out, "=== AFL Run Watch ===");
-    let _ = writeln!(out, "Run:    {}", snapshot.run_id);
+    let _ = writeln!(out, "Run:    {}", safe(&snapshot.run_id));
     let _ = writeln!(out, "Status: {status}");
-    let _ = writeln!(out, "Pin:    {}", snapshot.pin_digest);
+    let _ = writeln!(out, "Pin:    {}", safe(&snapshot.pin_digest));
 
     // 1. Steps / Checkpoints & Effects
     let step_checkpoints: Vec<_> = snapshot
@@ -202,7 +201,7 @@ pub(crate) fn render_snapshot(snapshot: &RunSnapshot) -> String {
             let _ = writeln!(
                 out,
                 "  checkpoint  {}  ({} bytes)",
-                cp.frame.as_str(),
+                safe(cp.frame.as_str()),
                 cp.bytes.len()
             );
         }
@@ -216,9 +215,9 @@ pub(crate) fn render_snapshot(snapshot: &RunSnapshot) -> String {
             let _ = writeln!(
                 out,
                 "  effect      {}  op={}  state={state}  id={}",
-                eff.frame.as_str(),
-                eff.op_id,
-                eff.effect_id
+                safe(eff.frame.as_str()),
+                safe(&eff.op_id),
+                safe(&eff.effect_id)
             );
         }
     }
@@ -229,11 +228,12 @@ pub(crate) fn render_snapshot(snapshot: &RunSnapshot) -> String {
         let _ = writeln!(out, "  (none)");
     } else {
         for barrier in &snapshot.barriers {
-            let frame = barrier.frame.as_deref().unwrap_or("-");
+            let frame = safe(barrier.frame.as_deref().unwrap_or("-"));
             let _ = writeln!(
                 out,
                 "  barrier     {}  epoch={}  frame={frame}",
-                barrier.name, barrier.epoch
+                safe(&barrier.name),
+                barrier.epoch
             );
         }
     }
@@ -265,11 +265,12 @@ pub(crate) fn render_snapshot(snapshot: &RunSnapshot) -> String {
             };
             let _ = writeln!(
                 out,
-                "  decision    step={}  frame={}  op={}  choice={}  status={status_desc}",
-                decision.step_id,
-                decision.frame.as_str(),
-                decision.op_id,
-                decision.consuming_choice
+                "  decision    step={}  frame={}  op={}  choice={}  status={}",
+                safe(&decision.step_id),
+                safe(decision.frame.as_str()),
+                safe(&decision.op_id),
+                safe(&decision.consuming_choice),
+                safe(&status_desc)
             );
         }
     }
@@ -283,7 +284,11 @@ pub(crate) fn render_snapshot(snapshot: &RunSnapshot) -> String {
             let _ = writeln!(
                 out,
                 "  {}  name={}  version={}  epoch={}  seq={}",
-                mem.kind, mem.memory_name, mem.version, mem.join_barrier_epoch, mem.seq
+                safe(&mem.kind),
+                safe(&mem.memory_name),
+                mem.version,
+                mem.join_barrier_epoch,
+                mem.seq
             );
         }
     }
@@ -296,20 +301,24 @@ pub(crate) fn render_snapshot(snapshot: &RunSnapshot) -> String {
         snapshot.monitors.len()
     );
     if snapshot.grants.is_empty() && snapshot.monitors.is_empty() {
-        let _ = writeln!(out, "  (none)");
+        let _ = writeln!(out, "  (no typed runtime records)");
     } else {
         for grant in &snapshot.grants {
             let _ = writeln!(
                 out,
                 "  grant       {}  frame={}  state={}",
-                grant.name, grant.frame, grant.state
+                safe(&grant.name),
+                safe(&grant.frame),
+                safe(&grant.state)
             );
         }
         for monitor in &snapshot.monitors {
             let _ = writeln!(
                 out,
                 "  monitor     {}  frame={}  state={}",
-                monitor.name, monitor.frame, monitor.state
+                safe(&monitor.name),
+                safe(&monitor.frame),
+                safe(&monitor.state)
             );
         }
     }
@@ -329,11 +338,14 @@ fn render_subrun_tree(out: &mut String, nodes: &[SubrunNode], prefix: &str) {
     for (idx, node) in nodes.iter().enumerate() {
         let is_last = idx + 1 == nodes.len();
         let branch = if is_last { "└─ " } else { "├─ " };
-        let frame = node.parent_frame.as_deref().unwrap_or("-");
+        let frame = crate::terminal_text(node.parent_frame.as_deref().unwrap_or("-"));
         let _ = writeln!(
             out,
             "{prefix}{branch}{} (depth={}, frame={frame}, checkpoints={}, pending_decisions={})",
-            node.run_id, node.depth, node.checkpoint_count, node.pending_decisions
+            crate::terminal_text(&node.run_id),
+            node.depth,
+            node.checkpoint_count,
+            node.pending_decisions
         );
         if !node.children.is_empty() {
             let child_prefix = if is_last {
@@ -570,6 +582,13 @@ mod tests {
 
         let scope = MemoryScopeKey::for_run(parent_id).unwrap();
         let barrier_frame_1 = FrameKey::new("fk1:workflow/join_1").unwrap();
+        store
+            .record_checkpoint(
+                parent_id,
+                &FrameKey::new("fk1:workflow/barrier_fake\n\x1b[2J").unwrap(),
+                b"{}",
+            )
+            .unwrap();
         let barrier_frame_2 = FrameKey::new("fk1:workflow/join_2").unwrap();
         assert_eq!(
             store
@@ -627,9 +646,14 @@ mod tests {
         assert!(rendered.contains("Run:    run-live-parent"));
         assert!(rendered.contains("fk1:workflow/step_a"));
         assert!(rendered.contains("@af/git@1.open_pr"));
-        assert!(rendered.contains("grant       notify_grant"));
-        assert!(rendered.contains("monitor     release_feed"));
+        assert!(before.grants.is_empty() && before.monitors.is_empty());
+        assert!(rendered.contains(
+            "\n[Grants & Monitors] (0 grants, 0 monitors)\n  (no typed runtime records)\n"
+        ));
         assert!(rendered.contains("name=lab_notes"));
+        assert!(rendered.contains("\n[Barriers] (2)\n"));
+        assert!(rendered.contains(r"barrier_fake\u{a}\u{1b}[2J"));
+        assert!(!rendered.contains('\x1b'));
         assert!(rendered.contains("run-live-child (depth=1"));
         assert!(
             !rendered.contains("some-other-run"),
