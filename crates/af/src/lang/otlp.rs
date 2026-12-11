@@ -7,7 +7,7 @@
 //! W3C TraceContext trace/span IDs derived via `af_telemetry::trace`.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
@@ -20,10 +20,13 @@ use afl_engine::storage::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::lifecycle::TERMINAL_FRAME;
+
 const SCOPE_NAME: &str = "af.lang.otlp";
 const SCOPE_VERSION: &str = env!("CARGO_PKG_VERSION");
 const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESPONSE_HEADERS: usize = 4096;
+const MAX_RESPONSE_BODY: usize = 64 * 1024;
 
 /// Kind discriminator for deterministic AFL span ID derivation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -202,7 +205,7 @@ impl ExportTraceServiceRequest {
     }
 }
 
-/// Only observations from the current CLI invocation. Absence means there is no time evidence.
+/// Commit observations from this invocation, plus the runtime's durable admission time.
 #[derive(Default)]
 struct SpanTimes(HashMap<(String, SpanKindTag, String), u64>);
 
@@ -213,6 +216,12 @@ impl SpanTimes {
 
     fn get(&self, run: &str, kind: SpanKindTag, key: &str) -> Option<u64> {
         self.0.get(&(run.to_owned(), kind, key.to_owned())).copied()
+    }
+
+    fn completed_run(&self, run: &str) -> Option<(u64, u64)> {
+        let start = self.get(run, SpanKindTag::Run, run)?;
+        let end = self.get(run, SpanKindTag::Step, TERMINAL_FRAME)?;
+        (end >= start).then_some((start, end))
     }
 }
 
@@ -235,6 +244,18 @@ fn decision_state(status: &DecisionDisposition) -> &'static str {
     }
 }
 
+fn commit_time() -> Option<u64> {
+    #[cfg(test)]
+    if let Ok(fixed) = std::env::var("AF_TEST_AFL_NOW_MS") {
+        return fixed.parse::<u64>().ok()?.checked_mul(1_000_000);
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
+        .filter(|time| *time > 0)
+}
+
 pub(super) struct Export {
     endpoint: String,
     times: Arc<Mutex<SpanTimes>>,
@@ -252,12 +273,7 @@ impl Export {
         let times = Arc::new(Mutex::new(SpanTimes::default()));
         let observations = Arc::clone(&times);
         store.observe_commits(move |run, commit| {
-            let Some(time) = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .ok()
-                .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
-                .filter(|time| *time > 0)
-            else {
+            let Some(time) = commit_time() else {
                 return;
             };
             let Ok(mut times) = observations.lock() else {
@@ -294,14 +310,30 @@ impl Export {
 
     pub(super) fn send(self, store_path: &Path, store: &Store, run_id: &str) {
         if let Err(error) = self.try_send(store_path, store, run_id) {
-            eprintln!("af: AFL OTLP export problem (command unaffected): {error}");
+            let _ = writeln!(
+                io::stderr().lock(),
+                "af: AFL OTLP export problem (command unaffected): {}",
+                crate::terminal_text(&error)
+            );
         }
     }
 
     fn try_send(self, store_path: &Path, store: &Store, run_id: &str) -> Result<(), String> {
-        let times = self.times.lock().map_err(|error| error.to_string())?;
+        let mut times = self.times.lock().map_err(|error| error.to_string())?;
         if times.0.is_empty() {
             return Ok(());
+        }
+        if times
+            .get(run_id, SpanKindTag::Step, TERMINAL_FRAME)
+            .is_some()
+            && let Some(start) = store
+                .run_admitted_at_ms(run_id)
+                .map_err(|error| error.to_string())?
+                .and_then(|time| u64::try_from(time).ok())
+                .filter(|time| *time > 0)
+                .and_then(|time| time.checked_mul(1_000_000))
+        {
+            times.record(run_id, SpanKindTag::Run, run_id, start);
         }
         let snapshot = store
             .inspect_run(run_id)
@@ -347,11 +379,7 @@ fn build_otlp_payload(
         });
     }
 
-    if let Some(start) = times.get(&snapshot.run_id, SpanKindTag::Run, &snapshot.run_id) {
-        let end = times
-            .get(&snapshot.run_id, SpanKindTag::Step, "fk1:$cli_terminal")
-            .filter(|end| *end >= start)
-            .unwrap_or(start);
+    if let Some((start, end)) = times.completed_run(&snapshot.run_id) {
         spans.push(OtlpSpan {
             trace_id: run_trace.clone(),
             span_id: run_span.clone(),
@@ -660,15 +688,15 @@ fn append_subrun_spans(
         attributes.push(OtlpAttribute::untrusted("afl.parent_frame", frame));
     }
 
-    if let Some(time) = times.get(&node.run_id, SpanKindTag::Run, &node.run_id) {
+    if let Some((start, end)) = times.completed_run(&node.run_id) {
         out.push(OtlpSpan {
             trace_id: child_trace.clone(),
             span_id: child_span.clone(),
             parent_span_id: None,
             name: "afl.subrun".to_string(),
             kind: 1,
-            start_time_unix_nano: time.to_string(),
-            end_time_unix_nano: time.to_string(),
+            start_time_unix_nano: start.to_string(),
+            end_time_unix_nano: end.to_string(),
             attributes,
             links,
         });
@@ -693,6 +721,8 @@ enum OtlpError {
     Io(std::io::Error),
     Deadline,
     HttpStatus(u16),
+    InvalidResponse(&'static str),
+    PartialSuccess(i64),
 }
 
 impl std::fmt::Display for OtlpError {
@@ -703,6 +733,13 @@ impl std::fmt::Display for OtlpError {
             }
             Self::Io(error) => write!(f, "OTLP export I/O error: {error}"),
             Self::Deadline => write!(f, "OTLP export deadline elapsed"),
+            Self::InvalidResponse(message) => {
+                write!(f, "invalid OTLP collector response: {message}")
+            }
+            Self::PartialSuccess(rejected) => write!(
+                f,
+                "OTLP collector reported partial success: rejected spans = {rejected}"
+            ),
             Self::HttpStatus(code) => write!(f, "OTLP collector rejected batch with HTTP {code}"),
         }
     }
@@ -835,40 +872,232 @@ fn post_otlp_http(endpoint: &str, timeout: Duration, body: &[u8]) -> Result<(), 
         }
     }
 
-    let mut response = [0; MAX_RESPONSE_HEADERS];
-    let mut len = 0;
-    while !response[..len].windows(4).any(|bytes| bytes == b"\r\n\r\n") {
-        if len == response.len() {
-            return Err(std::io::Error::other("collector response headers exceeded limit").into());
-        }
-        stream.set_read_timeout(Some(remaining(deadline)?))?;
-        match stream.read(&mut response[len..]) {
-            Ok(0) => {
-                return Err(std::io::Error::other("incomplete collector response headers").into());
-            }
-            Ok(read) => len += read,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
+    let mut reader = BufReader::new(DeadlineReader { stream, deadline });
+    read_export_response(&mut reader)?;
     remaining(deadline)?;
+    Ok(())
+}
 
-    let status = response[..len]
-        .split(|&byte| byte == b'\n')
-        .next()
-        .unwrap_or_default();
-    let status = std::str::from_utf8(status).unwrap_or_default();
+struct DeadlineReader {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let timeout =
+            remaining(self.deadline).map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
+        self.stream.set_read_timeout(Some(timeout))?;
+        self.stream.read(bytes)
+    }
+}
+
+fn invalid_response(message: &'static str) -> OtlpError {
+    OtlpError::InvalidResponse(message)
+}
+
+fn response_line(
+    reader: &mut impl BufRead,
+    budget: &mut usize,
+    line: &mut Vec<u8>,
+) -> Result<(), OtlpError> {
+    line.clear();
+    let read = reader.take(*budget as u64).read_until(b'\n', line)?;
+    *budget -= read;
+    if !line.ends_with(b"\r\n") {
+        return Err(invalid_response("incomplete or oversized HTTP framing"));
+    }
+    line.truncate(line.len() - 2);
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportResponse {
+    partial_success: Option<PartialSuccess>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartialSuccess {
+    rejected_spans: Option<RejectedSpans>,
+    error_message: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RejectedSpans {
+    Integer(i64),
+    String(String),
+}
+
+fn read_export_response(reader: &mut impl BufRead) -> Result<(), OtlpError> {
+    let mut framing_budget = MAX_RESPONSE_HEADERS;
+    let mut line = Vec::new();
+    response_line(reader, &mut framing_budget, &mut line)?;
+    let status = std::str::from_utf8(&line).unwrap_or_default();
     let code: u16 = status
         .strip_prefix("HTTP/1.1 ")
         .or_else(|| status.strip_prefix("HTTP/1.0 "))
         .and_then(|fields| fields.split_ascii_whitespace().next())
         .filter(|code| code.len() == 3)
         .and_then(|code| code.parse().ok())
-        .ok_or_else(|| std::io::Error::other("invalid collector HTTP status line"))?;
-    if !(200..300).contains(&code) {
+        .ok_or_else(|| invalid_response("invalid HTTP status line"))?;
+    if code != 200 {
         return Err(OtlpError::HttpStatus(code));
     }
+
+    let mut length = None;
+    let mut chunked = false;
+    loop {
+        response_line(reader, &mut framing_budget, &mut line)?;
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = response_field(&line)?;
+        if name.eq_ignore_ascii_case("content-length") {
+            if length.is_some() {
+                return Err(invalid_response("duplicate Content-Length"));
+            }
+            length = Some(
+                value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit())
+                    .then(|| value.parse::<usize>().ok())
+                    .flatten()
+                    .ok_or_else(|| invalid_response("invalid Content-Length"))?,
+            );
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if chunked || !value.eq_ignore_ascii_case("chunked") {
+                return Err(invalid_response("unsupported Transfer-Encoding"));
+            }
+            chunked = true;
+        } else if name.eq_ignore_ascii_case("content-type")
+            && !value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        {
+            return Err(invalid_response("expected an OTLP JSON response"));
+        }
+    }
+
+    let mut body = Vec::new();
+    match (length, chunked) {
+        (Some(_), true) => return Err(invalid_response("ambiguous HTTP body framing")),
+        (Some(length), false) => read_body_bytes(reader, &mut body, length)?,
+        (None, true) => read_chunked_body(reader, &mut body, line)?,
+        (None, false) => {
+            reader
+                .take((MAX_RESPONSE_BODY + 1) as u64)
+                .read_to_end(&mut body)?;
+            if body.len() > MAX_RESPONSE_BODY {
+                return Err(invalid_response("HTTP body exceeded limit"));
+            }
+        }
+    }
+    // Check the object shape explicitly. Serde also allows positional arrays for structs,
+    // while protobuf JSON requires objects for messages.
+    let document: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|_| invalid_response("invalid OTLP JSON body"))?;
+    if !document.is_object()
+        || document
+            .get("partialSuccess")
+            .is_some_and(|value| !value.is_null() && !value.is_object())
+    {
+        return Err(invalid_response("invalid OTLP response shape"));
+    }
+    let response: ExportResponse = serde_json::from_value(document)
+        .map_err(|_| invalid_response("invalid OTLP response fields"))?;
+    if let Some(partial) = response.partial_success {
+        let rejected = match partial.rejected_spans {
+            None => 0,
+            Some(RejectedSpans::Integer(value)) => value,
+            Some(RejectedSpans::String(value)) => value
+                .parse()
+                .map_err(|_| invalid_response("invalid rejected span count"))?,
+        };
+        if rejected < 0 {
+            return Err(invalid_response("invalid rejected span count"));
+        }
+        if rejected > 0
+            || partial
+                .error_message
+                .is_some_and(|message| !message.is_empty())
+        {
+            return Err(OtlpError::PartialSuccess(rejected));
+        }
+    }
     Ok(())
+}
+
+fn response_field(line: &[u8]) -> Result<(&str, &str), OtlpError> {
+    std::str::from_utf8(line)
+        .ok()
+        .and_then(|line| line.split_once(':'))
+        .filter(|(name, _)| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+        })
+        .map(|(name, value)| (name, value.trim_matches([' ', '\t'])))
+        .ok_or_else(|| invalid_response("invalid HTTP header field"))
+}
+
+fn read_body_bytes(
+    reader: &mut impl Read,
+    body: &mut Vec<u8>,
+    length: usize,
+) -> Result<(), OtlpError> {
+    let offset = body.len();
+    if length > MAX_RESPONSE_BODY - offset {
+        return Err(invalid_response("HTTP body exceeded limit"));
+    }
+    body.resize(offset + length, 0);
+    reader.read_exact(&mut body[offset..]).map_err(body_error)
+}
+
+fn body_error(error: io::Error) -> OtlpError {
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        invalid_response("incomplete HTTP body")
+    } else {
+        error.into()
+    }
+}
+
+fn read_chunked_body(
+    reader: &mut impl BufRead,
+    body: &mut Vec<u8>,
+    mut line: Vec<u8>,
+) -> Result<(), OtlpError> {
+    let mut framing_budget = MAX_RESPONSE_BODY;
+    loop {
+        response_line(reader, &mut framing_budget, &mut line)?;
+        let length = line.split(|&byte| byte == b';').next().unwrap_or_default();
+        let length = std::str::from_utf8(length)
+            .ok()
+            .filter(|length| length.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .and_then(|length| usize::from_str_radix(length, 16).ok())
+            .ok_or_else(|| invalid_response("invalid HTTP chunk size"))?;
+        if length == 0 {
+            loop {
+                response_line(reader, &mut framing_budget, &mut line)?;
+                if line.is_empty() {
+                    return Ok(());
+                }
+                response_field(&line)?;
+            }
+        }
+        read_body_bytes(reader, body, length)?;
+        let mut terminator = [0; 2];
+        reader.read_exact(&mut terminator).map_err(body_error)?;
+        if terminator != *b"\r\n" {
+            return Err(invalid_response("invalid HTTP chunk terminator"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -961,6 +1190,12 @@ mod tests {
         let mut times = SpanTimes::default();
         let run = &snapshot.run_id;
         times.record(run, SpanKindTag::Run, run, 1_700_000_000_000_000_001);
+        times.record(
+            run,
+            SpanKindTag::Step,
+            TERMINAL_FRAME,
+            1_700_000_000_000_000_050,
+        );
         for (index, cp) in snapshot.checkpoints.iter().enumerate() {
             times.record(
                 run,
@@ -991,6 +1226,12 @@ mod tests {
             );
         }
         for node in &snapshot.subruns {
+            times.record(
+                &node.run_id,
+                SpanKindTag::Step,
+                TERMINAL_FRAME,
+                1_700_000_000_000_000_060,
+            );
             times.record(
                 &node.run_id,
                 SpanKindTag::Run,
@@ -1152,6 +1393,12 @@ mod tests {
         let mut times = SpanTimes::default();
         times.record(
             &snap.run_id,
+            SpanKindTag::Run,
+            &snap.run_id,
+            1_700_000_000_000_000_001,
+        );
+        times.record(
+            &snap.run_id,
             SpanKindTag::Barrier,
             "fk1:workflow/fetch",
             1_700_000_000_000_000_010,
@@ -1210,6 +1457,64 @@ mod tests {
         assert!(matches!(error, OtlpError::Deadline), "{error}");
         let _ = finish.send(());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn collector_response_requires_bounded_framing_and_valid_otlp_json() {
+        for response in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"[..],
+            b"HTTP/1.0 200 OK\r\n\r\n{}",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n1\r\n}\r\n0\r\nTrailer: value\r\n\r\n",
+        ] {
+            read_export_response(&mut io::Cursor::new(response)).unwrap();
+        }
+
+        for response in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{}"[..],
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 65537\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n{}",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n",
+        ] {
+            assert!(matches!(
+                read_export_response(&mut io::Cursor::new(response)),
+                Err(OtlpError::InvalidResponse(_))
+            ));
+        }
+
+        for count in ["7", "\"7\""] {
+            let body = format!(r#"{{"partialSuccess":{{"rejectedSpans":{count}}}}}"#);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            assert!(matches!(
+                read_export_response(&mut io::Cursor::new(response)),
+                Err(OtlpError::PartialSuccess(7))
+            ));
+        }
+    }
+
+    #[test]
+    fn collector_cannot_extend_deadline_with_stalled_body() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (finish, wait) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(read_test_request(&mut stream), "{}");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{")
+                .unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(4));
+        });
+        let result = post_otlp_http(&endpoint, Duration::from_millis(250), b"{}");
+        let _ = finish.send(());
+        server.join().unwrap();
+        assert!(matches!(result, Err(OtlpError::Deadline)), "{result:?}");
     }
 
     #[test]

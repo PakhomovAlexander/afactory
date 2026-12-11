@@ -1143,7 +1143,7 @@ fn recovery_replays_commits_and_ignores_spills_and_partial_frames() {
     writer
         .execute_batch(
             "PRAGMA wal_autocheckpoint = 0;
-             INSERT INTO runs VALUES ('committed', 'fixture-pin', x'686561646572');",
+             INSERT INTO runs (run_id, pin_digest, header) VALUES ('committed', 'fixture-pin', x'686561646572');",
         )
         .unwrap();
     let committed = fs::metadata(wal_path(&source)).unwrap().len() as usize;
@@ -1151,7 +1151,7 @@ fn recovery_replays_commits_and_ignores_spills_and_partial_frames() {
         .execute_batch(
             "PRAGMA cache_size = 4;
              BEGIN IMMEDIATE;
-             INSERT INTO runs VALUES ('unfinished', 'fixture-pin', zeroblob(1048576));",
+             INSERT INTO runs (run_id, pin_digest, header) VALUES ('unfinished', 'fixture-pin', zeroblob(1048576));",
         )
         .unwrap();
     let mut wal = fs::read(wal_path(&source)).unwrap();
@@ -1188,7 +1188,7 @@ fn recovery_accepts_checkpointed_and_reused_wal_storage() {
     writer
         .execute_batch(
             "PRAGMA wal_autocheckpoint = 0;
-             INSERT INTO runs VALUES ('first', 'fixture-pin', zeroblob(1048576));
+             INSERT INTO runs (run_id, pin_digest, header) VALUES ('first', 'fixture-pin', zeroblob(1048576));
              PRAGMA wal_checkpoint(TRUNCATE);",
         )
         .unwrap();
@@ -1197,9 +1197,9 @@ fn recovery_accepts_checkpointed_and_reused_wal_storage() {
 
     writer
         .execute_batch(
-            "INSERT INTO runs VALUES ('second', 'fixture-pin', zeroblob(1048576));
+            "INSERT INTO runs (run_id, pin_digest, header) VALUES ('second', 'fixture-pin', zeroblob(1048576));
              PRAGMA wal_checkpoint(PASSIVE);
-             INSERT INTO runs VALUES ('third', 'fixture-pin', x'686561646572');",
+             INSERT INTO runs (run_id, pin_digest, header) VALUES ('third', 'fixture-pin', x'686561646572');",
         )
         .unwrap();
     let wal = fs::read(wal_path(&path)).unwrap();

@@ -630,6 +630,7 @@ fn waiting_decisions_apply_signed_approval_and_retain_signed_denial() {
     let pin = f.pin(DECISION, true);
     for (choice, signed_start) in [("yes", false), ("no", false), ("yes", true), ("no", true)] {
         let start = ["start", &pin, "--inputs", "inputs.json"];
+        let before_admission = now().map_err(|error| error.message).unwrap();
         let started = if signed_start {
             let challenge = f.requester_challenge(&pin);
             let preimage = challenge["canonical_preimage_jcs"].as_str().unwrap();
@@ -762,6 +763,9 @@ fn waiting_decisions_apply_signed_approval_and_retain_signed_denial() {
         );
         assert_eq!(settled["received_principals"], json!([APPROVER]));
         assert_eq!(settled["signed_preimage_sha256"], choices[choice]["sha256"]);
+        let admission = store.run_admitted_at_ms(run).unwrap().unwrap();
+        let after_completion = now().map_err(|error| error.message).unwrap();
+        assert!((before_admission..=after_completion).contains(&admission));
         let checkpoint = store.checkpoint(run, &terminal_frame()).unwrap().unwrap();
         validate(
             "cli-terminal-v1",
@@ -3512,95 +3516,137 @@ fn stage_7d_command(f: &Fixture, args: &[&str]) -> Command {
     cmd
 }
 
+// Decode the OTLP/HTTP JSON wire format independently of the exporter types before
+// acknowledging the batch. IDs in OTLP JSON are hex and time values are protobuf uint64s.
+fn receive_stage_7d_batch(stream: &mut std::net::TcpStream) -> Vec<Value> {
+    let body = crate::lang::otlp::read_test_request(stream);
+    let payload: Value = serde_json::from_str(&body).unwrap();
+    let decode_id = |value: &Value, bytes: usize| {
+        let hex = value.as_str().unwrap();
+        assert_eq!(hex.len(), bytes * 2);
+        assert!(hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(hex.bytes().any(|byte| byte != b'0'));
+    };
+    let spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .expect("OTLP trace spans");
+    assert!(!spans.is_empty());
+    for span in spans {
+        decode_id(&span["traceId"], 16);
+        decode_id(&span["spanId"], 8);
+        assert!(span["name"].as_str().is_some_and(|name| !name.is_empty()));
+        assert_eq!(span["kind"], 1);
+        let began = span["startTimeUnixNano"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        let ended = span["endTimeUnixNano"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!(0 < began && began <= ended);
+        if let Some(links) = span.get("links") {
+            for link in links.as_array().unwrap() {
+                decode_id(&link["traceId"], 16);
+                decode_id(&link["spanId"], 8);
+            }
+        }
+    }
+    spans.clone()
+}
+
+struct Stage7dReceiver(std::net::TcpListener);
+
+impl Stage7dReceiver {
+    fn new() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        Self(listener)
+    }
+
+    fn endpoint(&self) -> String {
+        format!("http://{}/v1/traces", self.0.local_addr().unwrap())
+    }
+
+    fn receive(&self, child: &mut Child) -> std::net::TcpStream {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.0.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    return stream;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline && child.try_wait().unwrap().is_none(),
+                        "command exited or timed out without posting OTLP"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept OTLP: {error}"),
+            }
+        }
+    }
+}
+
+fn stage_7d_result(bytes: &[u8]) -> Value {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .expect("printed lifecycle result")
+}
+
 #[test]
 fn lifecycle_start_exports_otlp_span_links_after_flushing_result() {
     use std::io::{BufRead, BufReader};
-    use std::net::TcpListener;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     let f = Fixture::new();
     let pin = f.pin(SIMPLE, false);
     f.write("inputs.json", r#"{"count": 2}"#);
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let endpoint = format!("http://{}/v1/traces", listener.local_addr().unwrap());
+    let receiver = Stage7dReceiver::new();
     let removed_file = f.dir.path().join("telemetry.ndjson");
-    let mut command = stage_7d_command(
+    let mut child = stage_7d_command(
         &f,
         &Fixture::argv(&["start", &pin, "--inputs", "inputs.json"]),
-    );
-    command.env("AF_AFL_OTLP_FILE", &removed_file);
-    let start = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let mut child = command
-        .env("AF_AFL_OTLP_ENDPOINT", &endpoint)
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut stream = loop {
-        match listener.accept() {
-            Ok((stream, _)) => break stream,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                assert!(
-                    Instant::now() < deadline && child.try_wait().unwrap().is_none(),
-                    "start never posted OTLP"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => panic!("accept OTLP: {error}"),
-        }
-    };
-    stream.set_nonblocking(false).unwrap();
-    let body = crate::lang::otlp::read_test_request(&mut stream);
+    )
+    .env("AF_AFL_OTLP_FILE", &removed_file)
+    .env("AF_AFL_OTLP_ENDPOINT", receiver.endpoint())
+    .env("AF_TEST_AFL_NOW_MS", "1796000000000")
+    .spawn()
+    .unwrap();
+    let mut stream = receiver.receive(&mut child);
+    let spans = receive_stage_7d_batch(&mut stream);
 
-    // Read the real CLI result while the receiver still holds its HTTP acknowledgement.
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    // Read the CLI result while the receiver still holds its HTTP acknowledgement.
+    let stdout = BufReader::new(child.stdout.take().unwrap());
     let status = stdout
-        .by_ref()
         .lines()
         .map(|line| line.unwrap())
         .find_map(|line| serde_json::from_str::<Value>(&line).ok())
         .expect("printed lifecycle result");
     assert_eq!(status["status"], "succeeded");
     assert!(child.try_wait().unwrap().is_none());
-    stream
-        .write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
-        )
-        .unwrap();
+    let rejection = br#"{"partialSuccess":{"rejectedSpans":"1","errorMessage":"rejected a span"}}"#;
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        rejection.len()
+    )
+    .unwrap();
+    stream.write_all(rejection).unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("AFL OTLP export problem"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("partial success: rejected spans = 1")
+    );
     assert!(!removed_file.exists());
 
-    // Check the received OTLP wire fields independently of the exporter structs.
-    let payload: Value = serde_json::from_str(&body).unwrap();
-    let spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
-        .as_array()
-        .unwrap();
-    let end = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    for span in spans {
-        let began = span["startTimeUnixNano"]
-            .as_str()
-            .unwrap()
-            .parse::<u128>()
-            .unwrap();
-        let ended = span["endTimeUnixNano"]
-            .as_str()
-            .unwrap()
-            .parse::<u128>()
-            .unwrap();
-        assert!(start <= began && began <= ended && ended <= end);
-        assert_eq!(span["traceId"].as_str().unwrap().len(), 32);
-        assert_eq!(span["spanId"].as_str().unwrap().len(), 16);
-    }
     let run = spans.iter().find(|span| span["name"] == "afl.run").unwrap();
+    assert_eq!(run["startTimeUnixNano"], "1796000000000000000");
+    assert_eq!(run["endTimeUnixNano"], "1796000000000000000");
     assert!(
         run["attributes"]
             .as_array()
@@ -3619,6 +3665,134 @@ fn lifecycle_start_exports_otlp_span_links_after_flushing_result() {
                 .iter()
                 .any(|link| link["traceId"] == run["traceId"] && link["spanId"] == run["spanId"])
     }));
+}
+
+#[test]
+fn lifecycle_exports_run_span_only_after_terminal_commit_in_another_invocation() {
+    let f = Fixture::new();
+    let checksum = digest(b"fixture");
+    let content = format!("artifact:{checksum}@text/plain:7");
+    f.write(
+        "inputs.json",
+        &json!({"content": content, "checksum": checksum}).to_string(),
+    );
+    let pin = f.pin(DECISION, true);
+    let receiver = Stage7dReceiver::new();
+
+    let mut start = stage_7d_command(
+        &f,
+        &Fixture::argv(&["start", &pin, "--inputs", "inputs.json"]),
+    )
+    .env("AF_AFL_OTLP_ENDPOINT", receiver.endpoint())
+    .env("AF_TEST_AFL_NOW_MS", "1796000000000")
+    .spawn()
+    .unwrap();
+    let mut stream = receiver.receive(&mut start);
+    let paused_spans = receive_stage_7d_batch(&mut stream);
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+        .unwrap();
+    let output = start.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let paused = stage_7d_result(&output.stdout);
+    assert_eq!(paused["status"], "waiting_decision");
+    assert!(paused_spans.iter().all(|span| span["name"] != "afl.run"));
+    let decision = paused_spans
+        .iter()
+        .find(|span| span["name"] == "afl.decision")
+        .unwrap();
+
+    let run = paused["run_id"].as_str().unwrap();
+    let waiting = stage_7d_command(&f, &Fixture::argv(&["resume", run]))
+        .env("AF_TEST_AFL_NOW_MS", "1796000001000")
+        .output()
+        .unwrap();
+    assert!(waiting.status.success());
+    assert_eq!(stage_7d_result(&waiting.stdout), paused);
+
+    let preimage = fixture_jcs(
+        &paused["pending_decisions"][0]["choice_preimages"]["yes"]["canonical_jcs_object"],
+    );
+    let receipt = json!({
+        "schema": "afl/signed-decision@3",
+        "canonical_preimage_jcs": preimage,
+        "signatures": [{"signer": APPROVER, "signature": sign(&f.approver, preimage.as_bytes())}],
+    });
+    let mut decide = stage_7d_command(
+        &f,
+        &Fixture::argv(&["decide", run, "--step", "allow", "--choice", "yes"]),
+    )
+    .env("AF_AFL_OTLP_ENDPOINT", receiver.endpoint())
+    .env("AF_TEST_AFL_NOW_MS", "1796000002000")
+    .stdin(Stdio::piped())
+    .spawn()
+    .unwrap();
+    decide
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(&receipt).unwrap())
+        .unwrap();
+    let mut stream = receiver.receive(&mut decide);
+    let spans = receive_stage_7d_batch(&mut stream);
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n")
+        .unwrap();
+    let output = decide.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("AFL OTLP export problem"));
+    let finished = stage_7d_result(&output.stdout);
+    assert_eq!(finished["status"], "succeeded");
+    assert_eq!(finished["run_id"], run);
+    let root = spans.iter().find(|span| span["name"] == "afl.run").unwrap();
+    assert_eq!(root["traceId"], decision["traceId"]);
+    assert_eq!(root["spanId"], decision["parentSpanId"]);
+    assert_eq!(root["startTimeUnixNano"], "1796000000000000000");
+    assert_eq!(root["endTimeUnixNano"], "1796000002000000000");
+}
+
+#[test]
+fn lifecycle_preserves_success_when_otlp_diagnostic_stderr_is_closed() {
+    let f = Fixture::new();
+    let pin = f.pin(SIMPLE, false);
+    f.write("inputs.json", r#"{"count": 2}"#);
+    let mut child = stage_7d_command(
+        &f,
+        &Fixture::argv(&["start", &pin, "--inputs", "inputs.json"]),
+    )
+    .env("AF_AFL_OTLP_ENDPOINT", "https://invalid.example/v1/traces")
+    .spawn()
+    .unwrap();
+    drop(child.stderr.take().unwrap());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(stage_7d_result(&output.stdout)["status"], "succeeded");
+}
+
+#[test]
+fn lifecycle_escapes_output_path_in_human_cli_output() {
+    let f = Fixture::new();
+    let path = "dev\nforged\x1b.toml";
+    let output = stage_7d_command(
+        &f,
+        &[
+            "lang",
+            "trust-dev-init",
+            "--unsafe-local-dev",
+            "--out",
+            path,
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(output.status.success());
+    let human = String::from_utf8(output.stdout).unwrap();
+    assert!(human.contains("Created dev\\u{a}forged\\u{1b}.toml\n"));
+    assert!(f.dir.path().join(path).is_file());
 }
 
 #[test]

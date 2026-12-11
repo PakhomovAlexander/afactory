@@ -28,7 +28,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{io, path::Path};
 
 /// On-disk format identity.
-pub const STORE_ID: &str = "afl/store@23";
+pub const STORE_ID: &str = "afl/store@24";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -42,7 +42,7 @@ pub enum Error {
     AlreadyExists,
     #[error("expected a private Store owned by the current user")]
     NotPrivate,
-    #[error("unrecognized or malformed afl/store@23 database")]
+    #[error("unrecognized or malformed afl/store@24 database")]
     Unrecognized,
     #[error("invalid {0}")]
     Invalid(&'static str),
@@ -263,7 +263,7 @@ impl Store {
     pub fn record_run(&mut self, run_id: &str, header: &RunHeader) -> Result<()> {
         let tx = self.writer()?;
         let inserted = tx.execute(
-            "INSERT INTO runs VALUES (?1, ?2, ?3) ON CONFLICT (run_id) DO NOTHING",
+            "INSERT INTO runs (run_id, pin_digest, header) VALUES (?1, ?2, ?3) ON CONFLICT (run_id) DO NOTHING",
             params![run_id, header.pin_digest, header.bytes],
         )? != 0;
         if !inserted && read_run(&tx, run_id)?.as_ref() != Some(header) {
@@ -278,6 +278,19 @@ impl Store {
 
     pub fn run(&self, run_id: &str) -> Result<Option<RunHeader>> {
         read_run(self.connection(), run_id)
+    }
+
+    /// Time supplied to the successful requester admission. Structural runs can lack it.
+    pub fn run_admitted_at_ms(&self, run_id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .connection()
+            .query_row(
+                "SELECT admitted_at_ms FROM runs WHERE run_id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
     }
 
     pub fn record_checkpoint(
@@ -429,6 +442,7 @@ impl Store {
         run_id: &str,
         header: &RunHeader,
         proof: &[u8],
+        admitted_at_ms: i64,
     ) -> Result<()> {
         let tx = self.writer()?;
         if tx.execute(
@@ -438,8 +452,8 @@ impl Store {
             return Err(Error::ReceiptUsed);
         }
         if tx.execute(
-            "INSERT INTO runs VALUES (?1, ?2, ?3) ON CONFLICT (run_id) DO NOTHING",
-            params![run_id, header.pin_digest, header.bytes],
+            "INSERT INTO runs VALUES (?1, ?2, ?3, ?4) ON CONFLICT (run_id) DO NOTHING",
+            params![run_id, header.pin_digest, header.bytes, admitted_at_ms],
         )? != 1
         {
             return Err(Error::Conflict("run header"));

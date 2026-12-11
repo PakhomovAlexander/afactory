@@ -185,7 +185,10 @@ protected_paths = []
     emit(
         args.json,
         &json!({"trust": args.out}),
-        &format!("Created {}", args.out.display()),
+        &format!(
+            "Created {}",
+            crate::terminal_text(&args.out.to_string_lossy())
+        ),
     )
 }
 

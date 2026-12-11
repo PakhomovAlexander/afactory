@@ -1,4 +1,4 @@
-//! Read-only inspection snapshots over `afl/store@23` for live monitoring and telemetry export.
+//! Read-only inspection snapshots over `afl/store@24` for live monitoring and telemetry export.
 //!
 //! Every method in this module takes `&Store` and executes `SELECT`-only queries; it never opens
 //! a write transaction or mutates store state.
@@ -149,7 +149,7 @@ pub struct SubrunNode {
     pub children: Vec<SubrunNode>,
 }
 
-/// Complete read-only snapshot of an AFL run in `afl/store@23`.
+/// Complete read-only snapshot of an AFL run in `afl/store@24`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RunSnapshot {
     pub run_id: String,

@@ -1,7 +1,7 @@
 //! Read-only TUI live view for AFL runs (`af lang watch <run-id>`).
 //!
 //! Displays active steps, barriers, pending/resolved decisions, durable memory, grants,
-//! monitors, and the recursive subrun tree directly from the local `afl/store@23` without
+//! monitors, and the recursive subrun tree directly from the local `afl/store@24` without
 //! mutating store state. Supports a non-interactive `--once` snapshot render mode for
 //! deterministic scripting and tests.
 
@@ -28,7 +28,7 @@ pub(crate) struct WatchArgs {
     /// Refresh interval in milliseconds for live terminal updates
     #[arg(long, default_value_t = 500)]
     pub(crate) interval_ms: u64,
-    /// Optional explicit path to an afl/store@23 SQLite store
+    /// Optional explicit path to an afl/store@24 SQLite store
     #[arg(long)]
     pub(crate) store: Option<PathBuf>,
 }
@@ -142,7 +142,7 @@ pub(crate) fn derive_status(snapshot: &RunSnapshot) -> &'static str {
     if let Some(term) = snapshot
         .checkpoints
         .iter()
-        .find(|cp| cp.frame.as_str() == "fk1:$cli_terminal")
+        .find(|cp| cp.frame.as_str() == super::lifecycle::TERMINAL_FRAME)
         && let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&term.bytes)
         && let Some(status) = doc.get("status").and_then(|v| v.as_str())
     {
@@ -186,7 +186,7 @@ pub(crate) fn render_snapshot(snapshot: &RunSnapshot) -> String {
     let step_checkpoints: Vec<_> = snapshot
         .checkpoints
         .iter()
-        .filter(|cp| cp.frame.as_str() != "fk1:$cli_terminal")
+        .filter(|cp| cp.frame.as_str() != super::lifecycle::TERMINAL_FRAME)
         .collect();
     let _ = writeln!(
         out,

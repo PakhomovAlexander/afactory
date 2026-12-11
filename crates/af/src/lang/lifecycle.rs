@@ -182,6 +182,11 @@ fn emit(machine: bool, document: &impl Serialize, human: &str) -> Result<()> {
 }
 
 fn now() -> Result<i64> {
+    #[cfg(test)]
+    if let Ok(fixed) = std::env::var("AF_TEST_AFL_NOW_MS") {
+        return fixed.parse().map_err(refused);
+    }
+
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(refused)?
@@ -793,15 +798,17 @@ impl<'a> Status<'a> {
             self,
             &format!(
                 "{} {status}\n{}",
-                self.run_id,
+                crate::terminal_text(self.run_id),
                 serde_json::to_string_pretty(&value).map_err(invalid)?
             ),
         )
     }
 }
 
+pub(super) const TERMINAL_FRAME: &str = "fk1:$cli_terminal";
+
 fn terminal_frame() -> FrameKey {
-    FrameKey::new("fk1:$cli_terminal").expect("reserved structural frame")
+    FrameKey::new(TERMINAL_FRAME).expect("reserved structural frame")
 }
 
 const TERMINAL_SCHEMA: &str = "afl/cli-terminal@1";
