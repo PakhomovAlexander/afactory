@@ -3516,11 +3516,14 @@ fn stage_7d_command(f: &Fixture, args: &[&str]) -> Command {
     cmd
 }
 
-// This smoke check also runs in the offline gate. The interoperability test passes
-// the same HTTP request bytes through the OpenTelemetry Protobuf message decoder.
-fn decode_stage_7d_batch(body: &str, standard_decoder: bool, store_id: &str) -> Vec<Value> {
-    let payload: Value = if standard_decoder {
-        let decoded = decode_with_otlp_proto(body);
+// The offline checks and decoder qualification assert the same CLI export.
+fn decode_stage_7d_batch(
+    body: &str,
+    decoder_python: Option<&std::ffi::OsStr>,
+    store_id: &str,
+) -> Vec<Value> {
+    let payload: Value = if let Some(python) = decoder_python {
+        let decoded = decode_with_otlp_proto(python, body);
         assert!(
             decoded.status.success(),
             "{}",
@@ -3529,7 +3532,7 @@ fn decode_stage_7d_batch(body: &str, standard_decoder: bool, store_id: &str) -> 
         let mut invalid: Value = serde_json::from_str(body).unwrap();
         invalid["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["endTimeUnixNano"] =
             json!("18446744073709551616");
-        let rejected = decode_with_otlp_proto(&invalid.to_string());
+        let rejected = decode_with_otlp_proto(python, &invalid.to_string());
         assert_eq!(rejected.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&rejected.stderr).contains("endTimeUnixNano"));
         serde_json::from_slice(&decoded.stdout).unwrap()
@@ -3588,9 +3591,8 @@ fn attribute<'a>(attributes: &'a [Value], key: &str) -> &'a str {
         .unwrap()
 }
 
-fn decode_with_otlp_proto(body: &str) -> Output {
+fn decode_with_otlp_proto(python: &std::ffi::OsStr, body: &str) -> Output {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/decode-afl-otlp.py");
-    let python = std::env::var_os("AF_TEST_AFL_OTLP_PYTHON").unwrap_or_else(|| "python3".into());
     let mut child = Command::new(python)
         .arg("-I")
         .arg(script)
@@ -3598,7 +3600,7 @@ fn decode_with_otlp_proto(body: &str) -> Output {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .expect("start AF_TEST_AFL_OTLP_PYTHON for OTLP decoder qualification");
     child
         .stdin
         .take()
@@ -3699,7 +3701,7 @@ fn lifecycle_start_exports_otlp_span_links_after_flushing_result() {
     );
     assert!(!removed_file.exists());
 
-    let spans = decode_stage_7d_batch(&body, false, &stage_7d_store_id(&f));
+    let spans = decode_stage_7d_batch(&body, None, &stage_7d_store_id(&f));
     let run = spans.iter().find(|span| span["name"] == "afl.run").unwrap();
     assert_eq!(run["startTimeUnixNano"], "1796000000000000000");
     assert_eq!(run["endTimeUnixNano"], "1796000000000000000");
@@ -3725,16 +3727,7 @@ fn lifecycle_start_exports_otlp_span_links_after_flushing_result() {
 
 #[test]
 fn lifecycle_exports_run_span_only_after_terminal_commit_in_another_invocation() {
-    stage_7d_lifecycle_with_bound_subrun(false);
-}
-
-#[test]
-#[ignore = "requires Python with opentelemetry-proto and protobuf installed"]
-fn lifecycle_otlp_interoperates_with_opentelemetry_proto() {
-    stage_7d_lifecycle_with_bound_subrun(true);
-}
-
-fn stage_7d_lifecycle_with_bound_subrun(standard_decoder: bool) {
+    let decoder_python = std::env::var_os("AF_TEST_AFL_OTLP_PYTHON");
     let f = Fixture::new();
     let checksum = digest(b"fixture");
     let content = format!("artifact:{checksum}@text/plain:7");
@@ -3761,7 +3754,7 @@ fn stage_7d_lifecycle_with_bound_subrun(standard_decoder: bool) {
     let output = start.wait_with_output().unwrap();
     assert!(output.status.success());
     let store_id = stage_7d_store_id(&f);
-    let paused_spans = decode_stage_7d_batch(&paused_body, standard_decoder, &store_id);
+    let paused_spans = decode_stage_7d_batch(&paused_body, decoder_python.as_deref(), &store_id);
     let paused = stage_7d_result(&output.stdout);
     assert_eq!(paused["status"], "waiting_decision");
     assert!(paused_spans.iter().all(|span| span["name"] != "afl.run"));
@@ -3817,7 +3810,7 @@ fn stage_7d_lifecycle_with_bound_subrun(standard_decoder: bool) {
     let finished = stage_7d_result(&output.stdout);
     assert_eq!(finished["status"], "succeeded");
     assert_eq!(finished["run_id"], run);
-    let spans = decode_stage_7d_batch(&body, standard_decoder, &store_id);
+    let spans = decode_stage_7d_batch(&body, decoder_python.as_deref(), &store_id);
     let root = spans.iter().find(|span| span["name"] == "afl.run").unwrap();
     assert_eq!(root["traceId"], decision["traceId"]);
     assert_eq!(root["spanId"], decision["parentSpanId"]);
@@ -3850,6 +3843,11 @@ fn stage_7d_lifecycle_with_bound_subrun(standard_decoder: bool) {
     assert_eq!(attribute(attributes, "afl.subrun.id"), child_id);
     // The child was not observed reaching a terminal event.
     assert!(spans.iter().all(|span| span["name"] != "afl.subrun"));
+    if decoder_python.is_some() {
+        eprintln!(
+            "OTLP qualification passed: decoded both CLI exports and rejected invalid timestamps"
+        );
+    }
 }
 
 fn stage_7d_store_subrun_evidence(f: &Fixture, run: &str, pin: &str) -> String {
@@ -3883,7 +3881,7 @@ fn stage_7d_store_subrun_evidence(f: &Fixture, run: &str, pin: &str) -> String {
         ),
         (
             "fk1:ordinary",
-            "@af/git@1.open_pr@1",
+            "@af/github@2.fetch_issue@2",
             "unrelated-run".to_owned(),
             json!({}),
         ),

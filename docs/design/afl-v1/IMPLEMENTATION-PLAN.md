@@ -197,15 +197,30 @@ Each stage below advances via **self-hosted `af-dev-issue.afl` PRs**, keeping al
 
 #### Stage 7D OTLP interoperability check
 
-Set `AF_TEST_AFL_OTLP_PYTHON` to a provisioned Python interpreter with `opentelemetry-proto`
-and `protobuf` 6.31 or newer installed. The offline Rust gate runs the lifecycle and Store fixture without
-those Python packages. This separate test invokes the OpenTelemetry Protobuf decoder.
+The offline gate always runs the lifecycle and Store assertions. For the required Stage 7D
+qualification, set `AF_TEST_AFL_OTLP_PYTHON` to a provisioned interpreter with
+`opentelemetry-proto` and `protobuf` 6.31 or newer installed. Run this from the repository root
+and retain the output with the candidate's verification evidence.
 
 ```sh
-cargo nextest run --workspace --locked --profile ci --run-ignored only \
-  -E 'test(/::lifecycle_otlp_interoperates_with_opentelemetry_proto$/)'
+(
+  set -eu
+  export AF_TEST_AFL_OTLP_PYTHON="${AF_TEST_AFL_OTLP_PYTHON:?set the offline Python interpreter}"
+  qualification_log=$(mktemp)
+  trap 'rm -f "$qualification_log"' EXIT
+  test_name=lang::lifecycle::tests::lifecycle_exports_run_span_only_after_terminal_commit_in_another_invocation
+  cargo nextest run --workspace --locked --profile ci --no-tests fail \
+    --success-output final --no-output-indent \
+    -E "binary_id(=af::bin/af) & test(=$test_name)" \
+    >"$qualification_log" 2>&1 || { cat "$qualification_log"; exit 1; }
+  cat "$qualification_log"
+  grep -Fx 'OTLP qualification passed: decoded both CLI exports and rejected invalid timestamps' \
+    "$qualification_log"
+)
 ```
 
-The test decodes bytes from the CLI HTTP export and verifies the resource, span timestamps
-and identity, and the bound child link. It also checks rejection of a timestamp outside the
-Protobuf uint64 range.
+Qualification requires the proof line printed after the OpenTelemetry Protobuf decoder processes
+the paused and terminal CLI exports, the lifecycle assertions verify resources, span timestamps,
+identities and the bound child link, and the decoder rejects timestamps outside the Protobuf
+uint64 range. A missing interpreter or package, a decoder failure, or a missing proof line fails
+qualification. An offline gate pass alone records only the offline assertions.
