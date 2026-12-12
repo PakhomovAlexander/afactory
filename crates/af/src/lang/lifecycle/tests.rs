@@ -1715,19 +1715,14 @@ workflow unavailable {
         let live_before_checkpoint = observe_live(&mut watch, "\nStatus: running\n");
 
         let checkpointed = interrupt_after_decision_checkpoint(&f, run);
-        let intermediate = f.json(&["watch", run], 0, None);
-        let intermediate_status = f.json(&["status", run], 0, None);
+        assert_eq!(checkpointed.status.code(), Some(86), "{checkpointed:?}");
+        assert_watch_denial(&f, run, READ, true, "running");
         let live_after_checkpoint = observe_live(&mut watch, "\n  checkpoint  fk1:allow  ");
         let resumed = f.run(&["resume", run], None);
         let output = wait_for_watch(watch);
         assert!(live_before_checkpoint);
         assert!(live_after_checkpoint);
         assert!(output.status.success());
-        assert_eq!(checkpointed.status.code(), Some(86), "{checkpointed:?}");
-        assert_watch_denial_snapshot(&intermediate, READ, true, "running");
-        assert_eq!(intermediate_status["status"], "running");
-        assert_eq!(intermediate_status["pending_decisions"], json!([]));
-        assert!(intermediate_status.get("reason").is_none());
         let result = stage_7d_result(&resumed.stdout);
         assert_eq!(result["status"], "escalated");
         assert_eq!(result["reason"], "issue read declined");
@@ -4092,6 +4087,11 @@ fn lifecycle_watch_terminates_on_durable_denial_before_terminal_checkpoint() {
     let pin = f.pin(DECISION, true);
     let paused = f.json(&["start", &pin, "--inputs", "inputs.json"], 0, None);
     let run = paused["run_id"].as_str().unwrap();
+    assert_eq!(f.json(&["status", run], 0, None), paused);
+    assert_eq!(
+        f.json(&["watch", run], 0, None)["status"],
+        "waiting_decision"
+    );
     let receipt = denial_receipt(&f, &paused);
     let denied = f.run_until(
         &["decide", run, "--step", "allow", "--choice", "no"],
@@ -4099,10 +4099,61 @@ fn lifecycle_watch_terminates_on_durable_denial_before_terminal_checkpoint() {
         true,
     );
     assert_eq!(denied.status.code(), Some(86));
+    let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+    let set_receipt = |bytes: &[u8]| {
+        assert_eq!(
+            db.execute(
+                "UPDATE decisions SET denial_receipt = ?2 WHERE run_id = ?1 AND frame_key = 'fk1:allow'",
+                rusqlite::params![run, bytes],
+            )
+            .unwrap(),
+            1
+        );
+    };
+    let approval_preimage = fixture_jcs(
+        &paused["pending_decisions"][0]["choice_preimages"]["yes"]["canonical_jcs_object"],
+    );
+    let mismatched_receipt = json!({
+        "schema": "afl/signed-decision@3",
+        "canonical_preimage_jcs": approval_preimage,
+        "signatures": [{"signer": APPROVER, "signature": sign(&f.approver, approval_preimage.as_bytes())}],
+    });
+    set_receipt(b"{}");
+    assert_denial_observation_refused(&f, run, "missing field");
+    set_receipt(fixture_jcs(&mismatched_receipt).as_bytes());
+    assert_denial_observation_refused(&f, run, "decision binding differs");
+    set_receipt(fixture_jcs(&receipt).as_bytes());
+
+    let set_checkpoint = |bytes: &[u8]| {
+        assert_eq!(
+            db.execute(
+                "UPDATE checkpoints SET checkpoint = ?2 WHERE run_id = ?1 AND frame_key = 'fk1:allow'",
+                rusqlite::params![run, bytes],
+            )
+            .unwrap(),
+            1
+        );
+    };
     for checkpointed in [false, true] {
         if checkpointed {
             let stopped = interrupt_after_decision_checkpoint(&f, run);
             assert_eq!(stopped.status.code(), Some(86), "{stopped:?}");
+            let checkpoint: Vec<u8> = db
+                .query_row(
+                    "SELECT checkpoint FROM checkpoints WHERE run_id = ?1 AND frame_key = 'fk1:allow'",
+                    [run],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            set_checkpoint(b"{");
+            assert_denial_observation_refused(&f, run, "EOF while parsing");
+            let unknown_checkpoint = json!({
+                "schema": "afl/structural-checkpoint@0",
+                "control": {"transition": "cancelled", "value": approval::DECLINED},
+            });
+            set_checkpoint(&serde_json::to_vec(&unknown_checkpoint).unwrap());
+            assert_denial_observation_refused(&f, run, "invalid checkpoint schema");
+            set_checkpoint(&checkpoint);
         }
         let before = assert_watch_denial(
             &f,
@@ -4124,8 +4175,27 @@ fn lifecycle_watch_terminates_on_durable_denial_before_terminal_checkpoint() {
     let result = f.json(&["resume", run], 0, None);
     assert_eq!(result["status"], "cancelled");
     assert_eq!(result["reason"], approval::DECLINED);
+    set_receipt(b"{}");
+    set_checkpoint(b"{");
     assert_eq!(f.json(&["status", run], 0, None), result);
     assert_eq!(f.json(&["watch", run], 0, None)["status"], "cancelled");
+}
+
+fn assert_denial_observation_refused(f: &Fixture, run: &str, reason: &str) {
+    for command in ["status", "watch"] {
+        let error = f.json(&[command, run], 3, None);
+        assert_eq!(error["schema"], "af/error@2");
+        assert!(error["error"].as_str().unwrap().contains(reason), "{error}");
+    }
+    let watch = stage_7d_command(f, &["lang", "watch", run])
+        .spawn()
+        .unwrap();
+    let output = wait_for_watch(watch);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(reason),
+        "{output:?}"
+    );
 }
 
 fn denial_receipt(f: &Fixture, paused: &Value) -> Value {

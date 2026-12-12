@@ -484,11 +484,11 @@ impl Checkpoint {
 }
 
 /// Read a cancellation reason from a valid reducer checkpoint without replaying it.
-pub fn checkpoint_cancellation(bytes: &[u8]) -> Option<String> {
-    match Checkpoint::decode(bytes).ok()?.control {
+pub fn checkpoint_cancellation(bytes: &[u8]) -> Result<Option<String>> {
+    Ok(match Checkpoint::decode(bytes)?.control {
         Control::Cancelled(reason) => Some(reason),
         _ => None,
-    }
+    })
 }
 
 struct BarrierScope {

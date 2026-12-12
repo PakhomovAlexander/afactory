@@ -11,11 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use afl_engine::{
-    approval::{DECLINED, STRUCTURAL_DECISION_OP},
-    reducer,
-    storage::{DecisionDisposition, EffectStateKind, RunSnapshot, Store, SubrunNode},
-};
+use afl_engine::storage::{DecisionDisposition, EffectStateKind, RunSnapshot, Store, SubrunNode};
+
+use super::lifecycle::{TERMINAL_FRAME, observed_outcome};
 use clap::Args;
 use serde::Serialize;
 
@@ -55,8 +53,8 @@ pub(crate) fn run(args: &WatchArgs) -> i32 {
 
     if args.once || args.json {
         return match load_snapshot(&store_path, &args.run_id) {
-            Ok(snapshot) => {
-                emit_snapshot(&snapshot, args.json);
+            Ok((snapshot, status)) => {
+                emit_snapshot(&snapshot, status, args.json);
                 0
             }
             Err(message) => super::fail("watch", Path::new(&args.run_id), args.json, &message, 3),
@@ -70,14 +68,13 @@ pub(crate) fn run(args: &WatchArgs) -> i32 {
     crate::interrupt::forwarding(&stop, || {
         loop {
             match load_snapshot(&store_path, &args.run_id) {
-                Ok(snapshot) => {
-                    let rendered = render_snapshot(&snapshot);
+                Ok((snapshot, status)) => {
+                    let rendered = render_snapshot(&snapshot, status);
                     let mut out = io::stdout().lock();
                     if is_tty {
                         let _ = write!(out, "\x1b[2J\x1b[H");
                     }
                     let _ = write!(out, "{rendered}");
-                    let status = derive_status(&snapshot);
                     if is_terminal_status(status) {
                         let _ = writeln!(out, "Run reached terminal state `{status}`.");
                         let _ = out.flush();
@@ -117,90 +114,51 @@ fn resolve_store_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 /// Opens the store and reads a complete `RunSnapshot` without mutating any rows.
-pub(crate) fn load_snapshot(store_path: &Path, run_id: &str) -> Result<RunSnapshot, String> {
+fn load_snapshot(store_path: &Path, run_id: &str) -> Result<(RunSnapshot, &'static str), String> {
     let store = Store::open(store_path).map_err(|error| error.to_string())?;
     store
-        .inspect_run(run_id)
+        .inspect_run_with(run_id, |snapshot| {
+            let outcome = observed_outcome(&store, &snapshot).map_err(|error| error.message)?;
+            let status = if let Some(outcome) = outcome {
+                outcome.status()
+            } else if snapshot
+                .decisions
+                .iter()
+                .any(|decision| decision.status == DecisionDisposition::Pending)
+            {
+                "waiting_decision"
+            } else {
+                "running"
+            };
+            Ok((snapshot, status))
+        })
         .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("run `{run_id}` was not found"))
+        .ok_or_else(|| format!("run `{run_id}` was not found"))?
 }
 
-fn emit_snapshot(snapshot: &RunSnapshot, json: bool) {
+fn emit_snapshot(snapshot: &RunSnapshot, status: &'static str, json: bool) {
     if json {
         let doc = WatchDocument {
             schema: "afl/watch@1",
-            status: derive_status(snapshot),
+            status,
             snapshot,
         };
         if let Ok(serialized) = serde_json::to_string_pretty(&doc) {
             println!("{serialized}");
         }
     } else {
-        let rendered = render_snapshot(snapshot);
+        let rendered = render_snapshot(snapshot, status);
         print!("{rendered}");
     }
 }
 
-/// Derives the high-level run status purely from the read-only snapshot.
-pub(crate) fn derive_status(snapshot: &RunSnapshot) -> &'static str {
-    if let Some(term) = snapshot
-        .checkpoints
-        .iter()
-        .find(|cp| cp.frame.as_str() == super::lifecycle::TERMINAL_FRAME)
-        && let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&term.bytes)
-        && let Some(status) = doc.get("status").and_then(|v| v.as_str())
-    {
-        return match status {
-            "succeeded" => "succeeded",
-            "cancelled" => "cancelled",
-            "escalated" => "escalated",
-            "failed" => "failed",
-            _ => "completed",
-        };
-    }
-    if decision_cancellation(snapshot).is_some() {
-        return "cancelled";
-    }
-    if snapshot
-        .decisions
-        .iter()
-        .any(|d| matches!(d.status, DecisionDisposition::Pending))
-    {
-        return "waiting_decision";
-    }
-    "running"
-}
-
-/// Project a denied structural decision before and after its reducer checkpoint.
-pub(super) fn decision_cancellation(snapshot: &RunSnapshot) -> Option<String> {
-    snapshot.decisions.iter().find_map(|decision| {
-        if decision.status != DecisionDisposition::Denied
-            || decision.op_id != STRUCTURAL_DECISION_OP
-        {
-            return None;
-        }
-        match snapshot
-            .checkpoints
-            .iter()
-            .find(|cp| cp.frame == decision.frame)
-        {
-            Some(checkpoint) => reducer::checkpoint_cancellation(&checkpoint.bytes),
-            None => Some(DECLINED.into()),
-        }
-    })
-}
-
 fn is_terminal_status(status: &str) -> bool {
-    matches!(
-        status,
-        "succeeded" | "cancelled" | "escalated" | "failed" | "completed"
-    )
+    matches!(status, "succeeded" | "cancelled" | "escalated" | "failed")
 }
 
 /// Deterministically renders a human-readable TUI snapshot of an AFL run.
-pub(crate) fn render_snapshot(snapshot: &RunSnapshot) -> String {
+fn render_snapshot(snapshot: &RunSnapshot, status: &str) -> String {
     let mut out = String::new();
-    let status = derive_status(snapshot);
     let safe = crate::terminal_text;
 
     let _ = writeln!(out, "=== AFL Run Watch ===");
@@ -212,7 +170,7 @@ pub(crate) fn render_snapshot(snapshot: &RunSnapshot) -> String {
     let step_checkpoints: Vec<_> = snapshot
         .checkpoints
         .iter()
-        .filter(|cp| cp.frame.as_str() != super::lifecycle::TERMINAL_FRAME)
+        .filter(|cp| cp.frame.as_str() != TERMINAL_FRAME)
         .collect();
     let _ = writeln!(
         out,
@@ -395,7 +353,7 @@ mod tests {
 
     #[test]
     fn render_snapshot_displays_all_sections_deterministically() {
-        let mut snapshot = RunSnapshot {
+        let snapshot = RunSnapshot {
             run_id: "run-watch-001".to_string(),
             pin_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 .to_string(),
@@ -490,8 +448,8 @@ mod tests {
             }],
         };
 
-        let rendered_1 = render_snapshot(&snapshot);
-        let rendered_2 = render_snapshot(&snapshot);
+        let rendered_1 = render_snapshot(&snapshot, "waiting_decision");
+        let rendered_2 = render_snapshot(&snapshot, "waiting_decision");
         assert_eq!(
             rendered_1, rendered_2,
             "render_snapshot must be deterministic"
@@ -524,20 +482,6 @@ mod tests {
                 "missing `{expected}` in rendered watch output:\n{rendered_1}"
             );
         }
-
-        snapshot.decisions[0].status = DecisionDisposition::Denied;
-        assert_eq!(derive_status(&snapshot), "running");
-        snapshot.decisions[0].op_id = STRUCTURAL_DECISION_OP.into();
-        assert_eq!(derive_status(&snapshot), "cancelled");
-        snapshot.checkpoints.push(CheckpointRecord {
-            frame: snapshot.decisions[0].frame.clone(),
-            bytes: serde_json::to_vec(&serde_json::json!({
-                "schema": "afl/structural-checkpoint@2",
-                "control": {"transition": "cancelled", "value": "approval declined"},
-            }))
-            .unwrap(),
-        });
-        assert_eq!(derive_status(&snapshot), "cancelled");
     }
 
     #[test]
@@ -656,8 +600,8 @@ mod tests {
 
         drop(store);
 
-        let before = load_snapshot(&store_path, parent_id).unwrap();
-        let rendered = render_snapshot(&before);
+        let (before, status) = load_snapshot(&store_path, parent_id).unwrap();
+        let rendered = render_snapshot(&before, status);
         assert!(rendered.contains("\nStatus: running\n"));
         assert!(rendered.contains("Run:    run-live-parent"));
         assert!(rendered.contains("fk1:workflow/step_a"));
@@ -689,7 +633,7 @@ mod tests {
         );
 
         // Re-reading after watch must yield an identical snapshot (zero mutations).
-        let after = load_snapshot(&store_path, parent_id).unwrap();
+        let (after, _) = load_snapshot(&store_path, parent_id).unwrap();
         assert_eq!(before, after, "watch must not mutate store state");
     }
 }

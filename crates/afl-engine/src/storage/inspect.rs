@@ -202,6 +202,15 @@ impl Store {
     ///
     /// Returns `Ok(None)` when `run_id` is not present in the store.
     pub fn inspect_run(&self, run_id: &str) -> Result<Option<RunSnapshot>> {
+        self.inspect_run_with(run_id, std::convert::identity)
+    }
+
+    /// Project a snapshot while related Store reads still see the same database revision.
+    pub fn inspect_run_with<T>(
+        &self,
+        run_id: &str,
+        project: impl FnOnce(RunSnapshot) -> T,
+    ) -> Result<Option<T>> {
         let tx = ReadSnapshotTx::begin(self.connection())?;
         let Some(header) = read_run(self.connection(), run_id)? else {
             tx.finish()?;
@@ -225,9 +234,7 @@ impl Store {
         let mut visited = BTreeSet::new();
         visited.insert(run_id.to_string());
         let subruns = self.collect_subruns(run_id, &effects, 1, &mut visited)?;
-        tx.finish()?;
-
-        Ok(Some(RunSnapshot {
+        let projected = project(RunSnapshot {
             run_id: run_id.to_string(),
             pin_digest: header.pin_digest,
             header_bytes: header.bytes,
@@ -240,7 +247,9 @@ impl Store {
             grants: Vec::new(),
             monitors: Vec::new(),
             subruns,
-        }))
+        });
+        tx.finish()?;
+        Ok(Some(projected))
     }
 
     fn list_checkpoints(&self, run_id: &str) -> Result<Vec<CheckpointRecord>> {
