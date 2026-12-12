@@ -817,19 +817,21 @@ fn terminal<'a>(store: &Store, context: &'a RunContext) -> Result<Option<Status<
     store
         .checkpoint(&context.run_id, &terminal_frame())
         .map_err(refused)?
-        .map(|bytes| {
-            let mut document: serde_json::Map<String, Value> =
-                serde_json::from_slice(&bytes).map_err(refused)?;
-            if document.remove("schema") != Some(json!(TERMINAL_SCHEMA))
-                || document.remove("run_id") != Some(json!(context.run_id))
-                || document.remove("pin_digest") != Some(json!(context.pin_digest))
-            {
-                return Err(refused("invalid run status binding"));
-            }
-            let outcome = serde_json::from_value(Value::Object(document)).map_err(refused)?;
-            Ok(Status::terminal(context, outcome))
-        })
+        .map(|bytes| terminal_status(&bytes, context))
         .transpose()
+}
+
+fn terminal_status<'a>(bytes: &[u8], context: &'a RunContext) -> Result<Status<'a>> {
+    let mut document: serde_json::Map<String, Value> =
+        serde_json::from_slice(bytes).map_err(refused)?;
+    if document.remove("schema") != Some(json!(TERMINAL_SCHEMA))
+        || document.remove("run_id") != Some(json!(context.run_id))
+        || document.remove("pin_digest") != Some(json!(context.pin_digest))
+    {
+        return Err(refused("invalid run status binding"));
+    }
+    let outcome = serde_json::from_value(Value::Object(document)).map_err(refused)?;
+    Ok(Status::terminal(context, outcome))
 }
 
 fn advance<'a>(
@@ -968,14 +970,20 @@ pub(super) fn observe(args: &RunId, verb: &str) -> i32 {
     let run = || {
         let store = State::locate(false)?.store(false)?;
         let context = approval::recorded_run(&store, &args.run_id).map_err(refused)?;
-        let status = if let Some(status) = terminal(&store, &context)? {
-            status
-        } else if let Some(key) =
-            approval::waiting_decision(&store, &context.run_id).map_err(refused)?
+        let snapshot = store
+            .inspect_run(&context.run_id)
+            .map_err(refused)?
+            .ok_or_else(|| refused("run was not found"))?;
+        let status = if let Some(terminal) = snapshot
+            .checkpoints
+            .iter()
+            .find(|cp| cp.frame.as_str() == TERMINAL_FRAME)
         {
-            decisions::status(&store, &key, &context, &host::Host::load()?)?
+            terminal_status(&terminal.bytes, &context)?
+        } else if let Some(reason) = super::watch::decision_cancellation(&snapshot) {
+            Status::terminal(&context, TerminalOutcome::Cancelled { reason })
         } else {
-            Status::new(&context, "running")
+            decisions::observe(&store, &snapshot, &context)?
         };
         status.emit(args.json)
     };

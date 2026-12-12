@@ -187,9 +187,10 @@ Each stage below advances via **self-hosted `af-dev-issue.afl` PRs**, keeping al
   - Cluster Etcd `v2` slot coordinator (`/af/v2/runs/<id>/slots/<slot_id>` `< 1 KiB`, window-anchored active batch receipts `/af/v2/runs/<id>/receipts/<for_batch_id>/<batch_idx>` where `last_compacted_cursor` advances **strictly inside the same atomic Etcd `Txn`** that folds and deletes each `<= 64`-key slice so live keys NEVER exceed `buffer_batches`, encoded `sub_receipts[]` capped at `<= 64 KiB`, Etcd v3 MVCC compaction & revision headroom budget, root header `<= 192 KiB`, depth-partitioned `0..4` quotas).
   - `@std/control@1.spawn_subrun` (`max_subrun_depth <= 4`, deterministic idempotent `child_run_id = SHA256("afl/subrun@1" || parent_run_id || FrameKey@1)` recorded atomically under parent fence w/ deadline/cancel propagation, reserved return slot capacity on `SubrunSuspended` preventing cross-parent same-depth starvation cycles, atomic per-depth slot/byte/worker fit checks, full loop-multiplicity parent reacquisition + child admission wait in Gate 6, split child active vs suspended wall accounting in `E0701`).
   - Durable 4-state live migration cutover (`CutoverPending -> Reconciling -> Committed | AbortedUnfenced`) + committed-prefix IR/arg equivalence checker (`verify_migration()`, `af lang restart --pin --from`), paid-key COW index, sync OTLP Span Links, TUI live view.
-  - `af lang watch` finishes when a durable structural denial cancels the run, even before
-    its terminal checkpoint. An effect-bound denial leaves watch active while the workflow
-    follows the selected branch. Watch and OTLP
+  - `af lang status` and `af lang watch` report a durable structural denial as cancelled
+    before and after the decision frame is checkpointed. An effect-bound denial keeps the run
+    active while the workflow follows the selected branch. Both commands give a committed
+    terminal result precedence. Watch and OTLP
     use the same read-only subrun projection, requiring the completed host spawn effect,
     deterministic child ID and matching child header. Missing spawn evidence leaves the child absent.
   - Pre-LSP 2-week paired coding-agent `edit_file` + `afl/diagnostics@1` bake-off + full Appendix A CI parser-closure doctest suite.

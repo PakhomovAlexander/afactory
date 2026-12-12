@@ -473,6 +473,24 @@ struct Checkpoint {
 
 const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@2";
 
+impl Checkpoint {
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let checkpoint: Self = serde_json::from_slice(bytes)?;
+        if checkpoint.schema != CHECKPOINT_SCHEMA {
+            return Err(Error::Invalid("checkpoint schema"));
+        }
+        Ok(checkpoint)
+    }
+}
+
+/// Read a cancellation reason from a valid reducer checkpoint without replaying it.
+pub fn checkpoint_cancellation(bytes: &[u8]) -> Option<String> {
+    match Checkpoint::decode(bytes).ok()?.control {
+        Control::Cancelled(reason) => Some(reason),
+        _ => None,
+    }
+}
+
 struct BarrierScope {
     epoch: u64,
     next_seq: u64,
@@ -616,10 +634,7 @@ impl Reducer {
         if let Some(journal) = journal.as_mut()
             && let Some(bytes) = journal.store.checkpoint(journal.run_id, &key)?
         {
-            let checkpoint: Checkpoint = serde_json::from_slice(&bytes)?;
-            if checkpoint.schema != CHECKPOINT_SCHEMA {
-                return Err(Error::Invalid("checkpoint schema"));
-            }
+            let checkpoint = Checkpoint::decode(&bytes)?;
             if let (Some(outbox), Some(barrier)) =
                 (checkpoint.deferred_writes, journal.barriers.last_mut())
             {

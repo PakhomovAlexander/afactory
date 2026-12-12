@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use afl_engine::{
-    approval::STRUCTURAL_DECISION_OP,
+    approval::{DECLINED, STRUCTURAL_DECISION_OP},
+    reducer,
     storage::{DecisionDisposition, EffectStateKind, RunSnapshot, Store, SubrunNode},
 };
 use clap::Args;
@@ -157,11 +158,7 @@ pub(crate) fn derive_status(snapshot: &RunSnapshot) -> &'static str {
             _ => "completed",
         };
     }
-    // A structural denial cancels the run even before the reducer checkpoints it.
-    if snapshot.decisions.iter().any(|decision| {
-        matches!(decision.status, DecisionDisposition::Denied)
-            && decision.op_id == STRUCTURAL_DECISION_OP
-    }) {
+    if decision_cancellation(snapshot).is_some() {
         return "cancelled";
     }
     if snapshot
@@ -172,6 +169,25 @@ pub(crate) fn derive_status(snapshot: &RunSnapshot) -> &'static str {
         return "waiting_decision";
     }
     "running"
+}
+
+/// Project a denied structural decision before and after its reducer checkpoint.
+pub(super) fn decision_cancellation(snapshot: &RunSnapshot) -> Option<String> {
+    snapshot.decisions.iter().find_map(|decision| {
+        if decision.status != DecisionDisposition::Denied
+            || decision.op_id != STRUCTURAL_DECISION_OP
+        {
+            return None;
+        }
+        match snapshot
+            .checkpoints
+            .iter()
+            .find(|cp| cp.frame == decision.frame)
+        {
+            Some(checkpoint) => reducer::checkpoint_cancellation(&checkpoint.bytes),
+            None => Some(DECLINED.into()),
+        }
+    })
 }
 
 fn is_terminal_status(status: &str) -> bool {

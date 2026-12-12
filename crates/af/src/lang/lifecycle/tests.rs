@@ -1674,6 +1674,11 @@ workflow unavailable {
         let paused = f.json(&Fixture::signed_args(&pin, &challenge, &proof), 0, None);
         assert_eq!(paused["status"], "waiting_decision");
         let run = paused["run_id"].as_str().unwrap();
+        assert_eq!(f.json(&["status", run], 0, None), paused);
+        assert_eq!(
+            f.json(&["watch", run], 0, None)["status"],
+            "waiting_decision"
+        );
         let receipt = denial_receipt(&f, &paused);
         let mut decide = stage_7d_command(
             &f,
@@ -1697,37 +1702,37 @@ workflow unavailable {
             .stdout(fs::File::create(&log).unwrap())
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !fs::read_to_string(&log)
-            .unwrap()
-            .contains("\nStatus: running\n")
-            && watch.try_wait().unwrap().is_none()
-            && Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let stayed_live = watch.try_wait().unwrap().is_none()
-            && fs::read_to_string(&log)
-                .unwrap()
-                .contains("\nStatus: running\n");
+        let observe_live = |watch: &mut Child, text: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while watch.try_wait().unwrap().is_none() && Instant::now() < deadline {
+                if fs::read_to_string(&log).unwrap().contains(text) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        };
+        let live_before_checkpoint = observe_live(&mut watch, "\nStatus: running\n");
 
         let checkpointed = interrupt_after_decision_checkpoint(&f, run);
         let intermediate = f.json(&["watch", run], 0, None);
+        let intermediate_status = f.json(&["status", run], 0, None);
+        let live_after_checkpoint = observe_live(&mut watch, "\n  checkpoint  fk1:allow  ");
         let resumed = f.run(&["resume", run], None);
         let output = wait_for_watch(watch);
-        assert!(stayed_live);
+        assert!(live_before_checkpoint);
+        assert!(live_after_checkpoint);
         assert!(output.status.success());
         assert_eq!(checkpointed.status.code(), Some(86), "{checkpointed:?}");
-        assert_eq!(intermediate["status"], "running");
-        let checkpoints = intermediate["snapshot"]["checkpoints"].as_array().unwrap();
-        assert!(checkpoints.iter().any(|cp| cp["frame"] == "fk1:allow"));
-        assert!(checkpoints.iter().all(|cp| cp["frame"] != TERMINAL_FRAME));
-        assert_eq!(stage_7d_result(&resumed.stdout)["status"], "escalated");
-        assert_eq!(
-            stage_7d_result(&resumed.stdout)["reason"],
-            "issue read declined"
-        );
+        assert_watch_denial_snapshot(&intermediate, READ, true, "running");
+        assert_eq!(intermediate_status["status"], "running");
+        assert_eq!(intermediate_status["pending_decisions"], json!([]));
+        assert!(intermediate_status.get("reason").is_none());
+        let result = stage_7d_result(&resumed.stdout);
+        assert_eq!(result["status"], "escalated");
+        assert_eq!(result["reason"], "issue read declined");
         assert!(resumed.status.success());
+        assert_eq!(f.json(&["status", run], 0, None), result);
         assert_eq!(f.json(&["watch", run], 0, None)["status"], "escalated");
         let human = fs::read_to_string(&log).unwrap();
         assert!(human.contains("\nRun reached terminal state `escalated`.\n"));
@@ -4094,8 +4099,6 @@ fn lifecycle_watch_terminates_on_durable_denial_before_terminal_checkpoint() {
         true,
     );
     assert_eq!(denied.status.code(), Some(86));
-    assert_eq!(f.json(&["status", run], 0, None)["status"], "cancelled");
-
     for checkpointed in [false, true] {
         if checkpointed {
             let stopped = interrupt_after_decision_checkpoint(&f, run);
@@ -4118,7 +4121,11 @@ fn lifecycle_watch_terminates_on_durable_denial_before_terminal_checkpoint() {
         assert!(human.contains("\nRun reached terminal state `cancelled`.\n"));
         assert_eq!(f.json(&["watch", run], 0, None), before);
     }
-    assert_eq!(f.json(&["resume", run], 0, None)["status"], "cancelled");
+    let result = f.json(&["resume", run], 0, None);
+    assert_eq!(result["status"], "cancelled");
+    assert_eq!(result["reason"], approval::DECLINED);
+    assert_eq!(f.json(&["status", run], 0, None), result);
+    assert_eq!(f.json(&["watch", run], 0, None)["status"], "cancelled");
 }
 
 fn denial_receipt(f: &Fixture, paused: &Value) -> Value {
@@ -4146,23 +4153,41 @@ fn assert_watch_denial(
     checkpointed: bool,
     status: &str,
 ) -> Value {
-    use afl_engine::storage::DecisionDisposition;
-
     let store = Store::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
     let snapshot = store.inspect_run(run).unwrap().unwrap();
-    let [decision] = snapshot.decisions.as_slice() else {
-        panic!("expected one decision, got {:?}", snapshot.decisions);
-    };
-    assert_eq!(decision.op_id, op_id);
-    assert_eq!(decision.status, DecisionDisposition::Denied);
-    let checkpoint = store.checkpoint(run, &decision.frame).unwrap();
-    assert_eq!(checkpoint.is_some(), checkpointed);
-    assert!(store.checkpoint(run, &terminal_frame()).unwrap().is_none());
     let json = f.json(&["watch", run], 0, None);
-    assert_eq!(json["schema"], "afl/watch@1");
-    assert_eq!(json["status"], status);
     assert_eq!(json["snapshot"], serde_json::to_value(snapshot).unwrap());
+    assert_watch_denial_snapshot(&json, op_id, checkpointed, status);
+    let observed = f.json(&["status", run], 0, None);
+    assert_eq!(observed["status"], status);
+    assert_eq!(observed["pending_decisions"], serde_json::json!([]));
+    assert_eq!(
+        observed.get("reason").and_then(Value::as_str),
+        (status == "cancelled").then_some(approval::DECLINED)
+    );
     json
+}
+
+fn assert_watch_denial_snapshot(watch: &Value, op_id: &str, checkpointed: bool, status: &str) {
+    assert_eq!(watch["schema"], "afl/watch@1");
+    assert_eq!(watch["status"], status);
+    let [decision] = watch["snapshot"]["decisions"]
+        .as_array()
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("expected one decision in {watch}");
+    };
+    assert_eq!(decision["op_id"], op_id);
+    assert_eq!(decision["status"]["kind"], "denied");
+    let checkpoints = watch["snapshot"]["checkpoints"].as_array().unwrap();
+    assert_eq!(
+        checkpoints
+            .iter()
+            .any(|cp| cp["frame"] == decision["frame"]),
+        checkpointed
+    );
+    assert!(checkpoints.iter().all(|cp| cp["frame"] != TERMINAL_FRAME));
 }
 
 fn wait_for_watch(mut watch: Child) -> Output {
