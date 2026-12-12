@@ -1,5 +1,5 @@
 //! Durable linearizable `KeyValue<K, V>` and `EventLog<T>` Memory operations
-//! backed by `afl/store@23`.
+//! backed by `afl/store@24`.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
@@ -326,6 +326,7 @@ impl Store {
             ],
         )?;
         tx.commit()?;
+        self.observe(run_id, super::RunCommit::Barrier(barrier_frame_key));
         Ok(next)
     }
 
@@ -686,14 +687,21 @@ impl Store {
             };
             results.push(apply_event_append(&tx, &entry)?);
         }
-        if let Some((run_id, frame_key, bytes)) = checkpoint {
-            tx.execute(
+        let changed_checkpoint = if let Some((run_id, frame_key, bytes)) = checkpoint {
+            let changed = tx.execute(
                 "INSERT INTO checkpoints (run_id, frame_key, checkpoint) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (run_id, frame_key) DO UPDATE SET checkpoint = excluded.checkpoint",
+                 ON CONFLICT (run_id, frame_key) DO UPDATE SET checkpoint = excluded.checkpoint
+                 WHERE checkpoints.checkpoint <> excluded.checkpoint",
                 params![run_id, frame_key.as_str(), bytes],
-            )?;
-        }
+            )? != 0;
+            changed.then_some((run_id, frame_key))
+        } else {
+            None
+        };
         tx.commit()?;
+        if let Some((run_id, frame)) = changed_checkpoint {
+            self.observe(run_id, super::RunCommit::Checkpoint(frame));
+        }
         Ok(results)
     }
 }

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AFL\0");
-const VERSION: i32 = 23;
+const VERSION: i32 = 24;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DECISIONS: &str = "CREATE TABLE decisions (
@@ -87,12 +87,13 @@ const EFFECT_RECEIPT_INDEX: &str =
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE store_identity (
-        format TEXT PRIMARY KEY CHECK (format = 'afl/store@23')
+        format TEXT PRIMARY KEY CHECK (format = 'afl/store@24')
     ) STRICT, WITHOUT ROWID",
     "CREATE TABLE runs (
         run_id TEXT PRIMARY KEY CHECK (length(run_id) > 0),
         pin_digest TEXT NOT NULL CHECK (length(pin_digest) > 0),
-        header BLOB NOT NULL
+        header BLOB NOT NULL,
+        admitted_at_ms INTEGER CHECK (admitted_at_ms >= 0)
     ) STRICT, WITHOUT ROWID",
     REQUESTER_CHALLENGES,
     "CREATE TABLE checkpoints (
@@ -225,6 +226,7 @@ fn open_admitted(location: &Location) -> Result<Store> {
         location: location.clone(),
         identity,
         lease,
+        observer: None,
     })
 }
 
@@ -503,7 +505,7 @@ fn validate_snapshot(probe: &mut Connection, integrity_check: bool) -> Result<La
 fn validate_layout(conn: &Connection) -> Result<Layout> {
     let app_id: i32 = conn.pragma_query_value(None, "application_id", |row| row.get(0))?;
     let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    // Earlier store versions (including 20, 21, and 22) are refused fail-closed per ADR-0145.
+    // Earlier store versions are refused fail-closed per ADR-0145.
     if app_id != APPLICATION_ID || version != VERSION {
         return Err(Error::Unrecognized);
     }
@@ -745,7 +747,7 @@ mod compatibility {
     }
 
     #[test]
-    fn fresh_store_initializes_as_current_v23_and_replays_cleanly() {
+    fn fresh_store_initializes_as_current_v24_and_replays_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("current.sqlite");
         let mut store = Store::create(&path).unwrap();
@@ -771,6 +773,17 @@ mod compatibility {
             .unwrap();
         assert_eq!(ver, VERSION);
         assert_eq!(validate_layout(&conn).unwrap(), Layout::Current);
+    }
+
+    #[test]
+    fn refuses_earlier_v23_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("previous.sqlite");
+        drop(Store::create(&path).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", 23).unwrap();
+        drop(conn);
+        assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));
     }
 
     #[test]

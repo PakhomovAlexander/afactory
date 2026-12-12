@@ -131,6 +131,7 @@ pub fn admit_requester(
         &run.run_id,
         &header,
         &canonical(proof)?,
+        now_ms,
     )?;
     Ok(())
 }
@@ -157,6 +158,7 @@ pub fn admit_local_actor(
         &challenge.run.run_id,
         &header,
         LOCAL_PROOF,
+        now_ms,
     )?;
     Ok(())
 }

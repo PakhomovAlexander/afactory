@@ -630,6 +630,7 @@ fn waiting_decisions_apply_signed_approval_and_retain_signed_denial() {
     let pin = f.pin(DECISION, true);
     for (choice, signed_start) in [("yes", false), ("no", false), ("yes", true), ("no", true)] {
         let start = ["start", &pin, "--inputs", "inputs.json"];
+        let before_admission = now().map_err(|error| error.message).unwrap();
         let started = if signed_start {
             let challenge = f.requester_challenge(&pin);
             let preimage = challenge["canonical_preimage_jcs"].as_str().unwrap();
@@ -762,6 +763,9 @@ fn waiting_decisions_apply_signed_approval_and_retain_signed_denial() {
         );
         assert_eq!(settled["received_principals"], json!([APPROVER]));
         assert_eq!(settled["signed_preimage_sha256"], choices[choice]["sha256"]);
+        let admission = store.run_admitted_at_ms(run).unwrap().unwrap();
+        let after_completion = now().map_err(|error| error.message).unwrap();
+        assert!((before_admission..=after_completion).contains(&admission));
         let checkpoint = store.checkpoint(run, &terminal_frame()).unwrap().unwrap();
         validate(
             "cli-terminal-v1",
@@ -3484,5 +3488,617 @@ workflow unavailable {
         assert!(
             matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
+    }
+}
+
+fn stage_7d_command(f: &Fixture, args: &[&str]) -> Command {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--nocapture",
+        "--format",
+        "terse",
+        "--exact",
+        "lang::lifecycle::tests::fixture_process",
+    ])
+    .env("AF_TEST_AFL_ARGS", serde_json::to_string(args).unwrap())
+    .env("AF_TEST_AFL_HOST_FILE", f.dir.path().join("host.toml"))
+    .env("AF_TEST_AFL_STOP_AFTER_DECISION", "0")
+    .env("HOME", f.dir.path())
+    .env("XDG_STATE_HOME", f.dir.path().join("state"))
+    .env("XDG_CONFIG_HOME", f.dir.path().join("config"))
+    .env("XDG_CACHE_HOME", f.dir.path().join("cache"))
+    .env("XDG_DATA_HOME", f.dir.path().join("data"))
+    .env_remove("AF_AFL_OTLP_ENDPOINT")
+    .current_dir(f.dir.path())
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    cmd
+}
+
+// The offline checks and decoder qualification assert the same CLI export.
+fn decode_stage_7d_batch(
+    body: &str,
+    decoder_python: Option<&std::ffi::OsStr>,
+    store_id: &str,
+) -> Vec<Value> {
+    let payload: Value = if let Some(python) = decoder_python {
+        let decoded = decode_with_otlp_proto(python, body);
+        assert!(
+            decoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let mut invalid: Value = serde_json::from_str(body).unwrap();
+        invalid["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["endTimeUnixNano"] =
+            json!("18446744073709551616");
+        let rejected = decode_with_otlp_proto(python, &invalid.to_string());
+        assert_eq!(rejected.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("endTimeUnixNano"));
+        serde_json::from_slice(&decoded.stdout).unwrap()
+    } else {
+        serde_json::from_str(body).unwrap()
+    };
+
+    let attrs = payload["resourceSpans"][0]["resource"]["attributes"]
+        .as_array()
+        .expect("OTLP resource attributes");
+    assert_eq!(attribute(attrs, "service.name"), "af");
+    assert_eq!(attribute(attrs, "af.store_id"), store_id);
+    assert_eq!(
+        payload["resourceSpans"][0]["scopeSpans"][0]["scope"]["name"],
+        "af.lang.otlp"
+    );
+    let decode_id = |value: &Value, bytes: usize| {
+        let hex = value.as_str().unwrap();
+        assert_eq!(hex.len(), bytes * 2);
+        assert!(hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(hex.bytes().any(|byte| byte != b'0'));
+    };
+    let spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .expect("OTLP trace spans");
+    assert!(!spans.is_empty());
+    for span in spans {
+        decode_id(&span["traceId"], 16);
+        decode_id(&span["spanId"], 8);
+        assert!(span["name"].as_str().is_some_and(|name| !name.is_empty()));
+        assert_eq!(span["kind"], 1);
+        let began = span["startTimeUnixNano"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        let ended = span["endTimeUnixNano"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!(0 < began && began <= ended);
+        if let Some(links) = span.get("links") {
+            for link in links.as_array().unwrap() {
+                decode_id(&link["traceId"], 16);
+                decode_id(&link["spanId"], 8);
+            }
+        }
+    }
+    spans.clone()
+}
+
+fn attribute<'a>(attributes: &'a [Value], key: &str) -> &'a str {
+    attributes.iter().find(|attr| attr["key"] == key).unwrap()["value"]["stringValue"]
+        .as_str()
+        .unwrap()
+}
+
+fn decode_with_otlp_proto(python: &std::ffi::OsStr, body: &str) -> Output {
+    let root = std::env::var_os("AF_WORKSPACE_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    let script = root.join("crates/af/tests/fixtures/decode-afl-otlp.py");
+    let mut child = Command::new(python)
+        .arg("-I")
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start AF_TEST_AFL_OTLP_PYTHON for OTLP decoder qualification");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(body.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+struct Stage7dReceiver(std::net::TcpListener);
+
+impl Stage7dReceiver {
+    fn new() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        Self(listener)
+    }
+
+    fn endpoint(&self) -> String {
+        format!("http://{}/v1/traces", self.0.local_addr().unwrap())
+    }
+
+    fn receive(&self, child: &mut Child) -> std::net::TcpStream {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.0.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    return stream;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline && child.try_wait().unwrap().is_none(),
+                        "command exited or timed out without posting OTLP"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept OTLP: {error}"),
+            }
+        }
+    }
+}
+
+fn stage_7d_store_id(f: &Fixture) -> String {
+    af_telemetry::trace::store_id(&f.dir.path().join("state/afl/runs.sqlite")).unwrap()
+}
+
+fn stage_7d_result(bytes: &[u8]) -> Value {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .expect("printed lifecycle result")
+}
+
+#[test]
+fn lifecycle_start_exports_otlp_span_links_after_flushing_result() {
+    use std::io::{BufRead, BufReader};
+
+    let f = Fixture::new();
+    let pin = f.pin(SIMPLE, false);
+    f.write("inputs.json", r#"{"count": 2}"#);
+    let receiver = Stage7dReceiver::new();
+    let removed_file = f.dir.path().join("telemetry.ndjson");
+    let mut child = stage_7d_command(
+        &f,
+        &Fixture::argv(&["start", &pin, "--inputs", "inputs.json"]),
+    )
+    .env("AF_AFL_OTLP_FILE", &removed_file)
+    .env("AF_AFL_OTLP_ENDPOINT", receiver.endpoint())
+    .env("AF_TEST_AFL_NOW_MS", "1796000000000")
+    .spawn()
+    .unwrap();
+    let mut stream = receiver.receive(&mut child);
+    let body = crate::lang::otlp::read_test_request(&mut stream);
+
+    // Read the CLI result while the receiver still holds its HTTP acknowledgement.
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let status = stdout
+        .lines()
+        .map(|line| line.unwrap())
+        .find_map(|line| serde_json::from_str::<Value>(&line).ok())
+        .expect("printed lifecycle result");
+    assert_eq!(status["status"], "succeeded");
+    assert!(child.try_wait().unwrap().is_none());
+    let rejection = br#"{"partialSuccess":{"rejectedSpans":"1","errorMessage":"rejected a span"}}"#;
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        rejection.len()
+    )
+    .unwrap();
+    stream.write_all(rejection).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("partial success: rejected spans = 1")
+    );
+    assert!(!removed_file.exists());
+
+    let spans = decode_stage_7d_batch(&body, None, &stage_7d_store_id(&f));
+    let run = spans.iter().find(|span| span["name"] == "afl.run").unwrap();
+    assert_eq!(run["startTimeUnixNano"], "1796000000000000000");
+    assert_eq!(run["endTimeUnixNano"], "1796000000000000000");
+    assert!(
+        run["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|attribute| {
+                attribute["key"] == "afl.run.id"
+                    && attribute["value"]["stringValue"] == status["run_id"]
+            })
+    );
+    assert!(spans.iter().any(|span| {
+        span["name"] == "afl.step"
+            && span["links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|link| link["traceId"] == run["traceId"] && link["spanId"] == run["spanId"])
+    }));
+}
+
+#[test]
+fn lifecycle_exports_run_span_only_after_terminal_commit_in_another_invocation() {
+    let decoder_python = std::env::var_os("AF_TEST_AFL_OTLP_PYTHON");
+    let f = Fixture::new();
+    let checksum = digest(b"fixture");
+    let content = format!("artifact:{checksum}@text/plain:7");
+    f.write(
+        "inputs.json",
+        &json!({"content": content, "checksum": checksum}).to_string(),
+    );
+    let pin = f.pin(DECISION, true);
+    let receiver = Stage7dReceiver::new();
+
+    let mut start = stage_7d_command(
+        &f,
+        &Fixture::argv(&["start", &pin, "--inputs", "inputs.json"]),
+    )
+    .env("AF_AFL_OTLP_ENDPOINT", receiver.endpoint())
+    .env("AF_TEST_AFL_NOW_MS", "1796000000000")
+    .spawn()
+    .unwrap();
+    let mut stream = receiver.receive(&mut start);
+    let paused_body = crate::lang::otlp::read_test_request(&mut stream);
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+        .unwrap();
+    let output = start.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let store_id = stage_7d_store_id(&f);
+    let paused_spans = decode_stage_7d_batch(&paused_body, decoder_python.as_deref(), &store_id);
+    let paused = stage_7d_result(&output.stdout);
+    assert_eq!(paused["status"], "waiting_decision");
+    assert!(paused_spans.iter().all(|span| span["name"] != "afl.run"));
+    let decision = paused_spans
+        .iter()
+        .find(|span| span["name"] == "afl.decision")
+        .unwrap();
+
+    let run = paused["run_id"].as_str().unwrap();
+    let waiting = stage_7d_command(&f, &Fixture::argv(&["resume", run]))
+        .env("AF_TEST_AFL_NOW_MS", "1796000001000")
+        .output()
+        .unwrap();
+    assert!(waiting.status.success());
+    assert_eq!(stage_7d_result(&waiting.stdout), paused);
+
+    let child_id = stage_7d_store_subrun_evidence(&f, run, &pin);
+    let preimage = fixture_jcs(
+        &paused["pending_decisions"][0]["choice_preimages"]["yes"]["canonical_jcs_object"],
+    );
+    let receipt = json!({
+        "schema": "afl/signed-decision@3",
+        "canonical_preimage_jcs": preimage,
+        "signatures": [{"signer": APPROVER, "signature": sign(&f.approver, preimage.as_bytes())}],
+    });
+    let mut decide = stage_7d_command(
+        &f,
+        &Fixture::argv(&["decide", run, "--step", "allow", "--choice", "yes"]),
+    )
+    .env("AF_AFL_OTLP_ENDPOINT", receiver.endpoint())
+    .env("AF_TEST_AFL_NOW_MS", "1796000002000")
+    .stdin(Stdio::piped())
+    .spawn()
+    .unwrap();
+    decide
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(&receipt).unwrap())
+        .unwrap();
+    let mut stream = receiver.receive(&mut decide);
+    let body = crate::lang::otlp::read_test_request(&mut stream);
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n")
+        .unwrap();
+    let output = decide.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("AFL OTLP export problem"));
+    let finished = stage_7d_result(&output.stdout);
+    assert_eq!(finished["status"], "succeeded");
+    assert_eq!(finished["run_id"], run);
+    let spans = decode_stage_7d_batch(&body, decoder_python.as_deref(), &store_id);
+    let root = spans.iter().find(|span| span["name"] == "afl.run").unwrap();
+    assert_eq!(root["traceId"], decision["traceId"]);
+    assert_eq!(root["spanId"], decision["parentSpanId"]);
+    assert_eq!(root["startTimeUnixNano"], "1796000000000000000");
+    assert_eq!(root["endTimeUnixNano"], "1796000002000000000");
+    assert_eq!(
+        root["traceId"],
+        crate::lang::otlp::run_trace_id(&store_id, run)
+    );
+    assert_eq!(
+        root["spanId"],
+        crate::lang::otlp::run_span_id(&store_id, run)
+    );
+    let links = root["links"].as_array().unwrap();
+    assert_eq!(links.len(), 1);
+    let link = &links[0];
+    assert_eq!(
+        link["traceId"],
+        crate::lang::otlp::run_trace_id(&store_id, &child_id)
+    );
+    assert_eq!(
+        link["spanId"],
+        crate::lang::otlp::run_span_id(&store_id, &child_id)
+    );
+    let attributes = link["attributes"].as_array().unwrap();
+    assert_eq!(
+        attribute(attributes, "afl.link.relation"),
+        "parent_to_subrun"
+    );
+    assert_eq!(attribute(attributes, "afl.subrun.id"), child_id);
+    // The child was not observed reaching a terminal event.
+    assert!(spans.iter().all(|span| span["name"] != "afl.subrun"));
+    if decoder_python.is_some() {
+        eprintln!(
+            "OTLP qualification passed: decoded both CLI exports and rejected invalid timestamps"
+        );
+    }
+}
+
+fn stage_7d_store_subrun_evidence(f: &Fixture, run: &str, pin: &str) -> String {
+    use afl_engine::storage::{ConsumerBinding, EffectKey, EffectRequest, EffectState, RunHeader};
+
+    let mut store = Store::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+    let bound_id = |frame| {
+        digest(format!("afl/subrun@1{run}{frame}").as_bytes())
+            .strip_prefix("sha256:")
+            .unwrap()
+            .to_owned()
+    };
+    for (frame, op_id, child_id, binding) in [
+        (
+            "fk1:bound_child",
+            "@std/control@1.spawn_subrun@1",
+            bound_id("fk1:bound_child"),
+            json!({"parent_run_id":run, "parent_frame":"fk1:bound_child"}),
+        ),
+        (
+            "fk1:wrong_frame",
+            "@std/control@1.spawn_subrun@1",
+            bound_id("fk1:wrong_frame"),
+            json!({"parent_run_id":run, "parent_frame":"fk1:other"}),
+        ),
+        (
+            "fk1:wrong_parent",
+            "@std/control@1.spawn_subrun@1",
+            bound_id("fk1:wrong_parent"),
+            json!({"parent_run_id":"other-parent", "parent_frame":"fk1:wrong_parent"}),
+        ),
+        (
+            "fk1:ordinary",
+            "@af/github@2.fetch_issue@2",
+            "unrelated-run".to_owned(),
+            json!({}),
+        ),
+    ] {
+        store
+            .record_run(
+                &child_id,
+                &RunHeader {
+                    pin_digest: pin.into(),
+                    bytes: serde_json::to_vec(&binding).unwrap(),
+                },
+            )
+            .unwrap();
+        let request = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: "fixture".into(),
+                effect_id: frame.into(),
+            },
+            run_id: run.into(),
+            frame: FrameKey::new(frame).unwrap(),
+            idempotency_key: frame.into(),
+            consumer: ConsumerBinding {
+                op_id: op_id.into(),
+                args_jcs: b"{}".to_vec(),
+            },
+        };
+        assert_eq!(
+            store.reserve_effect(&request).unwrap(),
+            afl_engine::storage::Reservation::Send
+        );
+        let result = json!({"schema":"afl/subrun@1", "child_run_id":child_id});
+        store
+            .record_reconciliation(
+                &request,
+                &EffectState::Completed(serde_json::to_vec(&result).unwrap()),
+            )
+            .unwrap();
+    }
+    let child_id = bound_id("fk1:bound_child");
+    let inspected = store.inspect_run(run).unwrap().unwrap();
+    let [child] = inspected.subruns.as_slice() else {
+        panic!("expected one bound subrun, got {:?}", inspected.subruns);
+    };
+    assert_eq!(child.run_id, child_id);
+    assert_eq!(child.parent_frame.as_deref(), Some("fk1:bound_child"));
+    child_id
+}
+
+#[test]
+fn lifecycle_watch_projects_only_the_bound_subrun() {
+    let f = Fixture::new();
+    let checksum = digest(b"fixture");
+    f.write(
+        "inputs.json",
+        &json!({
+            "content": format!("artifact:{checksum}@text/plain:7"),
+            "checksum": checksum
+        })
+        .to_string(),
+    );
+    let pin = f.pin(DECISION, true);
+    let paused = f.json(&["start", &pin, "--inputs", "inputs.json"], 0, None);
+    let run = paused["run_id"].as_str().unwrap();
+    let child_id = stage_7d_store_subrun_evidence(&f, run, &pin);
+    let watch = stage_7d_command(&f, &["lang", "watch", run, "--once"])
+        .output()
+        .unwrap();
+    assert!(watch.status.success());
+    let watch = String::from_utf8(watch.stdout).unwrap();
+    assert!(watch.contains("\nStatus: waiting_decision\n"));
+    assert!(watch.contains("\n[Subruns] (1 direct)\n"));
+    assert!(watch.contains(&format!("{child_id} (depth=1")));
+}
+
+#[test]
+fn lifecycle_watch_terminates_on_durable_denial_before_terminal_checkpoint() {
+    use std::time::{Duration, Instant};
+
+    let f = Fixture::new();
+    let checksum = digest(b"fixture");
+    f.write(
+        "inputs.json",
+        &json!({
+            "content": format!("artifact:{checksum}@text/plain:7"),
+            "checksum": checksum
+        })
+        .to_string(),
+    );
+    let pin = f.pin(DECISION, true);
+    let paused = f.json(&["start", &pin, "--inputs", "inputs.json"], 0, None);
+    let run = paused["run_id"].as_str().unwrap();
+    let preimage = fixture_jcs(
+        &paused["pending_decisions"][0]["choice_preimages"]["no"]["canonical_jcs_object"],
+    );
+    let receipt = json!({
+        "schema": "afl/signed-decision@3",
+        "canonical_preimage_jcs": preimage,
+        "signatures": [{"signer": APPROVER, "signature": sign(&f.approver, preimage.as_bytes())}],
+    });
+    let denied = f.run_until(
+        &["decide", run, "--step", "allow", "--choice", "no"],
+        Some(&receipt),
+        true,
+    );
+    assert_eq!(denied.status.code(), Some(86));
+    let store = Store::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+    assert!(store.checkpoint(run, &terminal_frame()).unwrap().is_none());
+    assert_eq!(f.json(&["status", run], 0, None)["status"], "cancelled");
+
+    let mut watch = stage_7d_command(&f, &["lang", "watch", run])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while watch.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            watch.kill().unwrap();
+            watch.wait().unwrap();
+            panic!("watch did not exit after the durable denial");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = watch.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let human = String::from_utf8(output.stdout).unwrap();
+    assert!(human.contains("\nStatus: cancelled\n"));
+    assert!(human.contains("\nRun reached terminal state `cancelled`.\n"));
+    assert!(store.checkpoint(run, &terminal_frame()).unwrap().is_none());
+}
+
+#[test]
+fn lifecycle_preserves_success_when_otlp_diagnostic_stderr_is_closed() {
+    let f = Fixture::new();
+    let pin = f.pin(SIMPLE, false);
+    f.write("inputs.json", r#"{"count": 2}"#);
+    let mut child = stage_7d_command(
+        &f,
+        &Fixture::argv(&["start", &pin, "--inputs", "inputs.json"]),
+    )
+    .env("AF_AFL_OTLP_ENDPOINT", "https://invalid.example/v1/traces")
+    .spawn()
+    .unwrap();
+    drop(child.stderr.take().unwrap());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(stage_7d_result(&output.stdout)["status"], "succeeded");
+}
+
+#[test]
+fn lifecycle_escapes_output_path_in_human_cli_output() {
+    let f = Fixture::new();
+    let path = "dev\nforged\x1b.toml";
+    let output = stage_7d_command(
+        &f,
+        &[
+            "lang",
+            "trust-dev-init",
+            "--unsafe-local-dev",
+            "--out",
+            path,
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(output.status.success());
+    let human = String::from_utf8(output.stdout).unwrap();
+    assert!(human.contains("Created dev\\u{a}forged\\u{1b}.toml\n"));
+    assert!(f.dir.path().join(path).is_file());
+}
+
+#[test]
+fn stage_7d_export_refusal_preserves_result_and_watch_prints_lifecycle_lines() {
+    let f = Fixture::new();
+    let pin = f.pin(SIMPLE, false);
+    f.write("inputs.json", r#"{"count": 2}"#);
+    let removed_file = f.dir.path().join("telemetry.ndjson");
+    let output = stage_7d_command(
+        &f,
+        &Fixture::argv(&["start", &pin, "--inputs", "inputs.json"]),
+    )
+    .env("AF_AFL_OTLP_FILE", &removed_file)
+    .env("AF_AFL_OTLP_ENDPOINT", "https://invalid.example/v1/traces")
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "start failed with {}: {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid OTLP export configuration"));
+    assert!(!removed_file.exists());
+    let text = String::from_utf8(output.stdout).unwrap();
+    let status: Value = text
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap();
+    assert_eq!(status["status"], "succeeded");
+    let run_id = status["run_id"].as_str().unwrap();
+    for args in [
+        vec!["lang", "watch", run_id, "--once"],
+        vec!["lang", "watch", run_id],
+    ] {
+        let output = stage_7d_command(&f, &args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let human = String::from_utf8(output.stdout).unwrap();
+        assert!(human.contains("\nStatus: succeeded\n"));
+        assert!(human.contains("\n[Barriers] (0)\n"));
+        if !args.contains(&"--once") {
+            assert!(human.contains("\nRun reached terminal state `succeeded`.\n"));
+        }
     }
 }

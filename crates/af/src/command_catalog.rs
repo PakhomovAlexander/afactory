@@ -584,6 +584,7 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ("af lang start", writes(&[(Store, None)])),
     ("af lang status", READS),
     ("af lang wait", READS),
+    ("af lang watch", READS),
     ("af lang decide", writes(&[(Store, Some("--choice"))])),
     ("af lang resume", writes(&[(Store, None)])),
     ("af lang restart", READS),

@@ -102,6 +102,7 @@ pub(super) fn run(args: &Decide) -> Result<()> {
         revoked: &host.revoked_principals,
         now_ms: now()?,
     };
+    let export = super::super::otlp::Export::observe(&mut store);
     let response = if execution::BoundExecution::open(&state, &context)?.is_some() {
         let (prepared, _) = approval::inspect(&store, &key).map_err(refused)?;
         prepared
@@ -129,6 +130,10 @@ pub(super) fn run(args: &Decide) -> Result<()> {
         }
         None
     };
-    advance(&state, &mut store, &context, &pin, &inputs, &host, response)?
-        .execution_result(args.run.json)
+    advance(&state, &mut store, &context, &pin, &inputs, &host, response)?.execution_result(
+        args.run.json,
+        &state,
+        &store,
+        export,
+    )
 }

@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -176,12 +176,17 @@ fn emit(machine: bool, document: &impl Serialize, human: &str) -> Result<()> {
     if machine {
         println!("{}", serde_json::to_string(document).map_err(invalid)?);
     } else {
-        println!("{}", crate::terminal_text(human));
+        println!("{}", crate::terminal_lines(human));
     }
     Ok(())
 }
 
 fn now() -> Result<i64> {
+    #[cfg(test)]
+    if let Ok(fixed) = std::env::var("AF_TEST_AFL_NOW_MS") {
+        return fixed.parse().map_err(refused);
+    }
+
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(refused)?
@@ -266,8 +271,12 @@ impl State {
         Ok(Self(path))
     }
 
+    fn store_path(&self) -> PathBuf {
+        self.0.join("runs.sqlite")
+    }
+
     fn store(&self, create: bool) -> Result<Store> {
-        let path = self.0.join("runs.sqlite");
+        let path = self.store_path();
         if create && !path.exists() {
             match Store::create(&path) {
                 Ok(store) => return Ok(store),
@@ -656,6 +665,7 @@ fn start_run(args: &Start, host: &host::Host, state: &State) -> Result<()> {
         return Err(refused("host policy requires --inputs-signature"));
     }
     let mut store = state.store(true)?;
+    let export = super::otlp::Export::observe(&mut store);
     approval::check_run(&context, &pin.trust, &host.revoked_principals, now()?).map_err(refused)?;
     if let (Some(nonce), Some(signature)) = (&args.requester_nonce, &args.requester_signature) {
         let challenge = approval::inspect_auth_challenge(&store, nonce).map_err(refused)?;
@@ -696,7 +706,8 @@ fn start_run(args: &Start, host: &host::Host, state: &State) -> Result<()> {
         )
         .map_err(refused)?;
     }
-    advance(state, &mut store, &context, &pin, &inputs, host, None)?.execution_result(args.json)
+    advance(state, &mut store, &context, &pin, &inputs, host, None)?
+        .execution_result(args.json, state, &store, export)
 }
 
 pub(super) fn start(args: &Start) -> i32 {
@@ -757,8 +768,19 @@ impl<'a> Status<'a> {
         }
     }
 
-    fn execution_result(&self, machine: bool) -> Result<()> {
+    fn execution_result(
+        &self,
+        machine: bool,
+        state: &State,
+        store: &Store,
+        export: Option<super::otlp::Export>,
+    ) -> Result<()> {
         self.emit(machine)?;
+        if let Some(export) = export
+            && io::stdout().lock().flush().is_ok()
+        {
+            export.send(&state.store_path(), store, self.run_id);
+        }
         if self.status == "failed" {
             return Err(Failure {
                 exit: 1,
@@ -776,15 +798,17 @@ impl<'a> Status<'a> {
             self,
             &format!(
                 "{} {status}\n{}",
-                self.run_id,
+                crate::terminal_text(self.run_id),
                 serde_json::to_string_pretty(&value).map_err(invalid)?
             ),
         )
     }
 }
 
+pub(super) const TERMINAL_FRAME: &str = "fk1:$cli_terminal";
+
 fn terminal_frame() -> FrameKey {
-    FrameKey::new("fk1:$cli_terminal").expect("reserved structural frame")
+    FrameKey::new(TERMINAL_FRAME).expect("reserved structural frame")
 }
 
 const TERMINAL_SCHEMA: &str = "afl/cli-terminal@1";
@@ -919,6 +943,7 @@ pub(super) fn resume(args: &Resume) -> i32 {
     let run = || {
         let state = State::locate(false)?;
         let mut store = state.store(false)?;
+        let export = super::otlp::Export::observe(&mut store);
         let host = host::Host::load()?;
         let (context, pin, inputs) = run_pin(
             &state,
@@ -927,8 +952,12 @@ pub(super) fn resume(args: &Resume) -> i32 {
             &host,
             args.allow_unsafe_local_trust,
         )?;
-        advance(&state, &mut store, &context, &pin, &inputs, &host, None)?
-            .execution_result(args.run.json)
+        advance(&state, &mut store, &context, &pin, &inputs, &host, None)?.execution_result(
+            args.run.json,
+            &state,
+            &store,
+            export,
+        )
     };
     finish("resume", &args.run.run_id, args.run.json, run())
 }
