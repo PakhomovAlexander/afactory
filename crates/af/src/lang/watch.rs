@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use afl_engine::storage::{DecisionDisposition, EffectStateKind, RunSnapshot, Store, SubrunNode};
+use afl_engine::{
+    approval::STRUCTURAL_DECISION_OP,
+    storage::{DecisionDisposition, EffectStateKind, RunSnapshot, Store, SubrunNode},
+};
 use clap::Args;
 use serde::Serialize;
 
@@ -154,13 +157,10 @@ pub(crate) fn derive_status(snapshot: &RunSnapshot) -> &'static str {
             _ => "completed",
         };
     }
-    // A structural denial can settle the active decision before the reducer checkpoints it.
+    // A structural denial cancels the run even before the reducer checkpoints it.
     if snapshot.decisions.iter().any(|decision| {
         matches!(decision.status, DecisionDisposition::Denied)
-            && !snapshot
-                .checkpoints
-                .iter()
-                .any(|cp| cp.frame == decision.frame)
+            && decision.op_id == STRUCTURAL_DECISION_OP
     }) {
         return "cancelled";
     }
@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn render_snapshot_displays_all_sections_deterministically() {
-        let snapshot = RunSnapshot {
+        let mut snapshot = RunSnapshot {
             run_id: "run-watch-001".to_string(),
             pin_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 .to_string(),
@@ -508,6 +508,20 @@ mod tests {
                 "missing `{expected}` in rendered watch output:\n{rendered_1}"
             );
         }
+
+        snapshot.decisions[0].status = DecisionDisposition::Denied;
+        assert_eq!(derive_status(&snapshot), "running");
+        snapshot.decisions[0].op_id = STRUCTURAL_DECISION_OP.into();
+        assert_eq!(derive_status(&snapshot), "cancelled");
+        snapshot.checkpoints.push(CheckpointRecord {
+            frame: snapshot.decisions[0].frame.clone(),
+            bytes: serde_json::to_vec(&serde_json::json!({
+                "schema": "afl/structural-checkpoint@2",
+                "control": {"transition": "cancelled", "value": "approval declined"},
+            }))
+            .unwrap(),
+        });
+        assert_eq!(derive_status(&snapshot), "cancelled");
     }
 
     #[test]

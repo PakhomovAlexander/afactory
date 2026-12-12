@@ -845,6 +845,8 @@ fn advance<'a>(
     if let Some(status) = terminal(store, context)? {
         return Ok(status);
     }
+    #[cfg(test)]
+    tests::interrupt_at_commit(store);
     let admission = approval::Admission {
         trust: &pin.trust,
         revoked: &host.revoked_principals,

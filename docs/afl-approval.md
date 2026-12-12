@@ -491,6 +491,10 @@ terminal state or you press Ctrl-C. Use `--once` for one human-readable view or
 decisions, memory, barrier epochs and subruns. Grant and monitor state is
 unavailable until the runtime persists typed records for those resources.
 
+A durable structural denial appears as `cancelled` before the terminal
+checkpoint. After an effect-bound denial, watch keeps following the workflow
+as it runs the selected branch.
+
 On the operator's machine, set `AF_AFL_OTLP_ENDPOINT` to an OTLP/HTTP JSON
 receiver such as `http://127.0.0.1:4318/v1/traces` to export Span Links from
 `start`, `resume` and `decide`. The CLI flushes the command result before

@@ -35,6 +35,24 @@ fn fixture_process() {
     crate::cli_main(["af".to_owned()].into_iter().chain(args).map(Into::into));
 }
 
+// Stop a fixture process immediately after a real Store transaction commits.
+pub(super) fn interrupt_at_commit(store: &mut Store) {
+    use afl_engine::storage::{DecisionChange, RunCommit};
+
+    if let Ok(boundary) = std::env::var("AF_TEST_AFL_INTERRUPT_AT_COMMIT") {
+        store.observe_commits(move |_, commit| {
+            let stop = match commit {
+                RunCommit::Decision(_, DecisionChange::Denied) => boundary == "denied",
+                RunCommit::Checkpoint(frame) => boundary == frame.as_str(),
+                _ => false,
+            };
+            if stop {
+                std::process::exit(86);
+            }
+        });
+    }
+}
+
 struct Fixture {
     dir: tempfile::TempDir,
     starter: SigningKey,
@@ -1620,6 +1638,101 @@ workflow unavailable {
   outputs { complete: true }
 }
 "#;
+
+    #[test]
+    fn lifecycle_watch_follows_effect_bound_denial_through_resume() {
+        let f = Fixture::new();
+        write_fixture_host(&f, "afl-https-inference", None);
+        f.write("inputs.json", r#"{"repo":"local/example"}"#);
+        f.write(
+            "policy.toml",
+            "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\n",
+        );
+        let pin = f.pin(
+            r#"afl 1
+import "@af/github@2" as github
+import "@af/git@1" as git
+workflow unavailable {
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_wall: 5m, max_active_wall: 4m }
+  step allow = decide(choice: ["yes", "no"], authorized_choices: ["yes"], quorum: 1 of policy.reviewers, expires: 1m, bind: [in.repo, 1])
+  require allow is "yes" else escalate("issue read declined")
+  step issue = call github.fetch_issue@2(repo: in.repo, issue_number: 1, endorse_with: allow, timeout: 1m)
+  outputs { title: issue.title }
+}
+"#,
+            true,
+        );
+        let challenge = f.requester_challenge(&pin);
+        let proof = sign(
+            &f.starter,
+            challenge["canonical_preimage_jcs"]
+                .as_str()
+                .unwrap()
+                .as_bytes(),
+        );
+        let paused = f.json(&Fixture::signed_args(&pin, &challenge, &proof), 0, None);
+        assert_eq!(paused["status"], "waiting_decision");
+        let run = paused["run_id"].as_str().unwrap();
+        let receipt = denial_receipt(&f, &paused);
+        let mut decide = stage_7d_command(
+            &f,
+            &Fixture::argv(&["decide", run, "--step", "allow", "--choice", "no"]),
+        )
+        .env("AF_TEST_AFL_INTERRUPT_AT_COMMIT", "denied")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+        decide
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&receipt).unwrap())
+            .unwrap();
+        assert_eq!(decide.wait_with_output().unwrap().status.code(), Some(86));
+        assert_watch_denial(&f, run, READ, false, "running");
+
+        let log = f.dir.path().join("watch.log");
+        let mut watch = stage_7d_command(&f, &["lang", "watch", run, "--interval-ms", "50"])
+            .stdout(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fs::read_to_string(&log)
+            .unwrap()
+            .contains("\nStatus: running\n")
+            && watch.try_wait().unwrap().is_none()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let stayed_live = watch.try_wait().unwrap().is_none()
+            && fs::read_to_string(&log)
+                .unwrap()
+                .contains("\nStatus: running\n");
+
+        let checkpointed = interrupt_after_decision_checkpoint(&f, run);
+        let intermediate = f.json(&["watch", run], 0, None);
+        let resumed = f.run(&["resume", run], None);
+        let output = wait_for_watch(watch);
+        assert!(stayed_live);
+        assert!(output.status.success());
+        assert_eq!(checkpointed.status.code(), Some(86), "{checkpointed:?}");
+        assert_eq!(intermediate["status"], "running");
+        let checkpoints = intermediate["snapshot"]["checkpoints"].as_array().unwrap();
+        assert!(checkpoints.iter().any(|cp| cp["frame"] == "fk1:allow"));
+        assert!(checkpoints.iter().all(|cp| cp["frame"] != TERMINAL_FRAME));
+        assert_eq!(stage_7d_result(&resumed.stdout)["status"], "escalated");
+        assert_eq!(
+            stage_7d_result(&resumed.stdout)["reason"],
+            "issue read declined"
+        );
+        assert!(resumed.status.success());
+        assert_eq!(f.json(&["watch", run], 0, None)["status"], "escalated");
+        let human = fs::read_to_string(&log).unwrap();
+        assert!(human.contains("\nRun reached terminal state `escalated`.\n"));
+    }
+
     const PROVIDER_WORKFLOW: &str = r#"afl 1
 workflow unavailable {
   limits { max_wall: 65m, max_active_wall: 4m, max_cost_usd: 1 }
@@ -3961,8 +4074,6 @@ fn lifecycle_watch_projects_only_the_bound_subrun() {
 
 #[test]
 fn lifecycle_watch_terminates_on_durable_denial_before_terminal_checkpoint() {
-    use std::time::{Duration, Instant};
-
     let f = Fixture::new();
     let checksum = digest(b"fixture");
     f.write(
@@ -3976,42 +4087,97 @@ fn lifecycle_watch_terminates_on_durable_denial_before_terminal_checkpoint() {
     let pin = f.pin(DECISION, true);
     let paused = f.json(&["start", &pin, "--inputs", "inputs.json"], 0, None);
     let run = paused["run_id"].as_str().unwrap();
-    let preimage = fixture_jcs(
-        &paused["pending_decisions"][0]["choice_preimages"]["no"]["canonical_jcs_object"],
-    );
-    let receipt = json!({
-        "schema": "afl/signed-decision@3",
-        "canonical_preimage_jcs": preimage,
-        "signatures": [{"signer": APPROVER, "signature": sign(&f.approver, preimage.as_bytes())}],
-    });
+    let receipt = denial_receipt(&f, &paused);
     let denied = f.run_until(
         &["decide", run, "--step", "allow", "--choice", "no"],
         Some(&receipt),
         true,
     );
     assert_eq!(denied.status.code(), Some(86));
-    let store = Store::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
-    assert!(store.checkpoint(run, &terminal_frame()).unwrap().is_none());
     assert_eq!(f.json(&["status", run], 0, None)["status"], "cancelled");
 
-    let mut watch = stage_7d_command(&f, &["lang", "watch", run])
-        .spawn()
-        .unwrap();
+    for checkpointed in [false, true] {
+        if checkpointed {
+            let stopped = interrupt_after_decision_checkpoint(&f, run);
+            assert_eq!(stopped.status.code(), Some(86), "{stopped:?}");
+        }
+        let before = assert_watch_denial(
+            &f,
+            run,
+            approval::STRUCTURAL_DECISION_OP,
+            checkpointed,
+            "cancelled",
+        );
+        let watch = stage_7d_command(&f, &["lang", "watch", run])
+            .spawn()
+            .unwrap();
+        let output = wait_for_watch(watch);
+        assert!(output.status.success());
+        let human = String::from_utf8(output.stdout).unwrap();
+        assert!(human.contains("\nStatus: cancelled\n"));
+        assert!(human.contains("\nRun reached terminal state `cancelled`.\n"));
+        assert_eq!(f.json(&["watch", run], 0, None), before);
+    }
+    assert_eq!(f.json(&["resume", run], 0, None)["status"], "cancelled");
+}
+
+fn denial_receipt(f: &Fixture, paused: &Value) -> Value {
+    let preimage = fixture_jcs(
+        &paused["pending_decisions"][0]["choice_preimages"]["no"]["canonical_jcs_object"],
+    );
+    json!({
+        "schema": "afl/signed-decision@3",
+        "canonical_preimage_jcs": preimage,
+        "signatures": [{"signer": APPROVER, "signature": sign(&f.approver, preimage.as_bytes())}],
+    })
+}
+
+fn interrupt_after_decision_checkpoint(f: &Fixture, run: &str) -> Output {
+    stage_7d_command(f, &Fixture::argv(&["resume", run]))
+        .env("AF_TEST_AFL_INTERRUPT_AT_COMMIT", "fk1:allow")
+        .output()
+        .unwrap()
+}
+
+fn assert_watch_denial(
+    f: &Fixture,
+    run: &str,
+    op_id: &str,
+    checkpointed: bool,
+    status: &str,
+) -> Value {
+    use afl_engine::storage::DecisionDisposition;
+
+    let store = Store::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+    let snapshot = store.inspect_run(run).unwrap().unwrap();
+    let [decision] = snapshot.decisions.as_slice() else {
+        panic!("expected one decision, got {:?}", snapshot.decisions);
+    };
+    assert_eq!(decision.op_id, op_id);
+    assert_eq!(decision.status, DecisionDisposition::Denied);
+    let checkpoint = store.checkpoint(run, &decision.frame).unwrap();
+    assert_eq!(checkpoint.is_some(), checkpointed);
+    assert!(store.checkpoint(run, &terminal_frame()).unwrap().is_none());
+    let json = f.json(&["watch", run], 0, None);
+    assert_eq!(json["schema"], "afl/watch@1");
+    assert_eq!(json["status"], status);
+    assert_eq!(json["snapshot"], serde_json::to_value(snapshot).unwrap());
+    json
+}
+
+fn wait_for_watch(mut watch: Child) -> Output {
+    use std::time::{Duration, Instant};
+
     let deadline = Instant::now() + Duration::from_secs(5);
     while watch.try_wait().unwrap().is_none() {
         if Instant::now() >= deadline {
             watch.kill().unwrap();
             watch.wait().unwrap();
-            panic!("watch did not exit after the durable denial");
+            panic!("watch did not exit after the run reached a terminal state");
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let output = watch.wait_with_output().unwrap();
-    assert!(output.status.success());
-    let human = String::from_utf8(output.stdout).unwrap();
-    assert!(human.contains("\nStatus: cancelled\n"));
-    assert!(human.contains("\nRun reached terminal state `cancelled`.\n"));
-    assert!(store.checkpoint(run, &terminal_frame()).unwrap().is_none());
+    watch.wait_with_output().unwrap()
 }
 
 #[test]
