@@ -517,6 +517,11 @@ AF_FOCUSED_TEST_EVIDENCE=1 python3 scripts/nextest-gate.py --workspace --locked 
 That manual invocation has no AF Snapshot or kernel confinement receipt. The existing
 nextest JUnit and filter files remain available in their normal output locations.
 
+The offline AFL trust cases run through the production CLI on hosts without a machine anchor.
+On provisioned hosts the CLI tests assert machine-anchor precedence. The `lang::trust::tests`
+cases run the complete owner-anchor assertions on either host through the unit-test executable
+with a private admission file, including the unsigned trust scaffold refusal.
+
 Native `execute` explicitly passes `--build-scope plan`: every selected variant compiles before
 the first successful build-stage receipt. Independent hosted `run` defaults to
 `--build-scope class`: functional, e2e and uix compile the default workspace inventory only,

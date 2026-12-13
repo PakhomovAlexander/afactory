@@ -1,1 +1,2 @@
 - Validate formatting, Task policy and contract inventory before the local Task build. Add focused configuration checks and bounded test execution evidence.
+- Exercise AFL machine-anchor precedence on provisioned hosts and run owner-anchor tests in isolated fixtures.

@@ -9,6 +9,9 @@ use std::{
 use afl_ir::trust::{RepositoryCapture, TrustAnchor, VerifiedTrust};
 use serde::Deserialize;
 
+#[cfg(test)]
+mod tests;
+
 const HOST_ADMISSION: &str = "/etc/af/host-admission.toml";
 
 #[derive(Default, Deserialize)]
@@ -79,6 +82,10 @@ fn now_ms() -> i64 {
 }
 
 fn load_host() -> Result<Host, String> {
+    #[cfg(test)]
+    if let Some(path) = std::env::var_os("AF_TEST_AFL_HOST_FILE") {
+        return toml::from_str(&read(Path::new(&path))?).map_err(|error| error.to_string());
+    }
     let path = match fs::canonicalize(HOST_ADMISSION) {
         Ok(path) => path,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Host::default()),
