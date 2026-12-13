@@ -588,9 +588,19 @@ def audit_task_policy(root=ROOT):
                               'reviewers', 'allow_targeted_repairs'}
                 or type(review['generation']) is not int or review['generation'] != 2
                 or any(type(review[field]) is not int for field in ('clean_rounds', 'max_rounds'))
-                or not 1 <= review['clean_rounds'] <= review['max_rounds']
-                or not isinstance(review['reviewers'], dict) or not review['reviewers']):
+                or not 1 <= review['clean_rounds'] <= review['max_rounds'] <= 16
+                or not isinstance(review['reviewers'], dict)
+                or not 1 <= len(review['reviewers']) <= 64):
             raise ValueError(f'{name}: invalid review settings')
+        # Match the catalog enums and the native ReviewTaskPolicy reviewer name rules.
+        if review['gate'] not in ('minor', 'major', 'blocker'):
+            raise ValueError(f'{name}: invalid review.gate (expected minor, major or blocker)')
+        for reviewer, role in review['reviewers'].items():
+            if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', reviewer)
+                    or reviewer in ('source', 'base', 'subject', 'history', 'checks')):
+                raise ValueError(f'{name}: invalid review.reviewers name')
+            if role not in ('required', 'advisory'):
+                raise ValueError(f'{name}: invalid review.reviewers role (expected required or advisory)')
         packages, providers = value.get('packages'), value.get('providers')
         if (not isinstance(packages, dict) or not packages or not isinstance(providers, dict)
                 or any(p not in packages or not isinstance(v, str) or not v.strip()

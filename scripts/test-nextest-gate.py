@@ -251,6 +251,73 @@ def check_full_route(repo, base, env, before):
           'single execution, external reports and sealed source preserved')
 
 
+def check_chunked_evidence(repo, base, env):
+    # Stand in only for the nextest child. The real wrapper expands the filter file,
+    # reads the private JUnit and writes the retained diagnostic lines.
+    tools = base / 'evidence-tools'
+    tools.mkdir()
+    cargo = tools / 'cargo'
+    cargo.write_text(NL.join([
+        f'#!{sys.executable}',
+        'import json, os, pathlib, sys, xml.etree.ElementTree as ET',
+        'count = int(os.environ["FIXTURE_CASES"])',
+        'config = pathlib.Path(sys.argv[-1].removeprefix("af-gate:"))',
+        'config.with_name("argv.json").write_text(json.dumps(sys.argv))',
+        'junit = config.parent / "store/ci/junit.xml"',
+        'junit.parent.mkdir(parents=True)',
+        'suite = ET.Element("testsuite", name="af::it")',
+        'for index in range(count):',
+        '    case = ET.SubElement(suite, "testcase", classname="af::it",',
+        '                         name=f"module::test_case_{index:04d}")',
+        '    if index == count - 2: ET.SubElement(case, "skipped")',
+        'ET.ElementTree(suite).write(junit)',
+        'print(f"Starting {count} tests across 1 binary (17 tests skipped)", file=sys.stderr)',
+        '',
+    ]))
+    cargo.chmod(0o755)
+    snapshot = 'sha256:' + 'b' * 64
+    for count in (2349, 399):
+        names = [f'module::test_case_{index:04d}' for index in range(count)]
+        expression = 'binary_id(=af::it) & test(/^(' + '|'.join(names) + ')$/)'
+        assert len(expression) > 8192
+        filter_file = base / f'filter-{count}.txt'
+        filter_file.write_text(expression)
+        target = base / f'evidence-{count}'
+        result = subprocess.run(
+            [sys.executable, 'scripts/nextest-gate.py', '--workspace', '--locked', '--profile',
+             'ci', '--no-tests', 'fail', '--filterset-file', str(filter_file)],
+            cwd=repo, env=dict(env, PATH=str(tools) + os.pathsep + env['PATH'],
+                               AF_GATE_NEXTEST_TARGET=str(target), FIXTURE_CASES=str(count),
+                               AF_FOCUSED_TEST_EVIDENCE='1', AF_CHECK_SOURCE_SNAPSHOT=snapshot),
+            capture_output=True, text=True, timeout=20)
+        assert result.returncode == 0, result.stderr
+        lines = [line for line in result.stdout.splitlines()
+                 if line.startswith(('test evidence ', 'test-evidence-chunk '))]
+        assert max(map(len, lines)) < 8192
+        assert sum(map(len, lines)) < 1024 * 1024
+        row = json.loads(lines[0].removeprefix('test evidence '))
+        chunks = [json.loads(line.removeprefix('test-evidence-chunk ')) for line in lines[1:]]
+        argv_chunks = [chunk for chunk in chunks if 'argv_json' in chunk]
+        case_chunks = [chunk for chunk in chunks if 'cases' in chunk]
+        for key, group in [('argv_chunks', argv_chunks), ('case_chunks', case_chunks)]:
+            assert row[key] > 1
+            assert [chunk['index'] for chunk in group] == list(range(row[key]))
+        argv_json = ''.join(chunk['argv_json'] for chunk in argv_chunks)
+        child_argv, = target.glob('nextest-reports/*/argv.json')
+        assert json.loads(argv_json) == ['cargo', *json.loads(child_argv.read_text())[1:]]
+        assert expression in json.loads(argv_json)
+        assert row['argv_sha256'] == hashlib.sha256(argv_json.encode()).hexdigest()
+        assert row['snapshot_id'] == snapshot and row['exit_code'] == 0
+        assert row['selected'] == count and row['filtered_or_ignored'] == 17
+        assert row['counts'] == dict(passed=count - 1, skipped=1, failed=0)
+        assert row['selected_without_case'] == 0 and row['assertions'] == 'unobserved'
+        assert not row['names_truncated'] and not row['argv_truncated']
+        assert [case for chunk in case_chunks for case in chunk['cases']] == [
+            ['af::it', name, 'skipped' if index == count - 2 else 'passed']
+            for index, name in enumerate(names)]
+    print('PASS: bounded retained evidence reconstructs exact class argv and all 2349 + 399 case rows')
+
+
 def main():
     check_rerun_bounds()
     with tempfile.TemporaryDirectory(prefix='af gate space " ') as tmp:
@@ -500,6 +567,7 @@ def main():
                 assert row['counts'][outcome] == 1 and row['filtered_or_ignored'] > 0, row
                 assert row['cases'] == [['af-runtime', name, outcome]], row
                 assert row['selected_without_case'] == 0, row
+        check_chunked_evidence(repo, base, env)
         print('PASS: exact native probe recipe executes on sealed and writable sources; '
               'gate-owned JUnit records execution; failed proof runs once; obsolete selection fails')
 

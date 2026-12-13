@@ -5,6 +5,7 @@ import importlib.util
 import itertools
 import json
 import os
+import re
 import shutil
 import stat
 from pathlib import Path
@@ -2072,6 +2073,36 @@ class Metrics(unittest.TestCase):
 
 
 class TaskGateConfig(unittest.TestCase):
+    def test_policy_checks_review_settings_in_both_catalogs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            copy_task_policy_sources(root)
+            for relative in ('.af/task-catalog.toml',
+                             'fixtures/issue-workflows/replacement-catalog.toml'):
+                path = root / relative
+                original = path.read_text()
+                for old, new, diagnostic in (
+                    ('"gate" = "major"', '"gate" = "invalid"', r'review\.gate'),
+                    ('"gate" = "major"', '"gate" = []', r'review\.gate'),
+                    ('"bugs" = "advisory"', '"bugs" = "optional"', r'review\.reviewers role'),
+                    ('"bugs" = "advisory"', '"bugs" = true', r'review\.reviewers role'),
+                    ('"bugs" = "advisory"', '"source" = "advisory"', r'review\.reviewers name'),
+                    ('"max_rounds" = 2', '"max_rounds" = 17', 'review settings'),
+                    ('"clean_rounds" = 1', '"clean_rounds" = true', 'review settings'),
+                    ('"generation" = 2', '"extra" = 2', 'review settings'),
+                ):
+                    with self.subTest(catalog=relative, replacement=new):
+                        self.assertIn(old, original)
+                        path.write_text(original.replace(old, new, 1))
+                        expected = rf'{re.escape(path.name)}: invalid {diagnostic}'
+                        with self.assertRaisesRegex(ValueError, expected):
+                            tc.audit_task_policy(root)
+                for gate in ('minor', 'major', 'blocker'):
+                    path.write_text(original.replace('"gate" = "major"', f'"gate" = "{gate}"')
+                                    .replace('"bugs" = "advisory"', '"bugs" = "required"'))
+                    tc.audit_task_policy(root)
+                path.write_text(original)
+
     def test_policy_parity_allows_operator_bindings_and_refuses_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2198,6 +2229,9 @@ class TaskGateConfig(unittest.TestCase):
             shutil.copyfile(ROOT / 'scripts/test-classes.py', scripts / 'real-test-classes.py')
             (root / '.config').mkdir()
             copy_catalog_sources(root)
+            copy_task_policy_sources(root)
+            shutil.copytree(ROOT / 'scripts/performance/perflab/_vendor',
+                            scripts / 'performance/perflab/_vendor')
             tc.write(root / '.config/test-quarantine.json', EMPTY_QUARANTINE)
             tc.write(root / '.config/task-gate.json', {
                 'schema': 'af.task-gate/1',
@@ -2234,7 +2268,7 @@ class TaskGateConfig(unittest.TestCase):
             (scripts / 'test-classes.py').write_text(
                 'import json, pathlib, subprocess, sys\n'
                 'cmd = sys.argv[1]\n'
-                'if cmd in ("plan", "task-gate", "non-rust-only"):\n'
+                'if cmd in ("plan", "task-gate", "non-rust-only", "policy"):\n'
                 '    raise SystemExit(subprocess.call([sys.executable, "scripts/real-test-classes.py", *sys.argv[1:]]))\n'
                 'if cmd == "execute":\n'
                 '    plan = json.loads(pathlib.Path(sys.argv[sys.argv.index("--plan") + 1]).read_text())\n'
@@ -2331,6 +2365,18 @@ class TaskGateConfig(unittest.TestCase):
             failed, labels = run_task(FAIL_INVENTORY='1')
             self.assertNotEqual(failed.returncode, 0)
             self.assertEqual(labels, ['fmt', 'test-catalog', 'task-policy', 'contract-inventory'])
+            staged = root / 'fixtures/issue-workflows/replacement-catalog.toml'
+            original = staged.read_text()
+            staged.write_text(original.replace('"gate" = "major"', '"gate" = "invalid"'))
+            failed, labels = run_task()
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn('replacement-catalog.toml: invalid review.gate', failed.stderr)
+            self.assertEqual(labels, ['fmt', 'test-catalog', 'task-policy'])
+            failed = subprocess.run(['make', 'check-config'], cwd=root, env=base_env,
+                                    capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn('replacement-catalog.toml: invalid review.gate', failed.stderr)
+            staged.write_text(original)
             for scope, overrides in (
                 (config_scope, ()),
                 ({'AF_CHECK_CHANGED_FILES_LIST': 'docs/ordinary.md'}, ()),

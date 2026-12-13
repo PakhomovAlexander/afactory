@@ -502,12 +502,22 @@ confinement evidence when available. In `af task show TASK_ID --json`, the check
 its `receipt_id`. In the Task Store, that receipt's `payload.checks` map names each check result,
 which in turn names its `stdout` and `stderr` blobs. The Store places each object beneath
 `cas/objects/<first two hex digits>/<remaining hex digits>`.
-The lines identify the source Snapshot when AF supplies
-it, argv (or its digest when the argv exceeds the bound), the underlying exit, harness case
-names and outcomes, and nextest's observed selection counts where available. A missing report,
-an empty selection, a truncated case list, and a successful harness return carry different
-evidence. Test bodies that return early can still report harness success. Assertion execution
-remains unobserved. To capture the same observations for a focused nextest run
+Each `test evidence` line identifies the source Snapshot when AF supplies it, the argv and
+its SHA-256 digest, the underlying exit, harness case names and outcomes, and nextest's
+observed selection counts where available. Small records keep `argv` and `cases` inline.
+For a larger record, read the following `test-evidence-chunk` lines in the same stdout blob,
+up to the next `test evidence` line. Reassemble each field in zero-based `index` order:
+
+- When `argv_chunks` is positive, concatenate the decoded `argv_json` strings, verify the
+  UTF-8 bytes against `argv_sha256`, then parse the concatenation as the exact argv array.
+- When `case_chunks` is present, concatenate the chunks' `cases` arrays in order.
+
+Use the advertised chunk counts to detect missing records. The log bounds each line to
+8 KiB, accepts up to 512 KiB of encoded argv JSON, and emits up to 256 case chunks per
+invocation. `argv_truncated` or `names_truncated` marks evidence omitted at a bound.
+The `junit` state and `selected_without_case` distinguish missing reports and unobserved
+cases from an empty selection. Test bodies that return early can still report harness
+success. Assertion execution remains unobserved. To capture the same observations for a focused nextest run
 from a writable checkout, use the wrapper with the exact same selection:
 
 ```sh
