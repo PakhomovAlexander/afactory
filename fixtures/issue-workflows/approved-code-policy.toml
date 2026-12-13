@@ -98,8 +98,8 @@ build_wall_ms = 2400000
 # crates rebuild; the layer itself is untouched.
 clone_when_busy = true
 # Eviction bound: a directory above it is removed after the check, whose result stands (R5).
-max_bytes = 17179869184
-# The only bound that ends a running check: a disk safety, twice the eviction bound.
+max_bytes = 25769803776
+# The only bound that ends a running check is the 32 GiB disk safety limit.
 hard_max_bytes = 34359738368
 
 # ADR-0132. The release build, cold, three
