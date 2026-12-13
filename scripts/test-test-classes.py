@@ -53,7 +53,7 @@ def copy_catalog_sources(root):
     shutil.copyfile(ROOT / 'rust-toolchain.toml', root / 'rust-toolchain.toml')
 
 
-def copy_task_policy_sources(root):
+def copy_task_policy_sources(root, *, copy_schemas=True):
     for name in ('.af/code-policy.toml', '.af/report-policy.toml', '.af/task-catalog.toml',
                  'fixtures/issue-workflows/approved-code-policy.toml',
                  'fixtures/issue-workflows/approved-report-policy.toml',
@@ -61,6 +61,8 @@ def copy_task_policy_sources(root):
                  'schemas/code-task-policy-v1.json', 'schemas/task-catalog-v2.json',
                  'schemas/task-primitives-v1.json', 'schemas/task-provider-contracts-v1.json',
                  'schemas/task-planner-settings-v1.json'):
+        if not copy_schemas and name.startswith('schemas/'):
+            continue
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, path)
@@ -1026,7 +1028,7 @@ if mode == 'malformed':
             shutil.copytree(ROOT / 'scripts', root / 'scripts')
             for directory in ('.config', 'schemas', '.github'):
                 shutil.copytree(ROOT / directory, root / directory)
-            copy_task_policy_sources(root)
+            copy_task_policy_sources(root, copy_schemas=False)
             # AF snapshots are read-only; this disposable fixture rewrites copied files.
             for path in root.rglob('*'):
                 if path.is_file() and not path.is_symlink():
