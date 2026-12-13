@@ -15,7 +15,7 @@ use afl_ir::value::ArtifactRef;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{ProviderAdapter, digest, refused};
+use super::{ProviderAdapter, digest, refused, with_observed_usage};
 use crate::lang::{
     config::{BudgetEnforcement, Provider},
     lifecycle::{
@@ -190,58 +190,47 @@ impl Configuration {
             json!(format!("Context artifacts source_tree and prior_diff:\n{source}")),
             json!("Call git.apply_patch by returning a single incremental unified diff in patch. Use the supplied source_tree as the base and edit only the listed paths."),
         ]);
-        let (proposal, patch_usage) = adapter.turn(
-            call,
-            arguments.clone(),
-            deadline,
-            output,
-            Some(&action_schema(&["patch"])),
-        )?;
-        let patch = proposal["patch"].as_str().ok_or(Error::InvalidResult)?;
-        let (tree_ref, patch_ref) =
-            repository.implementer_patch(input.base_tree_ref, patch.as_bytes(), deadline, call)?;
+        let mut observed = None;
+        let result = (|| {
+            let mut turn = |arguments, schema: Option<&Value>| {
+                collect_turn_usage(
+                    &mut observed,
+                    adapter.turn(call, arguments, deadline, output, schema),
+                )
+            };
+            let proposal = turn(arguments.clone(), Some(&action_schema(&["patch"])))?;
+            let patch = proposal["patch"].as_str().ok_or(Error::InvalidResult)?;
+            let (tree_ref, patch_ref) = repository.implementer_patch(
+                input.base_tree_ref,
+                patch.as_bytes(),
+                deadline,
+                call,
+            )?;
 
-        arguments["context"]["include"] = json!([format!(
-            "git.apply_patch returned {}. Call exec.run by returning that exact tree_ref and the task profile.",
-            json!({"tree_ref": tree_ref, "patch_ref": patch_ref})
-        )]);
-        let (check, check_usage) = adapter.turn(
-            call,
-            arguments.clone(),
-            deadline,
-            output,
-            Some(&action_schema(&["tree_ref", "profile"])),
-        )?;
-        if check != json!({"tree_ref": tree_ref, "profile": PROFILE}) {
-            return Err(Error::PermitDenied.into());
-        }
-        let result = repository.check(&tree_ref, PROFILE, deadline, call)?;
+            arguments["context"]["include"] = json!([format!(
+                "git.apply_patch returned {}. Call exec.run by returning that exact tree_ref and the task profile.",
+                json!({"tree_ref": tree_ref, "patch_ref": patch_ref})
+            )]);
+            let check = turn(
+                arguments.clone(),
+                Some(&action_schema(&["tree_ref", "profile"])),
+            )?;
+            if check != json!({"tree_ref": tree_ref, "profile": PROFILE}) {
+                return Err(Error::PermitDenied.into());
+            }
+            let result = repository.check(&tree_ref, PROFILE, deadline, call)?;
 
-        let candidate = json!({"patch_ref": patch_ref});
-        arguments["context"]["include"] = json!([format!(
-            "exec.run returned {result}. Return the PatchCandidate {candidate}."
-        )]);
-        let (reply, reply_usage) = adapter.turn(call, arguments, deadline, output, None)?;
-        if reply != candidate {
-            return Err(Error::InvalidResult.into());
-        }
-        let usage = [patch_usage, check_usage, reply_usage]
-            .into_iter()
-            .try_fold(
-                Allowance {
-                    cost_microusd: 0,
-                    tokens: 0,
-                },
-                |total, turn| {
-                    let turn = turn?;
-                    Some(Allowance {
-                        cost_microusd: total.cost_microusd.checked_add(turn.cost_microusd)?,
-                        tokens: total.tokens.checked_add(turn.tokens)?,
-                    })
-                },
-            )
-            .ok_or(storage::Error::Budget)?;
-        Ok((reply, Some(usage)))
+            let candidate = json!({"patch_ref": patch_ref});
+            arguments["context"]["include"] = json!([format!(
+                "exec.run returned {result}. Return the PatchCandidate {candidate}."
+            )]);
+            let reply = turn(arguments, None)?;
+            if reply != candidate {
+                return Err(Error::InvalidResult.into());
+            }
+            Ok(reply)
+        })();
+        with_observed_usage(result, observed)
     }
 
     fn requirements(&self, value: &str, limit: usize) -> Result<String, Error> {
@@ -281,4 +270,66 @@ fn action_schema(fields: &[&str]) -> Value {
         .map(|&name| (name.to_owned(), json!({"type": "string"})))
         .collect();
     json!({"type": "object", "required": fields, "additionalProperties": false, "properties": properties})
+}
+
+fn collect_turn_usage(
+    total: &mut Option<Allowance>,
+    outcome: reducer::Result<(Value, Option<Allowance>)>,
+) -> reducer::Result<Value> {
+    let (result, usage) = match outcome {
+        Ok((value, Some(usage))) => (Ok(value), usage),
+        Ok((_, None)) => return Err(storage::Error::Budget.into()),
+        Err(reducer::Error::ObservedProviderUsage { source, usage }) => (Err(*source), usage),
+        Err(error) => return Err(error),
+    };
+    let usage = if let Some(prior) = total {
+        Allowance {
+            cost_microusd: prior
+                .cost_microusd
+                .checked_add(usage.cost_microusd)
+                .ok_or(storage::Error::Budget)?,
+            tokens: prior
+                .tokens
+                .checked_add(usage.tokens)
+                .ok_or(storage::Error::Budget)?,
+        }
+    } else {
+        usage
+    };
+    *total = Some(usage);
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn collects_observed_usage_through_a_rejected_later_turn() {
+    let first = Allowance {
+        cost_microusd: 148,
+        tokens: 52,
+    };
+    let second = Allowance {
+        cost_microusd: 72,
+        tokens: 24,
+    };
+    let mut total = None;
+    collect_turn_usage(&mut total, Ok((json!({}), Some(first)))).unwrap();
+    let error = collect_turn_usage(
+        &mut total,
+        Err(reducer::Error::ObservedProviderUsage {
+            source: Box::new(Error::InvalidResult.into()),
+            usage: second,
+        }),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        reducer::Error::Connector(Error::InvalidResult)
+    ));
+    assert_eq!(
+        total,
+        Some(Allowance {
+            cost_microusd: 220,
+            tokens: 76
+        })
+    );
 }

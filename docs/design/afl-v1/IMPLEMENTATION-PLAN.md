@@ -121,6 +121,19 @@ native prompt mode in a separate process under the connector's network-denied
 sandbox. A private stdio relay admits one native chat-completions request at
 the configured address and path. The host applies the output token cap,
 authenticates the request and returns the bounded response to the CLI.
+The host renders declared read-only memory from the snapshots captured before
+the attempt reservation. Those snapshots can supply the entire context. The
+host applies the configured request byte ceiling before signing the CLI
+inference permit and sending the prompt.
+
+The shared Codex and Pi routes also check the complete rendered request before
+signing. They count serialized UTF-8 bytes against both the request byte ceiling
+and the reserved input token allowance, including memory and output schema
+instructions. Both the shared model routes and the direct CLI retain observed
+cost and tokens in `afl/store@29` when a valid usage receipt accompanies a
+rejected result. The multi-turn Codex implementer keeps the observed total
+through each turn. An unresolved attempt keeps at least its original
+reservation in the budget ledger.
 
 The root-controlled provider declaration uses `kimi_cli.binding` for the backend,
 selector, effort and pricing. Set the harness executable and digest to the Node

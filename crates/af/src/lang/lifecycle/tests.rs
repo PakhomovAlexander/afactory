@@ -1669,6 +1669,16 @@ workflow unavailable {
         })
     }
 
+    const MODEL_CONTEXT_TOKENS: u64 = 1024;
+    const MODEL_ATTEMPT_TOKENS: u64 = MODEL_CONTEXT_TOKENS + 20;
+
+    fn model_workflow(source: &str) -> String {
+        source.replace(
+            "max_tokens: 100",
+            &format!("max_tokens: {MODEL_CONTEXT_TOKENS}"),
+        )
+    }
+
     fn configure(f: &Fixture, backend: &str) -> UnixListener {
         write_fixture_host(f, backend, None);
         fixture_listener(f)
@@ -1739,6 +1749,11 @@ credential_ref = "fixture://afl"
             "fixture-model"
         };
         let alias = if pi { "pi_kimi" } else { "fixture" };
+        let token_ceiling = if codex || pi {
+            MODEL_ATTEMPT_TOKENS
+        } else {
+            120
+        };
         let mut env = env.replace("FIXTURE_BACKEND", backend);
         if codex || pi {
             env = env
@@ -1752,7 +1767,7 @@ credential_ref = "fixture://afl"
         let mut configuration = json!({
             "execution": {
                 "clock": {"max_slew_ppm": 100500, "utc_error_ms": 20},
-                "run_ceiling": {"cost_microusd": 250000, "tokens": 120},
+                "run_ceiling": {"cost_microusd": 250000, "tokens": token_ceiling},
                 "connectors": {
                     READ: descriptor(f, READ, "read_only", &json!({
                         "type":"object", "additionalProperties":false,
@@ -1791,7 +1806,7 @@ credential_ref = "fixture://afl"
                                 "required":["blockers","summary"],
                                 "properties":{"blockers":{"type":"integer"},"summary":{"type":"string"}}
                             }),
-                            json!({"cost_microusd":250000, "tokens":120})),
+                            json!({"cost_microusd":250000, "tokens":token_ceiling})),
                         "environment_digest": digest(env.as_bytes()),
                         "endpoint": {"hostname":"fixture.invalid","address":"127.0.0.1","port":443,"path":"/inference"},
                         "credential_ref":"fixture://afl",
@@ -2400,7 +2415,7 @@ workflow review_fixture {
             );
             workflow = workflow.replace(
                 declaration,
-                &declaration.replace("max_tokens: 1", "max_tokens: 100"),
+                &declaration.replace("max_tokens: 1", "max_tokens: 2048"),
             );
         }
         if !can_confine() {
@@ -2442,10 +2457,10 @@ workflow review_fixture {
         let host = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
         let mut host: Value = toml::from_str(&host).unwrap();
         let execution = &mut host["execution"];
-        execution["run_ceiling"] = json!({"cost_microusd": 1_000_000, "tokens": 1000});
+        execution["run_ceiling"] = json!({"cost_microusd": 1_000_000, "tokens": 15_000});
         let route = &mut execution["providers"]["pi_kimi"];
         route["environment_digest"] = json!(digest(env.as_bytes()));
-        route["harness"]["ceiling"]["cost_microusd"] = json!(125000);
+        route["harness"]["ceiling"] = json!({"cost_microusd": 125000, "tokens": 2068});
         route["pi"]
             .as_object_mut()
             .unwrap()
@@ -3473,7 +3488,7 @@ workflow unavailable {
     }
 
     fn pi_workflow() -> String {
-        PROVIDER_WORKFLOW.replace(
+        model_workflow(PROVIDER_WORKFLOW).replace(
             "provider: env.fixture",
             "provider: env.pi_kimi\n    model: \"kimi-for-coding\"",
         )
@@ -3512,6 +3527,16 @@ workflow unavailable {
     #[test]
     fn pi_native_turn_requires_final_usage_and_terminal_marker() {
         let reply = pi_completion();
+        let malformed = reply.replace("\"content\":", "\"other\":");
+        assert!(af_runner_pi::kimi::completed(malformed.as_bytes()).is_none());
+        let (value, usage) =
+            af_runner_pi::kimi::completed_with_usage(malformed.as_bytes()).unwrap();
+        assert!(value.is_none());
+        assert_eq!(usage.tokens(), Some(52));
+        let limited = reply.replace("\"stop\"", "\"length\"");
+        let (value, usage) = af_runner_pi::kimi::completed_with_usage(limited.as_bytes()).unwrap();
+        assert!(value.is_none());
+        assert_eq!(usage.tokens(), Some(52));
         let (value, usage) = af_runner_pi::kimi::completed(reply.as_bytes()).unwrap();
         assert_eq!(value, json!({"blockers":7,"summary":"Pi fixture"}));
         assert_eq!(
@@ -3575,8 +3600,8 @@ workflow unavailable {
                 "workflow unavailable {\n  inputs { diff: ArtifactRef }",
             )
             .replace(
-                "max_tokens: 100",
-                "mounts: { diff_patch: in.diff }, max_tokens: 100",
+                "max_tokens:",
+                "mounts: { diff_patch: in.diff }, max_tokens:",
             );
         let source = if include_text {
             source
@@ -3611,7 +3636,7 @@ workflow unavailable {
             let saved = attempt(&f, run);
             assert_eq!(
                 (saved.0, saved.1, saved.2, &saved.4),
-                (1, 250000, 120, &None)
+                (1, 250000, MODEL_ATTEMPT_TOKENS as i64, &None)
             );
             f.json(&["resume", run], 3, None);
             assert_eq!(attempt(&f, run), saved);
@@ -3911,7 +3936,7 @@ workflow unavailable {
         let f = Fixture::new();
         let listener = configure(&f, "codex-personal");
         f.write("inputs.json", "{}");
-        let pin = f.pin(PROVIDER_WORKFLOW, true);
+        let pin = f.pin(&model_workflow(PROVIDER_WORKFLOW), true);
         let challenge = f.requester_challenge(&pin);
         let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
         let preimage: Value = serde_json::from_str(canonical).unwrap();
@@ -3931,7 +3956,7 @@ workflow unavailable {
             let saved = attempt(&f, run);
             assert_eq!(
                 (saved.0, saved.1, saved.2, &saved.4),
-                (1, 250000, 120, &None)
+                (1, 250000, MODEL_ATTEMPT_TOKENS as i64, &None)
             );
             f.json(&["resume", run], 3, None);
             assert_eq!(attempt(&f, run), saved);
@@ -4005,8 +4030,109 @@ workflow unavailable {
     }
 
     #[test]
+    fn signed_codex_bounds_and_bills_memory_only_requests() {
+        for mode in ["too-large", "accepted", "overreported"] {
+            let f = Fixture::new();
+            let listener = configure(&f, "codex-personal");
+            f.write("inputs.json", "{}");
+            let source = model_workflow(PROVIDER_WORKFLOW)
+                .replace(
+                    "  agent worker {",
+                    r#"  memory notes : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  agent worker {"#,
+                )
+                .replace(
+                    "    read_only: true",
+                    "    read_only: true\n    memory: [notes]",
+                )
+                .replace("include: [\"fixture prompt\"]", "include: []");
+            let source = if mode == "too-large" {
+                // The rendered request with memory exceeds this token limit and
+                // remains inside the configured 4096-byte transport limit.
+                source.replace("max_tokens: 1024", "max_tokens: 550")
+            } else {
+                source
+            };
+            let pin = f.pin(&source, true);
+            let challenge = f.requester_challenge(&pin);
+            let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+            let preimage: Value = serde_json::from_str(canonical).unwrap();
+            let run = preimage["run"]["run_id"].as_str().unwrap();
+            let proof = sign(&f.starter, canonical.as_bytes());
+            let start = Fixture::signed_args(&pin, &challenge, &proof);
+            if mode == "too-large" || !can_confine() {
+                if mode != "too-large" {
+                    assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+                }
+                let failed = f.json(&start, 3, None);
+                let error = failed["error"].as_str().unwrap();
+                if mode == "too-large" {
+                    assert!(error.contains("pinned run reservation"), "{failed}");
+                } else {
+                    assert!(error.contains("no confirmed outcome"), "{failed}");
+                }
+                assert!(
+                    matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+                );
+                continue;
+            }
+            let service = std::thread::spawn(move || {
+                fixture_reply(listener, |_| {
+                    let reply = codex_completion();
+                    Some(if mode == "overreported" {
+                        reply
+                            .replace("\"input_tokens\":36", "\"input_tokens\":1100")
+                            .replace("\"total_tokens\":52", "\"total_tokens\":1116")
+                    } else {
+                        reply
+                    })
+                })
+            });
+            f.json(&start, if mode == "overreported" { 3 } else { 0 }, None);
+            let request = service.join().unwrap().unwrap();
+            let messages = request["input"].as_array().unwrap();
+            assert_eq!(messages.len(), 1);
+            assert!(
+                messages[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Read-only memory notes (key_value, min_trust=TaskOutput)")
+            );
+            let saved = attempt(&f, run);
+            if mode == "overreported" {
+                assert_eq!(
+                    (saved.0, saved.1, saved.2, saved.4),
+                    (1, 250000, 1116, None)
+                );
+                let db =
+                    rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+                let observed: String = db
+                    .query_row(
+                        "SELECT provider_failure_usage FROM operation_attempts WHERE run_id = ?1",
+                        [run],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&observed).unwrap(),
+                    json!({"cost_microusd":2276,"tokens":1116})
+                );
+            } else {
+                assert_eq!((saved.0, saved.1, saved.2), (1, 148, 52));
+            }
+        }
+    }
+
+    #[test]
     fn signed_codex_interrupt_keeps_the_launched_reservation() {
-        signed_interrupt("codex-personal", PROVIDER_WORKFLOW, "fixture-model");
+        signed_interrupt(
+            "codex-personal",
+            &model_workflow(PROVIDER_WORKFLOW),
+            "fixture-model",
+        );
     }
 
     #[test]
@@ -4070,7 +4196,7 @@ workflow unavailable {
         let saved = attempt(&f, run);
         assert_eq!(
             (saved.0, saved.1, saved.2, &saved.4),
-            (1, 250000, 120, &None)
+            (1, 250000, MODEL_ATTEMPT_TOKENS as i64, &None)
         );
         f.json(&["resume", run], 3, None);
         assert_eq!(attempt(&f, run), saved);

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AFL\0");
-const VERSION: i32 = 28;
+const VERSION: i32 = 29;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DECISIONS: &str = "CREATE TABLE decisions (
@@ -58,9 +58,13 @@ const OPERATION_ATTEMPTS: &str = "CREATE TABLE operation_attempts (
         run_id TEXT NOT NULL REFERENCES runs,
         cost_microusd INTEGER NOT NULL CHECK (cost_microusd >= 0),
         tokens INTEGER NOT NULL CHECK (tokens >= 0),
-        reserved_cost_microusd INTEGER NOT NULL CHECK (reserved_cost_microusd >= cost_microusd),
-        reserved_tokens INTEGER NOT NULL CHECK (reserved_tokens >= tokens),
+        reserved_cost_microusd INTEGER NOT NULL CHECK (reserved_cost_microusd >= 0 AND
+            (reserved_cost_microusd >= cost_microusd OR provider_failure_usage IS NOT NULL)),
+        reserved_tokens INTEGER NOT NULL CHECK (reserved_tokens >= 0 AND
+            (reserved_tokens >= tokens OR provider_failure_usage IS NOT NULL)),
         launched INTEGER NOT NULL CHECK (launched IN (0, 1)),
+        provider_failure_usage TEXT CHECK (provider_failure_usage IS NULL OR
+            (launched = 1 AND watch_dispatched IS NULL AND json_valid(provider_failure_usage))),
         watch_started_utc_ms INTEGER CHECK (
             watch_started_utc_ms IS NULL OR (watch_started_utc_ms >= 0 AND launched = 1)
         ),
@@ -129,7 +133,7 @@ const EFFECT_RECEIPT_INDEX: &str =
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE store_identity (
-        format TEXT PRIMARY KEY CHECK (format = 'afl/store@28')
+        format TEXT PRIMARY KEY CHECK (format = 'afl/store@29')
     ) STRICT, WITHOUT ROWID",
     "CREATE TABLE runs (
         run_id TEXT PRIMARY KEY CHECK (length(run_id) > 0),
@@ -1181,7 +1185,7 @@ mod compatibility {
         let path = fixture.path().join("store.sqlite");
         drop(Store::create(&path).unwrap());
         let connection = Connection::open(&path).unwrap();
-        connection.pragma_update(None, "user_version", 27).unwrap();
+        connection.pragma_update(None, "user_version", 28).unwrap();
         drop(connection);
         let before = std::fs::read(&path).unwrap();
         assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));

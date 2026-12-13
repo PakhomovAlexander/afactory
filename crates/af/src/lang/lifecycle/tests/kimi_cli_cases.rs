@@ -12,10 +12,15 @@ const PROVIDER: &str = "@std/agent@1.run@1";
 const WORKFLOW: &str = r#"afl 1
 workflow unavailable {
   limits { max_wall: 5m, max_active_wall: 4m, max_cost_usd: 1 }
+  memory review_notes : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
   agent worker {
     provider: env.kimi_cli
     timeout: 30s
     read_only: true
+    memory: [review_notes]
     result_schema: "@std/agent@1/ReviewReport"
   }
   context ctx { include: ["fixture prompt"], max_tokens: 16000, on_overflow: fail }
@@ -64,7 +69,8 @@ assert.deepEqual(Object.keys(request.output_schemas.result.properties).sort(),
 const typed = JSON.stringify({ schema: 'af.worker-reply/1', outputs: { result: [result] } });
 console.log(JSON.stringify({ role: 'assistant', content: '\x60\x60\x60json\n' + typed + '\n\x60\x60\x60' }));
 console.log(JSON.stringify({ role: 'meta', type: 'turn.usage',
-    prompt_tokens: 12, completion_tokens: 8, prompt_cache_hit_tokens: 2 }));
+    prompt_tokens: prompt.includes('fixture-overreported') ? 34000 : 12,
+    completion_tokens: 8, prompt_cache_hit_tokens: 2 }));
 "#;
 
 fn configure_kimi(
@@ -323,14 +329,16 @@ fn signed_kimi_cli_dispatches_native_review_and_preserves_attempts() {
         return;
     };
     let confined = confined_node(&node);
-    for mode in ["success", "malformed", "nonzero", "cancel"] {
+    for mode in ["success", "malformed", "nonzero", "cancel", "overreported"] {
         let f = Fixture::new();
         let (listener, _denied_network_target) = configure_kimi(&f, &node, None);
         f.write("inputs.json", "{}");
-        let pin = f.pin(
-            &WORKFLOW.replace("fixture prompt", &format!("fixture-{mode}")),
-            true,
-        );
+        let source = if mode == "success" {
+            WORKFLOW.replace("include: [\"fixture prompt\"]", "include: []")
+        } else {
+            WORKFLOW.replace("fixture prompt", &format!("fixture-{mode}"))
+        };
+        let pin = f.pin(&source, true);
         if !confined {
             assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
             eprintln!("Kimi CLI coverage unavailable: host confinement refused the probe");
@@ -365,6 +373,8 @@ fn signed_kimi_cli_dispatches_native_review_and_preserves_attempts() {
         assert_eq!(request["model"], "fixture-upstream");
         assert_eq!(request["max_completion_tokens"], 80);
         assert!(!request.to_string().contains("fixture-private-key"));
+        let prompt = request["messages"][0]["content"].as_str().unwrap();
+        assert!(prompt.contains("Read-only memory review_notes (key_value, min_trust=TaskOutput)"));
         let saved = attempt(&f, run);
         assert_eq!(saved.0, 1);
         if mode == "success" {
@@ -376,6 +386,25 @@ fn signed_kimi_cli_dispatches_native_review_and_preserves_attempts() {
             assert!(saved.3.is_none());
             let _ = f.run(&["resume", run], None);
             assert_eq!(attempt(&f, run), saved);
+            let db =
+                rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+            let observed: Option<String> = db
+                .query_row(
+                    "SELECT provider_failure_usage FROM operation_attempts WHERE run_id = ?1",
+                    [run],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let observed = observed.map(|value| serde_json::from_str::<Value>(&value).unwrap());
+            let expected = match mode {
+                "cancel" => None,
+                "overreported" => {
+                    assert_eq!(saved.2, 34008);
+                    Some(json!({"cost_microusd": 68038, "tokens": 34008}))
+                }
+                _ => Some(json!({"cost_microusd": 62, "tokens": 20})),
+            };
+            assert_eq!(observed, expected);
         }
     }
 }

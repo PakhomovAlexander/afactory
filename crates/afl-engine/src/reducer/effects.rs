@@ -464,7 +464,11 @@ impl Reducer {
                 match adapter.dispatch_with_usage(&call, &effect) {
                     Ok(value) => value,
                     Err(source) => {
-                        store.note_unknown(&effect.key)?;
+                        if let Error::ObservedProviderUsage { usage, .. } = &source {
+                            store.record_provider_failure(&effect.key, *usage)?;
+                        } else {
+                            store.note_unknown(&effect.key)?;
+                        }
                         return Err(Error::UncertainDispatch {
                             frame: frame.as_str().into(),
                             source: Box::new(source),
@@ -515,14 +519,20 @@ impl Reducer {
                 (value, None)
             }
         };
-        let bytes = canonical(&value)?;
-        match result(step, value) {
-            Ok(transition) => {
+        let outcome = canonical(&value)
+            .map_err(Error::from)
+            .and_then(|bytes| result(step, value).map(|transition| (bytes, transition)));
+        match outcome {
+            Ok((bytes, transition)) => {
                 store.complete_operation(&effect, bytes, usage)?;
                 Ok(transition)
             }
             Err(err) => {
-                store.note_unknown(&effect.key)?;
+                if let Some(usage) = usage {
+                    store.record_provider_failure(&effect.key, usage)?;
+                } else {
+                    store.note_unknown(&effect.key)?;
+                }
                 Err(err)
             }
         }

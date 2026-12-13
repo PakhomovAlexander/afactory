@@ -54,6 +54,11 @@ pub enum Error {
     UnknownOutcome(String),
     #[error("AFL dispatch at {frame} has no confirmed outcome: {source}")]
     UncertainDispatch { frame: String, source: Box<Error> },
+    #[error("{source}")]
+    ObservedProviderUsage {
+        source: Box<Error>,
+        usage: storage::Allowance,
+    },
     #[error("AFL deadline, cancellation or boot continuity check failed")]
     Deadline,
     #[error(transparent)]

@@ -198,6 +198,7 @@ impl Configuration {
             )?;
         }
 
+        adapter.materialize_memory_context(call, &mut arguments)?;
         let max_output_tokens = adapter.output_tokens(call)?;
         arguments["max_output_tokens"] = json!(max_output_tokens);
         operation.validate_arguments(&arguments)?;
@@ -290,7 +291,7 @@ impl Configuration {
             timeout: deadline.saturating_duration_since(Instant::now()),
             cancellation: call.cancellation,
         };
-        let output = permit.native(&invocation, runtime, |scope| {
+        let (output, success) = permit.native(&invocation, runtime, |scope| {
             run(&mut command, scope, |request| {
                 let body = admitted_body(&request, &endpoint, &staged.upstream_model, input_limit, scope)?;
                 if body.contains(&staged.bearer)
@@ -319,35 +320,48 @@ impl Configuration {
         })?;
 
         let turn = Turn::parse(&output);
-        if turn.auth_rejected
-            || turn.malformed
-            || turn.tool_events
-            || turn
-                .reported_model
-                .as_ref()
-                .is_some_and(|model| model != &staged.upstream_model && model != &staged.alias)
-            || carries_auth_material(&output)
-            || String::from_utf8_lossy(&output).contains(&staged.bearer)
-        {
-            return Err(Error::InvalidResult.into());
-        }
-        let (value, observed) = reply(turn, &schema, &staged.bearer)?;
+        let model_matches = turn
+            .reported_model
+            .as_ref()
+            .is_none_or(|model| model == &staged.upstream_model || model == &staged.alias);
+        let observed = model_matches.then(|| observed_usage(&turn)).flatten();
         let usage = observed
-            .map(|usage| usage.allowance(&self.binding, input_limit, max_output_tokens))
+            .as_ref()
+            .map(|usage| usage.allowance(&self.binding))
             .transpose()?;
-        let value = if let Some(binding) = patch {
-            let diff = value["patch"].as_str().ok_or(Error::InvalidResult)?;
-            let repo = repository.ok_or(Error::PermitDenied)?;
-            let (tree, patch_ref) =
-                repo.implementer_patch(binding.tree, diff.as_bytes(), deadline, call)?;
-            // The workflow owns the pass/fail decision. The broker runs only the declared check.
-            repo.check(&tree, PROFILE, deadline, call)?;
-            json!({"patch_ref": patch_ref})
-        } else {
-            value
-        };
-        operation.validate_result(&value)?;
-        Ok((value, usage))
+        let result = (|| {
+            if !success {
+                return Err(Error::AgentFailed.into());
+            }
+            if !model_matches
+                || turn.auth_rejected
+                || turn.malformed
+                || turn.tool_events
+                || carries_auth_material(&output)
+                || String::from_utf8_lossy(&output).contains(&staged.bearer)
+                || observed.as_ref().is_some_and(|usage| {
+                    usage.prompt_tokens > input_limit
+                        || usage.completion_tokens > u64::from(max_output_tokens)
+                })
+            {
+                return Err(Error::InvalidResult.into());
+            }
+            let value = reply(&turn, &schema, &staged.bearer)?;
+            let value = if let Some(binding) = patch {
+                let diff = value["patch"].as_str().ok_or(Error::InvalidResult)?;
+                let repo = repository.ok_or(Error::PermitDenied)?;
+                let (tree, patch_ref) =
+                    repo.implementer_patch(binding.tree, diff.as_bytes(), deadline, call)?;
+                // The workflow owns the pass/fail decision. The broker runs only the declared check.
+                repo.check(&tree, PROFILE, deadline, call)?;
+                json!({"patch_ref": patch_ref})
+            } else {
+                value
+            };
+            operation.validate_result(&value)?;
+            Ok(value)
+        })();
+        super::with_observed_usage(result, usage)
     }
 }
 
@@ -626,7 +640,7 @@ fn run(
     command: &mut std::process::Command,
     scope: InferenceContext<'_>,
     relay: impl FnOnce(NativeRequest) -> Result<String, Error> + Send,
-) -> Result<Vec<u8>, Error> {
+) -> Result<(Vec<u8>, bool), Error> {
     let (send, receive) = mpsc::channel();
     let execution = run_supervised_duplex_cancellable_until(
         command,
@@ -690,12 +704,15 @@ fn run(
         _ => Error::AgentFailed,
     })?;
     // A launcher refusal can occur after successful spawn. Keep child diagnostics private.
-    if !execution.status.success() && !matches!(&execution.output, Err(Error::AgentDiagnostic(_))) {
+    let success = execution.status.success();
+    if !success
+        && matches!(&execution.output, Err(error) if !matches!(error, Error::AgentDiagnostic(_)))
+    {
         return Err(Error::AgentFailed);
     }
     let output = execution.output?;
     execution.input.map_err(|_| Error::Frame)?;
-    Ok(output)
+    Ok((output, success))
 }
 
 fn sensitive(bytes: &[u8], bearer: &str) -> bool {
@@ -706,7 +723,7 @@ fn sensitive(bytes: &[u8], bearer: &str) -> bool {
             .any(looks_like_credential)
 }
 
-fn reply(turn: Turn, schema: &Value, bearer: &str) -> Result<(Value, Option<Usage>), Error> {
+fn reply(turn: &Turn, schema: &Value, bearer: &str) -> Result<Value, Error> {
     let text = turn.reply.as_deref().ok_or(Error::InvalidResult)?;
     let mut reply: WorkerReply =
         serde_json::from_str(unwrap_json_fence(text)).map_err(|_| Error::InvalidResult)?;
@@ -725,11 +742,14 @@ fn reply(turn: Turn, schema: &Value, bearer: &str) -> Result<(Value, Option<Usag
     {
         return Err(Error::InvalidResult);
     }
-    let usage = match turn.usage_frames.as_slice() {
+    Ok(value)
+}
+
+fn observed_usage(turn: &Turn) -> Option<Usage> {
+    match turn.usage_frames.as_slice() {
         [usage] => serde_json::from_value(usage.clone()).ok(),
         _ => None,
-    };
-    Ok((value, usage))
+    }
 }
 
 #[derive(Deserialize)]
@@ -741,10 +761,7 @@ struct Usage {
 }
 
 impl Usage {
-    fn allowance(self, route: &Route, input: u64, output: u32) -> Result<Allowance, Error> {
-        if self.prompt_tokens > input || self.completion_tokens > u64::from(output) {
-            return Err(Error::InvalidResult);
-        }
+    fn allowance(&self, route: &Route) -> Result<Allowance, Error> {
         Ok(Allowance {
             tokens: self
                 .prompt_tokens
@@ -834,20 +851,16 @@ mod tests {
         let schema = json!({"type":"object", "required":["blockers"], "properties":{"blockers":{"type":"integer"}}});
         let envelope = json!({"schema":"af.worker-reply/1","outputs":{"result":[{"blockers":0}]}});
         let frame = json!({"role":"assistant", "content":format!("\x60\x60\x60json\n{envelope}\n\x60\x60\x60")});
-        let (value, usage) = reply(
-            Turn::parse(frame.to_string().as_bytes()),
-            &schema,
-            "admitted-secret",
-        )
-        .unwrap();
+        let turn = Turn::parse(frame.to_string().as_bytes());
+        let value = reply(&turn, &schema, "admitted-secret").unwrap();
         assert_eq!(value, json!({"blockers":0}));
-        assert!(usage.is_none());
+        assert!(observed_usage(&turn).is_none());
 
         let wrong_port = json!({"role":"assistant", "content":
             r#"{"schema":"af.worker-reply/1","outputs":{"extra":[{"blockers":0}]}}"#});
         assert!(
             reply(
-                Turn::parse(wrong_port.to_string().as_bytes()),
+                &Turn::parse(wrong_port.to_string().as_bytes()),
                 &schema,
                 "admitted-secret"
             )
@@ -871,7 +884,8 @@ mod tests {
                 .unwrap()
                 .extend(usage.as_object().unwrap().clone());
             let turn = Turn::parse(format!("{assistant}\n{frame}").as_bytes());
-            let (_, observed) = reply(turn, &schema, "admitted-secret").unwrap();
+            reply(&turn, &schema, "admitted-secret").unwrap();
+            let observed = observed_usage(&turn);
             assert_eq!(
                 observed.map(|usage| (
                     usage.prompt_tokens,

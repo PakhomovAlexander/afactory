@@ -1253,3 +1253,55 @@ fn provider_usage_settles_once_and_ambiguous_attempt_keeps_its_ceiling() {
     ));
     assert!(store.effect(&third.key).unwrap().is_none());
 }
+
+#[test]
+fn rejected_provider_usage_survives_reopen_and_counts_against_run_budget() {
+    use super::{Allowance, AttemptBudget};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    store.record_run("run-1", &header()).unwrap();
+    let mut request = effect();
+    request.consumer.op_id = "@std/agent@1.run@1".into();
+    let budget = AttemptBudget {
+        attempt: Allowance {
+            cost_microusd: 100,
+            tokens: 10,
+        },
+        run: Allowance {
+            cost_microusd: 200,
+            tokens: 20,
+        },
+    };
+    assert_eq!(
+        store.reserve_operation(&request, budget).unwrap(),
+        Reservation::Send
+    );
+    assert!(store.claim_launch(&request.key).unwrap());
+    let usage = Allowance {
+        cost_microusd: 60,
+        tokens: 12,
+    };
+    store.record_provider_failure(&request.key, usage).unwrap();
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.provider_failure_usage(&request.key).unwrap(),
+        Some(usage)
+    );
+    assert_eq!(
+        store.reserve_operation(&request, budget).unwrap(),
+        Reservation::Replay(EffectState::Ambiguous)
+    );
+    assert!(!store.claim_launch(&request.key).unwrap());
+    let mut next = request;
+    next.key.effect_id = "next".into();
+    next.idempotency_key = "next".into();
+    next.frame = FrameKey::new("fk1:next").unwrap();
+    assert!(matches!(
+        store.reserve_operation(&next, budget),
+        Err(Error::Budget)
+    ));
+}
