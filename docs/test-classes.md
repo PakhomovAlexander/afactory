@@ -484,9 +484,11 @@ beneath the existing private gate output.
 For an intermediate configuration repair, run `make check-config` from the checkout. It checks
 the test catalog, Task gate config and contract inventory, and runs focused Python contract tests.
 Both this command and the local Task profile validate the installed and staged Task catalogs
-against the published schema and the project's authority layout. Package pins are checked against
-the manifests in the respective package trees, including kind and model Worker references.
-Provider aliases can differ across catalogs and are checked locally for syntax. Native admission
+against the published schema and the project's authority layout. Each catalog resolves every
+Pipeline slot to a pinned Worker and every call to a pinned child Pipeline, including references
+to packages listed later. Provider aliases can differ across catalogs and must match the native
+ASCII name grammar and 128-byte limit. Native capture still verifies package digests and
+validates manifests. Exact Task compilation checks Pipeline contracts, and native admission
 resolves aliases against the operator's configuration. The preflight also validates the approved
 code policy against its contract and checks byte parity and targeted-repair setting parity.
 For package or reviewer catalog edits that affect native admission, also run the affected Rust

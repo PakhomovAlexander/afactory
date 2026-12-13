@@ -656,6 +656,25 @@ def audit_code_policy(code):
             raise ValueError('check or measure command has an invalid program or argument')
 
 
+def audit_pipeline_dependencies(name, manifest, packages):
+    """Check the dependency-bearing fields of a native PipelineDefinition."""
+    slots, nodes = manifest.get('slots'), manifest.get('nodes')
+    if not isinstance(slots, dict) or not isinstance(nodes, list):
+        raise ValueError(f'Pipeline {name}: expected a slots table and a nodes array')
+    for slot_name, slot in slots.items():
+        worker = slot.get('worker') if isinstance(slot, dict) else None
+        if not isinstance(worker, str) or packages.get(worker, (None,))[0] != 'worker':
+            raise ValueError(f'Pipeline {name} slot {slot_name}: expected pinned Worker {worker!r}')
+    for index, node in enumerate(nodes):
+        operator = node.get('operator') if isinstance(node, dict) else None
+        if not isinstance(operator, dict) or not isinstance(operator.get('op'), str):
+            raise ValueError(f'Pipeline {name} nodes[{index}]: expected an operator with an op')
+        if operator['op'] == 'call':
+            child = operator.get('pipeline')
+            if not isinstance(child, str) or packages.get(child, (None,))[0] != 'pipeline':
+                raise ValueError(f'Pipeline {name} nodes[{index}]: expected pinned child Pipeline {child!r}')
+
+
 def audit_project_catalog(value, packages_root, load_toml):
     # This repository installs self-contained code and report catalogs. Keep their
     # narrower authority layout alongside the public schema's shape checks.
@@ -677,7 +696,7 @@ def audit_project_catalog(value, packages_root, load_toml):
 
     # Native package names are slash-separated Task names.
     package_name = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}(?:/[A-Za-z0-9][A-Za-z0-9_-]{0,127})*')
-    packages, model_workers = {}, set()
+    packages, pipelines, model_workers = {}, {}, set()
     prefix = Path('.af/task-packages')
     for name, pin in value['packages'].items():
         if not package_name.fullmatch(name):
@@ -699,16 +718,21 @@ def audit_project_catalog(value, packages_root, load_toml):
             raise ValueError(f'packages.{name}: manifest name or version disagrees with its pin')
         kind = manifests[0].stem
         packages[name] = (kind, manifest.get('kind'))
+        if kind == 'pipeline':
+            pipelines[name] = manifest
         runner = manifest.get('runner')
         if kind == 'worker' and isinstance(runner, dict) and runner.get('kind') == 'model':
             model_workers.add(name)
+    # Like native validate_dependency_closure, resolve against all pins, including forward references.
+    for name, manifest in pipelines.items():
+        audit_pipeline_dependencies(name, manifest, packages)
     for kind, package in value['kinds'].items():
         if not package_name.fullmatch(kind) or packages.get(package) != ('kind', kind):
             raise ValueError(f'kinds.{kind}: expected matching pinned Task kind package')
     if value['providers'].keys() != model_workers:
         raise ValueError('providers: expected bindings for exactly the pinned model Workers')
     for package, alias in value['providers'].items():
-        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', alias):
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', alias):
             raise ValueError(f'providers.{package}: invalid Provider alias')
 
 

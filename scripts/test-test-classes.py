@@ -2450,6 +2450,16 @@ class TaskGateConfig(unittest.TestCase):
                              'fixtures/issue-workflows/replacement-catalog.toml'):
                 catalog = root / relative
                 original = catalog.read_text()
+                author = '"backlog/triage-author"'
+                child = '"issue-internal/review"'
+                alias = 'Codex_local-2'.ljust(128, 'X')
+
+                def without_pin(name):
+                    updated, count = re.subn(
+                        rf'(?m)^\["packages"\.{re.escape(name)}\]\n[^\[]*', '', original)
+                    self.assertEqual(count, 1)
+                    return updated
+
                 cases = (
                     ('"gate" = "major"', '"gate" = "invalid"', 'review.gate'),
                     ('"version" = "1.0.1"', '"version" = "1.0"', 'packages.backlog/triage.version'),
@@ -2459,24 +2469,66 @@ class TaskGateConfig(unittest.TestCase):
                     ('"tokens" = 32768', '"tokens" = 0', 'provider_admission.tokens'),
                     ('"backlog/triage-author" = "codex-personal"', '"absent" = "codex-personal"',
                      'providers: expected bindings'),
+                    ('"codex-personal"', f'"{alias}X"', 'invalid Provider alias'),
+                    ('"codex-personal"', '"_codex-local"', 'invalid Provider alias'),
                 )
+                invalid_catalogs = []
                 for old, new, diagnostic in cases:
-                    with self.subTest(catalog=relative, replacement=new):
-                        self.assertIn(old, original)
-                        catalog.write_text(original.replace(old, new, 1))
-                        failed, labels = run_task()
-                        self.assertNotEqual(failed.returncode, 0)
-                        self.assertIn(catalog.name, failed.stderr)
-                        self.assertIn(diagnostic, failed.stderr)
-                        self.assertEqual(labels, ['fmt', 'test-catalog', 'task-policy'])
-                        failed = subprocess.run(['make', 'check-config'], cwd=root, env=base_env,
-                                                capture_output=True, text=True, timeout=20)
-                        self.assertNotEqual(failed.returncode, 0)
-                        self.assertIn(catalog.name, failed.stderr)
-                        self.assertIn(diagnostic, failed.stderr)
+                    self.assertIn(old, original)
+                    invalid_catalogs.append((new, original.replace(old, new, 1), diagnostic))
+                invalid_catalogs.extend((
+                    ('missing worker and provider', without_pin(author).replace(
+                        f'{author} = "codex-personal"\n', '', 1),
+                     "Pipeline backlog/triage slot author: expected pinned Worker 'backlog/triage-author'"),
+                    ('missing child pipeline', without_pin(child),
+                     "expected pinned child Pipeline 'issue-internal/review'"),
+                ))
+                triage = catalog.parent / 'task-packages/backlog/triage/pipeline.toml'
+                caller = catalog.parent / 'task-packages/impl/default-codex/pipeline.toml'
+                invalid_manifests = (
+                    (triage, f'worker = {author}', 'worker = "backlog/triage-kind"',
+                     "expected pinned Worker 'backlog/triage-kind'"),
+                    (caller, f'"pipeline" = {child}', f'"pipeline" = {author}',
+                     "expected pinned child Pipeline 'backlog/triage-author'"),
+                )
 
-                # A bound alias can be supplied by the operator and differ between catalogs.
-                catalog.write_text(original.replace('"codex-personal"', '"Codex_local-2"', 1))
+                def assert_rejected(diagnostic):
+                    failed, labels = run_task()
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertIn(catalog.name, failed.stderr)
+                    self.assertIn(diagnostic, failed.stderr)
+                    self.assertEqual(labels, ['fmt', 'test-catalog', 'task-policy'])
+                    report.unlink()
+                    failed = subprocess.run(['make', 'check-config'], cwd=root,
+                                            env=dict(base_env, AF_CHECK_REPORT=str(report)),
+                                            capture_output=True, text=True, timeout=20)
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertIn(catalog.name, failed.stderr)
+                    self.assertIn(diagnostic, failed.stderr)
+                    self.assertEqual([json.loads(line)['label']
+                                      for line in report.read_text().splitlines()],
+                                     ['task-policy'])
+
+                for case, text, diagnostic in invalid_catalogs:
+                    with self.subTest(catalog=relative, case=case):
+                        catalog.write_text(text)
+                        assert_rejected(diagnostic)
+                catalog.write_text(original)
+                for manifest, old, new, diagnostic in invalid_manifests:
+                    with self.subTest(catalog=relative, replacement=new):
+                        contents = manifest.read_text()
+                        self.assertIn(old, contents)
+                        # copytree preserves modes from the sealed source on this private copy.
+                        manifest.chmod(manifest.stat().st_mode | stat.S_IWUSR)
+                        manifest.write_text(contents.replace(old, new, 1))
+                        try:
+                            assert_rejected(diagnostic)
+                        finally:
+                            manifest.write_text(contents)
+
+                # The real fixtures include forward references and empty lists. An operator
+                # can bind a different alias at the native length limit in each catalog.
+                catalog.write_text(original.replace('"codex-personal"', f'"{alias}"', 1))
                 result, labels = run_task()
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn('test-build', labels)

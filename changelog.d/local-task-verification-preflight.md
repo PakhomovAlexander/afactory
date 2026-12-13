@@ -3,3 +3,4 @@
 - Exercise AFL machine-anchor precedence on provisioned hosts and run owner-anchor tests in isolated fixtures.
 - Validate installed and staged Task catalogs, package references and approved code policy
   before compilation and in `make check-config`.
+- Check pinned Pipeline dependencies and the native Provider alias length limit in both catalogs.
