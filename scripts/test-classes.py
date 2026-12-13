@@ -551,67 +551,206 @@ def task_gate(value=None, path=None, labels=None, exclude_steps=(), include_step
     return resolved, effective_steps
 
 
+def task_policy_schemas(root, evaluator):
+    """Extend the repository's schema evaluator with the keywords these contracts use."""
+    documents = [read(root / 'schemas' / f'{name}.json') for name in (
+        'code-task-policy-v1', 'task-catalog-v2', 'task-primitives-v1',
+        'task-provider-contracts-v1', 'task-planner-settings-v1',
+    )]
+    by_id = {doc['$id']: doc for doc in documents}
+    extra = ('allOf', 'not', 'if', 'then', 'propertyNames')
+
+    class Schema(evaluator.Schema):
+        def target(self, ref):
+            identifier, _, pointer = ref.partition('#')
+            node = by_id[identifier] if identifier else self.doc
+            if pointer:
+                for part in pointer.removeprefix('/').split('/'):
+                    node = node[part]
+            return node
+
+        def _check(self, node, where, depth):
+            if isinstance(node, dict):
+                for key in extra:
+                    if key in node:
+                        children = node[key] if key == 'allOf' else [node[key]]
+                        for child in children:
+                            self._check(child, f'{where}.{key}', depth + 1)
+                if '$ref' in node:
+                    self._check(self.target(node['$ref']), where, depth + 1)
+                node = {key: value for key, value in node.items() if key not in (*extra, '$ref')}
+            super()._check(node, where, depth)
+            if isinstance(node, dict) and node.get('pattern', '').endswith('$'):
+                pattern = node['pattern']
+                self.patterns[pattern] = re.compile(pattern[:-1] + r'\Z')
+
+        def _errors(self, value, node, where, depth):
+            if depth > evaluator.DEPTH_MAX or not isinstance(node, dict):
+                return super()._errors(value, node, where, depth)
+
+            def check(child, item=value):
+                return self._errors(item, child, where, depth + 1)
+
+            if '$ref' in node:
+                error = check(self.target(node['$ref']))
+                if error:
+                    return error
+            for child in node.get('allOf', ()):
+                error = check(child)
+                if error:
+                    return error
+            if 'not' in node and check(node['not']) is None:
+                return f'{where}: matches an excluded shape'
+            if 'if' in node and 'then' in node and check(node['if']) is None:
+                error = check(node['then'])
+                if error:
+                    return error
+            if isinstance(value, dict) and 'propertyNames' in node:
+                for key in value:
+                    if check(node['propertyNames'], key):
+                        return f'{where}: invalid member name {key[:128]!r}'
+            if '$ref' in node:
+                node = {key: child for key, child in node.items() if key != '$ref'}
+            return super()._errors(value, node, where, depth)
+
+    return (Schema(doc, doc['$id']) for doc in documents[:2])
+
+
+def audit_code_policy(code):
+    checks = code['checks']
+    if not all(name in checks and checks[name]['required'] for name in ('kernel', 'markdownlint')):
+        raise ValueError('kernel and markdownlint must both be required')
+    process_wall = code.get('check_process_wall_ms')
+    if process_wall is not None and not (
+            process_wall <= code['check_wall_ms'] <= max(3_600_000, process_wall * len(checks))):
+        raise ValueError('check wall and per-process wall disagree')
+    toolchain = code.get('rust_toolchain')
+    if toolchain and (code['require_container'] or set(toolchain['checks']) - checks.keys()):
+        raise ValueError('rust_toolchain must name local checks')
+    warm = code.get('warm', {})
+    caches = warm.get('build_cache', [])
+    if warm.get('hard_max_bytes', 32 * 1024**3) < warm.get('max_bytes', 8 * 1024**3):
+        raise ValueError('warm.hard_max_bytes is below warm.max_bytes')
+    for name, check in checks.items():
+        if check['name'] != name:
+            raise ValueError(f'checks.{name}.name must match its table key')
+        if check.get('offline') and 'npm_cache' not in caches:
+            raise ValueError(f'checks.{name}: offline check requires npm_cache')
+        if any(not job.strip() for job in check.get('remote', {}).get('required', ())):
+            raise ValueError(f'checks.{name}.remote.required contains a blank job name')
+    measures = code.get('measures', {})
+    metrics = {}
+    for name, measure in measures.items():
+        keys = [metric['key'] for metric in measure.get('metrics', [])]
+        if len(keys) != len(set(keys)) or (measure['warm'] and 'cargo_target' not in caches):
+            raise ValueError(f'measures.{name}: duplicate metrics or warm measure without cargo_target')
+        metrics[name] = {'elapsed_ms', *keys}
+    for name, objective in code.get('objectives', {}).items():
+        if objective['metric'] not in metrics.get(objective['measure'], ()):
+            raise ValueError(f'objectives.{name}: unknown measure or metric')
+    for entry in (*checks.values(), *measures.values()):
+        command = entry['command']
+        if (not command['program'].strip() or '\0' in command['program']
+                or any('\0' in arg['value'] or (arg['provenance'] == 'untrusted'
+                        and arg['value'].startswith(('-', '@'))) for arg in command['args'])):
+            raise ValueError('check or measure command has an invalid program or argument')
+
+
+def audit_project_catalog(value, packages_root, load_toml):
+    # This repository installs self-contained code and report catalogs. Keep their
+    # narrower authority layout alongside the public schema's shape checks.
+    required = {'schema', 'code_policy', 'report_policy', 'no_match', 'review',
+                'packages', 'providers', 'kinds', 'independence', 'provider_admission'}
+    if (value.keys() != required or value['code_policy'] != '.af/code-policy.toml'
+            or value['report_policy'] != '.af/report-policy.toml' or value['no_match'] != 'refuse'):
+        raise ValueError('unexpected catalog fields or policy paths')
+    review = value['review']
+    if type(review.get('allow_targeted_repairs')) is not bool:
+        raise ValueError('review.allow_targeted_repairs must be an explicit boolean')
+    if (type(review.get('generation')) is not int or not 1 <= review['clean_rounds'] <= review['max_rounds'] <= 16
+            or not 1 <= len(review['reviewers']) <= 64):
+        raise ValueError('invalid review settings')
+    for name in review['reviewers']:
+        if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', name)
+                or name in ('source', 'base', 'subject', 'history', 'checks')):
+            raise ValueError('invalid review.reviewers name')
+
+    # Native package names are slash-separated Task names.
+    package_name = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}(?:/[A-Za-z0-9][A-Za-z0-9_-]{0,127})*')
+    packages, model_workers = {}, set()
+    prefix = Path('.af/task-packages')
+    for name, pin in value['packages'].items():
+        if not package_name.fullmatch(name):
+            raise ValueError(f'packages.{name}: invalid native package name')
+        path = Path(pin['path'])
+        if prefix not in path.parents or '.git' in path.parts:
+            raise ValueError(f'packages.{name}.path: must be under {prefix}')
+        directory = packages_root
+        for component in ('task-packages', *path.parts[len(prefix.parts):]):
+            directory /= component
+            if directory.is_symlink() or not directory.is_dir():
+                raise ValueError(f'packages.{name}.path: missing or linked package directory')
+        manifests = [directory / name for name in ('kind.toml', 'pipeline.toml', 'worker.toml')]
+        manifests = [path for path in manifests if path.is_symlink() or path.exists()]
+        if len(manifests) != 1 or manifests[0].is_symlink() or not manifests[0].is_file():
+            raise ValueError(f'packages.{name}.path: expected exactly one regular package manifest')
+        manifest = load_toml(manifests[0])
+        if manifest.get('name') != name or manifest.get('version') != pin['version']:
+            raise ValueError(f'packages.{name}: manifest name or version disagrees with its pin')
+        kind = manifests[0].stem
+        packages[name] = (kind, manifest.get('kind'))
+        runner = manifest.get('runner')
+        if kind == 'worker' and isinstance(runner, dict) and runner.get('kind') == 'model':
+            model_workers.add(name)
+    for kind, package in value['kinds'].items():
+        if not package_name.fullmatch(kind) or packages.get(package) != ('kind', kind):
+            raise ValueError(f'kinds.{kind}: expected matching pinned Task kind package')
+    if value['providers'].keys() != model_workers:
+        raise ValueError('providers: expected bindings for exactly the pinned model Workers')
+    for package, alias in value['providers'].items():
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', alias):
+            raise ValueError(f'providers.{package}: invalid Provider alias')
+
+
 def audit_task_policy(root=ROOT):
-    """Compare the checked-in project authority with its approved fixture."""
+    """Validate the installed authority and the equivalent staged replacement."""
     sys.path.insert(0, str(ROOT / 'scripts/performance'))
+    from perflab import json_subset
     from perflab._vendor import tomli
 
+    def load_toml(path):
+        try:
+            return tomli.loads(path.read_text(encoding='utf-8'))
+        except ValueError as error:
+            raise ValueError(f'{path.name}: {error}') from None
+
+    code_schema, catalog_schema = task_policy_schemas(root, json_subset)
     fixture = root / 'fixtures/issue-workflows'
     policy = root / '.af/code-policy.toml'
     approved = fixture / 'approved-code-policy.toml'
     if policy.read_bytes() != approved.read_bytes():
         raise ValueError(f'{policy.name} differs from {approved.name}; review both files')
-    code = tomli.loads(policy.read_text())
-    if (code.get('schema') != 'af.code-task-policy/1'
-            or not isinstance(code.get('checks'), dict)
-            or not {'kernel', 'markdownlint'} <= code['checks'].keys()
-            or type(code.get('check_wall_ms')) is not int or code['check_wall_ms'] <= 0):
-        raise ValueError(f'{policy.name}: invalid project code policy header or checks')
+    # Byte parity means one validation covers both copies.
+    code = code_schema.validate(load_toml(policy), policy.name)
+    try:
+        audit_code_policy(code)
+    except ValueError as error:
+        raise ValueError(f'{policy.name}: {error}') from None
 
-    staged = tomli.loads((fixture / 'replacement-catalog.toml').read_text())
-    live = tomli.loads((root / '.af/task-catalog.toml').read_text())
-    for name, value in (('task-catalog.toml', live), ('replacement-catalog.toml', staged)):
-        # These are project-specific invariants. Native admission still validates
-        # typed policies and catalogs, including resolution of operator bindings.
-        required = {'schema', 'code_policy', 'report_policy', 'no_match', 'review',
-                    'packages', 'providers', 'kinds', 'independence', 'provider_admission'}
-        if (value.keys() != required or value['schema'] != 'af.task-catalog/2'
-                or value['code_policy'] != '.af/code-policy.toml'
-                or value['report_policy'] != '.af/report-policy.toml'
-                or value['no_match'] != 'refuse'):
-            raise ValueError(f'{name}: unexpected catalog fields, schema, or code policy path')
-        review = value['review']
-        if (not isinstance(review, dict)
-                or type(review.get('allow_targeted_repairs')) is not bool):
-            raise ValueError(f'{name}: review.allow_targeted_repairs must be an explicit boolean')
-        if (review.keys() != {'generation', 'gate', 'clean_rounds', 'max_rounds',
-                              'reviewers', 'allow_targeted_repairs'}
-                or type(review['generation']) is not int or review['generation'] != 2
-                or any(type(review[field]) is not int for field in ('clean_rounds', 'max_rounds'))
-                or not 1 <= review['clean_rounds'] <= review['max_rounds'] <= 16
-                or not isinstance(review['reviewers'], dict)
-                or not 1 <= len(review['reviewers']) <= 64):
-            raise ValueError(f'{name}: invalid review settings')
-        # Match the catalog enums and the native ReviewTaskPolicy reviewer name rules.
-        if review['gate'] not in ('minor', 'major', 'blocker'):
-            raise ValueError(f'{name}: invalid review.gate (expected minor, major or blocker)')
-        for reviewer, role in review['reviewers'].items():
-            if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', reviewer)
-                    or reviewer in ('source', 'base', 'subject', 'history', 'checks')):
-                raise ValueError(f'{name}: invalid review.reviewers name')
-            if role not in ('required', 'advisory'):
-                raise ValueError(f'{name}: invalid review.reviewers role (expected required or advisory)')
-        packages, providers = value.get('packages'), value.get('providers')
-        if (not isinstance(packages, dict) or not packages or not isinstance(providers, dict)
-                or any(p not in packages or not isinstance(v, str) or not v.strip()
-                       for p, v in providers.items())):
-            raise ValueError(f'{name}: invalid package or provider bindings')
-        for pin in packages.values():
-            if (not isinstance(pin, dict) or pin.keys() != {'version', 'digest', 'path'}
-                    or not all(isinstance(v, str) and v.strip() for v in pin.values())
-                    or not re.fullmatch(r'sha256:[0-9a-f]{64}', pin['digest'])):
-                raise ValueError(f'{name}: invalid package pin')
-    if live['review']['allow_targeted_repairs'] != staged['review']['allow_targeted_repairs']:
+    settings = []
+    for path, report_policy in (
+        (policy.with_name('task-catalog.toml'), policy.with_name('report-policy.toml')),
+        (fixture / 'replacement-catalog.toml', fixture / 'approved-report-policy.toml'),
+    ):
+        value = catalog_schema.validate(load_toml(path), path.name)
+        try:
+            if report_policy.is_symlink() or not report_policy.is_file():
+                raise ValueError(f'report_policy: expected regular file {report_policy.name}')
+            audit_project_catalog(value, path.parent, load_toml)
+        except ValueError as error:
+            raise ValueError(f'{path.name}: {error}') from None
+        settings.append(value['review']['allow_targeted_repairs'])
+    if settings[0] != settings[1]:
         raise ValueError('review.allow_targeted_repairs differs between task-catalog.toml '
                          'and replacement-catalog.toml')
 

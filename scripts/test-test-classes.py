@@ -54,12 +54,18 @@ def copy_catalog_sources(root):
 
 
 def copy_task_policy_sources(root):
-    for name in ('.af/code-policy.toml', '.af/task-catalog.toml',
+    for name in ('.af/code-policy.toml', '.af/report-policy.toml', '.af/task-catalog.toml',
                  'fixtures/issue-workflows/approved-code-policy.toml',
-                 'fixtures/issue-workflows/replacement-catalog.toml'):
+                 'fixtures/issue-workflows/approved-report-policy.toml',
+                 'fixtures/issue-workflows/replacement-catalog.toml',
+                 'schemas/code-task-policy-v1.json', 'schemas/task-catalog-v2.json',
+                 'schemas/task-primitives-v1.json', 'schemas/task-provider-contracts-v1.json',
+                 'schemas/task-planner-settings-v1.json'):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, path)
+    for path in ('.af/task-packages', 'fixtures/issue-workflows/task-packages'):
+        shutil.copytree(ROOT / path, root / path)
 
 
 def copy_aflip_sources(root):
@@ -1016,11 +1022,11 @@ if mode == 'malformed':
             root = Path(tmp)
             shutil.copy2(ROOT / 'Makefile', root / 'Makefile')
             copy_aflip_sources(root)
-            copy_task_policy_sources(root)
             shutil.copyfile(ROOT / 'rust-toolchain.toml', root / 'rust-toolchain.toml')
             shutil.copytree(ROOT / 'scripts', root / 'scripts')
             for directory in ('.config', 'schemas', '.github'):
                 shutil.copytree(ROOT / directory, root / directory)
+            copy_task_policy_sources(root)
             # AF snapshots are read-only; this disposable fixture rewrites copied files.
             for path in root.rglob('*'):
                 if path.is_file() and not path.is_symlink():
@@ -2084,24 +2090,62 @@ class TaskGateConfig(unittest.TestCase):
                 for old, new, diagnostic in (
                     ('"gate" = "major"', '"gate" = "invalid"', r'review\.gate'),
                     ('"gate" = "major"', '"gate" = []', r'review\.gate'),
-                    ('"bugs" = "advisory"', '"bugs" = "optional"', r'review\.reviewers role'),
-                    ('"bugs" = "advisory"', '"bugs" = true', r'review\.reviewers role'),
+                    ('"bugs" = "advisory"', '"bugs" = "optional"', r'review\.reviewers\.bugs'),
+                    ('"bugs" = "advisory"', '"bugs" = true', r'review\.reviewers\.bugs'),
                     ('"bugs" = "advisory"', '"source" = "advisory"', r'review\.reviewers name'),
                     ('"max_rounds" = 2', '"max_rounds" = 17', 'review settings'),
-                    ('"clean_rounds" = 1', '"clean_rounds" = true', 'review settings'),
-                    ('"generation" = 2', '"extra" = 2', 'review settings'),
+                    ('"clean_rounds" = 1', '"clean_rounds" = true', r'review\.clean_rounds'),
+                    ('"generation" = 2', '"extra" = 2', 'unknown member "extra"'),
+                    ('"generation" = 2', '"generation" = 2.0', 'review settings'),
                 ):
                     with self.subTest(catalog=relative, replacement=new):
                         self.assertIn(old, original)
                         path.write_text(original.replace(old, new, 1))
-                        expected = rf'{re.escape(path.name)}: invalid {diagnostic}'
-                        with self.assertRaisesRegex(ValueError, expected):
+                        with self.assertRaisesRegex(ValueError, diagnostic) as failed:
                             tc.audit_task_policy(root)
+                        self.assertIn(path.name, str(failed.exception))
                 for gate in ('minor', 'major', 'blocker'):
                     path.write_text(original.replace('"gate" = "major"', f'"gate" = "{gate}"')
                                     .replace('"bugs" = "advisory"', '"bugs" = "required"'))
                     tc.audit_task_policy(root)
                 path.write_text(original)
+
+    def test_policy_checks_closed_catalog_shape_in_both_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            copy_task_policy_sources(root)
+            for relative in ('.af/task-catalog.toml',
+                             'fixtures/issue-workflows/replacement-catalog.toml'):
+                path = root / relative
+                original = path.read_text()
+                for old, new, diagnostic in (
+                    ('"no_match" = "refuse"', '"unexpected" = true', 'unknown member'),
+                    ('"no_match" = "refuse"', '', 'unexpected catalog fields'),
+                    ('["packages"."backlog/triage"]', '["packages"."bad package"]', 'invalid member name'),
+                    ('["packages"."backlog/triage"]', '["packages"."backlog//triage"]',
+                     'invalid native package name'),
+                    ('"digest" = "sha256:', '"digest" = "sha999:', 'packages.backlog/triage.digest'),
+                    ('"distinct_models" = true', '"unknown" = true', 'missing distinct_models'),
+                    ('"command_workers_by_package" = true', '"command_workers_by_package" = 1',
+                     'independence.command_workers_by_package'),
+                    ('["kinds"]', '["kinds"', 'Expected'),
+                    ('"triage" = "backlog/triage-kind"', '"triage" = "backlog/triage"', 'kinds.triage'),
+                    ('"tokens" = 32768', '"tokens" = 9007199254740992', 'provider_admission.tokens'),
+                    ('"wall_ms" = 45000', '"wall_ms" = true', 'provider_admission.wall_ms'),
+                    ('"backlog/triage-author" = "codex-personal"', '"backlog/triage-author" = "../account"',
+                     'providers.backlog/triage-author'),
+                ):
+                    with self.subTest(catalog=relative, replacement=new):
+                        self.assertIn(old, original)
+                        path.write_text(original.replace(old, new, 1))
+                        with self.assertRaisesRegex(ValueError, re.escape(diagnostic)) as failed:
+                            tc.audit_task_policy(root)
+                        self.assertIn(path.name, str(failed.exception))
+                path.write_text(original)
+
+            (root / 'fixtures/issue-workflows/approved-report-policy.toml').unlink()
+            with self.assertRaisesRegex(ValueError, r'replacement-catalog.toml: report_policy'):
+                tc.audit_task_policy(root)
 
     def test_policy_parity_allows_operator_bindings_and_refuses_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2116,12 +2160,38 @@ class TaskGateConfig(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'allow_targeted_repairs differs'):
                 tc.audit_task_policy(root)
             live.write_text(original.replace('"af.task-catalog/2"', '"af.task-catalog/99"'))
-            with self.assertRaisesRegex(ValueError, 'unexpected catalog'):
+            with self.assertRaisesRegex(ValueError, 'task-catalog.toml.schema'):
                 tc.audit_task_policy(root)
             live.write_text(original)
             (root / '.af/code-policy.toml').write_text('schema = "af.code-task-policy/1"\n')
             with self.assertRaisesRegex(ValueError, 'differs from approved-code-policy'):
                 tc.audit_task_policy(root)
+
+    def test_policy_refuses_identical_invalid_code_policies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            copy_task_policy_sources(root)
+            paths = [root / '.af/code-policy.toml',
+                     root / 'fixtures/issue-workflows/approved-code-policy.toml']
+            original = paths[0].read_text()
+            for old, new, error in (
+                ('check_wall_ms = 5400000', 'check_wall_ms = 5400001', 'check_wall_ms'),
+                ('require_container = false', 'require_container = true', 'excluded shape|no value'),
+                ('required = true', 'required = false', 'both be required'),
+                ('name = "kernel"', 'name = "other"', 'must match its table key'),
+                ('offline = true', 'offline = false', 'checks.markdownlint.offline'),
+                ('"npm_cache"', '"cargo_target"', 'duplicate|not unique'),
+                ('hard_max_bytes = 34359738368', 'hard_max_bytes = 1', 'below warm.max_bytes'),
+                ('checks = ["kernel"]', 'checks = ["absent"]', 'must name local checks'),
+                ('metric = "elapsed_ms"', 'metric = "absent"', 'unknown measure or metric'),
+                ('provenance = "literal"', 'provenance = "untrusted"', 'invalid program or argument'),
+            ):
+                with self.subTest(replacement=new):
+                    self.assertIn(old, original)
+                    for path in paths:
+                        path.write_text(original.replace(old, new))
+                    with self.assertRaisesRegex(ValueError, error):
+                        tc.audit_task_policy(root)
 
     def test_task_gate_presets_and_checked_in_config_invariants(self):
         self.assertIn('task-gate-v1.json', tc.schema_documents())
@@ -2238,7 +2308,9 @@ class TaskGateConfig(unittest.TestCase):
                 'labels': ['release:fast', 'no-e2e'],
                 'exclude_release_steps': ['dev-release-tests'],
             })
-            (root / 'schemas').mkdir()
+            for name in ('json_subset.py', 'values.py'):
+                shutil.copyfile(ROOT / 'scripts/performance/perflab' / name,
+                                scripts / 'performance/perflab' / name)
             for name in tc.schema_documents():
                 shutil.copyfile(ROOT / 'schemas' / name, root / 'schemas' / name)
             for source in (ROOT / 'crates').glob('*/tests/it/main.rs'):
@@ -2262,13 +2334,20 @@ class TaskGateConfig(unittest.TestCase):
             for name in sorted(payloads):
                 path = scripts / name
                 path.parent.mkdir(exist_ok=True)
-                path.write_text(sample if name in unittest_wrapped else 'pass\n')
+                if name == 'test-test-classes.py':
+                    path.write_text(
+                        'import unittest\nclass TaskGateConfig(unittest.TestCase):\n'
+                        '    def test_task_gate_presets_and_checked_in_config_invariants(self): pass\n'
+                        '    def test_task_gate_schema_and_reader_reject_empty_and_unknown_labels(self): pass\n'
+                        'if __name__ == "__main__": unittest.main()\n')
+                else:
+                    path.write_text(sample if name in unittest_wrapped else 'pass\n')
             (scripts / 'contract-inventory.py').write_text(
                 'import os\nraise SystemExit(97 if os.getenv("FAIL_INVENTORY") else 0)\n')
             (scripts / 'test-classes.py').write_text(
                 'import json, pathlib, subprocess, sys\n'
                 'cmd = sys.argv[1]\n'
-                'if cmd in ("plan", "task-gate", "non-rust-only", "policy"):\n'
+                'if cmd in ("plan", "task-gate", "non-rust-only", "policy", "audit"):\n'
                 '    raise SystemExit(subprocess.call([sys.executable, "scripts/real-test-classes.py", *sys.argv[1:]]))\n'
                 'if cmd == "execute":\n'
                 '    plan = json.loads(pathlib.Path(sys.argv[sys.argv.index("--plan") + 1]).read_text())\n'
@@ -2365,18 +2444,44 @@ class TaskGateConfig(unittest.TestCase):
             failed, labels = run_task(FAIL_INVENTORY='1')
             self.assertNotEqual(failed.returncode, 0)
             self.assertEqual(labels, ['fmt', 'test-catalog', 'task-policy', 'contract-inventory'])
-            staged = root / 'fixtures/issue-workflows/replacement-catalog.toml'
-            original = staged.read_text()
-            staged.write_text(original.replace('"gate" = "major"', '"gate" = "invalid"'))
-            failed, labels = run_task()
-            self.assertNotEqual(failed.returncode, 0)
-            self.assertIn('replacement-catalog.toml: invalid review.gate', failed.stderr)
-            self.assertEqual(labels, ['fmt', 'test-catalog', 'task-policy'])
-            failed = subprocess.run(['make', 'check-config'], cwd=root, env=base_env,
-                                    capture_output=True, text=True, timeout=20)
-            self.assertNotEqual(failed.returncode, 0)
-            self.assertIn('replacement-catalog.toml: invalid review.gate', failed.stderr)
-            staged.write_text(original)
+            for relative in ('.af/task-catalog.toml',
+                             'fixtures/issue-workflows/replacement-catalog.toml'):
+                catalog = root / relative
+                original = catalog.read_text()
+                cases = (
+                    ('"gate" = "major"', '"gate" = "invalid"', 'review.gate'),
+                    ('"version" = "1.0.1"', '"version" = "1.0"', 'packages.backlog/triage.version'),
+                    ('"version" = "1.0.1"', '"version" = "9.0.0"', 'disagrees with its pin'),
+                    ('".af/task-packages/backlog/triage"', '"../outside"', 'packages.backlog/triage.path'),
+                    ('"triage" = "backlog/triage-kind"', '"triage" = "absent"', 'kinds.triage'),
+                    ('"tokens" = 32768', '"tokens" = 0', 'provider_admission.tokens'),
+                    ('"backlog/triage-author" = "codex-personal"', '"absent" = "codex-personal"',
+                     'providers: expected bindings'),
+                )
+                for old, new, diagnostic in cases:
+                    with self.subTest(catalog=relative, replacement=new):
+                        self.assertIn(old, original)
+                        catalog.write_text(original.replace(old, new, 1))
+                        failed, labels = run_task()
+                        self.assertNotEqual(failed.returncode, 0)
+                        self.assertIn(catalog.name, failed.stderr)
+                        self.assertIn(diagnostic, failed.stderr)
+                        self.assertEqual(labels, ['fmt', 'test-catalog', 'task-policy'])
+                        failed = subprocess.run(['make', 'check-config'], cwd=root, env=base_env,
+                                                capture_output=True, text=True, timeout=20)
+                        self.assertNotEqual(failed.returncode, 0)
+                        self.assertIn(catalog.name, failed.stderr)
+                        self.assertIn(diagnostic, failed.stderr)
+
+                # A bound alias can be supplied by the operator and differ between catalogs.
+                catalog.write_text(original.replace('"codex-personal"', '"Codex_local-2"', 1))
+                result, labels = run_task()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('test-build', labels)
+                result = subprocess.run(['make', 'check-config'], cwd=root, env=base_env,
+                                        capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                catalog.write_text(original)
             for scope, overrides in (
                 (config_scope, ()),
                 ({'AF_CHECK_CHANGED_FILES_LIST': 'docs/ordinary.md'}, ()),
