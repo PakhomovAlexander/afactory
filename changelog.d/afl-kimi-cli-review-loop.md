@@ -1,0 +1,11 @@
+- Add a direct AFL Kimi Code CLI broker and a bounded review loop with strict simulations
+  for a clean candidate, one successful repair and exhaustion. The source route uses a
+  host-pinned CLI profile and a network-denied harness. The review loop declares its
+  timeouts and retry limits explicitly. Review and repair can share one provider
+  while retaining their distinct result contracts. The broker verifies private
+  OAuth file ownership and records supported standalone usage frames.
+  Real-model validation is pending.
+- Use the current implementation input contract for the installed repairer and
+  validate the independent fix verifier's model pin. The signed Kimi patch
+  fixture checks that valid content passes in isolation and that incomplete
+  check evidence rejects the patch on macOS.

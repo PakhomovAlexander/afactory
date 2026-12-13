@@ -382,6 +382,30 @@ step go = call git.tag@1(repo: in.repo, sha: in.target_sha, endorse_with: approv
 4. [scenarios/podcast-episode.afl](scenarios/podcast-episode.afl) + [scenarios/podcast-episode.afl.sim.json](scenarios/podcast-episode.afl.sim.json) — `max_active_wall: 5d`, `triage_untrusted` promotion, `payee_directory` 3-producer self-pay test reaching `payout_ok`, `on_tick` 0-based `MonitorEpoch` + `on_exhaust` (Stage 5: adds `monitor` + `grant`).
 5. [scenarios/parquet-etl.afl](scenarios/parquet-etl.afl) + [scenarios/parquet-etl.afl.sim.json](scenarios/parquet-etl.afl.sim.json) + [scenarios/ext/geo-enricher/afl-ext.toml](scenarios/ext/geo-enricher/afl-ext.toml) — `source_uri within policy.etl_sources`, `max_shm_bytes: 16GiB`, `max_batch_shm_bytes: 768MiB`, `buffer_batches: 256`, `PureTransformTrap` quarantine case, input Arrow schema assertions on `enriched_batch` (Stage 6: adds `for_batch` + pure WASM + SHM).
 
+The [Kimi CLI review loop](scenarios/kimi-cli-review-loop.afl) uses the pinned
+`env.kimi_cli` binding for its reviewer and repairer. It seals the input patch,
+checks and reviews the candidate, and allows one repair followed by another check
+and review. A clean candidate returns its tree and cumulative diff references.
+Exhaustion cancels the run and releases the worktree. The
+[strict suite](scenarios/kimi-cli-review-loop.afl.sim.json) runs offline.
+The source supports live dispatch for a pinned `kimi-cli` backend using a
+host-admitted Kimi Code CLI Node entrypoint. The signed environment names
+the CLI catalog selector, the `default` effort, the HTTPS base endpoint, and
+the configuration's credential reference. The execution profile pins the
+runtime, entrypoint and optional module bundle, and admits a single Kimi
+chat-completions request per Attempt. The host uses the selected profile's
+API key or existing file-backed OAuth access token and keeps that credential
+outside the CLI sandbox. Renew OAuth credentials through the admitted profile
+before execution when needed. The broker admits neither a refresh request
+nor an alternative endpoint.
+
+The CLI emits stream-json in the network-denied sandbox. The host validates
+the typed reply and mediates only the workflow's declared tools. Repair calls
+can declare `git.apply_patch` and `exec.run` for the bound local tree and
+`task` check profile. When the CLI omits chargeable usage, AFL records unknown
+usage and settles the reserved ceiling. Source support, release availability,
+and validation with a real model are separate claims.
+
 ---
 
 ## Appendix A. Complete Closed Lexical & Syntactic EBNF (`afl 1`)

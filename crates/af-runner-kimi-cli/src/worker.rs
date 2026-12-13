@@ -346,7 +346,7 @@ impl KimiWorker {
 }
 
 /// Strip a single whole-message JSON fence. The typed decoder still judges its contents.
-fn unwrap_json_fence(reply: &str) -> &str {
+pub fn unwrap_json_fence(reply: &str) -> &str {
     let trimmed = reply.trim();
     let Some((opening, body)) = trimmed.split_once('\n') else {
         return reply;

@@ -111,6 +111,114 @@ fn directory(path: &Path) -> Result<std::path::PathBuf, Error> {
     Ok(path)
 }
 
+/// Launch a host-selected Node entrypoint with private stdio and a disposable home.
+#[cfg(unix)]
+pub fn node_prompt(
+    program: &Path,
+    entrypoint: &Path,
+    modules: Option<&Path>,
+    home: &Path,
+    arguments: &[String],
+) -> Result<Command, Error> {
+    let program = executable(program)?;
+    let entrypoint = executable(entrypoint)?;
+    let home = directory(home)?;
+    let modules = modules.map(directory).transpose()?;
+    let mut command = platform_node_prompt(&program, &entrypoint, modules.as_deref(), &home)?;
+    command.args(arguments);
+    Ok(command)
+}
+
+#[cfg(target_os = "linux")]
+fn platform_node_prompt(
+    program: &Path,
+    entrypoint: &Path,
+    modules: Option<&Path>,
+    home: &Path,
+) -> Result<Command, Error> {
+    let mut command = bubblewrap();
+    command.env_clear().current_dir("/");
+    if let Some(modules) = modules {
+        command.arg("--ro-bind").arg(modules).arg("/node_modules");
+    }
+    command
+        .args(["--ro-bind"])
+        .arg(program)
+        .arg("/node")
+        .args(["--ro-bind"])
+        .arg(entrypoint)
+        .arg("/kimi.mjs")
+        .args(["--bind"])
+        .arg(home)
+        .arg("/home")
+        .args([
+            "--setenv",
+            "HOME",
+            "/home",
+            "--setenv",
+            "TMPDIR",
+            "/home",
+            "--setenv",
+            "KIMI_CODE_HOME",
+            "/home/.kimi-code",
+            "--chdir",
+            "/home/work",
+            "--",
+            "/node",
+            "--require",
+            "/home/bridge.cjs",
+            "/kimi.mjs",
+        ]);
+    Ok(command)
+}
+
+#[cfg(target_os = "macos")]
+fn platform_node_prompt(
+    program: &Path,
+    entrypoint: &Path,
+    modules: Option<&Path>,
+    home: &Path,
+) -> Result<Command, Error> {
+    const PROFILE: &str = r#"
+(version 1)
+(deny default)
+(allow file-read* file-test-existence (literal (param "WORKER") (param "ENTRY") "/dev/null")
+                  (subpath "/usr/lib" "/System/Library" (param "HOME") (param "MODULES")))
+(allow file-map-executable (subpath "/usr/lib" "/System/Library"))
+(allow file-read-metadata file-test-existence (path-ancestors (param "WORKER"))
+                  (path-ancestors (param "ENTRY")) (path-ancestors (param "HOME")))
+(allow file-write* (subpath (param "HOME")))
+(allow file-write-data (literal "/dev/null"))
+(allow process-exec (literal (param "WORKER")))
+(allow sysctl-read)
+(deny network*)
+"#;
+    let mut command = seatbelt(
+        PROFILE,
+        program,
+        &[
+            ("ENTRY", entrypoint),
+            ("HOME", home),
+            ("MODULES", modules.unwrap_or(home)),
+        ],
+    )?;
+    command
+        .env_clear()
+        .current_dir(home.join("work"))
+        .env("HOME", home)
+        .env("TMPDIR", home)
+        .env("KIMI_CODE_HOME", home.join(".kimi-code"))
+        .arg("--require")
+        .arg(home.join("bridge.cjs"))
+        .arg(entrypoint);
+    Ok(command)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn platform_node_prompt(_: &Path, _: &Path, _: Option<&Path>, _: &Path) -> Result<Command, Error> {
+    Err(Error::ConfinementUnavailable)
+}
+
 #[cfg(target_os = "linux")]
 fn bubblewrap() -> Command {
     let mut command = Command::new("/usr/bin/bwrap");

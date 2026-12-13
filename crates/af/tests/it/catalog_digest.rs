@@ -708,6 +708,14 @@ fn audit_installed_workers(
             "issue-internal/researched-implementer",
             ("gpt-6.2-sol", "medium", "implement"),
         ),
+        (
+            "issue-internal/repairer",
+            ("gpt-6.2-sol", "medium", "repair"),
+        ),
+        (
+            "issue-internal/fix-verifier",
+            ("gpt-6.2-astra", "medium", "fix-verify"),
+        ),
         ("issue-internal/kimi", ("k3.1-pro", "high", "implement")),
         (
             "issue-internal/kimi-implementer",

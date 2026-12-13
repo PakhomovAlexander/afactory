@@ -30,7 +30,8 @@ pub struct Turn {
     pub resume_session: Option<String>,
     pub usage_frames: Vec<Value>,
     pub malformed: bool,
-    pub(crate) auth_rejected: bool,
+    pub auth_rejected: bool,
+    pub tool_events: bool,
 }
 
 impl Turn {
@@ -48,7 +49,15 @@ impl Turn {
             if let Some(usage) = frame.get("usage") {
                 turn.usage_frames.push(usage.clone());
             } else if matches!(event.kind(), "usage" | "turn.usage") {
-                turn.usage_frames.push(frame.clone());
+                let mut usage = frame
+                    .as_object()
+                    .expect("decoded event is an object")
+                    .clone();
+                usage.remove("role");
+                if event.kind() == "turn.usage" {
+                    usage.remove("type");
+                }
+                turn.usage_frames.push(Value::Object(usage));
             }
             match event.kind() {
                 "system.version" => {
@@ -64,7 +73,10 @@ impl Turn {
                     turn.reply = text(frame, "content");
                     turn.malformed |= turn.reply.is_none();
                 }
-                "assistant" | "tool" => turn.reply = None,
+                "assistant" | "tool" => {
+                    turn.reply = None;
+                    turn.tool_events = true;
+                }
                 "session.resume_hint" => turn.resume_session = text(frame, "session_id"),
                 "turn.step.retrying" => {
                     turn.auth_rejected |= frame["error_message"].as_str().is_some_and(|message| {

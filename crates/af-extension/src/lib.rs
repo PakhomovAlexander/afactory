@@ -4,7 +4,7 @@ mod broker;
 mod confinement;
 mod inference;
 #[cfg(unix)]
-pub use confinement::{OverlayInvocation, OverlayOutput};
+pub use confinement::{OverlayInvocation, OverlayOutput, node_prompt};
 pub mod protocol;
 #[cfg(unix)]
 mod rpc_fd;

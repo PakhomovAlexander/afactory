@@ -105,6 +105,45 @@ What does **not** exist yet (this plan delivers incrementally, with design final
 | **Runtime, Store & OS** | Single-host sync `afl-engine` + SQLite `afl/store@20` (`FrameKey@1`, remote `E_idem` reconciliation, slew-aware `CLOCK_BOOTTIME` + `err_remote`); Linux & macOS native; CLI minisign `decide`; out-of-process no-net sandboxed `@std/agent@1` harness + subprocess connector w/ host egress proxy | Homelab worker pool dispatch [**S4**]; `af-gateway` webhook ingress, Windows `AppContainer`/WFP, warm `--rpc-fd` pools, offline `afl-bundle/1` + remote TUF mirror sync [**S5**]; pre-reserved SHM + WASM WIT [**S6**]; Etcd `v2` cluster + live cutover `verify_migration()` [**S7**] |
 | **`afl-bundle/1`, `@std/*` + `@af/*` Packages** | `@std/types@1`, `@std/agent@1`, `@std/exec@1`, `@std/notify@1`, `@af/git@1`, `@af/github@2`, `@af/review@1` | `@af/bench@1` [**S4**]; `@af/calendar@1`, `@af/media@1`, `@af/ledger@1`, `@af/podcast@1`, `@af/release@1`, `@ext/issue_sync_ref@1` [**S5**]; `@std/bytestore@1`, `@std/etl_wasm@1`, `@af/warehouse@1`, `@ext/geo_enricher@1` [**S6**] |
 
+#### Direct Kimi Code CLI route
+
+The source includes a bounded [Kimi CLI review loop](scenarios/kimi-cli-review-loop.afl)
+with [strict simulations](scenarios/kimi-cli-review-loop.afl.sim.json) for a clean
+candidate, one successful repair and exhaustion. The simulator binds `env.kimi_cli`
+with the example environment's attempt ceiling. The blueprint declares explicit
+operation and agent timeouts with zero retries.
+
+The source implements live `agent.run` for the `kimi-cli` backend. The host
+admits the Kimi Code CLI Node runtime and entrypoint by digest, checks the model
+selector against the configured CLI profile, and binds the `default` effort
+and a soft per-attempt ceiling to the signed execution profile. Kimi runs
+native prompt mode in a separate process under the connector's network-denied
+sandbox. A private stdio relay admits one native chat-completions request at
+the configured address and path. The host applies the output token cap,
+authenticates the request and returns the bounded response to the CLI.
+
+The root-controlled provider declaration uses `kimi_cli.binding` for the backend,
+selector, effort and pricing. Set the harness executable and digest to the Node
+runtime, and set `kimi_cli.entrypoint`, `entrypoint_digest` and `profile` to the
+installed CLI entrypoint, its digest and the canonical CLI profile directory.
+For a provider shared by review and repair, the harness result schema admits
+both `ReviewReport` and `PatchCandidate`. The broker uses each read-only step's
+declared type to request and validate its reply. File-backed OAuth credentials
+must use a private token file and directories controlled by the profile owner.
+When the entrypoint has external dependencies, place them in its sibling
+`node_modules` and set `modules_digest` to the SHA-256 of the compact JSON array
+of sorted `[relative path, SHA-256 digest]` pairs for its regular files. Both
+kinds of digest have a `sha256:` prefix. The broker mounts this admitted
+dependency directory read-only.
+
+The broker applies a repair only through the declared patch tool and checks
+the resulting tree through the admitted `task` profile within the repair
+attempt's deadline. The workflow then runs its own check before accepting the
+candidate. The strict simulations exercise workflow behavior and budgets with
+mock results. Fake
+CLI tests exercise the transport and lifecycle. Release availability and
+real-model validation require separate evidence.
+
 #### Existing Pipeline Migration Matrix at RC1
 
 | Existing Pipeline / Blueprint | RC1 Status | Exact Mapping & Blocker (if not RC1) |

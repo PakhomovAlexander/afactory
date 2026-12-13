@@ -8,6 +8,9 @@ use ed25519_dalek::{Signer, SigningKey};
 
 use super::*;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod kimi_cli_cases;
+
 const STARTER: &str = "principal:starter";
 const APPROVER: &str = "principal:approver";
 const SIMPLE: &str = r#"afl 1

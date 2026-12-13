@@ -8,7 +8,7 @@ pub use af_extension::{
     InferenceTransportError, Invocation, Operation, ReadPermit, schema_digest,
 };
 #[cfg(unix)]
-pub use af_extension::{UnixMount, receive_descriptors};
+pub use af_extension::{UnixMount, node_prompt, receive_descriptors};
 #[cfg(unix)]
 mod overlay;
 #[cfg(unix)]

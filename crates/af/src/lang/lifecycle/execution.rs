@@ -106,7 +106,7 @@ struct ClockCalibration {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ConnectorConfiguration {
-    executable: PathBuf,
+    pub(super) executable: PathBuf,
     pub(super) executable_digest: String,
     pub(super) authority_instance_id: String,
     pub(super) repositories: BTreeSet<String>,
@@ -645,12 +645,13 @@ impl BoundExecution {
             .providers
             .iter()
             .map(|(id, pinned)| {
+                let repository = config.local_repositories.get(&run.repository);
                 let config = config
                     .providers
                     .get(id)
                     .filter(|config| config.applies(&run.repository))
                     .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.clone())))?;
-                let live = config.declaration(id, pin, local_git.map(|git| git.config))?;
+                let live = config.declaration(id, pin, repository)?;
                 if &live != pinned {
                     return Err(refused("AFL provider differs from the signed run"));
                 }
