@@ -14,6 +14,8 @@ import time
 import unittest
 import xml.etree.ElementTree as ET
 
+sys.dont_write_bytecode = True
+
 
 def collect_test_ids(suite):
     ids = []
@@ -33,7 +35,7 @@ def load_module(script_path):
     return module
 
 
-def run_single(script, output, tests_file=None):
+def run_single(script, output, names=None):
     Path(output).parent.mkdir(parents=True, exist_ok=True)
     Path(output).unlink(missing_ok=True)
     records = []
@@ -50,6 +52,10 @@ def run_single(script, output, tests_file=None):
         def addFailure(self, test, err):
             self.outcome = 'failure'
             super().addFailure(test, err)
+
+        def addSuccess(self, test):
+            self.outcome = 'passed'
+            super().addSuccess(test)
 
         def addError(self, test, err):
             self.outcome = 'error'
@@ -74,7 +80,8 @@ def run_single(script, output, tests_file=None):
 
         def stopTest(self, test):
             self.record['time'] = str(time.monotonic() - self.clock)
-            records.append((self.record, self.outcome))
+            if self.outcome is not None:
+                records.append((self.record, self.outcome))
             super().stopTest(test)
 
     class Runner(original):
@@ -84,8 +91,7 @@ def run_single(script, output, tests_file=None):
     unittest.runner.TextTestRunner = Runner
     script_path = Path(__file__).with_name(script)
     try:
-        if tests_file is not None:
-            names = [line.strip() for line in Path(tests_file).read_text().splitlines() if line.strip()]
+        if names is not None:
             module = load_module(script_path)
             suite = unittest.defaultTestLoader.loadTestsFromNames(names, module)
             result = Runner(verbosity=1).run(suite)
@@ -100,7 +106,7 @@ def run_single(script, output, tests_file=None):
             suite = ET.SubElement(root, 'testsuite', name=script)
             for attributes, outcome in records:
                 case = ET.SubElement(suite, 'testcase', attributes)
-                if outcome:
+                if outcome != 'passed':
                     ET.SubElement(case, outcome)
             ET.ElementTree(root).write(output, encoding='unicode')
 
@@ -198,17 +204,24 @@ def run_sharded(script, output, workers):
 
 def main():
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument('--tests-file')
+    selectors = parser.add_mutually_exclusive_group()
+    selectors.add_argument('--tests-file')
+    selectors.add_argument('--test', action='append')
     args, rest = parser.parse_known_args()
     if len(rest) != 2:
-        raise SystemExit(f'usage: {sys.argv[0]} [--tests-file PATH] SCRIPT OUTPUT')
+        raise SystemExit(f'usage: {sys.argv[0]} [--tests-file PATH | --test NAME ...] SCRIPT OUTPUT')
     script, output = rest
-    if args.tests_file is None and Path(script).name == 'test-dev-release.py':
+    if args.tests_file is None and args.test is None and Path(script).name == 'test-dev-release.py':
         workers = min(6, os.cpu_count() or 1)
         if workers > 1:
             run_sharded(script, output, workers)
             return
-    run_single(script, output, tests_file=args.tests_file)
+    names = args.test
+    if args.tests_file is not None:
+        names = [line.strip() for line in Path(args.tests_file).read_text().splitlines() if line.strip()]
+    if names == []:
+        raise SystemExit('empty unittest selection')
+    run_single(script, output, names)
 
 
 if __name__ == '__main__':

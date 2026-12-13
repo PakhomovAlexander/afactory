@@ -52,6 +52,15 @@ def copy_catalog_sources(root):
     shutil.copyfile(ROOT / 'rust-toolchain.toml', root / 'rust-toolchain.toml')
 
 
+def copy_task_policy_sources(root):
+    for name in ('.af/code-policy.toml', '.af/task-catalog.toml',
+                 'fixtures/issue-workflows/approved-code-policy.toml',
+                 'fixtures/issue-workflows/replacement-catalog.toml'):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / name, path)
+
+
 def copy_aflip_sources(root):
     shutil.copytree(ROOT / 'docs/aflip', root / 'docs/aflip')
 
@@ -703,7 +712,7 @@ if mode == 'malformed':
             root = Path(tmp)
             scripts = root / 'scripts'
             scripts.mkdir()
-            for name in ('verify.sh', 'verify-body.sh', 'gate-owner.py'):
+            for name in ('verify.sh', 'verify-body.sh', 'gate-owner.py', 'ci-step.py'):
                 shutil.copy2(ROOT / 'scripts' / name, scripts / name)
             shutil.copy2(ROOT / 'scripts/test-classes.py', scripts / 'test-classes.py')
             for source in (ROOT / 'scripts').glob('test-*.py'):
@@ -783,8 +792,7 @@ if mode == 'malformed':
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             observed = tc.read(calls)
             task_plan = Path(observed['run']) / 'test-plan.json'
-            self.assertEqual(observed['args'], ['test-build', 'task-gate-check',
-                                                f'TEST_PLAN={task_plan}'])
+            self.assertEqual(observed['args'], ['task-local-check', f'TEST_PLAN={task_plan}'])
             self.assertEqual(observed['skip_file'], observed['run'] + '/skip-release-steps.txt')
             self.assertEqual(observed['skip_release_steps'], ' '.join(expected_skip))
             self.assertEqual({key: tc.read(task_plan)[key]
@@ -810,8 +818,7 @@ if mode == 'malformed':
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 observed = tc.read(calls)
                 task_plan = Path(observed['run']) / 'test-plan.json'
-                self.assertEqual(observed['args'], ['test-build', 'task-gate-check',
-                                                    f'TEST_PLAN={task_plan}'])
+                self.assertEqual(observed['args'], ['task-local-check', f'TEST_PLAN={task_plan}'])
                 self.assertEqual(observed['skip_release_steps'], want_skip)
                 self.assertEqual({key: tc.read(task_plan)[key]
                                   for key in ('profile', 'context', 'selected')},
@@ -1008,6 +1015,7 @@ if mode == 'malformed':
             root = Path(tmp)
             shutil.copy2(ROOT / 'Makefile', root / 'Makefile')
             copy_aflip_sources(root)
+            copy_task_policy_sources(root)
             shutil.copyfile(ROOT / 'rust-toolchain.toml', root / 'rust-toolchain.toml')
             shutil.copytree(ROOT / 'scripts', root / 'scripts')
             for directory in ('.config', 'schemas', '.github'):
@@ -2064,6 +2072,26 @@ class Metrics(unittest.TestCase):
 
 
 class TaskGateConfig(unittest.TestCase):
+    def test_policy_parity_allows_operator_bindings_and_refuses_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            copy_task_policy_sources(root)
+            # The live and fixture catalogs already bind kimi-implementer differently.
+            tc.audit_task_policy(root)
+            live = root / '.af/task-catalog.toml'
+            original = live.read_text()
+            live.write_text(original.replace('"allow_targeted_repairs" = false',
+                                             '"allow_targeted_repairs" = true'))
+            with self.assertRaisesRegex(ValueError, 'allow_targeted_repairs differs'):
+                tc.audit_task_policy(root)
+            live.write_text(original.replace('"af.task-catalog/2"', '"af.task-catalog/99"'))
+            with self.assertRaisesRegex(ValueError, 'unexpected catalog'):
+                tc.audit_task_policy(root)
+            live.write_text(original)
+            (root / '.af/code-policy.toml').write_text('schema = "af.code-task-policy/1"\n')
+            with self.assertRaisesRegex(ValueError, 'differs from approved-code-policy'):
+                tc.audit_task_policy(root)
+
     def test_task_gate_presets_and_checked_in_config_invariants(self):
         self.assertIn('task-gate-v1.json', tc.schema_documents())
         # Validate general invariants on the live repo config so operators can reconfigure
@@ -2163,7 +2191,7 @@ class TaskGateConfig(unittest.TestCase):
             shutil.copyfile(ROOT / 'Makefile', root / 'Makefile')
             copy_aflip_sources(root)
             for name in ('verify.sh', 'verify-body.sh', 'gate-owner.py', 'ci-step.py',
-                         'test-class-python.py'):
+                         'test-class-python.py', 'gate_test_evidence.py'):
                 shutil.copyfile(ROOT / 'scripts' / name, scripts / name)
             for shell_name in ('verify.sh', 'verify-body.sh'):
                 (scripts / shell_name).chmod(0o755)
@@ -2201,10 +2229,12 @@ class TaskGateConfig(unittest.TestCase):
                 path = scripts / name
                 path.parent.mkdir(exist_ok=True)
                 path.write_text(sample if name in unittest_wrapped else 'pass\n')
+            (scripts / 'contract-inventory.py').write_text(
+                'import os\nraise SystemExit(97 if os.getenv("FAIL_INVENTORY") else 0)\n')
             (scripts / 'test-classes.py').write_text(
                 'import json, pathlib, subprocess, sys\n'
                 'cmd = sys.argv[1]\n'
-                'if cmd in ("plan", "task-gate"):\n'
+                'if cmd in ("plan", "task-gate", "non-rust-only"):\n'
                 '    raise SystemExit(subprocess.call([sys.executable, "scripts/real-test-classes.py", *sys.argv[1:]]))\n'
                 'if cmd == "execute":\n'
                 '    plan = json.loads(pathlib.Path(sys.argv[sys.argv.index("--plan") + 1]).read_text())\n'
@@ -2216,7 +2246,8 @@ class TaskGateConfig(unittest.TestCase):
             tools.mkdir()
             (tools / 'python3').symlink_to(sys.executable)
             cargo = tools / 'cargo'
-            cargo.write_text(f'#!{sys.executable}\nimport sys\nsys.exit(0)\n')
+            cargo.write_text(f'#!{sys.executable}\nimport os, sys\n'
+                             'sys.exit(96 if sys.argv[1] == "fmt" and os.getenv("FAIL_FMT") else 0)\n')
             cargo.chmod(0o755)
             hostile_skip = root / 'hostile-skip.txt'
             hostile_skip.write_text('dev-release-tests\naf-pin\n')
@@ -2268,6 +2299,62 @@ class TaskGateConfig(unittest.TestCase):
                         class_labels = [r['label'] for r in records
                                         if r['stage'] == 'tests' and r['label'].startswith('class-')]
                         self.assertEqual(class_labels, want_classes)
+                    if cmd[-2:] == ['--profile', 'task']:
+                        labels = [r['label'] for r in records]
+                        self.assertEqual(labels[:5], [
+                            'fmt', 'test-catalog', 'task-policy', 'contract-inventory', 'test-build'])
+                        self.assertEqual(labels.count('contract-inventory'), 1)
+                        self.assertEqual(labels.count('test-catalog'), 1)
+                        evidence = [json.loads(line.removeprefix('test evidence '))
+                                    for line in result.stdout.splitlines() if line.startswith('test evidence ')]
+                        self.assertTrue(any(row['counts'] == dict(passed=1, failed=0, skipped=0)
+                                            for row in evidence))
+
+            task = ['bash', str(scripts / 'verify.sh'), '--profile', 'task']
+            snapshot = 'sha256:' + 'a' * 64
+            config_scope = dict(AF_CHECK_SOURCE_SNAPSHOT=snapshot,
+                                AF_CHECK_TASK_GATE_WHITESPACE_ONLY='1',
+                                AF_CHECK_CHANGED_FILES_LIST='.config/task-gate.json')
+
+            def run_task(overrides=(), **settings):
+                report.unlink(missing_ok=True)
+                result = subprocess.run(task + list(overrides), cwd=root, env=dict(
+                    base_env, AF_CHECK_REPORT=str(report), **settings), capture_output=True,
+                    text=True, timeout=20)
+                return result, [json.loads(line)['label'] for line in report.read_text().splitlines()
+                                if 'label' in json.loads(line)]
+
+            # Fresh invocations revalidate even after success under the same shared Cargo target.
+            failed, labels = run_task(FAIL_FMT='1')
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(labels, ['fmt'])
+            failed, labels = run_task(FAIL_INVENTORY='1')
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(labels, ['fmt', 'test-catalog', 'task-policy', 'contract-inventory'])
+            for scope, overrides in (
+                (config_scope, ()),
+                ({'AF_CHECK_CHANGED_FILES_LIST': 'docs/ordinary.md'}, ()),
+                (dict(config_scope, AF_CHECK_CHANGED_FILES_LIST='.config/task-gate.json\nCargo.toml'), ()),
+                (dict(config_scope, AF_CHECK_SOURCE_SNAPSHOT=''), ()),
+                (dict(config_scope, AF_CHECK_TASK_GATE_WHITESPACE_ONLY=''), ()),
+                (config_scope, ('--label', 'test:functional')),
+            ):
+                with self.subTest(scope=scope, overrides=overrides):
+                    result, labels = run_task(overrides, **scope)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    skipped = (scope == config_scope and not overrides
+                               or scope.get('AF_CHECK_CHANGED_FILES_LIST') == 'docs/ordinary.md')
+                    self.assertEqual('rust-build-not-run' in labels, skipped)
+                    self.assertEqual('fmt' in labels, not skipped)
+                    self.assertEqual('test-build' in labels, not skipped)
+                    self.assertEqual(labels.count('contract-inventory'), 1)
+
+            tc.write(root / '.config/task-gate.json', {
+                'schema': 'af.task-gate/1', 'labels': ['invalid'], 'exclude_release_steps': [],
+            })
+            failed, labels = run_task()
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(labels, ['fmt', 'test-catalog'])
 
     def test_task_gate_check_omits_excluded_step_without_faking_pass_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:

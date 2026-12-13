@@ -261,7 +261,8 @@ def main():
         (repo / '.config').mkdir()
         (repo / 'tests').mkdir()
         for name in ['verify.sh', 'verify-body.sh', 'gate-owner.py', 'nextest-gate.py',
-                     'ci-step.py', 'test-time-report.py', 'test-classes.py']:
+                     'ci-step.py', 'test-time-report.py', 'test-classes.py',
+                     'gate_test_evidence.py']:
             shutil.copyfile(ROOT / 'scripts' / name, repo / 'scripts' / name)
         # The test recipe starts nextest through the quarantine exclusion, which reads these.
         shutil.copyfile(ROOT / '.config/nextest.toml', repo / '.config/nextest.toml')
@@ -476,6 +477,29 @@ def main():
         command = shlex.split(recipe.replace(PROBE_NAME, 'retired_native_probe'))
         result = run(command, repo, dict(env, AF_GATE_PROBE_MARKER=str(marker)))
         assert result.returncode == 4 and not marker.exists(), result  # nextest NO_TESTS_RUN
+        snapshot = 'sha256:' + 'a' * 64
+        focused = dict(env, AF_FOCUSED_TEST_EVIDENCE='1', AF_CHECK_SOURCE_SNAPSHOT=snapshot)
+        for name, settings in [('always_passes', {}), ('controlled_failure', {'AF_STORE_TEST_FAIL': '1'}),
+                               ('retired', {})]:
+            expression = f'test(={name})'
+            result = run([sys.executable, 'scripts/nextest-gate.py', '--workspace', '--locked',
+                          '--profile', 'ci', '--no-tests', 'fail', '-E', expression],
+                         repo, dict(focused, **settings))
+            records = [json.loads(line.removeprefix('test evidence ')) for line in result.stdout.splitlines()
+                       if line.startswith('test evidence ')]
+            assert records, result
+            row = records[0]
+            assert row['snapshot_id'] == snapshot and expression in row['argv'], row
+            assert row['assertions'] == 'unobserved', row
+            if name == 'retired':
+                assert result.returncode != 0 and not row['cases'], row
+                assert row['junit'] in ('empty', 'missing'), row
+            else:
+                outcome = 'failed' if settings else 'passed'
+                assert (result.returncode == 0) == (not settings), result
+                assert row['counts'][outcome] == 1 and row['filtered_or_ignored'] > 0, row
+                assert row['cases'] == [['af-runtime', name, outcome]], row
+                assert row['selected_without_case'] == 0, row
         print('PASS: exact native probe recipe executes on sealed and writable sources; '
               'gate-owned JUnit records execution; failed proof runs once; obsolete selection fails')
 

@@ -26,6 +26,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -33,6 +34,8 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+
+sys.dont_write_bytecode = True
 
 REPORT = Path(__file__).resolve().parent / 'test-time-report.py'
 # nextest's exit status when tests failed and nothing else did: only then is there a failed set
@@ -158,7 +161,31 @@ def run_nextest(command, reports, named, junit, announce):
         config.write_text('[store]' + chr(10) + 'dir = ' + json.dumps(str(run / 'store')) + chr(10))
         if announce:
             print(f'nextest gate reports: {run / "store"}', flush=True)
-        code = subprocess.call(command + ['--tool-config-file', f'af-gate:{config}'])
+        invocation = command + ['--tool-config-file', f'af-gate:{config}']
+        if os.getenv('AF_FOCUSED_TEST_EVIDENCE') == '1':
+            from gate_test_evidence import record
+            selected = filtered = filtered_binaries = None
+            with subprocess.Popen(invocation, stderr=subprocess.PIPE) as process:
+                # Stream diagnostics unchanged. Bound each read even if a test emits a
+                # line without newlines. nextest's Starting line counts skipped selections.
+                for line in iter(lambda: process.stderr.readline(8192), b''):
+                    sys.stderr.buffer.write(line)
+                    sys.stderr.buffer.flush()
+                    clean = re.sub(rb'\x1b\[[0-9;]*m', b'', line)
+                    match = re.search(rb'^\s*Starting (\d+) tests? across \d+ binar(?:y|ies)'
+                                      rb'(?: \(([^()]+) skipped\))?\s*$', clean)
+                    if match and selected is None:
+                        selected = int(match[1])
+                        skipped = match[2] or b''
+                        tests = re.search(rb'(\d+) tests?\b', skipped)
+                        binaries = re.search(rb'(\d+) binar(?:y|ies)\b', skipped)
+                        filtered = int(tests[1]) if tests else 0
+                        filtered_binaries = int(binaries[1]) if binaries else 0
+                code = process.wait()
+            record(invocation, code, None if stale else junit, selected=selected, filtered=filtered,
+                   filtered_binaries=filtered_binaries)
+        else:
+            code = subprocess.call(invocation)
     finally:
         config.unlink(missing_ok=True)
     report(junit, stale)
@@ -290,12 +317,16 @@ def isolated_runner(arguments, run):
         directory.mkdir(parents=True, exist_ok=True)
         config.write_text('[store]' + chr(10) + 'dir = ' + json.dumps(str(store)) + chr(10))
         print(f'isolation rerun: {test_name(test)}', flush=True)
+        invocation = base + ['-E', f'binary_id(={binary}) & test(={name})',
+                             '--tool-config-file', f'af-gate:{config}']
         try:
-            code = run_supervised(base + ['-E', f'binary_id(={binary}) & test(={name})',
-                                          '--tool-config-file', f'af-gate:{config}'], seconds)
+            code = run_supervised(invocation, seconds)
         finally:
             config.unlink(missing_ok=True)
         cases = failed_tests(store / junit)
+        if os.getenv('AF_FOCUSED_TEST_EVIDENCE') == '1':
+            from gate_test_evidence import record
+            record(invocation, code, store / junit, selected=1)
         try:
             recorded = len(ET.parse(store / junit).getroot().findall('.//testcase'))
         except (OSError, ET.ParseError):

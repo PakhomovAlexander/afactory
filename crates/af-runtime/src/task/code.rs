@@ -796,6 +796,32 @@ fn changed_paths_between(
     changed.into_iter().collect()
 }
 
+const TASK_GATE_CONFIG: &str = ".config/task-gate.json";
+
+fn task_gate_whitespace_only(
+    cas: &Cas,
+    baseline: &af_source_git::Manifest,
+    candidate: &af_source_git::Manifest,
+    changes: &[String],
+) -> bool {
+    if changes != [TASK_GATE_CONFIG] {
+        return false;
+    }
+    let read = |manifest: &af_source_git::Manifest| {
+        let entry = manifest.get(TASK_GATE_CONFIG)?;
+        if entry.kind != af_source_git::EntryKind::File || entry.size > 32 * 1024 {
+            return None;
+        }
+        cas.get_bounded(&entry.content, entry.size)
+            .ok()
+            .filter(|bytes| bytes.len() as u64 == entry.size)
+    };
+    match (read(baseline), read(candidate)) {
+        (Some(base), Some(head)) => base.trim_ascii() == head.trim_ascii(),
+        _ => false,
+    }
+}
+
 /// The Task's captured source for `candidate`: its root ancestor along `parent_snapshot_id`,
 /// or the candidate itself when it has no parent.
 fn root_snapshot(
@@ -1465,13 +1491,16 @@ impl CodeTaskDomain {
         let cluster_input = self.take_cluster_input(input);
         let source = input.inputs.get("source").ok_or("Check needs source")?;
         let (snapshot_id, snapshot, manifest) = source_snapshot(cas, source)?;
-        let changed_files = match root_snapshot(cas, &snapshot_id, &snapshot) {
-            Ok((root_id, root_manifest)) if root_id != snapshot_id => {
-                let paths = changed_paths_between(&root_manifest, &manifest);
-                (!paths.is_empty()).then_some(paths)
-            }
-            _ => None,
-        };
+        let (changed_files, task_gate_whitespace) =
+            match root_snapshot(cas, &snapshot_id, &snapshot) {
+                Ok((root_id, root_manifest)) if root_id != snapshot_id => {
+                    let paths = changed_paths_between(&root_manifest, &manifest);
+                    let whitespace =
+                        task_gate_whitespace_only(cas, &root_manifest, &manifest, &paths);
+                    ((!paths.is_empty()).then_some(paths), whitespace)
+                }
+                _ => (None, false),
+            };
         // The pipeline chose the remote checks (ADR-0140); their target is settled before any
         // check starts: a mapping that no longer names the plan's destination, or a Task whose
         // Store identity cannot be read, ends the Attempt here.
@@ -1634,6 +1663,10 @@ impl CodeTaskDomain {
                 .iter()
                 .flat_map(RustupHome::environment)
                 .fold(runner, |runner, (key, value)| runner.with_env(key, value));
+            runner = runner.with_env("AF_CHECK_SOURCE_SNAPSHOT", snapshot_id.clone());
+            if task_gate_whitespace {
+                runner = runner.with_env("AF_CHECK_TASK_GATE_WHITESPACE_ONLY", "1");
+            }
             if let Some(list) = changed_files.as_deref().and_then(encode_changed_files_env) {
                 runner = runner.with_env(CHECK_CHANGED_FILES_LIST_ENV, list);
             }
@@ -3468,6 +3501,39 @@ impl TaskDomain for CodeTaskDomain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_gate_whitespace_shortcut_needs_exact_regular_file_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = Cas::open(dir.path()).unwrap();
+        let manifest = |bytes: &[u8], kind| af_source_git::Manifest {
+            entries: vec![af_source_git::Entry {
+                path: TASK_GATE_CONFIG.into(),
+                kind,
+                content: cas.put(bytes).unwrap(),
+                size: bytes.len() as u64,
+            }],
+        };
+        use af_source_git::EntryKind::{File, Symlink};
+        let base = manifest(b"{\"labels\":[\"test:functional\"]}\n", File);
+        let whitespace = manifest(b" \n{\"labels\":[\"test:functional\"]}\r\n", File);
+        let different = manifest(b"{\"labels\":[\"test:uix\"]}\n", File);
+        let symlink = manifest(b" \n{\"labels\":[\"test:functional\"]}\r\n", Symlink);
+        let mut missing = whitespace.clone();
+        missing.entries[0].content = format!("sha256:{}", "f".repeat(64));
+        let exact = [TASK_GATE_CONFIG.to_owned()];
+        let mixed = [TASK_GATE_CONFIG.to_owned(), "Cargo.toml".to_owned()];
+        assert!(task_gate_whitespace_only(&cas, &base, &whitespace, &exact));
+        for (head, changes) in [
+            (&different, exact.as_slice()),
+            (&symlink, exact.as_slice()),
+            (&missing, exact.as_slice()),
+            (&whitespace, mixed.as_slice()),
+            (&whitespace, &[]),
+        ] {
+            assert!(!task_gate_whitespace_only(&cas, &base, head, changes));
+        }
+    }
 
     #[test]
     fn executable_evaluation_refuses_wrong_envelopes_missing_ports_and_stale_payloads() {

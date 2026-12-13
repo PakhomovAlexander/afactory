@@ -18,6 +18,8 @@ import sys
 import time
 import unicodedata
 
+sys.dont_write_bytecode = True
+
 STAGES = ('preflight', 'lint', 'build', 'tests', 'release')
 USAGE = 'usage: ci-step.py [--stage STAGE] [--fix COMMAND] LABEL COMMAND [ARGS...]'
 
@@ -188,6 +190,10 @@ def main():
         with Path(summary).open('a') as stream:
             stream.write(f'- `{label}`: {elapsed:.3f}s; exit {code}\n')
     report_step(label, stage, fix, command, code)
+    if (os.getenv('AF_FOCUSED_TEST_EVIDENCE') == '1' and len(command) >= 4
+            and command[1] == 'scripts/test-class-python.py'):
+        from gate_test_evidence import record
+        record(command, code, Path(command[-1]))
     print(f'[{label}] {elapsed:.3f}s, exit {code}', flush=True)
     if code != 0 and stage == 'preflight':
         hint = f'; fix: {fix}' if fix else ''

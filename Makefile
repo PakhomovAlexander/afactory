@@ -114,7 +114,9 @@ override _HARNESS_CHECK := --preflight
 
 release-check:
 	@if [ "$(_ACTIVE_SKIP_RELEASE_STEPS)" = "__MISSING_SKIP_STEPS_FILE__" ]; then echo "missing AF_TASK_GATE_SKIP_STEPS_FILE: $(AF_TASK_GATE_SKIP_STEPS_FILE)" >&2; exit 2; fi
+ifeq ($(filter task-local-check,$(MAKECMDGOALS)),)
 	$(if $(filter contract-inventory,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/contract-inventory: NOT RUN ===",$(CI_STEP) --stage release contract-inventory python3 -I scripts/contract-inventory.py)
+endif
 	$(if $(filter contract-inventory-tests,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/contract-inventory-tests: NOT RUN ===",$(CI_STEP) --stage release contract-inventory-tests python3 scripts/test-class-python.py test-contract-inventory.py "$(BASE_EVIDENCE)/test-contract-inventory.py.xml")
 	$(if $(filter release-harness,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/release-harness: NOT RUN ===",$(CI_STEP) --stage release release-harness python3 scripts/performance/cli.py harness-digest $(_HARNESS_CHECK))
 	$(if $(filter release-contract,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/release-contract: NOT RUN ===",$(CI_STEP) --stage release release-contract python3 scripts/release-contract.py)
@@ -183,7 +185,9 @@ TEST_LABEL_FILE ?=
 base-check: release-check aflip-check
 	$(CI_STEP) --stage preflight gate-owner python3 scripts/test-class-python.py test-gate-owner.py "$(BASE_EVIDENCE)/test-gate-owner.py.xml"
 	$(CI_STEP) --stage preflight test-classes python3 scripts/test-class-python.py test-test-classes.py "$(BASE_EVIDENCE)/test-test-classes.py.xml"
+ifeq ($(filter task-local-check,$(MAKECMDGOALS)),)
 	$(CI_STEP) --stage preflight test-catalog python3 scripts/test-classes.py audit
+endif
 
 # Run before a PR changing scripts/performance/, crates/af-runtime/examples/perf-probe/,
 # crates/af-runtime/build.rs, the experiment runtime, or kernel receipts (ADR-0252).
@@ -224,6 +228,39 @@ else
 task-gate-check: base-check fmt lint
 	python3 scripts/test-classes.py execute --plan "$(TEST_PLAN)" --threads $(TEST_THREADS) $(_HARNESS_CHECK)
 endif
+
+# The wrapper checked formatting (where applicable) before resolving TEST_PLAN.
+# Only this ordered invocation shares the successful early inventory check with
+# release-check. A fresh invocation starts at preflight, regardless of target contents.
+.PHONY: task-local-check task-policy-check task-contract-inventory check-config
+ifneq ($(filter task-local-check,$(MAKECMDGOALS)),)
+ifneq ($(MAKECMDGOALS),task-local-check)
+$(error task-local-check must be the only goal)
+endif
+.NOTPARALLEL:
+endif
+task-local-check: override _ACTIVE_SKIP_RELEASE_STEPS := $(if $(AF_TASK_GATE_SKIP_STEPS_FILE),$(shell test -f "$(AF_TASK_GATE_SKIP_STEPS_FILE)" && tr '\n' ' ' < "$(AF_TASK_GATE_SKIP_STEPS_FILE)" || echo __MISSING_SKIP_STEPS_FILE__),)
+task-local-check: override _HARNESS_CHECK := --development-preflight
+ifeq ($(AF_TASK_GATE_SKIP_RUST),1)
+task-local-check: task-policy-check task-contract-inventory base-check
+	python3 scripts/test-classes.py execute --plan "$(TEST_PLAN)" --threads $(TEST_THREADS) $(_HARNESS_CHECK) --skip-rust --skip-rust-reason "$(AF_TASK_GATE_SKIP_RUST_REASON)"
+else
+task-local-check: task-policy-check task-contract-inventory test-build base-check lint
+	python3 scripts/test-classes.py execute --plan "$(TEST_PLAN)" --threads $(TEST_THREADS) $(_HARNESS_CHECK)
+endif
+
+task-policy-check:
+	$(CI_STEP) --stage preflight task-policy python3 scripts/test-classes.py policy
+
+task-contract-inventory:
+	@if [ "$(_ACTIVE_SKIP_RELEASE_STEPS)" = "__MISSING_SKIP_STEPS_FILE__" ]; then echo "missing AF_TASK_GATE_SKIP_STEPS_FILE: $(AF_TASK_GATE_SKIP_STEPS_FILE)" >&2; exit 2; fi
+	$(if $(filter contract-inventory,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/contract-inventory: NOT RUN ===",$(CI_STEP) --stage release contract-inventory python3 -I scripts/contract-inventory.py)
+
+check-config: export AF_FOCUSED_TEST_EVIDENCE := 1
+check-config: task-policy-check task-contract-inventory
+	$(CI_STEP) --stage preflight test-catalog python3 scripts/test-classes.py audit
+	$(CI_STEP) --stage tests contract-inventory-tests python3 scripts/test-class-python.py test-contract-inventory.py "$(BASE_EVIDENCE)/test-contract-inventory.py.xml"
+	$(CI_STEP) --stage tests test-classes python3 scripts/test-class-python.py --test TaskGateConfig.test_task_gate_presets_and_checked_in_config_invariants --test TaskGateConfig.test_task_gate_schema_and_reader_reject_empty_and_unknown_labels test-test-classes.py "$(BASE_EVIDENCE)/test-test-classes.py.xml"
 
 .PHONY: test-labels
 test-labels:

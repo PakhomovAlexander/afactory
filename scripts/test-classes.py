@@ -551,6 +551,61 @@ def task_gate(value=None, path=None, labels=None, exclude_steps=(), include_step
     return resolved, effective_steps
 
 
+def audit_task_policy(root=ROOT):
+    """Compare the checked-in project authority with its approved fixture."""
+    sys.path.insert(0, str(ROOT / 'scripts/performance'))
+    from perflab._vendor import tomli
+
+    fixture = root / 'fixtures/issue-workflows'
+    policy = root / '.af/code-policy.toml'
+    approved = fixture / 'approved-code-policy.toml'
+    if policy.read_bytes() != approved.read_bytes():
+        raise ValueError(f'{policy.name} differs from {approved.name}; review both files')
+    code = tomli.loads(policy.read_text())
+    if (code.get('schema') != 'af.code-task-policy/1'
+            or not isinstance(code.get('checks'), dict)
+            or not {'kernel', 'markdownlint'} <= code['checks'].keys()
+            or type(code.get('check_wall_ms')) is not int or code['check_wall_ms'] <= 0):
+        raise ValueError(f'{policy.name}: invalid project code policy header or checks')
+
+    staged = tomli.loads((fixture / 'replacement-catalog.toml').read_text())
+    live = tomli.loads((root / '.af/task-catalog.toml').read_text())
+    for name, value in (('task-catalog.toml', live), ('replacement-catalog.toml', staged)):
+        # These are project-specific invariants. Native admission still validates
+        # typed policies and catalogs, including resolution of operator bindings.
+        required = {'schema', 'code_policy', 'report_policy', 'no_match', 'review',
+                    'packages', 'providers', 'kinds', 'independence', 'provider_admission'}
+        if (value.keys() != required or value['schema'] != 'af.task-catalog/2'
+                or value['code_policy'] != '.af/code-policy.toml'
+                or value['report_policy'] != '.af/report-policy.toml'
+                or value['no_match'] != 'refuse'):
+            raise ValueError(f'{name}: unexpected catalog fields, schema, or code policy path')
+        review = value['review']
+        if (not isinstance(review, dict)
+                or type(review.get('allow_targeted_repairs')) is not bool):
+            raise ValueError(f'{name}: review.allow_targeted_repairs must be an explicit boolean')
+        if (review.keys() != {'generation', 'gate', 'clean_rounds', 'max_rounds',
+                              'reviewers', 'allow_targeted_repairs'}
+                or type(review['generation']) is not int or review['generation'] != 2
+                or any(type(review[field]) is not int for field in ('clean_rounds', 'max_rounds'))
+                or not 1 <= review['clean_rounds'] <= review['max_rounds']
+                or not isinstance(review['reviewers'], dict) or not review['reviewers']):
+            raise ValueError(f'{name}: invalid review settings')
+        packages, providers = value.get('packages'), value.get('providers')
+        if (not isinstance(packages, dict) or not packages or not isinstance(providers, dict)
+                or any(p not in packages or not isinstance(v, str) or not v.strip()
+                       for p, v in providers.items())):
+            raise ValueError(f'{name}: invalid package or provider bindings')
+        for pin in packages.values():
+            if (not isinstance(pin, dict) or pin.keys() != {'version', 'digest', 'path'}
+                    or not all(isinstance(v, str) and v.strip() for v in pin.values())
+                    or not re.fullmatch(r'sha256:[0-9a-f]{64}', pin['digest'])):
+                raise ValueError(f'{name}: invalid package pin')
+    if live['review']['allow_targeted_repairs'] != staged['review']['allow_targeted_repairs']:
+        raise ValueError('review.allow_targeted_repairs differs between task-catalog.toml '
+                         'and replacement-catalog.toml')
+
+
 def audit_source(cat=None):
     """Catch new integration modules, binaries and script checks even on a fast plan."""
     cat = cat or catalog()
@@ -1005,13 +1060,14 @@ def non_rust_only_diff_env(env_name, root=ROOT):
     return non_rust_only_diff_lines(raw.splitlines(), root=root)
 
 
-def run_class(plan, kind, out, threads, build_scope='class', *, development_preflight=False, skip_rust=False):
+def run_class(plan, kind, out, threads, build_scope='class', *, development_preflight=False,
+              skip_rust=False, skip_rust_reason='non-Rust-only diff'):
     validate_plan(plan)
     audit_source()
     if kind not in plan['selected']:
         raise ValueError(f'{kind} is NOT RUN in this plan')
     out.mkdir(parents=True, exist_ok=True)
-    for path in [*out.glob('*.xml'), out / 'receipt.json', out / 'report.json']:
+    for path in [*out.glob('*.xml'), out / 'receipt.json', out / 'report.json', out / 'rust-skipped.json']:
         path.unlink(missing_ok=True)
     write(out / 'plan.json', plan)
     # Ownership is mandatory even for a single selected class, before any Cargo process.
@@ -1092,7 +1148,7 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
         if skip_rust:
             result['rust'] = {
                 'state': 'NOT RUN',
-                'reason': 'non-Rust-only diff',
+                'reason': skip_rust_reason,
                 'skipped_binary_scripts': sorted(skipped_binary_scripts),
             }
         write(out / 'report.json', result)
@@ -1108,7 +1164,7 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
             'schema': 'af.test-class-rust-skipped/1',
             'class': kind,
             'state': 'NOT RUN',
-            'reason': 'non-Rust-only diff',
+            'reason': skip_rust_reason,
             'skipped_binary_scripts': sorted(skipped_binary_scripts),
         })
     else:
@@ -1137,6 +1193,7 @@ def main():
     tg.add_argument('--output', required=True)
     tg.add_argument('--skip-steps-output')
     sub.add_parser('audit')
+    sub.add_parser('policy')
     sub.add_parser('catalog', help='print the complete projected class catalog')
     schema = sub.add_parser('schemas')
     schema.add_argument('--write', action='store_true')
@@ -1156,6 +1213,7 @@ def main():
     run.add_argument('--build-scope', choices=('class', 'plan'), default='class')
     run.add_argument('--development-preflight', action='store_true')
     run.add_argument('--skip-rust', action='store_true')
+    run.add_argument('--skip-rust-reason', default='non-Rust-only diff')
     build = sub.add_parser('build-inventory')
     build.add_argument('--plan', required=True)
     build.add_argument('--output', required=True)
@@ -1166,6 +1224,7 @@ def main():
     execute.add_argument('--threads', type=int, default=4)
     execute.add_argument('--development-preflight', action='store_true')
     execute.add_argument('--skip-rust', action='store_true')
+    execute.add_argument('--skip-rust-reason', default='non-Rust-only diff')
     non_rust = sub.add_parser('non-rust-only')
     non_rust_source = non_rust.add_mutually_exclusive_group(required=True)
     non_rust_source.add_argument('--changed-files')
@@ -1218,6 +1277,8 @@ def main():
                 stream.write('perf=' + str('perf' in value['selected']).lower() + '\n')
     elif args.command == 'audit':
         audit_source()
+    elif args.command == 'policy':
+        audit_task_policy()
     elif args.command == 'catalog':
         print(catalog_bytes().decode(), end='')
     elif args.command == 'task-gate':
@@ -1249,7 +1310,7 @@ def main():
     elif args.command == 'run':
         run_class(read(args.plan), args.kind, Path(args.output).resolve(), args.threads,
                   args.build_scope, development_preflight=args.development_preflight,
-                  skip_rust=args.skip_rust)
+                  skip_rust=args.skip_rust, skip_rust_reason=args.skip_rust_reason)
     elif args.command == 'non-rust-only':
         if args.changed_files_env is not None:
             return 0 if non_rust_only_diff_env(args.changed_files_env) else 1
@@ -1267,7 +1328,7 @@ def main():
             if args.development_preflight and kind == 'perf':
                 command.append('--development-preflight')
             if args.skip_rust:
-                command.append('--skip-rust')
+                command.extend(['--skip-rust', '--skip-rust-reason', args.skip_rust_reason])
             call(command, 'class-' + kind)
             print(summary(read(evidence_root / kind / 'report.json')))
         if 'e2e' in plan['selected'] and not args.skip_rust:
