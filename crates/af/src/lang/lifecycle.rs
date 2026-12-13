@@ -351,8 +351,7 @@ impl LoadedPin {
         trust: PathBuf,
         policy: Option<PathBuf>,
         expected_closure: Option<&str>,
-        host: &host::Host,
-        allow_unsafe: bool,
+        verify_trust: impl FnOnce(&str) -> Result<(VerifiedTrust, bool)>,
     ) -> Result<Self> {
         if source
             .extension()
@@ -368,7 +367,7 @@ impl LoadedPin {
         let env_bytes = read_text(&env)?;
         let trust_bytes = read_text(&trust)?;
         let policy_bytes = policy.as_deref().map(read_text).transpose()?;
-        let (verified, unsafe_local) = host.verify(&trust_bytes, allow_unsafe, now()?)?;
+        let (verified, unsafe_local) = verify_trust(&trust_bytes)?;
         let environment = super::config::parse_environment(&env_bytes).map_err(refused)?;
         let bindings = environment.bindings();
         let policy_values = policy_bytes
@@ -457,6 +456,14 @@ impl LoadedPin {
     }
 
     fn reopen(state: &State, id: &str, host: &host::Host, allow_unsafe: bool) -> Result<Self> {
+        Self::reopen_with_trust(state, id, |trust| host.verify(trust, allow_unsafe, now()?))
+    }
+
+    fn reopen_with_trust(
+        state: &State,
+        id: &str,
+        verify_trust: impl FnOnce(&str) -> Result<(VerifiedTrust, bool)>,
+    ) -> Result<Self> {
         let bytes = state.get("pin", id)?;
         let public: Option<afl_engine::publication::Pin> = serde_json::from_str(&bytes).ok();
         let locator = match &public {
@@ -470,8 +477,7 @@ impl LoadedPin {
             pin.trust.clone(),
             pin.policy.clone(),
             Some(&pin.closure_digest),
-            host,
-            allow_unsafe,
+            verify_trust,
         )
         .map_err(|error| refused(error.message))?;
         if loaded.pin != pin {
@@ -550,8 +556,7 @@ pub(super) fn pin(args: &PinArgs) -> i32 {
             absolute(&args.trust)?,
             args.policy.as_deref().map(absolute).transpose()?,
             None,
-            &host,
-            args.allow_unsafe_local_trust,
+            |trust| host.verify(trust, args.allow_unsafe_local_trust, now()?),
         )?;
         let state = State::locate(true)?;
         let encoded = serde_json::to_vec(&pin.pin).map_err(invalid)?;
@@ -858,6 +863,12 @@ fn advance<'a>(
         Ok(reducer::Outcome::Waiting(key)) => {
             return decisions::status(store, &key, context, host);
         }
+        Ok(reducer::Outcome::WaitingMonitor(wait)) => {
+            return Ok(Status {
+                active_frames: vec![wait.frame_key.as_str().into()],
+                ..Status::new(context, "waiting_monitor")
+            });
+        }
         Err(reducer::Error::DecisionRequired(path)) => {
             let key = approval::waiting_decision(store, run)
                 .map_err(refused)?
@@ -893,23 +904,40 @@ fn advance<'a>(
 
 fn run_pin(
     state: &State,
-    store: &Store,
+    store: &mut Store,
     id: &str,
     host: &host::Host,
     allow_unsafe: bool,
+    record_time: bool,
 ) -> Result<(RunContext, LoadedPin, Inputs)> {
     let header = store
         .run(id)
         .map_err(refused)?
         .ok_or_else(|| refused("run was not found"))?;
-    let pin = LoadedPin::reopen(state, &header.pin_digest, host, allow_unsafe)?;
+    let admission_time = |store: &mut Store| {
+        let observed = now()?;
+        if record_time {
+            store.record_run_utc_upper(id, observed).map_err(refused)
+        } else {
+            Ok(observed)
+        }
+    };
+    let pin = LoadedPin::reopen_with_trust(state, &header.pin_digest, |trust| {
+        host.verify(trust, allow_unsafe, admission_time(store)?)
+    })?;
     let context = approval::read_run(store, id, &pin.trust).map_err(refused)?;
     if context.started_by != host.actor(pin.unsafe_local)? {
         return Err(refused(
             "the current host principal differs from the run starter",
         ));
     }
-    approval::check_run(&context, &pin.trust, &host.revoked_principals, now()?).map_err(refused)?;
+    approval::check_run(
+        &context,
+        &pin.trust,
+        &host.revoked_principals,
+        admission_time(store)?,
+    )
+    .map_err(refused)?;
     let inputs = Inputs::parse(state.get("inputs", &context.inputs_digest)?)
         .map_err(|error| refused(error.message))?;
     Ok((context, pin, inputs))
@@ -922,10 +950,11 @@ pub(super) fn resume(args: &Resume) -> i32 {
         let host = host::Host::load()?;
         let (context, pin, inputs) = run_pin(
             &state,
-            &store,
+            &mut store,
             &args.run.run_id,
             &host,
             args.allow_unsafe_local_trust,
+            true,
         )?;
         advance(&state, &mut store, &context, &pin, &inputs, &host, None)?
             .execution_result(args.run.json)

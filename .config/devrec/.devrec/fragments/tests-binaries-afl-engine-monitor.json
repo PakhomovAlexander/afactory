@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-afl-engine-monitor",
+  "name": "tests-binaries-afl-engine-monitor",
+  "kind": "docs",
+  "title": "tests-binaries afl-engine::monitor",
+  "body": "\"functional\"",
+  "revision": 1,
+  "revises": null,
+  "retired": false,
+  "supersedes": [],
+  "depends_on": [],
+  "conflicts_with": [],
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "afl-engine::monitor"
+  },
+  "sections": [],
+  "accepted": false,
+  "performance": null,
+  "provenance": null
+}

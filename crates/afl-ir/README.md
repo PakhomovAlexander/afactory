@@ -33,7 +33,8 @@ document written by `compile`. For a compiled document, they check the IR and
 source digests, resolve the bound package closure, rerun the same static
 verifier on the embedded source, and compare the complete lowered IR and
 source spans. With built-in packages, the document can be checked by itself
-from a fresh directory. For local packages, carry the original relative package
+from a fresh directory, including for `on_tick` and `on_diff` monitors.
+For local packages, carry the original relative package
 tree alongside the document. The original source file, lock file, and AF Store
 are unnecessary for this check. All three commands accept flags on either side
 of the input path. The optimizer defaults to `none`.
@@ -204,14 +205,14 @@ compiled IR under those constraints.
 
 ## Compiler output
 
-Compile writes an [`afl/compilation@3` document](../../schemas/afl-compilation-v3.json)
+Compile writes an [`afl/compilation@4` document](../../schemas/afl-compilation-v4.json)
 with `ir`, `source_map`, exact `source` text, the package `closure` and its
 `closure_digest`, and base64-encoded `package_files`. The package files contain
 the exact transitive descriptors and referenced artifacts. Check and validate
 verify the embedded closure and recompile from those bytes without an adjacent
 lock or package directory. The compiled file is limited to 128 MiB and its
 decoded package files to 32 MiB total.
-The [IR schema](../../schemas/afl-ir-v2.json) defines the program envelope.
+The [IR schema](../../schemas/afl-ir-v3.json) defines the program envelope.
 An opcode carries a structural path and operands. Named operations retain
 their names, parallel arms append the lane name, and lowered approvals use
 `<step>/approval`. Control operations carry their ordered blocks or lanes as

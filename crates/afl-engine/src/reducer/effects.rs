@@ -9,9 +9,10 @@ use super::{
     Control, Error, Journal, Reducer, Result, State, Step, array,
     execution::{
         AgentMemoryBinding, AgentMemorySnapshot, Call, DispatchKind, Execution, Observation,
-        PublicationCall, builtin_review, capture_memory_snapshots, memory_snapshot_digest,
-        recorded_response,
+        PublicationCall, WatchObservation, builtin_review, capture_memory_snapshots,
+        memory_snapshot_digest, recorded_response,
     },
+    monitor::{MonitorWait, poll_is_due, retry_poll_at},
     string,
 };
 use crate::{
@@ -21,7 +22,7 @@ use crate::{
     },
     storage::{
         AttemptBudget, DecisionKey, EffectKey, EffectRequest, EffectState, FrameKey,
-        MemoryScopeKey, Reservation,
+        MemoryScopeKey, MonitorEpochState, Reservation,
     },
 };
 
@@ -48,6 +49,7 @@ impl Reducer {
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let Some(Journal {
+            store,
             execution: Some(exec),
             ..
         }) = journal
@@ -135,7 +137,7 @@ impl Reducer {
                 memory_snapshots: Vec::new(),
             },
         };
-        match exec.with_admission(|admission, _| {
+        match exec.with_admission(store, |_, admission, _| {
             Ok(approval::check_spec_quorum(&spec, &exec.run, admission)?)
         }) {
             Ok(()) => {}
@@ -147,7 +149,7 @@ impl Reducer {
         let arguments = self.values(&binding["args"], state)?;
         let consumer_frame = spec.consumer.frame.clone();
         let mut call = make_call(exec, *target, state, &consumer_frame, &arguments)?;
-        let (_, remaining) = exec.time()?;
+        let (_, remaining) = exec.time(store)?;
         call.timeout = call.timeout.min(remaining);
         exec.authorize(&call)?;
         let publication = exec.host.publication(&call);
@@ -168,12 +170,14 @@ impl Reducer {
             spec.consumer = consumer(&call, &binding["args"], exec, None)?;
             None
         };
+        let (dispatched_at_ms, _) = exec.time(store)?;
         let call = PublicationCall {
             call: &call,
             gate: gate.as_ref(),
             deadline: Instant::now()
                 .checked_add(call.timeout)
                 .ok_or(Error::Deadline)?,
+            dispatched_at_ms,
         };
         let Some(prepared) =
             self.request_decision(ops, &spec, duration, journal, |store, admission, record| {
@@ -199,7 +203,7 @@ impl Reducer {
         }) else {
             return Err(Error::Waiting(key));
         };
-        exec.with_admission(|admission, _| {
+        exec.with_admission(store, |store, admission, _| {
             let approved =
                 prepared.verify(&response.choice, &response.receipt, &exec.run, admission)?;
             if !approved {
@@ -315,7 +319,8 @@ impl Reducer {
                 .as_ref()
                 .ok_or(Error::Invalid("publication requires signed approval"))?;
             let gate = publication_gate(ops, state, &call)?;
-            let value = exec.with_admission(|admission, remaining| {
+            let (dispatched_at_ms, _) = exec.time(store)?;
+            let value = exec.with_admission(store, |store, admission, remaining| {
                 call.timeout = call.timeout.min(remaining);
                 sink.publish(
                     store,
@@ -325,6 +330,7 @@ impl Reducer {
                         deadline: Instant::now()
                             .checked_add(call.timeout)
                             .ok_or(Error::Deadline)?,
+                        dispatched_at_ms,
                     },
                     crate::publication::Approval {
                         key,
@@ -386,7 +392,7 @@ impl Reducer {
             attempt: call.pin.ceiling,
             run: exec.run_ceiling,
         };
-        let reserve = exec.with_admission(|admission, _| {
+        let reserve = exec.with_admission(store, |store, admission, _| {
             let Some((key, response)) = &endorsement else {
                 return Ok(store.reserve_operation(&effect, budget)?);
             };
@@ -416,7 +422,7 @@ impl Reducer {
         }
 
         exec.authorize(&call)?;
-        let launch = exec.with_admission(|admission, remaining| {
+        let launch = exec.with_admission(store, |store, admission, remaining| {
             call.timeout = call.timeout.min(remaining);
             if store.launch_recorded(&effect.key)? {
                 return Ok(false);
@@ -429,7 +435,7 @@ impl Reducer {
         })?;
         let (value, usage) = match (adapter, launch) {
             (Some(adapter), true) => {
-                exec.with_admission(|admission, remaining| {
+                exec.with_admission(store, |store, admission, remaining| {
                     exec.authorize(&call)?;
                     call.timeout = call.timeout.min(remaining);
                     if let Some((key, response)) = &endorsement {
@@ -478,7 +484,7 @@ impl Reducer {
                 }
                 match adapter.reconcile(&call, &effect)? {
                     Observation::Completed(value) => (value, None),
-                    Observation::Unknown => {
+                    Observation::Unknown | Observation::ReadFailed => {
                         store.note_unknown(&effect.key)?;
                         if let Some((_, EffectState::Completed(bytes))) =
                             store.effect(&effect.key)?
@@ -492,7 +498,7 @@ impl Reducer {
             (None, _) => {
                 // These deterministic reads can be recomputed after a crash
                 // between claiming the launch and recording completion.
-                let (value, evidence) = exec.with_admission(|_, _| {
+                let (value, evidence) = exec.with_admission(store, |store, _, _| {
                     exec.authorize(&call)?;
                     super::review::dispatch(ops, state, store, exec, &call)
                 })?;
@@ -590,7 +596,10 @@ fn make_call<'a>(
         (exec.pin.operations.get(operation), kind, None)
     };
     let pin = pin.ok_or_else(|| Error::AdapterUnavailable(operation.into()))?;
-    if pin.kind != kind
+    if (pin.kind != kind
+        && !(kind == DispatchKind::Local
+            && pin.kind == DispatchKind::ReadOnlyObservation
+            && afl_ir::is_monitor_watch(operation)))
         || pin.authority_instance_id.is_empty()
         || !af_contracts::is_digest(&pin.adapter_digest)
         || kind == DispatchKind::Provider
@@ -860,4 +869,231 @@ pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
         }
         _ => return Err(invalid),
     })
+}
+
+/// Execute one logical poll using separately reserved, bounded read attempts.
+pub(super) fn dispatch_watch_call(
+    reducer: &Reducer,
+    watch: &Value,
+    state: &State,
+    monitor_frame: &FrameKey,
+    epoch: &MonitorEpochState,
+    journal: &mut Journal<'_, '_>,
+    check_retention: impl Fn(i64, u64) -> Result<()>,
+) -> Result<(Value, i64)> {
+    let operation = string(&watch["operation"])?;
+    let Journal {
+        store,
+        execution: Some(exec),
+        ..
+    } = journal
+    else {
+        return Err(Error::AdapterUnavailable(operation.into()));
+    };
+
+    let pin = exec
+        .pin
+        .operations
+        .get(operation)
+        .ok_or_else(|| Error::AdapterUnavailable(operation.into()))?;
+    if pin.kind != DispatchKind::ReadOnlyObservation
+        || !afl_ir::is_monitor_watch(operation)
+        || pin.authority_instance_id.is_empty()
+        || !af_contracts::is_digest(&pin.adapter_digest)
+    {
+        return Err(Error::Invalid("pinned watch operation declaration"));
+    }
+    let timing = &watch["timing"];
+    let timeout_ms = timing["timeout_ms"]
+        .as_u64()
+        .filter(|ms| *ms > 0)
+        .ok_or(Error::Invalid("watch timeout"))?;
+    let retries = timing["retries"].as_u64().unwrap_or(0);
+    let backoff_ms = timing["retry_backoff_ms"].as_u64().unwrap_or(0);
+    let poll_frame = FrameKey::new(format!(
+        "{}#poll@{}",
+        monitor_frame.as_str(),
+        epoch.poll_count
+    ))?;
+
+    let arguments = reducer.values(&watch["arguments"], state)?;
+    let mut call = Call {
+        frame: &poll_frame,
+        operation,
+        arguments: &arguments,
+        provider: None,
+        pin,
+        timeout: Duration::from_millis(timeout_ms),
+        cancellation: exec.host.cancellation(),
+        tools: &[],
+        memory_bindings: Vec::new(),
+        memory_snapshots: Vec::new(),
+        read_only: true,
+        result_type: &watch["return_type"],
+    };
+
+    let (adapter, declaration) = exec.host.adapter(&call)?;
+    if declaration != call.pin {
+        return Err(Error::Invalid(
+            "live adapter differs from pinned declaration",
+        ));
+    }
+    exec.authorize(&call)?;
+    let consumer = consumer(&call, &watch["arguments"], exec, None)?;
+    let binding = consumer.binding(&exec.run)?;
+    let budget = AttemptBudget {
+        attempt: call.pin.ceiling,
+        run: exec.run_ceiling,
+    };
+    let replay = |bytes: &[u8], cursor| {
+        let value = serde_json::from_slice(bytes)?;
+        bindable(&watch["return_type"], &value)?;
+        Ok((value, cursor))
+    };
+    for attempt in 0..=retries {
+        let frame = if attempt == 0 {
+            poll_frame.clone()
+        } else {
+            FrameKey::new(format!("{}#attempt@{attempt}", poll_frame.as_str()))?
+        };
+        let key = operation_key(exec, &frame, operation, pin)?;
+        let effect = EffectRequest {
+            idempotency_key: key.effect_id.clone(),
+            key,
+            run_id: exec.run.run_id.clone(),
+            frame,
+            consumer: (&binding).into(),
+        };
+
+        let reserve = exec.with_admission(store, |store, _, _| {
+            Ok(store.reserve_operation(&effect, budget)?)
+        })?;
+        let saved = store.watch_attempt(&effect.key)?;
+        if let Reservation::Replay(EffectState::Completed(bytes)) = reserve {
+            adapter.discard_watch_evidence(&effect);
+            return replay(
+                &bytes,
+                saved
+                    .started
+                    .ok_or(Error::Invalid("watch observation time"))?,
+            );
+        }
+        let admit = |admission: &approval::Admission<'_>, remaining| -> Result<Duration> {
+            check_retention(admission.now_ms, retries - attempt)?;
+            exec.authorize(&call)?;
+            Ok(Duration::from_millis(timeout_ms).min(remaining))
+        };
+        if saved.started.is_none() {
+            let now = exec.host.clock()?;
+            let prepared = exec.with_admission(store, |store, admission, remaining| {
+                admit(admission, remaining)?;
+                Ok(store.claim_operation_launch(&effect.key, Some(now.utc_lower_ms))?)
+            })?;
+            if prepared {
+                adapter.watch_prepared();
+            }
+        }
+        let saved = store.watch_attempt(&effect.key)?;
+        let retry_at = if let Some(at) = saved.retry_at {
+            adapter.discard_watch_evidence(&effect);
+            at
+        } else {
+            let started = saved
+                .started
+                .ok_or(Error::Invalid("watch observation time"))?;
+            if let Some(result) = saved.result {
+                let observation = replay(&result.bytes, started)?;
+                store.complete_operation(&effect, result.bytes, result.usage)?;
+                adapter.discard_watch_evidence(&effect);
+                return Ok(observation);
+            }
+            if let Some((_, EffectState::Completed(bytes))) = store.effect(&effect.key)? {
+                adapter.discard_watch_evidence(&effect);
+                return replay(&bytes, started);
+            }
+
+            let (timeout, dispatch) =
+                exec.with_admission(store, |store, admission, remaining| {
+                    let timeout = admit(admission, remaining)?;
+                    Ok((timeout, store.claim_watch_dispatch(&effect.key)?))
+                })?;
+            call.timeout = timeout;
+            let observed = if dispatch {
+                adapter.dispatch_watch(&call, &effect, started)
+            } else {
+                adapter.reconcile_watch(&call, &effect, started)
+            };
+            let WatchObservation {
+                outcome,
+                usage,
+                completed_at,
+            } = match observed {
+                Ok(value) => value,
+                Err(
+                    Error::WatchReadFailed(_) | Error::Connector(af_connector::Error::Remote(_)),
+                ) => WatchObservation {
+                    outcome: Observation::ReadFailed,
+                    usage: None,
+                    completed_at: None,
+                },
+                Err(source) => {
+                    store.note_unknown(&effect.key)?;
+                    return Err(Error::UncertainDispatch {
+                        frame: poll_frame.as_str().into(),
+                        source: Box::new(source),
+                    });
+                }
+            };
+            if usage.is_some_and(|amount| {
+                amount.cost_microusd > pin.ceiling.cost_microusd
+                    || amount.tokens > pin.ceiling.tokens
+            }) {
+                return Err(crate::storage::Error::Budget.into());
+            }
+
+            match outcome {
+                Observation::Completed(value) => {
+                    if let Err(err) = bindable(call.result_type, &value) {
+                        store.note_unknown(&effect.key)?;
+                        return Err(err);
+                    }
+                    let bytes = canonical(&value)?;
+                    store.record_watch_result(&effect.key, &bytes, usage)?;
+                    adapter.watch_receipt_recorded(&effect);
+                    store.complete_operation(&effect, bytes, usage)?;
+                    return Ok((value, started));
+                }
+                Observation::Unknown => {
+                    store.note_unknown(&effect.key)?;
+                    if let Some((_, EffectState::Completed(bytes))) = store.effect(&effect.key)? {
+                        return replay(&bytes, started);
+                    }
+                    return Err(Error::UnknownOutcome(poll_frame.as_str().into()));
+                }
+                Observation::ReadFailed => {
+                    let completed_at = match completed_at {
+                        Some(clock) => clock,
+                        None => exec.host.clock()?,
+                    };
+                    let at = retry_poll_at(&completed_at, backoff_ms, exec.pin.max_slew_ppm)?;
+                    store.record_watch_failure(&effect.key, &at, usage)?;
+                    adapter.watch_receipt_recorded(&effect);
+                    at
+                }
+            }
+        };
+        if attempt == retries {
+            return Err(Error::WatchReadFailed(poll_frame.as_str().into()));
+        }
+        exec.time(store)?;
+        if !poll_is_due(&retry_at, &exec.host.clock()?)? {
+            return Err(Error::WaitingMonitor(MonitorWait {
+                frame_key: monitor_frame.clone(),
+                poll_count: epoch.poll_count,
+                diff_epoch: epoch.diff_epoch,
+                next_poll_at: retry_at,
+            }));
+        }
+    }
+    Err(Error::Invalid("watch retry bound"))
 }

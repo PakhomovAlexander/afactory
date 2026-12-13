@@ -11,6 +11,11 @@ use af_connector::{Connector, Invocation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub use super::clock::{
+    ClockContract, MIN_LINUX_SLEW_PPM, RetentionCheckInput, RetentionReport,
+    check_retention_safety, effective_local_ppm, err_local, err_remote,
+};
+use super::clock::{elapsed_local, inflate_local};
 use super::{Error, Program, Result};
 pub use crate::storage::Allowance;
 use crate::{
@@ -20,10 +25,10 @@ use crate::{
         encoding::{canonical, hash},
         requester::{check_run, read_run},
     },
-    storage::{EffectRequest, FrameKey, Store},
+    storage::{EffectRequest, FrameKey, RunClock, Store},
 };
 
-/// A calibrated conservative UTC upper bound and a sleep-aware boot reading.
+/// Calibrated conservative UTC bounds and a sleep-aware boot reading.
 /// The host must attest that the boot clock and configured slew bound are usable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,12 +36,14 @@ pub struct ClockEvidence {
     pub boot_id: String,
     pub boot_ms: u64,
     pub utc_upper_ms: i64,
+    pub utc_lower_ms: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DispatchKind {
     Local,
+    ReadOnlyObservation,
     RemoteMutation,
     Provider,
 }
@@ -258,6 +265,15 @@ pub struct Call<'a> {
 pub enum Observation {
     Completed(Value),
     Unknown,
+    /// The adapter authoritatively confirmed this read failed.
+    ReadFailed,
+}
+
+pub struct WatchObservation {
+    pub outcome: Observation,
+    pub usage: Option<Allowance>,
+    /// Original completion clock, when the adapter can attest it.
+    pub completed_at: Option<ClockEvidence>,
 }
 
 pub struct DecisionResponse {
@@ -297,12 +313,23 @@ pub trait Host {
     fn memory_snapshot_limit(&self, _call: &Call<'_>) -> usize {
         1024 * 1024
     }
+
+    /// Optional per-operation remote clock contract for NTP slew + `err_remote` retention bounds.
+    fn clock_contract(&self, _operation: &str) -> Option<ClockContract> {
+        None
+    }
+
+    /// Optional durable external `settled(...)` / `<name>.settled` observation for monitor `until:` predicates.
+    fn settled_observation(&self, name: &str) -> Result<bool> {
+        Err(Error::SettlementUnavailable(name.into()))
+    }
 }
 
 pub struct PublicationCall<'a> {
     pub call: &'a Call<'a>,
     pub gate: Option<&'a FrameKey>,
     pub deadline: Instant,
+    pub dispatched_at_ms: i64,
 }
 
 pub trait PublicationAdapter {
@@ -338,6 +365,42 @@ pub trait Adapter {
         self.dispatch(call, effect).map(|value| (value, None))
     }
 
+    /// Monitor watches have a separate dispatch path from ordinary calls.
+    fn dispatch_watch(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+        _started_utc_ms: i64,
+    ) -> Result<WatchObservation> {
+        self.dispatch_with_usage(call, effect)
+            .map(|(value, usage)| WatchObservation {
+                outcome: Observation::Completed(value),
+                usage,
+                completed_at: None,
+            })
+    }
+
+    fn watch_prepared(&self) {}
+
+    fn watch_receipt_recorded(&self, _effect: &EffectRequest) {}
+
+    fn discard_watch_evidence(&self, _effect: &EffectRequest) {}
+
+    /// Reconcile an already dispatched watch without authorizing another send.
+    fn reconcile_watch(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+        _started_utc_ms: i64,
+    ) -> Result<WatchObservation> {
+        self.reconcile(call, effect)
+            .map(|outcome| WatchObservation {
+                outcome,
+                usage: None,
+                completed_at: None,
+            })
+    }
+
     fn reconcile(&self, _call: &Call<'_>, _effect: &EffectRequest) -> Result<Observation> {
         Ok(Observation::Unknown)
     }
@@ -345,7 +408,11 @@ pub trait Adapter {
 
 impl Adapter for Connector {
     fn dispatch(&self, call: &Call<'_>, _effect: &EffectRequest) -> Result<Value> {
-        if call.pin.kind != DispatchKind::Local || call.provider.is_some() {
+        if !matches!(
+            call.pin.kind,
+            DispatchKind::Local | DispatchKind::ReadOnlyObservation
+        ) || call.provider.is_some()
+        {
             return Err(Error::Invalid("local connector dispatch class"));
         }
         Ok(self.invoke(Invocation {
@@ -475,7 +542,7 @@ impl Program {
             wall_ms,
             run_ceiling,
         };
-        execution.check_live()?;
+        execution.with_admission(store, |_, _, _| Ok(()))?;
         state.values.insert(
             "run".into(),
             json!({
@@ -492,39 +559,119 @@ impl Program {
 }
 
 impl Execution<'_> {
-    pub(super) fn time(&self) -> Result<(i64, Duration)> {
+    fn observe_clock(&self, saved: Option<&RunClock>) -> Result<(RunClock, i64)> {
         let now = self.host.clock()?;
         let origin = &self.pin.origin;
-        let elapsed = now
-            .boot_ms
-            .checked_sub(origin.boot_ms)
-            .ok_or(Error::Deadline)?;
-        if origin.boot_id.is_empty() || origin.boot_id != now.boot_id || origin.utc_upper_ms < 0 {
+        if origin.boot_id.is_empty()
+            || now.boot_id.is_empty()
+            || origin.utc_lower_ms < 0
+            || origin.utc_upper_ms < origin.utc_lower_ms
+            || now.utc_lower_ms < 0
+            || now.utc_upper_ms < now.utc_lower_ms
+        {
             return Err(Error::Deadline);
         }
-        let adjustment =
-            (u128::from(elapsed) * u128::from(self.pin.max_slew_ppm)).div_ceil(1_000_000);
-        let projected = i64::try_from(u128::from(elapsed) + adjustment)
-            .ok()
-            .and_then(|elapsed| origin.utc_upper_ms.checked_add(elapsed))
-            .ok_or(Error::Deadline)?;
-        let utc = projected.max(now.utc_upper_ms);
+        let rho_local = effective_local_ppm(self.pin.max_slew_ppm, 0)?;
+        let on_origin_boot = origin.boot_id == now.boot_id;
+        let (utc, utc_hi, elapsed) = if on_origin_boot {
+            let elapsed = now
+                .boot_ms
+                .checked_sub(origin.boot_ms)
+                .ok_or(Error::Deadline)?;
+            let adjustment = err_local(elapsed, rho_local)?;
+            let projected_hi = i64::try_from(u128::from(elapsed) + u128::from(adjustment))
+                .ok()
+                .and_then(|elapsed| origin.utc_upper_ms.checked_add(elapsed))
+                .ok_or(Error::Deadline)?;
+            let utc_hi = projected_hi.max(now.utc_upper_ms);
+            let raw_projected = i64::try_from(elapsed)
+                .ok()
+                .and_then(|elapsed| origin.utc_upper_ms.checked_add(elapsed))
+                .ok_or(Error::Deadline)?;
+            let utc = raw_projected.max(now.utc_upper_ms);
+            (utc, utc_hi, elapsed)
+        } else {
+            // Keep the upper projection for admission even when UTC moved backwards.
+            let utc_upper_elapsed = (now.utc_upper_ms - origin.utc_upper_ms).max(0) as u64;
+            let projected_hi = i64::try_from(inflate_local(utc_upper_elapsed, rho_local)?)
+                .ok()
+                .and_then(|elapsed| origin.utc_upper_ms.checked_add(elapsed))
+                .ok_or(Error::Deadline)?;
+            let utc_hi = projected_hi.max(now.utc_upper_ms);
+
+            // Invert the slow-clock UTC projection of the original boot deadline.
+            // Only the current lower bound can prove that this much time elapsed.
+            let utc_lower_elapsed = (now.utc_lower_ms - origin.utc_upper_ms).max(0) as u64;
+            (
+                now.utc_upper_ms,
+                utc_hi,
+                elapsed_local(utc_lower_elapsed, rho_local),
+            )
+        };
+        let boot_ms = i64::try_from(now.boot_ms).map_err(|_| Error::Deadline)?;
+        let mut elapsed_ms = i64::try_from(elapsed).map_err(|_| Error::Deadline)?;
+        let mut utc_upper_ms = utc_hi;
+        if let Some(saved) = saved {
+            let boot_elapsed = if saved.boot_id == now.boot_id {
+                boot_ms
+                    .checked_sub(saved.boot_ms)
+                    .filter(|elapsed| *elapsed >= 0)
+                    .ok_or(Error::Deadline)?
+            } else if on_origin_boot {
+                return Err(Error::Deadline);
+            } else {
+                // The new boot's uptime occurred after the saved observation.
+                boot_ms
+            };
+            elapsed_ms = elapsed_ms.max(
+                saved
+                    .elapsed_ms
+                    .checked_add(boot_elapsed)
+                    .ok_or(Error::Deadline)?,
+            );
+            utc_upper_ms = utc_upper_ms.max(saved.utc_upper_ms);
+        } else if !on_origin_boot {
+            elapsed_ms = elapsed_ms.max(boot_ms);
+        }
+        Ok((
+            RunClock {
+                boot_id: now.boot_id,
+                boot_ms,
+                elapsed_ms,
+                utc_upper_ms,
+            },
+            utc,
+        ))
+    }
+
+    fn clock_bounds(&self, store: &mut Store) -> Result<(i64, i64, Duration)> {
+        // Commit the evidence before applying either deadline so a refusal also
+        // survives reopen.
+        let (clock, utc) =
+            store.update_run_clock(&self.run.run_id, |saved| self.observe_clock(saved))?;
+        let elapsed = u64::try_from(clock.elapsed_ms).map_err(|_| Error::Deadline)?;
         let remaining = self
             .wall_ms
-            .checked_sub(utc.abs_diff(origin.utc_upper_ms))
+            .checked_sub(elapsed)
             .filter(|ms| *ms > 0)
             .ok_or(Error::Deadline)?;
-        Ok((utc, Duration::from_millis(remaining)))
+        Ok((utc, clock.utc_upper_ms, Duration::from_millis(remaining)))
+    }
+
+    pub(super) fn time(&self, store: &mut Store) -> Result<(i64, Duration)> {
+        let (utc, _, remaining) = self.clock_bounds(store)?;
+        Ok((utc, remaining))
     }
 
     pub(super) fn with_admission<T>(
         &self,
-        action: impl FnOnce(&Admission<'_>, Duration) -> Result<T>,
+        store: &mut Store,
+        action: impl FnOnce(&mut Store, &Admission<'_>, Duration) -> Result<T>,
     ) -> Result<T> {
-        let (now_ms, remaining) = self.time()?;
+        let (_, utc_hi, remaining) = self.clock_bounds(store)?;
         let revoked = self.host.revoked()?;
         let trust = self.host.trust();
-        check_run(&self.run, trust, &revoked, now_ms)?;
+        check_run(&self.run, trust, &revoked, utc_hi)?;
         if self
             .host
             .cancellation()
@@ -533,17 +680,14 @@ impl Execution<'_> {
             return Err(Error::Deadline);
         }
         action(
+            store,
             &Admission {
                 trust,
                 revoked: &revoked,
-                now_ms,
+                now_ms: utc_hi,
             },
             remaining,
         )
-    }
-
-    fn check_live(&self) -> Result<()> {
-        self.with_admission(|_, _| Ok(()))
     }
 
     pub(super) fn authorize(&self, call: &Call<'_>) -> Result<()> {

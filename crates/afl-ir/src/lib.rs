@@ -14,6 +14,7 @@ pub mod decision_archive;
 mod expression;
 mod memory;
 mod model;
+mod monitor;
 pub mod package;
 mod steps;
 pub mod trust;
@@ -267,10 +268,17 @@ fn source_diagnostics(file: &str, source: &str, source_digest: String, e: Error)
 
 /// Classify a bundled operation using the same catalog that verifies calls.
 pub fn is_remote_mutation(id: &str) -> bool {
-    id.rsplit_once('.')
-        .and_then(|(package, operation)| {
-            let (name, version) = operation.rsplit_once('@')?;
-            catalog::operation(package, name, version)
-        })
-        .is_some_and(|op| op.remote_mutation)
+    bundled_operation(id).is_some_and(|op| op.remote_mutation)
+}
+
+/// Whether the bundled operation is explicitly admitted as a monitor observation.
+pub fn is_monitor_watch(id: &str) -> bool {
+    bundled_operation(id).is_some_and(|op| op.monitor_watch)
+}
+
+fn bundled_operation(id: &str) -> Option<catalog::Operation> {
+    id.rsplit_once('.').and_then(|(package, operation)| {
+        let (name, version) = operation.rsplit_once('@')?;
+        catalog::operation(package, name, version)
+    })
 }

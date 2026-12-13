@@ -2,12 +2,16 @@
 //!
 //! Effectful frames require an authenticated run and an independently admitted host.
 
+pub mod clock;
 mod decision;
 mod effects;
 pub mod execution;
 mod expression;
 mod memory;
+mod monitor;
 mod review;
+
+pub use monitor::MonitorWait;
 
 use std::collections::BTreeMap;
 
@@ -34,12 +38,18 @@ pub enum Error {
     DecisionRequired(String),
     #[error("AFL run awaits a signed decision")]
     Waiting(DecisionKey),
+    #[error("AFL run awaits the next monitor poll deadline")]
+    WaitingMonitor(MonitorWait),
     #[error(transparent)]
     Approval(#[from] approval::Error),
     #[error("E0901: AFL opcode {0} is unavailable in this reducer")]
     Unavailable(String),
     #[error("AFL program, closure or input differs from the stored run pin")]
     PinMismatch,
+    #[error("AFL settlement observation unavailable for {0}")]
+    SettlementUnavailable(String),
+    #[error("AFL monitor watch failed at {0}")]
+    WatchReadFailed(String),
     #[error("AFL call outcome is unresolved at {0}")]
     UnknownOutcome(String),
     #[error("AFL dispatch at {frame} has no confirmed outcome: {source}")]
@@ -309,6 +319,7 @@ impl Program {
         let result = Reducer.block(&ops, "", &mut state, &mut journal);
         let control = match result {
             Err(Error::Waiting(key)) => return Ok(Outcome::Waiting(key)),
+            Err(Error::WaitingMonitor(wait)) => return Ok(Outcome::WaitingMonitor(wait)),
             Err(
                 error @ (Error::DecisionRequired(_)
                 | Error::Store(_)
@@ -410,6 +421,7 @@ fn decode_input(ty: &Value, value: &Value) -> Result<Value> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     Waiting(DecisionKey),
+    WaitingMonitor(MonitorWait),
     Succeeded(Value),
     Cancelled(String),
     Escalated(String),
@@ -690,6 +702,7 @@ impl Reducer {
         Ok(match opcode {
             "policy" | "limits" => Control::Next,
             "memory" => self.memory_decl(args, state, journal)?,
+            "monitor" => self.monitor(ops, step, state, journal)?,
             "let" => Control::Bind(expression()?),
             "context" if journal.as_ref().is_some_and(|j| j.execution.is_some()) => {
                 Control::Bind(self.context(args, state)?)

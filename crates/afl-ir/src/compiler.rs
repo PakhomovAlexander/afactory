@@ -161,7 +161,11 @@ pub(crate) struct Compiler<'s> {
 }
 
 pub(crate) fn check_rc1(program: &Program<'_>) -> Result<()> {
-    if let Some(feature) = program.deferred.first() {
+    if let Some(feature) = program
+        .deferred
+        .iter()
+        .find(|feature| feature.kind != DeferredFeature::Settled)
+    {
         return Err(error(
             "E0901",
             feature.span,
@@ -539,7 +543,7 @@ impl<'s> Compiler<'s> {
             body.span,
         )?;
         let mut ir = Ir {
-            schema: "afl/ir@2".into(),
+            schema: "afl/ir@3".into(),
             afl_version: 1,
             workflow_id: name.into(),
             ir_digest: String::new(),

@@ -22,11 +22,7 @@ fn quickstart_and_all_blueprints_parse() {
         (
             PODCAST,
             "produce_podcast_episode",
-            &[
-                DeferredFeature::Monitor,
-                DeferredFeature::Grant,
-                DeferredFeature::HookEvent,
-            ][..],
+            &[DeferredFeature::Grant, DeferredFeature::HookEvent][..],
         ),
         (
             PARQUET,
@@ -381,6 +377,47 @@ monitor watch_jobs {
             (DeferredFeature::Settled, "settled"),
         ],
     );
+}
+
+#[test]
+fn preserves_monitor_bounds_external_predicate_and_handler() {
+    let source = r#"afl 1
+workflow demo {
+  monitor issue {
+    watch: github.fetch_issue@2(repo: in.repo, issue_number: 1)
+    mode: on_diff
+    every: 1m
+    max_polls: 2
+    max_events: 1
+    until: settled("merged")
+    on_event(change) { }
+  }
+  outputs { done: true }
+}
+"#;
+    let parsed = parse(source).unwrap();
+    let DeclarationKind::Workflow { body, .. } = &parsed.declarations[0].kind else {
+        panic!("expected workflow");
+    };
+    let StatementKind::Monitor(monitor) = &body.statements[0].kind else {
+        panic!("expected monitor");
+    };
+    assert_eq!(
+        monitor
+            .properties
+            .iter()
+            .map(|p| slice(source, p.span))
+            .collect::<Vec<_>>(),
+        [
+            "watch: github.fetch_issue@2(repo: in.repo, issue_number: 1)",
+            "mode: on_diff",
+            "every: 1m",
+            "max_polls: 2",
+            "max_events: 1",
+            r#"until: settled("merged")"#,
+        ],
+    );
+    assert_eq!(monitor.handler.as_ref().unwrap().kind.event.kind, "change");
 }
 
 #[test]

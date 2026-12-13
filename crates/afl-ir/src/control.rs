@@ -103,6 +103,11 @@ impl<'s> Compiler<'s> {
                     self.memory_decl(scope, &path, name, ty, properties, stmt.span)?;
                     (path.clone(), path, Bound::default())
                 }
+                StatementKind::Monitor(monitor) => {
+                    let path = join(prefix, monitor.name.kind);
+                    let cost = self.monitor(scope, &path, monitor, stmt.span)?;
+                    (path.clone(), path, cost)
+                }
                 StatementKind::Agent(agent) => {
                     self.register_agent(agent, prefix)?;
                     self.agent_properties(agent)?;
@@ -827,7 +832,11 @@ impl<'s> Compiler<'s> {
         ))
     }
 
-    fn counter(&mut self, scope: &mut Scope, expr: &'s Expression<'s>) -> Result<(Value, u64)> {
+    pub(crate) fn counter(
+        &mut self,
+        scope: &mut Scope,
+        expr: &'s Expression<'s>,
+    ) -> Result<(Value, u64)> {
         let value = self.expected_expr(scope, expr, &Type::scalar("Int"))?;
         let bound = integer(expr)
             .or_else(|| {

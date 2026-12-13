@@ -455,6 +455,7 @@ fn publish_open(
         login: BOT,
         public_key: &pubkey(&setup.fixture.admin),
         sign: &|bytes| Ok(proof(ADMIN, &setup.fixture.admin, bytes).signature),
+        dispatched_at_ms: None,
     };
     setup.open(&frame, &gate).publish(
         store,

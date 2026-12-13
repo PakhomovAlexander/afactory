@@ -5,6 +5,7 @@
 //! decisions before they can reach the atomic reservation transaction.
 
 mod memory;
+mod monitor;
 mod path;
 mod schema;
 mod wal;
@@ -12,6 +13,9 @@ mod wal;
 pub use memory::{
     BarrierEventAppend, BarrierKvPut, BarrierOutbox, CasPutRequest, CasPutResult, EventLogAppend,
     EventLogAppendResult, EventLogEntry, KvEntry, MemoryScopeKey,
+};
+pub use monitor::{
+    MonitorEpochState, MonitorMode, MonitorOutcome, MonitorPhase, MonitorPollSchedule,
 };
 
 #[cfg(test)]
@@ -22,7 +26,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{io, path::Path};
 
 /// On-disk format identity.
-pub const STORE_ID: &str = "afl/store@23";
+pub const STORE_ID: &str = "afl/store@28";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -36,7 +40,7 @@ pub enum Error {
     AlreadyExists,
     #[error("expected a private Store owned by the current user")]
     NotPrivate,
-    #[error("unrecognized or malformed afl/store@23 database")]
+    #[error("unrecognized or malformed afl/store@28 database")]
     Unrecognized,
     #[error("invalid {0}")]
     Invalid(&'static str),
@@ -200,6 +204,25 @@ impl Drop for Store {
     }
 }
 
+pub(crate) struct WatchAttempt {
+    pub started: Option<i64>,
+    pub retry_at: Option<MonitorPollSchedule>,
+    pub result: Option<WatchResult>,
+}
+
+pub(crate) struct WatchResult {
+    pub bytes: Vec<u8>,
+    pub usage: Option<Allowance>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RunClock {
+    pub boot_id: String,
+    pub boot_ms: i64,
+    pub elapsed_ms: i64,
+    pub utc_upper_ms: i64,
+}
+
 impl Store {
     /// Creates a fresh private file in a caller-controlled directory on a local
     /// filesystem. An existing path is refused, including an existing AFL Store.
@@ -239,6 +262,66 @@ impl Store {
 
     pub fn run(&self, run_id: &str) -> Result<Option<RunHeader>> {
         read_run(self.connection(), run_id)
+    }
+
+    /// Retain the host's UTC observation before rechecking trust on an executing run.
+    pub fn record_run_utc_upper(&mut self, run_id: &str, observed_ms: i64) -> Result<i64> {
+        if observed_ms < 0 {
+            return Err(Error::Invalid("run UTC sample"));
+        }
+        let tx = self.writer()?;
+        let retained = tx
+            .query_row(
+                "UPDATE run_clocks SET utc_upper_ms = max(utc_upper_ms, ?2)
+                 WHERE run_id = ?1 RETURNING utc_upper_ms",
+                params![run_id, observed_ms],
+                |row| row.get(0),
+            )
+            .optional()?;
+        tx.commit()?;
+        Ok(retained.unwrap_or(observed_ms))
+    }
+
+    pub(crate) fn update_run_clock<T, E: From<Error>>(
+        &mut self,
+        run_id: &str,
+        advance: impl FnOnce(Option<&RunClock>) -> std::result::Result<(RunClock, T), E>,
+    ) -> std::result::Result<(RunClock, T), E> {
+        let tx = self.writer()?;
+        let saved = tx
+            .query_row(
+                "SELECT boot_id, boot_ms, elapsed_ms, utc_upper_ms FROM run_clocks WHERE run_id = ?1",
+                [run_id],
+                |row| {
+                    Ok(RunClock {
+                        boot_id: row.get(0)?,
+                        boot_ms: row.get(1)?,
+                        elapsed_ms: row.get(2)?,
+                        utc_upper_ms: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Error::from)?;
+        let (clock, observation) = advance(saved.as_ref())?;
+        if saved.as_ref() != Some(&clock) {
+            tx.execute(
+                "INSERT INTO run_clocks VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (run_id) DO UPDATE SET boot_id = excluded.boot_id,
+                    boot_ms = excluded.boot_ms, elapsed_ms = excluded.elapsed_ms,
+                    utc_upper_ms = excluded.utc_upper_ms",
+                params![
+                    run_id,
+                    clock.boot_id,
+                    clock.boot_ms,
+                    clock.elapsed_ms,
+                    clock.utc_upper_ms
+                ],
+            )
+            .map_err(Error::from)?;
+        }
+        tx.commit().map_err(Error::from)?;
+        Ok((clock, observation))
     }
 
     pub fn record_checkpoint(
@@ -520,7 +603,7 @@ impl Store {
             let key = &effect.key;
             let existing: Option<(i64, i64)> = tx
                 .query_row(
-                    "SELECT cost_microusd, tokens FROM operation_attempts
+                    "SELECT reserved_cost_microusd, reserved_tokens FROM operation_attempts
                  WHERE authority_id = ?1 AND effect_id = ?2",
                     params![key.authority_instance_id, key.effect_id],
                     |row| Ok((row.get(0)?, row.get(1)?)),
@@ -531,7 +614,8 @@ impl Store {
                 i64::try_from(budget.attempt.tokens).map_err(|_| Error::Budget)?,
             );
             if let Some(saved) = &recorded {
-                // Completed attempts carry the settled charge when usage was known.
+                // Unresolved attempts retain their original reservation even after a
+                // definitive watch failure has settled the charge.
                 if existing.is_none()
                     || (!matches!(saved.state, EffectState::Completed(_))
                         && existing != Some(amount))
@@ -551,7 +635,10 @@ impl Store {
                     return Err(Error::Budget);
                 }
                 tx.execute(
-                    "INSERT INTO operation_attempts VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                    "INSERT INTO operation_attempts
+                         (authority_id, effect_id, run_id, cost_microusd, tokens,
+                          reserved_cost_microusd, reserved_tokens, launched)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?4, ?5, 0)",
                     params![
                         key.authority_instance_id,
                         key.effect_id,
@@ -585,16 +672,142 @@ impl Store {
     /// A committed entitlement may be claimed after restart. Once claimed it
     /// can only be reconciled, since the sender might already have gone out.
     pub(crate) fn claim_launch(&mut self, key: &EffectKey) -> Result<bool> {
+        self.claim_operation_launch(key, None)
+    }
+
+    pub(crate) fn claim_operation_launch(
+        &mut self,
+        key: &EffectKey,
+        watch_started_utc_ms: Option<i64>,
+    ) -> Result<bool> {
         let tx = self.writer()?;
         let claimed = tx.execute(
-            "UPDATE operation_attempts SET launched = 1
+            "UPDATE operation_attempts SET launched = 1, watch_started_utc_ms = ?3,
+                watch_dispatched = CASE WHEN ?3 IS NOT NULL THEN 0 END
              WHERE authority_id = ?1 AND effect_id = ?2 AND launched = 0
                AND EXISTS (SELECT 1 FROM effects JOIN operation_attempts USING (authority_id, effect_id)
+                           WHERE authority_id = ?1 AND effect_id = ?2 AND state = 'reserved')",
+            params![key.authority_instance_id, key.effect_id, watch_started_utc_ms],
+        )? == 1;
+        tx.commit()?;
+        Ok(claimed)
+    }
+
+    /// Only the process that moves a durably unsent watch to dispatched can send.
+    pub(crate) fn claim_watch_dispatch(&mut self, key: &EffectKey) -> Result<bool> {
+        let tx = self.writer()?;
+        let claimed = tx.execute(
+            "UPDATE operation_attempts SET watch_dispatched = 1
+             WHERE authority_id = ?1 AND effect_id = ?2 AND watch_dispatched = 0
+               AND EXISTS (SELECT 1 FROM effects
                            WHERE authority_id = ?1 AND effect_id = ?2 AND state = 'reserved')",
             params![key.authority_instance_id, key.effect_id],
         )? == 1;
         tx.commit()?;
         Ok(claimed)
+    }
+
+    pub(crate) fn watch_attempt(&self, key: &EffectKey) -> Result<WatchAttempt> {
+        let (started, retry, bytes, cost, tokens) = self.connection().query_row(
+            "SELECT watch_started_utc_ms, watch_retry_at, watch_result, watch_cost_microusd, watch_tokens
+             FROM operation_attempts WHERE authority_id = ?1 AND effect_id = ?2",
+            params![key.authority_instance_id, key.effect_id],
+            |row| Ok((
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, Option<Vec<u8>>>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+            )),
+        )?;
+        let usage = match (cost, tokens) {
+            (Some(cost), Some(tokens)) => Some(Allowance {
+                cost_microusd: cost.try_into().map_err(|_| Error::Unrecognized)?,
+                tokens: tokens.try_into().map_err(|_| Error::Unrecognized)?,
+            }),
+            (None, None) => None,
+            _ => return Err(Error::Unrecognized),
+        };
+        Ok(WatchAttempt {
+            started,
+            retry_at: retry
+                .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| Error::Unrecognized))
+                .transpose()?,
+            result: bytes.map(|bytes| WatchResult { bytes, usage }),
+        })
+    }
+
+    /// Journal the original result before settling the operation. A restart
+    /// can finish settlement without consulting the executable again.
+    pub(crate) fn record_watch_result(
+        &mut self,
+        key: &EffectKey,
+        result: &[u8],
+        usage: Option<Allowance>,
+    ) -> Result<()> {
+        let (cost, tokens) = if let Some(usage) = usage {
+            (
+                Some(i64::try_from(usage.cost_microusd).map_err(|_| Error::Budget)?),
+                Some(i64::try_from(usage.tokens).map_err(|_| Error::Budget)?),
+            )
+        } else {
+            (None, None)
+        };
+        let tx = self.writer()?;
+        if tx.execute(
+            "UPDATE operation_attempts SET watch_result = ?3, watch_cost_microusd = ?4, watch_tokens = ?5
+             WHERE authority_id = ?1 AND effect_id = ?2 AND watch_dispatched = 1
+               AND watch_result IS NULL AND watch_retry_at IS NULL
+               AND (cost_microusd >= ?4 AND tokens >= ?5 OR ?4 IS NULL)
+               AND EXISTS (SELECT 1 FROM effects
+                           WHERE authority_id = ?1 AND effect_id = ?2
+                             AND state IN ('reserved', 'ambiguous'))",
+            params![key.authority_instance_id, key.effect_id, result, cost, tokens],
+        )? != 1
+        {
+            return Err(Error::Conflict("watch result receipt"));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn record_watch_failure(
+        &mut self,
+        key: &EffectKey,
+        retry_at: &MonitorPollSchedule,
+        usage: Option<Allowance>,
+    ) -> Result<()> {
+        let retry_at = serde_json::to_vec(retry_at).map_err(|_| Error::Unrecognized)?;
+        let (cost, tokens) = match usage {
+            Some(usage) => (
+                Some(i64::try_from(usage.cost_microusd).map_err(|_| Error::Budget)?),
+                Some(i64::try_from(usage.tokens).map_err(|_| Error::Budget)?),
+            ),
+            None => (None, None),
+        };
+        let tx = self.writer()?;
+        if tx.execute(
+            "UPDATE operation_attempts SET watch_retry_at = ?3,
+                 cost_microusd = coalesce(?4, cost_microusd), tokens = coalesce(?5, tokens)
+             WHERE authority_id = ?1 AND effect_id = ?2 AND watch_dispatched = 1
+               AND watch_retry_at IS NULL AND watch_result IS NULL
+               AND (cost_microusd >= ?4 AND tokens >= ?5 OR ?4 IS NULL)
+               AND EXISTS (SELECT 1 FROM effects
+                           WHERE authority_id = ?1 AND effect_id = ?2
+                             AND state IN ('reserved', 'ambiguous'))",
+            params![
+                key.authority_instance_id,
+                key.effect_id,
+                retry_at,
+                cost,
+                tokens
+            ],
+        )? != 1
+        {
+            return Err(Error::Conflict("watch attempt failure"));
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub(crate) fn launch_recorded(&self, key: &EffectKey) -> Result<bool> {
@@ -611,7 +824,7 @@ impl Store {
             "UPDATE effects SET state = 'ambiguous'
              WHERE authority_id = ?1 AND effect_id = ?2 AND state = 'reserved'
                AND EXISTS (SELECT 1 FROM operation_attempts
-                           WHERE authority_id = ?1 AND effect_id = ?2 AND launched = 1)",
+                           WHERE authority_id = ?1 AND effect_id = ?2 AND launched = 1 AND watch_dispatched IS NOT 0)",
             params![key.authority_instance_id, key.effect_id],
         )?;
         tx.commit()?;
@@ -653,6 +866,16 @@ impl Store {
         let saved = read_effect(&tx, key)?.ok_or(Error::Missing("effect reservation"))?;
         if &saved.request != effect {
             return Err(Error::Conflict("effect reservation"));
+        }
+        let watch_failed = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM operation_attempts
+                            WHERE authority_id = ?1 AND effect_id = ?2
+                              AND watch_retry_at IS NOT NULL)",
+            params![key.authority_instance_id, key.effect_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if watch_failed {
+            return Err(Error::Conflict("watch attempt already failed"));
         }
         if usage.is_some() && matches!(saved.state, EffectState::Completed(_)) {
             return Err(Error::Conflict("operation attempt already settled"));

@@ -60,6 +60,33 @@ fn crate_root() -> PathBuf {
 }
 
 #[test]
+fn installed_watch_terminal_reply_validates_value_and_preserves_usage() {
+    let agent = connector("/usr/bin/python3".into(), EffectClass::ReadOnly);
+    let cancellation = AtomicBool::new(false);
+    let invoke = |mode| {
+        agent.invoke_with_reply(
+            invocation(&cancellation),
+            Transport::Pipes,
+            None,
+            fixture(mode),
+        )
+    };
+    let completed = invoke("watch_completed").unwrap();
+    assert!(matches!(
+        completed.outcome,
+        WatchOutcome::Completed { value } if value == "original value"
+    ));
+    let failed = invoke("watch_failed").unwrap();
+    assert!(matches!(failed.outcome, WatchOutcome::ReadFailed {}));
+    for usage in [completed.usage, failed.usage] {
+        let usage = usage.unwrap();
+        assert_eq!((usage.cost_microusd, usage.tokens), (4, 2));
+    }
+    assert!(matches!(invoke("watch_invalid"), Err(Error::InvalidResult)));
+    assert!(matches!(invoke("watch_malformed"), Err(Error::Frame)));
+}
+
+#[test]
 fn frame_limit_and_read_only_mount_discriminants_fail_closed() {
     let oversized = ((MAX_FRAME_BYTES + 1) as u32).to_be_bytes();
     assert_eq!(

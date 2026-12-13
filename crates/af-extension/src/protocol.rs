@@ -166,12 +166,36 @@ pub enum AgentMessage {
     Result(Value),
     #[serde(rename = "error")]
     Error(String),
+    #[serde(rename = "watch.result@1")]
+    WatchResult(WatchReply),
     #[serde(rename = "req.consume_permit")]
     ConsumePermit(String),
     #[serde(rename = "req.inference")]
     Inference(InferenceCall),
     #[serde(rename = "req.read_artifact")]
     ReadArtifact(String),
+}
+
+/// Terminal observation from a local Connector, optionally carrying actual usage.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchReply {
+    pub outcome: WatchOutcome,
+    pub usage: Option<WatchUsage>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WatchOutcome {
+    Completed { value: Value },
+    ReadFailed {},
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchUsage {
+    pub cost_microusd: u64,
+    pub tokens: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

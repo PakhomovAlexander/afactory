@@ -53,7 +53,14 @@ pub(super) fn run(args: &Decide) -> Result<()> {
     let state = State::locate(false)?;
     let mut store = state.store(false)?;
     let host = host::Host::load()?;
-    let (context, pin, inputs) = run_pin(&state, &store, &args.run.run_id, &host, false)?;
+    let (context, pin, inputs) = run_pin(
+        &state,
+        &mut store,
+        &args.run.run_id,
+        &host,
+        false,
+        !args.inspect,
+    )?;
     if terminal(&store, &context)?.is_some() {
         return Err(refused("run is already terminal"));
     }
@@ -100,7 +107,9 @@ pub(super) fn run(args: &Decide) -> Result<()> {
     let admission = Admission {
         trust: &pin.trust,
         revoked: &host.revoked_principals,
-        now_ms: now()?,
+        now_ms: store
+            .record_run_utc_upper(&context.run_id, now()?)
+            .map_err(refused)?,
     };
     let response = if execution::BoundExecution::open(&state, &context)?.is_some() {
         let (prepared, _) = approval::inspect(&store, &key).map_err(refused)?;

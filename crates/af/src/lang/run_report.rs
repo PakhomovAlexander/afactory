@@ -355,6 +355,7 @@ fn execute_open(args: &OpenPr) -> Result<String> {
             login: &inputs.publisher_login,
             public_key: key.trim(),
             sign: &sign,
+            dispatched_at_ms: None,
         }),
         &mut remote,
     )?;
