@@ -104,6 +104,62 @@ class ReferenceBundleTests(unittest.TestCase):
             self.assertEqual(self.bundle(WIN, other_host), expected)
         self.assertEqual(package.read_bytes(), other_host.read_bytes())
 
+    def test_windows_bundle_inputs_match_git_blobs_with_either_autocrlf_setting(self):
+        entry, pinned = reference.layout(WIN)
+        source = reference.MANIFEST.parent
+        directory = source.relative_to(reference.ROOT)
+        repo = self.root / "repo"
+        repo.mkdir()
+        git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1")
+
+        def git(*args, autocrlf="false"):
+            return subprocess.run(
+                ["git", "-c", f"core.autocrlf={autocrlf}", "-c", f"core.attributesFile={os.devnull}",
+                 *args], cwd=repo, env=git_env, check=True, capture_output=True,
+            ).stdout
+
+        git("init", "--quiet", "--template=")
+        neighbor = "reference-native-receipt-v2.json"
+        for name in (*pinned, neighbor, ".gitattributes"):
+            destination = repo / directory / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes((source / name).read_bytes())
+        git("add", "--", directory.as_posix())
+        (repo / directory / ".gitattributes").unlink()
+        paths = {name: (directory / name).as_posix() for name in pinned}
+        blobs = {name: git("cat-file", "blob", f":{path}") for name, path in paths.items()}
+        self.assertEqual(blobs, pinned)
+        neighbor_path = (directory / neighbor).as_posix()
+        neighbor_blob = git("cat-file", "blob", f":{neighbor_path}")
+        expected_attrs = [line for path in paths.values()
+                          for line in (f"{path}: text: set", f"{path}: eol: lf")]
+        expected_attrs.extend([f"{neighbor_path}: text: unspecified",
+                               f"{neighbor_path}: eol: unspecified"])
+
+        for autocrlf in ("true", "false"):
+            with self.subTest(autocrlf=autocrlf):
+                checkout = self.root / autocrlf
+                checkout.mkdir()
+                git("checkout-index", "--all", f"--prefix={checkout.as_posix()}/", autocrlf=autocrlf)
+                attrs = git("check-attr", "--cached", "text", "eol", "--", *paths.values(),
+                            neighbor_path, autocrlf=autocrlf)
+                self.assertEqual(attrs.decode().splitlines(), expected_attrs)
+                expected_neighbor = (neighbor_blob.replace(b"\n", b"\r\n")
+                                     if autocrlf == "true" else neighbor_blob)
+                self.assertEqual((checkout / neighbor_path).read_bytes(), expected_neighbor)
+                checked_entry, files = reference.layout(WIN, checkout / directory / reference.MANIFEST.name)
+                self.assertEqual(checked_entry, entry)
+                self.assertTrue(entry.endswith(".exe"))
+                self.assertEqual(files, blobs)
+                files[entry] = (self.bin / Path(entry).name).read_bytes()
+                expected = files.copy()
+                files["bundle.json"] = reference.encoded(reference.index(WIN, entry, files))
+                self.assertEqual(
+                    reference.bundle_contents(WIN, reference.bundle_bytes(files), entry, blobs),
+                    (entry, expected),
+                )
+
     def receipts(self):
         self.approve()
         for target in reference.TARGETS:

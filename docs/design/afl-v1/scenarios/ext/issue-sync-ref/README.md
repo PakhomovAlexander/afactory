@@ -1,6 +1,9 @@
 # Issue sync reference extension
 
 The manifest selects the worker executable and both operations' input and output schemas.
+The directory's `.gitattributes` pins the manifest and four schemas to LF on checkout. Bundle
+export and aggregate verification use those exact bytes for every target.
+
 Build the worker and its host with `cargo build --locked -p af-connector --bins --target TARGET`.
 Create a target-specific offline bundle with
 `python3 -I scripts/issue-sync-ref.py export TARGET target/TARGET/debug bundle.zip`.
