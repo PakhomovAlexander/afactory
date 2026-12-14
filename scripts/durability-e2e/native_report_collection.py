@@ -300,16 +300,24 @@ def run(binary, source, *, work_base=None, quorum_only=False):
             while (remaining := ms - now_ms()) > 0:
                 time.sleep(remaining / 1000)
 
+        delayed = os.environ.get("AF_DURABILITY_SCHEDULE_DELAY") == "1"
+        timing = {}
+
         policy_path = root / "collection-ant-policy.json"
         ant_path = root / "scheduled-report-definition.json"
         definition_body = json.loads((root / "collection-ant.json").read_bytes())
         definition_body["id"] = "scheduled-reports"
         definition_body["inputs"]["revision"]["value"] = current_grant
         definition_body["inputs"]["body"]["value"] = "*"
-        start = now_ms() + 3_000
-        period = 8_000
+        # Leave time for cold registration and enable, the leader change, and both
+        # pre-due ticks. The first due tick still uses this same real UTC instant.
+        start = now_ms() + 15_000
+        # Budget real time after the first due tick for both lost replies,
+        # failover, cold recovery and the pause race. Keep the old lateness bound.
+        period = 20_000
+        next_due = start + period
         definition_body["schedule"].update(seconds=period // 1000, start_unix_ms=start)
-        definition_body["execution"]["lateness_ms"] = period - 250
+        definition_body["execution"]["lateness_ms"] = 7_750
         write_json(ant_path, definition_body)
         flags = ("--file", ant_path, "--authority", policy_path)
         plan = ant("validate", *flags)
@@ -329,17 +337,38 @@ def run(binary, source, *, work_base=None, quorum_only=False):
                     for key, row in json.loads(state_file.read_bytes())["rows"].items()
                     if key.startswith(prefix + kind + "/")}
 
+        def observe(label, due, *, at=None, **details):
+            if at is None:
+                at = now_ms()
+            observation = {
+                "unix_ms": at, "due_unix_ms": due, "offset_ms": at - due,
+                "runs": len(records("ant-runs")), **details,
+            }
+            timing[label] = observation
+            print(f"schedule {label}: {json.dumps(observation)}", flush=True)
+            return at
+
         # Replace the leader before the due instant. Its controller reports a clock
         # correction outside the admitted bound, so it cannot spend the standing grant.
         cluster.control("isolate_leader", voter="a")
         correction.write_text("4")
-        assert now_ms() < start
+        if delayed:
+            time.sleep(3.1)
+        before_uncertain_tick = observe("uncertain-tick-start", start)
+        assert before_uncertain_tick < start, (before_uncertain_tick, start)
         ant(*tick, fail="clock uncertainty")
+        observe("uncertain-tick-refused", start)
         assert records("ant-runs") == {}
         correction.write_text("0")
-        assert {record["pin"]["definition"]["id"] for record in ant("tick")} == {
+        observe("pre-due-tick-start", start)
+        pre_due = ant("tick")
+        after_pre_due_tick = observe("pre-due-tick-returned", start, modes={
+            record["pin"]["definition"]["id"]: record["mode"] for record in pre_due
+        })
+        assert {record["pin"]["definition"]["id"] for record in pre_due} == {
             "outage-reports", "scheduled-reports",
         }
+        assert after_pre_due_tick < start, (after_pre_due_tick, start)
         assert records("ant-runs") == {}
 
         # Lose the reply on both sides of the linearization point. The second
@@ -348,7 +377,10 @@ def run(binary, source, *, work_base=None, quorum_only=False):
         for commit in (False, True):
             cluster.control("arm_reply_loss", operation="report-admission", commit=commit,
                             key_prefix=prefix + "ant-occurrences/")
+            fault = "lost-committed-reply" if commit else "lost-uncommitted-reply"
+            observe(f"{fault}-tick-start", start)
             ant(*tick, fail="acknowledgement lost")
+            observe(fault, start)
             assert cluster.control("disarm_reply_loss")["forwarded"] == commit
             assert len(records("ant-runs")) == int(commit)
         reserved = ant("show", ant_id)["active"]
@@ -358,9 +390,18 @@ def run(binary, source, *, work_base=None, quorum_only=False):
         assert run_row["create_revision"] == occurrence_row["create_revision"]
         assert run["id"] == reserved["reservation"]["run_id"] and run["dispatches"] == 1
         assert reserved["reservation"]["reserved_tokens"] == 0
+
+        def recover_tick():
+            states = ant(*tick)
+            return now_ms(), [state["mode"] for state in states]
+
         cluster.control("isolate_leader", voter="b")
+        observe("recovery-ticks-start", next_due)
         with ThreadPoolExecutor(max_workers=2) as pool:
-            list(pool.map(lambda _: ant(*tick), range(2)))
+            recovered = [pool.submit(recover_tick) for _ in range(2)]
+        for index, future in enumerate(recovered, start=1):
+            returned, modes = future.result()
+            observe(f"recovery-tick-{index}-returned", next_due, at=returned, modes=modes)
         assert ant("show", ant_id)["active"] is None
         (_, child), = records("ant-runs").values()
         assert child["id"] == run["id"] and child["status"] == "succeeded"
@@ -371,15 +412,26 @@ def run(binary, source, *, work_base=None, quorum_only=False):
         assert all(item["paid_inference_calls"] == 0 for item in ledger["analyses"])
 
         # Race a cold tick with pause and require acknowledgement before the next due instant.
+        if delayed:
+            time.sleep(8.1)
+        observe("pause-race-start", next_due)
         with ThreadPoolExecutor(max_workers=2) as pool:
             racing = pool.submit(ant, *tick)
             paused = pool.submit(ant, "pause", ant_id).result()
-            racing.result()
-        assert paused["mode"] == "paused" and now_ms() < start + period
+            pause_returned = now_ms()
+            pause_tick = racing.result()
+        pause_race_finished = now_ms()
+        observe("pause-returned", next_due, at=pause_returned, mode=paused["mode"])
+        observe("pause-race-finished", next_due, at=pause_race_finished,
+                modes=[state["mode"] for state in pause_tick])
+        assert paused["mode"] == "paused" and pause_race_finished < next_due, timing
         capture("second", "captured-while-paused", environment=client_env)
         assert "captured-while-paused" in outbox("second")
-        wait_past(start + period + 550)
-        skipped = ant(*tick)[0]["recent"][-1]
+        wait_past(next_due + 550)
+        observe("paused-tick-start", next_due)
+        paused_tick = ant(*tick)[0]
+        observe("paused-tick-returned", next_due, mode=paused_tick["mode"])
+        skipped = paused_tick["recent"][-1]
         assert skipped["outcome"] == "skipped_paused" and skipped["reservation"] is None
         assert ant("show", ant_id, "--occurrence", skipped["id"]) == skipped
         assert len(records("ant-runs")) == 1 and central("show") == ledger
@@ -387,7 +439,7 @@ def run(binary, source, *, work_base=None, quorum_only=False):
         # Change the schedule while a cold controller tries to tick another
         # due instant from the paused generation.
         wait_past(start + 2 * period + 550)
-        replacement_start = now_ms() + 2_500
+        replacement_start = now_ms() + 8_000
         definition_body["schedule"]["start_unix_ms"] = replacement_start
         write_json(ant_path, definition_body)
         replacement_flags = (*flags, "--replace")
@@ -395,32 +447,45 @@ def run(binary, source, *, work_base=None, quorum_only=False):
         unconfirmed = ("add", *replacement_flags, "--confirm-pin", plan["confirmation"])
         ant(*unconfirmed, fail="confirm the exact cluster Ant replacement")
         confirmed = ("add", *replacement_flags, "--confirm-pin", replacement["confirmation"])
+
         def race_tick():
             result = subprocess.run(argv("ant", *tick, *context, "--json"), cwd=repo,
                                     env={**env("authority"), **client_env}, capture_output=True,
                                     text=True, timeout=30)
+            returned = now_ms()
             if result.returncode:
                 assert "Cluster Ant state changed" in result.stderr, result
-            else:
-                (state,) = json.loads(result.stdout)
-                assert state["mode"] == "paused"
+                return returned, {"error": result.stderr.strip(), "exit_code": result.returncode}
+            (state,) = json.loads(result.stdout)
+            assert state["mode"] == "paused"
+            return returned, {"mode": state["mode"]}
+
+        if delayed:
+            time.sleep(2.6)
+        observe("replacement-race-start", replacement_start)
         with ThreadPoolExecutor(max_workers=2) as pool:
             racing = pool.submit(race_tick)
             installed = pool.submit(ant, *confirmed).result()
-            racing.result()
+            tick_returned, tick_details = racing.result()
+        observe("replacement-race-tick-returned", replacement_start, at=tick_returned, **tick_details)
         installed = ant("show", ant_id)
         assert ant(*confirmed) == installed
         assert installed["ant_incarnation"] == plan["ant_incarnation"]
+        cutover_latest = installed["cutover"]["latest_unix_ms"]
+        observe("replacement-cutover-upper-bound", replacement_start,
+                at=cutover_latest, mode=installed["mode"], generation=installed["schedule_generation"])
         assert installed["schedule_generation"] == 2 and installed["mode"] == "paused"
-        assert installed["cutover"]["latest_unix_ms"] < replacement_start
+        assert cutover_latest < replacement_start, timing
         assert ant("show", ant_id, "--occurrence", skipped["id"]) == skipped
         assert sorted(binding["schedule_generation"] for _, binding in
                       records("ant-generations").values()
                       if binding["ant_incarnation"] == plan["ant_incarnation"]) == [1, 2]
         ant("enable", ant_id)
         wait_past(replacement_start + 550)
-        ant(*tick)
-        ant(*tick)
+        for label in ("replacement-first-tick", "replacement-replay-tick"):
+            observe(f"{label}-start", replacement_start)
+            state, = ant(*tick)
+            observe(f"{label}-returned", replacement_start, mode=state["mode"])
         assert len(records("ant-runs")) == 2
         collected = central("show")
         assert outbox("second") == []
@@ -432,6 +497,7 @@ def run(binary, source, *, work_base=None, quorum_only=False):
         write_json(root / "schedule-witness.json", {
             "initial": plan, "admission": reserved, "run": child, "paused": skipped,
             "replacement": installed, "ending": ant("show", ant_id), "collection": collected,
+            "timing": timing,
         })
 
     if quorum_only:
