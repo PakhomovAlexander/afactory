@@ -590,11 +590,95 @@ identities, and manual Run replay preserves the original cursor after a later Ru
 
 The functional gate also runs `scripts/test-durability-report-collection-quorum.py`. It uses
 the same quorum fault, checks Task history and spend independently, and catches up via signed
-file exchange. With no explicit scratch directory, it uses the external gate target's
+file exchange. The initial Ant start is 15 seconds ahead to allow for cold registration,
+enable, leader change, and both pre-due ticks under CI load. The 20-second period gives the
+lost replies, leader failover, cold recovery and pause race time to finish before the next
+occurrence, with the existing 7,750 ms lateness limit. The replacement starts 8 seconds ahead
+to leave time to validate the changed pin, refuse the old confirmation and race the confirmed
+replacement with a cold tick. The test checks the real pre-due and post-due boundaries and
+records millisecond offsets from due, returned modes and durable run counts in the
+schedule witness and test output.
+
+Run both quorum cases normally and with fixed elapsed delays using the same debug binary.
+The delayed run adds 3.1 seconds before the uncertain pre-due tick, 8.1 seconds before the
+pause race and 2.6 seconds before the replacement race. Each delay exceeds the corresponding
+former margin while leaving the clock, CLI, and assertions in use.
+
+```sh
+export AF_REQUIRE_OVERLAY_CONFINEMENT=1
+export AF_DURABILITY_BINARY="$PWD/target/debug/af"
+AF_DURABILITY_SCHEDULE_DELAY=0 python3 -I scripts/test-durability-report-collection-quorum.py -v
+AF_DURABILITY_SCHEDULE_DELAY=1 python3 -I scripts/test-durability-report-collection-quorum.py -v
+```
+
+With no explicit scratch directory, it uses the external gate target's
 `af-report-quorum-scratch` directory when writable, then the system temporary directory.
-For a standalone run, set `AF_DURABILITY_SCRATCH` outside the checkout on a volume that meets
-the native Task's free-disk floor. The e2e case exercises mounted collection, interrupted
-analysis, and Ant runs.
+For a standalone run, set `AF_DURABILITY_SCRATCH` outside every checkout on a volume that
+meets the native Task's free-disk floor. AF refuses the Scenario authority if a scratch
+ancestor contains `.git`. The e2e case exercises mounted collection, interrupted analysis,
+and Ant runs.
+
+### Recorded Linux quorum qualification
+
+The candidate CLI was built in the checkout's default `target/` with Rust and Cargo 1.88.0
+using `cargo build --offline --locked -p af --bin af` (exit 0, 5m 28s). It reported `af 0.15.4`
+for `x86_64-unknown-linux-gnu` with `commit` equal to `unknown` in the supplied source Snapshot.
+The SHA-256 of `target/debug/af` was
+`06361f7c8056d44141d6a27be27599fb9f33cb5447ebad002a450c87c68d34d6`.
+The SHA-256 of the candidate `native_report_collection.py` was
+`e58a3c617b8aa78994f4af0632dc44ddfc727f8de9e5fc6ed04ab6dc20b44e81`.
+
+The commands below mounted the source read-only and gave each invocation a fresh, private
+12 GiB scratch filesystem for the native Task's 10 GiB free-disk floor.
+
+```sh
+umask 077
+for delay in 0 1; do
+  bwrap --bind / / --dev /dev --ro-bind "$PWD" "$PWD" --size 12884901888 \
+    --tmpfs /dev/shm --chmod 0700 /dev/shm -- \
+    env AF_REQUIRE_OVERLAY_CONFINEMENT=1 AF_DURABILITY_BINARY="$PWD/target/debug/af" \
+    AF_DURABILITY_SCRATCH=/dev/shm TMPDIR=/dev/shm \
+    AF_DURABILITY_SCHEDULE_DELAY="$delay" python3 -I scripts/test-durability-report-collection-quorum.py -v
+done
+```
+
+Both invocations passed `test_capture_and_catch_up_preserve_native_task_history` and
+`test_scratch_stays_outside_source`.
+
+| Run | Selected | Passed | Failed | Errors | Ignored | Skipped | Seconds | Exit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Normal (`0`) | 2 | 2 | 0 | 0 | 0 | 0 | 68.585 | 0 |
+| Delayed (`1`) | 2 | 2 | 0 | 0 | 0 | 0 | 68.499 | 0 |
+
+Offsets are milliseconds from the relevant due time. Each pair shows the observed start and
+return or refusal. Run counts and outcomes apply to both invocations except where specified.
+
+| Observation | Normal offset (ms) | Delayed offset (ms) | Durable runs | Outcome |
+| --- | ---: | ---: | ---: | --- |
+| Uncertain tick | −14610 to −14488 | −11529 to −11397 | 0 | Clock uncertainty refusal |
+| Pre-due tick | −14487 to −13956 | −11397 to −10858 | 0 | `outage-reports` disabled, `scheduled-reports` enabled |
+| Lost uncommitted reply | +571 to +835 | +575 to +889 | 0 | Acknowledgement lost |
+| Lost committed reply | +878 to +1146 | +955 to +1245 | 0 to 1 | Acknowledgement lost |
+| Recovery tick 1 | −18693 to −18252 | −18532 to −17929 | 1 | Enabled |
+| Recovery tick 2 | −18693 to −17398 | −18532 to −16831 | 1 | Enabled |
+| Pause acknowledgement | −17269 to −17050 | −8634 to −8438 | 1 | Paused |
+| Pause race finished | −17269 to −17023 | −8634 to −8437 | 1 | Racing tick paused normally and enabled with delay |
+| Paused due tick | +550 to +718 | +550 to +709 | 1 | Paused, occurrence skipped without a reservation |
+| Replacement race tick | −7770 to −7457 | −5123 to −4902 | 1 | `Cluster Ant state changed`, CLI exit 1 |
+| Replacement cutover upper bound | −7583 | −4981 | 1 | Paused, generation 2 |
+| Replacement due tick | +551 to +1783 | +550 to +1829 | 1 to 2 | Enabled |
+| Replacement replay tick | +1783 to +1936 | +1829 to +1982 | 2 | Enabled |
+
+The recovery tick rows use the shared launch observation for the pair. In the delayed run the
+uncertain tick, pause race, and replacement race started 471 ms, 3366 ms, and 377 ms after
+their respective former deadlines. Both pre-due ticks still left zero runs. The pause race
+finished 8437 ms before the new next due time, and the generation 2 cutover bound was 4981 ms
+before replacement was due. Both runs checked the single child dispatch, signed catch-up,
+the two captures, and the unchanged native Task witness.
+
+The normal and delayed verbose log SHA-256 digests were
+`fa833ce299d2e4065eb07d3c59d32227fa542966bf30cabd3f76946a3ebac223` and
+`4ec9616892217a2cf81966c79034646f68a6bc4b8ca930657e16900c26d14b27`, respectively.
 
 ### Cluster Scenario qualification
 
