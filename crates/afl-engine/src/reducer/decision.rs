@@ -89,8 +89,7 @@ impl Reducer {
                 memory_snapshots: Vec::new(),
             },
         };
-        let Some(prepared) =
-            self.request_decision(ops, &spec, duration, journal, |_, _, _| None)?
+        let Some(prepared) = self.request_decision(ops, &spec, duration, journal, |_, _| None)?
         else {
             return Ok(unsatisfiable());
         };
@@ -115,23 +114,21 @@ impl Reducer {
         spec: &DecisionSpec,
         duration: i64,
         journal: &mut Option<Journal<'_, '_>>,
-        prepare_publication: impl Fn(
-            &mut Store,
-            &approval::Admission<'_>,
-            bool,
-        ) -> Option<Result<approval::PreparedDecision>>,
+        prepare_publication: impl Fn(&mut Store, bool) -> Option<Result<approval::PreparedDecision>>,
     ) -> Result<Option<approval::PreparedDecision>> {
         let prepare = |entry: &mut Journal<'_, '_>, record| {
+            if let Some(result) = prepare_publication(entry.store, record) {
+                return result;
+            }
             let prepare = |store: &mut Store, admission: &approval::Admission<'_>| {
-                prepare_publication(store, admission, record).unwrap_or_else(|| {
-                    Ok(approval::prepare_relative(
-                        store,
-                        spec.clone(),
-                        admission,
-                        duration,
-                        record,
-                    )?)
-                })
+                Ok(approval::prepare_relative(
+                    store,
+                    spec.clone(),
+                    admission,
+                    admission.now_ms,
+                    duration,
+                    record,
+                )?)
             };
             if let Some(exec) = &entry.execution {
                 return exec

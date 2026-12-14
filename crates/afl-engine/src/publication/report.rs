@@ -108,6 +108,7 @@ pub struct Verification<'a> {
 /// the live PR against this report and requires its local sponsor linkage.
 pub struct VerifiedReport {
     report: RunReport,
+    opening_trust: VerifiedTrust,
 }
 
 impl RunReport {
@@ -188,6 +189,7 @@ impl RunReport {
         p.verify(&admitted, &consumer)?;
         Ok(VerifiedReport {
             report: self.clone(),
+            opening_trust: verification.trust.clone(),
         })
     }
 
@@ -247,6 +249,34 @@ impl UnsignedReport {
 }
 
 impl VerifiedReport {
+    pub(super) fn check_opening_run(&self, live: &LiveAdmission<'_>) -> Result<()> {
+        let p = &self.report.payload;
+        if p.dispatched_at_ms > live.observed_utc_ms {
+            return Err(Error::Report);
+        }
+        approval::check_run(&p.run, &self.opening_trust, &live.revoked, live.now_ms)?;
+        Ok(())
+    }
+
+    pub(super) fn check_opening_authority(&self, live: &LiveAdmission<'_>) -> Result<()> {
+        self.check_opening_run(live)?;
+        let p = &self.report.payload;
+        // Keep the opening decision's expiry historical while applying live
+        // revocations under the exact opening Pin's trust.
+        let admission = Admission {
+            trust: &self.opening_trust,
+            revoked: &live.revoked,
+            now_ms: p.dispatched_at_ms,
+        };
+        if !p
+            .decision
+            .verify("open_pr", &p.approval, &p.run, &admission)?
+        {
+            return Err(Error::Report);
+        }
+        Ok(())
+    }
+
     /// Check the branch allocated to the signed publication effect.
     pub fn verify_head_ref(&self, actual: &str) -> Result<()> {
         if actual != head_ref(&self.report.payload.idempotency_key) {
@@ -349,7 +379,6 @@ pub struct Publisher<'a> {
     pub login: &'a str,
     pub public_key: &'a str,
     pub sign: &'a dyn Fn(&[u8]) -> Result<String>,
-    pub dispatched_at_ms: Option<i64>,
 }
 
 pub(super) struct Draft<'a> {
@@ -365,6 +394,7 @@ pub(super) fn prepare_report(
     draft: Draft<'_>,
     admission: &Admission<'_>,
     publisher: &Publisher<'_>,
+    dispatched_at_ms: i64,
 ) -> Result<OpenMutation> {
     let current = draft.current;
     let gate = current.gate.clone().ok_or(Error::Report)?;
@@ -377,6 +407,7 @@ pub(super) fn prepare_report(
         || publisher.pin.trust_digest != draft.run.trust_digest
         || publisher.pin.trust_serial != draft.run.trust_serial
         || publisher.login.is_empty()
+        || !(0..=admission.now_ms).contains(&dispatched_at_ms)
     {
         return Err(Error::Report);
     }
@@ -388,10 +419,6 @@ pub(super) fn prepare_report(
             .iter()
             .map(|proof| proof.signer.clone()),
     );
-    let dispatched_at_ms = publisher.dispatched_at_ms.unwrap_or(admission.now_ms);
-    if dispatched_at_ms > admission.now_ms {
-        return Err(Error::Report);
-    }
     let payload = UnsignedReport {
         schema: SCHEMA.into(),
         pin: publisher.pin.clone(),
@@ -415,7 +442,13 @@ pub(super) fn prepare_report(
         publisher_login: publisher.login.into(),
         dispatched_at_ms,
     };
-    payload.verify(admission, &current.consumer)?;
+    // Verify the report in the same time domain as an independent verifier.
+    // Publication has already checked authorization against the admission bound.
+    let observed = Admission {
+        now_ms: payload.dispatched_at_ms,
+        ..*admission
+    };
+    payload.verify(&observed, &current.consumer)?;
     payload.check_distinct_publisher(publisher.public_key, admission.trust)?;
     let bytes = payload.signing_bytes()?;
     let signature = (publisher.sign)(&bytes).map_err(|_| Error::Report)?;

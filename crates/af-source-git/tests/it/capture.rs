@@ -5,6 +5,58 @@ use crate::common;
 use af_source_git::{Capture, CaptureError, CaptureObserver, materialize, worktree_state};
 use common::{Fixture, cas_of, repo_of};
 
+#[test]
+fn benchmark_snapshot_packs_exclude_history_and_enforce_the_output_limit() {
+    use std::{
+        path::Path,
+        sync::atomic::AtomicBool,
+        time::{Duration, Instant},
+    };
+
+    let fixture = Fixture::new();
+    fixture.write("removed", b"historical data");
+    fixture.commit_all("history");
+    fixture.git(&["rm", "removed"]);
+    fixture.write("nested/input", b"origin");
+    let origin = fixture.commit_all("origin");
+    fixture.git(&["branch", "suite"]);
+    fixture.write("nested/input", b"trial");
+    let base = fixture.commit_all("trial");
+    let tree = fixture.git(&["rev-parse", "suite^{tree}"]);
+    let (origin, base) = (origin.trim(), base.trim());
+    let cancel = AtomicBool::new(false);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let git = Path::new("git");
+    let limit = 64 * 1024 * 1024;
+
+    let (commit, suite_tree, baseline) = repo_of(&fixture)
+        .capture_branch_snapshot_pack(git, "suite", limit, deadline, &cancel)
+        .unwrap();
+    assert_eq!(commit, origin);
+    assert_eq!(suite_tree, tree.trim());
+    let (_, trial) = repo_of(&fixture)
+        .capture_commit_snapshot_pack(git, origin, base, limit, deadline, &cancel)
+        .unwrap();
+    let (_, _, history) = repo_of(&fixture)
+        .capture_branch_pack(git, "main", limit, deadline, &cancel)
+        .unwrap();
+    let count = |pack: &[u8]| u32::from_be_bytes(pack[8..12].try_into().unwrap());
+    assert_eq!(count(&baseline), 4);
+    assert_eq!(count(&trial), 8);
+    assert_eq!(count(&history), 11);
+    eprintln!(
+        "producer packs: baseline {} bytes, distinct trial {} bytes, full history {} bytes",
+        baseline.len(),
+        trial.len(),
+        history.len()
+    );
+    let error = repo_of(&fixture)
+        .capture_commit_snapshot_pack(git, origin, base, trial.len() - 1, deadline, &cancel)
+        .unwrap_err();
+    assert!(error.to_string().contains("exceeded the pack size limit"));
+    assert!(!fixture.repo_path().join(".git/shallow").exists());
+}
+
 fn workspace_root() -> std::path::PathBuf {
     std::env::var_os("AF_WORKSPACE_ROOT")
         .map(std::path::PathBuf::from)

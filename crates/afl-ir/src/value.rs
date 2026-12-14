@@ -1,5 +1,14 @@
 //! Canonical wire spellings for AFL content addresses.
 
+pub fn is_sha256_digest(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 pub fn is_digest(value: &str) -> bool {
     let Some((algorithm, hex)) = value.split_once(':') else {
         return false;

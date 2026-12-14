@@ -63,3 +63,29 @@
 - **Lossless Choice-Bound WYSIWYS Decisions:** Signer tools compute SHA-256 locally over RFC 8785 JCS with disjoint type-wrappers (`$i64`, `$dur_ms`, `$ts_ms`, `$b64u`, `$principal`, `$digest`, component-aware `$uri`), full `AuthorityPredicate` (`quorum`, `require_groups`, `all_of_groups`, `exclude_principals_digest`, `allow_self_approval`), `authorized_choices`, `consumer_binding`, and `prompt_digest`. Principals (resolved exclusively via signed `afl-trust.toml` `[identity_directory]` / `[payee_directory]` + `[owners.*]` + `[packages.*]` ceilings, failing closed on unmapped identities or unsatisfiable bipartite quorum/exclude constraints before `on_decision_requested`) are deduplicated to at most 1 vote across `quorum` + `require`.
 - **Content-Addressed ETL & Credit-Safe Streaming:** Staged item receipts key on `SHA256("afl/batch-item@2" || canonical_receipt_bytes)` stored in Stage-6 SQLite index locally and Stage-7 out-of-slot Etcd `/af/v2/runs/<id>/receipts/<for_batch_id>/<batch_idx>` (window-anchored at `batch_idx < last_compacted_cursor + buffer_batches` and compacted via atomic CAS `Txn`s each folding `<= 64` batches + updating `last_compacted_cursor` + deleting those exact `<= 64` keys so live keys NEVER exceed `buffer_batches`), enforcing `batch_size <= 256` sequential bisection within a single lease, worst-case split accounting in Gate 6 `batch_waves`, host Arrow stream slicing (`OversizedRecordRow` shard quarantine), joint pool/SHM/frontier `P_eff` w/ monotonic post-step release, and liveness-bounded `(input + WASM scratch + output)` `max_shm_bytes` quanta strictly deadlock-free while building O(N) 256-ary Merkle `ManifestRef` trees.
 - **Depth-Partitioned Sub-Run Quotas & Prefix Migration Proof:** Etcd admission quotas partition by nesting depth `0..4`, `spawn_subrun` separates active vs suspended child wall clock, and `verify_migration()` verifies committed-prefix IR/arg equivalence inside an atomic recoverable cutover state machine.
+
+### Benchmark baselines and publication timing
+
+The benchmark host resolves the requested local branch once and captures the exact commit.
+The candidate and evaluator mount the same private, read-only materialization of that commit.
+Before attestation, the host verifies `resolved_commit` and checks that `tree_ref` names the
+staged canonical Git tree object payload (`application/x-git-tree`). It also requires
+`empty_diff_ref` to canonically name a staged zero-byte `text/x-patch` artifact and
+`empty_diff_digest` to match the SHA-256 digest of those bytes. The loose checkout's tracked
+edits and untracked files never enter the benchmark inputs.
+
+The cross-crate snapshot pack tests run in `binary_id(af::it)`.
+The `overlay::tests::snapshot_packs::` prefix in the connector becomes
+`snapshot_packs::cases::` in that binary, with all three test names preserved.
+The fixture compiles the connector reader with its private test transport. The `af` test
+host already links the production pack writers, so the connector can keep its isolated
+dependency graph.
+
+Publication decision issuance and signed report timestamps use trusted observed UTC.
+Conservative clock bounds govern authorization, expiry and the Run wall budget.
+Preparation and dispatch each track clock advances starting with the sample that sets
+their wall deadline, so rollback at the start of preflight is refused.
+The host resamples after preflight and rechecks at each remote write. The signed report
+and decision consumption are recorded atomically with the effect reservation. A restart
+before reservation can sign a fresh report. A restart after reservation uses the original
+signed request for read-only reconciliation.

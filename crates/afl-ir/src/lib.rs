@@ -175,7 +175,7 @@ pub fn policy_value_type(name: &str) -> Option<Type> {
         "allowed_repos" => Type::list(catalog::ty(catalog::REPO)),
         "trusted_issue_authors" | "allowed_recipients" => catalog::ty("[]Principal"),
         "etl_sources" => catalog::ty("[]Uri"),
-        "allowed_metrics" => catalog::ty("[]Text"),
+        "allowed_metrics" => catalog::ty("[]Identifier"),
         "org_ns" => catalog::ty("Text"),
         _ => return None,
     })

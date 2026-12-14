@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 use super::{
     LoadedPin, Result, State, digest, host,
-    local_git::{LocalGit, verify_program},
+    local_git::{LocalGit, publication_oid, verify_program},
     open_regular, read_text, refused,
 };
 use crate::lang::{
@@ -135,7 +135,6 @@ impl GitHubPublication<'_> {
         &self,
         call: &PublicationCall<'_>,
         store: &mut Store,
-        admission: &Admission<'_>,
         deadline: Instant,
         action: impl FnOnce(
             &mut Store,
@@ -143,13 +142,14 @@ impl GitHubPublication<'_> {
             &mut GitHub<'_, HostGitHub<'_>>,
         ) -> reducer::Result<T>,
     ) -> reducer::Result<T> {
+        let timing = call.timing;
         let invocation = call.call;
         self.authorize(invocation)?;
         let subject = Subject {
             repository: self.repository.into(),
             base_branch: field(invocation, "base_branch")?.into(),
-            base_sha: field(invocation, "base_sha")?.into(),
-            head_sha: field(invocation, "head_sha")?.into(),
+            base_sha: publication_oid(field(invocation, "base_sha")?).into(),
+            head_sha: publication_oid(field(invocation, "head_sha")?).into(),
         };
         let (login, directory) = self.config.account(invocation.operation)?;
         if deadline <= Instant::now() {
@@ -205,6 +205,7 @@ impl GitHubPublication<'_> {
             if io.publisher_login().map_err(publication_error)? != login {
                 return Err(reducer::Error::Invalid("GitHub publication account"));
             }
+            timing.sample().map_err(publication_error)?;
             let mut remote = GitHub::new(self.repository, &mut io);
             return action(
                 store,
@@ -243,11 +244,13 @@ impl GitHubPublication<'_> {
             scope,
         };
         io.merge_actor().map_err(publication_error)?;
+        timing.sample().map_err(publication_error)?;
         // Read the signed opening envelope before invoking the sink. Its exact live
         // PR identity and sponsor linkage are checked by Publication itself.
         let pr = io
             .get(&format!("repos/{}/pulls/{pr_number}", self.repository))
             .map_err(publication_error)?;
+        timing.sample().map_err(publication_error)?;
         let body = pr["body"]
             .as_str()
             .ok_or(reducer::Error::Invalid("GitHub PR body"))?;
@@ -256,6 +259,7 @@ impl GitHubPublication<'_> {
             .map_err(host_error)?;
         let source = read_text(&opening_pin.pin.source).map_err(host_error)?;
         let ir = opening_pin.publication_ir().map_err(host_error)?;
+        let live = timing.sample().map_err(publication_error)?;
         let report = envelope
             .verify(&Verification {
                 git: repo,
@@ -264,10 +268,12 @@ impl GitHubPublication<'_> {
                 pin_digest: envelope.pin_digest(),
                 subject: &subject,
                 trust: &opening_pin.trust,
-                revoked: admission.revoked,
+                // The sink applies current revocations for new authority.
+                // Reconciliation uses the already consumed opening receipt.
+                revoked: &BTreeSet::new(),
                 publisher_key: &self.config.publisher_key,
                 publisher_login: &self.config.publisher_login,
-                now_ms: admission.now_ms,
+                now_ms: live.observed_utc_ms,
             })
             .map_err(publication_error)?;
         let mut remote = GitHub::new(self.repository, &mut io);
@@ -302,6 +308,8 @@ impl PublicationAdapter for GitHubPublication<'_> {
         ttl_ms: i64,
         record: bool,
     ) -> reducer::Result<PreparedDecision> {
+        let timing = call.timing;
+        timing.sample().map_err(publication_error)?;
         let (login, _) = self.config.account(call.call.operation)?;
         spec.exclude_principals
             .insert(admission.trust.resolve_github(login)?.into());
@@ -312,17 +320,11 @@ impl PublicationAdapter for GitHubPublication<'_> {
             check_report_key(&open.signing_key, &self.config.publisher_key)
                 .map_err(publication_error)?;
         }
-        self.with_target(
-            call,
-            store,
-            admission,
-            call.deadline,
-            |store, target, remote| {
-                target
-                    .prepare_relative(store, spec, admission, remote, ttl_ms, record)
-                    .map_err(publication_error)
-            },
-        )
+        self.with_target(call, store, call.deadline, |store, target, remote| {
+            target
+                .prepare_relative(store, spec, remote, ttl_ms, record, timing)
+                .map_err(publication_error)
+        })
     }
 
     fn publish(
@@ -334,11 +336,12 @@ impl PublicationAdapter for GitHubPublication<'_> {
     ) -> reducer::Result<Value> {
         use afl_engine::publication::Publisher;
 
+        let timing = call.timing;
+        let initial = timing.sample().map_err(publication_error)?;
         let (prepared, status) = approval::inspect(store, approval.key)?;
         let deadline = if status == DecisionStatus::Pending {
-            call.deadline.min(
-                Instant::now() + Duration::from_millis(prepared.remaining_ms(admission.now_ms)?),
-            )
+            call.deadline
+                .min(Instant::now() + Duration::from_millis(prepared.remaining_ms(initial.now_ms)?))
         } else {
             call.deadline
         };
@@ -360,12 +363,18 @@ impl PublicationAdapter for GitHubPublication<'_> {
             login: &self.config.publisher_login,
             public_key: &self.config.publisher_key,
             sign: &sign,
-            dispatched_at_ms: Some(call.dispatched_at_ms),
         });
         let receipt = self
-            .with_target(call, store, admission, deadline, |store, target, remote| {
+            .with_target(call, store, deadline, |store, target, remote| {
                 target
-                    .publish(store, approval, admission, publisher.as_ref(), remote)
+                    .publish(
+                        store,
+                        approval,
+                        admission,
+                        publisher.as_ref(),
+                        remote,
+                        timing,
+                    )
                     .map_err(publication_error)
             })
             .map_err(|error| {
@@ -440,6 +449,7 @@ fn publication_error(error: Error) -> reducer::Error {
     match error {
         Error::Approval(error) => reducer::Error::Approval(error),
         Error::Store(error) => reducer::Error::Store(error),
+        Error::Deadline => reducer::Error::Deadline,
         Error::AmbiguousEffect => reducer::Error::UnknownOutcome("GitHub publication".into()),
         error => reducer::Error::Reference(error.to_string()),
     }

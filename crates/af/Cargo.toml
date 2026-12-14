@@ -93,5 +93,8 @@ devrec = { path = "../../scripts/vendor/devrec" }
 # A real CommonMark and GFM parser: the human report export is judged by what it renders.
 comrak = { version = "0.55.0", default-features = false }
 
+[target.'cfg(unix)'.dev-dependencies]
+af-extension = { path = "../af-extension" }
+
 [lints]
 workspace = true

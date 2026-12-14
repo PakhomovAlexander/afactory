@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use crate::lang::lifecycle::local_git::{APPLY, CHECK, CHECKOUT, RELEASE, SEAL};
@@ -1019,8 +1019,393 @@ fn signed_codex_issue(review: bool, protected: bool, publication: Option<&str>) 
     }
 }
 
-fn register_publication(f: &Fixture, repo: &Repository, host: &mut Value) -> PathBuf {
-    const MAINTAINER: &str = "principal:maintainer";
+#[test]
+fn sealed_percent_path_opens_and_merges_with_typed_commit_ids() {
+    use crate::lang::lifecycle::{
+        host::Host,
+        local_git::{Configuration, LocalGit},
+        publication::GitHubPublication,
+    };
+    use afl_engine::{
+        approval::{Consumer, DecisionSpec, Proof, Quorum, SignedDecision},
+        publication::{Approval, Check, GateEvidence, MERGE, OPEN},
+        reducer::execution::{Call, PublicationAdapter, PublicationCall},
+    };
+
+    let f = Fixture::new();
+    let repo = Repository::new(&f);
+    sign_local_trust(&f, GIT_EXECUTION_EFFECTS);
+    configure_host(&f, Some(&repo), false);
+    f.write(
+        "policy.toml",
+        "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\npublish = 0\n",
+    );
+    let read = |name| fs::read_to_string(f.dir.path().join(name)).unwrap();
+    let (credentials, mut config) = publication_fixture(&f, &repo);
+    config["merge"] = json!({
+        "gh_config_dir":credentials, "login":"publisher", "git_repository":credentials.join("remote"),
+    });
+    let mut trust: toml::Table = toml::from_str(&read("trust.toml")).unwrap();
+    trust.remove("root_signatures");
+    trust.remove("policy_admin_signatures");
+    trust["principals"].as_table_mut().unwrap().insert(
+        "principal:publisher".into(),
+        toml::Value::try_from(json!({"pubkey":config["publisher_key"]})).unwrap(),
+    );
+    trust.insert(
+        "identity_directory".into(),
+        toml::Value::try_from(json!({
+            "github:publisher":"principal:publisher", "github:requester":APPROVER,
+        }))
+        .unwrap(),
+    );
+    trust["packages"].as_table_mut().unwrap().insert(
+        "@std/control@1".into(),
+        toml::Value::try_from(json!({
+            "allowed_ops": ["decide"],
+            "allowed_effect_classes": ["pure"],
+        }))
+        .unwrap(),
+    );
+    trust["owners"]["maintainers"]
+        .as_array_mut()
+        .unwrap()
+        .push("principal:security".into());
+    let policy = trust["workflows"]["local_git_fixture"]
+        .as_table_mut()
+        .unwrap();
+    policy.insert(
+        "allowed_ops".into(),
+        toml::Value::try_from([
+            READ,
+            CHECKOUT,
+            SEAL,
+            RELEASE,
+            "@std/control@1.decide@1",
+            OPEN,
+            MERGE,
+        ])
+        .unwrap(),
+    );
+    policy.insert("quorum_group".into(), "maintainers".into());
+    f.sign_trust(&toml::to_string(&trust).unwrap());
+
+    let mut host: Value = toml::from_str(&read("host.toml")).unwrap();
+    host["execution"]["local_repositories"]["local/example"]["changed_paths"] =
+        json!(["docs/50%-off.md"]);
+    host["execution"]["github_publication"]["local/example"] = config.clone();
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+    let git_config: Configuration =
+        serde_json::from_value(host["execution"]["local_repositories"]["local/example"].clone())
+            .unwrap();
+    let host: Host = toml::from_str(&read("host.toml")).unwrap();
+    let config = serde_json::from_value(config).unwrap();
+    let now = now().unwrap_or_else(|err| panic!("{}", err.message));
+    let (trust, _) = host
+        .verify(&read("trust.toml"), false, now)
+        .unwrap_or_else(|err| panic!("{}", err.message));
+    let admission = approval::Admission {
+        trust: &trust,
+        revoked: &host.revoked_principals,
+        now_ms: now,
+    };
+
+    let patch = b"diff --git a/docs/50%-off.md b/docs/50%-off.md\nnew file mode 100644\n--- /dev/null\n+++ b/docs/50%-off.md\n@@ -0,0 +1 @@\n+Half off\n";
+    let patch_digest = digest(patch);
+    fs::write(repo.patches.join(&patch_digest[7..]), patch).unwrap();
+    // Run checkout and seal through the signed lifecycle. Exercise publication below
+    // at the host adapter boundary so both invalid wire spellings can reuse this seal.
+    f.write(
+        "inputs.json",
+        &json!({
+            "repo": "local/example",
+            "patch": format!("artifact:{patch_digest}@text/x-patch:{}", patch.len()),
+            "summary": "",
+            "evidence_digest": digest(b"unused in seal-only branch"),
+        })
+        .to_string(),
+    );
+    let pin = f.pin(
+        r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as gh
+workflow local_git_fixture {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    base_branch: git.Branch = "main"
+    patch: ArtifactRef
+    summary: Text
+    evidence_digest: Digest
+  }
+  policy { publish: Int<0..1> }
+  limits { max_wall: 6m, max_active_wall: 5m }
+  let issue_number = 1
+  step wt = call git.checkout_worktree@1(repo: in.repo, branch: "main", issue_number: issue_number, timeout: 30s)
+  cleanup(on: always) {
+    step release = call git.release_worktree@1(worktree_ref: wt.worktree_ref, timeout: 30s)
+  }
+  step sealed = branch policy.publish == 1 {
+    true => {
+      step issue = call gh.fetch_issue@2(repo: in.repo, issue_number: issue_number, timeout: 30s)
+      step seal = call git.seal_snapshot@1(base_tree_ref: wt.tree_ref, base_sha: wt.base_sha, patch_ref: in.patch, timeout: 30s)
+      step approve = decide(
+        choice: ["open_pr", "discard"]
+        authorized_choices: ["open_pr"]
+        quorum: 1 of policy.maintainers
+        exclude: [issue.author, issue.editors]
+        expires: 1m
+        bind: [in.repo, in.base_branch, wt.base_sha, issue_number, seal.commit_sha, seal.tree_ref, seal.diff_ref, seal.diff_digest, seal.changed_paths, in.evidence_digest, in.summary]
+      )
+      require approve is "open_pr" else cancel("Publication declined")
+      step opened = call git.open_pr@1(
+        repo: in.repo
+        base_branch: in.base_branch
+        base_sha: wt.base_sha
+        head_sha: seal.commit_sha
+        tree_ref: seal.tree_ref
+        diff_ref: seal.diff_ref
+        diff_digest: seal.diff_digest
+        changed_paths: seal.changed_paths
+        evidence_digest: in.evidence_digest
+        issue_number: issue_number
+        summary: in.summary
+        endorse_with: approve
+        timeout: 30s
+      )
+      emit seal
+    }
+    else => {
+      step seal = call git.seal_snapshot@1(base_tree_ref: wt.tree_ref, base_sha: wt.base_sha, patch_ref: in.patch, timeout: 30s)
+      emit seal
+    }
+  }
+  outputs { checkout: wt, sealed: sealed }
+}
+"#,
+        true,
+    );
+    let (run, status) = signed_start(&f, &pin, 0);
+    let status = status.unwrap();
+    assert_eq!(status["status"], "succeeded");
+    let output = &status["outputs"];
+    let sealed = &output["sealed"];
+    let base = output["checkout"]["base_sha"].as_str().unwrap();
+    let head = sealed["commit_sha"].as_str().unwrap();
+    assert_eq!(sealed["changed_paths"], json!(["docs/50%25-off.md"]));
+
+    let state = State(f.dir.path().join("state/afl"));
+    let raw_tree: Value =
+        serde_json::from_slice(&artifact(&f, &run, "tree", &sealed["tree_ref"])).unwrap();
+    assert_eq!(raw_tree["changed_paths"], json!(["docs/50%-off.md"]));
+    let mut store = state
+        .store(false)
+        .unwrap_or_else(|err| panic!("{}", err.message));
+    let admitted = approval::read_run(&store, &run, &trust).unwrap();
+    assert_eq!(admitted.pin_digest, pin);
+    let public_pin: Pin =
+        serde_json::from_slice(&state.verified_object("pin", &pin).unwrap()).unwrap();
+    assert_eq!(public_pin.digest().unwrap(), pin);
+    let ir: afl_ir::Ir = serde_json::from_slice(
+        &state
+            .verified_object("publication-ir", &public_pin.ir_digest)
+            .unwrap(),
+    )
+    .unwrap();
+    let open_call = ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "call" && op.operands["operation"] == OPEN)
+        .unwrap();
+    let open_frame = FrameKey::new(format!("fk1:{}", open_call.path)).unwrap();
+    let open_decision = open_call.operands["endorse_with"]["ref"].as_str().unwrap();
+    let gate_frame = FrameKey::new("fk1:publication-gate").unwrap();
+    let gate = GateEvidence {
+        schema: "afl/publication-gate@1".into(),
+        commit_sha: head.into(),
+        diff_digest: sealed["diff_digest"].as_str().unwrap().into(),
+        checks: BTreeMap::from([(
+            "fixture".into(),
+            Check {
+                passed: true,
+                receipt_digest: digest(b"check"),
+            },
+        )]),
+        review_digest: digest(b"review"),
+        evaluation_digest: digest(b"evaluation"),
+    };
+    gate.record(&mut store, &run, &gate_frame).unwrap();
+    let adapter = GitHubPublication {
+        config: &config,
+        repository: "local/example",
+        local_git: Some(LocalGit {
+            config: &git_config,
+            state: &state,
+            run: &run,
+        }),
+        state: &state,
+        host: &host,
+    };
+    let arguments = json!({
+        "repo":"local/example", "base_branch":"main", "base_sha":format!("sha1:{base}"),
+        "head_sha":format!("sha1:{head}"), "diff_digest":sealed["diff_digest"],
+    });
+    let mut open = arguments.clone();
+    open["issue_number"] = json!(1);
+    open["summary"] = json!(gate.body(1).unwrap());
+    open["evidence_digest"] = json!(gate.evidence_digest().unwrap());
+    for field in ["tree_ref", "diff_ref", "changed_paths"] {
+        open[field] = sealed[field].clone();
+    }
+    let mut merge = arguments;
+    merge["pr_number"] = json!(42);
+    let mut invoke = |operation, choice: &str, args: Value, gate: Option<&FrameKey>, publish| {
+        let frame = if operation == OPEN {
+            open_frame.clone()
+        } else {
+            FrameKey::new("fk1:merge").unwrap()
+        };
+        let operation_pin = config
+            .declaration("local/example", operation)
+            .unwrap_or_else(|err| panic!("{}", err.message));
+        let call = Call {
+            frame: &frame,
+            operation,
+            arguments: &args,
+            provider: None,
+            pin: &operation_pin,
+            timeout: Duration::from_secs(30),
+            tools: &[],
+            read_only: false,
+            result_type: &Value::Null,
+            cancellation: &std::sync::atomic::AtomicBool::new(false),
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+        };
+        let sample = || {
+            Ok(afl_engine::publication::LiveAdmission {
+                trust: admission.trust,
+                revoked: admission.revoked.clone(),
+                now_ms: admission.now_ms,
+                observed_utc_ms: admission.now_ms,
+            })
+        };
+        let deadline = Instant::now() + call.timeout;
+        let invocation = PublicationCall {
+            call: &call,
+            gate,
+            deadline,
+            timing: &afl_engine::publication::PublicationTiming::new(&sample, Some(deadline)),
+        };
+        let decision = if operation == OPEN {
+            open_decision
+        } else {
+            "approve_merge"
+        };
+        let spec = DecisionSpec {
+            run_id: run.clone(),
+            frame: FrameKey::new(format!("fk1:{decision}")).unwrap(),
+            step_id: decision.rsplit('/').next().unwrap().into(),
+            expires_at_ms: now + 300_000,
+            choices: BTreeSet::from([choice.into(), "discard".into()]),
+            authorized_choices: BTreeSet::from([choice.into()]),
+            quorum: Quorum {
+                group: "maintainers".into(),
+                k: 1,
+            },
+            require_groups: BTreeSet::new(),
+            all_of_groups: BTreeSet::new(),
+            exclude_principals: BTreeSet::new(),
+            prompt_digest: digest(b"exact approval"),
+            consumer: Consumer {
+                frame: frame.clone(),
+                op_id: operation.into(),
+                args: BTreeMap::new(),
+                git: None,
+                memory_snapshots: Vec::new(),
+            },
+        };
+        let prepared =
+            adapter.prepare(&mut store, &invocation, spec, &admission, 300_000, publish)?;
+        if !publish {
+            return Ok(Value::Null);
+        }
+        let canonical_preimage_jcs =
+            String::from_utf8(prepared.signing_bytes(choice).unwrap()).unwrap();
+        let (signer, seed) = if operation == OPEN {
+            ("principal:maintainer", 10)
+        } else {
+            ("principal:security", 11)
+        };
+        let signed = SignedDecision {
+            schema: "afl/signed-decision@3".into(),
+            signatures: vec![Proof {
+                signer: signer.into(),
+                signature: sign(
+                    &SigningKey::from_bytes(&[seed; 32]),
+                    canonical_preimage_jcs.as_bytes(),
+                ),
+            }],
+            canonical_preimage_jcs,
+        };
+        let key = prepared.key().unwrap();
+        adapter.publish(
+            &mut store,
+            &invocation,
+            Approval {
+                key: &key,
+                choice,
+                signed: &signed,
+            },
+            &admission,
+        )
+    };
+    for path in ["docs/50%-off.md", "docs/50%2525-off.md"] {
+        let mut wrong = open.clone();
+        wrong["changed_paths"] = json!([path]);
+        assert!(matches!(
+            invoke(OPEN, "open_pr", wrong, Some(&gate_frame), false),
+            Err(afl_engine::reducer::Error::Invalid(
+                "publication snapshot binding"
+            ))
+        ));
+    }
+    assert!(!credentials.join("pr.json").exists());
+    let receipt = invoke(OPEN, "open_pr", open, Some(&gate_frame), true).unwrap();
+    assert_eq!(
+        receipt["pr_url"],
+        "https://github.com/local/example/pull/42"
+    );
+    let subject = Subject {
+        repository: "local/example".into(),
+        base_branch: "main".into(),
+        base_sha: base.into(),
+        head_sha: head.into(),
+    };
+    let pr: Value =
+        serde_json::from_slice(&fs::read(credentials.join("pr.json")).unwrap()).unwrap();
+    let host: Value = toml::from_str(&read("host.toml")).unwrap();
+    verify_issue_report(&f, &host, &credentials, &pin, &pr, &subject);
+
+    let mut bare = merge.clone();
+    bare["head_sha"] = json!(head);
+    bare["base_sha"] = json!(base);
+    invoke(MERGE, "merge", bare, None, false).unwrap();
+    let mut malformed = merge.clone();
+    malformed["base_sha"] = json!(format!("sha1:{base}0"));
+    assert!(matches!(
+        invoke(MERGE, "merge", malformed, None, false),
+        Err(afl_engine::reducer::Error::Reference(message))
+            if message == "invalid publication repository, branch or commit identity"
+    ));
+    let receipt = invoke(MERGE, "merge", merge, None, true).unwrap();
+    assert_eq!(receipt["commit_sha"], head);
+    let pr: Value =
+        serde_json::from_slice(&fs::read(credentials.join("pr.json")).unwrap()).unwrap();
+    assert_eq!(pr["merge_commit_sha"], head);
+    repo.assert_intact(&f);
+}
+
+fn publication_fixture(f: &Fixture, repo: &Repository) -> (PathBuf, Value) {
     let root = f.dir.path();
     let bin = root.join("publication-bin");
     let credentials = root.join("publication-state");
@@ -1058,14 +1443,28 @@ fn register_publication(f: &Fixture, repo: &Repository, host: &mut Value) -> Pat
     fs::write(&secret, keys.sk.to_box(None).unwrap().into_string()).unwrap();
     fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
 
+    let config = json!({
+        "branches":["main"],
+        "gh":bin.join("gh"),
+        "git":bin.join("git"),
+        "publisher_login":"publisher",
+        "publisher_key":format!("minisign:{}", keys.pk.to_base64()),
+        "open":{"gh_config_dir":credentials,"signing_key":secret},
+    });
+    (credentials, config)
+}
+
+fn register_publication(f: &Fixture, repo: &Repository, host: &mut Value) -> PathBuf {
+    const MAINTAINER: &str = "principal:maintainer";
+    let root = f.dir.path();
+    let (credentials, config) = publication_fixture(f, repo);
     let mut trust: toml::Table =
         toml::from_str(&fs::read_to_string(root.join("trust.toml")).unwrap()).unwrap();
     trust.remove("root_signatures");
     trust.remove("policy_admin_signatures");
     trust["principals"].as_table_mut().unwrap().insert(
         "principal:publisher".into(),
-        toml::Value::try_from(json!({"pubkey": format!("minisign:{}", keys.pk.to_base64())}))
-            .unwrap(),
+        toml::Value::try_from(json!({"pubkey": config["publisher_key"]})).unwrap(),
     );
     trust.insert(
         "identity_directory".into(),
@@ -1127,14 +1526,7 @@ fn register_publication(f: &Fixture, repo: &Repository, host: &mut Value) -> Pat
         json!({"cost_microusd":0,"tokens":0}),
     );
     execution["connectors"][READ]["executable_digest"] = json!(digest(&fs::read(worker).unwrap()));
-    execution["github_publication"]["local/example"] = json!({
-        "branches":["main"],
-        "gh":bin.join("gh"),
-        "git":bin.join("git"),
-        "publisher_login":"publisher",
-        "publisher_key":format!("minisign:{}", keys.pk.to_base64()),
-        "open":{"gh_config_dir":credentials,"signing_key":secret},
-    });
+    execution["github_publication"]["local/example"] = config;
     f.write("host.toml", &toml::to_string(host).unwrap());
     credentials
 }

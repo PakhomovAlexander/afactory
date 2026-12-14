@@ -506,12 +506,36 @@ impl Repo {
     /// Capture an exact local branch into a bounded, self-contained object pack.
     /// No checkout, refs, index or source objects are modified.
     pub fn capture_branch_pack(
+        self,
+        git: &Path,
+        branch: &str,
+        limit: usize,
+        deadline: Instant,
+        cancellation: &AtomicBool,
+    ) -> Result<(String, String, Vec<u8>), GitError> {
+        self.capture_branch_objects(git, branch, limit, deadline, cancellation, false)
+    }
+
+    /// Capture the branch's selected snapshot without traversing commit history.
+    pub fn capture_branch_snapshot_pack(
+        self,
+        git: &Path,
+        branch: &str,
+        limit: usize,
+        deadline: Instant,
+        cancellation: &AtomicBool,
+    ) -> Result<(String, String, Vec<u8>), GitError> {
+        self.capture_branch_objects(git, branch, limit, deadline, cancellation, true)
+    }
+
+    fn capture_branch_objects(
         mut self,
         git: &Path,
         branch: &str,
         limit: usize,
         deadline: Instant,
         cancellation: &AtomicBool,
+        snapshot_only: bool,
     ) -> Result<(String, String, Vec<u8>), GitError> {
         self.program = git.to_owned();
         self.deadline = Some(deadline);
@@ -519,66 +543,151 @@ impl Repo {
         resolve
             .args(["show-ref", "--verify", "--hash", "--"])
             .arg(format!("refs/heads/{branch}"));
-        let capture = |command: &mut Command, input, label: &str| {
-            let failure = |stderr| GitError::Failed {
-                args: vec![label.to_owned()],
-                stderr,
-            };
-            let output = run_supervised_captured_bounded_until(
-                command,
-                input,
-                deadline,
-                ExitPolicy::KillProcessGroup,
-                Some(cancellation),
-                limit,
-            )
-            .into_result()
-            .map_err(|error| self.supervision_error(vec![label.to_owned()], error))?;
-            if !output.status.success() {
-                return Err(failure(failure_text(&output.stderr, output.status)));
+        let base = parse_object_id(
+            &self.capture_pack_command(&mut resolve, None, "show-ref", limit, cancellation)?,
+            "show-ref",
+        )?;
+        self.capture_commit_objects((&base, &base), limit, cancellation, snapshot_only)
+            .map(|(tree, pack)| (base, tree, pack))
+    }
+
+    /// Capture the exact origin and trial base commits from the admitted object database.
+    pub fn capture_commit_pack(
+        mut self,
+        git: &Path,
+        origin: &str,
+        base: &str,
+        limit: usize,
+        deadline: Instant,
+        cancellation: &AtomicBool,
+    ) -> Result<(String, Vec<u8>), GitError> {
+        self.program = git.to_owned();
+        self.deadline = Some(deadline);
+        self.capture_commit_objects((origin, base), limit, cancellation, false)
+    }
+
+    /// Capture exact commit, tree and blob objects for the two selected snapshots.
+    /// The receiver must independently bind the selected commits as shallow roots.
+    pub fn capture_commit_snapshot_pack(
+        mut self,
+        git: &Path,
+        origin: &str,
+        base: &str,
+        limit: usize,
+        deadline: Instant,
+        cancellation: &AtomicBool,
+    ) -> Result<(String, Vec<u8>), GitError> {
+        self.program = git.to_owned();
+        self.deadline = Some(deadline);
+        self.capture_commit_objects((origin, base), limit, cancellation, true)
+    }
+
+    fn capture_commit_objects(
+        &self,
+        (origin, base): (&str, &str),
+        limit: usize,
+        cancellation: &AtomicBool,
+        snapshot_only: bool,
+    ) -> Result<(String, Vec<u8>), GitError> {
+        for id in [origin, base] {
+            if !matches!(id.len(), 40 | 64)
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(GitError::MalformedTreeDiff {
+                    detail: "expected a full Git commit ID".into(),
+                });
             }
-            if output.truncation.stdout.is_some() {
-                return Err(failure("Git capture exceeded the pack size limit".into()));
-            }
-            Ok(output.stdout)
-        };
-        let base = parse_object_id(&capture(&mut resolve, None, "show-ref")?, "show-ref")?;
+        }
         let objects = self.object_repository()?;
-        let mut tree = self.command();
-        tree.current_dir(objects.git_dir())
-            .arg("--git-dir")
-            .arg(objects.git_dir())
-            .envs(objects.environment())
-            .args([
+        let command = || {
+            let mut command = self.command();
+            command
+                .current_dir(objects.git_dir())
+                .arg("--git-dir")
+                .arg(objects.git_dir())
+                .envs(objects.environment());
+            command
+        };
+        let mut origin_tree = String::new();
+        for id in [origin, base] {
+            let mut show = command();
+            show.args([
                 "show",
                 "--no-patch",
                 "--no-notes",
                 "--no-show-signature",
                 "--format=%H%n%T",
-                &base,
+                &format!("{id}^{{commit}}"),
                 "--",
             ]);
-        let output = capture(&mut tree, None, "show")?;
-        let mut lines = output.split(|byte| *byte == b'\n');
-        let commit = parse_object_id(lines.next().unwrap_or_default(), "show")?;
-        if commit != base {
-            return Err(GitError::MalformedTreeDiff {
-                detail: "branch does not point directly to a commit".into(),
-            });
+            let output = self.capture_pack_command(&mut show, None, "show", limit, cancellation)?;
+            let mut lines = output.split(|byte| *byte == b'\n');
+            if parse_object_id(lines.next().unwrap_or_default(), "show")? != id {
+                return Err(GitError::MalformedTreeDiff {
+                    detail: "object does not identify an exact commit".into(),
+                });
+            }
+            let tree = parse_object_id(lines.next().unwrap_or_default(), "show")?;
+            if id == origin {
+                origin_tree = tree;
+            }
+            if origin == base {
+                break;
+            }
         }
-        let tree = parse_object_id(lines.next().unwrap_or_default(), "show")?;
-        let mut pack = self.command();
-        pack.current_dir(objects.git_dir())
-            .arg("--git-dir")
-            .arg(objects.git_dir())
-            .envs(objects.environment())
-            .args(["pack-objects", "--stdout", "--revs"]);
-        let bytes = capture(
+        let revisions = if origin == base {
+            format!("{origin}\n")
+        } else {
+            format!("{origin}\n{base}\n")
+        };
+        if snapshot_only {
+            // These boundaries exist only in the private Git administration.
+            // Git walks the selected trees and blobs while preserving commit bytes.
+            fs::write(objects.git_dir().join("shallow"), &revisions).map_err(GitError::Io)?;
+        }
+        let mut pack = command();
+        pack.args(["pack-objects", "--stdout", "--revs"]);
+        let bytes = self.capture_pack_command(
             &mut pack,
-            Some(format!("{base}\n").into_bytes()),
+            Some(revisions.into_bytes()),
             "pack-objects",
+            limit,
+            cancellation,
         )?;
-        Ok((base, tree, bytes))
+        Ok((origin_tree, bytes))
+    }
+
+    fn capture_pack_command(
+        &self,
+        command: &mut Command,
+        input: Option<Vec<u8>>,
+        label: &str,
+        limit: usize,
+        cancellation: &AtomicBool,
+    ) -> Result<Vec<u8>, GitError> {
+        let failure = |stderr| GitError::Failed {
+            args: vec![label.to_owned()],
+            stderr,
+        };
+        let output = run_supervised_captured_bounded_until(
+            command,
+            input,
+            self.deadline.expect("pack capture sets a deadline"),
+            ExitPolicy::KillProcessGroup,
+            Some(cancellation),
+            limit,
+        )
+        .into_result()
+        .map_err(|error| self.supervision_error(vec![label.to_owned()], error))?;
+        if !output.status.success() {
+            return Err(failure(failure_text(&output.stderr, output.status)));
+        }
+        if output.truncation.stdout.is_some() {
+            return Err(failure("Git capture exceeded the pack size limit".into()));
+        }
+        Ok(output.stdout)
     }
 
     /// Every inherited environment variable git is given. The list is exhaustive by

@@ -117,33 +117,7 @@ pub fn inspect_diff(repo: &Path, subject: &Subject) -> Result<(GitEvidence, Vec<
     if changed_paths.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(Error::Invalid("duplicate cumulative diff path"));
     }
-    let patch = git(
-        repo,
-        &[
-            "diff-tree",
-            "--no-commit-id",
-            "-r",
-            "--patch",
-            "--binary",
-            "--full-index",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-relative",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--diff-algorithm=myers",
-            "--no-indent-heuristic",
-            "-U3",
-            "--inter-hunk-context=0",
-            "--ignore-submodules=none",
-            "--submodule=short",
-            base,
-            head,
-            "--",
-        ],
-    )?;
+    let patch = git(repo, &af_connector::canonical_patch_args(base, head))?;
     if patch.is_empty() {
         return Err(Error::Invalid("empty cumulative diff"));
     }

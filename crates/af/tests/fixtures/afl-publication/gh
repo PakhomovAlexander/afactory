@@ -24,16 +24,60 @@ if method == "POST":
     assert args[6:] == ["--input", "-"]
     body = json.load(sys.stdin)
     if endpoint == "graphql":
-        assert "query AfIssueActors" in body["query"]
-        assert body["variables"] == {"owner": "fixture", "name": "afl", "number": 19}
-        editor = (state / "editor").read_text().strip()
-        result = {"data": {"repository": {"nameWithOwner": repo, "issue": {
-            "number": 19, "author": {"login": "requester"}, "lastEditedAt": "2026-01-01T00:00:00Z",
-            "userContentEdits": {
-                "totalCount": 1, "pageInfo": {"hasNextPage": editor == "partial"},
-                "nodes": [{"editor": {"login": editor}, "deletedAt": None}],
-            },
-        }}}}
+        if "query AfIssueActors" in body["query"]:
+            assert body["variables"] == {"owner": "fixture", "name": "afl", "number": 19}
+            editor = (state / "editor").read_text().strip()
+            result = {"data": {"repository": {"nameWithOwner": repo, "issue": {
+                "number": 19, "author": {"login": "requester"}, "lastEditedAt": "2026-01-01T00:00:00Z",
+                "userContentEdits": {
+                    "totalCount": 1, "pageInfo": {"hasNextPage": editor == "partial"},
+                    "nodes": [{"editor": {"login": editor}, "deletedAt": None}],
+                },
+            }}}}
+        elif "query AfMergeView" in body["query"]:
+            assert body["variables"] == {"owner": "fixture", "name": "afl", "number": 42}
+            opened = json.loads(pr.read_text())
+            head = opened["head"]
+            base = opened["base"]
+            contributor = {"user": {"login": "publisher"}}
+            commit = {"oid": head["sha"], "committer": contributor, "authors": {
+                "totalCount": 1, "pageInfo": {"hasNextPage": False}, "nodes": [contributor],
+            }}
+            result = {"data": {"repository": {
+                "id": "fixture-repo", "nameWithOwner": repo, "viewerPermission": "WRITE",
+                "pullRequest": {
+                    "number": 42, "baseRefName": base["ref"], "baseRefOid": base["sha"],
+                    "headRefName": head["ref"], "headRefOid": head["sha"],
+                    "state": "OPEN", "isDraft": False, "mergeStateStatus": "CLEAN",
+                    "commits": {"totalCount": 1, "pageInfo": {"hasNextPage": False},
+                                "nodes": [{"commit": commit}]},
+                },
+            }}}
+        else:
+            assert "mutation AfMerge" in body["query"]
+            request = body["variables"]["input"]
+            opened = json.loads(pr.read_text())
+            head = opened["head"]
+            base = opened["base"]
+            assert opened["state"] == "open" and request["repositoryId"] == "fixture-repo"
+            assert request["refUpdates"] == [
+                {"name": "refs/heads/" + head["ref"], "beforeOid": head["sha"],
+                 "afterOid": head["sha"], "force": False},
+                {"name": "refs/heads/main", "beforeOid": base["sha"],
+                 "afterOid": head["sha"], "force": False},
+            ]
+            subprocess.run(
+                ["git", "--git-dir", state / "remote", "update-ref", "refs/heads/main",
+                 head["sha"], base["sha"]],
+                check=True,
+            )
+            opened.update(state="closed", merged=True, merge_commit_sha=head["sha"])
+            pr.write_text(json.dumps(opened))
+            (state / "activity.json").write_text(json.dumps([{
+                "id": 1, "ref": "refs/heads/main", "before": base["sha"], "after": head["sha"],
+                "push_type": "normal", "pusher": {"login": "publisher"},
+            }]))
+            result = {"data": {"updateRefs": {"clientMutationId": request["clientMutationId"]}}}
     else:
         assert endpoint == f"repos/{repo}/pulls"
         assert body["title"] == "Implement issue #19"
@@ -63,6 +107,18 @@ elif endpoint.startswith(f"repos/{repo}/pulls?state=all&head=fixture%3Aaf-public
 elif endpoint == f"repos/{repo}/pulls/42":
     resource = state / "decoy.json"
     result = json.loads((resource if resource.exists() else pr).read_text())
+elif endpoint == f"repos/{repo}/rules/branches/main":
+    result = []
+elif endpoint == f"repos/{repo}/activity?ref=refs%2Fheads%2Fmain&actor=publisher&activity_type=push&per_page=100":
+    activity = state / "activity.json"
+    result = json.loads(activity.read_text()) if activity.exists() else []
+elif endpoint.startswith(f"repos/{repo}/compare/"):
+    opened = json.loads(pr.read_text())
+    base = opened["base"]["sha"]
+    head = opened["head"]["sha"]
+    assert endpoint == f"repos/{repo}/compare/{base}...{head}"
+    assert oid("main") == base
+    result = {"status": "ahead", "base_commit": {"sha": base}, "merge_base_commit": {"sha": base}}
 else:
     raise AssertionError(args)
 print(json.dumps(result))

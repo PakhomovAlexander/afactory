@@ -2,6 +2,7 @@
 //!
 //! Effectful frames require an authenticated run and an independently admitted host.
 
+mod bench;
 pub mod clock;
 mod decision;
 mod effects;
@@ -290,7 +291,7 @@ impl Program {
         run_id: &str,
         mut state: State,
         admission: Option<&approval::Admission<'_>>,
-        execution: Option<execution::Execution<'_>>,
+        execution: Option<&execution::Execution<'_>>,
     ) -> Result<Outcome> {
         state
             .values
@@ -433,6 +434,14 @@ struct State {
     path: String,
     epochs: Vec<(String, u64)>,
     hook_trigger: Option<FrameKey>,
+    /// Maps completed benchmark step paths (`run_suite`, `run_patch`, `evaluate_delta`)
+    /// and derived binding/field paths (`let`, `revise` `$state`, `subflow` `$args`, etc.)
+    /// to the exact producing `run_suite` `FrameKey` so independent root suites with
+    /// identical report digests stay isolated.
+    bench_roots: BTreeMap<String, String>,
+    /// Transient benchmark roots produced by the most recent terminal block exit
+    /// (`continue`, `break`, `emit`, `yield`), keyed relative to `"$exit"`.
+    exit_bench_roots: BTreeMap<String, String>,
 }
 
 impl State {
@@ -533,7 +542,7 @@ struct Journal<'a, 'host> {
     store: &'a mut Store,
     run_id: &'a str,
     admission: Option<&'a approval::Admission<'a>>,
-    execution: Option<execution::Execution<'host>>,
+    execution: Option<&'host execution::Execution<'host>>,
     cleanups: Vec<(String, State)>,
     decision_hooks: Vec<(String, State)>,
     barriers: Vec<BarrierScope>,
@@ -606,12 +615,94 @@ impl Reducer {
                 journal.cleanups.push((step.path.to_owned(), state.clone()));
                 continue;
             }
+            state.exit_bench_roots.clear();
             match self.frame(ops, *step, state, journal)? {
                 Control::Next => {}
                 Control::Bind(value) => {
+                    let parent_roots = state.bench_roots.clone();
+                    match step.opcode {
+                        "call" => {
+                            if let Some(op) = step.operands["operation"].as_str() {
+                                if op == bench::RUN_SUITE {
+                                    let frame = state.frame(step.path)?;
+                                    state
+                                        .bench_roots
+                                        .insert(step.path.into(), frame.as_str().into());
+                                } else if (op == bench::RUN_PATCH || op == bench::EVALUATE_DELTA)
+                                    && let Some(root) =
+                                        bench_root_from_args(&step.operands["args"], &parent_roots)
+                                {
+                                    state.bench_roots.insert(step.path.into(), root);
+                                }
+                            }
+                        }
+                        "let" => {
+                            record_expr_bench_roots(
+                                step.path,
+                                &step.operands["expression"],
+                                &parent_roots,
+                                &mut state.bench_roots,
+                            );
+                        }
+                        "outputs" => {
+                            if let Ok(items) = array(step.operands) {
+                                for arg in items {
+                                    if let Ok(name) = string(&arg["name"]) {
+                                        record_expr_bench_roots(
+                                            &format!("{}.{name}", step.path),
+                                            &arg["value"]["expression"],
+                                            &parent_roots,
+                                            &mut state.bench_roots,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        "revise" => {
+                            if !state.exit_bench_roots.is_empty() {
+                                let exit = std::mem::take(&mut state.exit_bench_roots);
+                                rekey_bench_roots(
+                                    &exit,
+                                    "$exit",
+                                    step.path,
+                                    &mut state.bench_roots,
+                                );
+                            } else {
+                                record_expr_bench_roots(
+                                    step.path,
+                                    &step.operands["initial"]["expression"],
+                                    &parent_roots,
+                                    &mut state.bench_roots,
+                                );
+                            }
+                        }
+                        "branch" | "match" | "subflow" | "parallel" => {
+                            if !state.exit_bench_roots.is_empty() {
+                                let exit = std::mem::take(&mut state.exit_bench_roots);
+                                rekey_bench_roots(
+                                    &exit,
+                                    "$exit",
+                                    step.path,
+                                    &mut state.bench_roots,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
                     state.values.insert(step.path.into(), value);
                 }
-                terminal => return Ok(terminal),
+                terminal => {
+                    if matches!(step.opcode, "continue" | "break" | "emit" | "yield") {
+                        state.exit_bench_roots.clear();
+                        record_expr_bench_roots(
+                            "$exit",
+                            &step.operands["expression"],
+                            &state.bench_roots,
+                            &mut state.exit_bench_roots,
+                        );
+                    }
+                    return Ok(terminal);
+                }
             }
         }
         Ok(Control::Next)
@@ -621,7 +712,7 @@ impl Reducer {
         &self,
         ops: &[Step<'_>],
         step: Step<'_>,
-        state: &State,
+        state: &mut State,
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let key = state.frame(step.path)?;
@@ -643,9 +734,11 @@ impl Reducer {
             .as_ref()
             .and_then(|j| j.barriers.last())
             .map(|b| (b.outbox.kv_puts.len(), b.outbox.event_appends.len()));
-        let mut state = state.clone();
-        state.path = step.path.into();
-        let control = self.step(ops, step, &mut state, journal)?;
+        let mut child = state.clone();
+        child.path = step.path.into();
+        child.exit_bench_roots.clear();
+        let control = self.step(ops, step, &mut child, journal)?;
+        state.exit_bench_roots = child.exit_bench_roots;
         if let Some(journal) = journal {
             let deferred_writes = if let (Some((kv_before, ev_before)), Some(barrier)) =
                 (barrier_snapshot, journal.barriers.last())
@@ -731,6 +824,17 @@ impl Reducer {
                 Control::Bind(Value::Object(output))
             }
             "subflow" => {
+                let parent_roots = state.bench_roots.clone();
+                if let Some(arg_map) = args["args"].as_object() {
+                    for (name, entry) in arg_map {
+                        record_expr_bench_roots(
+                            &format!("{path}/$args.{name}"),
+                            &entry["expression"],
+                            &parent_roots,
+                            &mut state.bench_roots,
+                        );
+                    }
+                }
                 let values = self.values(&args["args"], state)?;
                 state.values.insert(format!("{path}/$args"), values);
                 bind_emit(self.block(ops, path, state, journal)?)
@@ -753,6 +857,7 @@ impl Reducer {
                 } else {
                     false
                 };
+                let mut arm_exit_roots = BTreeMap::new();
                 let arms_result: Result<std::result::Result<(), Control>> = (|| {
                     for arm in array(&args["arms"])? {
                         let arm_path = string(&arm["path"])?;
@@ -760,13 +865,22 @@ impl Reducer {
                             .iter()
                             .find(|op| op.path == arm_path)
                             .ok_or(Error::Invalid("parallel arm"))?;
-                        let outcome = self.frame(ops, *arm_step, state, journal)?;
+                        let mut arm_state = state.clone();
+                        let outcome = self.frame(ops, *arm_step, &mut arm_state, journal)?;
                         match outcome {
                             Control::Bind(value) => {
                                 let name = arm_path
                                     .rsplit('/')
                                     .next()
                                     .ok_or(Error::Invalid("arm name"))?;
+                                if !arm_state.exit_bench_roots.is_empty() {
+                                    rekey_bench_roots(
+                                        &arm_state.exit_bench_roots,
+                                        "$exit",
+                                        &format!("$exit.{name}"),
+                                        &mut arm_exit_roots,
+                                    );
+                                }
                                 let value = if arm["grace_ms"].is_null() {
                                     value
                                 } else {
@@ -779,6 +893,7 @@ impl Reducer {
                     }
                     Ok(Ok(()))
                 })();
+                state.exit_bench_roots = arm_exit_roots;
                 let barrier = if pushed_barrier {
                     journal.as_mut().and_then(|j| j.barriers.pop())
                 } else {
@@ -822,10 +937,11 @@ impl Reducer {
         &self,
         ops: &[Step<'_>],
         args: &Value,
-        state: &State,
+        state: &mut State,
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
-        let subject = self.eval(&args["subject"]["expression"], state)?;
+        let subject_expr = &args["subject"]["expression"];
+        let subject = self.eval(subject_expr, state)?;
         for arm in array(&args["arms"])? {
             let path = string(&arm["body"])?;
             let guard = &arm["guard"];
@@ -833,10 +949,12 @@ impl Reducer {
             let matched = if let Some(when) = guard.get("when") {
                 boolean(&self.eval(&when["expression"], state)?)?
             } else {
-                match_pattern(guard, &subject, path, &mut arm_state)?
+                match_pattern(guard, &subject, subject_expr, path, &mut arm_state)?
             };
             if matched {
-                return self.block(ops, path, &mut arm_state, journal);
+                let control = self.block(ops, path, &mut arm_state, journal)?;
+                state.exit_bench_roots = arm_state.exit_bench_roots;
+                return Ok(control);
             }
         }
         Ok(Control::Next)
@@ -854,7 +972,8 @@ impl Reducer {
             })
             .collect::<Result<Vec<_>>>()?;
         let entry = ops.first().ok_or(Error::Invalid("inline dispatch entry"))?;
-        match self.dispatch(&ops, entry.operands, state, &mut None)? {
+        let mut scratch = state.clone();
+        match self.dispatch(&ops, entry.operands, &mut scratch, &mut None)? {
             Control::Emit(value) => Ok(value),
             _ => Err(Error::Invalid("inline dispatch exit")),
         }
@@ -865,10 +984,17 @@ impl Reducer {
         ops: &[Step<'_>],
         path: &str,
         args: &Value,
-        state: &State,
+        state: &mut State,
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let mut value = self.eval(&args["initial"]["expression"], state)?;
+        let mut state_roots = BTreeMap::new();
+        record_expr_bench_roots(
+            "$state",
+            &args["initial"]["expression"],
+            &state.bench_roots,
+            &mut state_roots,
+        );
         let count = self.eval(&args["max_iterations"]["expression"], state)?;
         let count = count
             .as_u64()
@@ -882,15 +1008,39 @@ impl Reducer {
             let mut nested = state.clone();
             nested.epochs.push((path.into(), epoch));
             nested.values.insert(format!("{path}/$state"), value);
+            rekey_bench_roots(
+                &state_roots,
+                "$state",
+                &format!("{path}/$state"),
+                &mut nested.bench_roots,
+            );
             match self.block(ops, path, &mut nested, journal)? {
-                Control::Continue(next) => value = next,
-                Control::Break(done) => return Ok(Control::Bind(done)),
+                Control::Continue(next) => {
+                    value = next;
+                    if !nested.exit_bench_roots.is_empty() {
+                        state_roots.clear();
+                        rekey_bench_roots(
+                            &nested.exit_bench_roots,
+                            "$exit",
+                            "$state",
+                            &mut state_roots,
+                        );
+                    }
+                }
+                Control::Break(done) => {
+                    state.exit_bench_roots = nested.exit_bench_roots;
+                    return Ok(Control::Bind(done));
+                }
                 exit @ (Control::Cancelled(_) | Control::Escalated(_)) => return Ok(exit),
                 _ => return Err(Error::Invalid("revise exit")),
             }
         }
         match string(&args["on_exhaust"])? {
-            "emit_state" => Ok(Control::Bind(value)),
+            "emit_state" => {
+                state.exit_bench_roots.clear();
+                rekey_bench_roots(&state_roots, "$state", "$exit", &mut state.exit_bench_roots);
+                Ok(Control::Bind(value))
+            }
             action => failure_exit(action, "revise iteration bound exhausted"),
         }
     }
@@ -941,6 +1091,12 @@ impl Reducer {
                 let mut nested = state.clone();
                 nested.epochs.push((path.into(), idx as u64));
                 nested.values.insert(format!("{path}/$item"), item.clone());
+                record_expr_bench_roots(
+                    &format!("{path}/$item"),
+                    &args["source"]["expression"],
+                    &state.bench_roots,
+                    &mut nested.bench_roots,
+                );
                 match self.block(ops, path, &mut nested, journal)? {
                     Control::Emit(val) => results.push(val),
                     Control::Next => {}
@@ -975,13 +1131,19 @@ impl Reducer {
     }
 }
 
-fn match_pattern(guard: &Value, subject: &Value, path: &str, state: &mut State) -> Result<bool> {
+fn match_pattern(
+    guard: &Value,
+    subject: &Value,
+    subject_expr: &Value,
+    path: &str,
+    state: &mut State,
+) -> Result<bool> {
     if let Some(literal) = guard.get("literal") {
         return Ok(literal == subject);
     }
     if let Some(patterns) = guard.get("alternatives") {
         for pattern in array(patterns)? {
-            if match_pattern(pattern, subject, path, state)? {
+            if match_pattern(pattern, subject, subject_expr, path, state)? {
                 return Ok(true);
             }
         }
@@ -991,15 +1153,27 @@ fn match_pattern(guard: &Value, subject: &Value, path: &str, state: &mut State) 
         let Some(inner) = subject.get("some") else {
             return Ok(false);
         };
-        state
-            .values
-            .insert(format!("{path}/{}", string(name)?), inner.clone());
+        let binding = format!("{path}/{}", string(name)?);
+        let parent_roots = state.bench_roots.clone();
+        record_expr_bench_roots(
+            &binding,
+            subject_expr,
+            &parent_roots,
+            &mut state.bench_roots,
+        );
+        state.values.insert(binding, inner.clone());
         return Ok(true);
     }
     if let Some(name) = guard.get("bind") {
-        state
-            .values
-            .insert(format!("{path}/{}", string(name)?), subject.clone());
+        let binding = format!("{path}/{}", string(name)?);
+        let parent_roots = state.bench_roots.clone();
+        record_expr_bench_roots(
+            &binding,
+            subject_expr,
+            &parent_roots,
+            &mut state.bench_roots,
+        );
+        state.values.insert(binding, subject.clone());
         return Ok(true);
     }
     if guard.get("wildcard") == Some(&json!(true)) || guard.get("fallback") == Some(&json!(true)) {
@@ -1024,5 +1198,200 @@ fn failure_exit(action: &str, reason: &str) -> Result<Control> {
         "cancel" => Ok(Control::Cancelled(reason.into())),
         "escalate" => Ok(Control::Escalated(reason.into())),
         _ => Err(Error::Invalid("failure action")),
+    }
+}
+
+fn lookup_bench_root<'a>(
+    step_ref: &str,
+    bench_roots: &'a BTreeMap<String, String>,
+) -> Option<&'a str> {
+    let mut candidate = step_ref;
+    loop {
+        if let Some(root) = bench_roots.get(candidate) {
+            return Some(root.as_str());
+        }
+        match candidate.rsplit_once('.') {
+            Some((prefix, _)) => candidate = prefix,
+            None => return None,
+        }
+    }
+}
+
+fn member_ref_path(value: &Value) -> Option<String> {
+    let map = value.as_object()?;
+    if let Some(step_ref) = map.get("ref").and_then(Value::as_str) {
+        return Some(step_ref.to_owned());
+    }
+    if let Some(pair) = map.get("member").and_then(Value::as_array)
+        && pair.len() == 2
+        && let Some(field) = pair[1].as_str()
+        && let Some(mut base) = member_ref_path(&pair[0])
+    {
+        base.push('.');
+        base.push_str(field);
+        return Some(base);
+    }
+    None
+}
+
+fn record_expr_bench_roots(
+    binding: &str,
+    expr: &Value,
+    src: &BTreeMap<String, String>,
+    dst: &mut BTreeMap<String, String>,
+) {
+    if let Some(path) = member_ref_path(expr) {
+        if let Some(root) = lookup_bench_root(&path, src) {
+            dst.insert(binding.to_owned(), root.to_owned());
+        }
+        let prefix = format!("{path}.");
+        for (key, root) in src {
+            if let Some(suffix) = key.strip_prefix(&prefix) {
+                dst.insert(format!("{binding}.{suffix}"), root.clone());
+            }
+        }
+        return;
+    }
+    if let Some(record) = expr.get("record").and_then(Value::as_object) {
+        for (field, field_expr) in record {
+            record_expr_bench_roots(&format!("{binding}.{field}"), field_expr, src, dst);
+        }
+    }
+    if let Some(inner) = expr.get("some") {
+        record_expr_bench_roots(binding, inner, src, dst);
+        return;
+    }
+    if let Some(root) = bench_root_from_args(expr, src) {
+        dst.insert(binding.to_owned(), root);
+    }
+}
+
+fn rekey_bench_roots(
+    src: &BTreeMap<String, String>,
+    from_prefix: &str,
+    to_prefix: &str,
+    dst: &mut BTreeMap<String, String>,
+) {
+    if let Some(root) = src.get(from_prefix) {
+        dst.insert(to_prefix.to_owned(), root.clone());
+    }
+    let dotted = format!("{from_prefix}.");
+    for (key, root) in src {
+        if let Some(suffix) = key.strip_prefix(&dotted) {
+            dst.insert(format!("{to_prefix}.{suffix}"), root.clone());
+        }
+    }
+}
+
+pub(super) fn bench_root_from_args(
+    args: &Value,
+    bench_roots: &BTreeMap<String, String>,
+) -> Option<String> {
+    fn collect(
+        value: &Value,
+        bench_roots: &BTreeMap<String, String>,
+        found: &mut std::collections::BTreeSet<String>,
+    ) {
+        match value {
+            Value::Object(map) => {
+                if let Some(path) = member_ref_path(value) {
+                    if let Some(root) = lookup_bench_root(&path, bench_roots) {
+                        found.insert(root.to_owned());
+                    }
+                    return;
+                }
+                for child in map.values() {
+                    collect(child, bench_roots, found);
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    collect(child, bench_roots, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = std::collections::BTreeSet::new();
+    collect(args, bench_roots, &mut found);
+    (found.len() == 1).then(|| found.into_iter().next().expect("len == 1"))
+}
+
+#[cfg(test)]
+mod bench_lineage_tests {
+    use super::*;
+
+    #[test]
+    fn bench_root_resolves_dotted_field_refs_member_let_and_revise_state() {
+        let mut roots = BTreeMap::new();
+        roots.insert("suite_a".into(), "fk1:suite_a".into());
+        roots.insert("suite_b".into(), "fk1:suite_b".into());
+
+        // Dotted field references resolve to their producing root suite.
+        let args_a = json!({
+            "repo_ref": { "expression": { "ref": "suite_a.verified_repo" } },
+            "origin_base_sha": { "expression": { "ref": "suite_a.resolved_commit" } },
+            "baseline_report": { "expression": { "ref": "suite_a.report_digest" } },
+        });
+        let args_b = json!({
+            "repo_ref": { "expression": { "ref": "suite_b.verified_repo" } },
+            "origin_base_sha": { "expression": { "ref": "suite_b.resolved_commit" } },
+            "baseline_report": { "expression": { "ref": "suite_b.report_digest" } },
+        });
+        assert_eq!(
+            bench_root_from_args(&args_a, &roots).as_deref(),
+            Some("fk1:suite_a")
+        );
+        assert_eq!(
+            bench_root_from_args(&args_b, &roots).as_deref(),
+            Some("fk1:suite_b")
+        );
+
+        // Mixing two distinct roots in the same call stays ambiguous (None).
+        let mixed = json!({
+            "origin_base_sha": { "expression": { "ref": "suite_a.resolved_commit" } },
+            "baseline_report": { "expression": { "ref": "suite_b.report_digest" } },
+        });
+        assert_eq!(bench_root_from_args(&mixed, &roots), None);
+
+        // Propagate through `let` bindings and a multi-suite `revise` state record.
+        let parent = roots.clone();
+        record_expr_bench_roots(
+            "a_commit",
+            &json!({"ref": "suite_a.resolved_commit"}),
+            &parent,
+            &mut roots,
+        );
+        record_expr_bench_roots(
+            "loop/$state",
+            &json!({
+                "record": {
+                    "a_report": { "ref": "suite_a.report_digest" },
+                    "b_report": { "ref": "suite_b.report_digest" },
+                }
+            }),
+            &parent,
+            &mut roots,
+        );
+        assert_eq!(
+            bench_root_from_args(&json!({"expression": {"ref": "a_commit"}}), &roots).as_deref(),
+            Some("fk1:suite_a")
+        );
+        assert_eq!(
+            bench_root_from_args(
+                &json!({"expression": {"ref": "loop/$state.a_report"}}),
+                &roots
+            )
+            .as_deref(),
+            Some("fk1:suite_a")
+        );
+        assert_eq!(
+            bench_root_from_args(
+                &json!({"expression": {"member": [{"ref": "loop/$state"}, "b_report"]}}),
+                &roots
+            )
+            .as_deref(),
+            Some("fk1:suite_b")
+        );
     }
 }

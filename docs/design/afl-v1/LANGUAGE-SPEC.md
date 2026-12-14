@@ -175,8 +175,80 @@ workflow quick_pr_check {
     1. `attested_independent_of: [args]` (`"independent"` ceiling): backed by cryptographic attestation (sandbox `harness_integrity_digest` and `worker_fingerprint`) proving `field` cannot be influenced by `args`. (`EventLog.append_entry.seq` is **NOT** `VerifiedOp`-attested: sequential `EventLog.append_entry.seq` has output trust bounded by `memory.min_trust ⊓ pc_entry`.)
     2. `attested_observation_of: [scope_locators, child_selectors]` (`"observation"` ceiling): for platform-authenticated read connectors where the output observes an authenticated upstream resource strictly selected inside `within policy.<allowlist>` scope (`scope_locators` must be `>= VerifiedOp` or `within policy.<allowlist>`, `child_selectors` select a sub-resource within that verified scope without cross-tenant escape, and every downstream `endorse_with` binds the verified output locator). Attested platform metadata (`contributors`, `author`, `editors`, `verified_repo`, `base_branch`, `base_sha`, `diff_digest`, `resolved_commit`, `verified_source_uri`, `arrow_stream`, `touches_protected_paths`) inherits `min(manifest.output_trust[field], pkg_ceiling) ⊓ pc_entry`, whereas unauthenticated prose (`issue.title`, `issue.requirements_ref`, `pr.title`) stays **`Untrusted`**. Note: `gh.fetch_issue@2.requirements_ref` fetches ONLY the pinned-revision body (excluding comments) and emits attested `editors[]`. Any `agent.run` reading `Untrusted` prose in `context` propagates `Untrusted` via the standard `call` rule (`TaskOutput ⊓ Untrusted = Untrusted`); non-privileged sandbox/read-only consumers (`git.seal_snapshot@1`, `@std/exec@1.run@1`, `@af/review@1.*`) declare `min_in_trust = "Untrusted"`. `git.seal_snapshot@1` is NOT an attested observer and ALWAYS emits **cumulative** `base_sha..commit_sha` `{ commit_sha, tree_ref, diff_ref, diff_digest, changed_paths }` inheriting `Trust(patch_ref)` (NOT `VerifiedOp`) until human `decide` endorsement; BOTH mutating sinks (`git.open_pr@1` and `git.merge@1`) require mandatory **`base_sha: git.Sha`** (bound in `decide.bind` / `consumer_binding`) and independently recompute cumulative `changed_paths` & `diff_digest == digest(diff(base_sha, head_sha))` at sink execution.
     3. `attested_measurement_of: [candidate_args]` (`"measurement"` ceiling): for hermetically isolated sandbox evaluators (`@af/bench@1.run_patch@1` over `[base_ref, patch_ref]`, `min_pc_trust = "Untrusted"`) where `score`, `report_digest`, `touches_protected_paths`, `harness_integrity_digest`, and `worker_fingerprint` evaluate strictly as `min(manifest.output_trust[field], pkg_ceiling) ⊓ pc_entry ⊓ ⊓(Trust(non_candidate_args))` (always preserving `pc_entry`!) — attesting measurement integrity independently of `candidate_args` while keeping `patch_sha`/`diff_*` `TaskOutput` and `git.open_pr@1` gated behind `decide`.
+       For `run_suite@1` and `run_patch@1`, the host captures the selected Git commit
+       objects and their trees and blobs in a pack capped at 64 MiB. The private
+       receiver uses the host-bound commit IDs as shallow boundaries and strictly
+       validates the pack before reading either tree. A retained trial replays its
+       cumulative diff from a pack containing the origin snapshot.
+       For `run_suite@1`, the artifact-owning host verifies the staged zero-byte patch before signing.
+       The engine admits a signed baseline only when `empty_diff_ref` is the canonical zero-byte
+       `text/x-patch` reference and `empty_diff_digest` is the SHA-256 digest of those empty bytes.
+       For `run_patch@1`, the host applies the incremental patch in a private Git index
+       and mounts the resulting candidate at `repo` read-only for both sandbox processes.
+       The mounted patch and descriptor provide the original input bytes for reference.
+       Candidate-written scratch is private to the candidate sandbox during patch trials.
+       When a candidate executable is configured, both evaluator input paths
+       (`_mounted_repo_path` and `_mounted_work_dir`) name the verified read-only tree.
+       The host sends the commit for the mounted tree as `_mounted_patch_commit` to the evaluator.
+       The evaluator returns it as `patch_sha`. The host resolves that commit in its private Git
+       repository and verifies its tree against the mounted candidate before attesting.
+       A changed tree uses the same deterministic commit as local snapshot sealing, parented
+       by the origin. An unchanged tree uses the origin commit itself.
+       The evaluator can read the host's canonical cumulative patch at
+       `_mounted_cumulative_diff_path`, with its digest and size in
+       `_mounted_cumulative_diff_ref`. This mount is read-only and available only to the
+       evaluator. The original patch FD and path still identify the incremental input.
+       The evaluator stages the canonical diff from `origin_base_sha` to that candidate in
+       `diff_ref` or `cumulative_diff_ref`. For stacked trials, that diff includes changes
+       inherited from previous trials. The host replays the staged artifact on the origin tree,
+       checks the resulting tree identity, and compares the bytes to the canonical Git diff
+       before attesting. It returns the verified evaluator artifact's reference and digest
+       alongside the host-generated local snapshot for publication.
+       The host also verifies the commit identity when reconstructing a retained predecessor.
+       The host derives `changed_paths` and `touches_protected_paths` from the origin and measured
+       trees, counting both endpoints of renames.
+       The canonical `afl/bench-attestation@2` signature for `run_patch@1` binds
+       `tree_ref`, `diff_ref`, `diff_digest`, and the ordered `changed_paths` alongside the
+       commit and measurement fields. The artifact-owning adapter validates the artifact bytes.
+       The reducer checks the signature and requires the diff reference and digest to agree.
+       An external signer using the local adapter receives the read-only publication descriptor
+       through `_mounted_tree_path` and `_mounted_tree_ref`. It stages that descriptor as
+       `tree_ref`, and the host checks its identity against the measured tree before accepting
+       the signature. The `run_suite@1` signature continues to use `afl/bench-attestation@1`.
+       Benchmark and seal outputs use the same lossless path encoding as publication. Local overlay
+       path permissions use raw repository paths. Both Git publication operations accept typed
+       `sha1:<hex>` commit IDs and normalize them to the Git object IDs used in signed evidence.
   - **Loop Rule (`ReviseExit`, `SeqFor`, `for_each`, `for_batch`):** `revise(max_iterations: e)` sets `pc_body = pc_entry ⊓ Trust(e)` and carries per-field state + `pc_trust` across iterations; `SeqFor`, `for_each`, and `for_batch` likewise meet `Trust(PathExpr)` into **`pc_body` and `pc_after`** (when `len(list) == 0`, `SeqFor` emits `initial` under `pc_entry ⊓ Trust(PathExpr)`). Every `ReviseExit` terminal (`continue`, `break`, `abort`) computes its outgoing trust from exact statement continuation **`pc_stmt`**, carrying `pc_after = pc_stmt`. Executing `continue { next_state }` on final iteration `N - 1` atomically updates `state := next_state` before `on_exhaust: emit_state` emits `(state, pc_after)` (`break` on iteration `N - 1` takes normal exit precedence; `max_iterations == 0` emits `initial` under `pc_entry ⊓ Trust(e)`).
   - **Triage Promotion Contract (`@std/agent.triage_untrusted@1`):** Promoted identity/config fields (`VerifiedOp`) are verified at compile & runtime to be byte-identical (by canonical JCS) to arguments endorsed by `endorse_with` (`consumer_binding`); all LLM-synthesized text stays `TaskOutput`.
+
+For the local benchmark harness, `harness_integrity_digest` is the SHA-256 of the host-verified
+evaluator executable. The captured adapter pin separately binds the evaluator, candidate and
+effective mount configuration. Measurement admission and `evaluate_delta@1` receipt checks
+validate both identities.
+
+`evaluate_delta@1` resolves the candidate and any retained winning baseline to individual
+admitted trial receipts. A report digest identifies report content and can recur across
+signed trials with different frames, bases or commits. A known root suite rules out trials
+recorded under other roots. Historical receipts without a recorded root remain eligible.
+Multiple matching receipts normally cause the evaluation to fail before source-lineage checks.
+During winning-baseline lookup for a known suite, the evaluator can skip an ambiguous historical
+delta with no recorded root when it has at least one possible producer and every possible
+producer records a different suite as its root. Each producer's signed lineage and base must
+agree with that suite's attested baseline. A matching trial in a strictly later iteration of
+the same loop cannot produce the earlier delta. Matching trials whose order is uncertain
+remain eligible for the check. The check uses each trial's root and exact source binding even
+when suites share report content.
+A trial can use the suite's initial measurement or the commit from a uniquely resolved
+winning evaluation whose own report is the trial's baseline. Each prior winning evaluation
+in that proof must precede the dependent trial in an earlier iteration of the same loop.
+Before resolving a unique producer at each link or reconstructing the winner current at
+that point, the proof excludes trials demonstrably later than the evaluation they match.
+At each link, the referenced evaluation must still be the winning baseline for that suite
+and search when the dependent trial ran. The initial measurement is eligible only while
+that search has no winning trial. Later iterations cannot supersede a baseline retroactively,
+and frame names and receipt order within an iteration cannot establish precedence.
+The chain must reach the suite's initial measurement with matching source and measurement
+bindings at every step. An unproven chain keeps the ambiguity blocking.
 
 ### 4.2 Choice-Bound RFC 8785 JCS Preimage, Principal RBAC, Identity Directory, Pin & TUF Roots
 - **Normative Signed Object (`afl/signed-decision@3` w/ `@2` Compat, `E0506`):** Every `decide` MUST specify explicit `authorized_choices` (omitting `authorized_choices` is a compile-time `E0506` error; `with approval(...)` desugars it to `["approve"]`). Core bindable values encode recursively with disjoint type wrappers before RFC 8785 JCS so union alternatives (`Principal | Text`, `Identifier | Text`, `Uri | Text`) never collide: `Int` -> `{"$i64":"<decimal>"}`, `Duration` -> `{"$dur_ms":"<i64_decimal>"}`, `Timestamp` -> `{"$ts_ms":"<i64_utc_ms>"}`, `Bytes` -> `{"$b64u":"<unpadded_base64url>"}`, `Principal` -> `{"$principal":"<lowercase>"}`, `Identifier` -> `{"$ident":"<str>"}`, `Digest` -> `{"$digest":"<alg>:<hex>"}`, `Uri` -> `{"$uri":"<rfc3986_norm>"}`, `ArtifactRef` -> `{"$artifact_ref":"<canonical>"}`, `ManifestRef` -> `{"$manifest_ref":{"digest":...,"shard_count":...,"rows":...,"roaring_bitmap_digest":...}}`, with `List<T>` / `Record` / `Optional<T>` encoded recursively and unsupported types rejected at verification. The canonical `@3` signed JSON object (embedding complete resolved `AuthorityPredicate`; legacy `afl/signed-decision@2` receipts verify ONLY against their original `@2` bytes + Pin, reject cross-version reuse, and require fresh `@3` signing whenever `require_groups` / `all_of_groups` / `allow_self_approval` apply) is:

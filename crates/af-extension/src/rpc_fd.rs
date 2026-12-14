@@ -12,12 +12,27 @@ use rustix::net::{
 };
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{IoSlice, IoSliceMut};
+use std::io::{self, IoSlice, IoSliceMut, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::AsFd;
 use std::os::unix::{fs::FileExt, net::UnixStream};
 
 const MARKER: u8 = b'M';
+
+/// Write framed RPC on the same connected descriptor used for descriptor transfer.
+/// `UnixStream::write` uses `send` on Linux, which can be denied while `sendmsg`
+/// on this private socket pair is available.
+pub(crate) struct FrameWriter<'a>(pub(crate) &'a UnixStream);
+
+impl Write for FrameWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        send(self.0, bytes, &mut SendAncillaryBuffer::default())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// A pinned, already opened regular file. The host is responsible for ensuring the
 /// underlying file remains immutable throughout the call. No path is sent to the worker.
@@ -150,17 +165,24 @@ pub(crate) fn send_descriptors(socket: &UnixStream, mounts: &[UnixMount]) -> Res
     if !ancillary.push(SendAncillaryMessage::ScmRights(&fds)) {
         return Err(Error::MountUnavailable);
     }
+    match send(socket, &[MARKER], &mut ancillary) {
+        Ok(1) => Ok(()),
+        _ => Err(Error::MountUnavailable),
+    }
+}
+
+fn send(
+    socket: &UnixStream,
+    bytes: &[u8],
+    ancillary: &mut SendAncillaryBuffer<'_, '_, '_>,
+) -> io::Result<usize> {
     #[cfg(target_os = "macos")]
-    rustix::net::sockopt::set_socket_nosigpipe(socket, true)
-        .map_err(|_| Error::MountUnavailable)?;
+    rustix::net::sockopt::set_socket_nosigpipe(socket, true)?;
     #[cfg(target_os = "linux")]
     let flags = SendFlags::NOSIGNAL;
     #[cfg(not(target_os = "linux"))]
     let flags = SendFlags::empty();
-    match sendmsg(socket, &[IoSlice::new(&[MARKER])], &mut ancillary, flags) {
-        Ok(1) => Ok(()),
-        _ => Err(Error::MountUnavailable),
-    }
+    Ok(sendmsg(socket, &[IoSlice::new(bytes)], ancillary, flags)?)
 }
 
 /// Receive the descriptor list immediately after reading the call frame, in

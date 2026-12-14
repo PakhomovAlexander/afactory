@@ -276,6 +276,14 @@ impl Execution<'_> {
             } else if let Some(code) = &mock.error {
                 self.event(frame, "call_failed");
                 let detail = format!("{frame}: mock returned an error");
+                if code == "IncomparableWorkerFingerprint"
+                    && matches!(
+                        operation,
+                        "@af/bench@1.run_patch@1" | "@af/bench@1.evaluate_delta@1"
+                    )
+                {
+                    return Err(denied("E0605", detail));
+                }
                 if is_diagnostic_code(code) {
                     return Err(denied(code, detail));
                 }
@@ -295,6 +303,7 @@ impl Execution<'_> {
                         frame,
                         self.suite.mocks_mode,
                     )?;
+                    verify_stage4b_output(operation, operands, &args, &result, frame)?;
                     self.event(frame, "call_completed");
                     return Ok(result);
                 }
@@ -568,6 +577,9 @@ fn is_diagnostic_code(code: &str) -> bool {
 }
 
 fn validate_call(mock: &Mock, frame: &str, args: &Object, optional: bool) -> Result<()> {
+    let incomparable_fp_error = mock.error.as_deref() == Some("IncomparableWorkerFingerprint")
+        && mock.value.is_none()
+        && mock.fields.keys().all(|key| key == "worker_fingerprint");
     if mock.decision.is_some()
         || mock.signers.is_some()
         || mock.bound_payload_digest.is_some()
@@ -575,7 +587,9 @@ fn validate_call(mock: &Mock, frame: &str, args: &Object, optional: bool) -> Res
         || !optional && (mock.present.is_some() || mock.value.is_some())
         || mock.present == Some(false) && (mock.value.is_some() || !mock.fields.is_empty())
         || mock.value.is_some() && !mock.fields.is_empty()
-        || mock.error.is_some() && (mock.value.is_some() || !mock.fields.is_empty())
+        || mock.error.is_some()
+            && !incomparable_fp_error
+            && (mock.value.is_some() || !mock.fields.is_empty())
     {
         return Err(fail(
             "E0803",
@@ -670,6 +684,153 @@ fn output(response: Value, operands: &Value, frame: &str, mode: Mode) -> Result<
         ));
     }
     Ok(output)
+}
+
+fn verify_stage4b_output(
+    operation: &str,
+    operands: &Value,
+    args: &Object,
+    result: &Value,
+    frame: &str,
+) -> StepResult<()> {
+    match operation {
+        "@af/bench@1.run_suite@1" => {
+            if !result["harness_integrity_digest"]
+                .as_str()
+                .is_some_and(afl_ir::value::is_sha256_digest)
+            {
+                return Err(denied(
+                    "E0605",
+                    format!("{frame}: invalid run_suite harness_integrity_digest"),
+                ));
+            }
+            let worker_fp = result["worker_fingerprint"].as_str().unwrap_or("");
+            if worker_fp.trim().is_empty() {
+                return Err(denied(
+                    "E0605",
+                    format!("{frame}: missing run_suite worker_fingerprint"),
+                ));
+            }
+            if args.get("repo_ref").and_then(Value::as_str) != result["verified_repo"].as_str()
+                || args.get("metric").and_then(Value::as_str) != result["verified_metric"].as_str()
+            {
+                return Err(denied(
+                    "E0605",
+                    format!("{frame}: run_suite verified config disagrees with call arguments"),
+                ));
+            }
+        }
+        "@af/bench@1.run_patch@1" => {
+            let independent = operands["attested_independent_of"]
+                .as_array()
+                .is_some_and(|list| {
+                    list.iter().any(|arg| arg == "base_ref")
+                        && list.iter().any(|arg| arg == "patch_ref")
+                });
+            if !independent || operands["attestation_backed_by"] != "harness_integrity_digest" {
+                return Err(denied(
+                    "E0605",
+                    format!("{frame}: missing run_patch harness_integrity_digest attestation"),
+                ));
+            }
+            let Some(harness_digest) = result["harness_integrity_digest"]
+                .as_str()
+                .filter(|digest| afl_ir::value::is_sha256_digest(digest))
+            else {
+                return Err(denied(
+                    "E0605",
+                    format!("{frame}: invalid harness_integrity_digest"),
+                ));
+            };
+            if args
+                .get("patch_ref")
+                .and_then(Value::as_str)
+                .and_then(afl_ir::value::ArtifactRef::parse)
+                .is_some_and(|artifact| artifact.digest == harness_digest)
+            {
+                return Err(denied(
+                    "E0605",
+                    format!("{frame}: harness_integrity_digest must be independent of patch_ref"),
+                ));
+            }
+            let expected_fp = args
+                .get("expected_worker_fingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let actual_fp = result["worker_fingerprint"].as_str().unwrap_or("");
+            if expected_fp.trim().is_empty() || actual_fp != expected_fp {
+                return Err(denied(
+                    "E0605",
+                    format!("{frame}: IncomparableWorkerFingerprint"),
+                ));
+            }
+        }
+        "@af/bench@1.evaluate_delta@1" => {
+            let valid_harness = args
+                .get("harness_integrity_digest")
+                .and_then(Value::as_str)
+                .is_some_and(afl_ir::value::is_sha256_digest);
+            if !valid_harness {
+                return Err(denied(
+                    "E0605",
+                    format!("{frame}: invalid harness_integrity_digest"),
+                ));
+            }
+            let expected_fp = args
+                .get("expected_worker_fingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let actual_fp = args
+                .get("actual_worker_fingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if expected_fp.trim().is_empty() || actual_fp != expected_fp {
+                return Err(denied(
+                    "E0605",
+                    format!("{frame}: IncomparableWorkerFingerprint"),
+                ));
+            }
+            let candidate_score = args
+                .get("candidate_score")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| denied("E0605", format!("{frame}: invalid candidate_score")))?;
+            let best_score = args
+                .get("best_score")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| denied("E0605", format!("{frame}: invalid best_score")))?;
+            if result["measured_score"].as_i64() != Some(candidate_score)
+                || result["is_improvement"].as_bool() != Some(candidate_score < best_score)
+            {
+                return Err(denied(
+                    "E0605",
+                    format!("{frame}: evaluate_delta result disagrees with measured scores"),
+                ));
+            }
+        }
+        "@std/agent@1.triage_untrusted@1" => {
+            if operands["endorse_with"].is_null() {
+                return Err(denied(
+                    "E0401",
+                    format!("{frame}: triage_untrusted requires an exact decision endorsement"),
+                ));
+            }
+            let args_map: serde_json::Map<String, Value> =
+                args.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let output_map = result
+                .as_object()
+                .ok_or_else(|| denied("E0506", format!("{frame}: invalid triage output")))?;
+            afl_ir::binding::verify_triage_promotion(
+                &operands["promoted_fields"],
+                &operands["args"],
+                &operands["result_type"],
+                &args_map,
+                output_map,
+            )
+            .map_err(|detail| denied("E0506", format!("{frame}: {detail}")))?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -61,16 +61,24 @@ impl HostGitHub<'_> {
 }
 
 impl HostGitHub<'_> {
-    fn api(&self, method: &str, endpoint: &str, body: Option<&Value>) -> Result<Value, Error> {
+    fn api(
+        &self,
+        method: &str,
+        endpoint: &str,
+        body: Option<&Value>,
+        authorize_send: &dyn Fn() -> Result<(), Error>,
+    ) -> Result<Value, Error> {
         let gh = self
             .scope
             .as_ref()
             .map_or(Path::new("gh"), |scope| scope.gh);
         let mut command = api_command(gh, method, endpoint, body.is_some());
         self.credentials(&mut command)?;
+        let input = body.map(Value::to_string).map(String::into_bytes);
+        authorize_send()?;
         let output = run_supervised_captured_bounded(
             &mut command,
-            body.map(Value::to_string).map(String::into_bytes),
+            input,
             self.timeout()?,
             ExitPolicy::KillProcessGroup,
             self.scope.as_ref().map(|scope| scope.cancellation),
@@ -141,11 +149,20 @@ fn credential_environment(command: &mut Command) {
 
 impl GitHubIo for HostGitHub<'_> {
     fn get(&mut self, endpoint: &str) -> Result<Value, Error> {
-        self.api("GET", endpoint, None)
+        self.api("GET", endpoint, None, &|| Ok(()))
     }
 
     fn post(&mut self, endpoint: &str, body: &Value) -> Result<Value, Error> {
-        self.api("POST", endpoint, Some(body))
+        self.api("POST", endpoint, Some(body), &|| Ok(()))
+    }
+
+    fn post_mutation(
+        &mut self,
+        endpoint: &str,
+        body: &Value,
+        authorize_send: &dyn Fn() -> Result<(), Error>,
+    ) -> Result<Value, Error> {
+        self.api("POST", endpoint, Some(body), authorize_send)
     }
 
     fn publisher_login(&mut self) -> Result<String, Error> {
@@ -188,7 +205,12 @@ impl GitHubIo for HostGitHub<'_> {
         issue_actors(&response, repository, issue)
     }
 
-    fn push_create(&mut self, subject: &Subject, full_ref: &str) -> Result<(), Error> {
+    fn push_create(
+        &mut self,
+        subject: &Subject,
+        full_ref: &str,
+        authorize_send: &dyn Fn() -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let repo = self
             .push_repo
             .ok_or(Error::Invalid("GitHub push admission"))?;
@@ -226,26 +248,28 @@ impl GitHubIo for HostGitHub<'_> {
         let url = format!("https://github.com/{}.git", subject.repository);
         let mut command = git_command(git);
         self.credentials(&mut command)?;
+        command
+            .current_dir(scratch.path())
+            .env("GIT_ALLOW_PROTOCOL", "https")
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .args([
+                "-c",
+                "credential.helper=!gh auth git-credential",
+                "-c",
+                "http.followRedirects=false",
+                "-c",
+                "push.followTags=false",
+                "push",
+                "--porcelain",
+                "--no-verify",
+                &format!("--force-with-lease={full_ref}:"),
+                &url,
+                &format!("{}:{full_ref}", subject.head_sha),
+            ]);
+        authorize_send()?;
         let output = git_output_with_timeout(
-            command
-                .current_dir(scratch.path())
-                .env("GIT_ALLOW_PROTOCOL", "https")
-                .env("GH_PROMPT_DISABLED", "1")
-                .env("GH_NO_UPDATE_NOTIFIER", "1")
-                .args([
-                    "-c",
-                    "credential.helper=!gh auth git-credential",
-                    "-c",
-                    "http.followRedirects=false",
-                    "-c",
-                    "push.followTags=false",
-                    "push",
-                    "--porcelain",
-                    "--no-verify",
-                    &format!("--force-with-lease={full_ref}:"),
-                    &url,
-                    &format!("{}:{full_ref}", subject.head_sha),
-                ]),
+            &mut command,
             self.timeout()?,
             self.scope.as_ref().map(|scope| scope.cancellation),
         )
