@@ -46,6 +46,7 @@ pub struct Connector {
     overlay: Option<Overlay>,
 }
 
+#[cfg(unix)]
 impl Connector {
     pub fn new(
         program: PathBuf,
