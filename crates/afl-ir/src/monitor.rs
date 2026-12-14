@@ -204,7 +204,7 @@ impl<'s> Compiler<'s> {
                     "grant scope must be a record",
                 ));
             };
-            let mut scope_keys = BTreeSet::new();
+            let mut scope_types = BTreeMap::new();
             let mut scope_values = BTreeMap::new();
             for field in scope_fields {
                 let val = self.expr(scope, &field.kind.value)?;
@@ -222,7 +222,7 @@ impl<'s> Compiler<'s> {
                         "grant scope field requires VerifiedOp data and control",
                     ));
                 }
-                scope_keys.insert(field.kind.name.kind.to_owned());
+                scope_types.insert(field.kind.name.kind.to_owned(), val.ty.clone());
                 scope_values.insert(field.kind.name.kind.to_owned(), val);
             }
             let targets_expr = required(&gprops, "targets", grant_node.span, "E0406")?;
@@ -253,13 +253,17 @@ impl<'s> Compiler<'s> {
                 .filter(|n| *n > 0)
                 .ok_or_else(|| error("E0701", max_sends_expr.span, "max_sends must be positive"))?;
             let expires_ms = duration(required(&gprops, "expires", grant_node.span, "E0702")?)?;
+            let grant_path = join(path, grant.name.kind);
             nested.grants.insert(
-                grant.name.kind.to_owned(),
-                crate::model::GrantBinding {
-                    targets: targets.clone(),
-                    scope_keys,
+                grant_path.clone(),
+                crate::grant::GrantBinding {
+                    targets: targets.iter().cloned().collect(),
+                    scope_types,
                 },
             );
+            let mut handle = Value::new(Type::Grant, Trust::VerifiedOp, json!({"ref": grant_path}));
+            handle.grant = Some(grant_path);
+            nested.values.insert(grant.name.kind.to_owned(), handle);
             json!({
                 "name": grant.name.kind,
                 "authority": authority,
@@ -439,7 +443,7 @@ impl<'s> Compiler<'s> {
             ));
         }
 
-        let watch_timing = Timing::new(&timing, watch_expr.span, false)?;
+        let watch_timing = Timing::new(&timing, watch_expr.span, false, true, false)?;
         let watch_bound = watch_timing.bound(watch_expr.span, false)?;
 
         let arg_trust = args

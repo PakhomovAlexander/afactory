@@ -365,13 +365,7 @@ monitor watch_jobs {
             .iter()
             .map(|node| (node.kind, slice(source, node.span)))
             .collect::<Vec<_>>(),
-        [
-            (DeferredFeature::Monitor, "monitor"),
-            (DeferredFeature::Obligation, "obligation"),
-            (DeferredFeature::Grant, "grant"),
-            (DeferredFeature::Settled, ".settled"),
-            (DeferredFeature::Settled, "settled"),
-        ],
+        [(DeferredFeature::Monitor, "monitor")],
     );
 }
 
@@ -422,4 +416,56 @@ fn appendix_a_size_suffixes_are_closed() {
         afl_lang::parse(&format!("afl 1\nworkflow w {{ let x = 1{suffix} }}\n")).unwrap();
     }
     assert!(afl_lang::parse("afl 1\nworkflow w { let x = 1B }\n").is_err());
+}
+
+#[test]
+fn stage5b_grant_obligation_settled_and_hooks_parse_without_deferral() {
+    let source = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow stage5b_ok {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    sha: git.Sha
+  }
+  obligation release_res(on: always) {
+    step alert = call notify.send@1(recipient: policy.owners, message: "cleanup", timeout: 30s)
+  }
+  hook on_ex on_exhaust(target: tag_grant) for stage5b_ok {
+    step alert = call notify.send@1(recipient: policy.owners, message: "exhausted", timeout: 30s)
+  }
+  hook on_dr on_drain() for stage5b_ok {
+    step alert = call notify.send@1(recipient: policy.owners, message: "drained", timeout: 30s)
+  }
+  hook on_to on_timeout(target: wait_tag) for stage5b_ok {
+    step alert = call notify.send@1(recipient: policy.owners, message: "timed out", timeout: 30s)
+  }
+  step tag_grant = grant(policy.owners) {
+    scope: { repo: in.repo }
+    targets: [git.tag@1]
+    max_sends: 2
+    expires: 1h
+  }
+  step wait_tag = call git.tag@1(
+    repo: in.repo
+    sha: in.sha
+    grant: tag_grant
+    execution_mode: "suspend_wait"
+    suspend_timeout: 10m
+    timeout: 2m
+  )
+  let done = release_res.settled || settled("wait_tag")
+  outputs { done: done }
+}
+"#;
+    let program = parse(source).unwrap();
+    assert!(
+        program.deferred.is_empty(),
+        "expected no deferred features, found {:?}",
+        program.deferred
+    );
 }

@@ -12,6 +12,8 @@ mod compiler;
 mod control;
 pub mod decision_archive;
 mod expression;
+mod grant;
+pub use grant::ISSUE_GRANT_OP;
 mod memory;
 mod model;
 mod monitor;

@@ -297,16 +297,19 @@ fn private_socket_delivers_service_bytes_and_stops_on_cancellation() {
         exchange(
             &binary,
             |connector, invocation, permit, transport| {
-                connector.invoke_inner(
-                    invocation,
-                    Transport::RpcFd(vec![]),
-                    Some((permit, transport)),
-                    |path| {
-                        let mut command = Command::new(path);
-                        command.env_clear();
-                        Ok(command)
-                    },
-                )
+                connector
+                    .invoke_inner(
+                        invocation,
+                        Transport::RpcFd(vec![]),
+                        Some((permit, transport)),
+                        None,
+                        |path| {
+                            let mut command = Command::new(path);
+                            command.env_clear();
+                            Ok(command)
+                        },
+                    )?
+                    .ok_or(Error::InvalidResult)
             },
             cancel,
         );

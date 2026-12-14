@@ -101,7 +101,11 @@ impl Execution<'_> {
         let operands = &op.operands;
         let operation = text(&operands["operation"]);
         let args = self.values(&operands["args"], scope, &op.path)?;
-        let grant = if let Some(name) = operands["grant"].as_str() {
+        let grant = if !operands["grant"].is_null() || !operands["grant_path"].is_null() {
+            let name = operands["grant_path"]
+                .as_str()
+                .filter(|name| operands["grant"]["ref"].as_str() == Some(*name))
+                .ok_or_else(|| denied("E0406", format!("{frame}: inconsistent grant handle")))?;
             let grant = self
                 .grants
                 .get(name)

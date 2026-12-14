@@ -7,8 +7,12 @@ import struct
 import sys
 import time
 
+mode = sys.argv[1]
 channel = None
-if sys.argv[2:] == ["--rpc-fd", "0"]:
+if mode.startswith("suspend_"):
+    assert sys.argv[2:] == ["--rpc-fd", "0"]
+    reader = writer = os.fdopen(0, "r+b", buffering=0)
+elif sys.argv[2:] == ["--rpc-fd", "0"]:
     channel = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM, 0, fileno=0)
     wire = os.fdopen(os.dup(channel.fileno()), "r+b", buffering=0)
     reader = writer = wire
@@ -39,11 +43,27 @@ def write(method, params):
 
 
 hello = read()["params"]
-mode = sys.argv[1]
 if mode == "wrong_nonce":
     hello["launch_nonce"] = "wrong"
 write("hello", hello)
-call = read()["params"]
+request = read()
+if mode.startswith("suspend_"):
+    assert request["method"] == ("call" if mode == "suspend_sync" else "suspend/initiate")
+    if mode != "suspend_sync":
+        assert request["params"] == {
+            "call": {"operation": "fixture.read@1", "arguments": {}, "mounts": [], "permits": []},
+            "host_wait_token": "wt1-fixture",
+            "idempotency_key": "fixture-effect",
+            "deadline_anchor_utc_hi_ms": 1234,
+        }
+    if mode == "suspend_complete":
+        write("result", "completed")
+    elif mode == "suspend_invalid":
+        write("result", 42)
+    else:
+        write("suspend/pending", None)
+    sys.exit(0)
+call = request["params"]
 if mode == "timeout":
     time.sleep(60)
 if mode == "error":

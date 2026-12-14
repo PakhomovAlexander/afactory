@@ -87,6 +87,9 @@ struct Body {
     /// Service-key IDs must also resolve to keys in the principal directory.
     #[serde(default)]
     requester_delegates: BTreeMap<String, BTreeSet<String>>,
+    // An absent or empty map has no grant authority and keeps the no-grants preimage.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    grants: BTreeMap<String, BTreeMap<String, afl_ir::trust::GrantDelegation>>,
 }
 
 #[derive(Clone)]
@@ -112,6 +115,14 @@ fn decode_document(toml: &str) -> Result<(Body, Vec<Proof>, Vec<Proof>)> {
 }
 
 impl VerifiedTrust {
+    pub fn grant_delegation(
+        &self,
+        workflow: &str,
+        name: &str,
+    ) -> Option<&afl_ir::trust::GrantDelegation> {
+        self.body.grants.get(workflow)?.get(name)
+    }
+
     /// Show the exact signing bytes of a trust document. This does not admit it.
     pub fn signing_bytes(toml: &str) -> Result<Vec<u8>> {
         let mut value: toml::Table = toml::from_str(toml)?;
@@ -338,8 +349,10 @@ impl VerifiedTrust {
     pub(crate) fn check_operation(&self, op_id: &str) -> Result<()> {
         let (_, ceiling, operation) = self.package(op_id)?;
         if !ceiling.allowed_ops.contains(operation)
-            || (op_id == super::STRUCTURAL_DECISION_OP
-                && !ceiling.allowed_effect_classes.contains(&EffectClass::Pure))
+            || (matches!(
+                op_id,
+                super::STRUCTURAL_DECISION_OP | afl_ir::ISSUE_GRANT_OP
+            ) && !ceiling.allowed_effect_classes.contains(&EffectClass::Pure))
             || (afl_ir::is_remote_mutation(op_id)
                 && !ceiling
                     .allowed_effect_classes

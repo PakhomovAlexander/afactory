@@ -875,7 +875,7 @@ impl<'a> Execution<'a> {
                 .checked_add(number(&grant["expires_ms"]))
                 .ok_or_else(|| denied("E0701", "grant expiry overflow"))?;
             Some((
-                grant_name,
+                format!("{path}/{grant_name}"),
                 Rc::new(Grant {
                     scope: grant_scope,
                     targets,
@@ -942,7 +942,7 @@ impl<'a> Execution<'a> {
                 if let Some(grant) = previous {
                     self.grants.insert((*name).to_owned(), grant);
                 } else {
-                    self.grants.remove(*name);
+                    self.grants.remove(name.as_str());
                 }
             }
             self.iterations.remove(path);

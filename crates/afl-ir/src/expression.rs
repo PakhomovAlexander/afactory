@@ -276,24 +276,23 @@ impl<'s> Compiler<'s> {
                     result
                 }
                 ("settled", Some(inner)) => {
-                    let ExpressionKind::Literal(Literal::String(raw)) = inner.kind else {
+                    let Some(target) = crate::compiler::string(inner) else {
                         return Err(error(
                             "E0201",
                             inner.span,
-                            "settled(...) requires a string literal observation name",
+                            "settled() requires a non-empty string literal target",
                         ));
                     };
-                    let target = decode(raw, inner.span)?;
                     if target.is_empty() {
                         return Err(error(
                             "E0201",
                             inner.span,
-                            "settled(...) observation name must be non-empty",
+                            "settled() target cannot be empty",
                         ));
                     }
                     Value::new(
                         Type::scalar("Bool"),
-                        Trust::VerifiedOp,
+                        Trust::VerifiedOp.meet(scope.pc),
                         json!({"settled": target}),
                     )
                 }
@@ -352,79 +351,78 @@ impl<'s> Compiler<'s> {
                 value
             }
             ExpressionKind::Postfix { base, suffixes } => {
-                let (mut value, rest) = if let ExpressionKind::Name(base_name) = &base.kind
-                    && let Some(first_suffix) = suffixes.first()
-                    && let Postfix::Member(member) = &first_suffix.kind
+                if let ExpressionKind::Name(name) = &base.kind
+                    && let [suffix] = suffixes.as_slice()
+                    && let Postfix::Member(member) = &suffix.kind
                     && member.kind == "settled"
-                    && !matches!(base_name.kind, "in" | "policy" | "env" | "run")
-                    && !scope
-                        .values
-                        .get(base_name.kind)
-                        .is_some_and(|v| v.fields.contains_key("settled"))
+                    && (scope.obligations.contains(name.kind)
+                        || (!matches!(name.kind, "in" | "policy" | "env" | "run")
+                            && !scope.values.contains_key(name.kind))
+                        || scope.values.get(name.kind).is_some_and(|v| {
+                            v.ty == Type::Grant || !v.fields.contains_key("settled")
+                        }))
                 {
-                    (
-                        Value::new(
-                            Type::scalar("Bool"),
-                            Trust::VerifiedOp,
-                            json!({"settled": base_name.kind}),
-                        ),
-                        &suffixes[1..],
+                    Value::new(
+                        Type::scalar("Bool"),
+                        Trust::VerifiedOp.meet(scope.pc),
+                        json!({"settled": name.kind}),
                     )
                 } else {
-                    (self.expr(scope, base)?, suffixes.as_slice())
-                };
-                for suffix in rest {
-                    value = match &suffix.kind {
-                        Postfix::Member(name) => self.member(value, name)?,
-                        Postfix::TupleIndex(index) => {
-                            let n = index.kind.parse::<usize>().ok();
-                            let ty = match (&value.ty, n) {
-                                (Type::Tuple(items), Some(n)) => items.get(n),
-                                _ => None,
+                    let mut value = self.expr(scope, base)?;
+                    for suffix in suffixes {
+                        value = match &suffix.kind {
+                            Postfix::Member(name) => self.member(value, name)?,
+                            Postfix::TupleIndex(index) => {
+                                let n = index.kind.parse::<usize>().ok();
+                                let ty = match (&value.ty, n) {
+                                    (Type::Tuple(items), Some(n)) => items.get(n),
+                                    _ => None,
+                                }
+                                .ok_or_else(|| {
+                                    error("E0201", suffix.span, "tuple index is out of bounds")
+                                })?
+                                .clone();
+                                let mut item = Value::new(
+                                    ty,
+                                    value.trust,
+                                    json!({"tuple_index": [value.expression, json!(n)]}),
+                                );
+                                item.traps = value.traps;
+                                item.escaped_entry_handle =
+                                    value.escaped_entry_handle && item.ty.contains_entry_handle();
+                                item
                             }
-                            .ok_or_else(|| {
-                                error("E0201", suffix.span, "tuple index is out of bounds")
-                            })?
-                            .clone();
-                            let mut item = Value::new(
-                                ty,
-                                value.trust,
-                                json!({"tuple_index": [value.expression, json!(n)]}),
-                            );
-                            item.traps = value.traps;
-                            item.escaped_entry_handle =
-                                value.escaped_entry_handle && item.ty.contains_entry_handle();
-                            item
-                        }
-                        Postfix::Index(index) => {
-                            let index = self.expected_expr(scope, index, &Type::scalar("Int"))?;
-                            let Type::List(item) = value.ty else {
+                            Postfix::Index(index) => {
+                                let index =
+                                    self.expected_expr(scope, index, &Type::scalar("Int"))?;
+                                let Type::List(item) = value.ty else {
+                                    return Err(error(
+                                        "E0201",
+                                        suffix.span,
+                                        "indexing requires a list",
+                                    ));
+                                };
+                                let mut item = Value::new(
+                                    *item,
+                                    value.trust.meet(index.trust),
+                                    json!({"index": [value.expression, index.expression]}),
+                                );
+                                item.traps = true;
+                                item.escaped_entry_handle =
+                                    value.escaped_entry_handle && item.ty.contains_entry_handle();
+                                item
+                            }
+                            Postfix::Call(_) => {
                                 return Err(error(
                                     "E0201",
                                     suffix.span,
-                                    "indexing requires a list",
+                                    "unknown pure function or method",
                                 ));
-                            };
-                            let mut item = Value::new(
-                                *item,
-                                value.trust.meet(index.trust),
-                                json!({"index": [value.expression, index.expression]}),
-                            );
-                            item.traps = true;
-                            item.escaped_entry_handle =
-                                value.escaped_entry_handle && item.ty.contains_entry_handle();
-                            item
-                        }
-                        Postfix::Call(_) => {
-                            return Err(error(
-                                "E0201",
-                                suffix.span,
-                                "unknown pure function or method",
-                            ));
-                        }
-                    };
+                            }
+                        };
+                    }
+                    value
                 }
-                value
             }
             ExpressionKind::Dispatch(dispatch) => self.pure_dispatch(scope, dispatch, span)?,
             _ => {

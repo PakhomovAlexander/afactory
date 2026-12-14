@@ -108,7 +108,6 @@ impl<'s> Parser<'s> {
             }
             "obligation" => {
                 self.bump();
-                self.defer(keyword.span, DeferredFeature::Obligation);
                 let name = self.identifier()?;
                 let properties = self.properties(LParen, RParen, true)?;
                 StatementKind::Obligation {
@@ -129,15 +128,14 @@ impl<'s> Parser<'s> {
     fn hook(&mut self) -> Result<StatementKind<'s>> {
         let name = self.identifier()?;
         match self.current().text {
-            "on_drain" | "on_timeout" => {
-                self.defer(self.current().span, DeferredFeature::HookEvent);
-            }
             "on_step_start"
             | "on_step_complete"
             | "on_error"
             | "on_budget_threshold"
             | "on_decision_requested"
-            | "on_exhaust" => {}
+            | "on_exhaust"
+            | "on_drain"
+            | "on_timeout" => {}
             _ => return Err(self.expected("a hook event")),
         }
         let event = self.take_name();
@@ -259,7 +257,6 @@ impl<'s> Parser<'s> {
             }
             "grant" => {
                 self.bump();
-                self.defer(keyword.span, DeferredFeature::Grant);
                 let args = self.arguments(true)?;
                 StepKind::Grant {
                     args,

@@ -59,14 +59,24 @@ impl Reducer {
             return Err(Error::AdapterUnavailable(operation.into()));
         };
         let exec = *exec;
+        let binding = &step.operands["consumer_binding"];
+        let issue_grant = binding["op_id"] == afl_ir::ISSUE_GRANT_OP;
         let mut consumers = ops.iter().filter(|op| {
-            op.opcode == "call" && op.operands["endorse_with"]["ref"].as_str() == Some(step.path)
+            if issue_grant {
+                op.opcode == "grant"
+                    && op.operands["authority"]["kind"] == "receipt"
+                    && op.operands["authority"]["receipt"]["ref"].as_str() == Some(step.path)
+            } else {
+                op.opcode == "call"
+                    && op.operands["endorse_with"]["ref"].as_str() == Some(step.path)
+            }
         });
         let target = consumers
             .next()
             .ok_or(Error::Invalid("decision without consumer"))?;
-        let binding = &step.operands["consumer_binding"];
-        if consumers.next().is_some() || binding["op_id"] != target.operands["operation"] {
+        if consumers.next().is_some()
+            || (!issue_grant && binding["op_id"] != target.operands["operation"])
+        {
             return Err(Error::Invalid("ambiguous decision consumer frame"));
         }
         let frame = state.frame(step.path)?;
@@ -148,47 +158,58 @@ impl Reducer {
             }
             Err(error) => return Err(error),
         }
-        let arguments = self.values(&binding["args"], state)?;
-        let consumer_frame = spec.consumer.frame.clone();
-        let mut call = make_call(exec, *target, state, &consumer_frame, &arguments)?;
-        let publication = exec.host.publication(&call);
-        if publication.is_none() {
-            let (_, remaining) = exec.time(store)?;
-            call.timeout = call.timeout.min(remaining);
-        }
-        exec.authorize(&call)?;
-        let saved = publication
-            .map(|_| exec.publication_clock(store))
-            .transpose()?;
-        let sample = || exec.publication_sample(&call, saved.as_ref());
-        let mut timing = PublicationTiming::new(&sample, None);
-        let publication_deadline = publication
-            .map(|_| publication_deadline(exec, &mut timing, call.timeout))
-            .transpose()?;
-        if publication.is_none()
-            && builtin_review(call.operation).is_none()
-            && builtin_bench(call.operation).is_none()
-        {
-            let (_, declaration) = exec.host.adapter(&call)?;
-            if declaration != call.pin {
-                return Err(Error::Invalid(
-                    "live adapter differs from pinned declaration",
-                ));
-            }
-        }
         let duration = args["expires_ms"]
             .as_i64()
             .ok_or(Error::Invalid("decision expiry"))?;
-        let publication = match (publication, publication_deadline) {
-            (Some(sink), Some(deadline)) => {
-                Some((sink, deadline, publication_gate(ops, state, &call)?))
+        let prepared = if issue_grant {
+            spec.consumer.args = binding["args"]
+                .as_object()
+                .ok_or(Error::Invalid("compiled grant consumer arguments"))?
+                .iter()
+                .map(|(name, field)| {
+                    let value = self.eval(&field["expression"], state)?;
+                    Ok((name.clone(), bindable(&field["type"], &value)?))
+                })
+                .collect::<Result<_>>()?;
+            self.request_decision(ops, &spec, duration, journal, |_, _| None)?
+        } else {
+            let arguments = self.values(&binding["args"], state)?;
+            let consumer_frame = spec.consumer.frame.clone();
+            let mut call = make_call(exec, *target, state, &consumer_frame, &arguments)?;
+            let publication = exec.host.publication(&call);
+            if publication.is_none() {
+                let (_, remaining) = exec.time(store)?;
+                call.timeout = call.timeout.min(remaining);
             }
-            _ => {
-                spec.consumer = consumer(&call, &binding["args"], exec, None)?;
-                None
+            exec.authorize(&call)?;
+            let saved = publication
+                .map(|_| exec.publication_clock(store))
+                .transpose()?;
+            let sample = || exec.publication_sample(&call, saved.as_ref());
+            let mut timing = PublicationTiming::new(&sample, None);
+            let publication_deadline = publication
+                .map(|_| publication_deadline(exec, &mut timing, call.timeout))
+                .transpose()?;
+            if publication.is_none()
+                && builtin_review(call.operation).is_none()
+                && builtin_bench(call.operation).is_none()
+            {
+                let (_, declaration) = exec.host.adapter(&call)?;
+                if declaration != call.pin {
+                    return Err(Error::Invalid(
+                        "live adapter differs from pinned declaration",
+                    ));
+                }
             }
-        };
-        let Some(prepared) =
+            let publication = match (publication, publication_deadline) {
+                (Some(sink), Some(deadline)) => {
+                    Some((sink, deadline, publication_gate(ops, state, &call)?))
+                }
+                _ => {
+                    spec.consumer = consumer(&call, &binding["args"], exec, None)?;
+                    None
+                }
+            };
             self.request_decision(ops, &spec, duration, journal, |store, record| {
                 publication.as_ref().map(|(sink, deadline, gate)| {
                     let live = timing.sample().map_err(publication_error)?;
@@ -207,7 +228,8 @@ impl Reducer {
                     )
                 })
             })?
-        else {
+        };
+        let Some(prepared) = prepared else {
             return Ok(super::decision::unsatisfiable());
         };
         let Some(Journal {
@@ -322,9 +344,10 @@ impl Reducer {
         let publication_deadline = publication
             .map(|_| publication_deadline(exec, &mut timing, call.timeout))
             .transpose()?;
+        let has_grant = !step.operands["grant"].is_null();
         let endorsed = &step.operands["endorse_with"];
         let endorsement = if endorsed.is_null() {
-            if call.pin.kind == DispatchKind::RemoteMutation {
+            if call.pin.kind == DispatchKind::RemoteMutation && !has_grant {
                 return Err(Error::Invalid("remote mutation requires signed approval"));
             }
             None
@@ -352,7 +375,11 @@ impl Reducer {
             }
             Some((key, response))
         };
+        let is_suspend_wait = step.operands["timing"]["execution_mode"] == "suspend_wait";
         if let (Some(sink), Some(deadline)) = (publication, publication_deadline) {
+            if is_suspend_wait {
+                return Err(Error::Invalid("suspend_wait requires an external adapter"));
+            }
             let (key, response) = endorsement
                 .as_ref()
                 .ok_or(Error::Invalid("publication requires signed approval"))?;
@@ -425,8 +452,26 @@ impl Reducer {
             attempt: call.pin.ceiling,
             run: exec.run_ceiling,
         };
+        let _ = adapter;
+        if has_grant
+            && let Some(exit) =
+                self.enforce_grant_for_call(ops, step, &nested, &arguments, &effect, journal)?
+        {
+            return Ok(exit);
+        }
+        let Some(Journal {
+            store,
+            execution: Some(exec),
+            ..
+        }) = journal
+        else {
+            return Err(Error::AdapterUnavailable(operation.into()));
+        };
         let reserve = exec.with_admission(store, |store, admission, _| {
             let Some((key, response)) = &endorsement else {
+                if has_grant {
+                    return Ok(store.reserve_granted_operation(&effect, budget)?);
+                }
                 return Ok(store.reserve_operation(&effect, budget)?);
             };
             match approval::consume_with_budget(
@@ -454,6 +499,40 @@ impl Reducer {
             return result(step, serde_json::from_slice(&bytes)?);
         }
 
+        if is_suspend_wait {
+            if builtin_review(operation).is_some() || builtin_bench(operation).is_some() {
+                return Err(Error::Invalid("suspend_wait requires an external adapter"));
+            }
+            return self.execute_suspend_wait(
+                ops,
+                step,
+                state,
+                &mut call,
+                &effect,
+                endorsement.as_ref().map(|(key, _)| key),
+                journal,
+            );
+        }
+
+        let Some(Journal {
+            store,
+            execution: Some(exec),
+            ..
+        }) = journal
+        else {
+            return Err(Error::AdapterUnavailable(operation.into()));
+        };
+        let adapter = if builtin_review(operation).is_some() || builtin_bench(operation).is_some() {
+            None
+        } else {
+            let (adapter, declaration) = exec.host.adapter(&call)?;
+            if declaration != call.pin {
+                return Err(Error::Invalid(
+                    "live adapter differs from pinned declaration",
+                ));
+            }
+            Some(adapter)
+        };
         exec.authorize(&call)?;
         let launch = exec.with_admission(store, |store, admission, remaining| {
             call.timeout = call.timeout.min(remaining);
@@ -464,36 +543,44 @@ impl Reducer {
                 let (prepared, _) = approval::inspect(store, key)?;
                 prepared.remaining_ms(admission.now_ms)?;
             }
-            Ok(store.claim_launch(&effect.key)?)
-        })?;
+            Ok(store.claim_operation_launch(&effect.key, has_grant.then_some(admission.now_ms))?)
+        });
+        let launch = match launch {
+            Err(Error::Store(crate::storage::Error::GrantExpired)) => {
+                return self.expire_grant_call(ops, step, &nested, &frame, journal);
+            }
+            other => other?,
+        };
         let (mut value, usage) = match (adapter, launch) {
             (Some(adapter), true) => {
-                exec.with_admission(store, |store, admission, remaining| {
-                    exec.authorize(&call)?;
-                    call.timeout = call.timeout.min(remaining);
-                    if let Some((key, response)) = &endorsement {
-                        if let Some(subject) = &consumer.git
-                            && exec.host.git_subject(&call)? != *subject
-                        {
-                            return Err(Error::Invalid(
-                                "Git consumer subject changed before dispatch",
+                if !has_grant {
+                    exec.with_admission(store, |store, admission, remaining| {
+                        exec.authorize(&call)?;
+                        call.timeout = call.timeout.min(remaining);
+                        if let Some((key, response)) = &endorsement {
+                            if let Some(subject) = &consumer.git
+                                && exec.host.git_subject(&call)? != *subject
+                            {
+                                return Err(Error::Invalid(
+                                    "Git consumer subject changed before dispatch",
+                                ));
+                            }
+                            let (prepared, _) = approval::inspect(store, key)?;
+                            if !prepared.verify(
+                                &response.choice,
+                                &response.receipt,
+                                &exec.run,
+                                admission,
+                            )? {
+                                return Err(Error::Invalid("decision denied launch"));
+                            }
+                            call.timeout = call.timeout.min(Duration::from_millis(
+                                prepared.remaining_ms(admission.now_ms)?,
                             ));
                         }
-                        let (prepared, _) = approval::inspect(store, key)?;
-                        if !prepared.verify(
-                            &response.choice,
-                            &response.receipt,
-                            &exec.run,
-                            admission,
-                        )? {
-                            return Err(Error::Invalid("decision denied launch"));
-                        }
-                        call.timeout = call.timeout.min(Duration::from_millis(
-                            prepared.remaining_ms(admission.now_ms)?,
-                        ));
-                    }
-                    Ok(())
-                })?;
+                        Ok(())
+                    })?;
+                }
                 match adapter.dispatch_with_usage(&call, &effect) {
                     Ok(value) => value,
                     Err(source) => {
@@ -849,7 +936,7 @@ fn consumer(
     })
 }
 
-fn result(step: Step<'_>, value: Value) -> Result<Control> {
+pub(super) fn result(step: Step<'_>, value: Value) -> Result<Control> {
     bindable(&step.operands["result_type"], &value)?.signing_bytes()?;
     Ok(Control::Bind(value))
 }
@@ -1080,7 +1167,7 @@ pub(super) fn dispatch_watch_call(
             let now = exec.host.clock()?.evidence;
             let prepared = exec.with_admission(store, |store, admission, remaining| {
                 admit(admission, remaining)?;
-                Ok(store.claim_operation_launch(&effect.key, Some(now.utc_lower_ms))?)
+                Ok(store.claim_watch_launch(&effect.key, now.utc_lower_ms)?)
             })?;
             if prepared {
                 adapter.watch_prepared();
@@ -1189,4 +1276,54 @@ pub(super) fn dispatch_watch_call(
         }
     }
     Err(Error::Invalid("watch retry bound"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_sha_binding_preserves_canonical_and_adapter_spellings() {
+        let ty = json!({"kind": "scalar", "value": "@af/git@1.Sha"});
+        let sha1 = "a".repeat(40);
+        let sha256 = "b".repeat(64);
+        for sha in [
+            format!("sha1:{sha1}"),
+            format!("sha256:{sha256}"),
+            sha1,
+            sha256,
+        ] {
+            let value = json!(sha);
+            assert_eq!(
+                bindable(&ty, &value).unwrap().signing_bytes().unwrap(),
+                serde_json::to_vec(&value).unwrap(),
+                "{sha}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_sha_binding_refuses_malformed_values() {
+        let ty = json!({"kind": "scalar", "value": "@af/git@1.Sha"});
+        let sha1 = "a".repeat(40);
+        let sha256 = "b".repeat(64);
+        for sha in [
+            format!("sha2:{sha1}"),
+            format!("SHA1:{sha1}"),
+            format!("sha1::{sha1}"),
+            format!("sha1:{sha256}"),
+            format!("sha256:{sha1}"),
+            format!("sha1:{}g", &sha1[..39]),
+            format!("sha256:{}B", &sha256[..63]),
+            format!("{}A", &sha1[..39]),
+        ] {
+            assert!(
+                matches!(
+                    bindable(&ty, &json!(sha)),
+                    Err(Error::Invalid("typed operation value"))
+                ),
+                "{sha}"
+            );
+        }
+    }
 }

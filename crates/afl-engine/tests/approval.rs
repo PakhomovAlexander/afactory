@@ -65,6 +65,14 @@ impl Fixture {
     }
 
     fn trust_document_with_pr_read(&self, read_pr: bool) -> String {
+        self.sign_trust(&self.trust_body_with_pr_read(read_pr))
+    }
+
+    fn trust_body(&self) -> String {
+        self.trust_body_with_pr_read(false)
+    }
+
+    fn trust_body_with_pr_read(&self, read_pr: bool) -> String {
         let (workflow_read, package_read, effect_read) = if read_pr {
             (
                 r#", "@af/git@1.fetch_pr@1""#,
@@ -74,7 +82,7 @@ impl Fixture {
         } else {
             ("", "", "")
         };
-        let body = format!(
+        format!(
             r#"
 schema = "afl-trust/1"
 serial = 1
@@ -187,8 +195,11 @@ protected_paths = [".github/**", "build.rs", ".cargo/**"]
             pubkey(&self.maintainer),
             self.ci.pk.to_base64(),
             pubkey(&self.requester)
-        );
-        let bytes = VerifiedTrust::signing_bytes(&body).unwrap();
+        )
+    }
+
+    fn sign_trust(&self, body: &str) -> String {
+        let bytes = VerifiedTrust::signing_bytes(body).unwrap();
         let root = proof(ROOT, &self.root, &bytes);
         let admin = proof(ADMIN, &self.admin, &bytes);
         format!(
@@ -789,6 +800,93 @@ fn trust_requires_both_host_anchored_thresholds_and_current_serial() {
         VerifiedTrust::verify(&document, &fixture.anchor(), i64::MAX),
         Err(Error::Trust(_))
     ));
+}
+
+#[test]
+fn grant_trust_preimages_match_and_sign_every_grant_field() {
+    use afl_ir::trust::{TrustAnchor as IrAnchor, VerifiedTrust as IrTrust};
+
+    let fixture = Fixture::new();
+    let anchor = fixture.anchor();
+    let ir_anchor: IrAnchor =
+        serde_json::from_value(serde_json::to_value(&anchor).unwrap()).unwrap();
+    let revoked = BTreeSet::new();
+    let absent = fixture.trust_document();
+    let empty = format!("{absent}\n[grants]\n");
+    let baseline = VerifiedTrust::signing_bytes(&absent).unwrap();
+    let baseline_trust = VerifiedTrust::verify(&absent, &anchor, NOW).unwrap();
+    assert!(
+        serde_json::from_slice::<Value>(&baseline)
+            .unwrap()
+            .get("grants")
+            .is_none()
+    );
+    for document in [&absent, &empty] {
+        assert_eq!(VerifiedTrust::signing_bytes(document).unwrap(), baseline);
+        assert_eq!(IrTrust::signing_bytes(document).unwrap(), baseline);
+        let trust = VerifiedTrust::verify(document, &anchor, NOW).unwrap();
+        assert_eq!(trust.digest(), baseline_trust.digest());
+        assert!(trust.grant_delegation("owner", "send").is_none());
+        assert!(
+            IrTrust::verify(document, &ir_anchor, &revoked, NOW)
+                .unwrap()
+                .grant_delegation("owner", "send")
+                .is_none()
+        );
+    }
+
+    let grants = r#"
+[grants.owner.send]
+authority_group = "owner"
+allowed_ops = ["@std/notify@1.send@1"]
+max_sends = 2
+scope_keys = ["repo"]
+"#;
+    let unsigned = format!("{absent}{grants}");
+    assert!(matches!(
+        VerifiedTrust::verify(&unsigned, &anchor, NOW),
+        Err(Error::Signature)
+    ));
+    assert!(IrTrust::verify(&unsigned, &ir_anchor, &revoked, NOW).is_err());
+
+    let signed = fixture.sign_trust(&format!("{}{grants}", fixture.trust_body()));
+    let bytes = VerifiedTrust::signing_bytes(&signed).unwrap();
+    assert_eq!(IrTrust::signing_bytes(&signed).unwrap(), bytes);
+    assert_ne!(bytes, baseline);
+    let trust = VerifiedTrust::verify(&signed, &anchor, NOW).unwrap();
+    let ir_trust = IrTrust::verify(&signed, &ir_anchor, &revoked, NOW).unwrap();
+    assert_ne!(trust.digest(), baseline_trust.digest());
+    let expected = json!({
+        "authority_group": "owner",
+        "allowed_ops": ["@std/notify@1.send@1"],
+        "max_sends": 2,
+        "scope_keys": ["repo"]
+    });
+    for grant in [
+        trust.grant_delegation("owner", "send"),
+        ir_trust.grant_delegation("owner", "send"),
+    ] {
+        assert_eq!(serde_json::to_value(grant.unwrap()).unwrap(), expected);
+    }
+    for (original, altered) in [
+        (
+            "authority_group = \"owner\"",
+            "authority_group = \"maintainers\"",
+        ),
+        (
+            "allowed_ops = [\"@std/notify@1.send@1\"]",
+            "allowed_ops = []",
+        ),
+        ("max_sends = 2", "max_sends = 3"),
+        ("scope_keys = [\"repo\"]", "scope_keys = []"),
+    ] {
+        let tampered = signed.replace(original, altered);
+        assert!(matches!(
+            VerifiedTrust::verify(&tampered, &anchor, NOW),
+            Err(Error::Signature)
+        ));
+        assert!(IrTrust::verify(&tampered, &ir_anchor, &revoked, NOW).is_err());
+    }
 }
 
 fn workspace() -> std::path::PathBuf {

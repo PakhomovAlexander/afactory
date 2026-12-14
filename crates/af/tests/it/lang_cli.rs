@@ -122,6 +122,13 @@ fn stage_one_deferral_preserves_lock_and_environment_admission() {
     let source = r#"afl 1
 import "@ext/sample@1" as sample
 workflow stage_one {
+  inputs { shards: ManifestRef<Text> }
+  step batch = for_batch shard in in.shards with (batch_size: 1) { yield shard }
+}
+"#;
+    let timeout_hook = r#"afl 1
+import "@ext/sample@1" as sample
+workflow stage_one {
   hook later on_timeout() for stage_one { let x = 1 }
 }
 "#;
@@ -129,6 +136,9 @@ workflow stage_one {
     let lock = root.join("afl.lock");
     let env = root.join("env.toml");
     let verbs = ["check", "validate", "compile"];
+    let diagnostics_schema = validator("afl-diagnostics-v1.json");
+    let compilation_schema = validator("afl-compilation-v5.json");
+    let error_schema = validator("error-v2.json");
     let verify = |verb, extra: &[&str]| {
         let mut args = vec![verb, "stage.afl", "--json"];
         args.extend_from_slice(extra);
@@ -137,6 +147,7 @@ workflow stage_one {
     let deferred = |output: std::process::Output| {
         assert_eq!(output.status.code(), Some(1), "{}", out(&output));
         let diagnostics: Value = serde_json::from_slice(&output.stdout).unwrap();
+        valid(&diagnostics_schema, &diagnostics);
         assert_eq!(diagnostics["schema"], "afl/diagnostics@1");
         assert_eq!(diagnostics["diagnostics"][0]["code"], "E0901");
         diagnostics
@@ -144,17 +155,17 @@ workflow stage_one {
     let refused = |output: std::process::Output, message: &str| {
         assert_eq!(output.status.code(), Some(3), "{}", out(&output));
         let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+        valid(&error_schema, &error);
         assert_eq!(error["schema"], "af/error@2");
         assert!(out(&output).contains(message), "{}", out(&output));
     };
 
-    std::fs::write(
-        &file,
-        "afl 1\nimport \"@ext/sample@1\" as sample\nworkflow stage_one {}\n",
-    )
-    .unwrap();
-    for verb in verbs {
-        refused(verify(verb, &[]), "packages/sample/1/afl-package.toml");
+    let control = "afl 1\nimport \"@ext/sample@1\" as sample\nworkflow stage_one {}\n";
+    for supported_source in [control, timeout_hook] {
+        std::fs::write(&file, supported_source).unwrap();
+        for verb in verbs {
+            refused(verify(verb, &[]), "packages/sample/1/afl-package.toml");
+        }
     }
 
     std::fs::write(&file, source).unwrap();
@@ -175,6 +186,22 @@ workflow stage_one {
         "schema = \"afl-package/1\"\npackage = \"@ext/sample@1\"\n",
     )
     .unwrap();
+    std::fs::write(&file, timeout_hook).unwrap();
+    for verb in verbs {
+        refused(verify(verb, &[]), "cannot read afl.lock");
+    }
+    success(lang(root, &["pkg", "lock", "stage.afl"]));
+    for verb in verbs {
+        let document: Value = serde_json::from_str(&success(verify(verb, &[]))).unwrap();
+        if verb == "compile" {
+            valid(&compilation_schema, &document);
+        } else {
+            valid(&diagnostics_schema, &document);
+            assert_eq!(document["diagnostics"], serde_json::json!([]));
+        }
+    }
+
+    std::fs::write(&file, source).unwrap();
     success(lang(root, &["pkg", "lock", "stage.afl"]));
     for verb in verbs {
         assert_eq!(deferred(verify(verb, &[])), expected);
@@ -2504,6 +2531,7 @@ fn offline_help_explain_and_deferred_commands_follow_closed_contracts() {
         .find(|variant| variant["value"] == "on_timeout")
         .unwrap();
     assert_eq!(timeout["availability"], "stage_5");
+    assert!(timeout.get("unsupported_error_code").is_none());
     let settled: Value =
         serde_json::from_str(&success(lang(root, &["help", ".settled", "--json"]))).unwrap();
     valid(&help, &settled);
@@ -3178,9 +3206,12 @@ fn public_hook_entries_and_diagnostic_examples_compile_as_advertised() {
         std::fs::write(root.join("guide.afl"), source).unwrap();
         lang(root, &["compile", "guide.afl", "--json"])
     };
+    let diagnostics_schema = validator("afl-diagnostics-v1.json");
+    let compilation_schema = validator("afl-compilation-v5.json");
     let check_diagnostic = |output: std::process::Output, code| {
         assert_eq!(output.status.code(), Some(1), "{}", out(&output));
         let diag: Value = serde_json::from_slice(&output.stdout).unwrap();
+        valid(&diagnostics_schema, &diag);
         assert_eq!(diag["diagnostics"][0]["code"], code, "{diag}");
         diag
     };
@@ -3202,16 +3233,12 @@ fn public_hook_entries_and_diagnostic_examples_compile_as_advertised() {
     assert_eq!(events.len(), expected_events.len());
     for event in expected_events {
         let entry = events.iter().find(|entry| entry["value"] == event).unwrap();
-        let deferred = matches!(event, "on_drain" | "on_timeout");
+        let stage5 = matches!(event, "on_drain" | "on_timeout");
         assert_eq!(
             entry["availability"],
-            if deferred { "stage_5" } else { "rc1" }
+            if stage5 { "stage_5" } else { "rc1" }
         );
-        if deferred {
-            assert_eq!(entry["unsupported_error_code"], "E0901");
-        } else {
-            assert!(entry.get("unsupported_error_code").is_none(), "{entry}");
-        }
+        assert!(entry.get("unsupported_error_code").is_none(), "{entry}");
         let filters: Vec<_> = variants
             .iter()
             .filter(|variant| variant["field"] == event)
@@ -3264,19 +3291,15 @@ workflow guide {{
 }}
 "#
             );
-            let output = compile(&source);
-            if deferred {
-                check_diagnostic(output, "E0901");
-            } else {
-                success(output);
-                if event == "on_exhaust" && filter["value"] == "target" {
-                    let invalid = source.replace("target: calendar_watch", "target: vote");
-                    let diag = check_diagnostic(compile(&invalid), "E0301");
-                    assert_eq!(
-                        diag["diagnostics"][0]["message"],
-                        "on_exhaust hook target must identify a monitor"
-                    );
-                }
+            let document: Value = serde_json::from_str(&success(compile(&source))).unwrap();
+            valid(&compilation_schema, &document);
+            if event == "on_exhaust" && filter["value"] == "target" {
+                let invalid = source.replace("target: calendar_watch", "target: vote");
+                let diag = check_diagnostic(compile(&invalid), "E0301");
+                assert_eq!(
+                    diag["diagnostics"][0]["message"],
+                    "on_exhaust hook target must identify a monitor, revise or grant"
+                );
             }
         }
     }
